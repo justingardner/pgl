@@ -3056,9 +3056,9 @@ class pglSession(pglActionable):
         Manifest, payload-integrity, and contract errors propagate.
         Other connection errors may also propagate.
 
-        Behavioral and MNE scientific contents remain deferred where supported.
-        Saved matrix arrays remain lazy, although restoration reads matrix
-        descriptors and Zarr metadata. No SQL connection is retained.
+        Behavioral files, MNE scientific contents, and registered matrix
+        storage remain deferred. Scan/run endpoints are checked when matches
+        are resolved. No SQL connection is retained.
 
         cacheDirectory overrides settings.cacheDir for MNE checkpoints.
         The cache belongs to the computer running this loader.

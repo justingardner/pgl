@@ -242,25 +242,17 @@ class pglStorage:
         Runtime credentials are not added to serialized metadata.
         Exceptions propagate; opened xarray resources are closed on failure.
         """
-        import xarray as xr
-
-        from .pglData import pglDataMatrix
-        from .pglSerialize import pglSerialize
-
         filesystem, root = cls._resolveStoragePath(dataPath, filesystem=filesystem, storageOptions=storageOptions, label="dataPath")
         descriptor = cls._readMatrixDescriptor(filesystem, root)
-        revisionID = descriptor["matrixRevisionID"]
+        return cls._openMatrixPayload(filesystem, root, descriptor)
 
-        matrix = pglSerialize.fromJSON(json.dumps(descriptor["metadata"], allow_nan=False), strict=True)
+    # ++++++++++++++++++++++++ _openMatrixPayload ++++++++++++++++++++++++
+    @classmethod
+    def _openMatrixPayload(cls, filesystem, root, descriptor):
+        """Restore a matrix and its lazy reader using a verified descriptor."""
+        import xarray as xr
 
-        if not isinstance(matrix, pglDataMatrix):
-            raise TypeError("Descriptor metadata did not restore a pglDataMatrix.")
-
-        if matrix.data is not None:
-            raise ValueError("Metadata restoration unexpectedly attached scientific data.")
-
-        if matrix.matrixRevisionID != revisionID:
-            raise ValueError("Matrix revision disagrees with its descriptor.")
+        matrix = cls._restoreMatrixMetadata(descriptor)
 
         mapper = filesystem.get_mapper(posixpath.join(root, "data.zarr"))
         opened = xr.open_zarr(mapper, consolidated=True, chunks={}, mask_and_scale=False, decode_times=False, decode_timedelta=False, create_default_indexes=False)
@@ -284,7 +276,7 @@ class pglStorage:
             # remain unchanged after loading.
             matrix._payloadReference = {
                 "contractVersion": descriptor["contractVersion"],
-                "matrixRevisionID": revisionID,
+                "matrixRevisionID": descriptor["matrixRevisionID"],
                 "path": filesystem.unstrip_protocol(root),
             }
 
@@ -293,6 +285,23 @@ class pglStorage:
         except BaseException:
             opened.close()
             raise
+
+    # ++++++++++++++++++++++++ _restoreMatrixMetadata ++++++++++++++++++++++++
+    @staticmethod
+    def _restoreMatrixMetadata(descriptor):
+        """Restore the matrix wrapper from a validated descriptor without opening Zarr."""
+        from .pglData import pglDataMatrix
+        from .pglSerialize import pglSerialize
+
+        matrix = pglSerialize.fromJSON(json.dumps(descriptor["metadata"], allow_nan=False), strict=True)
+        if not isinstance(matrix, pglDataMatrix):
+            raise TypeError("Descriptor metadata did not restore a pglDataMatrix.")
+        if matrix.data is not None:
+            raise ValueError("Metadata restoration unexpectedly attached scientific data.")
+        if matrix.matrixRevisionID != descriptor["matrixRevisionID"]:
+            raise ValueError("Matrix revision disagrees with its descriptor.")
+
+        return matrix
         
     @classmethod
     def inventoryDataMatrixBundle(cls, dataPath, *, filesystem=None, storageOptions=None, expectedDescriptor=None, expectedFiles=None, progress=None):

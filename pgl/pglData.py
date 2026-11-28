@@ -12,6 +12,7 @@ import re
 import numpy as np
 import pandas as pd
 from .pglMessages import pglMessages
+from .pglLazyLoad import pglLazyLoad
 from .pglPipeline import pglActionable
 import xarray as xr
 from traitlets import Any, Dict, Unicode, validate
@@ -46,7 +47,7 @@ class pglDataAttachment(Any):
 ##################################
 # pglDataMatrix
 ##################################
-class pglDataMatrix(pglActionable):
+class pglDataMatrix(pglLazyLoad, pglActionable):
     """A named scientific product backed by an xarray object.
 
     Use DataArray for homogeneous tensors and Dataset for typed collections
@@ -59,7 +60,7 @@ class pglDataMatrix(pglActionable):
     No operation performed by this wrapper automatically computes array values.
     """
 
-    data = pglDataAttachment(default_value=None, allow_none=True, help="Scientific xarray contents; attachment changes are detected by identity without computing values").tag(serialize=False)
+    data = pglDataAttachment(default_value=None, allow_none=True, help="Scientific xarray contents; attachment changes are detected by identity without computing values").tag(serialize=False, lazyload=True, loader="_loadRegisteredData")
 
     matrixRevisionID = Unicode(default_value=None, allow_none=True, help="Identity of the published artifact from which this object was restored")
     provenance = Dict(default_value={}, help="Recorded construction inputs, parameters, code, and environment")
@@ -93,6 +94,13 @@ class pglDataMatrix(pglActionable):
             raise TypeError("data must be an xarray.DataArray, xarray.Dataset, or None.")
 
         return value
+
+    # ========================================================================
+    def _loadRegisteredData(self, openMatrix):
+        """Transfer the xarray reader and its close callback to this matrix."""
+        matrix = openMatrix()
+        self._payloadReference = matrix._payloadReference
+        return matrix.requireData()
 
     def requireData(self):
         """Return scientific contents without computing them."""
@@ -171,6 +179,9 @@ class pglDataMatrix(pglActionable):
 
     def __repr__(self):
         """Return a compact description without rendering xarray values."""
+        if self.lazyIsPending("data"):
+            return f"{type(self).__name__}(name={self.name!r}, revision={self.matrixRevisionID}, data deferred)"
+
         if self.data is None:
             return f"{type(self).__name__}(name={self.name!r}, empty)"
 
@@ -185,7 +196,9 @@ class pglDataMatrix(pglActionable):
 
         A closed matrix should no longer be used for deferred reads.
         """
-        if self.data is not None:
+        if self.lazyIsPending("data"):
+            self.data = None
+        elif self.data is not None:
             self.data.close()
 
     def __enter__(self):

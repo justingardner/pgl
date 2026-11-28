@@ -30,6 +30,37 @@ class pglActionsMRI(pglActionCollection):
     """
 
     ################################################################
+    # Run a staged mrTools script through the configured MATLAB installation
+    ################################################################
+    @staticmethod
+    def _runMLRBatch(staging, matlab, scriptName, code, marker):
+        import json
+        from pathlib import Path
+
+        directories = []
+        for directory in (matlab.mglDirectory, matlab.mrToolsDirectory):
+            if not directory: continue
+            path = Path(directory).expanduser().resolve()
+            if not path.is_dir():
+                raise ValueError(f"MATLAB toolbox directory is missing: {path}. Update the MATLAB tool settings.")
+            directories.append(str(path))
+        (staging / "toolboxes.json").write_text(json.dumps(directories), encoding="utf-8")
+        # User-supplied values travel as data. Callers provide fixed scripts and names.
+        setup = """
+toolboxes = jsondecode(fileread('toolboxes.json'));
+for toolbox = 1:numel(toolboxes)
+    addpath(genpath(toolboxes{toolbox}));
+end
+"""
+        (staging / scriptName).write_text(setup + code, encoding="utf-8")
+        result = matlab._runCommand(
+            arguments=["-batch", f"run('{scriptName}')"], cwd=staging, timeout=300, streamOutput=True,
+        )
+        with result.stdoutPath.open("rb") as log:
+            if not any(line.strip() == marker.encode("ascii") for line in log):
+                raise RuntimeError("MATLAB exited before verifying the mrTools output. Review the MATLAB logs.")
+
+    ################################################################
     # Export a new mrTools session
     ################################################################
     class exportToMLR(pglAction):
@@ -215,22 +246,7 @@ class pglActionsMRI(pglActionCollection):
         ################################################################
         @staticmethod
         def _initialize(staging, matlab):
-            import json
-            from pathlib import Path
-
-            directories = []
-            for directory in (matlab.mglDirectory, matlab.mrToolsDirectory):
-                if not directory: continue
-                path = Path(directory).expanduser().resolve()
-                if not path.is_dir(): raise ValueError(f"MATLAB toolbox directory is missing: {path}. Update the MATLAB tool settings.")
-                directories.append(str(path))
-            (staging / "toolboxes.json").write_text(json.dumps(directories), encoding="utf-8")
-            # Values travel as JSON. The batch expression and script are fixed.
-            (staging / "initializeMrTools.m").write_text("""
-toolboxes = jsondecode(fileread('toolboxes.json'));
-for toolbox = 1:numel(toolboxes)
-    addpath(genpath(toolboxes{toolbox}));
-end
+            pglActionsMRI._runMLRBatch(staging, matlab, "initializeMrTools.m", """
 assert(~isempty(which('mrInit')), 'mrInit is unavailable. Configure the mrTools directory in PGL.');
 cd('session');
 manifest = jsondecode(fileread(fullfile('Etc', 'pglExport.json')));
@@ -277,16 +293,7 @@ for anatomyIndex = 1:numel(manifest.anatomies)
     assert(~isempty(anatomy) && ~isempty(header), 'mrTools could not load the exported anatomy %s.', filename);
 end
 fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
-""", encoding="utf-8")
-            result = matlab._runCommand(
-                arguments=["-batch", "run('initializeMrTools.m')"],
-                cwd=staging,
-                timeout=300,
-                streamOutput=True,
-            )
-            with result.stdoutPath.open("rb") as log:
-                if not any(line.strip() == b"PGL_MRTOOLS_EXPORT_VERIFIED" for line in log):
-                    raise RuntimeError("MATLAB exited before verifying the mrTools session. Review the MATLAB output.")
+""", "PGL_MRTOOLS_EXPORT_VERIFIED")
 
         ################################################################
         # Publish the verified session without replacing an existing target
@@ -382,6 +389,280 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 return
 
             pglMessages.message(f"Exported mrTools session to {destination}")
+            return session
+
+    ################################################################
+    # Export a GLMsingle analysis with an R2 overlay and voxel interrogator
+    ################################################################
+    class exportGLMsingleToMLR(pglAction):
+        """Add a committed GLMsingle fit to an existing PGL-exported mrTools session."""
+
+        product = Instance(pglProductSelector, default_value=None, allow_none=True, help="GLMsingle product selector. None uses the latest committed fit.")
+        sessionDirectory = Unicode(default_value=None, allow_none=True, isPath=True, help="mrTools session directory. None uses the latest successful MRI export.")
+        model = Enum(["B", "C", "D"], default_value=None, allow_none=True, help="GLMsingle model. None uses the highest retained trial-beta model.")
+        analysisName = Unicode("GLMsingle", help="Name for the new analysis in mrLoadRet.")
+
+        ################################################################
+        # Resolve the committed fit and its retained matrix payloads
+        ################################################################
+        def _fit(self, session):
+            import json
+
+            from .pglPipeline import pglActionStatus
+
+            selector = self.product
+            if selector is None:
+                identifier = next((
+                    record["productID"] for entry in reversed(session.actionHistory)
+                    if entry.actionStatus == pglActionStatus.SUCCESS
+                    for record in reversed(entry.actionProducts)
+                    if record.get("kind") == "GLMsingleAnalysis" and record.get("recordStatus") == "committed"
+                ), None)
+                if identifier is None: raise ValueError("Run GLMsingle before exporting its overlay.")
+                selector = pglProductSelector(productID=identifier, kind="GLMsingleAnalysis")
+            product = selector.resolve(session)
+            if product is None or product.kind != "GLMsingleAnalysis":
+                raise ValueError("Select a committed GLMsingleAnalysis product.")
+            path = product.getFile("analysis.json")
+            if path is None: raise ValueError("The GLMsingle analysis manifest is unavailable.")
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            if manifest.get("operation") != "GLMsingleAnalysis" or manifest.get("productID") != product.productID or manifest.get("voxelOrder") != "C":
+                raise ValueError("The GLMsingle manifest has an incompatible fit identity or voxel order.")
+
+            declarations = {record["role"]: record for record in product.metadata["matrices"]}
+            fields = {"betasmd": ("voxel", "trial"), "R2": ("voxel",), "HRFindex": ("voxel",)}
+            model = self.model or next((
+                choice for choice in ("D", "C", "B") if all(f"type{choice.lower()}.{field}" in declarations for field in fields)
+            ), None)
+            if model is None: raise ValueError("This fit has no retained Type B, C, or D trial-beta model.")
+
+            arrays = {}
+            for field, dimensions in fields.items():
+                role = f"type{model.lower()}.{field}"
+                declared = declarations.get(role)
+                matrix = None if declared is None else session.mri.dataMatrices.get(declared["matrixName"])
+                if matrix is None:
+                    raise ValueError(f"GLMsingle output {role} is unavailable. Select a retained model or reload its checkpoint.")
+                data = matrix.requireData()
+                if (
+                    matrix.uuid != declared["matrixUUID"] or matrix.provenance.get("productID") != product.productID
+                    or matrix.provenance.get("outputRole") != role or data.dims != dimensions
+                    or list(data.shape) != declared["shape"] or data.dtype.kind not in "iuf"
+                ):
+                    raise ValueError(f"GLMsingle matrix {role} disagrees with the committed fit.")
+                arrays[field] = data.data
+            return manifest, model, arrays
+
+        ################################################################
+        # Match fit runs to the exported scans and confirm a common voxel grid
+        ################################################################
+        @staticmethod
+        def _matchScans(directory, fit, exported):
+            import nibabel as nib
+            import numpy as np
+
+            group = exported.get("group")
+            if exported.get("schemaVersion") not in (1, 2) or group not in ("Raw", "motionComp"):
+                raise ValueError("Use a session created by exportToMLR.")
+            scans = exported["scans"]
+            if [record["scanNumber"] for record in scans] != list(range(1, len(scans) + 1)):
+                raise ValueError("The mrTools export has an invalid scan order.")
+            byUUID = {record["scanUUID"]: record for record in scans}
+            if len(byUUID) != len(scans): raise ValueError("The mrTools export has duplicate scan identities.")
+            unitsToMM = {"mm": 1.0, "m": 1000.0, "um": 0.001}
+            matched = []
+            reference = None
+            for run in fit["runs"]:
+                record = byUUID.get(run["scanUUID"])
+                if record is None:
+                    raise ValueError(f"Fit scan {run['scanIndex']} is missing from the mrTools export.")
+                if record["stageID"] != run["input"]["sourceStageID"] or record["volumeIndices"] != run["volumeIndices"]:
+                    raise ValueError(f"Fit scan {run['scanIndex']} uses a different image stage or volume order. Export the MRI stages used by GLMsingle.")
+                filename = record["filename"]
+                if not isinstance(filename, str) or "/" in filename or "\\" in filename or not filename.endswith((".nii", ".nii.gz")):
+                    raise ValueError("The mrTools export has an invalid time-series filename.")
+                image, tr = pglActionsMRI.exportToMLR._readNifti(directory / group / "TSeries" / filename, 4)
+                shape = tuple(run["spatialShape"])
+                units = unitsToMM.get(run["spatialUnits"])
+                imageUnits = unitsToMM.get(image.header.get_xyzt_units()[0])
+                if units is None or imageUnits is None:
+                    raise ValueError(f"Fit scan {run['scanIndex']} has unrecognized spatial units.")
+                affine = np.asarray(run["affine"], dtype=float)[:3] * units
+                if (
+                    image.shape != (*shape, run["nVolumes"]) or not np.isclose(tr, run["trSeconds"], atol=1e-6, rtol=0)
+                    or not np.allclose(image.affine[:3] * imageUnits, affine, atol=1e-3, rtol=0)
+                ):
+                    raise ValueError(f"Fit scan {run['scanIndex']} and its exported NIfTI have different geometry or timing.")
+                if reference is None: reference = (shape, affine)
+                if shape != reference[0] or not np.allclose(affine, reference[1], atol=1e-3, rtol=0):
+                    raise ValueError("The fitted runs do not share a common voxel grid. Align the runs and refit before exporting.")
+                matched.append({"scanNumber": record["scanNumber"], "filename": filename})
+            if not matched or len({record["scanNumber"] for record in matched}) != len(matched):
+                raise ValueError("The GLMsingle fit has missing or duplicate scan identities.")
+            return group, matched, reference[0]
+
+        ################################################################
+        # Write the voxel-readable beta sidecar and R2/HRF data for MATLAB
+        ################################################################
+        def _writeFit(self, staging, fit, arrays, shape):
+            import h5py
+            import numpy as np
+            from scipy.io import savemat
+
+            nVoxels, nTrials = fit["nVoxels"], fit["nTrials"]
+            if (
+                nVoxels != np.prod(shape) or nTrials < 1 or arrays["betasmd"].shape != (nVoxels, nTrials)
+                or arrays["R2"].shape != (nVoxels,) or arrays["HRFindex"].shape != (nVoxels,)
+            ):
+                raise ValueError("The GLMsingle arrays disagree with the saved voxel and trial counts.")
+            conditions = fit["conditions"]
+            trials = fit["trials"]
+            if [row["conditionIndex"] for row in conditions] != list(range(len(conditions))) or [row["betaIndex"] for row in trials] != list(range(nTrials)):
+                raise ValueError("The GLMsingle condition or beta ordering is invalid.")
+            conditionIndices = [row["conditionIndex"] for row in trials]
+            if not conditions or any(type(index) is not int or not 0 <= index < len(conditions) for index in conditionIndices):
+                raise ValueError("A GLMsingle trial refers to an unknown condition.")
+
+            settings = fit["savedLibraryParams"]
+            library = np.asarray(settings["hrflibrary"], dtype=float)
+            if library.ndim != 2 or not library.size or not np.isfinite(library).all() or fit["hrfIndexBase"] != 0:
+                raise ValueError("The fitted HRF library or its index convention is invalid.")
+            indices = np.asarray(arrays["HRFindex"], dtype=float)
+            # GLMsingle's single-HRF branch can report 1 for its sole template.
+            if library.shape[1] == 1: indices = np.where(indices == 1, 0, indices)
+            valid = np.isfinite(indices) & (indices >= 0) & (indices < library.shape[1]) & (indices == np.floor(indices))
+            hrfColumns = np.where(valid, indices + 1, 0).astype(np.uint32)
+            tr = float(fit["tr"])
+            if not np.isfinite(tr) or tr <= 0: raise ValueError("The GLMsingle fit has no valid HRF sampling interval.")
+
+            betas = arrays["betasmd"]
+            with h5py.File(staging / f"{self.analysisName}_betas.h5", "x") as output:
+                target = output.create_dataset(
+                    "betas", shape=betas.shape, dtype=betas.dtype,
+                    chunks=(min(nVoxels, 64), min(nTrials, 256)), compression="gzip",
+                )
+                blockSize = max(1, min(nVoxels, (16 * 1024**2) // (nTrials * betas.dtype.itemsize)))
+                for start in range(0, nVoxels, blockSize):
+                    stop = min(start + blockSize, nVoxels)
+                    target[start:stop] = np.asarray(betas[start:stop])
+
+            savemat(staging / "fit.mat", {
+                "r2": np.asarray(arrays["R2"]).reshape(shape, order="C"),
+                "hrfColumns": hrfColumns,
+                "hrfLibrary": library,
+                "hrfTimes": np.arange(library.shape[0]) * tr,
+                "conditionIndices": np.asarray(conditionIndices) + 1,
+            }, do_compression=True)
+            return [str(row["name"]) for row in conditions], "Beta (% BOLD)" if settings.get("wantpercentbold") else "Beta"
+
+        ################################################################
+        # Build and reload one native mrTools analysis in a staging session
+        ################################################################
+        @staticmethod
+        def _initialize(staging, matlab):
+            pglActionsMRI._runMLRBatch(staging, matlab, "initializeGLMsingle.m", """
+assert(~isempty(which('glmSinglePlot')), 'glmSinglePlot is unavailable. Use the mrTools checkout containing the GLMsingle interrogator.');
+config = jsondecode(fileread('analysis.json'));
+assert(isvarname(config.name), 'Use an analysis name that is a valid MATLAB variable.');
+fit = load('fit.mat');
+cd('session');
+view = newView('Volume');
+assert(~isempty(view), 'mrTools could not open the staged session.');
+group = viewGet(view, 'groupNum', config.group);
+assert(~isempty(group), 'The exported mrTools group is unavailable.');
+view = viewSet(view, 'currentGroup', group);
+
+overlay.name = 'R2';
+overlay.groupName = config.group;
+overlay.interrogator = 'glmSinglePlot';
+overlay.range = [0 100];
+overlay.data = cell(1, viewGet(view, 'nScans'));
+for i = 1:numel(config.scans)
+    scan = config.scans(i).scanNumber;
+    assert(strcmp(viewGet(view, 'tseriesFile', scan), config.scans(i).filename), 'The mrTools scan order changed.');
+    overlay.data{scan} = fit.r2;
+end
+overlay.params.scanList = [config.scans.scanNumber];
+overlay.params.tseriesFile = {config.scans.filename};
+
+analysis.name = config.name;
+analysis.groupName = config.group;
+analysis.type = 'pglGLMsingle';
+analysis.overlays = overlay;
+analysis.curOverlay = 1;
+analysis.params.pglGLMsingle = config;
+analysis.params.pglGLMsingle.hrfColumns = fit.hrfColumns;
+analysis.params.pglGLMsingle.hrfLibrary = fit.hrfLibrary;
+analysis.params.pglGLMsingle.hrfTimes = fit.hrfTimes;
+analysis.params.pglGLMsingle.conditionIndices = fit.conditionIndices;
+view = viewSet(view, 'newAnalysis', analysis);
+saveAnalysis(view, config.name, 0);
+
+folder = viewGet(view, 'analysisDir');
+filename = [config.name '.mat'];
+assert(isfile(fullfile(folder, filename)), 'The GLMsingle analysis was not saved.');
+view = viewSet(view, 'deleteAnalysis', viewGet(view, 'currentAnalysis'));
+view = loadAnalysis(view, filename, folder);
+saved = viewGet(view, 'analysis');
+assert(numel(saved.overlays) == 1 && strcmp(saved.overlays.interrogator, 'glmSinglePlot'), 'The GLMsingle overlay failed to reload.');
+assert(isequaln(saved.overlays.data{config.scans(1).scanNumber}, fit.r2), 'The saved GLMsingle R2 data changed.');
+fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
+""", "PGL_GLM_OVERLAY_VERIFIED")
+
+        ################################################################
+        # Export the overlay and plot data beside one another without overwrite
+        ################################################################
+        def _run(self, session):
+            import json
+            import os
+            import re
+            import shutil
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+
+            from .pglExternalTools import pglMATLAB
+
+            try:
+                if session.mri is None: raise ValueError("Attach the MRI data and GLMsingle fit before exporting.")
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", self.analysisName):
+                    raise ValueError("Use an analysisName that starts with a letter and contains up to 63 letters, numbers, or underscores.")
+                directory = session.mri._resolveMLRDirectory(self.sessionDirectory)
+                with (directory / "Etc" / "pglExport.json").open(encoding="utf-8") as source:
+                    exported = json.load(source)
+                fit, model, arrays = self._fit(session)
+                group, matched, shape = self._matchScans(directory, fit, exported)
+                analysisDirectory = directory / group / "pglGLMsingle"
+                analysisPath = analysisDirectory / f"{self.analysisName}.mat"
+                sidecarPath = analysisDirectory / f"{self.analysisName}_betas.h5"
+                if any(os.path.lexists(path) for path in (analysisPath, sidecarPath)):
+                    raise FileExistsError(f"Analysis {self.analysisName} already exists. Choose a new analysisName.")
+                matlab = pglMATLAB()
+                with TemporaryDirectory(prefix=".pgl-glmsingle-", dir=directory) as temporary:
+                    staging = Path(temporary)
+                    stagedSession = staging / "session"
+                    (stagedSession / group).mkdir(parents=True)
+                    shutil.copyfile(directory / "mrSession.mat", stagedSession / "mrSession.mat")
+                    labels, betaLabel = self._writeFit(staging, fit, arrays, shape)
+                    (staging / "analysis.json").write_text(json.dumps({
+                        "name": self.analysisName, "group": group, "scans": matched, "shape": shape,
+                        "productID": fit["productID"], "model": model, "conditionLabels": labels,
+                        "betaLabel": betaLabel, "betaFile": sidecarPath.name, "nTrials": fit["nTrials"],
+                    }, ensure_ascii=True), encoding="utf-8")
+                    self._initialize(staging, matlab)
+
+                    # Publish the sidecar first. The analysis file marks a complete export.
+                    analysisDirectory.mkdir(exist_ok=True)
+                    os.link(staging / sidecarPath.name, sidecarPath)
+                    try:
+                        os.link(stagedSession / group / "pglGLMsingle" / analysisPath.name, analysisPath)
+                    except BaseException:
+                        sidecarPath.unlink()
+                        raise
+            except (ValueError, KeyError, OSError, RuntimeError) as error:
+                self.setError(errorString=f"Could not export the GLMsingle overlay. {error}")
+                return
+
+            pglMessages.message(f"Exported Type {model} GLMsingle R² and voxel plots to {analysisPath}")
             return session
 
     ################################################################
@@ -1068,7 +1349,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
 
         if kind == "acquisition":
             original = scan.sourceMetadata.get("nifti")
-            if original is not None and original != snapshot:
+            if original is not None and not pglMRINiftiMetadata._originalSnapshotsMatch(original, snapshot):
                 raise ValueError("Acquisition header differs from its preserved original snapshot.")
             volumeIndices = list(range(volumeCount))
 
@@ -1206,31 +1487,20 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
 
         statusOutput("Motion preflight: validating motion-product metadata.", flush=True)
         motionByScan = pglMRITransforms.validateMotionProduct(productRecord)
-        if productRecord["metadata"]["schemaVersion"] != 2:
-            raise ValueError("Application requires interpreted version-2 motion.")
+        if productRecord["metadata"]["schemaVersion"] < 2:
+            raise ValueError("Application requires interpreted motion.")
 
         compositePlan = None
         alignmentByScan = {}
         compositeByScan = {}
 
         if runAlignmentRecord is not None:
-            statusOutput("Motion preflight: validating and composing between-run alignment.", flush=True)
-
-            # Preserve exact product, source-stage, reference, and coordinate
-            # associations before generating any corrected data.
-            compositePlan = pglMRITransforms.composeRunMotion(
-                productRecord,
-                runAlignmentRecord,
-            )
+            alignment = pglMRITransforms.validateRunAlignmentProduct(runAlignmentRecord)
             alignmentByScan = {
                 record["scanUUID"]: record
-                for record in runAlignmentRecord["metadata"]["scans"]
+                for record in alignment["scans"]
             }
-            compositeByScan = {
-                record["scanUUID"]: record
-                for record in compositePlan["scans"]
-            }
-            selectedUUIDs = list(compositeByScan)
+            selectedUUIDs = list(alignmentByScan)
         else:
             selectedUUIDs = list(motionByScan)
 
@@ -1306,6 +1576,28 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             verifiedArtifacts.append((path, expected))
             return values
 
+        withinRunRows = {}
+        alignmentRows = {}
+
+        def readWithinRunMatrices(motion):
+            role = motion["matricesRole"]
+            if role not in withinRunRows:
+                withinRunRows[role] = readArtifact(productRecord, role, (len(motion["volumeIndices"]), 12))
+            return withinRunRows[role]
+
+        def readAlignmentMatrices(entry):
+            role = entry["matricesRole"]
+            if role not in alignmentRows:
+                alignmentRows[role] = readArtifact(runAlignmentRecord, role, (1, 12))
+            return alignmentRows[role]
+
+        if runAlignmentRecord is not None:
+            statusOutput("Motion preflight: composing between-run and within-run sampling maps.", flush=True)
+            compositePlan = pglMRITransforms.composeRunMotion(
+                productRecord, runAlignmentRecord, readMatrices=readWithinRunMatrices, readAlignmentMatrices=readAlignmentMatrices,
+            )
+            compositeByScan = {record["scanUUID"]: record for record in compositePlan["scans"]}
+
         def requireSourceBytesUnchanged(label):
             """Check actual acquisition and transform bytes around computation."""
             statusOutput(label, flush=True)
@@ -1347,19 +1639,10 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 source = progressCall(_progress, 0.04 + 0.16 * scanPosition / len(selectedUUIDs), 0.04 + 0.16 * (scanPosition + 1) / len(selectedUUIDs), f"Preflight scan {scanIndex} — retrieving and verifying acquisition", pglActionsMRI._resolveImageSource, session, {"schemaVersion": 1, "kind": "acquisition", "scanUUID": scanUUID}, expectedMotionSource=motion, cacheDirectory=cacheDirectory)
                 count = source["volumeCount"]
 
-                matrices = readArtifact(
-                    productRecord, motion["matricesRole"], (count, 12),
-                )
+                matrices = readWithinRunMatrices(motion)
                 readArtifact(
                     productRecord, motion["motionParametersRole"], (count, 6),
                 )
-
-                nativeRows = np.array([
-                    np.asarray(transform["matrix"])[:3].reshape(-1)
-                    for transform in motion["interpretation"]["nativeTransforms"]
-                ])
-                if not np.allclose(matrices, nativeRows, rtol=0, atol=1e-10):
-                    raise ValueError("Native motion matrices disagree with their interpreted records.")
 
                 statusOutput("  Checking acquisition geometry and sampling transforms.", flush=True)
                 image = nib.load(str(source["localPath"]), mmap=True)
@@ -1380,23 +1663,20 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     raise ValueError("Motion interpretation does not describe the acquisition grid.")
 
                 if compositePlan is None:
-                    transforms = motion["interpretation"]["voxelTransforms"]
+                    transforms = pglMRITransforms._resolveMotionInterpretation(productRecord, motion, matrices)["voxelTransforms"]
                     alignment = None
                 else:
+                    if productRecord["metadata"]["schemaVersion"] == 2:
+                        pglMRITransforms._resolveMotionInterpretation(productRecord, motion, matrices)
                     alignment = alignmentByScan[scanUUID]
 
                     if not alignment["isReference"]:
-                        rows = readArtifact(
-                            runAlignmentRecord, alignment["matricesRole"], (1, 12),
-                        )
+                        rows = readAlignmentMatrices(alignment)
                         readArtifact(
                             runAlignmentRecord, alignment["motionParametersRole"], (1, 6),
                         )
-                        native = np.asarray(
-                            alignment["interpretation"]["nativeTransform"]["matrix"]
-                        )
-                        if not np.allclose(rows.reshape(3, 4), native[:3], rtol=0, atol=1e-10):
-                            raise ValueError("Native alignment matrix disagrees with its interpreted record.")
+                        if runAlignmentRecord["metadata"]["schemaVersion"] == 1:
+                            pglMRITransforms._resolveRunAlignmentTransform(alignment, rows)
 
                     transforms = [
                         item["transform"]
@@ -1588,18 +1868,13 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 ),
                 "appliedMotionProductID": productRecord["productID"],
                 "appliedProducerActionID": productRecord["producerActionID"],
-                "appliedTransformIDs": [
-                    transform["transformID"]
-                    for job in jobs
-                    for transform in job["transforms"]
-                ],
                 "appliedScanUUIDs": list(selectedUUIDs),
                 "sources": [
                     {
                         "scanUUID": job["source"]["scanUUID"],
                         "sourceStageID": job["source"]["sourceStageID"],
                         "sourceIdentity": deepcopy(job["source"]["sourceIdentity"]),
-                        "volumeIndices": list(job["source"]["volumeIndices"]),
+                        "volumeCount": job["source"]["volumeCount"],
                     }
                     for job in jobs
                 ],
@@ -1627,7 +1902,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 metadata.update({
                     "appliedRunAlignmentProductID": runAlignmentRecord["productID"],
                     "appliedRunAlignmentProducerActionID": runAlignmentRecord["producerActionID"],
-                    "compositePlan": compositePlan,
+                    "composition": {"kind": compositePlan["kind"], "schemaVersion": compositePlan["schemaVersion"], "gridToleranceMM": compositePlan["gridToleranceMM"]},
                 })
 
             progressCall(_progress, 0.35, 0.40, "Verifying source bytes before correction", requireSourceBytesUnchanged, "\nVerifying original source and transform bytes before correction.")
@@ -1926,16 +2201,24 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 tr = None if secondsPerUnit is None else float(image.header.get_zooms()[3] * secondsPerUnit)
                 if tr is not None and (not math.isfinite(tr) or tr <= 0): tr = None
 
-                generated.append((source, referenceIndex, result, details, tr))
+                interpretation = details["interpretation"]
+                pglMRITransforms.motionSummary(
+                    interpretation["voxelTransforms"],
+                    volumeIndices=source["volumeIndices"],
+                    referenceVolumeIndex=referenceIndex,
+                    trSeconds=tr,
+                )
+                geometry = {key: interpretation[key] for key in ("adapter", "afniVersion", "afniAttributes", "voxelFrame")}
+                generated.append((source, referenceIndex, details["outputs"], geometry, tr))
                 invocationIDs.append(result.invocationID)
 
             files = {}
             records = []
 
-            for source, referenceIndex, result, details, tr in generated:
+            for source, referenceIndex, outputs, geometry, tr in generated:
                 roles = {}
                 for outputRole in ("matrices", "motionParameters"):
-                    output = result.outputs[outputRole]
+                    output = outputs[outputRole]
                     label = "transforms" if outputRole == "matrices" else "motionParameters"
                     role = f"scan{source['scanIndex']:02d}_{label}"
 
@@ -1967,16 +2250,16 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     "scanUUID": source["scanUUID"],
                     "sourceStageID": source["sourceStageID"],
                     "sourceIdentity": source["sourceIdentity"],
-                    "volumeIndices": source["volumeIndices"],
+                    "volumeCount": source["volumeCount"],
                     "referenceVolumeIndex": referenceIndex,
                     "matricesRole": roles["matrices"],
                     "motionParametersRole": roles["motionParameters"],
-                    "interpretation": details["interpretation"],
+                    "interpretation": geometry,
                     "timing": {"trSeconds": tr, "volumeTimesSeconds": None},
                 })
 
             metadata = {
-                "schemaVersion": 2,
+                "schemaVersion": 3,
                 "operation": "withinRunMotion",
                 "backend": "AFNI",
                 "matrixConvention": {
@@ -2204,8 +2487,8 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             raise ValueError("The prepared within-run motion product is unavailable.")
 
         motionRecord = motionProduct.record
-        if motionRecord["metadata"]["schemaVersion"] != 2:
-            raise ValueError("Run alignment requires interpreted version-2 within-run motion.")
+        if motionRecord["metadata"]["schemaVersion"] < 2:
+            raise ValueError("Run alignment requires interpreted within-run motion.")
 
         motionByScan = pglMRITransforms.validateMotionProduct(motionRecord)
         requirements = {
@@ -2403,7 +2686,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     "scanUUID": source["scanUUID"],
                     "sourceStageID": source["sourceStageID"],
                     "sourceIdentity": deepcopy(source["sourceIdentity"]),
-                    "volumeIndices": list(source["volumeIndices"]),
+                    "volumeCount": source["volumeCount"],
                     "referenceVolumeIndex": requirement["referenceVolumeIndex"],
                     "referenceRow": requirement["referenceRow"],
                     "commonReferenceScanIndex": referenceIndex,
@@ -2420,18 +2703,17 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
 
         # No display-time discovery of invalid transformations: check all
         # group summaries before any product is registered.
-        summaries = []
         for group in plan["alignmentGroups"]:
             entries = [
                 item for item in generated
                 if item["groupIndex"] == group["groupIndex"]
             ]
-            summaries.append(pglMRITransforms.runAlignmentSummary(
+            pglMRITransforms.runAlignmentSummary(
                 [item["voxelTransform"] for item in entries],
                 scanIndices=[item["scanIndex"] for item in entries],
                 referenceScanIndex=group["referenceScanIndex"],
                 scanNames=[scans[item["scanIndex"]].name for item in entries],
-            ))
+            )
 
         # Verify all sources again, including reference-only single-run groups.
         for source in sources.values():
@@ -2444,10 +2726,17 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
         for item in generated:
             output = item["_toolResult"]
             record = {key: deepcopy(value) for key, value in item.items() if key != "_toolResult"}
+            del record["voxelTransform"]["matrix"]
             record["matricesRole"] = None
             record["motionParametersRole"] = None
 
             if output is not None:
+                interpretation = record["interpretation"]
+                record["interpretation"] = {key: interpretation[key] for key in (
+                    "kind", "adapter", "inputStageID", "referenceStageID", "inputVolume",
+                    "referenceVolume", "nativeTransform",
+                )}
+                del record["interpretation"]["nativeTransform"]["matrix"]
                 for toolRole, recordField in (
                     ("matrices", "matricesRole"),
                     ("motionParameters", "motionParametersRole"),
@@ -2489,14 +2778,20 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             files=files,
             inputProductIDs=[motionProduct.productID],
             metadata={
-                "schemaVersion": 1,
+                "schemaVersion": 2,
                 "operation": "runReferenceAlignment",
                 "backend": "AFNI",
                 "withinRunMotionProductID": motionProduct.productID,
                 "withinRunMotionProducerActionID": motionProduct.producerActionID,
-                "plan": plan,
+                "plan": {
+                    "requiresExplicitOutputGrid": plan["requiresExplicitOutputGrid"],
+                    "withinRunMotion": {key: plan["withinRunMotion"][key] for key in ("productID", "producerActionID")},
+                    "alignmentGroups": [
+                        {key: group[key] for key in ("groupIndex", "scanIndices", "referenceScanIndex", "referenceScanUUID")}
+                        for group in plan["alignmentGroups"]
+                    ],
+                },
                 "scans": scanRecords,
-                "summaries": summaries,
                 "application": "notPerformedByEstimation",
                 "description": (
                     "One fixed alignment per run, estimated using the reference "

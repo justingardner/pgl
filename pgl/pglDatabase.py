@@ -711,9 +711,9 @@ class pglDatabase:
         Supports legacy raw/derived contracts, derived v2 matrix products,
         derived v3 file attachments, and derived MRI v1/v2 checkpoints.
 
-        Scientific fields remain deferred where supported. Derived files
-        are restored as unopened references; their bytes are downloaded only
-        when requested through getDerivedFile().
+        Behavioral files and registered matrix payloads remain deferred.
+        Scan/run endpoints are checked when matches are resolved. Derived
+        files are downloaded when requested through getDerivedFile().
 
         Registered server-local roots resolve through the selected caller's
         local or SSH access context. Returned readers retain payload access,
@@ -731,8 +731,7 @@ class pglDatabase:
         Requires current migration history and a persistent schema identity.
         Does not apply migrations, publish, or modify database records.
 
-        The final printed overview resolves behavioral settings/data for
-        labels and acquisition timestamps through session.info().
+        Call session.print() for the detailed acquisition overview.
         """
         from .pglPostgres import pglPostgres
 
@@ -887,8 +886,8 @@ class pglDatabase:
             session._checkpointBinding = pendingBinding
             session._checkpointPostgres = pendingPostgres
 
-            # Keep overview failures inside the cleanup boundary too.
-            session.print(headerOnly=True)
+            scanCount = len(session.mri.scans) if session.mri is not None else 0
+            pglMessages.message(f"Loaded session {sessionID} with {len(session.runs or [])} behavioral run(s) and {scanCount} MRI scan(s).")
 
         except psycopg.Error as error:
             closeFailedLoad()
@@ -6234,11 +6233,11 @@ class pglDatabase:
         Supports raw session v1/v2, derived behavior/session v1/v2/v3,
         and derived MRI v1.
         Checks manifest integrity and encoding, exact file/product links,
-        registered availability, and matrix descriptors.
+        registered availability, and catalog matrix descriptors.
 
         Owns one access context for manifest and checkpoint-file reads.
         Successful reconstruction transfers it to the session filesystem.
-        Matrices retain their independently owned access contexts.
+        Matrices open independent access contexts on first data access.
 
         Derived-file payloads are not downloaded here. Their references borrow
         the checkpoint filesystem and retain the supplied cacheDirectory.
@@ -6440,7 +6439,7 @@ class pglDatabase:
                 }
 
             # Empty v1 expectations still reject unexpected product links.
-            # Each returned matrix owns a separate deferred-access context.
+            # Each matrix creates its own storage context when first accessed.
             matrices = cls._loadSessionProducts(
                 connection, postgres, sessionID,
                 manifest.get("products", []),
@@ -6495,8 +6494,7 @@ class pglDatabase:
         MRI acquisition payloads remain deferred.
 
         Correspondence is restored explicitly, without replaying actions.
-        Its matched endpoints are validated after restoring the collections.
-        This may read behavioral data.json files, but not tasks or MRI voxels.
+        Its matched endpoints are validated when matches are resolved.
 
         Ownership of accessContext transfers only after reconstruction succeeds.
         On failure, the caller retains ownership of its access context.
@@ -6505,7 +6503,7 @@ class pglDatabase:
         """
         from copy import deepcopy
 
-        from .pglMRI import pglMRI, pglMRIBundle
+        from .pglMRI import pglMRIBundle
         from .pglSession import pglSession, pglMNE
 
         if directLocalPolicy not in ("materialize", "immutable"):
@@ -6542,7 +6540,7 @@ class pglDatabase:
 
             # Verify inner descriptors against the hashed outer inventory.
             if hasMNE: cls._verifyMNEInventory(manifest, filesystem)
-            if hasMRI: cls._verifyMRIInventory(manifest, filesystem)
+            mriDescriptor = cls._verifyMRIInventory(manifest, filesystem) if hasMRI else None
 
             session = pglSession(
                 filesystem=filesystem,
@@ -6564,22 +6562,7 @@ class pglDatabase:
                 )
 
             if hasMRI:
-                if origin == "derived":
-                    mri = pglMRIBundle.loadDerived(
-                        manifest["mri"]["path"],
-                        filesystem=filesystem,
-                        cacheDirectory=cacheDirectory,
-                    )
-                else:
-                    mri = pglMRI.loadAcquisitionBundle(
-                        manifest["mri"]["path"],
-                        filesystem=filesystem,
-                        cacheDirectory=cacheDirectory,
-                    )
-
-                if mri is None:
-                    raise ValueError("MRI bundle restoration was refused.")
-                session.mri = mri
+                session.mri = pglMRIBundle._restoreScans(filesystem, manifest["mri"]["path"], mriDescriptor, cacheDirectory)
 
             # Restore product payload references without materializing files.
             # Product records themselves remain in the restored action history.
@@ -6592,12 +6575,8 @@ class pglDatabase:
                 )
 
             if correspondence is not None:
-                record = session._validateScanRunCorrespondence(correspondence)
-                resolved = session._resolveScanRunCorrespondence(record)
-
-                # Install only after all matched identities have resolved.
-                session.scanRunCorrespondence = record
-                #pglMessages.message(f"Restored {len(resolved)} scan/run matches by acquisition identity; no matching action was replayed.")
+                # Keep behavioral files pending until the caller resolves matches.
+                session.scanRunCorrespondence = correspondence
 
             # Older checkpoints leave correspondence unset.
             filesystem._ownsAccess = ownsAccess
@@ -9064,7 +9043,7 @@ class pglDatabase:
             if item["reuse"] is not None:
                 _, originalHeader = item["reuse"]
                 preservedHeader = item["sourceMetadata"].get("nifti")
-                if "nifti" in item["sourceMetadata"] and preservedHeader != originalHeader:
+                if "nifti" in item["sourceMetadata"] and not pglMRINiftiMetadata._originalSnapshotsMatch(preservedHeader, originalHeader):
                     raise ValueError("MRI original-header metadata differs from its verified source descriptor.")
 
         requireUnchanged()
@@ -9101,7 +9080,7 @@ class pglDatabase:
                 originalHeader = pglMRINiftiMetadata.readBacking(exported)
 
             sourceMetadata = deepcopy(item["sourceMetadata"])
-            if "nifti" in sourceMetadata and sourceMetadata["nifti"] != originalHeader:
+            if "nifti" in sourceMetadata and not pglMRINiftiMetadata._originalSnapshotsMatch(sourceMetadata["nifti"], originalHeader):
                 raise ValueError("MRI acquisition header conflicts with preserved source provenance.")
 
             sourceMetadata["nifti"] = deepcopy(originalHeader)
@@ -11837,20 +11816,12 @@ class pglDatabase:
         try:
             filesystem, root = access.resolve(backendID, registeredRoot)
             bundlePath = posixpath.join(root, objectKey)
-            maxBytes = 16 * 1024 * 1024
-
-            with filesystem.open(posixpath.join(bundlePath, "matrix.json"), "rb") as source:
-                descriptorBytes = source.read(maxBytes + 1)
-
-            if len(descriptorBytes) > maxBytes:
-                raise ValueError("Matrix descriptor exceeds the metadata size limit.")
-
-            storedDescriptor = json.loads(descriptorBytes)
+            storedDescriptor = pglStorage._readMatrixDescriptor(filesystem, bundlePath)
 
             if cls.encodeRawManifest(storedDescriptor) != cls.encodeRawManifest(descriptor):
                 raise ValueError("Published matrix descriptor differs from its registered metadata.")
 
-            matrix = pglStorage.loadDataMatrix(bundlePath, filesystem=filesystem)
+            matrix = pglStorage._openMatrixPayload(filesystem, bundlePath, storedDescriptor)
 
             if matrix.matrixRevisionID != revisionID:
                 raise ValueError("Loaded matrix revision differs from its registered identity.")
@@ -11905,33 +11876,21 @@ class pglDatabase:
     # ++++++++++++++++++++++++++ _loadSessionProducts ++++++++++++++++++++++++
     @classmethod
     def _loadSessionProducts(cls, connection, postgres, sessionID, records, *, storageOptionsByBackend=None):
-        """Restore exact manifest-declared session matrix attachments.
+        """Restore matrix wrappers from the catalog within the caller's SQL snapshot.
 
-        Called by _loadSessionBundle() after manifest validation.
-        Uses the caller's SQL transaction for catalog lookup and product-link
-        verification.
-
-        Each product is opened through _openRegisteredMatrix(), which resolves
-        server-local roots using the caller's local/SSH access context and
-        retains its own resources for deferred array reads.
-
-        Returns:
-            A dictionary mapping product names to working pglDataMatrix objects.
-
-        Reads catalog rows, publication descriptors, and Zarr metadata.
-        Does not extract behavior, compute scientific arrays, or publish data.
-        Returned matrices retain payload readers, not the SQL connection.
-
-        On failure, closes every matrix opened by this call.
-        On success, the caller owns the returned matrices and must close them
-        once their deferred readers are no longer needed.
+        Checks exact manifest links and reconstructs wrapper metadata. Each
+        wrapper verifies and opens its published Zarr bundle on first data
+        access, using its own storage context without retaining SQL.
         """
+        from functools import partial
+
         records = cls._validatedMatrixLinks(records)
         cls._verifySessionProducts(connection, postgres, sessionID, records)
 
         if not records:
             return {}
 
+        storageOptionsByBackend = {key: dict(options) for key, options in (storageOptionsByBackend or {}).items()}
         productsTable = sql.Identifier(postgres.databaseSchema, "session_products")
         revisionsTable = sql.Identifier(postgres.databaseSchema, "matrix_revisions")
         backendsTable = sql.Identifier(postgres.databaseSchema, "storage_backends")
@@ -11957,30 +11916,26 @@ class pglDatabase:
         catalog = {row[0]: row[1:] for row in rows}
         restored = {}
 
-        try:
-            for record in records:
-                productName = record["name"]
-                revisionID, backendID, objectKey, contractVersion, descriptor, registeredRoot, isActive = catalog[productName]
+        for record in records:
+            productName = record["name"]
+            revisionID, backendID, objectKey, contractVersion, descriptor, registeredRoot, isActive = catalog[productName]
 
-                if revisionID != record["matrixRevisionID"]:
-                    raise ValueError(f"Session product {productName!r} differs from its manifest revision.")
+            if revisionID != record["matrixRevisionID"]:
+                raise ValueError(f"Session product {productName!r} differs from its manifest revision.")
 
-                if not isActive:
-                    raise ValueError(f"Session product {productName!r} has an inactive backend.")
+            if not isActive:
+                raise ValueError(f"Session product {productName!r} has an inactive backend.")
 
-                matrix = cls._openRegisteredMatrix(postgres, revisionID=revisionID, backendID=backendID, objectKey=objectKey, contractVersion=contractVersion, descriptor=descriptor, registeredRoot=registeredRoot, storageOptionsByBackend=storageOptionsByBackend)
-                restored[productName] = matrix
+            pglStorage._validateMatrixDescriptor(descriptor)
+            matrix = pglStorage._restoreMatrixMetadata(descriptor)
+            if matrix.matrixRevisionID != revisionID:
+                raise ValueError(f"Session product {productName!r} has the wrong descriptor revision.")
 
-            return restored
+            openMatrix = partial(cls._openRegisteredMatrix, postgres, revisionID=revisionID, backendID=backendID, objectKey=objectKey, contractVersion=contractVersion, descriptor=descriptor, registeredRoot=registeredRoot, storageOptionsByBackend=storageOptionsByBackend)
+            matrix.lazyBind("data", openMatrix, replace=True)
+            restored[productName] = matrix
 
-        except BaseException:
-            for matrix in restored.values():
-                try:
-                    matrix.close()
-                except Exception:
-                    pass
-
-            raise
+        return restored
 
     # +++++++++++++++++++++ _validateSessionProductRecords ++++++++++++++++++++
     # Direct callers in this module: _loadSessionProducts, _registerSessionProducts,
@@ -12117,9 +12072,9 @@ class pglDatabase:
     
     @classmethod
     def _installOwnedSessionMatrices(cls, session, matrices, records):
-        """Install already-open matrices under their explicit manifest owners.
+        """Install matrix wrappers under their explicit manifest owners.
 
-        matrices maps canonical catalog keys to opened pglDataMatrix objects.
+        matrices maps canonical catalog keys to pglDataMatrix objects.
         records must be owner-aware records from a validated MRI-v2 manifest.
 
         Validate every destination before assigning either dictionary.
@@ -12227,7 +12182,7 @@ class pglDatabase:
         if correspondence is not None:
             document["pgl_scan_run_correspondence"] = correspondence
 
-        return json.dumps(document, sort_keys=True, indent=4).encode("utf-8")
+        return json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     ################################################################
     # Restore checkpoint history and explicit session metadata
@@ -12242,8 +12197,8 @@ class pglDatabase:
         Validated correspondence is carried temporarily on
         history._checkpointScanRunCorrespondence for session reconstruction.
 
-        Only correspondence structure is checked here. The session loader
-        must resolve its endpoints after restoring runs and MRI scans.
+        Only correspondence structure is checked here. Endpoint verification
+        is deferred until the session's matches are resolved.
         """
         from .pglPipeline import pglActionable
         from .pglSession import pglSession
@@ -15011,8 +14966,8 @@ class pglDatabase:
             if expected is None:
                 addIssue(
                     "databaseNewer",
-                    f"Database migration {record['version']} is unknown to this checkout. "
-                    "Update the client checkout to the database's migration set before proceeding.",
+                    f"Applied migration {record['version']} ({record['name']!r}) is missing from this PGL checkout. "
+                    "Use a PGL revision containing the migration files applied to this database.",
                 )
                 continue
 
@@ -15293,11 +15248,14 @@ class pglDatabase:
             )
         """).format(migrationTable))
 
+    # ========================================================================
+    # Report application connectivity and migration compatibility
+    # ========================================================================
     @classmethod
     def status(cls, postgres=None, *, settings=None, settingsName=None):
         """Print database information, connectivity, and migration status.
 
-        Prints databaseName, databasePath, and username before checking status.
+        Prints the selected profile or database and the application endpoint.
         Uses the configured application connection, including SSH transport.
 
         Does not install, initialize, start, create, migrate, or change database
@@ -15310,305 +15268,18 @@ class pglDatabase:
         Successful connection confirms PostgreSQL is reachable and accepting
         application connections. Failure does not prove the server is stopped.
 
+        Prints the migration inventories from the client checkout and database.
         Migration status verifies recorded versions, names, and checksums
         against shipped files; it does not audit every schema object or grant.
         """
         from .pglPostgres import pglPostgres
 
-        if postgres is not None and (settings is not None or settingsName is not None):
-            raise ValueError("Supply either postgres or PGL settings, not both.")
-
-        # Repair examples must target the same configuration, not silently
-        # fall back to the user's default database.
-        if postgres is not None:
-            settingsArguments = None
-            retryCall = "pglDatabase.status(postgres=postgres)"
-            migrationCall = "pglDatabase.applyMigrations(postgres=postgres)"
-            initCall = "pglDatabase.initDatabase(postgres=postgres)"
-            postgresSetup = ""
-        else:
-            if settings is not None:
-                settingsArguments = "settings=settings"
-            elif settingsName is not None:
-                settingsArguments = f"settingsName={settingsName!r}"
-            else:
-                settingsArguments = ""
-
-            retryCall = f"pglDatabase.status({settingsArguments})"
-            migrationCall = f"pglDatabase.applyMigrations({settingsArguments})"
-            initCall = f"pglDatabase.initDatabase({settingsArguments})"
-            postgresSetup = f"postgres = pglPostgres.fromSettings({settingsArguments})\n"
-
-        if postgres is None:
-            resolvedSettings = cls.getSettings(settings=settings, settingsName=settingsName)
-
-            if resolvedSettings is None:
-                pglMessages.warning(
-                    "Cannot check database: could not resolve PGL settings.\n"
-                    "Fix the selected settings profile, or supply a valid settings/settingsName argument.\n"
-                    f"Then rerun {retryCall}."
-                )
-                return
-
-            pglMessages.message(
-                f"Checking database: databaseName={resolvedSettings.name}, "
-                f"databasePath={resolvedSettings.databasePath}, username={resolvedSettings.username}"
-            )
-
-            try:
-                postgres = pglPostgres.fromSettings(settings=resolvedSettings)
-            except (TypeError, ValueError) as error:
-                pglMessages.warning(
-                    f"Invalid PostgreSQL configuration: {error}\n"
-                    "Correct the configuration at the selected databasePath, then rerun status()."
-                )
-                return
-
-            if postgres is None:
-                pglMessages.warning(
-                    "PostgreSQL configuration unavailable. Connectivity and migrations were not checked.\n"
-                    "Check databasePath and configuration-file permissions in the selected settings.\n"
-                    f"For a new locally managed installation, run {initCall} on the installation machine.\n"
-                    "For a remote database, restore access to its existing configuration; do not initialize a replacement locally."
-                )
-                return
-
-        else:
-            if not isinstance(postgres, pglPostgres):
-                raise TypeError("postgres must be a pglPostgres instance.")
-
-            pglMessages.message(
-                f"Checking database: databaseName={postgres.databaseName}, "
-                f"databasePath=(not supplied; explicit postgres), username={postgres.databaseUser}"
-            )
-
-        if not isinstance(postgres, pglPostgres):
-            raise TypeError("postgres must be a pglPostgres instance.")
-
-        try:
-            postgres._validateValues()
-        except (TypeError, ValueError) as error:
-            pglMessages.warning(
-                f"Invalid PostgreSQL configuration: {error}\n"
-                "Correct the indicated configuration value, then rerun status()."
-            )
-            return
-
-        pglMessages.message("✅ PostgreSQL configuration is valid.")
-
-        isLocalManagementTarget = (
-            not getattr(postgres, "_configurationLoadedRemotely", False)
-            and postgres.connectionTransport == "direct"
-            and postgres.connectionHost == postgres.postgresHost
-            and postgres.connectionPort == postgres.postgresPort
-        )
-
-        if isLocalManagementTarget:
-            connectionHelp = (
-                "If the locally managed server is stopped, use the same configuration:\n"
-                f"{postgresSetup}"
-                "postgres.status()  # Inspect the local server process.\n"
-                "postgres.start()   # Start it if stopped.\n"
-                f"Then rerun {retryCall}.\n"
-                "If the server is running, check the configured host/port, credentials, and database name.\n"
-                f"If this installation has not been set up, run {initCall}.\n"
-                "Local server management requires the supported macOS/Homebrew environment."
-            )
-            migrationHelp = f"Run {migrationCall}, then rerun {retryCall}."
-            initializationHelp = f"Run {initCall}, then rerun {retryCall}."
-        else:
-            connectionHelp = (
-                "Check the configured database endpoint, network access, and credentials.\n"
-                "For SSH transport, also check the SSH hostname, username, authentication, and tunnel access.\n"
-                "If PostgreSQL is stopped, run postgres.status() and postgres.start() on the installation machine "
-                "using that machine's locally managed configuration—not this remote client configuration.\n"
-                f"Then rerun {retryCall}."
-            )
-            migrationHelp = (
-                "On the installation machine, load its matching locally managed configuration as postgres, "
-                "then run pglDatabase.applyMigrations(postgres=postgres).\n"
-                f"Then rerun {retryCall} from this client."
-            )
-            initializationHelp = (
-                "On the installation machine, verify the intended installation and load its matching local "
-                "configuration as postgres, then run pglDatabase.initDatabase(postgres=postgres).\n"
-                "Do not initialize a replacement database on this client."
-            )
-
-        # Read credentials ourselves so connect() cannot delete a rejected
-        # saved password or save a newly entered one during a status check.
-        password = None
-
-        try:
-            service, databaseUser = postgres._passwordStoreIdentity(user=postgres.databaseUser)
-
-            try:
-                store = postgres._passwordStore()
-                password = store.get_password(service, databaseUser)
-            except Exception as error:
-                pglMessages.warning(f"Could not read the saved PostgreSQL password ({type(error).__name__}). Please enter it instead.", level=1)
-
-            if not password:
-                password = postgres._askPassword(f"PostgreSQL password for {databaseUser}: ")
-
-            if not password:
-                pglMessages.message(f"Database status check cancelled. To try again, run {retryCall}.")
-                return
-
-            # Explicit credentials get one attempt, without credential-store
-            # writes, deletion, or PostgreSQL authentication retries.
-            with postgres.connect(password=password, rememberPassword=False, useSavedPassword=False) as connection:
-                password = None
-
-                if connection is None:
-                    pglMessages.message(f"Database status check cancelled. To try again, run {retryCall}.")
-                    return
-
-                pglMessages.message("✅ PostgreSQL is reachable and accepting connections.")
-                pglMessages.message("✅ Application database and configured schema are accessible.")
-
-                try:
-                    migrations = cls._readMigrations()
-                except (OSError, ValueError) as error:
-                    pglMessages.warning(
-                        f"Could not read the available migrations. Migration status is unknown.\n{error}\n"
-                        "Restore the migration files shipped with this pgl version, or repair the pgl installation.\n"
-                        "Do not edit previously applied migrations or fabricate missing migration files."
-                    )
-                    return
-
-                migrationTable = sql.Identifier(postgres.databaseSchema, "schema_migrations")
-
-                # Read only: never prepare a missing schema/history table.
-                try:
-                    history = connection.execute(sql.SQL("SELECT version, name, checksum FROM {} ORDER BY version").format(migrationTable)).fetchall()
-                except psycopg.errors.UndefinedTable:
-                    pglMessages.warning(
-                        "Migration history table is missing. Schema migration status cannot be verified.\n"
-                        "First confirm that this is the intended database and schema.\n"
-                        f"For a new, uninitialized database: {initializationHelp}\n"
-                        "For an existing populated schema, investigate or restore the missing history before applying migrations; "
-                        "do not assume its existing tables are unmigrated."
-                    )
-                    return
-                except psycopg.errors.InsufficientPrivilege:
-                    pglMessages.warning(
-                        "The application user cannot read migration history. Migration status is unknown.\n"
-                        "Confirm that the configured application user is correct.\n"
-                        f"To reapply the managed application grants: {migrationHelp}"
-                    )
-                    return
-                except psycopg.OperationalError:
-                    # Connection failures get endpoint/startup guidance below.
-                    raise
-                except psycopg.Error as error:
-                    pglMessages.warning(
-                        f"Could not read migration history. Migration status is unknown.\n{error}\n"
-                        "Have the database administrator inspect the migration history table and the reported SQL error.\n"
-                        "Do not delete or rewrite migration history to bypass this check."
-                    )
-                    return
-
-                availableVersions = [migration["version"] for migration in migrations]
-                appliedVersions = [row[0] for row in history]
-
-                # Match the migration runner's prefix check: reject gaps,
-                # unknown versions, and history ahead of this installation.
-                if appliedVersions != availableVersions[:len(appliedVersions)]:
-                    pglMessages.warning(
-                        "Database migration history does not match the available migration files.\n"
-                        "Confirm the selected database and install the pgl version matching its migration history.\n"
-                        "If history contains gaps or unexpected entries, have the administrator investigate or restore it.\n"
-                        "Do not delete migration records or rerun migration SQL manually."
-                    )
-                    return
-
-                appliedByVersion = {version: (name, checksum) for version, name, checksum in history}
-
-                for migration in migrations:
-                    version = migration["version"]
-
-                    if version in appliedByVersion:
-                        expected = (migration["name"], migration["checksum"])
-
-                        if appliedByVersion[version] != expected:
-                            pglMessages.warning(
-                                f"Previously applied migration has changed: {migration['name']}.\n"
-                                "Restore the original migration file from the matching pgl release or repository revision.\n"
-                                "Put intended schema changes in a new migration; do not change the recorded checksum."
-                            )
-                            return
-
-                pendingMigrations = [migration["name"] for migration in migrations if migration["version"] not in appliedByVersion]
-
-                if pendingMigrations:
-                    pendingText = "\n".join(f"    {migrationName}" for migrationName in pendingMigrations)
-                    pglMessages.warning(
-                        f"Schema is not up to date: {len(pendingMigrations)} pending migration(s).\n"
-                        f"{pendingText}\n{migrationHelp}"
-                    )
-                else:
-                    pglMessages.message(f"✅ Schema is up to date: {len(history)} migration(s) verified.")
-
-        except psycopg.OperationalError as error:
-            passwordRejected = error.sqlstate == "28P01" or "password authentication failed" in str(error).lower()
-
-            if passwordRejected:
-                pglMessages.warning(
-                    f"PostgreSQL rejected the application password for {postgres.databaseUser!r}.\n{error}\n"
-                    "Correct the application password in the OS credential store, or have the administrator reset "
-                    "the application role password and update your saved credential to match.\n"
-                    f"Then rerun {retryCall}. This status check did not change stored credentials."
-                )
-            else:
-                pglMessages.warning(
-                    f"Could not complete the database connection check. Migration status is unknown.\n{error}\n"
-                    "A failed connection does not necessarily mean PostgreSQL is stopped.\n"
-                    f"{connectionHelp}"
-                )
-
-        except RuntimeError as error:
-            # connect() checks database identity and schema access before yielding.
-            pglMessages.warning(
-                f"Database connection validation failed. Migration status is unknown.\n{error}\n"
-                "Verify that the configured endpoint, database, schema, and application user identify the intended installation.\n"
-                f"For an installation that has not been initialized: {initializationHelp}\n"
-                f"If its schema exists but application access needs repair: {migrationHelp}"
-            )
-
-        finally:
-            # Drop this local reference; Python does not guarantee secure erasure.
-            password = None
-            
-    @classmethod
-    def status(cls, postgres=None, *, settings=None, settingsName=None):
-        """Print database information, connectivity, and migration status.
-
-        Prints a header and aligned databaseName, databasePath, and username
-        fields before checking status. Uses the configured application
-        connection, including SSH transport.
-
-        Does not install, initialize, start, create, migrate, or change database
-        permissions. Prints repair guidance on failure. Returns None.
-
-        Reads the saved application password, or prompts if none is available.
-        Never saves or deletes PostgreSQL credentials. A rejected password is
-        attempted once.
-
-        Successful connection confirms PostgreSQL is reachable and accepting
-        application connections. Failure does not prove the server is stopped.
-
-        Migration status verifies recorded versions, names, and checksums
-        against shipped files; it does not audit every schema object or grant.
-        """
-        from .pglPostgres import pglPostgres
-
-        def printStatusHeader(databaseName, databasePath, username):
+        def printStatusHeader(name, databasePath, username, *, nameLabel="databaseName"):
             """Print the header and aligned configuration fields."""
             pglMessages.printHeader("Database status")
 
             fields = (
-                ("databaseName", databaseName),
+                (nameLabel, name),
                 ("databasePath", databasePath),
                 ("username", username),
             )
@@ -15647,9 +15318,10 @@ class pglDatabase:
 
             if resolvedSettings is None:
                 printStatusHeader(
-                    databaseName=settingsName if settingsName is not None else "(unresolved)",
+                    name=settingsName if settingsName is not None else "(unresolved)",
                     databasePath="(unresolved)",
                     username="(unresolved)",
+                    nameLabel="profile",
                 )
                 pglMessages.warning(
                     "Cannot check database: could not resolve PGL settings.\n"
@@ -15659,9 +15331,10 @@ class pglDatabase:
                 return
 
             printStatusHeader(
-                databaseName=resolvedSettings.name,
+                name=resolvedSettings.name,
                 databasePath=resolvedSettings.databasePath,
                 username=resolvedSettings.username,
+                nameLabel="profile",
             )
 
             try:
@@ -15687,7 +15360,7 @@ class pglDatabase:
                 raise TypeError("postgres must be a pglPostgres instance.")
 
             printStatusHeader(
-                databaseName=postgres.databaseName,
+                name=postgres.databaseName,
                 databasePath="(not supplied; explicit postgres)",
                 username=postgres.databaseUser,
             )
@@ -15705,6 +15378,9 @@ class pglDatabase:
             return
 
         pglMessages.print("✅ PostgreSQL configuration is valid.")
+        target = f"{postgres.connectionHost}:{postgres.connectionPort} / {postgres.databaseName}.{postgres.databaseSchema} as {postgres.databaseUser}"
+        if postgres.connectionTransport == "ssh": target += f" via SSH to {postgres.sshHost}"
+        pglMessages.print(f"PostgreSQL target = {target}")
 
         isLocalManagementTarget = (
             not getattr(postgres, "_configurationLoadedRemotely", False)
@@ -15787,6 +15463,7 @@ class pglDatabase:
                     )
                     return
 
+                pglMessages.print(f"Client migration files = {len(migrations)} (latest: {migrations[-1]['name']})")
                 migrationTable = sql.Identifier(postgres.databaseSchema, "schema_migrations")
 
                 # Read only: never prepare a missing schema/history table.
@@ -15819,46 +15496,22 @@ class pglDatabase:
                     )
                     return
 
-                availableVersions = [migration["version"] for migration in migrations]
-                appliedVersions = [row[0] for row in history]
+                report = cls._compareMigrationHistory(migrations, history)
+                applied = report["applied"]
+                latestApplied = applied[-1]["name"] if applied else "none"
+                pglMessages.print(f"Database migrations applied = {len(applied)} (latest: {latestApplied})")
 
-                # Match the migration runner's prefix check: reject gaps,
-                # unknown versions, and history ahead of this installation.
-                if appliedVersions != availableVersions[:len(appliedVersions)]:
+                if report["compatible"]:
+                    pglMessages.print(f"✅ Schema is up to date: {len(applied)} migration(s) verified.")
+                elif report["pending"]:
+                    pendingText = "\n".join(f"    {migration['name']}" for migration in report["pending"])
                     pglMessages.warning(
-                        "Database migration history does not match the available migration files.\n"
-                        "Confirm the selected database and install the pgl version matching its migration history.\n"
-                        "If history contains gaps or unexpected entries, have the administrator investigate or restore it.\n"
-                        "Do not delete migration records or rerun migration SQL manually."
-                    )
-                    return
-
-                appliedByVersion = {version: (name, checksum) for version, name, checksum in history}
-
-                for migration in migrations:
-                    version = migration["version"]
-
-                    if version in appliedByVersion:
-                        expected = (migration["name"], migration["checksum"])
-
-                        if appliedByVersion[version] != expected:
-                            pglMessages.warning(
-                                f"Previously applied migration has changed: {migration['name']}.\n"
-                                "Restore the original migration file from the matching pgl release or repository revision.\n"
-                                "Put intended schema changes in a new migration; do not change the recorded checksum."
-                            )
-                            return
-
-                pendingMigrations = [migration["name"] for migration in migrations if migration["version"] not in appliedByVersion]
-
-                if pendingMigrations:
-                    pendingText = "\n".join(f"    {migrationName}" for migrationName in pendingMigrations)
-                    pglMessages.warning(
-                        f"Schema is not up to date: {len(pendingMigrations)} pending migration(s).\n"
+                        f"Schema is not up to date: {len(report['pending'])} pending migration(s).\n"
                         f"{pendingText}\n{migrationHelp}"
                     )
                 else:
-                    pglMessages.print(f"✅ Schema is up to date: {len(history)} migration(s) verified.")
+                    details = "\n".join(issue["message"] for issue in report["issues"])
+                    pglMessages.warning(f"Database migrations are incompatible with this PGL checkout.\n{details}")
 
         except psycopg.OperationalError as error:
             passwordRejected = error.sqlstate == "28P01" or "password authentication failed" in str(error).lower()

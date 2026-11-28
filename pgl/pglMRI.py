@@ -318,6 +318,40 @@ class pglMRINiftiMetadata:
 
         raise TypeError(f"Unsupported NIfTI header value: {type(value).__name__}")
 
+    # ========================================================================
+    @staticmethod
+    def _originalSnapshotsMatch(saved, reconstructed):
+        """Compare original headers while allowing roundoff in quaternion calculations."""
+        from math import isclose
+
+        if saved == reconstructed: return True
+        if type(saved) is not dict or type(saved.get("transforms")) is not dict: return False
+
+        savedTransforms = dict(saved["transforms"])
+        transforms = reconstructed["transforms"]
+        calculatedMatrices = ["qform"]
+        if transforms["sform_code"] == 0 and transforms["qform_code"] != 0:
+            calculatedMatrices.append("selectedAffine")
+
+        for name in calculatedMatrices:
+            savedMatrix, matrix = savedTransforms.get(name), transforms[name]
+            if type(savedMatrix) is not list or len(savedMatrix) != len(matrix): return False
+            for rowIndex, (savedRow, row) in enumerate(zip(savedMatrix, matrix)):
+                if type(savedRow) is not list or len(savedRow) != len(row): return False
+                for columnIndex, (savedValue, value) in enumerate(zip(savedRow, row)):
+                    if savedValue == value: continue
+                    # Translation and the homogeneous row are copied exactly.
+                    if rowIndex >= 3 or columnIndex >= 3: return False
+                    if type(savedValue) not in (float, int) or type(value) not in (float, int): return False
+                    if not isclose(savedValue, value, rel_tol=1e-12, abs_tol=1e-12): return False
+
+            # The final comparison still checks the raw bytes, decoded
+            # fields, extensions, sform, and transform selection exactly.
+            savedTransforms[name] = matrix
+
+        return {**saved, "transforms": savedTransforms} == reconstructed
+
+    # ========================================================================
     @classmethod
     def read(cls, filename, *, maxHeaderBytes=16 * 1024 * 1024):
         """Read a complete original header snapshot from a local NIfTI.
@@ -1067,7 +1101,7 @@ class pglMRIScan(pglTraitSettings):
         originalSnapshot = pglMRINiftiMetadata.read(path)
 
         if "nifti" in sourceMetadata:
-            if sourceMetadata["nifti"] != originalSnapshot:
+            if not pglMRINiftiMetadata._originalSnapshotsMatch(sourceMetadata["nifti"], originalSnapshot):
                 raise ValueError(
                     "MRI source header differs from its preserved original "
                     "snapshot. Refusing to replace source provenance."
@@ -2190,6 +2224,39 @@ class pglMRI(pglActionable):
             return None
         
     ################################################################
+    # Resolve an explicit or most recently exported mrTools directory
+    ################################################################
+    def _resolveMLRDirectory(self, sessionDirectory=None):
+        from .pglPipeline import pglActionStatus
+
+        if sessionDirectory is None:
+            session = self._getSession(required=False)
+            history = session.actionHistory if session is not None else ()
+            export = next((
+                entry for entry in reversed(history)
+                if entry.actionName in ("exportToMLR", "exportToMrTools") and entry.actionStatus == pglActionStatus.SUCCESS
+            ), None)
+            destination = export.actionSettings.get("destination") if export is not None else None
+            if not destination:
+                raise ValueError("No successful mrTools export was found. Run exportToMLR or supply sessionDirectory.")
+            sessionDirectory = Path(destination).expanduser()
+            if not sessionDirectory.is_absolute():
+                # The batch staging directory was created beside the export.
+                for invocation in reversed(export.actionInvocations):
+                    specification = invocation.get("specification", {})
+                    workingDirectory = specification.get("workingDirectory")
+                    if invocation.get("status") == "success" and workingDirectory and Path(workingDirectory).name.startswith(".pgl-mrtools-"):
+                        sessionDirectory = Path(workingDirectory).parent / sessionDirectory.name
+                        break
+                if not sessionDirectory.is_absolute():
+                    raise ValueError("The export history contains only a relative path. Supply sessionDirectory explicitly.")
+
+        directory = Path(sessionDirectory).expanduser().resolve()
+        if not (directory / "mrSession.mat").is_file():
+            raise FileNotFoundError(f"No mrSession.mat in {directory}. If the export moved, supply its current directory.")
+        return directory
+
+    ################################################################
     # Open an exported mrTools session in mrLoadRet
     ################################################################
     def openMLR(self, sessionDirectory=None, *, matlabExecutable=None, installation=None, timeout=None):
@@ -2199,39 +2266,10 @@ class pglMRI(pglActionable):
         export. Pass a local session directory to open a moved or older export.
         The returned tool retains its MATLAB Engine session for the viewer.
         """
-        from pathlib import Path
-
         from .pglExternalTools import pglMATLAB
-        from .pglMessages import pglMessages
-        from .pglPipeline import pglActionStatus
 
         try:
-            if sessionDirectory is None:
-                session = self._getSession(required=False)
-                history = session.actionHistory if session is not None else ()
-                export = next((
-                    entry for entry in reversed(history)
-                    if entry.actionName in ("exportToMLR", "exportToMrTools") and entry.actionStatus == pglActionStatus.SUCCESS
-                ), None)
-                destination = export.actionSettings.get("destination") if export is not None else None
-                if not destination:
-                    raise ValueError("No successful mrTools export was found. Run exportToMLR or supply sessionDirectory.")
-                sessionDirectory = Path(destination).expanduser()
-                if not sessionDirectory.is_absolute():
-                    # The batch staging directory was created beside the export.
-                    for invocation in reversed(export.actionInvocations):
-                        specification = invocation.get("specification", {})
-                        workingDirectory = specification.get("workingDirectory")
-                        if invocation.get("status") == "success" and workingDirectory and Path(workingDirectory).name.startswith(".pgl-mrtools-"):
-                            sessionDirectory = Path(workingDirectory).parent / sessionDirectory.name
-                            break
-                    if not sessionDirectory.is_absolute():
-                        raise ValueError("The export history contains only a relative path. Supply sessionDirectory explicitly.")
-
-            directory = Path(sessionDirectory).expanduser().resolve()
-            if not (directory / "mrSession.mat").is_file():
-                raise FileNotFoundError(f"No mrSession.mat in {directory}. If the export moved, supply its current directory.")
-
+            directory = self._resolveMLRDirectory(sessionDirectory)
             matlab = pglMATLAB.getViewerSession(
                 matlabExecutable=matlabExecutable, installation=installation, sessionDirectory=directory,
             )
@@ -2302,6 +2340,7 @@ class pglMRI(pglActionable):
         if sum(candidate.uuid == scanUUID for candidate in scans) != 1:
             raise ValueError("The selected scan UUID occurs more than once in this MRI collection.")
 
+        sourceIdentity = None
         if scan._backing is not None:
             if not isinstance(scan._backing, pglMRIFileBacking):
                 raise TypeError("Unsupported MRI acquisition backing.")
@@ -2314,6 +2353,7 @@ class pglMRI(pglActionable):
             # The backing verifies its recorded identity during materialization.
             # Do not replace acquisition bindings with a derived/working image.
             path = Path(scan._backing.materialize(cache))
+            sourceIdentity = scan._backing.expectedIdentity
 
         elif scan.localPath:
             path = Path(scan.localPath).expanduser().absolute()
@@ -2328,7 +2368,7 @@ class pglMRI(pglActionable):
         snapshot = pglMRINiftiMetadata.read(path)
         original = scan.sourceMetadata.get("nifti")
 
-        if original is not None and original != snapshot:
+        if original is not None and not pglMRINiftiMetadata._originalSnapshotsMatch(original, snapshot):
             raise ValueError("Acquisition header differs from its preserved original snapshot.")
 
         matrix = pglMRIData.fromNifti(
@@ -2344,6 +2384,19 @@ class pglMRI(pglActionable):
             **matrix.provenance,
             "originalNifti": snapshot,
         }
+        if sourceIdentity is not None:
+            matrix.provenance["sourceIdentity"] = sourceIdentity
+        else:
+            # Detect changes to an unpinned source without hashing the whole
+            # file each time a lazy view is selected.
+            state = path.stat()
+            matrix.provenance["sourceFileStat"] = {
+                "device": state.st_dev,
+                "inode": state.st_ino,
+                "sizeBytes": state.st_size,
+                "modifiedNS": state.st_mtime_ns,
+                "changedNS": state.st_ctime_ns,
+            }
 
         return matrix
     
@@ -2686,7 +2739,8 @@ class pglMRI(pglActionable):
             "operation": "MRIDataMatrixView",
             "scanUUID": scanUUID,
             "sourceStageID": resolvedStageID,
-            "sourceMatrixUUID": imageMatrix.uuid,
+            # Raw reads construct fresh wrappers for the same acquisition.
+            "sourceMatrixUUID": imageMatrix.uuid if selected is not None else None,
             "sourceMatrixRevisionID": imageMatrix.matrixRevisionID,
             "matrixName": matrixName,
             "productID": productID,
@@ -3606,7 +3660,7 @@ class pglMRIBundle:
             sourceMetadata = scan._copyMetadata(item["sourceMetadata"])
             metadata = scan._copyMetadata(item["metadata"])
 
-            if "nifti" in sourceMetadata and sourceMetadata["nifti"] != originalHeader:
+            if "nifti" in sourceMetadata and not pglMRINiftiMetadata._originalSnapshotsMatch(sourceMetadata["nifti"], originalHeader):
                 raise ValueError(
                     f"Scan {index}: exported header differs from preserved "
                     "original provenance."
@@ -3831,8 +3885,8 @@ class pglMRIBundle:
                 path.write_bytes(headerBytes)
                 reconstructed = pglMRINiftiMetadata.read(path)
 
-            if reconstructed != original:
-                raise ValueError("NIfTI snapshot fields disagree with its preserved raw header.")
+            if not pglMRINiftiMetadata._originalSnapshotsMatch(original, reconstructed):
+                raise ValueError(f"MRI scan {index}: NIfTI snapshot fields disagree with its preserved raw header.")
 
             # Acquisition files contain original bytes, so their initial current
             # header snapshot must not claim unapplied working-image edits.
@@ -3864,7 +3918,6 @@ class pglMRIBundle:
         import json
         import os
         import posixpath
-        from pathlib import Path
 
         from fsspec import AbstractFileSystem
         from fsspec.core import url_to_fs
@@ -3921,8 +3974,25 @@ class pglMRIBundle:
 
         descriptor = json.loads(content, object_pairs_hook=uniqueKeys)
         cls.validateDescriptor(descriptor)
+        return cls._restoreScans(filesystem, root, descriptor, cacheText)
 
-        cachePath = str(Path(cacheText).expanduser().absolute())
+    ################################################################
+    # Restore scans from an already validated bundle descriptor
+    ################################################################
+    @classmethod
+    def _restoreScans(cls, filesystem, root, descriptor, cacheDirectory):
+        """Build scan wrappers with deferred NIfTI backing."""
+        import os
+        import posixpath
+
+        cacheText = os.fspath(cacheDirectory)
+        if (
+            not isinstance(cacheText, str) or not cacheText.strip()
+            or "://" in cacheText or "::" in cacheText
+            or any(character in cacheText for character in ("\x00", "\n", "\r"))
+        ):
+            raise ValueError("cacheDirectory must be an ordinary local path.")
+
         scans = []
 
         for record in descriptor["scans"]:
@@ -3942,7 +4012,7 @@ class pglMRIBundle:
                 posixpath.join(root, record["path"]),
                 expectedIdentity={key: record[key] for key in ("sha256", "size_bytes")},
             )
-            if scan.attachBacking(backing, cacheDirectory=cachePath) is None:
+            if scan.attachBacking(backing, cacheDirectory=cacheText) is None:
                 raise RuntimeError("Could not attach a validated MRI bundle backing.")
 
             scans.append(scan)
@@ -4135,7 +4205,7 @@ class pglMRIBundle:
             originalHeader = pglMRINiftiMetadata.readBacking(exportedBacking)
             sourceMetadata = deepcopy(item["sourceMetadata"])
 
-            if "nifti" in sourceMetadata and sourceMetadata["nifti"] != originalHeader:
+            if "nifti" in sourceMetadata and not pglMRINiftiMetadata._originalSnapshotsMatch(sourceMetadata["nifti"], originalHeader):
                 raise ValueError(f"Scan {index}: exported header conflicts with original provenance.")
 
             sourceMetadata["nifti"] = scan._copyMetadata(originalHeader)
@@ -4315,33 +4385,7 @@ class pglMRIBundle:
             parse_constant=rejectConstant,
         )
         cls.validateDerivedDescriptor(descriptor)
-
-        cachePath = str(Path(cacheText).expanduser().absolute())
-        scans = []
-
-        for record in descriptor["scans"]:
-            sidecar = cls._readSidecar(filesystem, root, record)
-            scan = pglMRIScan(
-                uuid=record["uuid"],
-                name=record["name"],
-                sourceMetadata=pglMRIScan._copyMetadata(record["sourceMetadata"]),
-                metadata=pglMRIScan._copyMetadata(record["metadata"]),
-                sidecar=sidecar,
-            )
-
-            backing = pglMRIFileBacking(
-                filesystem,
-                posixpath.join(root, record["path"]),
-                expectedIdentity={key: record[key] for key in ("sha256", "size_bytes")},
-            )
-            if scan.attachBacking(backing, cacheDirectory=cachePath) is None:
-                raise RuntimeError("Could not attach validated derived MRI acquisition backing.")
-
-            scans.append(scan)
-
-        mri = pglMRI()
-        mri.scans = scans
-        return mri
+        return cls._restoreScans(filesystem, root, descriptor, cacheText)
     
 ################################################################
 # Coordinate-frame and linear-transform metadata
@@ -4802,7 +4846,7 @@ class pglMRITransforms:
     # Interpret within-run AFNI motion matrices
     ################################################################
     @classmethod
-    def interpretAFNIVolreg(cls, matrixRows, *, attributes, geometryID, physicalSpaceID, spatialShape, voxelToPhysicalMM, volumeIndices, referenceVolumeIndex, afniVersion):
+    def interpretAFNIVolreg(cls, matrixRows, *, attributes, geometryID, physicalSpaceID, spatialShape, voxelToPhysicalMM, volumeIndices, referenceVolumeIndex, afniVersion, transformNamespace=None, voxelFrameID=None):
         """Convert native within-run 3dvolreg matrices to voxel sampling maps.
 
         Pure metadata/matrix operation:
@@ -4833,6 +4877,9 @@ class pglMRITransforms:
         afniVersion:
             Reported version/build text from the installation used.
 
+        transformNamespace and voxelFrameID restore stable identities when
+        reconstructing a referenced product.
+
         Scope:
             Within-run, common-grid 3dvolreg -1Dmatrix_save interpretation.
             Reference and input share the supplied geometry.
@@ -4859,6 +4906,8 @@ class pglMRITransforms:
 
         Raises internally to the owning action runner on invalid definitions.
         """
+        from uuid import uuid5
+
         if not isinstance(afniVersion, str) or not afniVersion.strip():
             raise ValueError("Record the actual AFNI version/build used.")
 
@@ -4939,8 +4988,9 @@ class pglMRITransforms:
             **geometry,
             representation="toolNominal",
             voxelToFrame=nominal,
+            frameID=None if transformNamespace is None else str(uuid5(transformNamespace, "nativeFrame")),
         )
-        voxelFrame = cls.makeFrame(**geometry, representation="voxelIndices")
+        voxelFrame = cls.makeFrame(**geometry, representation="voxelIndices", frameID=voxelFrameID)
 
         realDICOM = np.eye(4)
         realDICOM[:3] = values["IJK_TO_DICOM_REAL"].reshape(3, 4)
@@ -4989,12 +5039,15 @@ class pglMRITransforms:
                 purpose="sampling",
                 interpretationStatus="validated",
                 adapter=adapter,
+                transformID=None if transformNamespace is None else str(uuid5(transformNamespace, f"native:{originalVolumeIndex}")),
             )
             converted = cls.convert(
                 native,
                 domainFrame=voxelFrame,
                 codomainFrame=voxelFrame,
             )
+            if transformNamespace is not None:
+                converted["transformID"] = str(uuid5(transformNamespace, f"voxel:{originalVolumeIndex}"))
 
             nativeTransforms.append(native)
             voxelTransforms.append(converted)
@@ -5498,6 +5551,10 @@ class pglMRITransforms:
             Timing contains trSeconds and volumeTimesSeconds, either of which
             may be None.
 
+        Version 3:
+            Stores a compact frame and AFNI interpretation inputs. The native
+            artifact supplies matrix rows on demand and covers the full run.
+
         Returns independent scan records indexed by acquisition UUID.
 
         Structural/numerical consistency is checked, not provenance
@@ -5524,7 +5581,7 @@ class pglMRITransforms:
             raise ValueError("Invalid motion metadata fields.")
 
         version = metadata["schemaVersion"]
-        if type(version) is not int or version not in (1, 2):
+        if type(version) is not int or version not in (1, 2, 3):
             raise ValueError("Unsupported motion metadata version.")
         if metadata["operation"] != "withinRunMotion" or metadata["backend"] != "AFNI":
             raise ValueError("Expected AFNI within-run motion metadata.")
@@ -5543,10 +5600,11 @@ class pglMRITransforms:
 
         expectedScanFields = {
             "scanIndex", "scanUUID", "sourceStageID", "sourceIdentity",
-            "volumeIndices", "referenceVolumeIndex",
+            "referenceVolumeIndex",
             "matricesRole", "motionParametersRole",
         }
-        if version == 2: expectedScanFields |= {"interpretation", "timing"}
+        expectedScanFields.add("volumeCount" if version == 3 else "volumeIndices")
+        if version >= 2: expectedScanFields |= {"interpretation", "timing"}
 
         byScan = {}
         scanIndices = set()
@@ -5583,6 +5641,11 @@ class pglMRITransforms:
             requireText(scan["sourceStageID"], "sourceStageID")
             validateIdentity(scan["sourceIdentity"])
 
+            if version == 3:
+                count = scan["volumeCount"]
+                if type(count) is not int or count < 2:
+                    raise ValueError("Motion volumeCount must describe a full run with at least two volumes.")
+                scan["volumeIndices"] = list(range(count))
             indices = scan["volumeIndices"]
             if (
                 type(indices) is not list or not indices
@@ -5607,13 +5670,27 @@ class pglMRITransforms:
                 requireText(artifact["attachmentName"], "attachmentName")
                 validateIdentity({key: artifact[key] for key in ("sha256", "size_bytes")})
 
-            if version == 2:
+            if version >= 2:
                 interpreted = scan["interpretation"]
                 timing = scan["timing"]
 
                 if type(timing) is not dict or set(timing) != {"trSeconds", "volumeTimesSeconds"}:
                     raise ValueError("Motion timing requires trSeconds and volumeTimesSeconds.")
 
+            if version == 3:
+                if type(interpreted) is not dict or set(interpreted) != {"adapter", "afniVersion", "afniAttributes", "voxelFrame"}:
+                    raise ValueError("Invalid referenced AFNI motion interpretation.")
+                if interpreted["adapter"] != "pgl.AFNI.3dvolreg.sharedGrid.v1" or type(interpreted["afniAttributes"]) is not dict:
+                    raise ValueError("Unsupported referenced AFNI motion interpretation.")
+                requireText(interpreted["afniVersion"], "AFNI version")
+                frame = cls._validateFrame(interpreted["voxelFrame"])
+                if frame["representation"] != "voxelIndices" or frame["geometryID"] != scan["sourceStageID"]:
+                    raise ValueError("Interpreted geometry must identify the motion source voxel grid.")
+                tr = timing["trSeconds"]
+                if timing["volumeTimesSeconds"] is not None or (tr is not None and (type(tr) not in (float, int) or not np.isfinite(tr) or tr <= 0)):
+                    raise ValueError("Referenced AFNI motion requires regular timing or an unknown TR.")
+
+            if version == 2:
                 if (
                     type(interpreted) is not dict
                     or type(interpreted.get("schemaVersion")) is not int
@@ -5711,6 +5788,37 @@ class pglMRITransforms:
         return byScan
 
     ################################################################
+    # Resolve motion matrices from verified native rows
+    ################################################################
+    @classmethod
+    def _resolveMotionInterpretation(cls, record, scan, rows):
+        """Return interpreted transforms from a validated scan and artifact rows."""
+        from uuid import NAMESPACE_URL, uuid5
+
+        interpretation = scan["interpretation"]
+        if record["metadata"]["schemaVersion"] == 2:
+            storedRows = np.array([np.asarray(transform["matrix"])[:3].reshape(-1) for transform in interpretation["nativeTransforms"]])
+            if rows.shape != storedRows.shape or not np.allclose(rows, storedRows, rtol=0, atol=1e-10):
+                raise ValueError("Native matrix file disagrees with the product's interpreted matrices.")
+            return interpretation
+
+        frame = interpretation["voxelFrame"]
+        namespace = uuid5(NAMESPACE_URL, f"pgl:motion:{record['productID']}:{scan['scanUUID']}")
+        return cls.interpretAFNIVolreg(
+            rows,
+            attributes=interpretation["afniAttributes"],
+            geometryID=frame["geometryID"],
+            physicalSpaceID=frame["physicalSpaceID"],
+            spatialShape=frame["spatialShape"],
+            voxelToPhysicalMM=frame["voxelToPhysicalMM"],
+            volumeIndices=scan["volumeIndices"],
+            referenceVolumeIndex=scan["referenceVolumeIndex"],
+            afniVersion=interpretation["afniVersion"],
+            transformNamespace=namespace,
+            voxelFrameID=frame["frameID"],
+        )
+
+    ################################################################
     # Display a bound, interpreted motion product
     ################################################################
     @classmethod
@@ -5740,7 +5848,7 @@ class pglMRITransforms:
         record = product.record
         byScan = cls.validateMotionProduct(record)
 
-        if record["metadata"]["schemaVersion"] != 2:
+        if record["metadata"]["schemaVersion"] < 2:
             raise ValueError(
                 "This motion product contains native matrices without interpreted "
                 "coordinate frames. Patient-coordinate motion cannot be plotted yet."
@@ -5809,13 +5917,7 @@ class pglMRITransforms:
             if parameters.shape != (count, 6) or not np.isfinite(parameters).all():
                 raise ValueError("Motion parameter file has invalid dimensions or values.")
 
-            interpreted = entry["interpretation"]
-            storedRows = np.array([
-                np.asarray(transform["matrix"])[:3].reshape(-1)
-                for transform in interpreted["nativeTransforms"]
-            ])
-            if not np.allclose(matrices, storedRows, rtol=0, atol=1e-10):
-                raise ValueError("Native matrix file disagrees with the product's interpreted matrices.")
+            interpreted = cls._resolveMotionInterpretation(record, entry, matrices)
 
             timing = entry["timing"]
             cls.motionSummary(
@@ -5826,7 +5928,7 @@ class pglMRITransforms:
                 volumeTimesSeconds=timing["volumeTimesSeconds"],
                 measurementPointRASMM=measurementPointRASMM,
             )
-            prepared.append((index, scan.name, entry))
+            prepared.append((index, scan.name, {**entry, "interpretation": interpreted}))
 
         figures = []
         for index, name, entry in prepared:
@@ -6173,7 +6275,8 @@ class pglMRITransforms:
         """Validate the shared-grid run-alignment product without reading files.
 
         Checks group membership, reference associations, endpoint geometry,
-        native-to-voxel conversion, and native artifact references.
+        and native artifact references. Version 1 includes complete transforms.
+        Version 2 reconstructs the fitted matrices when artifacts are consumed.
 
         Returns an independent product metadata copy.
 
@@ -6196,7 +6299,8 @@ class pglMRITransforms:
         artifacts = record.get("artifacts")
         if type(metadata) is not dict or type(artifacts) is not dict:
             raise ValueError("Run alignment requires metadata and artifact records.")
-        if type(metadata.get("schemaVersion")) is not int or metadata["schemaVersion"] != 1:
+        version = metadata.get("schemaVersion")
+        if type(version) is not int or version not in (1, 2):
             raise ValueError("Unsupported run-alignment metadata version.")
         if metadata.get("operation") != "runReferenceAlignment" or metadata.get("backend") != "AFNI":
             raise ValueError("Unsupported run-alignment operation/backend.")
@@ -6262,6 +6366,11 @@ class pglMRITransforms:
             requireText(entry.get("sourceStageID"), "sourceStageID")
             validateIdentity(entry.get("sourceIdentity"))
 
+            if version == 2:
+                count = entry.get("volumeCount")
+                if type(count) is not int or count < 2 or "volumeIndices" in entry:
+                    raise ValueError("Referenced alignment requires an original volume count.")
+                entry["volumeIndices"] = list(range(count))
             volumes = entry.get("volumeIndices")
             referenceVolume = entry.get("referenceVolumeIndex")
             referenceRow = entry.get("referenceRow")
@@ -6327,7 +6436,14 @@ class pglMRITransforms:
                 ):
                     raise ValueError("Run alignment has inconsistent common-reference associations.")
 
-                voxel = cls._validateTransform(entry["voxelTransform"])
+                recordedVoxel = entry["voxelTransform"]
+                if version == 2 and (type(recordedVoxel) is not dict or "matrix" in recordedVoxel):
+                    raise ValueError("Referenced voxel alignment must omit the matrix.")
+                # Validate the transform fields and frames with a placeholder.
+                # The checked native artifact supplies the fitted values.
+                voxel = cls._validateTransform(
+                    recordedVoxel if version == 1 else {**recordedVoxel, "matrix": np.eye(4)},
+                )
                 if (
                     voxel["purpose"] != "sampling"
                     or voxel["interpretationStatus"] != "validated"
@@ -6360,10 +6476,15 @@ class pglMRITransforms:
                     ):
                         raise ValueError("Unsupported or inconsistent AFNI alignment interpretation.")
 
-                    if interpretation.get("voxelTransform") != entry["voxelTransform"]:
+                    if version == 1 and interpretation.get("voxelTransform") != recordedVoxel:
                         raise ValueError("Duplicate voxel-transform records disagree.")
 
-                    native = cls._validateTransform(interpretation["nativeTransform"])
+                    recordedNative = interpretation["nativeTransform"]
+                    if version == 2 and (type(recordedNative) is not dict or "matrix" in recordedNative or "voxelTransform" in interpretation):
+                        raise ValueError("Referenced AFNI alignment must omit fitted matrices.")
+                    native = cls._validateTransform(
+                        recordedNative if version == 1 else {**recordedNative, "matrix": np.eye(4)},
+                    )
                     if (
                         native["purpose"] != "sampling"
                         or native["interpretationStatus"] != "validated"
@@ -6379,7 +6500,7 @@ class pglMRITransforms:
                     )
                     if (
                         voxel["inputTransformIDs"] != expected["inputTransformIDs"]
-                        or not np.allclose(voxel["matrix"], expected["matrix"], rtol=0, atol=1e-8)
+                        or (version == 1 and not np.allclose(voxel["matrix"], expected["matrix"], rtol=0, atol=1e-8))
                     ):
                         raise ValueError("Voxel alignment disagrees with the native matrix conversion.")
 
@@ -6398,19 +6519,44 @@ class pglMRITransforms:
 
                 voxelTransforms.append(voxel)
 
-            # Recompute patient-coordinate values and validate rigidity/common
-            # geometry. Never rely on a cached plotting summary.
-            cls.runAlignmentSummary(
-                voxelTransforms,
-                scanIndices=members,
-                referenceScanIndex=referenceIndex,
-            )
+            if version == 1:
+                # Referenced transforms are validated once their artifact is read.
+                cls.runAlignmentSummary(voxelTransforms, scanIndices=members, referenceScanIndex=referenceIndex)
 
         if usedScans != set(byIndex):
             raise ValueError("Some alignment scan records are not assigned to a group.")
 
         return metadata
     
+    ################################################################
+    # Reconstruct a run alignment from its native artifact
+    ################################################################
+    @classmethod
+    def _resolveRunAlignmentTransform(cls, entry, rows=None):
+        """Resolve one validated alignment scan, including an implicit reference identity."""
+        voxel = entry["voxelTransform"]
+        if entry["isReference"]:
+            return {**voxel, "matrix": np.eye(4).tolist()}
+
+        recorded = entry["interpretation"]["nativeTransform"]
+        if rows is None or rows.shape != (1, 12) or not np.isfinite(rows).all():
+            raise ValueError("Run alignment requires one finite 12-value native matrix row.")
+        if "matrix" in recorded:
+            if not np.allclose(rows.reshape(3, 4), np.asarray(recorded["matrix"])[:3], rtol=0, atol=1e-10):
+                raise ValueError("Native alignment file disagrees with the interpreted matrix.")
+            return voxel
+
+        matrix = np.eye(4)
+        matrix[:3] = rows.reshape(3, 4)
+        linear = matrix[:3, :3]
+        if not np.allclose(linear.T @ linear, np.eye(3), atol=0.0001, rtol=0) or abs(np.linalg.det(linear) - 1) > 0.0001:
+            raise ValueError("Native AFNI run alignment must be a proper rigid transform.")
+
+        converted = cls.convert({**recorded, "matrix": matrix}, domainFrame=voxel["domainFrame"], codomainFrame=voxel["codomainFrame"])
+        if {key: value for key, value in converted.items() if key not in ("transformID", "matrix")} != {key: value for key, value in voxel.items() if key != "transformID"}:
+            raise ValueError("Reconstructed voxel alignment differs from its recorded coordinate mapping.")
+        return {**voxel, "matrix": converted["matrix"]}
+
     ################################################################
     # Display a recorded run-alignment product
     ################################################################
@@ -6498,6 +6644,7 @@ class pglMRITransforms:
         for group in groups:
             groupEntries = [entries[index] for index in group["scanIndices"]]
             currentIndices = []
+            transforms = []
 
             for entry in groupEntries:
                 matches = positions.get(entry["scanUUID"], [])
@@ -6505,16 +6652,14 @@ class pglMRITransforms:
                     raise ValueError("An alignment scan is absent or ambiguous in the current session.")
                 currentIndices.append(matches[0])
 
+                rows = None
                 if not entry["isReference"]:
                     rows = artifactValues(entry["matricesRole"], 12)
                     artifactValues(entry["motionParametersRole"], 6)
-                    native = np.asarray(entry["interpretation"]["nativeTransform"]["matrix"])
-                    if not np.allclose(rows.reshape(3, 4), native[:3], rtol=0, atol=1e-10):
-                        raise ValueError("Native alignment file disagrees with the interpreted matrix.")
+                transforms.append(cls._resolveRunAlignmentTransform(entry, rows))
 
             referenceUUID = entries[group["referenceScanIndex"]]["scanUUID"]
             referenceIndex = positions[referenceUUID][0]
-            transforms = [entry["voxelTransform"] for entry in groupEntries]
             names = [scans[index].name for index in currentIndices]
 
             cls.runAlignmentSummary(
@@ -6546,10 +6691,11 @@ class pglMRITransforms:
     # Compose recorded within-run motion and between-run alignment
     ################################################################
     @classmethod
-    def composeRunMotion(cls, motionProduct, alignmentProduct):
+    def composeRunMotion(cls, motionProduct, alignmentProduct, *, readMatrices=None, readAlignmentMatrices=None):
         """Prepare composite sampling maps from explicitly matched products.
 
         Both arguments are product-record dictionaries.
+        Referenced products require their matrix reader to supply verified native rows.
 
         Verifies:
             Exact input motion product and producing execution.
@@ -6578,9 +6724,8 @@ class pglMRITransforms:
         referenced by generated lineage are retained in derivedTransforms.
         Original transforms remain in the explicitly linked input products.
 
-        Does not read files, resample images, publish products, or modify
-        history. The application action must still verify native artifacts
-        and source bytes before using this plan.
+        The caller supplies verified rows for referenced motion. This helper
+        does not resample images, publish products, or modify history.
 
         Staged records are permitted for immediate application within their
         producing action. This helper does not commit an action's products.
@@ -6593,10 +6738,15 @@ class pglMRITransforms:
         alignmentProduct = _copyProvenance(alignmentProduct)
 
         motionByScan = cls.validateMotionProduct(motionProduct)
-        if motionProduct["metadata"]["schemaVersion"] != 2:
-            raise ValueError("Composition requires interpreted version-2 motion.")
+        version = motionProduct["metadata"]["schemaVersion"]
+        if version < 2:
+            raise ValueError("Composition requires interpreted motion.")
+        if version == 3 and not callable(readMatrices):
+            raise ValueError("Composition of referenced motion requires a verified matrix reader.")
 
         alignment = cls.validateRunAlignmentProduct(alignmentProduct)
+        if alignment["schemaVersion"] == 2 and not callable(readAlignmentMatrices):
+            raise ValueError("Composition of referenced alignment requires a verified matrix reader.")
 
         for record, label in (
             (motionProduct, "motion"),
@@ -6724,9 +6874,15 @@ class pglMRITransforms:
             scanUUID = entry["scanUUID"]
             motion = motionByScan[scanUUID]
             interpretation = motion["interpretation"]
+            if version == 3:
+                interpretation = cls._resolveMotionInterpretation(motionProduct, motion, readMatrices(motion))
 
             withinFrame = cls._validateFrame(interpretation["voxelFrame"])
-            runTransform = cls._validateTransform(entry["voxelTransform"])
+            if alignment["schemaVersion"] == 2:
+                rows = None if entry["isReference"] else readAlignmentMatrices(entry)
+                runTransform = cls._resolveRunAlignmentTransform(entry, rows)
+            else:
+                runTransform = cls._validateTransform(entry["voxelTransform"])
             commonFrame = runTransform["domainFrame"]
             runFrame = runTransform["codomainFrame"]
             referenceMotion = motionByScan[entry["commonReferenceScanUUID"]]

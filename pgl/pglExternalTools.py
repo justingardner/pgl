@@ -3517,6 +3517,22 @@ Installation documentation:
             return None
         
     ################################################################
+    # Record AFNI motion execution without embedding scientific results
+    ################################################################
+    @staticmethod
+    def _finishMotionInvocation(recorder, result, details, previousIDs, standalone, payloadKey, error):
+        """Keep the full interpretation on the live result and reference outputs in history."""
+        children = [record for record in recorder.exportInvocations() if record["invocationID"] not in previousIDs and record["invocationID"] != result.invocationID]
+        recorded = {key: value for key, value in details.items() if key != payloadKey}
+        recorded["childInvocationIDs"] = [record["invocationID"] for record in children]
+        recorder.finishInvocation(result.invocationID, status=result.status, result=recorded, error=error)
+        if standalone: recorder.close()
+
+        invocation = next(record for record in recorder.exportInvocations() if record["invocationID"] == result.invocationID)
+        invocation["result"] = {**details, "childInvocations": children}
+        result._provenance = {"schemaVersion": 1, "environment": recorder.exportEnvironment(), "invocation": invocation}
+
+    ################################################################
     # Estimate and interpret within-run rigid motion
     ################################################################
     def volreg(self, inputImage, *, referenceVolume=0, twoPass=True, cacheDirectory=None, timeout=None, sourceStageID=None, physicalSpaceID=None):
@@ -3696,27 +3712,7 @@ Installation documentation:
                         if result.logDirectory is None: result.logDirectory = failed.logDirectory
 
                 finally:
-                    details["childInvocations"] = [
-                        record for record in recorder.exportInvocations()
-                        if record["invocationID"] not in previousIDs
-                    ]
-                    recorder.finishInvocation(
-                        invocationID,
-                        status=result.status,
-                        result=details,
-                        error=errorRecord,
-                    )
-                    if standalone: recorder.close()
-
-                    invocation = next(
-                        record for record in recorder.exportInvocations()
-                        if record["invocationID"] == invocationID
-                    )
-                    result._provenance = {
-                        "schemaVersion": 1,
-                        "environment": recorder.exportEnvironment(),
-                        "invocation": invocation,
-                    }
+                    self._finishMotionInvocation(recorder, result, details, previousIDs, standalone, "interpretation", errorRecord)
                     self.lastResult = result
 
                 if errorRaised is not None:
@@ -4008,11 +4004,10 @@ Installation documentation:
                 }
 
             finally:
-                # Include child command identities/logs in standalone results
-                # as well as the full action recorder. Do not duplicate the
-                # enclosing invocation inside itself.
+                # Child command records already appear in the recorder.
+                # Expand them only for callers of this live tool result.
                 children = set(details["childInvocationIDs"])
-                details["childInvocations"] = [
+                childInvocations = [
                     record for record in recorder.exportInvocations()
                     if record["invocationID"] in children
                 ]
@@ -4029,6 +4024,7 @@ Installation documentation:
                     record for record in recorder.exportInvocations()
                     if record["invocationID"] == invocationID
                 )
+                invocation["result"]["childInvocations"] = childInvocations
                 result._provenance = {
                     "schemaVersion": 1,
                     "environment": recorder.exportEnvironment(),
@@ -4440,26 +4436,7 @@ Installation documentation:
                         if result.logDirectory is None: result.logDirectory = child.logDirectory
 
                 finally:
-                    details["childInvocations"] = [
-                        record for record in recorder.exportInvocations()
-                        if record["invocationID"] not in previousIDs
-                    ]
-                    recorder.finishInvocation(
-                        invocationID,
-                        status=result.status,
-                        result=details,
-                        error=failureRecord,
-                    )
-                    if standalone: recorder.close()
-
-                    result._provenance = {
-                        "schemaVersion": 1,
-                        "environment": recorder.exportEnvironment(),
-                        "invocation": next(
-                            record for record in recorder.exportInvocations()
-                            if record["invocationID"] == invocationID
-                        ),
-                    }
+                    self._finishMotionInvocation(recorder, result, details, previousIDs, standalone, "alignment", failureRecord)
                     self.lastResult = result
 
                 if executionError is not None:
