@@ -7979,6 +7979,63 @@ class pglGLMsingle(pglExternalTool):
         )
 
     # ========================================================================
+    @staticmethod
+    def _condaDependencyCommand():
+        """Plan installation of the compiled dependencies in the active Conda prefix."""
+        import os
+        import shutil
+        import sys
+        from pathlib import Path
+
+        prefix = Path(sys.prefix).resolve()
+        metadata = prefix / "conda-meta"
+        dependencies = ("numba", "llvmlite")
+        if not metadata.is_dir() or all(any(metadata.glob(f"{name}-[0-9]*.json")) for name in dependencies):
+            return None
+
+        # A notebook kernel can use a Conda prefix without an activated shell.
+        bases = (prefix, prefix.parent.parent)
+        candidates = (os.environ.get("CONDA_EXE"), "conda", *(
+            str(base / ("Scripts/conda.exe" if os.name == "nt" else "bin/conda"))
+            for base in bases
+        ))
+        for candidate in candidates:
+            if candidate and (conda := shutil.which(candidate)):
+                return [conda, "install", "--yes", "--prefix", str(prefix), "--channel", "conda-forge", *dependencies]
+
+        raise FileNotFoundError(
+            "GLMsingle needs the compiled Numba dependencies in this Conda environment. "
+            "Open a terminal with Conda available and run:\n\n"
+            f'conda install --prefix "{prefix}" --channel conda-forge numba llvmlite'
+        )
+
+    # ========================================================================
+    @staticmethod
+    def _pipInstallArguments(source, *, editable=False):
+        """Install the package without compiling Numba or LLVM bindings from source."""
+        arguments = ["-m", "pip", "install", "--no-input", "--only-binary=numba,llvmlite"]
+        if editable: arguments.append("-e")
+        return [*arguments, source]
+
+    # ========================================================================
+    @staticmethod
+    def _installationDiagnostic(error):
+        """Include the failing command's final diagnostic lines in its warning."""
+        if isinstance(error, pglToolExecutionError):
+            for path in (error.result.stderrPath, error.result.stdoutPath):
+                if path is None: continue
+                try:
+                    with path.open("rb") as stream:
+                        size = stream.seek(0, 2)
+                        stream.seek(max(0, size - 4096))
+                        lines = stream.read(4096).decode("utf-8", errors="replace").strip().splitlines()
+                except OSError:
+                    continue
+                if lines:
+                    return f"{error}\n\n" + "\n".join(lines[-16:])
+        return str(error)
+
+    # ========================================================================
     @classmethod
     def validate(cls, *, verbose=False, timeout=10.0, cacheDirectory=None, configFile=None, printOutput=True, repair=False):
         """Probe this kernel's Python and optionally repair a GLMsingle import failure.
@@ -8009,14 +8066,18 @@ class pglGLMsingle(pglExternalTool):
             useCheckout = cls._isSourceCheckout(destination)
             source = str(destination) if useCheckout else f"GLMsingle @ {cls.officialSource}"
             runner = cls()
-            arguments = ["-m", "pip", "install", "--no-input"]
-            if useCheckout and settings.editableInstall:
-                arguments.append("-e")
+            arguments = cls._pipInstallArguments(source, editable=useCheckout and settings.editableInstall)
             pglMessages.message(f"Repairing GLMsingle in {runner.executable} from {source}.")
             try:
-                runner._runCommand(arguments=[*arguments, source], timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True)
+                dependencyCommand = cls._condaDependencyCommand()
+                if dependencyCommand is not None:
+                    executable, *dependencyArguments = dependencyCommand
+                    pglExternalTool(executable=executable)._runCommand(
+                        arguments=dependencyArguments, timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True,
+                    )
+                runner._runCommand(arguments=arguments, timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True)
             except Exception as error:
-                pglMessages.warning(f"GLMsingle repair failed: {error}. See the pip output and retry validation.")
+                pglMessages.warning(f"GLMsingle repair failed: {cls._installationDiagnostic(error)}")
 
             reports = cls._collectToolReports(validate=True, **options)
 
@@ -8270,12 +8331,16 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
         pythonRunner = pglExternalTool(executable=sys.executable)
 
         cloneArguments = ["clone", "--", repository, str(destination)]
-        pipArguments = ["-m", "pip", "install"]
-        if settings.editableInstall:
-            pipArguments.append("-e")
-        pipArguments.append(str(destination))
+        pipArguments = self._pipInstallArguments(str(destination), editable=settings.editableInstall)
+        try:
+            dependencyCommand = self._condaDependencyCommand()
+        except FileNotFoundError as error:
+            pglMessages.warning(str(error), wrapText=False)
+            return None
 
         commands = [shlex.join([sys.executable, *pipArguments])]
+        if dependencyCommand is not None:
+            commands.insert(0, shlex.join(dependencyCommand))
         if mode == "clone":
             commands.insert(0, shlex.join([gitExecutable, *cloneArguments]))
         commandText = "\n".join(commands)
@@ -8337,6 +8402,11 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
                 commitResult = runStep(gitRunner, ["rev-parse", "HEAD"], cwd=destination)
                 self.lastInstallationCommit = commitResult.stdoutPath.read_text(encoding="utf-8").strip()
 
+            if dependencyCommand is not None:
+                executable, *dependencyArguments = dependencyCommand
+                pglMessages.message("Installing GLMsingle's compiled dependencies with Conda.")
+                runStep(pglExternalTool(executable=executable), dependencyArguments)
+
             pglMessages.message(f"Installing GLMsingle into {sys.executable}")
             result = runStep(pythonRunner, pipArguments)
 
@@ -8358,7 +8428,7 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
             logText = "\n".join(logDirectories) or "(No command logs were created.)"
 
             pglMessages.warning(
-                f"GLMsingle installation did not complete: {type(error).__name__}: {error}\n"
+                f"GLMsingle installation did not complete: {self._installationDiagnostic(error)}\n"
                 f"Command logs:\n{logText}\n"
                 "Downloaded files, if any, were retained. Nothing was automatically deleted.",
             )
