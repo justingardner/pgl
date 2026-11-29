@@ -679,6 +679,13 @@ class pglToolExecutionError(RuntimeError):
 
 
 ################################################################
+# Report an external-tool prerequisite failure at the action boundary
+################################################################
+class pglToolSetupError(RuntimeError):
+    """A tool could not be located, configured, or verified for execution."""
+
+
+################################################################
 # Shared external-tool runner
 ################################################################
 class pglExternalTool:
@@ -1502,12 +1509,38 @@ class pglExternalTool:
         return {"sha256": digest.hexdigest(), "size_bytes": size}
 
     ################################################################
-    # Resolve the actual executable
+    # Explain setup failures and resolve the actual executable
     ################################################################
+    @classmethod
+    def _setupError(cls, status, detail, *, commands=None, label=None):
+        """Build one warning with copyable commands on separate lines."""
+        adapter = cls.__name__
+        if commands is None:
+            commands = (f"{adapter}.configure()", f"{adapter}.validate(timeout=120)")
+        if cls.toolName is not None:
+            commands = (f"from pgl.pglExternalTools import {adapter}", *commands)
+        tool = label or cls.toolLabel or adapter
+        commandText = "\n".join(commands)
+        return pglToolSetupError(f"{tool} status: {status}. {detail}\n\nRun the following before retrying:\n{commandText}")
+
+    # ========================================================================
+    def _commandSetupError(self, commandName, status, error):
+        """Explain failure to resolve or launch a command."""
+        if self.toolName is not None:
+            return self._setupError(status, str(error))
+        return self._setupError(
+            status,
+            f"{error} Check the installation and correct the configured path or PATH.",
+            commands=("import shutil", f"print(shutil.which({commandName!r}))"),
+            label=commandName,
+        )
+
+    # ========================================================================
     def _resolveExecutable(self, commandName, environment):
         """Resolve without silently falling back from an explicit installation."""
         import os
         import shutil
+        import sys
         from pathlib import Path
 
         expanded = os.path.expanduser(commandName)
@@ -1526,7 +1559,11 @@ class pglExternalTool:
             location = f" in {self.directory!r}" if self.directory is not None and not containsPath else ""
             raise FileNotFoundError(f"Executable {commandName!r} was not found or is not executable{location}.")
 
-        resolved = Path(resolved).resolve()
+        executable = Path(resolved).absolute()
+        # Python locates its environment relative to the invoked path. A venv
+        # interpreter may be a link to the base interpreter outside the venv.
+        activePython = containsPath and os.path.normcase(str(executable)) == os.path.normcase(os.path.abspath(sys.executable))
+        resolved = executable if activePython else executable.resolve()
 
         # Windows command scripts need shell semantics. Do not silently invoke
         # a command processor when the public contract promises shell=False.
@@ -1775,7 +1812,10 @@ class pglExternalTool:
 
             # Resolve and identify before launch. This identifies the executable
             # file, not all its shared libraries or script dependencies.
-            executable = self._resolveExecutable(commandName, effectiveEnvironment)
+            try:
+                executable = self._resolveExecutable(commandName, effectiveEnvironment)
+            except FileNotFoundError as error:
+                raise self._commandSetupError(commandName, "Executable unavailable", error) from error
             executionDetails["resolvedExecutable"] = str(executable)
             executionDetails["executableIdentity"] = self._fileIdentity(executable)
 
@@ -1847,15 +1887,18 @@ class pglExternalTool:
                 # stdin is closed so unattended tools cannot hang on a hidden
                 # prompt; interactive tools need a separate adapter.
                 command = [str(executable), *argumentList]
-                process = subprocess.Popen(
-                    command,
-                    cwd=str(workingDirectory),
-                    env=effectiveEnvironment,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout,
-                    stderr=stderr,
-                    shell=False,
-                )
+                try:
+                    process = subprocess.Popen(
+                        command,
+                        cwd=str(workingDirectory),
+                        env=effectiveEnvironment,
+                        stdin=subprocess.DEVNULL,
+                        stdout=stdout,
+                        stderr=stderr,
+                        shell=False,
+                    )
+                except OSError as error:
+                    raise self._commandSetupError(commandName, "Executable could not start", error) from error
 
                 try:
                     if streamOutput:
@@ -1989,6 +2032,13 @@ class pglExternalTool:
             "details": {},
         }
     
+    # ========================================================================
+    @classmethod
+    def _cachedValidationIsCurrent(cls, report):
+        """Allow an adapter to detect a stale observation without running its probe."""
+        return True
+
+    # ========================================================================
     @classmethod
     def _collectToolReports(cls, *, validate=False, timeout=10.0, cacheDirectory=None, configFile=None):
         """Return one report per installation of each registered tool.
@@ -2197,7 +2247,7 @@ class pglExternalTool:
 
                         previousReport = validateReport(cached["report"], toolName)
 
-                        if cached["context"] == context:
+                        if cached["context"] == context and adapter._cachedValidationIsCurrent(previousReport):
                             report = previousReport
                             checkedAt = cached["checkedAt"]
                             reportSource = "cached"
@@ -2700,6 +2750,20 @@ class pglDcm2niix(pglExternalTool):
         )
         return self.lastAvailability["available"] is True
 
+    # ========================================================================
+    def _conversionSetupError(self):
+        """Explain why the selected converter cannot be used."""
+        report = self.lastAvailability
+        if report["location"] is not None:
+            return self._setupError("Not verified", report["diagnostic"], commands=("pglDcm2niix.validate(timeout=120)",))
+        if self.directory:
+            return self._setupError("Configured executable unavailable", report["diagnostic"])
+        return self._setupError(
+            "Executable not found",
+            report["diagnostic"],
+            commands=("pglDcm2niix().install()", "pglDcm2niix.validate(timeout=120)"),
+        )
+
     def install(self, *, timeout=None, cacheDirectory=None):
         """Install dcm2niix from conda-forge into the active Conda environment.
 
@@ -2881,7 +2945,7 @@ class pglAFNI(pglExternalTool):
     Checks establish executable availability, not scientific correctness or
     completeness of every optional AFNI dependency.
 
-    Installation and typed scientific command adapters are not implemented yet.
+    Typed motion commands resolve and verify their selected AFNI installation.
     """
     toolName = "afni"
     toolLabel = "AFNI"
@@ -3015,7 +3079,7 @@ class pglAFNI(pglExternalTool):
 
         This is an explicit diagnostic method: failure returns False even
         inside an action. Scientific execution must not ignore that result.
-        Automatic AFNI preflight for scientific commands is a later step.
+        The typed motion commands also check the selected AFNI installation.
 
         No automatic installation or PATH/shell-profile modification occurs.
 
@@ -3535,6 +3599,63 @@ Installation documentation:
     ################################################################
     # Estimate and interpret within-run rigid motion
     ################################################################
+    def _motionExecutables(self):
+        """Resolve all motion commands from the same AFNI installation."""
+        import os
+        import shutil
+        import sys
+        from pathlib import Path
+
+        managed = pglAFNIInstallation()
+        managedDirectory = managed.root / "abin"
+        selected = Path(self.directory).expanduser().resolve() if self.directory else None
+        if selected is None or selected == managedDirectory.resolve():
+            try:
+                state = managed.readState()
+            except (OSError, ValueError) as error:
+                raise self._setupError("Installation status unreadable", str(error)) from error
+            if state is not None and state["status"] != "verified":
+                raise pglToolSetupError(managed.continuationMessage(state))
+            if state is not None or managedDirectory.exists():
+                selected = managedDirectory
+
+        if selected is None:
+            discovered = shutil.which("afni")
+            if discovered is None:
+                detail = "AFNI was not found on PATH."
+                commands = ("pglAFNI.configure()", "pglAFNI.validate(timeout=120)")
+                if sys.platform == "darwin":
+                    commands = ("pglAFNI().install()", "pglAFNI.validate(timeout=120)")
+                else:
+                    detail += f" Install AFNI for this platform using {self.installationURL}."
+                raise self._setupError("Executable not found", detail, commands=commands)
+            selected = Path(discovered).absolute().parent
+
+        try:
+            environment = dict(os.environ)
+            commands = {name: self._resolveExecutable(str(selected / name), environment) for name in ("afni", "3dvolreg", "3dAttribute")}
+        except FileNotFoundError as error:
+            detail = f"{error} Check any afniDirectory override on this action."
+            raise self._setupError("Configured installation incomplete", detail) from error
+        return selected, commands
+
+    # ========================================================================
+    def _verifyMotionVersion(self, executable, logDirectory):
+        """Verify the selected AFNI runtime using its version probe."""
+        try:
+            result = self._runCommand(str(executable), arguments=["-ver"], timeout=10.0, cacheDirectory=logDirectory)
+            versionParts = []
+            for path in (result.stdoutPath, result.stderrPath):
+                with path.open("rb") as handle: content = handle.read(65537)
+                if len(content) > 65536: raise ValueError("AFNI version output exceeds the supported size.")
+                message = content.decode("utf-8", errors="replace").strip()
+                if message: versionParts.append(message)
+            if not versionParts: raise ValueError("AFNI returned no version information.")
+        except (OSError, RuntimeError, ValueError) as error:
+            raise self._setupError("Not verified", str(error), commands=("pglAFNI.validate(timeout=120)",)) from error
+        return result, "\n".join(versionParts)
+
+    # ========================================================================
     def volreg(self, inputImage, *, referenceVolume=0, twoPass=True, cacheDirectory=None, timeout=None, sourceStageID=None, physicalSpaceID=None):
         """Estimate within-run motion and interpret its native AFNI matrices.
 
@@ -3756,7 +3877,6 @@ Installation documentation:
         """
         import math
         import os
-        import shutil
         import tempfile
         from contextlib import nullcontext
         from pathlib import Path
@@ -3861,29 +3981,8 @@ Installation documentation:
                 # interpretation remains the responsibility of volreg().
                 del image
 
-                # Match availability selection without probing one installation
-                # and subsequently executing another found through PATH.
-                managed = pglAFNIInstallation()
-                managedDirectory = managed.root / "abin"
-                selectedDirectory = None if self.directory is None else Path(self.directory).expanduser().resolve()
-
-                if selectedDirectory is None or selectedDirectory == managedDirectory.resolve():
-                    state = managed.readState()
-                    if state is not None and state["status"] != "verified":
-                        raise RuntimeError(managed.continuationMessage(state))
-                    if state is not None or managedDirectory.exists():
-                        selectedDirectory = managedDirectory
-
-                if selectedDirectory is None:
-                    discovered = shutil.which("afni")
-                    if discovered is None:
-                        raise FileNotFoundError("AFNI is unavailable. Run afni.install() or supply its executable directory.")
-                    selectedDirectory = Path(discovered).absolute().parent
-
-                # Use absolute command paths throughout this execution.
-                runtimeEnvironment = dict(os.environ)
-                afniExecutable = self._resolveExecutable(str(selectedDirectory / "afni"), runtimeEnvironment)
-                motionExecutable = self._resolveExecutable(str(selectedDirectory / "3dvolreg"), runtimeEnvironment)
+                # Resolve and verify the same installation used for estimation.
+                selectedDirectory, executables = self._motionExecutables()
 
                 if cacheRoot is not None: cacheRoot.mkdir(parents=True, exist_ok=True)
                 outputDirectory = Path(tempfile.mkdtemp(
@@ -3893,25 +3992,8 @@ Installation documentation:
                 details["workingDirectory"] = str(outputDirectory)
                 result.logDirectory = outputDirectory
 
-                versionResult = self._runCommand(
-                    str(afniExecutable),
-                    arguments=["-ver"],
-                    timeout=10.0,
-                    cacheDirectory=outputDirectory,
-                )
+                versionResult, versionText = self._verifyMotionVersion(executables["afni"], outputDirectory)
                 details["childInvocationIDs"].append(versionResult.invocationID)
-
-                versionSections = []
-                for path in (versionResult.stdoutPath, versionResult.stderrPath):
-                    with path.open("rb") as handle:
-                        content = handle.read(65537)
-                    if len(content) > 65536:
-                        raise ValueError("AFNI version output exceeds the supported size.")
-                    text = content.decode("utf-8", errors="replace").strip()
-                    if text: versionSections.append(text)
-
-                versionText = "\n".join(versionSections)
-                if not versionText: raise ValueError("AFNI returned no version information.")
                 details["reportedVersion"] = versionText
                 details["executableDirectory"] = str(selectedDirectory)
 
@@ -3930,7 +4012,7 @@ Installation documentation:
                 ])
 
                 commandResult = self._runCommand(
-                    str(motionExecutable),
+                    str(executables["3dvolreg"]),
                     arguments=arguments,
                     cwd=outputDirectory,
                     timeout=timeout,
@@ -4085,7 +4167,6 @@ Installation documentation:
         """
         import math
         import os
-        import shutil
         import tempfile
         from contextlib import nullcontext
         from pathlib import Path
@@ -4237,23 +4318,7 @@ Installation documentation:
                     }
                     details["gridComparisonErrorMM"] = gridError
 
-                    # Select one installation and use explicit paths afterward.
-                    selectedDirectory = None if self.directory is None else Path(self.directory).expanduser().resolve()
-                    managed = pglAFNIInstallation()
-                    managedDirectory = managed.root / "abin"
-
-                    if selectedDirectory is None or selectedDirectory == managedDirectory.resolve():
-                        state = managed.readState()
-                        if state is not None and state["status"] != "verified":
-                            raise RuntimeError(managed.continuationMessage(state))
-                        if state is not None or managedDirectory.exists():
-                            selectedDirectory = managedDirectory
-
-                    if selectedDirectory is None:
-                        discovered = shutil.which("afni")
-                        if discovered is None:
-                            raise FileNotFoundError("AFNI is unavailable. Run afni.install() or specify its executable directory.")
-                        selectedDirectory = Path(discovered).absolute().parent
+                    _, executables = self._motionExecutables()
 
                     if cacheRoot is not None: cacheRoot.mkdir(parents=True, exist_ok=True)
                     outputDirectory = Path(tempfile.mkdtemp(
@@ -4263,20 +4328,7 @@ Installation documentation:
                     result.logDirectory = outputDirectory
                     details["workingDirectory"] = str(outputDirectory)
 
-                    versionResult = self._runCommand(
-                        selectedDirectory / "afni",
-                        arguments=["-ver"],
-                        timeout=10,
-                        cacheDirectory=outputDirectory,
-                    )
-                    versionParts = []
-                    for path in (versionResult.stdoutPath, versionResult.stderrPath):
-                        with path.open("rb") as handle: content = handle.read(65537)
-                        if len(content) > 65536: raise ValueError("AFNI version output is unexpectedly large.")
-                        text = content.decode("utf-8", errors="replace").strip()
-                        if text: versionParts.append(text)
-                    version = "\n".join(versionParts)
-                    if not version: raise ValueError("AFNI returned no version information.")
+                    _, version = self._verifyMotionVersion(executables["afni"], outputDirectory)
                     details["reportedVersion"] = version
 
                     def readAttributes(path):
@@ -4286,7 +4338,7 @@ Installation documentation:
                             ("ORIGIN", 3), ("IJK_TO_DICOM_REAL", 12),
                         ):
                             query = self._runCommand(
-                                selectedDirectory / "3dAttribute",
+                                executables["3dAttribute"],
                                 arguments=[name, str(path)],
                                 timeout=15,
                                 cacheDirectory=outputDirectory,
@@ -4328,7 +4380,7 @@ Installation documentation:
                     parameterPath = outputDirectory / "run-alignment.1D"
 
                     command = self._runCommand(
-                        selectedDirectory / "3dvolreg",
+                        executables["3dvolreg"],
                         arguments=[
                             "-Fourier", "-twopass",
                             "-base", f"{basePath}[{referenceVolume}]",
@@ -4918,7 +4970,10 @@ class pglAFNIInstallation:
 
         return (
             f"{message}\n\n"
-            f"Continue or inspect installation status using:\n    {resume}\n\n"
+            "Continue or inspect installation status using:\n"
+            "from pgl.pglExternalTools import pglAFNI\n"
+            "afni = pglAFNI()\n"
+            f"{resume}\n\n"
             f"Installation records: {self.directory}"
         )
 
@@ -6625,7 +6680,14 @@ class pglMATLAB(pglExternalTool):
                 raise ValueError(f"{field} must be an ordinary local path or blank.")
             selectedToolboxes[field] = value
 
-        executable = self._findExecutable(selectedExecutable)
+        try:
+            executable = self._findExecutable(selectedExecutable)
+        except (OSError, ValueError, TypeError) as error:
+            status = "Configured executable unavailable" if selectedExecutable is not None else "Installation not configured"
+            detail = str(error)
+            if selectedExecutable is None:
+                detail += " Install MATLAB from MathWorks if you do not have a licensed copy."
+            raise self._setupError(status, detail) from error
 
         # Explicit executable path prevents the generic runner from applying
         # executable-directory defaults or resolving a different installation.
@@ -6636,6 +6698,15 @@ class pglMATLAB(pglExternalTool):
         self.mglDirectory = selectedToolboxes["mglDirectory"]
         self.mrToolsDirectory = selectedToolboxes["mrToolsDirectory"]
 
+    # ========================================================================
+    def _requireAvailable(self):
+        """Verify the selected MATLAB has a working batch runtime."""
+        report = self._validateConfiguration(configuration={"executable": self.executable}, timeout=120)
+        if not report["available"]:
+            detail = f"{report['diagnostic']} Check that this MATLAB installation can start and obtain a license."
+            raise self._setupError("Not verified", detail, commands=("pglMATLAB.validate(timeout=120)",))
+
+    # ========================================================================
     @classmethod
     def _validateConfiguration(cls, *, configuration=None, timeout=10.0, cacheDirectory=None):
         """Probe the selected MATLAB runtime and return a common tool report.
@@ -7824,7 +7895,7 @@ class pglGLMsingle(pglExternalTool):
 
     Configuration, construction, and cached printing never install software.
     Explicit validation probes a fresh process using sys.executable.
-    Explicit installation requires confirmation and uses the same interpreter.
+    validate(repair=True) can repair an import failure in that interpreter.
 
     A source checkout is an installation input, never an implicit sys.path edit.
     Multiple Python environments or imported versions are not managed here.
@@ -7847,8 +7918,7 @@ class pglGLMsingle(pglExternalTool):
                 "official GitHub repository into a GLMsingle subfolder: selecting "
                 "~/proj creates ~/proj/GLMsingle. Do not select the GLMsingle "
                 "subfolder itself. Blank uses ~/proj. Other folders inside the "
-                "parent are untouched; an existing nonempty GLMsingle subfolder "
-                "will not be overwritten."
+                "parent are untouched. An existing GLMsingle checkout can be reused."
             ),
         },
         "editableInstall": {
@@ -7876,7 +7946,85 @@ class pglGLMsingle(pglExternalTool):
     def _settingsFromValues(cls, values):
         """Validate installation preferences without requiring an existing checkout."""
         return super()._settingsFromValues(values)
-    
+
+    # ========================================================================
+    @classmethod
+    def _cachedValidationIsCurrent(cls, report):
+        """Check that the fitted API still resolves to the previously checked file."""
+        from importlib.machinery import PathFinder
+        from importlib.util import find_spec
+        from pathlib import Path
+
+        if not report["available"] and report["status"] != "Not installed":
+            return True
+
+        try:
+            package = find_spec("glmsingle")
+        except (ImportError, ValueError):
+            return False
+        if report["status"] == "Not installed":
+            return package is None
+        if package is None or package.submodule_search_locations is None:
+            return False
+
+        module = PathFinder.find_spec("glmsingle.glmsingle", package.submodule_search_locations)
+        return bool(module and module.origin and report["location"] == str(Path(module.origin).resolve()) and Path(module.origin).is_file())
+
+    # ========================================================================
+    @staticmethod
+    def _isSourceCheckout(directory):
+        """Recognize a GLMsingle source tree with Python packaging metadata."""
+        return (directory / "glmsingle" / "glmsingle.py").is_file() and any(
+            (directory / name).is_file() for name in ("pyproject.toml", "setup.py")
+        )
+
+    # ========================================================================
+    @classmethod
+    def validate(cls, *, verbose=False, timeout=10.0, cacheDirectory=None, configFile=None, printOutput=True, repair=False):
+        """Probe this kernel's Python and optionally repair a GLMsingle import failure.
+
+        repair=True authorizes pip to install from the configured GLMsingle
+        checkout, if present, or from the official repository. The import
+        is checked again in a fresh process after the installation attempt.
+        """
+        if type(repair) is not bool or type(verbose) is not bool or type(printOutput) is not bool:
+            raise TypeError("repair, verbose, and printOutput must be Boolean.")
+
+        options = dict(timeout=timeout, cacheDirectory=cacheDirectory, configFile=configFile)
+        if not repair:
+            return super().validate(verbose=verbose, printOutput=printOutput, **options)
+
+        from pathlib import Path
+        from .pglMessages import pglMessages
+
+        reports = cls._collectToolReports(validate=True, **options)
+        if any(report["status"] in ("Not installed", "Broken import") for report in reports):
+            recorder = getExecutionRecorder()
+            if recorder is not None and recorder.actionID is not None:
+                raise RuntimeError("Repair GLMsingle before starting scientific actions.")
+
+            settings = cls._settingsFromValues(reports[0]["configuration"])
+            sourceDirectory = settings.sourceDirectory.strip() or "~/proj"
+            destination = Path(sourceDirectory).expanduser().absolute() / "GLMsingle"
+            useCheckout = cls._isSourceCheckout(destination)
+            source = str(destination) if useCheckout else f"GLMsingle @ {cls.officialSource}"
+            runner = cls()
+            arguments = ["-m", "pip", "install", "--no-input"]
+            if useCheckout and settings.editableInstall:
+                arguments.append("-e")
+            pglMessages.message(f"Repairing GLMsingle in {runner.executable} from {source}.")
+            try:
+                runner._runCommand(arguments=[*arguments, source], timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True)
+            except Exception as error:
+                pglMessages.warning(f"GLMsingle repair failed: {error}. See the pip output and retry validation.")
+
+            reports = cls._collectToolReports(validate=True, **options)
+
+        if printOutput:
+            cls._printToolReports(reports, verbose=verbose, configFile=configFile)
+        return bool(reports) and all(report["available"] is True for report in reports)
+
+    # ========================================================================
     @classmethod
     def _validateConfiguration(cls, *, configuration=None, timeout=10.0, cacheDirectory=None):
         """Check GLMsingle in a fresh process using the active interpreter.
@@ -7941,6 +8089,8 @@ try:
 
     if not inspect.isclass(model) or not callable(getattr(model, "fit", None)):
         raise TypeError("Expected glmsingle.glmsingle.GLM_single with a callable fit().")
+    inspect.signature(model).bind(params={})
+    inspect.signature(model.fit).bind(None, [], [], stimdur=1.0, tr=1.0, outputdir=None, figuredir=None)
 
     filename = getattr(implementation, "__file__", None)
     if filename:
@@ -8026,19 +8176,25 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
             if result is not None:
                 report["details"]["probe"] = result.provenance
 
+        if report["status"] in ("Not installed", "Broken import"):
+            report["diagnostic"] += (
+                f"\nPython: {sys.executable}\n"
+                "To repair this environment, run pglGLMsingle.validate(timeout=120, repair=True)."
+            )
         return _copyProvenance(report)
 
+    # ========================================================================
     def install(self, *, timeout=None, cacheDirectory=None):
-        """Download GLMsingle from GitHub and install into active Python.
+        """Install GLMsingle into active Python, reusing an existing checkout.
 
         Uses the configured parent directory, defaulting to ~/proj, and creates
-        a GLMsingle subfolder. That subfolder must be absent or empty.
+        a GLMsingle subfolder when a checkout is needed.
         Existing sibling files and directories are untouched.
         
         Steps:
             Confirm source, destination, interpreter, and commands.
-            Clone the official repository into the selected directory.
-            Record the checked-out commit.
+            Clone the official repository when a source checkout is needed.
+            Record the checked-out commit when available.
             Install that checkout using sys.executable -m pip.
 
         Existing nonempty directories are never overwritten, pulled, reset,
@@ -8047,8 +8203,8 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
         Git and pip output is printed live and retained by the existing command
         runner. No shell commands or sys.path modifications are used.
 
-        Installation requires Git on PATH and network access. Package build
-        code executes, and pip may download or change dependencies.
+        Cloning requires Git on PATH and network access. Package build code
+        executes, and pip may download or change dependencies.
 
         Returns the pip command result, or None on cancellation or a handled
         command failure. Restart the kernel and validate afterward.
@@ -8056,12 +8212,12 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
         import math
         import os
         import shlex
+        import shutil
         import sys
         from pathlib import Path
 
         from .pglDialog import pglDialogs
         from .pglMessages import pglMessages
-        self.printInstallationNotice()
 
         recorder = getExecutionRecorder()
         if recorder is not None and recorder.actionID is not None:
@@ -8081,33 +8237,36 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
         if "://" in destinationText or "::" in destinationText:
             raise ValueError("The installation directory must be an ordinary local path.")
 
-        def requireUnusedDestination():
-            """Warn and refuse installation without modifying existing contents."""
+        def checkoutMode():
+            """Select an existing checkout or an empty clone destination."""
             if destination.is_symlink():
                 message = f"Installation cancelled: the destination is a symlink: {destination}"
             elif destination.exists() and not destination.is_dir():
                 message = f"Installation cancelled: the destination is not a directory: {destination}"
+            elif self._isSourceCheckout(destination):
+                return "reuse"
             elif destination.exists() and any(destination.iterdir()):
                 message = (
-                    f"Installation cancelled: the directory is not empty: {destination}\n"
-                    "Existing contents were not changed. If GLMsingle is already "
-                    "installed, validate it with:\n"
-                    "pglGLMsingle.validate(timeout=120)"
+                    f"Installation cancelled: {destination} contains files but has no GLMsingle package.\n"
+                    "Choose another installation parent or run pglGLMsingle.validate(timeout=120, repair=True)."
                 )
             else:
-                return True
+                return "clone"
 
             pglMessages.warning(message)
-            return False
+            return None
 
-        if not requireUnusedDestination(): return None
+        mode = checkoutMode()
+        if mode is None: return None
 
-        repository = "https://github.com/cvnlab/GLMsingle.git"
+        repository = self.officialSource.removeprefix("git+")
 
         # Resolve Git before requesting approval or creating directories.
-        gitRunner = pglExternalTool(executable="git")
-        gitExecutable = gitRunner._resolveExecutable("git", dict(os.environ))
-        gitRunner = pglExternalTool(executable=str(gitExecutable))
+        gitExecutable = shutil.which("git")
+        if mode == "clone" and gitExecutable is None:
+            pglMessages.warning("Git is required to download GLMsingle. Install Git or select an existing GLMsingle checkout.")
+            return None
+        gitRunner = pglExternalTool(executable=gitExecutable) if gitExecutable else None
         pythonRunner = pglExternalTool(executable=sys.executable)
 
         cloneArguments = ["clone", "--", repository, str(destination)]
@@ -8116,30 +8275,31 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
             pipArguments.append("-e")
         pipArguments.append(str(destination))
 
+        commands = [shlex.join([sys.executable, *pipArguments])]
+        if mode == "clone":
+            commands.insert(0, shlex.join([gitExecutable, *cloneArguments]))
+        commandText = "\n".join(commands)
         details = (
             f"Repository:\n{repository}\n\n"
-            f"Download/install directory:\n{destination}\n\n"
+            f"Source directory ({mode}):\n{destination}\n\n"
             f"Python environment:\n{sys.executable}\n\n"
-            "Commands:\n"
-            f"{shlex.join([str(gitExecutable), *cloneArguments])}\n"
-            f"{shlex.join([sys.executable, *pipArguments])}\n\n"
-            "The repository's current default branch will be downloaded. Its "
-            "exact commit will be reported before installation.\n\n"
+            f"Commands:\n{commandText}\n\n"
             "Pip executes package build code and may download or change "
             "dependencies. Existing nonempty directories will not be replaced.\n\n"
             "Restart the notebook kernel after installation."
         )
 
         if not pglDialogs.confirm(
-            "Download and install GLMsingle?",
+            "Install GLMsingle?",
             title="Install GLMsingle",
             details=details,
-            confirmButtonText="Download and install",
+            confirmButtonText="Install",
         ):
             return None
 
         self.lastResult = None
         self.lastInstallationResults = []
+        self.lastInstallationCommit = None
 
         def runStep(runner, arguments, *, cwd=None):
             try:
@@ -8161,38 +8321,32 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
 
         try:
             # Recheck after the dialog, before modifying the filesystem.
-            if not requireUnusedDestination(): return None
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            currentMode = checkoutMode()
+            if currentMode is None: return None
+            if currentMode != mode:
+                raise ValueError("The GLMsingle source directory changed. Review the installation again.")
 
-            pglMessages.message(f"Downloading GLMsingle into {destination}")
-            runStep(gitRunner, cloneArguments)
+            if mode == "clone":
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                pglMessages.message(f"Downloading GLMsingle into {destination}")
+                runStep(gitRunner, cloneArguments)
+            if not self._isSourceCheckout(destination):
+                raise ValueError("The source directory does not contain a valid GLMsingle package.")
 
-            pglMessages.message("Downloaded GLMsingle commit:")
-            commitResult = runStep(
-                gitRunner,
-                ["rev-parse", "HEAD"],
-                cwd=destination,
-            )
-            commit = commitResult.stdoutPath.read_text(encoding="utf-8").strip()
-            self.lastInstallationCommit = commit
-
-            if not any((destination / name).is_file() for name in ("pyproject.toml", "setup.py")):
-                raise ValueError(
-                    "The downloaded repository has no supported Python package "
-                    "definition at its root. The checkout and logs were retained; "
-                    "pip was not run."
-                )
+            if gitRunner is not None and (destination / ".git").exists():
+                commitResult = runStep(gitRunner, ["rev-parse", "HEAD"], cwd=destination)
+                self.lastInstallationCommit = commitResult.stdoutPath.read_text(encoding="utf-8").strip()
 
             pglMessages.message(f"Installing GLMsingle into {sys.executable}")
             result = runStep(pythonRunner, pipArguments)
 
             pglMessages.message(
-                f"GLMsingle download and pip installation completed.\n"
+                f"GLMsingle installation completed.\n"
                 f"Checkout: {destination}\n"
-                f"Commit: {commit}\n"
-                f"Pip logs: {result.logDirectory}\n"
-                "Restart the kernel, then validate GLMsingle."
+                f"Commit: {self.lastInstallationCommit or '(unavailable)'}\n"
+                f"Pip logs: {result.logDirectory}"
             )
+            self.printInstallationNotice()
             return result
 
         except Exception as error:
@@ -8207,6 +8361,5 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
                 f"GLMsingle installation did not complete: {type(error).__name__}: {error}\n"
                 f"Command logs:\n{logText}\n"
                 "Downloaded files, if any, were retained. Nothing was automatically deleted.",
-                level=1,
             )
             return None

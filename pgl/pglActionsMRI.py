@@ -42,7 +42,7 @@ class pglActionsMRI(pglActionCollection):
             if not directory: continue
             path = Path(directory).expanduser().resolve()
             if not path.is_dir():
-                raise ValueError(f"MATLAB toolbox directory is missing: {path}. Update the MATLAB tool settings.")
+                raise matlab._setupError("Toolbox not configured", f"Configured MATLAB toolbox directory is missing: {path}.")
             directories.append(str(path))
         (staging / "toolboxes.json").write_text(json.dumps(directories), encoding="utf-8")
         # User-supplied values travel as data. Callers provide fixed scripts and names.
@@ -324,7 +324,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             from pathlib import Path
             from tempfile import TemporaryDirectory
 
-            from .pglExternalTools import pglMATLAB
+            from .pglExternalTools import pglMATLAB, pglToolSetupError
 
             try:
                 if not self.destination.strip() or "://" in self.destination or "\x00" in self.destination:
@@ -335,6 +335,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     raise FileExistsError(f"Destination already exists: {destination}. Choose a new mrTools session directory.")
                 group, scans, anatomies = self._plan(session)
                 matlab = pglMATLAB()
+                matlab._requireAvailable()
                 with TemporaryDirectory(prefix=".pgl-mrtools-", dir=destination.parent) as temporary:
                     staging = Path(temporary)
                     stagedSession = staging / "session"
@@ -384,6 +385,8 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     }, indent=2, allow_nan=False) + "\n", encoding="utf-8")
                     self._initialize(staging, matlab)
                     self._publish(stagedSession, destination)
+            except pglToolSetupError:
+                raise
             except (ValueError, OSError, RuntimeError) as error:
                 self.setError(errorString=f"Could not export an mrTools session. {error}")
                 return
@@ -620,7 +623,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             from pathlib import Path
             from tempfile import TemporaryDirectory
 
-            from .pglExternalTools import pglMATLAB
+            from .pglExternalTools import pglMATLAB, pglToolSetupError
 
             try:
                 if session.mri is None: raise ValueError("Attach the MRI data and GLMsingle fit before exporting.")
@@ -637,6 +640,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if any(os.path.lexists(path) for path in (analysisPath, sidecarPath)):
                     raise FileExistsError(f"Analysis {self.analysisName} already exists. Choose a new analysisName.")
                 matlab = pglMATLAB()
+                matlab._requireAvailable()
                 with TemporaryDirectory(prefix=".pgl-glmsingle-", dir=directory) as temporary:
                     staging = Path(temporary)
                     stagedSession = staging / "session"
@@ -658,6 +662,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     except BaseException:
                         sidecarPath.unlink()
                         raise
+            except pglToolSetupError:
+                raise
             except (ValueError, KeyError, OSError, RuntimeError) as error:
                 self.setError(errorString=f"Could not export the GLMsingle overlay. {error}")
                 return
@@ -3312,12 +3318,20 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if any(not isinstance(name, str) for name in self.glmOptions):
                 raise TypeError("GLMsingle option names must be strings.")
 
-            from glmsingle.glmsingle import GLM_single
+            from .pglExternalTools import pglGLMsingle
 
-            inspect.signature(GLM_single).bind(params={})
-            inspect.signature(GLM_single.fit).bind(
-                None, [], [], stimdur=1.0, tr=1.0, outputdir=None, figuredir=None,
-            )
+            try:
+                from glmsingle.glmsingle import GLM_single
+                inspect.signature(GLM_single).bind(params={})
+                inspect.signature(GLM_single.fit).bind(
+                    None, [], [], stimdur=1.0, tr=1.0, outputdir=None, figuredir=None,
+                )
+            except Exception as error:
+                status = "Not installed" if isinstance(error, ModuleNotFoundError) and error.name == "glmsingle" else "Not verified"
+                raise pglGLMsingle._setupError(
+                    status, f"{error}. After a successful repair, restart the notebook kernel.",
+                    commands=("pglGLMsingle.validate(timeout=120, repair=True)",),
+                ) from error
 
         def _modelParams(self):
             """Build explicit model and output settings for GLMsingle."""

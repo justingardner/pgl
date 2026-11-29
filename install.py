@@ -4,20 +4,19 @@ Install PGL (requires Conda / Miniforge).
 
 Run from the PGL repository folder:
 
-    python install.py all        # pgl, pgl_mne, and pgl_mri
-    python install.py analysis   # pgl
-    python install.py mne        # pgl_mne
-    python install.py mri        # pgl_mri
+    python install.py                  # All supported features in pgl
+    python install.py --omit mri,mne    # Skip MRI and MNE dependencies
+    python install.py --omit macos      # Skip macOS graphics and acquisition
 
 Already installed? Add --update:
-    python install.py all --update
+    python install.py --update
 
-On macOS, all profiles include graphics and acquisition support.
-Native builds require Apple's compiler tools:
+macOS graphics and acquisition are omitted automatically on Linux and Windows.
+Native macOS builds require Apple's compiler tools:
     xcode-select --install
 
-After installation, activate the environment you want:
-    conda activate pgl           # Or pgl_mne / pgl_mri
+After installation, activate the environment:
+    conda activate pgl
 
 No activation is needed before installation. Use python3 if needed.
 PGL is installed in editable mode; keep this repository folder in place.
@@ -31,18 +30,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from scripts.makeEnvironments import renderEnvironment
+from scripts.makeEnvironments import FEATURES, renderEnvironment
 
 
 ROOT = Path(__file__).resolve().parent
 
-PROFILES = {
-    "analysis": "pgl",
-    "mne": "pgl_mne",
-    "mri": "pgl_mri",
-}
-
-def find_conda():
+# ========================================================================
+def findConda():
     # CONDA_EXE can locate Conda even when its executable is not on PATH.
     candidates = [os.environ.get("CONDA_EXE"), "conda"]
 
@@ -58,7 +52,8 @@ def find_conda():
     )
 
 
-def check_native_requirements():
+# ========================================================================
+def checkNativeRequirements():
     xcrun = shutil.which("xcrun")
     if xcrun:
         result = subprocess.run(
@@ -73,80 +68,60 @@ def check_native_requirements():
     raise RuntimeError(
         "Apple's command-line compiler tools were not found. "
         "Run 'xcode-select --install', complete the installation, "
-        "then run this script again."
+        "then run this script again. Use --omit macos for analysis without native graphics."
     )
 
 
+# ========================================================================
 def run(command, env=None):
     # Display only; subprocess receives an argument list, not a shell command.
     print("\nRunning:", subprocess.list2cmdline(command), flush=True)
     subprocess.run(command, cwd=str(ROOT), env=env, check=True)
 
 
+# ========================================================================
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("profile", nargs="?", choices=("all",), help=argparse.SUPPRESS)
     parser.add_argument(
-        "profile",
-        choices=("all", *PROFILES, "native"),
-        help="Install all environments or choose one profile. On macOS, native is an alias for analysis.",
+        "-omit", "--omit",
+        action="append",
+        default=[],
+        metavar="FEATURES",
+        help="Skip comma-separated features: mri, mne, macos.",
     )
     parser.add_argument(
         "--update",
         action="store_true",
-        help="Update existing environments instead of creating new ones.",
+        help="Update the existing pgl environment.",
     )
     args = parser.parse_args()
 
-    buildNative = sys.platform == "darwin"
-    profile = args.profile
-    if profile == "native":
-        if not buildNative:
-            raise RuntimeError("The native alias requires macOS. Use analysis, mne, or mri on Windows and Linux.")
-        profile = "analysis"
-    environmentNames = list(PROFILES.values()) if profile == "all" else [PROFILES[profile]]
+    omitted = {feature.strip().lower() for value in args.omit for feature in value.split(",")}
+    unknown = omitted - FEATURES.keys()
+    if unknown:
+        parser.error(f"unknown --omit feature(s): {', '.join(repr(feature) for feature in sorted(unknown))}. Choose mri, mne, or macos.")
 
-    # Check prerequisites before creating or updating any environments.
-    conda = find_conda()
-    if buildNative: check_native_requirements()
+    if sys.platform != "darwin": omitted.add("macos")
+    buildNative = "macos" not in omitted
+    conda = findConda()
+    if buildNative: checkNativeRequirements()
 
     # Override any inherited setting in the editable-install subprocess.
     buildEnv = os.environ.copy()
     buildEnv["PGL_BUILD_NATIVE"] = "1" if buildNative else "0"
 
     with TemporaryDirectory(prefix="pgl-environments-") as temporaryDir:
-        for environmentName in environmentNames:
-            yamlPath = Path(temporaryDir) / f"{environmentName}.yml"
-            yamlPath.write_text(renderEnvironment(environmentName, macOS=buildNative), encoding="utf-8")
-            print(f"\nInstalling PGL in {environmentName}", flush=True)
+        yamlPath = Path(temporaryDir) / "environment.yml"
+        yamlPath.write_text(renderEnvironment(omit=omitted), encoding="utf-8")
+        print("\nInstalling PGL in pgl", flush=True)
+        run([conda, "env", "update" if args.update else "create", "--name", "pgl", "--file", str(yamlPath)])
+        run([
+            conda, "run", "--no-capture-output", "--name", "pgl", "python",
+            "-m", "pip", "install", "--no-deps", "--no-build-isolation", "-e", str(ROOT),
+        ], env=buildEnv)
 
-            run([
-                conda,
-                "env",
-                "update" if args.update else "create",
-                "--name",
-                environmentName,
-                "--file",
-                str(yamlPath),
-            ])
-            run([
-                conda,
-                "run",
-                "--no-capture-output",
-                "--name",
-                environmentName,
-                "python",
-                "-m",
-                "pip",
-                "install",
-                "--no-deps",
-                "--no-build-isolation",
-                "-e",
-                str(ROOT),
-            ], env=buildEnv)
-
-    print("\nInstallation complete. Activate an environment with:")
-    for environmentName in environmentNames:
-        print(f"    conda activate {environmentName}")
+    print("\nInstallation complete. Activate the environment with:\n    conda activate pgl")
 
 if __name__ == "__main__":
     try:

@@ -1085,6 +1085,8 @@ class pglActions(pglActionCollection):
             if progress is not None: progress(0, "Checking dcm2niix availability")
             tool = pglDcm2niix()
             toolAvailable = tool.checkAvailable(cacheDirectory=cachePath)
+            if not toolAvailable:
+                pglMessages.warning(str(tool._conversionSetupError()), wrapText=False)
 
             conversionRoot = cacheDirectory / "pgl-dicom-conversions"
             conversionRoot.mkdir(parents=True, exist_ok=True)

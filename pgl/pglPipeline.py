@@ -2574,7 +2574,8 @@ class pglAction(pglActionable):
         capture on different threads is rejected.
 
         Ordinary scientific exceptions warn and return None. Interruptions are
-        recorded and propagated. Tracebacks are printed live and saved.
+        recorded and propagated. Unexpected failures print live tracebacks.
+        External-tool setup failures report the status and recovery commands.
 
         Log setup failure prevents scientific execution. Archival failures
         warn without replacing the scientific outcome. Files remain local for
@@ -2585,7 +2586,7 @@ class pglAction(pglActionable):
         """
         import traceback
 
-        from .pglExternalTools import pglExecutionRecorder
+        from .pglExternalTools import pglExecutionRecorder, pglToolExecutionError, pglToolSetupError
 
         if getattr(self, "_executionInProgress", False):
             pglMessages.warning(
@@ -2705,31 +2706,36 @@ class pglAction(pglActionable):
                         self.error = error
                         self.status = pglActionStatus.FAILED
 
-                        # Handle a closed SFTP source without a live traceback.
-                        # Keep asyncssh optional for installations which do not use it.
-                        try:
-                            from asyncssh.sftp import SFTPNoConnection
-                        except ImportError:
-                            closedSFTP = False
+                        setupError = error
+                        while isinstance(setupError, pglToolExecutionError):
+                            setupError = setupError.__cause__
+                        if isinstance(setupError, pglToolSetupError):
+                            self.error = setupError
+                            pglMessages.warning(f"Action {self.name} stopped. {setupError}", wrapText=False)
                         else:
-                            closedSFTP = isinstance(error, SFTPNoConnection)
+                            # Handle a closed SFTP source without a live traceback.
+                            # Keep asyncssh optional for installations which do not use it.
+                            try:
+                                from asyncssh.sftp import SFTPNoConnection
+                            except ImportError:
+                                closedSFTP = False
+                            else:
+                                closedSFTP = isinstance(error, SFTPNoConnection)
 
-                        if closedSFTP:
-                            pglMessages.warning(
-                                f"Action {self.name} could not complete: a required "
-                                "remote file connection is no longer open. "
-                                "Restore access and reconnect the source, or reload the "
-                                "saved session after preserving any unsaved work. "
-                                "Then retry the action. "
-                                "The action remains marked failed; any changes made "
-                                "before the failure were not automatically rolled back.",
-                                level=0,
-                            )
-                        else:
-                            traceback.print_exc()
-                            pglMessages.warning(
-                                f"Error running action {self.name}: {error}"
-                            )
+                            if closedSFTP:
+                                pglMessages.warning(
+                                    f"Action {self.name} could not complete: a required "
+                                    "remote file connection is no longer open. "
+                                    "Restore access and reconnect the source, or reload the "
+                                    "saved session after preserving any unsaved work. "
+                                    "Then retry the action. "
+                                    "The action remains marked failed; any changes made "
+                                    "before the failure were not automatically rolled back.",
+                                    level=0,
+                                )
+                            else:
+                                traceback.print_exc()
+                                pglMessages.warning(f"Error running action {self.name}: {error}")
 
                     finally:
                         # Finalize tool provenance and product commitment using
@@ -4028,6 +4034,8 @@ class pglPipeline(pglAction):
     # ==============================================================
     def _runSteps(self, session, recipe, first, last, *, allowCodeMismatch=False, configured=False):
         """Execute a prepared recipe range and pass each result to the next step."""
+        from .pglExternalTools import pglToolSetupError
+
         label = "Configured action" if configured else f"Pipeline {self.name!r}"
         reportFailure = pglMessages.warning if configured else self.setError
         working = session
@@ -4042,7 +4050,12 @@ class pglPipeline(pglAction):
                 result = action.run(session=working)
 
             if action.status == pglActionStatus.FAILED:
-                reportFailure(f"{label} step [{index}] {action.name} failed: {action.error}")
+                if isinstance(action.error, pglToolSetupError):
+                    if not configured:
+                        self.error = action.error
+                        self.status = pglActionStatus.FAILED
+                else:
+                    reportFailure(f"{label} step [{index}] {action.name} failed: {action.error}")
                 return None
 
             # Skipped steps have no universal output contract yet. Refuse to
