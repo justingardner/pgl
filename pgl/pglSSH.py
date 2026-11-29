@@ -31,8 +31,17 @@ class _pglSFTPFile(io.BufferedIOBase):
     Successful Paramiko writes returning None are normalized to byte counts.
     Stored-byte verification remains the publication caller's responsibility.
 
+    Bulk reads of read-only files pipeline exactly the requested byte range
+    with Paramiko prefetch, instead of paying one network round-trip per
+    32 KB block. The read consumes everything it prefetched, so nothing is
+    downloaded beyond what the caller asked for. Small reads (headers,
+    random access) use ordinary requests.
+
     Closing this object closes its file handle, not the SSH connection.
     """
+
+    # Reads at least this large are treated as sequential bulk transfers.
+    prefetchThreshold = 1024 * 1024
 
     # +++++++++++++++++++++++++++++ __init__ ++++++++++++++++++++++++++++++++
     def __init__(self, handle, mode, lock):
@@ -41,6 +50,7 @@ class _pglSFTPFile(io.BufferedIOBase):
         self._handle = handle
         self._mode = mode
         self._ioLock = lock
+        self._sizeBytes = None
 
     # +++++++++++++++++++++++++++++ readable ++++++++++++++++++++++++++++++++
     def readable(self):
@@ -59,12 +69,30 @@ class _pglSFTPFile(io.BufferedIOBase):
 
     # +++++++++++++++++++++++++++++++ read ++++++++++++++++++++++++++++++++++
     def read(self, size=-1):
-        """Read bytes while holding the shared SFTP lock."""
+        """Read bytes while holding the shared SFTP lock.
+
+        A bulk read (size < 0 or >= prefetchThreshold) of a read-only file
+        prefetches exactly the range this call returns, so no requests or
+        buffered data outlive the call. Prefetch sends its requests from a
+        short-lived Paramiko thread; Paramiko serializes those sends and routes
+        each response by request number, and the shared lock is held until
+        every response for this range has been consumed.
+        """
         with self._ioLock:
             self._checkClosed()
 
             if not self.readable():
                 raise io.UnsupportedOperation("File is not readable.")
+
+            # Pipeline bulk reads; leave small/random reads alone.
+            bulkRead = size is None or size < 0 or size >= self.prefetchThreshold
+            if bulkRead and self._mode == "rb":
+                # Read-only payloads do not change size; stat once. Clamp to
+                # EOF because Paramiko reports past-EOF prefetch as an error.
+                if self._sizeBytes is None: self._sizeBytes = self._handle.stat().st_size
+                start = self._handle.tell()
+                end = self._sizeBytes if size is None or size < 0 else min(start + size, self._sizeBytes)
+                if end > start: self._handle.prefetch(file_size=end)
 
             return self._handle.read(size)
 
@@ -170,7 +198,8 @@ class _pglSFTPClient:
         """Open a file with exclusive-mode and write-count compatibility.
 
         Disable file buffering and do not enable Paramiko write pipelining.
-        This keeps each operation synchronous while it holds the shared lock.
+        This keeps each write synchronous while it holds the shared lock.
+        Read-only handles may start prefetch on a bulk read (see _pglSFTPFile).
         """
         remoteMode = mode.replace("x", "wx") if "x" in mode else mode
 
@@ -199,8 +228,9 @@ class _pglSFTPClient:
     def __getattr__(self, name):
         """Delegate synchronous client methods under the shared lock.
 
-        Transfer helpers disable prefetch because its background requests
-        would otherwise escape the serialized operation.
+        Transfer helpers (get/getfo) disable prefetch so each whole transfer
+        completes within one locked call. _pglSFTPFile.read() enables it for
+        bulk reads of read-only handles.
 
         Private state and direct channel access are intentionally unavailable
         through this facade.

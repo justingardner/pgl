@@ -806,11 +806,11 @@ class pglDatabase:
                     databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
 
                     table = sql.Identifier(postgres.databaseSchema, "session")
-                    statement = sql.SQL("SELECT origin, contract_version, description, checkpoint_name FROM {} WHERE session_id = %s AND (%s OR deleted_at IS NULL)").format(table)
+                    statement = sql.SQL("SELECT origin, contract_version, description, checkpoint_name, meta FROM {} WHERE session_id = %s AND (%s OR deleted_at IS NULL)").format(table)
                     checkpoint = connection.execute(statement, (sessionID, includeDeleted)).fetchone()
 
                     if checkpoint is not None:
-                        origin, contractVersion, description, checkpointName = checkpoint
+                        origin, contractVersion, description, checkpointName, checkpointMeta = checkpoint
                         loadOptions = {
                             "storageOptionsByBackend": storageOptionsByBackend,
                             "includeDeleted": includeDeleted,
@@ -886,8 +886,8 @@ class pglDatabase:
             session._checkpointBinding = pendingBinding
             session._checkpointPostgres = pendingPostgres
 
-            scanCount = len(session.mri.scans) if session.mri is not None else 0
-            pglMessages.message(f"Loaded session {sessionID} with {len(session.runs or [])} behavioral run(s) and {scanCount} MRI scan(s).")
+            # Keep overview failures inside the cleanup boundary too.
+            cls._printLoadedSessionHeader(session, checkpoint[4])
 
         except psycopg.Error as error:
             closeFailedLoad()
@@ -4932,6 +4932,7 @@ class pglDatabase:
                 progress(0, "Verifying archived acquisition labels")
 
             metadata = cls._behaviorLabelMetadata(manifest, archive)
+            acquisition = cls._behaviorAcquisitionMetadata(manifest, archive)
             subjectsByRun = {run["path"]: metadata["labels"][run["index"]]["subjectID"] for run in manifest["runs"]}
             subjectsByName = {}
 
@@ -4965,7 +4966,7 @@ class pglDatabase:
 
                 checkpointID = sessionID
 
-            cls._recordSessionLabelMetadata(connection, postgres, checkpointID, metadata)
+            cls._recordSessionLabelMetadata(connection, postgres, checkpointID, metadata, acquisition=acquisition)
             registeredPayloads = {}
 
             def registerPayload(record, fileProgress=None):
@@ -5389,7 +5390,8 @@ class pglDatabase:
     # ++++++++++++++++++++++++++++ getOrCreateFile ++++++++++++++++++++++++++++
     # Advanced database/checkpoint API. Observe the connection and transaction requirements in the
     # docstring.
-    # Direct callers in this module: _registerSessionBundleFiles, registerStagedRawCheckpoint.
+    # Direct callers in this module: _registerMixedDerivedSessionFiles, _registerSessionBundleFiles,
+    # registerStagedRawCheckpoint.
     @staticmethod
     def getOrCreateFile(connection, postgres, sha256, sizeBytes):
         """Return a file_id for a content identity.
@@ -5524,7 +5526,8 @@ class pglDatabase:
     # ++++++++++++++++++++++++++ attachCheckpointFile +++++++++++++++++++++++++
     # Advanced database/checkpoint API. Observe the connection and transaction requirements in the
     # docstring.
-    # Direct callers in this module: _registerSessionBundleFiles, registerStagedRawCheckpoint.
+    # Direct callers in this module: _registerMixedDerivedSessionFiles, _registerSessionBundleFiles,
+    # registerStagedRawCheckpoint.
     @staticmethod
     def attachCheckpointFile(connection, postgres, sessionID, name, fileID, role=None, subjectID=None):
         """Attach a file to an in-progress checkpoint.
@@ -6001,14 +6004,60 @@ class pglDatabase:
 
         return cls.getOrCreateStorageBackend(connection, postgres, backendName, kind, configuredRoot)
 
+    # ++++++++++++++++++++++ _printLoadedSessionHeader ++++++++++++++++++++++
+    # Direct callers in this module: loadSession.
+    @classmethod
+    def _printLoadedSessionHeader(cls, session, meta):
+        """Print the session header from checkpoint metadata when possible.
+
+        Labels come from meta.pgl_session_labels and acquisition time from
+        meta.pgl_acquisition, so no behavioral run files are read. Older
+        checkpoints without pgl_acquisition read only run data.json for the
+        time; without valid labels this falls back to session.print().
+        """
+        from .pglSession import pglSession
+
+        runs = session.runs or []
+        meta = meta if isinstance(meta, dict) else {}
+
+        try:
+            labels = cls._validateSessionLabelMetadata(meta["pgl_session_labels"], runCount=len(runs))["labels"]
+        except (KeyError, TypeError, ValueError):
+            labels = None
+
+        try:
+            acquisition = cls._validateAcquisitionMetadata(meta["pgl_acquisition"])
+        except (KeyError, TypeError, ValueError):
+            acquisition = None
+
+        # Validation above requires labels to match these runs exactly.
+        if labels is None:
+            session.print(headerOnly=True)
+            return
+
+        if acquisition is not None:
+            acquisitionDateTime = acquisition["acquisitionDateTime"]
+        else:
+            # Checkpoints saved before pgl_acquisition existed: read run data only.
+            times = [pglSession._parseStartDateTime(run.data.startDateTime if run.data is not None else None, f"Run {index}") for index, run in enumerate(runs)]
+            acquisitionTime = pglSession._earliestAcquisitionTime([value for value in times if value is not None])
+            acquisitionDateTime = acquisitionTime.isoformat() if acquisitionTime is not None else None
+
+        session._printHeader(session._summaryInfo(labels, acquisitionDateTime))
+
     # +++++++++++++++++++++++ _prepareCheckpointBaseline ++++++++++++++++++++++
     # Direct callers in this module: _bindCheckpointBaseline, saveSession.
     @classmethod
-    def _prepareCheckpointBaseline(cls, session, sessionID, postgres):
+    def _prepareCheckpointBaseline(cls, session, sessionID, postgres, historyHashes=None):
         """Build runtime checkpoint metadata without modifying the session.
 
         Caller must establish that the supplied history corresponds to the
         checkpoint being loaded or published.
+
+        historyHashes may supply per-entry hashes already verified against
+        the stored history (see _readSessionHistory). They are used only when
+        their count matches session.actionHistory; otherwise each entry is
+        serialized and hashed here.
 
         Preparation can serialize history and fail, so saves must perform it
         before commit. Assignment to the working object happens afterward.
@@ -6023,12 +6072,16 @@ class pglDatabase:
         if type(sessionID) is not int or not 0 <= sessionID <= 9223372036854775807:
             raise ValueError("sessionID must be a nonnegative PostgreSQL bigint.")
 
-        historyHashes = []
+        # Reuse verified hashes from loading when they cover the whole history.
+        if historyHashes is not None and len(historyHashes) == len(session.actionHistory):
+            historyHashes = list(historyHashes)
+        else:
+            historyHashes = []
 
-        for entry in session.actionHistory:
-            document = json.loads(entry.toJSON())
-            content = cls.encodeRawManifest(document)
-            historyHashes.append(hashlib.sha256(content).hexdigest())
+            for entry in session.actionHistory:
+                document = json.loads(entry.toJSON())
+                content = cls.encodeRawManifest(document)
+                historyHashes.append(hashlib.sha256(content).hexdigest())
 
         return {
             "version": 1,
@@ -6048,8 +6101,12 @@ class pglDatabase:
         before commit and installs it only after successful publication.
 
         Never clears failed-action safety state.
+
+        Consumes transient session._checkpointHistoryHashes left by session
+        bundle reconstruction, so they cannot outlive the loaded history.
         """
-        baseline = cls._prepareCheckpointBaseline(session, sessionID, postgres)
+        historyHashes = session.__dict__.pop("_checkpointHistoryHashes", None)
+        baseline = cls._prepareCheckpointBaseline(session, sessionID, postgres, historyHashes=historyHashes)
         session._checkpointBaseline = baseline
 
     @staticmethod
@@ -6548,6 +6605,9 @@ class pglDatabase:
             )
             session.uuid = history.uuid
             session.actionHistory = list(history.actionHistory)
+
+            # Transient: consumed once by _bindCheckpointBaseline in loadSession.
+            session._checkpointHistoryHashes = getattr(history, "_checkpointHistoryHashes", None)
 
             if not session.runs and metadata is not None:
                 session.experimentName = metadata["labels"][0]["experimentName"]
@@ -9102,7 +9162,8 @@ class pglDatabase:
         if progress is not None:
             progress(0.95, "Writing current MRI annotations and acquisition references")
 
-        content = json.dumps(descriptor, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
+        # Compact: machine-read descriptor; indentation roughly doubled its size.
+        content = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         if len(content) > 64 * 1024 * 1024:
             raise ValueError("Derived MRI descriptor exceeds the supported size limit.")
 
@@ -10819,9 +10880,12 @@ class pglDatabase:
                 if progress is not None: progress(0.02, "Verifying archived checkpoint history")
                 _, historyMetadata = cls._readSessionHistory(archive, len(manifest["runs"]))
 
+                acquisition = None
+
                 if manifest["runs"]:
                     if progress is not None: progress(0.03, "Verifying archived acquisition labels")
                     metadata = cls._behaviorLabelMetadata(manifest, archive)
+                    acquisition = cls._behaviorAcquisitionMetadata(manifest, archive)
 
                     if historyMetadata is not None and historyMetadata != metadata:
                         raise ValueError("History labels differ from archived behavioral experiment settings.")
@@ -10836,7 +10900,7 @@ class pglDatabase:
                     }
 
                 if progress is not None: progress(0.04, "Registering verified checkpoint labels")
-                cls._recordSessionLabelMetadata(connection, postgres, sessionID, metadata)
+                cls._recordSessionLabelMetadata(connection, postgres, sessionID, metadata, acquisition=acquisition)
 
                 subjectsByRun = {
                     run["path"]: metadata["labels"][run["index"]]["subjectID"]
@@ -11147,9 +11211,11 @@ class pglDatabase:
                 if "mne" in manifest: cls._verifyMNEInventory(manifest, archive)
 
                 _, historyMetadata = cls._readSessionHistory(archive, len(manifest["runs"]))
+                acquisition = None
 
                 if manifest["runs"]:
                     metadata = cls._behaviorLabelMetadata(manifest, archive)
+                    acquisition = cls._behaviorAcquisitionMetadata(manifest, archive)
                     if historyMetadata != metadata:
                         raise ValueError("Current history labels differ from uploaded behavioral settings.")
                 else:
@@ -11160,7 +11226,7 @@ class pglDatabase:
             finally:
                 archive.close()
 
-            cls._recordSessionLabelMetadata(connection, postgres, sessionID, metadata)
+            cls._recordSessionLabelMetadata(connection, postgres, sessionID, metadata, acquisition=acquisition)
 
             subjectsByRun = {
                 run["path"]: metadata["labels"][run["index"]]["subjectID"]
@@ -12196,6 +12262,9 @@ class pglDatabase:
         Returns the existing (history, labels) tuple.
         Validated correspondence is carried temporarily on
         history._checkpointScanRunCorrespondence for session reconstruction.
+        Per-entry history hashes are carried on history._checkpointHistoryHashes
+        so loading does not need to re-serialize every action to bind its
+        checkpoint baseline.
 
         Only correspondence structure is checked here. Endpoint verification
         is deferred until the session's matches are resolved.
@@ -12238,10 +12307,16 @@ class pglDatabase:
         # Install runtime transport metadata only after the serialization
         # round-trip check. This is not an action or a replay instruction.
         history._checkpointScanRunCorrespondence = correspondence
+
+        # The round-trip check above proves each stored entry equals that
+        # entry's own serialization, so hash the verified documents directly.
+        # These match _prepareCheckpointBaseline's toJSON-based hashes.
+        history._checkpointHistoryHashes = [hashlib.sha256(cls.encodeRawManifest(entry)).hexdigest() for entry in document.get("actionHistory", [])]
         return history, labels
 
     # +++++++++++++++++++++++++ _behaviorLabelMetadata ++++++++++++++++++++++++
-    # Direct callers in this module: _registerSessionBundleFiles, registerStagedRawCheckpoint,
+    # Direct callers in this module: _registerMixedDerivedSessionFiles, _registerSessionBundleFiles,
+    # registerStagedRawCheckpoint.
     # saveDerivedSessionFiles, saveRawSessionFiles.
     @classmethod
     def _behaviorLabelMetadata(cls, manifest, filesystem):
@@ -12270,6 +12345,55 @@ class pglDatabase:
 
         metadata = {"version": 1, "labels": labels}
         return cls._validateSessionLabelMetadata(metadata, runCount=len(manifest["runs"]))
+
+    # ++++++++++++++++++++++ _behaviorAcquisitionMetadata ++++++++++++++++++++
+    # Direct callers in this module: _registerMixedDerivedSessionFiles, _registerSessionBundleFiles,
+    # registerStagedRawCheckpoint.
+    @classmethod
+    def _behaviorAcquisitionMetadata(cls, manifest, filesystem):
+        """Read the session acquisition time from archived behavioral data.
+
+        Uses the earliest run data.json startDateTime, with the same parsing
+        rules as pglSession.info(). Stored in session.meta so loadSession can
+        print the header without reading every run's data.json.
+
+        Returns {"version": 1, "acquisitionDateTime": ISO string or None}.
+        """
+        from .pglSession import pglSession
+
+        acquisitionTimes = []
+
+        for runRecord in manifest["runs"]:
+            path = posixpath.join(runRecord["path"], "data.json")
+
+            with filesystem.open(path, "rt", encoding="utf-8") as source:
+                data = json.load(source)
+
+            if not isinstance(data, dict):
+                raise ValueError(f"Behavioral data must contain a JSON object: {path}")
+
+            acquisitionTime = pglSession._parseStartDateTime(data.get("startDateTime"), path)
+            if acquisitionTime is not None: acquisitionTimes.append(acquisitionTime)
+
+        acquisitionTime = pglSession._earliestAcquisitionTime(acquisitionTimes)
+        metadata = {"version": 1, "acquisitionDateTime": acquisitionTime.isoformat() if acquisitionTime is not None else None}
+        return cls._validateAcquisitionMetadata(metadata)
+
+    # ++++++++++++++++++++++ _validateAcquisitionMetadata ++++++++++++++++++++
+    # Direct callers in this module: _behaviorAcquisitionMetadata, _recordSessionLabelMetadata, loadSession.
+    @staticmethod
+    def _validateAcquisitionMetadata(metadata):
+        """Validate the versioned session acquisition-time record."""
+        from .pglSession import pglSession
+
+        if not isinstance(metadata, dict) or set(metadata) != {"version", "acquisitionDateTime"}:
+            raise ValueError("Invalid session acquisition metadata fields.")
+
+        if type(metadata["version"]) is not int or metadata["version"] != 1:
+            raise ValueError("Unsupported session acquisition metadata version.")
+
+        pglSession._parseStartDateTime(metadata["acquisitionDateTime"], "acquisitionDateTime")
+        return metadata
 
     # +++++++++++++++++++++ _validateSessionLabelMetadata +++++++++++++++++++++
     # Direct callers in this module: _behaviorLabelMetadata, _readSessionHistory,
@@ -12321,13 +12445,22 @@ class pglDatabase:
         return metadata
 
     # ++++++++++++++++++++++ _recordSessionLabelMetadata ++++++++++++++++++++++
-    # Direct callers in this module: _registerSessionBundleFiles, registerStagedRawCheckpoint.
+    # Direct callers in this module: _registerMixedDerivedSessionFiles, _registerSessionBundleFiles,
+    # registerStagedRawCheckpoint.
     @classmethod
-    def _recordSessionLabelMetadata(cls, connection, postgres, sessionID, metadata):
-        """Mirror verified payload labels into an active in-progress checkpoint."""
+    def _recordSessionLabelMetadata(cls, connection, postgres, sessionID, metadata, acquisition=None):
+        """Mirror verified payload labels into an active in-progress checkpoint.
+
+        acquisition, when given, is a _behaviorAcquisitionMetadata record
+        stored as meta.pgl_acquisition for fast header display on load.
+        """
         from psycopg.types.json import Jsonb
 
         cls._validateSessionLabelMetadata(metadata)
+        meta = {"pgl_session_labels": metadata}
+
+        if acquisition is not None:
+            meta["pgl_acquisition"] = cls._validateAcquisitionMetadata(acquisition)
         subjects = sorted({record["subjectID"] for record in metadata["labels"] if record["subjectID"] is not None})
 
         for subjectID in subjects:
@@ -12335,7 +12468,7 @@ class pglDatabase:
 
         table = sql.Identifier(postgres.databaseSchema, "session")
         statement = sql.SQL("UPDATE {} SET meta = COALESCE(meta, '{{}}'::jsonb) || %s::jsonb WHERE session_id = %s AND status = 'in_progress' AND deleted_at IS NULL RETURNING session_id").format(table)
-        row = connection.execute(statement, (Jsonb({"pgl_session_labels": metadata}), sessionID)).fetchone()
+        row = connection.execute(statement, (Jsonb(meta), sessionID)).fetchone()
 
         if row is None:
             raise ValueError("Session labels can only be recorded on an active in-progress checkpoint.")

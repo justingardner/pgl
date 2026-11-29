@@ -2549,17 +2549,8 @@ class pglSession(pglActionable):
         Acquisition dates for MNE/MRI-only sessions are not extracted here.
         Returns new dictionaries/lists, not references to session collections.
         """
-        from datetime import datetime
-
         runs = list(self.runs or [])
         labels = self.getSessionLabels()
-
-        # Preserve first-occurrence order and missing labels.
-        experimentNames = list(dict.fromkeys(record["experimentName"] for record in labels))
-        subjectIDs = list(dict.fromkeys(record["subjectID"] for record in labels))
-
-        protocol = getattr(self.filesystem, "protocol", None)
-        if isinstance(protocol, (tuple, list)): protocol = list(protocol)
 
         runInformation = []
         acquisitionTimes = []
@@ -2570,25 +2561,9 @@ class pglSession(pglActionable):
 
             run = runs[runIndex]
             data = run.data
-            acquisitionTime = None
             startDateTime = data.startDateTime if data is not None else None
-
-            if startDateTime is not None:
-                if not isinstance(startDateTime, str):
-                    raise TypeError(f"Run {runIndex}: startDateTime must be an ISO-formatted string.")
-
-                dateText = startDateTime.strip()
-
-                if dateText:
-                    # Support the ISO UTC suffix on older Python versions too.
-                    if dateText.endswith("Z"): dateText = dateText[:-1] + "+00:00"
-
-                    try:
-                        acquisitionTime = datetime.fromisoformat(dateText)
-                    except ValueError as error:
-                        raise ValueError(f"Run {runIndex}: invalid ISO startDateTime {startDateTime!r}.") from error
-
-                    acquisitionTimes.append(acquisitionTime)
+            acquisitionTime = self._parseStartDateTime(startDateTime, f"Run {runIndex}")
+            if acquisitionTime is not None: acquisitionTimes.append(acquisitionTime)
 
             runInformation.append({
                 **record,
@@ -2597,16 +2572,26 @@ class pglSession(pglActionable):
                 "acquisitionDateTime": acquisitionTime.isoformat() if acquisitionTime is not None else None,
             })
 
-        acquisitionTime = None
+        acquisitionTime = self._earliestAcquisitionTime(acquisitionTimes)
+        info = self._summaryInfo(labels, acquisitionTime.isoformat() if acquisitionTime is not None else None)
+        info["runs"] = runInformation
+        return info
 
-        if acquisitionTimes:
-            # Do not silently interpret missing timezone information as UTC.
-            timezoneStates = {value.utcoffset() is not None for value in acquisitionTimes}
+    # ++++++++++++++++++++++++++++ _summaryInfo +++++++++++++++++++++++++++++
+    def _summaryInfo(self, labels, acquisitionDateTime):
+        """Build the info() dictionary from already-known labels and time.
 
-            if len(timezoneStates) > 1:
-                raise ValueError("Cannot determine session acquisition time: behavioral startDateTime values mix timestamps with and without timezones.")
+        labels uses getSessionLabels() records. acquisitionDateTime is an ISO
+        string or None. Touches no behavioral run contents, so loaders can
+        build a header from verified checkpoint metadata. "runs" is empty;
+        info() fills in per-run details.
+        """
+        protocol = getattr(self.filesystem, "protocol", None)
+        if isinstance(protocol, (tuple, list)): protocol = list(protocol)
 
-            acquisitionTime = min(acquisitionTimes)
+        # Preserve first-occurrence order and missing labels.
+        experimentNames = list(dict.fromkeys(record["experimentName"] for record in labels))
+        subjectIDs = list(dict.fromkeys(record["subjectID"] for record in labels))
 
         # A session without a checkpoint ID must not report stale attribution
         # if the caller has explicitly cleared its identity.
@@ -2619,13 +2604,13 @@ class pglSession(pglActionable):
             "checkpointSavedDateTime": self.checkpointSavedDateTime if hasCheckpoint else None,
             "checkpointSavedTimezone": self.checkpointSavedTimezone if hasCheckpoint else None,
             "checkpointSavedBy": self.checkpointSavedBy if hasCheckpoint else None,
-            "acquisitionDateTime": acquisitionTime.isoformat() if acquisitionTime is not None else None,
+            "acquisitionDateTime": acquisitionDateTime,
             "experimentName": experimentNames[0] if len(experimentNames) == 1 else None,
             "subjectID": subjectIDs[0] if len(subjectIDs) == 1 else None,
             "experimentNames": experimentNames,
             "subjectIDs": subjectIDs,
-            "nRuns": len(runs),
-            "runs": runInformation,
+            "nRuns": len(self.runs or []),
+            "runs": [],
             "filesystemProtocol": protocol,
             "filesystemPrefix": self.filesystemPrefix,
             "hasMNE": self.mne is not None,
@@ -2638,6 +2623,51 @@ class pglSession(pglActionable):
             "hasScanRunCorrespondence": self.scanRunCorrespondence is not None,
         }
         
+    # ++++++++++++++++++++++++ _parseStartDateTime ++++++++++++++++++++++++++
+    @staticmethod
+    def _parseStartDateTime(startDateTime, label):
+        """Parse a recorded behavioral startDateTime, or return None if unset.
+
+        Shared by info() and checkpoint acquisition metadata so both apply
+        the same rules. label prefixes error messages (e.g. "Run 3").
+        Non-string or invalid ISO values raise; blank strings are unset.
+        """
+        from datetime import datetime
+
+        if startDateTime is None: return None
+
+        if not isinstance(startDateTime, str):
+            raise TypeError(f"{label}: startDateTime must be an ISO-formatted string.")
+
+        dateText = startDateTime.strip()
+        if not dateText: return None
+
+        # Support the ISO UTC suffix on older Python versions too.
+        if dateText.endswith("Z"): dateText = dateText[:-1] + "+00:00"
+
+        try:
+            return datetime.fromisoformat(dateText)
+        except ValueError as error:
+            raise ValueError(f"{label}: invalid ISO startDateTime {startDateTime!r}.") from error
+
+    # ++++++++++++++++++++++ _earliestAcquisitionTime +++++++++++++++++++++++
+    @staticmethod
+    def _earliestAcquisitionTime(acquisitionTimes):
+        """Return the earliest parsed acquisition time, or None if none.
+
+        Mixing timezone-aware and naive values raises rather than guessing
+        their order.
+        """
+        if not acquisitionTimes: return None
+
+        # Do not silently interpret missing timezone information as UTC.
+        timezoneStates = {value.utcoffset() is not None for value in acquisitionTimes}
+
+        if len(timezoneStates) > 1:
+            raise ValueError("Cannot determine session acquisition time: behavioral startDateTime values mix timestamps with and without timezones.")
+
+        return min(acquisitionTimes)
+
     @staticmethod
     def _formatAcquisitionDateTime(value):
         """Format acquisition time with its offset and a likely abbreviation.
@@ -2745,9 +2775,6 @@ class pglSession(pglActionable):
         Does not query the database or load MNE/MRI payloads.
         Does not modify timestamps or stored timezone metadata.
         """
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-
         runs = self.runs or []
 
         # Validate and normalize before gathering or displaying information.
@@ -2763,7 +2790,26 @@ class pglSession(pglActionable):
                 return
             if runNum < 0: runNum += runCount
 
-        sessionInfo = self.info()
+        self._printHeader(self.info())
+        if headerOnly: return
+
+        # Preserve original run numbering when displaying only one run.
+        selectedRuns = enumerate(runs) if runNum is None else [(runNum, runs[runNum])]
+
+        for index, run in selectedRuns:
+            pglMessages.print()
+            pglMessages.printHeader(f"Run {index}", fillChar="-")
+            run.print(verbose=verbose)
+
+    # +++++++++++++++++++++++++++++ _printHeader ++++++++++++++++++++++++++++
+    def _printHeader(self, sessionInfo):
+        """Print the session overview block from an info()-style dictionary.
+
+        Used by print() and by loadSession, which supplies a summary built
+        from checkpoint metadata so loading need not read behavioral runs.
+        """
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
 
         # Escape control characters for display, not in the returned info.
         def displayText(value):
@@ -2836,15 +2882,6 @@ class pglSession(pglActionable):
             pglMessages.print(f"  {label:<{labelWidth}} : {value}")
 
         pglMessages.printHeader()
-        if headerOnly: return
-
-        # Preserve original run numbering when displaying only one run.
-        selectedRuns = enumerate(runs) if runNum is None else [(runNum, runs[runNum])]
-
-        for index, run in selectedRuns:
-            pglMessages.print()
-            pglMessages.printHeader(f"Run {index}", fillChar="-")
-            run.print(verbose=verbose)
 
     def printDatabase(
         self, *, details=False, measureMatrixBundles=False,

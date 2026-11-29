@@ -871,6 +871,87 @@ class pglActionable(pglTraitSettings):
     _failedActionIDs = List(Unicode(), help="Failed executions that may have modified this working object").tag(serialize=False)
     _checkpointBaseline = Dict(default_value={}, help="Storage-managed checkpoint identity and history boundary").tag(serialize=False)
 
+    ################################################################
+    # Configure and run actions on the working object
+    ################################################################
+    def configure(self, action, **kwargs):
+        """Configure and append a replayable action, or append a configured instance.
+
+        The action must accept the working object as its sole required execution
+        input. Returns the queued action, or None if configuration failed or
+        was cancelled. The queue lives on the working object in memory.
+        """
+        try:
+            if isinstance(action, type) and issubclass(action, pglAction):
+                action = action()
+                if "session" in action._getKeywordNames(action.configure):
+                    kwargs["session"] = self
+                if action._configureStandalone(**kwargs) is False or not action.isConfigured():
+                    return None
+            elif kwargs:
+                raise TypeError("Pass settings with an action class, or pass an already configured action.")
+
+            return self._appendConfiguredAction(action)
+        except Exception as error:
+            pglMessages.warning(f"Could not add a configured action: {error}")
+            return None
+
+    # ==============================================================
+    def _appendConfiguredAction(self, action):
+        """Store an independent, replayable step in configuration order."""
+        if not isinstance(action, pglAction):
+            raise TypeError("Choose a PGL action that runs with session=...")
+
+        runMethod = action._estimate if isinstance(action, pglDeferredAction) else action._run
+        try:
+            inspect.signature(runMethod).bind(session=self)
+        except TypeError as error:
+            raise TypeError(f"{action.name} needs a different execution signature. Run it directly with its required arguments.") from error
+
+        pipeline = getattr(self, "_configuredPipeline", None)
+        if pipeline is None:
+            pipeline = pglPipeline(name="Configured actions")
+        if getattr(pipeline, "_configuredRunInProgress", False):
+            raise RuntimeError("Wait for the current session run to finish before configuring another action.")
+
+        pipeline.insert(action)
+        self._configuredPipeline = pipeline
+        return pipeline.actions[-1]
+
+    # ==============================================================
+    def run(self, *, rerun=False):
+        """Run queued actions in order, starting at the first incomplete step.
+
+        Each step records its own execution in the working object's history.
+        Returns the resulting working object, or None on failure. Steps that
+        succeeded before a failure are skipped on the next call. A failed step
+        may have changed the working object. Use rerun=True to run the whole
+        queue again on the current working object.
+        """
+        pipeline = getattr(self, "_configuredPipeline", None)
+        if pipeline is None:
+            pglMessages.message("No actions are configured. Use session.configure(Action, ...) to add an action.")
+            return self
+        if getattr(pipeline, "_configuredRunInProgress", False):
+            pglMessages.warning("The configured actions are already running.")
+            return None
+
+        working = getattr(pipeline, "_configuredWorking", self)
+        start = 0 if rerun else getattr(pipeline, "_configuredCompleted", 0)
+        if start == len(pipeline.actions):
+            pglMessages.message("All configured actions have already run. Configure another action or use run(rerun=True).")
+            return working
+
+        pipeline._configuredRunInProgress = True
+        try:
+            return pipeline._runConfigured(working, start)
+        except Exception as error:
+            pglMessages.warning(f"Could not run the configured actions: {error}")
+            return None
+        finally:
+            pipeline._configuredRunInProgress = False
+
+    # ==============================================================
     def _recordFailedAction(self, actionID):
         """Remember a failed attempt without changing scientific history.
 
@@ -2372,7 +2453,8 @@ class pglAction(pglActionable):
             
     # configure
     ################################
-    def configure(self, **kwargs) -> None:
+    def configure(self, *, session=None, **kwargs) -> None:
+        """Configure traits and queue this action when a working object is supplied."""
 
         # set traitlets
         self.configureTraits(**kwargs)     
@@ -2380,6 +2462,25 @@ class pglAction(pglActionable):
         # set status
         self.status = pglActionStatus.CONFIGURED
 
+        if session is not None and not getattr(self, "_standaloneConfiguration", False):
+            try:
+                if not isinstance(session, pglActionable) or isinstance(session, pglAction):
+                    raise TypeError("Supply a scientific PGL working object as session.")
+                session._appendConfiguredAction(self)
+            except Exception as error:
+                self.status = pglActionStatus.INITIALIZED
+                pglMessages.warning(f"Could not queue {self.name}: {error}")
+
+    # ==============================================================
+    def _configureStandalone(self, **kwargs):
+        """Configure without adding a step to the session's queue."""
+        self._standaloneConfiguration = True
+        try:
+            return self.configure(**kwargs)
+        finally:
+            self._standaloneConfiguration = False
+
+    # ==============================================================
     @classmethod
     def execute(cls, *args, **kwargs):
         """Route configuration and execution arguments with explicit validation.
@@ -2418,7 +2519,7 @@ class pglAction(pglActionable):
         configureArgs = {name: value for name, value in kwargs.items() if name in configureNames}
         runArgs = {name: value for name, value in kwargs.items() if name in runNames}
 
-        action.configure(**configureArgs)
+        action._configureStandalone(**configureArgs)
         return action.run(**runArgs)
 
     @staticmethod
@@ -3851,9 +3952,7 @@ class pglPipeline(pglAction):
         self._pipelineExecutionPrepared = True
 
         try:
-            recipeJSON = self.toJSON(strict=True)
-            executionRecipe = pglPipeline.fromJSON(recipeJSON, strict=True)
-            executionRecipe._checkExecutionSources(first, last, allowCodeMismatch=allowCodeMismatch)
+            recipeJSON, executionRecipe = self._prepareExecutionRecipe(first, last, allowCodeMismatch=allowCodeMismatch)
 
             if sessionID is not None:
                 pglMessages.message(f"Pipeline {self.name!r}: loading input checkpoint {sessionID}...")
@@ -3893,7 +3992,24 @@ class pglPipeline(pglAction):
             self.__dict__.pop("_pipelineExecutionSnapshot", None)
             self.__dict__.pop("_pipelineExecutionInput", None)
             self._pipelineExecutionPrepared = False
-            
+
+    # ==============================================================
+    def _prepareExecutionRecipe(self, first, last, *, allowCodeMismatch=False):
+        """Snapshot the editable recipe and verify the selected actions."""
+        recipeJSON = self.toJSON(strict=True)
+        recipe = pglPipeline.fromJSON(recipeJSON, strict=True)
+        recipe._checkExecutionSources(first, last, allowCodeMismatch=allowCodeMismatch)
+        return recipeJSON, recipe
+
+    # ==============================================================
+    def _runConfigured(self, session, start):
+        """Run session-queued steps as ordinary recorded actions."""
+        first, last = self._resolveRunRange(start)
+        _, recipe = self._prepareExecutionRecipe(first, last)
+        self._configuredCompleted = first
+        return self._runSteps(session, recipe, first, last, configured=True)
+
+    # ==============================================================
     def _run(self, session):
         """Execute the prepared selection, stopping at the first failed step.
 
@@ -3907,30 +4023,44 @@ class pglPipeline(pglAction):
             raise RuntimeError("Pipeline execution resources are missing.")
 
         selection = snapshot["selection"]
+        return self._runSteps(session, recipe, selection["start"], selection["end"], allowCodeMismatch=snapshot["allowCodeMismatch"])
+
+    # ==============================================================
+    def _runSteps(self, session, recipe, first, last, *, allowCodeMismatch=False, configured=False):
+        """Execute a prepared recipe range and pass each result to the next step."""
+        label = "Configured action" if configured else f"Pipeline {self.name!r}"
+        reportFailure = pglMessages.warning if configured else self.setError
         working = session
 
-        for index in range(selection["start"], selection["end"] + 1):
+        for index in range(first, last + 1):
             action = recipe.actions[index]
-            pglMessages.message(f"Pipeline {self.name!r}: [{index}] {action.name}")
+            pglMessages.message(f"{label}: [{index}] {action.name}")
 
             if isinstance(action, pglPipeline):
-                result = action.run(session=working, allowCodeMismatch=snapshot["allowCodeMismatch"])
+                result = action.run(session=working, allowCodeMismatch=allowCodeMismatch)
             else:
                 result = action.run(session=working)
 
             if action.status == pglActionStatus.FAILED:
-                self.setError(f"Pipeline step [{index}] {action.name} failed: {action.error}")
+                reportFailure(f"{label} step [{index}] {action.name} failed: {action.error}")
                 return None
 
             # Skipped steps have no universal output contract yet. Refuse to
             # assume they left a suitable scientific state for later steps.
             if action.status != pglActionStatus.SUCCESS:
-                self.setError(f"Pipeline step [{index}] {action.name} did not complete successfully; status={action.status.name}.")
+                reportFailure(f"{label} step [{index}] {action.name} did not complete successfully. Status is {action.status.name}.")
                 return None
 
             if not isinstance(result, pglActionable) or isinstance(result, pglAction):
-                self.setError(f"Pipeline step [{index}] {action.name} did not return a scientific actionable.")
+                reportFailure(f"{label} step [{index}] {action.name} did not return a scientific actionable.")
                 return None
+
+            if configured:
+                self._configuredCompleted = index + 1
+                if result is not working:
+                    self._configuredWorking = result
+                    if getattr(result, "_configuredPipeline", None) is None:
+                        result._configuredPipeline = self
 
             working = result
 

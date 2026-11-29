@@ -3613,11 +3613,13 @@ class pglMRIBundle:
             })
 
         # Validate metadata encoding before starting payload writes.
+        # Compact encoding: mri.json is machine-read, and indentation
+        # roughly doubled its size (and its transfer time on every load).
         def encode(document):
             return json.dumps(
                 document,
                 sort_keys=True,
-                indent=2,
+                separators=(",", ":"),
                 allow_nan=False,
             ).encode("utf-8")
 
@@ -4082,8 +4084,10 @@ class pglMRIBundle:
         if isinstance(filesystem, LocalFileSystem) and os.path.lexists(destination):
             raise FileExistsError(f"MRI bundle destination already exists: {destination}")
 
+        # Compact encoding: mri.json is machine-read, and indentation
+        # roughly doubled its size (and its transfer time on every load).
         def encode(document):
-            return json.dumps(document, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
+            return json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
         prepared = []
 

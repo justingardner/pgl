@@ -268,13 +268,13 @@ class pglActionsMNE(pglActionCollection):
         ################################
         # configure
         ################################
-        def configure(self, **kwargs) -> None:
+        def configure(self, *, session=None, **kwargs) -> None:
 
             # set parameters
             self.configureTraits(**kwargs)
                 
             # we are now configured, so call super to set status
-            super().configure()
+            super().configure(session=session)
             
         ################################
         # run
@@ -384,7 +384,7 @@ class pglActionsMNE(pglActionCollection):
         ################################
         # configure
         ################################
-        def configure(self, segments: int | list | None = None, **kwargs) -> None:
+        def configure(self, segments: int | list | None = None, *, session=None, **kwargs) -> None:
 
             if segments is None:
                 segments = 0
@@ -395,7 +395,7 @@ class pglActionsMNE(pglActionCollection):
                 self.segments = segments
 
             self.configureTraits(**kwargs)
-            super().configure()
+            super().configure(session=session)
 
         ################################
         # run
@@ -896,7 +896,7 @@ class pglActionsMNE(pglActionCollection):
                     self.selectedRawFilenames = pglChoose.chooseList(allRawFilenames)
 
             # we are now configured, so call super to set status
-            super().configure()
+            super().configure(session=session)
             
         ################################
         # run
@@ -1275,7 +1275,7 @@ class pglActionsMNE(pglActionCollection):
         ################################
         # configure
         ################################
-        def configure(self, triggerChannel: str = None, triggerShortestEvent: int = 1, triggerLabelSets: Dict = None) -> None:
+        def configure(self, triggerChannel: str = None, triggerShortestEvent: int = 1, triggerLabelSets: Dict = None, *, session=None) -> None:
 
             # Set the trigger channel
             if triggerChannel: self.triggerChannel = triggerChannel
@@ -1285,7 +1285,7 @@ class pglActionsMNE(pglActionCollection):
             if triggerLabelSets: self.triggerLabelSets = triggerLabelSets
             
             # we are now configured, so call super to set status
-            super().configure()
+            super().configure(session=session)
             
         ################################
         # run
@@ -1624,9 +1624,9 @@ class pglActionsMNE(pglActionCollection):
         ################################
         # configure
         ################################
-        def configure(self, **kwargs) -> None:
+        def configure(self, *, session=None, **kwargs) -> None:
             self.configureTraits(**kwargs)
-            super().configure()
+            super().configure(session=session)
 
         ################################
         # run

@@ -238,10 +238,10 @@ class pglActions(pglActionCollection):
         ################################################################
         # Configure generation settings
         ################################################################
-        def configure(self, **kwargs):
+        def configure(self, *, session=None, **kwargs):
             self.configureTraits(**kwargs)
             self._validateOptions()
-            super().configure()
+            super().configure(session=session)
 
         def _validateOptions(self):
             """Validate again at execution because traits can be edited later."""
@@ -492,13 +492,13 @@ class pglActions(pglActionCollection):
         ################################
         # configure
         ################################
-        def configure(self, **kwargs) -> None:
+        def configure(self, *, session=None, **kwargs) -> None:
 
             # set parameters
             self.configureTraits(**kwargs)
                 
             # we are now configured, so call super to set status
-            super().configure()
+            super().configure(session=session)
             
         ################################
         # run

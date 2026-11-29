@@ -2015,8 +2015,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if session is not None:
                     pglActionsMRI._selectAcquisitionScans(session.mri, indices)
 
-                super().configure()
-                return True
+                super().configure(session=session)
+                return self.isConfigured()
 
             if session is None:
                 pglMessages.warning("Supply session to select MRI scans, or configure explicit scanIndices.", level=1)
@@ -2101,8 +2101,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             pglActionsMRI._selectAcquisitionScans(session.mri, indices)
             self.scanIndices = indices
 
-            super().configure()
-            return True
+            super().configure(session=session)
+            return self.isConfigured()
         
         ################################################################
         # Estimate through the inherited deferred-action coordinator
@@ -2406,7 +2406,47 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 runAlignmentRecord=products.get("runAlignment"),
             )
             return session
-        
+
+    ################################################################
+    # Apply a committed run alignment and its recorded motion dependency
+    ################################################################
+    class mriApplyAlignment(pglAction):
+        """Apply run alignment and its within-run motion in one resampling pass.
+
+        Uses the original acquisitions and the exact motion product recorded
+        by the selected alignment. Publishes corrected images on the original
+        grids.
+        """
+
+        runAlignment = Instance(pglProductSelector, default_value=None, allow_none=True, help="Selector for the committed runAlignment product.")
+        outputName = Unicode("motionAndRunAligned", help="Name of the composite-corrected image product.")
+        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
+
+        # ==============================================================
+        def _run(self, session):
+            """Resolve both committed inputs before resampling the acquisitions."""
+            from .pglMRI import pglMRITransforms
+
+            if self.runAlignment is None:
+                raise ValueError("Supply runAlignment, for example pglProductSelector('runAlignment', kind='runAlignment').")
+
+            alignment = self.runAlignment.resolve(session)
+            alignmentRecord = alignment.record
+            metadata = pglMRITransforms.validateRunAlignmentProduct(alignmentRecord)
+            motion = pglProductSelector(productID=metadata["withinRunMotionProductID"], kind="rigidMotion").resolve(session)
+            if motion.producerActionID != metadata["withinRunMotionProducerActionID"]:
+                raise ValueError("The recorded motion execution does not match the selected alignment. Use the alignment with its original motion product.")
+
+            pglActionsMRI._applyWithinRunMotion(
+                self,
+                session,
+                motion.record,
+                outputName=self.outputName,
+                cacheDirectory=self.cacheDirectory,
+                runAlignmentRecord=alignmentRecord,
+            )
+            return session
+
     ################################################################
     # Estimate and register explicit run-reference alignments
     ################################################################
@@ -2436,9 +2476,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         Native files remain unchanged and are attached through derivedFiles.
         Failed execution may retain staging/log files for diagnosis.
 
-        Returns the registered product record for immediate application by the
-        owning deferred action. The record becomes committed only when that
-        action succeeds.
+        Returns the registered product record, which becomes committed when
+        the owning action succeeds.
 
         This helper does not apply transformations or display figures.
         The action's post-success hook will display its committed product.
@@ -2829,9 +2868,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             first, middle, last, explicit session.mri.scans index,
             or a list with one selection per group.
 
-        Default execution estimates and applies within-run plus run alignment
-        in one interpolation from the original acquisitions.
-        deferApply=True registers alignment without generating corrected images.
+        Estimation registers an alignment product for mriApplyAlignment.
+        Existing recipes can retain combined execution with deferApply=False.
 
         Initial support is original acquisition sources and matching-grid groups.
         Cross-geometry alignment/application is not implemented by this action.
@@ -2862,7 +2900,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             help="first/middle/last, explicit MRI scan index, or one choice per geometry group.",
         )
         outputName = Unicode("runAlignment", help="Name of the estimated run-alignment product.")
-        correctedOutputName = Unicode("motionAndRunAligned", help="Name of the composite-corrected image product.")
+        deferApply = Bool(True, help="Estimate alignment for a separate mriApplyAlignment step. False retains combined execution for existing recipes.")
+        correctedOutputName = Unicode("motionAndRunAligned", help="Name of the corrected-image product when deferApply=False.")
         showAlignment = Bool(True, help="Display between-run alignment summaries after success.")
         afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory.")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
@@ -2887,8 +2926,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if session is not None:
                     pglActionsMRI._selectAcquisitionScans(session.mri, self.scanIndices)
 
-                super().configure()
-                return True
+                super().configure(session=session)
+                return self.isConfigured()
 
             if session is None:
                 super().configure()
@@ -2905,16 +2944,16 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     return False
                 pglActionsMRI._selectAcquisitionScans(session.mri, matchedIndices)
                 self.scanIndices = matchedIndices
-                super().configure()
-                return True
+                super().configure(session=session)
+                return self.isConfigured()
 
             indices = self._selectScansFromMotionProduct(session)
             if indices is None: return False
 
             pglActionsMRI._selectAcquisitionScans(session.mri, indices)
             self.scanIndices = indices
-            super().configure()
-            return True
+            super().configure(session=session)
+            return self.isConfigured()
 
         def _selectScansFromMotionProduct(self, session):
             """Prompt from scans covered by this action's explicit motion product."""
@@ -2976,25 +3015,24 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     "or supply explicit scanIndices."
                 )
 
-            if self.outputName == self.correctedOutputName:
-                raise ValueError("Alignment and corrected-image products need different names.")
-
-            for name in (self.outputName, self.correctedOutputName):
+            # Check the corrected output only for legacy combined execution.
+            if not self.deferApply:
+                name = self.correctedOutputName
+                if self.outputName == name:
+                    raise ValueError("Alignment and corrected-image products need different names.")
                 if (
-                    not isinstance(name, str) or not name.strip()
+                    not name.strip()
                     or any(character in name for character in ("\x00", "\n", "\r"))
                 ):
                     raise ValueError("Product names must be nonblank and contain no NUL or newlines.")
 
-            # Refuse corrected-output collisions before estimating anything.
-            if not self.deferApply:
                 for entry in session.actionHistory:
                     if any(
-                        record.get("name") == self.correctedOutputName
+                        record.get("name") == name
                         and record.get("recordStatus") == "committed"
                         for record in entry.actionProducts
                     ):
-                        raise ValueError(f"Product {self.correctedOutputName!r} already exists.")
+                        raise ValueError(f"Product {name!r} already exists.")
 
             motion = self.withinRunMotion.resolve(session)
             if motion is None or motion.kind != "rigidMotion":
@@ -3027,8 +3065,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
             return session
 
+        # ==============================================================
         def _apply(self, session):
-            """Apply this execution's alignment with its exact motion dependency."""
+            """Preserve combined execution for recipes with deferApply=False."""
             if self._runAlignmentRecord is None or self._inputMotionRecord is None:
                 raise RuntimeError("Run-alignment inputs were not prepared by this execution.")
 
@@ -3096,15 +3135,18 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 raise TypeError("confirm must be Boolean.")
             self.configureTraits(**kwargs)
 
+            if not confirm:
+                # Scripted recipes may depend on products from earlier steps.
+                # The runner prepares inputs from the session at execution time.
+                super().configure(session=session)
+                return self.isConfigured()
+
             if session is None:
-                if confirm:
-                    pglMessages.warning(
-                        "GLMsingle plan confirmation needs a session. "
-                        "Pass session=... or use confirm=False for scripted configuration."
-                    )
-                    return False
-                super().configure()
-                return True
+                pglMessages.warning(
+                    "GLMsingle plan confirmation needs a session. "
+                    "Pass session=... or use confirm=False for scripted configuration."
+                )
+                return False
 
             prepared = self._prepareInputs(
                 session,
@@ -3114,23 +3156,22 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 stimDur=self.stimDur,
             )
             try:
-                if confirm:
-                    from .pglDialog import pglDialogs
+                from .pglDialog import pglDialogs
 
-                    if not pglDialogs.confirm(
-                        "Run GLMsingle with these inputs?",
-                        title="Confirm GLMsingle analysis",
-                        details=self._planText(prepared),
-                        confirmButtonText="Run analysis",
-                    ):
-                        pglMessages.message("GLMsingle configuration cancelled; no analysis was started.")
-                        return False
+                if not pglDialogs.confirm(
+                    "Run GLMsingle with these inputs?",
+                    title="Confirm GLMsingle analysis",
+                    details=self._planText(prepared),
+                    confirmButtonText="Run analysis",
+                ):
+                    pglMessages.message("GLMsingle configuration cancelled; no analysis was started.")
+                    return False
             finally:
                 for matrix in prepared["matrices"]:
                     matrix.close()
 
-            super().configure()
-            return True
+            super().configure(session=session)
+            return self.isConfigured()
 
         def _planText(self, prepared):
             """Describe the fit in concise, user-facing language."""
