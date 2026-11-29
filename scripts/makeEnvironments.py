@@ -14,6 +14,10 @@ BASE = [
     "pandas",
     "scipy",
     "xarray",
+    # All session types use the shared Zarr matrix store.
+    "dask",
+    "zarr>=2.18,<3",
+    "numcodecs<0.16",
     "pyarrow",
     "h5py",
     "fsspec",
@@ -61,16 +65,13 @@ MACOS_PIP = [
     "pyobjc-framework-ColorSync; sys_platform == 'darwin'",
 ]
 
-# MRI analysis, DICOM conversion, array storage, and remote filesystem access.
+# MRI analysis, DICOM conversion, and remote filesystem access.
 MRI = [
     "git",
     "dcm2niix",
     "nibabel",
     "scikit-learn",
     "numba",
-    "dask",
-    "zarr>=2.18,<3",
-    "numcodecs<0.16",
     "sshfs",
 ]
 
