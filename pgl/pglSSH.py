@@ -7,6 +7,15 @@
 ################################################################
 
 import io
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
@@ -14,6 +23,8 @@ from uuid import uuid4
 import paramiko
 from fsspec.implementations.sftp import SFTPFileSystem
 from fsspec.mapping import FSMap
+
+from .pglMessages import pglMessages
 
 
 # =========================================================================
@@ -31,6 +42,9 @@ class _pglSFTPFile(io.BufferedIOBase):
     Successful Paramiko writes returning None are normalized to byte counts.
     Stored-byte verification remains the publication caller's responsibility.
 
+    Large writes are pipelined the same way and every block's acknowledgement
+    is collected before write() returns, so errors still surface from write().
+
     Bulk reads of read-only files pipeline exactly the requested byte range
     with Paramiko prefetch, instead of paying one network round-trip per
     32 KB block. The read consumes everything it prefetched, so nothing is
@@ -42,6 +56,10 @@ class _pglSFTPFile(io.BufferedIOBase):
 
     # Reads at least this large are treated as sequential bulk transfers.
     prefetchThreshold = 1024 * 1024
+
+    # Writes larger than this send their 32 KB SFTP blocks without waiting
+    # for each acknowledgement (see write()).
+    pipelineThreshold = 64 * 1024
 
     # +++++++++++++++++++++++++++++ __init__ ++++++++++++++++++++++++++++++++
     def __init__(self, handle, mode, lock):
@@ -111,7 +129,13 @@ class _pglSFTPFile(io.BufferedIOBase):
 
     # +++++++++++++++++++++++++++++++ write +++++++++++++++++++++++++++++++++
     def write(self, content):
-        """Write bytes under the shared lock and return an ordinary byte count."""
+        """Write bytes under the shared lock and return an ordinary byte count.
+
+        Writes larger than pipelineThreshold send all their SFTP blocks before
+        waiting for acknowledgements, instead of one network round-trip per
+        32 KB block. All acknowledgements are collected (and any server error
+        raised) before returning, so no requests outlive the call.
+        """
         content = bytes(memoryview(content))
 
         with self._ioLock:
@@ -120,7 +144,21 @@ class _pglSFTPFile(io.BufferedIOBase):
             if not self.writable():
                 raise io.UnsupportedOperation("File is not writable.")
 
-            written = self._handle.write(content)
+            if len(content) > self.pipelineThreshold:
+                self._handle.set_pipelined(True)
+
+                try:
+                    written = self._handle.write(content)
+                except BaseException:
+                    # Keep the channel consistent, but report the write error.
+                    self._collectWriteAcknowledgements(raiseErrors=False)
+                    raise
+                finally:
+                    self._handle.set_pipelined(False)
+
+                self._collectWriteAcknowledgements()
+            else:
+                written = self._handle.write(content)
 
             if written is None:
                 return len(content)
@@ -129,6 +167,33 @@ class _pglSFTPFile(io.BufferedIOBase):
                 raise OSError("SFTP returned an invalid write count.")
 
             return written
+
+    # +++++++++++++++++++ _collectWriteAcknowledgements +++++++++++++++++++
+    def _collectWriteAcknowledgements(self, *, raiseErrors=True):
+        """Wait for every outstanding pipelined write and check its status.
+
+        Mirrors Paramiko's own unpipelined write loop (SFTPFile._write), which
+        tracks write requests in _reqs. Caller holds the shared lock. The first
+        failure is raised after all outstanding responses have been consumed.
+        """
+        from paramiko.sftp import CMD_STATUS
+
+        requests = self._handle._reqs
+        firstError = None
+
+        while requests:
+            request = requests.popleft()
+
+            try:
+                kind, _ = self._handle.sftp._read_response(request)
+
+                if kind != CMD_STATUS:
+                    raise OSError("SFTP write was not acknowledged with a status response.")
+            except Exception as error:
+                if firstError is None: firstError = error
+
+        if firstError is not None and raiseErrors:
+            raise firstError
 
     # +++++++++++++++++++++++++++++++ seek ++++++++++++++++++++++++++++++++++
     def seek(self, offset, whence=io.SEEK_SET):
@@ -197,9 +262,10 @@ class _pglSFTPClient:
     def open(self, filename, mode="rb", bufsize=-1):
         """Open a file with exclusive-mode and write-count compatibility.
 
-        Disable file buffering and do not enable Paramiko write pipelining.
-        This keeps each write synchronous while it holds the shared lock.
-        Read-only handles may start prefetch on a bulk read (see _pglSFTPFile).
+        Disable file buffering. Large writes are pipelined and fully
+        acknowledged within each write() call, and bulk reads prefetch only
+        their own range, so every operation completes under the shared lock
+        (see _pglSFTPFile).
         """
         remoteMode = mode.replace("x", "wx") if "x" in mode else mode
 
@@ -291,6 +357,39 @@ class _pglSSHMap(FSMap):
             self.create,
             self.missing_exceptions,
         )
+
+
+# =========================================================================
+# LOCAL RSYNC DISCOVERY
+# =========================================================================
+
+_rsyncSearch = {"done": False, "path": None}
+
+# ++++++++++++++++++++++++++++++ _localRsync ++++++++++++++++++++++++++++++
+def _localRsync():
+    """Return a local rsync 3.1+ executable, or None; searched once.
+
+    Prefers the copy installed in this Python environment (conda-forge
+    rsync), then PATH. macOS's bundled openrsync lacks --info=progress2
+    and is not used.
+    """
+    if _rsyncSearch["done"]: return _rsyncSearch["path"]
+    _rsyncSearch["done"] = True
+
+    candidates = [str(Path(sys.executable).parent / "rsync"), shutil.which("rsync")]
+    for candidate in candidates:
+        if not candidate or not Path(candidate).is_file(): continue
+        try:
+            output = subprocess.run([candidate, "--version"], capture_output=True, timeout=10).stdout.decode("utf-8", errors="replace")
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+
+        match = re.match(r"rsync\s+version\s+v?(\d+)\.(\d+)", output)
+        if match and (int(match.group(1)), int(match.group(2))) >= (3, 1):
+            _rsyncSearch["path"] = candidate
+            return candidate
+
+    return None
 
 
 # =========================================================================
@@ -405,6 +504,7 @@ class pglSSHFilesystem(SFTPFileSystem):
         self._ioLock = RLock()
         self._pglDaskToken = uuid4().hex
         self._pglClosed = False
+        self._remoteHashCommand = None
         self.client = None
         self.ftp = None
 
@@ -530,6 +630,259 @@ class pglSSHFilesystem(SFTPFileSystem):
                 raise ValueError("SSH payload paths must be absolute server paths.")
 
             return self.ftp.open(path, mode, bufsize=0)
+
+    # +++++++++++++++++++++++++++++ makedirs +++++++++++++++++++++++++++++++
+    def makedirs(self, path, exist_ok=False, mode=511):
+        """Create a directory and any missing parents.
+
+        fsspec's SFTP version stats every path component on every call, which
+        costs one network round-trip per component even when the directory
+        already exists. This checks the full path first and walks upward only
+        through components that are actually missing.
+        """
+        path = self._strip_protocol(path).rstrip("/") or "/"
+
+        try:
+            info = self.info(path)
+        except FileNotFoundError:
+            info = None
+
+        if info is not None:
+            if info["type"] == "directory" and exist_ok: return
+            raise FileExistsError(f"File exists: {path}")
+
+        parent = posixpath.dirname(path)
+        if parent and parent != path: self.makedirs(parent, exist_ok=True)
+
+        try:
+            self.ftp.mkdir(path, mode)
+        except OSError:
+            # Another writer may have created it between the check and mkdir.
+            if not (exist_ok and self.isdir(path)): raise
+
+    # +++++++++++++++++++++++++++ serverSHA256 ++++++++++++++++++++++++++++++
+    def serverSHA256(self, path):
+        """Hash one stored file on the server; see serverSHA256Many."""
+        identities = self.serverSHA256Many([path])
+        return None if identities is None else identities[0]
+
+    # +++++++++++++++++++++++++ serverSHA256Many ++++++++++++++++++++++++++++
+    def serverSHA256Many(self, paths, *, batchSize=200, batchBytes=256 * 1024 * 1024, parallel=4):
+        """Hash stored files on the server instead of downloading them.
+
+        Returns a list of {"sha256", "size_bytes"} in the order of paths, or
+        None when the server offers no usable sha256sum/shasum or a path cannot
+        be passed safely to a shell; callers then read the bytes instead
+        (pglStorage.hashFiles).
+
+        Verifies the same stored bytes a read-back would, without moving them
+        across the network. One remote command hashes up to batchSize files
+        or about batchBytes, so verifying many small files (e.g. Zarr chunks)
+        costs a few round trips rather than one per file. After the first
+        batch, up to `parallel` batches run at once on separate SSH channels,
+        since one sha256sum process uses a single server core. Sizes come
+        from one SFTP stat or directory listing per parent directory.
+        Concurrent writers are unsupported, as for any read-back
+        verification. Hashing does not hold the SFTP lock.
+        """
+        if self._pglClosed:
+            raise ValueError("SSH filesystem is closed.")
+
+        paths = [self._strip_protocol(path) for path in paths]
+        if not paths: return []
+
+        # Only pass plain absolute paths to the remote shell. shlex.quote
+        # handles spaces and quotes; "!" can trigger csh history expansion, and
+        # backslashes or newlines change how sha256sum prints the name.
+        for path in paths:
+            if not isinstance(path, str) or not path.startswith("/") or any(character in path for character in ("\x00", "\n", "\r", "!", "\\")):
+                return None
+
+        sizes = self._remoteSizes(paths)
+
+        # Split by count and bytes so large files spread across parallel batches.
+        batches, batch, batchTotal = [], [], 0
+        for path in paths:
+            if batch and (len(batch) >= batchSize or batchTotal + sizes[path] > batchBytes):
+                batches.append(batch)
+                batch, batchTotal = [], 0
+            batch.append(path)
+            batchTotal += sizes[path]
+        batches.append(batch)
+
+        def hashBatch(batch):
+            return self._runServerHash(batch, timeout=self._ioTimeoutSeconds + sum(sizes[path] for path in batch) / (20 * 1024 * 1024))
+
+        # The first batch detects the server's hash command; later batches
+        # reuse it and raise rather than return None if it stops working.
+        results = [hashBatch(batches[0])]
+        if results[0] is None: return None
+
+        if len(batches) > 1:
+            with ThreadPoolExecutor(max_workers=max(1, min(parallel, len(batches) - 1))) as pool:
+                results.extend(pool.map(hashBatch, batches[1:]))
+
+        digests = [digest for batchDigests in results for digest in batchDigests]
+        return [{"sha256": digest, "size_bytes": sizes[path]} for path, digest in zip(paths, digests)]
+
+    # +++++++++++++++++++++++++++++ _remoteSizes ++++++++++++++++++++++++++++
+    def _remoteSizes(self, paths):
+        """Return {path: size}, stat'ing lone files and listing shared parents."""
+        byParent = {}
+        for path in paths: byParent.setdefault(posixpath.dirname(path), []).append(path)
+
+        sizes = {}
+
+        with self._ioLock:
+            for parent, children in byParent.items():
+                if len(children) == 1:
+                    sizes[children[0]] = self.ftp.stat(children[0]).st_size
+                    continue
+
+                listed = {entry.filename: entry.st_size for entry in self.ftp.listdir_attr(parent)}
+
+                for child in children:
+                    name = posixpath.basename(child)
+                    if name not in listed: raise FileNotFoundError(child)
+                    sizes[child] = listed[name]
+
+        return sizes
+
+    # ++++++++++++++++++++++++++++ _runServerHash +++++++++++++++++++++++++++
+    def _runServerHash(self, paths, *, timeout):
+        """Run sha256sum (or shasum -a 256) on the server; return digests.
+
+        Detects the available command once per filesystem. Returns None if
+        neither works; a previously working command failing later raises.
+        """
+        commands = [self._remoteHashCommand] if self._remoteHashCommand else ["sha256sum", "shasum -a 256"]
+        quoted = " ".join(shlex.quote(path) for path in paths)
+
+        for command in commands:
+            _, stdout, _ = self.client.exec_command(f"{command} {quoted}", timeout=timeout)
+            output = stdout.read().decode("utf-8", errors="replace")
+            status = stdout.channel.recv_exit_status()
+
+            # Login-shell startup files may print first; digest lines are last,
+            # one per path in argument order ("<hex>  <path>" or "<hex> *<path>").
+            lines = [line for line in output.splitlines() if line.strip()][-len(paths):]
+            matches = [re.match(r"^([0-9a-f]{64}) [ *](.*)$", line) for line in lines]
+
+            if status == 0 and len(matches) == len(paths) and all(match is not None and match.group(2) == path for match, path in zip(matches, paths)):
+                self._remoteHashCommand = command
+                return [match.group(1) for match in matches]
+
+            if self._remoteHashCommand:
+                raise OSError(f"Server-side hashing failed (exit status {status}) for {len(paths)} file(s) starting with {paths[0]!r}.")
+
+        return None
+
+    # +++++++++++++++++++++++++++++ rsyncUpload +++++++++++++++++++++++++++++
+    def rsyncUpload(self, sourceRoot, keys, destinationRoot, *, progress=None):
+        """Upload local files to the same relative keys with rsync over SSH.
+
+        sourceRoot: local directory. keys: paths relative to both roots.
+        destinationRoot: directory on this filesystem's server.
+
+        Returns True after rsync succeeds, or False without transferring
+        anything when no local rsync 3.1+ is installed or rsync cannot log in
+        with this filesystem's SSH settings; callers then copy over SFTP.
+        Files already present with the same size and modification time are
+        skipped, and interrupted files keep their partial data (--partial),
+        so running the same upload again resumes it. Callers must verify the
+        stored bytes afterwards (for example with pglStorage.hashFiles).
+
+        Uses the configured user, port, identity files, and known-hosts files
+        with strict host-key checking and no password prompts (BatchMode).
+        """
+        keys = list(keys)
+        if not keys: return True
+
+        for key in keys:
+            if not isinstance(key, str) or not key or key.startswith("/") or any(character in key for character in ("\x00", "\n", "\r")) or any(part in ("", ".", "..") for part in key.split("/")):
+                raise ValueError(f"Invalid rsync object key: {key!r}")
+
+        rsync = _localRsync()
+        if rsync is None: return False
+
+        access = self._accessConfiguration
+        knownHosts = [path for path in access["knownHostsFiles"] if Path(path).is_file()]
+        identities = [path for path in access["identityFiles"] if Path(path).is_file()]
+
+        # ssh_config separates known-hosts files with spaces.
+        if not knownHosts or any(character.isspace() for path in knownHosts for character in path):
+            return False
+
+        ssh = ["ssh", "-p", str(access["port"]), "-l", access["username"], "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + " ".join(knownHosts), "-o", f"ConnectTimeout={access['connectTimeoutSeconds']}", "-o", "ServerAliveInterval=15"]
+        for identity in identities: ssh += ["-i", identity]
+        if not access["agentAvailable"]: ssh += ["-o", "IdentityAgent=none"]
+
+        # Check login and the server's rsync before starting the transfer.
+        try:
+            check = subprocess.run([*ssh, access["host"], "rsync --version"], capture_output=True, timeout=access["connectTimeoutSeconds"] + 30)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            check = None
+            detail = str(error)
+        else:
+            detail = check.stderr.decode("utf-8", errors="replace").strip()[-300:]
+
+        if check is None or check.returncode != 0 or b"rsync" not in check.stdout:
+            pglMessages.warning(f"rsync over SSH to {access['host']} is unavailable, so files will be copied over SFTP instead (slower, and an interrupted copy restarts each file). {detail}".strip(), level=1)
+            return False
+
+        destinationRoot = self._strip_protocol(destinationRoot).rstrip("/")
+        listFile = tempfile.NamedTemporaryFile("wb", suffix=".rsync", delete=False)
+
+        try:
+            with listFile:
+                listFile.write(b"\0".join(key.encode("utf-8") for key in keys) + b"\0")
+
+            # -t keeps modification times so a rerun can skip completed files;
+            # -s passes paths to the server without shell interpretation.
+            command = [rsync, "-t", "--partial", "-s", "--from0", f"--files-from={listFile.name}", "--info=progress2", "--no-inc-recursive", "-e", shlex.join(ssh), str(sourceRoot).rstrip("/") + "/", f"{access['host']}:{destinationRoot}/"]
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            tail = []
+
+            try:
+                pending = b""
+                while True:
+                    chunk = process.stdout.read1(65536) if hasattr(process.stdout, "read1") else process.stdout.read(65536)
+                    if not chunk: break
+                    pending += chunk
+                    *lines, pending = re.split(rb"[\r\n]", pending)
+
+                    for line in lines:
+                        text = line.decode("utf-8", errors="replace").strip()
+                        if not text: continue
+                        match = re.match(r"^([\d,]+)\s+(\d+)%\s+(\S+)\s+(\S+)", text)
+
+                        if match is None:
+                            tail = (tail + [text])[-20:]
+                        elif progress is not None:
+                            sent = int(match.group(1).replace(",", ""))
+                            progress(int(match.group(2)) / 100, f"rsync {sent / 1e9:.2f} GB at {match.group(3)}, {match.group(4)} left")
+
+                status = process.wait()
+            except BaseException:
+                # Keep partial files for the next attempt, but stop rsync now.
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                raise
+
+            if status != 0:
+                raise OSError(f"rsync to {access['host']} failed with exit status {status}: " + " | ".join(tail[-5:]) + ". Run the export again to resume from the files already transferred.")
+
+        finally:
+            try:
+                os.unlink(listFile.name)
+            except OSError:
+                pass
+
+        if progress is not None: progress(1, f"rsync transferred {len(keys)} file(s)")
+        return True
 
     # +++++++++++++++++++++++++++++++ close +++++++++++++++++++++++++++++++++
     def close(self):

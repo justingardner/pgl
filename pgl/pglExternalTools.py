@@ -539,8 +539,12 @@ class pglExecutionRecorder:
             None means no qualified saved-owner reference was established.
             Never infer identity from current database settings.
 
-        New records use schemaVersion=2. Existing historical records are not
-        rewritten, and original product metadata is preserved unchanged.
+        New records use schemaVersion=3 and keep history lightweight: the
+        product is recorded as a reference (identity fields plus the SHA-256
+        of its canonical record, productRecordHash) rather than a copy, since
+        the full record already lives in the producing action's history.
+        Earlier schemaVersion 1/2 records carrying full copies are not
+        rewritten.
 
         Repeated identical consumption is deduplicated. Consumption through
         different checkpoint identities remains distinct, including equal
@@ -594,10 +598,12 @@ class pglExecutionRecorder:
             ):
                 raise ValueError("Consumed-product databaseName must be a nonblank profile label without NUL or newlines.")
 
+        reference = {field: product[field] for field in ("productID", "producerActionID", "name", "kind", "recordStatus")}
+        reference["sha256"] = self.productRecordHash(product)
         record = {
-            "schemaVersion": 2,
+            "schemaVersion": 3,
             "selector": selector,
-            "product": product,
+            "product": reference,
             "checkpoint": checkpoint,
         }
         inputs = getattr(self, "_productInputs", [])
@@ -606,6 +612,23 @@ class pglExecutionRecorder:
         # distinguish the saved owner through which consumption occurred.
         if record not in inputs:
             self._productInputs = [*inputs, record]
+
+    ################################################################
+    # Identify a product record without copying it
+    ################################################################
+    @staticmethod
+    def productRecordHash(product):
+        """Return the SHA-256 of a product record's canonical JSON encoding.
+
+        Product records are JSON-compatible (_copyProvenance), so the same
+        record restored from saved history hashes identically. Session export
+        uses this to match recorded consumption to the producer's record.
+        """
+        import hashlib
+        import json
+
+        encoded = json.dumps(product, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     ################################################################
     # Export resolved product dependencies

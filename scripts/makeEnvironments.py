@@ -56,6 +56,9 @@ MACOS = [
     "psutil",
     "pyserial",
     "pynput",
+    # macOS ships openrsync; session export needs a current rsync. Linux
+    # systems provide rsync, and conda-forge does not build it for Windows.
+    "rsync",
 ]
 
 # Install the PyObjC bindings used by display discovery and settings saves.

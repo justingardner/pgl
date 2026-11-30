@@ -41,7 +41,11 @@ class pglStorage:
 
     MATRIX_CONTRACT = "pgl.matrix.zarr.v1"
     MAX_METADATA_BYTES = 16 * 1024 * 1024
-    COPY_CHUNK_BYTES = 1024 * 1024
+    # Saved action history grows with processing (MRI motion records keep
+    # per-volume transforms), so archived history.json reads use this bound.
+    MAX_HISTORY_BYTES = 512 * 1024 * 1024
+    # Large enough that each SFTP read/write pipelines many 32 KB blocks.
+    COPY_CHUNK_BYTES = 8 * 1024 * 1024
 
     # =====================================================================
     # PUBLIC API
@@ -342,7 +346,6 @@ class pglStorage:
 
         """
         from copy import deepcopy
-        from .pglProgress import pglProgress
 
         if progress is not None: progress(0, "Listing and validating matrix metadata")
 
@@ -540,18 +543,16 @@ class pglStorage:
             raise ValueError("Expected a Zarr format 2 root group.")
 
         records = []
-        work = [
-            {"name": name, "size_bytes": before[name]}
-            for name in sorted(before)
-        ]
+        names = sorted(before)
         hashProgress = progress.section(0.05, 0.95) if progress is not None else None
-        for item, fileProgress in pglProgress.fileSections(work, hashProgress):
-            name = item["name"]
-            identity = cls.hashFile(
-                filesystem, posixpath.join(root, name),
-                progress=fileProgress, expectedSize=before[name],
-                description="Hashing stored matrix file",
-            )
+
+        # Hash every stored file in one batch (server-side over SSH).
+        identities = cls.hashFiles(
+            filesystem, [posixpath.join(root, name) for name in names],
+            progress=hashProgress, expectedSizes=[before[name] for name in names],
+            description="Hashing stored matrix files",
+        )
+        for name, identity in zip(names, identities):
             if identity["size_bytes"] != before[name]:
                 raise ValueError(f"Matrix file size changed during inventory: {name}")
             if name in metadataIdentities and identity != metadataIdentities[name]:
@@ -1047,6 +1048,7 @@ class pglStorage:
                 },
                 objectKey=name,
                 progress=fileProgress,
+                verifyStored=False,  # the destination inventory below verifies every file
             )
 
         # Check the complete observed destination file set, metadata, hashes,
@@ -1329,12 +1331,16 @@ class pglStorage:
 
     # +++++++++++++++++++++++++++++ hashFile ++++++++++++++++++++++++++++++++
     @staticmethod
-    def hashFile(filesystem, path, chunkSize=1024 * 1024, *, progress=None, expectedSize=None, description="Hashing file"):
+    def hashFile(filesystem, path, chunkSize=8 * 1024 * 1024, *, progress=None, expectedSize=None, description="Hashing file"):
         """Compute SHA-256 and byte count with optional progress reporting.
 
         progress receives (fraction, description).
         expectedSize affects progress estimation only; actual bytes are read
         through EOF and returned for the caller's integrity comparison.
+
+        Filesystems that can hash stored bytes where they live (an SSH server,
+        see pglSSHFilesystem.serverSHA256) do so instead of downloading the file;
+        otherwise the bytes are read and hashed here.
 
         Does not modify files or register database records.
         """
@@ -1363,6 +1369,16 @@ class pglStorage:
 
             progress(fraction, f"{description} — {detail}")
 
+        # Hash remote files where they live when the filesystem supports it.
+        hashInPlace = getattr(filesystem, "serverSHA256", None)
+        if callable(hashInPlace):
+            if progress is not None: progress(None, f"{description} — on server")
+            identity = hashInPlace(path)
+
+            if identity is not None:
+                if progress is not None: progress(1.0, f"{description} — {identity['size_bytes'] / 1048576:.1f} MiB hashed on server")
+                return identity
+
         reportProgress()
 
         with filesystem.open(path, "rb") as source:
@@ -1379,14 +1395,58 @@ class pglStorage:
         reportProgress(finished=True)
         return {"sha256": digest.hexdigest(), "size_bytes": sizeBytes}
 
+    # +++++++++++++++++++++++++++++ hashFiles +++++++++++++++++++++++++++++++
+    @classmethod
+    def hashFiles(cls, filesystem, paths, *, progress=None, expectedSizes=None, description="Hashing files"):
+        """Hash several files on one filesystem; return identities in order.
+
+        Each identity is {"sha256", "size_bytes"}, as from hashFile().
+        Filesystems that hash in batches where the bytes live (an SSH server,
+        see pglSSHFilesystem.serverSHA256Many) verify all paths in a few
+        remote commands. Otherwise each file is hashed with hashFile().
+
+        progress: optional pglProgress-compatible reporter (call/section).
+        expectedSizes: optional sizes, used only to weight progress.
+        """
+        from .pglProgress import pglProgress
+
+        paths = list(paths)
+        if expectedSizes is not None and len(expectedSizes) != len(paths):
+            raise ValueError("expectedSizes must match paths.")
+
+        hashManyInPlace = getattr(filesystem, "serverSHA256Many", None)
+        if paths and callable(hashManyInPlace):
+            if progress is not None: progress(None, f"{description} — {len(paths)} file(s) on server")
+            identities = hashManyInPlace(paths)
+
+            if identities is not None:
+                if progress is not None: progress(1.0, f"{description} — {len(paths)} file(s) hashed on server")
+                return identities
+
+        # Read and hash each file locally, weighting progress by size.
+        sizes = expectedSizes if expectedSizes is not None else [1] * len(paths)
+        work = [{"name": path, "size_bytes": size} for path, size in zip(paths, sizes)]
+        identities = []
+
+        for item, fileProgress in pglProgress.fileSections(work, progress):
+            identities.append(cls.hashFile(filesystem, item["name"], progress=fileProgress, expectedSize=item["size_bytes"] if expectedSizes is not None else None, description=description))
+
+        return identities
+
     # +++++++++++++++++++++++++ copyVerifiedFile ++++++++++++++++++++++++++++
     @classmethod
-    def copyVerifiedFile(cls, sourceFilesystem, sourcePath, destinationFilesystem, destinationRoot, expected, *, objectKey, progress=None):
+    def copyVerifiedFile(cls, sourceFilesystem, sourcePath, destinationFilesystem, destinationRoot, expected, *, objectKey, progress=None, verifyStored=True):
         """Copy exclusively and verify both source and stored bytes.
 
         progress receives (fraction, description).
         Copying receives half the progress range; read-back verification
         receives the other half.
+
+        verifyStored=False skips the per-file stored-byte check. Use it only
+        when the caller verifies the complete destination in one batch right
+        afterwards (e.g. copyDataMatrixBundle's destination inventory), so
+        every stored file is still verified exactly once. Source bytes are
+        always checked against expected while streaming.
 
         Preserves exclusive creation and all content-identity checks.
         Errors propagate and may leave incomplete or unregistered files.
@@ -1450,6 +1510,10 @@ class pglStorage:
         if digest.hexdigest() != expectedHash or sizeBytes != expectedSize:
             raise ValueError(f"Source bytes do not match the expected identity: {objectKey}")
 
+        if not verifyStored:
+            if progress is not None: progress(1, "Copied; stored bytes verified with the batch")
+            return {"object_key": objectKey, "sha256": expectedHash, "size_bytes": expectedSize}
+
         def reportVerification(fraction, description):
             if progress is not None:
                 progress(None if fraction is None else 0.5 + 0.5 * fraction, description)
@@ -1463,6 +1527,82 @@ class pglStorage:
             progress(1, "Copy verified")
 
         return {"object_key": objectKey, **stored}
+
+    # ++++++++++++++++++++++++++++++ syncFiles ++++++++++++++++++++++++++++++
+    @classmethod
+    def syncFiles(cls, sourceFilesystem, sourceRoot, destinationFilesystem, destinationRoot, entries, *, progress=None):
+        """Copy files to the same relative keys, resuming earlier copies.
+
+        entries: [{"key", "sha256", "size_bytes"}], keys relative to both
+        roots. A key listed twice must have one identity.
+
+        Local-to-SSH copies use rsync when available (see
+        pglSSHFilesystem.rsyncUpload). Otherwise files already present at
+        the expected size are skipped and the rest are copied one by one.
+        Either way, every destination file is then hashed in one batch
+        (on the server over SSH). Mismatches are deleted and copied again
+        with source and stored verification. A remaining mismatch raises.
+
+        Returns {"files", "bytes", "method", "repaired"}. Does not delete
+        destination files outside entries or register database records.
+        """
+        from fsspec.implementations.local import LocalFileSystem
+        from .pglProgress import pglProgress
+
+        identities = {}
+        for entry in entries:
+            key = entry["key"]
+            identity = {"sha256": entry["sha256"], "size_bytes": entry["size_bytes"]}
+            if not isinstance(key, str) or not key or key.startswith("/") or "\\" in key or "\x00" in key or any(part in {"", ".", ".."} for part in key.split("/")):
+                raise ValueError(f"Invalid relative file key: {key!r}")
+            if identities.setdefault(key, identity) != identity:
+                raise ValueError(f"One file key has two content identities: {key}")
+
+        keys = sorted(identities)
+        result = {"files": len(keys), "bytes": sum(identity["size_bytes"] for identity in identities.values()), "method": None, "repaired": []}
+        if not keys: return result
+
+        sourceRoot = sourceRoot.rstrip("/")
+        destinationRoot = destinationRoot.rstrip("/")
+        transferProgress = progress.section(0, 0.85) if progress is not None else None
+        destinationFilesystem.makedirs(destinationRoot, exist_ok=True)
+
+        def copyOne(key, fileProgress=None, verifyStored=False):
+            cls.copyVerifiedFile(sourceFilesystem, posixpath.join(sourceRoot, key), destinationFilesystem, destinationRoot, identities[key], objectKey=key, progress=fileProgress, verifyStored=verifyStored)
+
+        rsyncUpload = getattr(destinationFilesystem, "rsyncUpload", None)
+        if isinstance(sourceFilesystem, LocalFileSystem) and callable(rsyncUpload) and rsyncUpload(sourceRoot, keys, destinationRoot, progress=transferProgress):
+            result["method"] = "rsync"
+        else:
+            # One listing finds files left by an earlier attempt.
+            present = {}
+            if destinationFilesystem.exists(destinationRoot):
+                for path, info in destinationFilesystem.find(destinationRoot, detail=True).items():
+                    present[posixpath.relpath(destinationFilesystem._strip_protocol(path), destinationRoot)] = info.get("size")
+
+            missing = [key for key in keys if present.get(key) != identities[key]["size_bytes"]]
+            work = [{"name": key, "size_bytes": identities[key]["size_bytes"]} for key in missing]
+
+            for item, fileProgress in pglProgress.fileSections(work, transferProgress):
+                key = item["name"]
+                if key in present: destinationFilesystem.rm(posixpath.join(destinationRoot, key))
+                copyOne(key, fileProgress)
+
+            result["method"] = "copy"
+
+        # Verify everything once, including files skipped as already present.
+        paths = [posixpath.join(destinationRoot, key) for key in keys]
+        actual = cls.hashFiles(destinationFilesystem, paths, progress=progress.section(0.85, 0.99) if progress is not None else None, expectedSizes=[identities[key]["size_bytes"] for key in keys], description="Verifying transferred files")
+
+        for key, identity in zip(keys, actual):
+            if identity == identities[key]: continue
+            # A stale or damaged copy from an earlier attempt: replace it once.
+            destinationFilesystem.rm(posixpath.join(destinationRoot, key))
+            copyOne(key, verifyStored=True)
+            result["repaired"].append(key)
+
+        if progress is not None: progress(1, f"{len(keys)} file(s) transferred and verified")
+        return result
 
     # ++++++++++++++++++++++++++++ encodeJSON +++++++++++++++++++++++++++++++
     @staticmethod
