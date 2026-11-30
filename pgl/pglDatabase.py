@@ -232,6 +232,9 @@ class pglDatabase:
     # contracts current saves write for behavioral, MNE, and MRI sessions.
     # Raw roots use the first set and their derived descendants the second.
     EXPORT_RAW_CONTRACTS = frozenset({"pgl.raw.behavior.v1", "pgl.raw.session.v1", "pgl.raw.session.v2"})
+    # Session lifecycle columns added by migration 0018. Always empty on an
+    # exported checkpoint; managed by each database, never copied.
+    SESSION_LIFECYCLE_COLUMNS = ("deleted_by", "removed_at", "removed_by")
     EXPORT_DERIVED_CONTRACTS = frozenset({"pgl.derived.behavior.v3", "pgl.derived.session.v3", "pgl.derived.mri.v1", "pgl.derived.mri.v2"})
 
     # =========================================================================
@@ -1433,7 +1436,7 @@ class pglDatabase:
     # +++++++++++++++++++++++++++++ exportSession +++++++++++++++++++++++++++++
     @classmethod
     def exportSession(
-        cls, session, *, databaseName,
+        cls, session, *, databaseName, confirm=True,
         sourceStorageOptionsByBackend=None, destinationStorageOptions=None,
         sourceSSLRootCert=None, destinationSSLRootCert=None,
         lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10,
@@ -1488,7 +1491,10 @@ class pglDatabase:
         retained for resume.
 
         Confirmation/progress:
-            New exports require pglDialogs.confirm before publication access.
+            confirm=True (default): new exports require pglDialogs.confirm
+            before publication access. confirm=False prints the same plan and
+            proceeds without the dialog (scripted or batch exports); every
+            check still runs.
             Verification paths report actual streamed-byte progress.
             Preparation and publication report streamed copying/hashing,
             catalog registration, evidence construction, and mapping verification.
@@ -1519,6 +1525,10 @@ class pglDatabase:
         from copy import deepcopy
         from uuid import uuid4
         import posixpath
+
+        if type(confirm) is not bool:
+            pglMessages.warning("confirm must be True or False.")
+            return None
 
         outcome = {
             "state": "inProgress",
@@ -1722,7 +1732,7 @@ class pglDatabase:
                         reportProgress(None, 'Awaiting confirmation; no publication lock held')
                         outcome["confirmationRequested"] = True
                         approved = cls._confirmSessionExportPlan(
-                            decision, destinationProfileName=databaseName,
+                            decision, destinationProfileName=databaseName, confirm=confirm,
                         )
                         if approved is not True:
                             requireUnchangedBinding()
@@ -19747,8 +19757,12 @@ class pglDatabase:
             "contract_version", "created_by", "created_at", "started_at",
             "completed_at", "deleted_at", "checkpoint_name", "saved_timezone",
         }
-        if type(sourceRecord) is not dict or set(sourceRecord) != expectedFields:
+        # Lifecycle columns added by migration 0018; snapshots taken before it lack them.
+        lifecycleFields = set(pglDatabase.SESSION_LIFECYCLE_COLUMNS)
+        if type(sourceRecord) is not dict or set(sourceRecord) not in (expectedFields, expectedFields | lifecycleFields):
             raise ValueError("Source session metadata has missing or unsupported columns.")
+        if any(sourceRecord.get(name) is not None for name in lifecycleFields):
+            raise ValueError("Source checkpoint must be active (not deleted or removed).")
         if type(sourceCreator) is not dict or set(sourceCreator) != {
             "sourceUserID", "username", "displayName",
         }:
@@ -19883,7 +19897,7 @@ class pglDatabase:
             "origin", "kind", "contract_version", "manifest_hash",
             "status", "deleted_at", "created_by", "created_at",
             "started_at", "completed_at", "saved_timezone",
-        )
+        ) + tuple(name for name in pglDatabase.SESSION_LIFECYCLE_COLUMNS if name in sourceRecord)
 
         return {
             "preservedFields": {
@@ -19989,9 +20003,9 @@ class pglDatabase:
             sourceDatabaseID=destinationDatabaseID,
             verifiedLabels=verifiedLabels,
         )
-        if (
-            pglStorage.encodeJSON(sourceProjection["preservedFields"])
-            != pglStorage.encodeJSON(destinationProjection["preservedFields"])
+        sourcePreserved, destinationPreserved = sourceProjection["preservedFields"], destinationProjection["preservedFields"]
+        if set(sourcePreserved) != set(destinationPreserved) or not all(
+            cls._preservedFieldMatches(name, destinationPreserved[name], value) for name, value in sourcePreserved.items()
         ):
             raise ValueError("Destination preserved metadata differs from source.")
 
@@ -20783,13 +20797,16 @@ class pglDatabase:
 
         actual = actualSessions[destinationID]
         sourceMetadata = checked["sourceProvenance"]["sessionMetadata"]
-        if set(actual) != set(sourceMetadata):
+        # Lifecycle columns (migration 0018) may be absent from older evidence snapshots.
+        lifecycle = set(cls.SESSION_LIFECYCLE_COLUMNS)
+        if set(actual) - lifecycle != set(sourceMetadata) - lifecycle:
             raise ValueError("Destination session schema differs from the supported metadata columns.")
 
         for field, value in checked["preservedMetadataAtPublication"].items():
             # These annotations are explicitly editable after completion.
             if field in ("checkpoint_name", "description"): continue
-            requireEqual(actual[field], value, f"preserved {field}")
+            if not cls._preservedFieldMatches(field, actual[field], value):
+                requireEqual(actual[field], value, f"preserved {field}")
 
         publication = checked["destinationPublication"]
         requireEqual(
@@ -21664,10 +21681,16 @@ class pglDatabase:
         )
 
         def normalizeTimes(record):
-            """Preserve all fields while comparing timestamps by instant."""
+            """Preserve all fields while comparing timestamps by instant.
+
+            Empty lifecycle columns (migration 0018) are dropped so snapshots
+            taken before that migration compare equal.
+            """
             if type(record) is not dict:
                 raise ValueError("Source metadata must contain a catalog object.")
             result = deepcopy(record)
+            for name in pglDatabase.SESSION_LIFECYCLE_COLUMNS:
+                if name in result and result[name] is None: del result[name]
             for field in (
                 "created_at", "started_at", "completed_at", "acquired_at", "deleted_at",
             ):
@@ -22644,7 +22667,7 @@ class pglDatabase:
                 if field == "acquired_at" and expected is not None and observed is not None:
                     if datetime.fromisoformat(observed) != datetime.fromisoformat(expected):
                         raise ValueError("Preserved raw acquired_at differs.")
-                elif pglStorage.encodeJSON(observed) != pglStorage.encodeJSON(expected):
+                elif not cls._preservedFieldMatches(field, observed, expected):
                     raise ValueError(f"Preserved raw metadata differs: {field}")
 
         if progress is not None: progress(1, "Raw checkpoint registered; outer transaction uncommitted")
@@ -23290,6 +23313,7 @@ class pglDatabase:
                 "kind": "processed",
                 "status": "complete",
                 "deleted_at": None,
+                **{name: None for name in pglDatabase.SESSION_LIFECYCLE_COLUMNS if name in actual},
                 "manifest_hash": completedHash,
                 "contract_version": contract,
                 "created_by": createdBy,
@@ -24829,8 +24853,10 @@ class pglDatabase:
         
     # +++++++++++++++++++++++ _confirmSessionExportPlan +++++++++++++++++++++++
     @staticmethod
-    def _confirmSessionExportPlan(decision, *, destinationProfileName):
+    def _confirmSessionExportPlan(decision, *, destinationProfileName, confirm=True):
         """Confirm a new export without destination writes or publication locks.
+
+        confirm=False prints the plan to the console and approves without a dialog.
 
         The decision supplies the source ancestry and distinct matrix IDs.
         No total transfer size is invented: catalog-only decision inspection
@@ -24873,6 +24899,13 @@ class pglDatabase:
             "An uncertain commit must be inspected before any retry.",
             "No automatic cleanup, overwrite, or repair is performed.",
         ])
+        if not confirm:
+            pglMessages.printHeader("Session export plan")
+            for line in details.splitlines(): pglMessages.print(line)
+            pglMessages.print("Proceeding without confirmation (confirm=False).")
+            pglMessages.printHeader()
+            return True
+
         return pglDialogs.confirm(
             "Export the selected saved checkpoint and its ancestry?",
             title="Confirm database session export",
@@ -24880,6 +24913,26 @@ class pglDatabase:
             confirmButtonText="Export saved checkpoint",
             copyText="Copy export plan",
         ) is True
+
+    # ++++++++++++++++++++++++ _preservedFieldMatches ++++++++++++++++++++++++
+    # Direct callers in this module: _registerExportRawCheckpoint,
+    # _verifyExportDestinationCatalog, _buildExportMappingEvidence.
+    @classmethod
+    def _preservedFieldMatches(cls, field, observed, expected):
+        """True when a destination field preserves the source value.
+
+        Exact JSON equality, with one allowance: raw behavioral registration
+        derives meta.pgl_acquisition (a display cache) from the verified run
+        files, so a source saved before that key existed may differ from the
+        destination by that key alone. The derived value must be valid.
+        """
+        if pglStorage.encodeJSON(observed) == pglStorage.encodeJSON(expected): return True
+        if field != "meta" or type(observed) is not dict or type(expected) is not dict: return False
+        if "pgl_acquisition" not in observed or "pgl_acquisition" in expected: return False
+        withoutDerived = {key: value for key, value in observed.items() if key != "pgl_acquisition"}
+        if pglStorage.encodeJSON(withoutDerived) != pglStorage.encodeJSON(expected): return False
+        cls._validateAcquisitionMetadata(observed["pgl_acquisition"])
+        return True
 
     # +++++++++++++++++++++++ _warnSessionExportFailure +++++++++++++++++++++++
     @staticmethod

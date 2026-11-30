@@ -3976,7 +3976,7 @@ class pglSession(pglActionable):
             current._bindSession(self)
             
     def export(
-        self, databaseName, *, 
+        self, databaseName, *, confirm=True,
         sourceStorageOptionsByBackend=None, destinationStorageOptions=None,
         sourceSSLRootCert=None, destinationSSLRootCert=None,
         lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10,
@@ -3988,6 +3988,9 @@ class pglSession(pglActionable):
 
         Exports saved contents and required ancestry—not unsaved working edits.
         Does not save the working session or switch its source binding.
+
+        confirm=True (default) asks before a new export; confirm=False prints
+        the plan and proceeds without the dialog.
 
         Existing verified exports return without republishing. Partial exports
         and catalog conflicts are reported without overwrite or automatic reuse.
@@ -4003,7 +4006,7 @@ class pglSession(pglActionable):
         from .pglDatabase import pglDatabase
 
         return pglDatabase.exportSession(
-            self, databaseName=databaseName,
+            self, databaseName=databaseName, confirm=confirm,
             sourceStorageOptionsByBackend=sourceStorageOptionsByBackend,
             destinationStorageOptions=destinationStorageOptions,
             sourceSSLRootCert=sourceSSLRootCert,
