@@ -1029,65 +1029,13 @@ class pglActionable(pglTraitSettings):
             pglMessages.message(f"{type(self).__name__} has no history")
             return
 
-        def printSettings(entry):
-            """Print bounded configuration summaries without expanding huge records.
-
-            Named record lists show counts and a few names, not their nested
-            source metadata. Other values use depth-limited representations.
-            Stored configuration remains unchanged.
-            """
-            from itertools import islice
-            from reprlib import Repr
-
-            formatter = Repr()
-            formatter.maxlevel = 2
-            formatter.maxlist = 4
-            formatter.maxtuple = 4
-            formatter.maxdict = 3
-            formatter.maxset = 4
-            formatter.maxfrozenset = 4
-            formatter.maxstring = 100
-            formatter.maxother = 100
-            formatter.maxlong = 40
-
-            if not entry.actionSettings:
-                pglMessages.print("    (No saved configuration parameters)")
-                return
-
-            for name, value in sorted(entry.actionSettings.items()):
-                if isinstance(value, (list, tuple)) and value and all(isinstance(item, dict) for item in value):
-                    # Scan selectors carry complete source snapshots for replay.
-                    # Print only their readable labels, never those snapshots.
-                    labels = []
-                    for item in value[:3]:
-                        label = item.get("name") or item.get("label")
-                        labels.append(self._productDisplayText(label, 70) if isinstance(label, str) else "(unnamed record)")
-
-                    valueText = f"{len(value)} record(s); names=" + ", ".join(labels)
-                    if len(value) > 3: valueText += f", +{len(value) - 3} more"
-
-                elif isinstance(value, dict):
-                    # A shallow key inventory avoids exposing large nested
-                    # records merely to explain what a setting contains.
-                    keys = [self._productDisplayText(key, 40) for key in islice(value, 4)]
-                    valueText = f"{len(value)} field(s); keys=" + ", ".join(keys) if value else "{}"
-                    if len(value) > 4: valueText += f", +{len(value) - 4} more"
-
-                else:
-                    valueText = formatter.repr(value)
-                    if isinstance(value, (list, tuple, set, frozenset)) and len(value) > 4:
-                        valueText = f"{len(value)} items; {valueText}"
-
-                # Keep every setting on one bounded line, including strings.
-                pglMessages.print(f"    {name} = {self._productDisplayText(valueText, 240)}")
-
         widths = self._productSummaryWidths() if showProducts else None
 
         if actionIndex is None:
             for index, entry in enumerate(self.actionHistory):
                 pglMessages.print(self._historyActionLine(index, entry))
                 if showProducts: self._printProductRows(entry, widths=widths, verbose=verbose)
-                if verbose: printSettings(entry)
+                if verbose: self._printSettingsSummary(entry.actionSettings, emptyText="(No saved configuration parameters)")
             return
 
         entry = self.actionHistory[actionIndex]
@@ -1099,7 +1047,7 @@ class pglActionable(pglTraitSettings):
         if entry.actionError is not None: pglMessages.print(f"Error: {entry.actionError}")
 
         pglMessages.printHeader("configuration")
-        printSettings(entry)
+        self._printSettingsSummary(entry.actionSettings, emptyText="(No saved configuration parameters)")
 
         if entry.actionApplication:
             pglMessages.printHeader("application")
@@ -1343,6 +1291,59 @@ class pglActionable(pglTraitSettings):
                 record = streams.get(stream)
                 if isinstance(record, dict): yield invocationID, stream, record
 
+    def _printSettingsSummary(self, settings, *, indent="    ", emptyText="(No configuration parameters)"):
+        """Print bounded configuration summaries without expanding huge records.
+
+        Shared by history() and pglPipeline.print(). Named record lists show
+        counts and a few names, not their nested source metadata. Other values
+        use depth-limited representations. Settings remain unchanged.
+        """
+        from itertools import islice
+        from reprlib import Repr
+
+        formatter = Repr()
+        formatter.maxlevel = 2
+        formatter.maxlist = 4
+        formatter.maxtuple = 4
+        formatter.maxdict = 3
+        formatter.maxset = 4
+        formatter.maxfrozenset = 4
+        formatter.maxstring = 100
+        formatter.maxother = 100
+        formatter.maxlong = 40
+
+        if not settings:
+            pglMessages.print(f"{indent}{emptyText}")
+            return
+
+        for name, value in sorted(settings.items()):
+            if isinstance(value, (list, tuple)) and value and all(isinstance(item, dict) for item in value):
+                # Scan selectors carry complete source snapshots for replay.
+                # Print only their readable labels, never those snapshots.
+                labels = []
+                for item in value[:3]:
+                    label = item.get("name") or item.get("label")
+                    labels.append(self._productDisplayText(label, 70) if isinstance(label, str) else "(unnamed record)")
+
+                valueText = f"{len(value)} record(s); names=" + ", ".join(labels)
+                if len(value) > 3: valueText += f", +{len(value) - 3} more"
+
+            elif isinstance(value, dict):
+                # A shallow key inventory avoids exposing large nested
+                # records merely to explain what a setting contains.
+                keys = [self._productDisplayText(key, 40) for key in islice(value, 4)]
+                valueText = f"{len(value)} field(s); keys=" + ", ".join(keys) if value else "{}"
+                if len(value) > 4: valueText += f", +{len(value) - 4} more"
+
+            else:
+                valueText = formatter.repr(value)
+                if isinstance(value, (list, tuple, set, frozenset)) and len(value) > 4:
+                    valueText = f"{len(value)} items; {valueText}"
+
+            # Keep every setting on one bounded line, including strings.
+            pglMessages.print(f"{indent}{name} = {self._productDisplayText(valueText, 240)}")
+
+    # +++++++++++++++++++++++++ _historyActionLine ++++++++++++++++++++++++++
     def _historyActionLine(self, index, entry):
         """Use exactly the same execution line in history and product views."""
         records = list(self._historyLogRecords(entry))
@@ -3905,61 +3906,94 @@ class pglPipeline(pglAction):
         self.status = pglActionStatus.CONFIGURED
         return self
 
-    def print(self, verbose=False):
-        """Print the numbered recipe, including nested pipelines.
+    # ++++++++++++++++++++++++++++++ print ++++++++++++++++++++++++++++++++++
+    def print(self, actionIndex=None, *, verbose=False):
+        """List recipe steps or inspect one step, like history().
 
-        Numbers are local to each pipeline level.
-        Verbose output includes settings and stable step keys.
+        print():
+            Numbered step list, including nested pipelines. Numbers are
+            local to each pipeline level.
+
+        print(verbose=True):
+            Include bounded configuration settings for each step.
+
+        print(index):
+            Detailed step information: step key, action class, configuration,
+            and the steps of a nested pipeline.
+            Negative indices count from the end, just like a Python list:
+            print(-1) selects the last step. The displayed index is nonnegative.
+
+        Legacy print(True/False) remains a positional verbose setting.
         """
+        # Preserve the previous print(verbose) positional calling convention.
+        if type(actionIndex) is bool:
+            verbose = verbose or actionIndex
+            actionIndex = None
+
+        if type(verbose) is not bool:
+            pglMessages.warning("verbose must be Boolean.", level=1)
+            return
+        if actionIndex is not None and type(actionIndex) is not int:
+            pglMessages.warning("actionIndex must be an integer or None.", level=1)
+            return
+
         self._validateStructure()
-        pglMessages.printHeader("Pipeline")
+
+        # Accept Python-style negative indexing, then normalize for display.
+        # Out-of-bounds selection warns and returns without printing.
+        if actionIndex is not None:
+            stepCount = len(self.actions)
+            if not -stepCount <= actionIndex < stepCount:
+                validRange = f"-{stepCount} through {stepCount - 1}" if stepCount else "(pipeline has no steps)"
+                pglMessages.warning(f"actionIndex {actionIndex} is outside this pipeline's steps. Valid indices: {validRange}.", level=1)
+                return
+            if actionIndex < 0: actionIndex += stepCount
+
+        pglMessages.printHeader("pipeline recipe")
         pglMessages.print(f"Name: {self.name}")
+        if self.pipelineID is not None: pglMessages.print(f"Saved pipeline ID: {self.pipelineID} (working recipe may contain edits)")
+        if self.description: pglMessages.print(f"Description: {self.description}")
 
-        if self.pipelineID is not None:
-            pglMessages.print(f"Saved pipeline ID: {self.pipelineID} (working recipe may contain edits)")
+        def stepLine(index, action, indent):
+            suffix = f" [pipeline, {len(action.actions)} step(s)]" if isinstance(action, pglPipeline) else ""
+            return f"{indent}{index}: {action.name}{suffix}"
 
-        if self.description:
-            pglMessages.print(f"Description: {self.description}")
-
-        pglMessages.print(f"Steps: {len(self.actions)}")
+        def stepSettings(action):
+            return {name: getattr(action, name) for name in self._configurationNames(action)}
 
         def printSteps(pipeline, indent, activeObjects):
             objectID = id(pipeline)
-
-            if objectID in activeObjects:
-                raise ValueError("Cannot print a recursive pipeline structure.")
-
+            if objectID in activeObjects: raise ValueError("Cannot print a recursive pipeline structure.")
             activeObjects.add(objectID)
 
             try:
                 pipeline._validateStructure()
-
-                if not pipeline.actions:
-                    pglMessages.print(f"{indent}(no steps)")
+                if not pipeline.actions: pglMessages.print(f"{indent}(no steps)")
 
                 for index, action in enumerate(pipeline.actions):
-                    nested = isinstance(action, pglPipeline)
-                    suffix = " [pipeline]" if nested else ""
-                    pglMessages.print(f"{indent}[{index}] {action.name}{suffix}")
-
-                    if verbose:
-                        pglMessages.print(f"{indent}    stepKey = {pipeline.stepKeys[index]}")
-
-                    if nested:
-                        printSteps(action, indent + "    ", activeObjects)
-                    elif verbose:
-                        names = self._configurationNames(action)
-
-                        if not names:
-                            pglMessages.print(f"{indent}    (No configuration parameters)")
-
-                        for name in names:
-                            pglMessages.print(f"{indent}    {name} = {getattr(action, name)!r}")
-
+                    pglMessages.print(stepLine(index, action, indent))
+                    if isinstance(action, pglPipeline): printSteps(action, indent + "    ", activeObjects)
+                    elif verbose: self._printSettingsSummary(stepSettings(action), indent=indent + "    ")
             finally:
                 activeObjects.remove(objectID)
 
-        printSteps(self, "  ", set())
+        if actionIndex is None:
+            pglMessages.print(f"Steps: {len(self.actions)}")
+            printSteps(self, "", set())
+            return
+
+        # Detailed view of one step, with sections like history(index).
+        action = self.actions[actionIndex]
+        pglMessages.print(stepLine(actionIndex, action, ""))
+        pglMessages.print(f"Step key: {self.stepKeys[actionIndex]}")
+        pglMessages.print(f"Action class: {type(action).__module__}.{type(action).__qualname__}")
+
+        if isinstance(action, pglPipeline):
+            pglMessages.printHeader("steps")
+            printSteps(action, "", {id(self)})
+        else:
+            pglMessages.printHeader("configuration")
+            self._printSettingsSummary(stepSettings(action))
 
     # +++++++++++++++++++++++++++++++ run +++++++++++++++++++++++++++++++++++
     def run(self, *, session=None, sessionID=None, start=None, end=None, compatibility=None, allowCodeMismatch=None, settings=None, settingsName=None, storageOptionsByBackend=None, sslRootCert=None, cacheDirectory=None, directLocalPolicy="materialize"):

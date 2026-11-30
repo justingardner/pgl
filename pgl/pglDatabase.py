@@ -3151,7 +3151,7 @@ class pglDatabase:
     # conventions.
     @staticmethod
     @_postgresReadAvailability
-    def print(details=None, postgres=None, *, settings=None, settingsName=None, sessionID=None, summary=False, datasets=False, nRows=10, maxWidth=48, sslRootCert=None, includeDeleted=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
+    def print(details=None, postgres=None, *, settings=None, settingsName=None, sessionID=None, summary=False, datasets=False, storage=False, nRows=10, maxWidth=48, sslRootCert=None, includeDeleted=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
         """Select a session listing, dataset listing, or database report.
 
         Default:
@@ -3183,13 +3183,18 @@ class pglDatabase:
         summary=True:
             Show database table counts and session statuses.
 
+        storage=True:
+            Show storage used by active and deleted checkpoints, orphaned
+            files, and totals by experiment and subject. Session listing
+            filters select groups. See printStorage() for verbose output.
+
         sessionID:
             Show one session checkpoint's metadata, subjects, and linked files.
 
         details:
             Show one table, an iterable of tables, or "all".
 
-        datasets, summary, sessionID, and details are mutually exclusive.
+        datasets, summary, storage, sessionID, and details are mutually exclusive.
         Session listing filters cannot be used with those selections.
         nRows limits table detail views only, not readable listings.
 
@@ -3205,6 +3210,9 @@ class pglDatabase:
         if type(datasets) is not bool:
             raise ValueError("datasets must be a boolean.")
 
+        if type(storage) is not bool:
+            raise ValueError("storage must be a boolean.")
+
         if type(includeDeleted) is not bool:
             raise ValueError("includeDeleted must be a boolean.")
 
@@ -3214,10 +3222,13 @@ class pglDatabase:
         if type(maxWidth) is not int or maxWidth < 8:
             raise ValueError("maxWidth must be an integer of at least 8.")
 
-        selectedModes = sum((details is not None, sessionID is not None, summary, datasets))
+        selectedModes = sum((details is not None, sessionID is not None, summary, datasets, storage))
 
         if selectedModes > 1:
-            raise ValueError("Supply only one of details, sessionID, summary=True, or datasets=True.")
+            raise ValueError("Supply only one of details, sessionID, summary=True, datasets=True, or storage=True.")
+
+        if storage:
+            return pglDatabase.printStorage(postgres=postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, storageOptionsByBackend=storageOptionsByBackend, experimentName=experimentName, subjectID=subjectID, dateRange=dateRange, checkpointDateRange=checkpointDateRange)
 
         hasSessionFilters = any(value is not None for value in (experimentName, subjectID, dateRange, checkpointDateRange))
 
@@ -3291,13 +3302,7 @@ class pglDatabase:
                 "Reload the intended checkpoint."
             )
 
-        def formatBytes(size):
-            if size is None: return "Unknown"
-            value = float(size)
-            for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
-                if value < 1024 or unit == "PiB":
-                    return f"{value:,.1f} {unit}"
-                value /= 1024
+        formatBytes = cls._formatBytes
 
         def displayText(value):
             return str(value).replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
@@ -4299,6 +4304,95 @@ class pglDatabase:
         checkpointDateRange = pglDatabase._printDateRange(checkpointDateRange, "checkpointDateRange")
         hasFilters = any(value is not None for value in (experimentName, subjectID, dateRange, checkpointDateRange))
 
+        # +++++++++++++++++++++++++++ rangeLabel ++++++++++++++++++++++++++++
+        def rangeLabel(bounds):
+            """Format inclusive calendar-date boundaries for the report."""
+            startDate, endDate = bounds
+            startLabel = startDate.isoformat() if startDate is not None else "unbounded"
+            endLabel = endDate.isoformat() if endDate is not None else "unbounded"
+            return f"{startLabel} through {endLabel} (inclusive UTC dates)"
+
+        listing = pglDatabase._readSessionListing(postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted, storageOptionsByBackend=storageOptionsByBackend, experimentName=experimentName, subjectID=subjectID, dateRange=dateRange, checkpointDateRange=checkpointDateRange)
+        if listing is None: return False
+        databaseName, snapshotTime = listing["databaseName"], listing["snapshotTime"]
+        postgres, grouped = listing["postgres"], listing["grouped"]
+        displayedIDs, matchedIDs = listing["displayedIDs"], listing["matchedIDs"]
+
+        # +++++++++++++++++++++++++++ groupOrder ++++++++++++++++++++++++++++
+        def groupOrder(value):
+            """Sort labels case-insensitively, with Unknown last."""
+            return (value == "Unknown", value.casefold(), value)
+
+        output = []
+
+        for experiment in sorted(grouped, key=groupOrder):
+            output.append(pglDatabase._printValue(experiment))
+
+            for subject in sorted(grouped[experiment], key=groupOrder):
+                output.append("  " + pglDatabase._printValue(subject))
+                output.extend(pglDatabase._sessionLineageLines(grouped[experiment][subject]))
+
+            output.append("")
+
+        pglMessages.printHeader("Sessions")
+        pglMessages.message(f"Database: {databaseName}.{postgres.databaseSchema}", wrapText=False)
+        pglMessages.message(f"Metadata snapshot: {snapshotTime}", wrapText=False)
+        pglMessages.print("  Including deleted sessions." if includeDeleted else "  Deleted sessions excluded.")
+
+        if experimentName is not None:
+            pglMessages.print(f"  Experiment filter: {pglDatabase._printValue(experimentName)}")
+
+        if subjectID is not None:
+            pglMessages.print(f"  Subject filter: {pglDatabase._printValue(subjectID)}")
+
+        if dateRange is not None:
+            pglMessages.print(f"  Original acquisition: {rangeLabel(dateRange)}")
+
+        if checkpointDateRange is not None:
+            pglMessages.print(f"  Checkpoint creation: {rangeLabel(checkpointDateRange)}")
+
+        if hasFilters:
+            contextCount = len(displayedIDs - matchedIDs)
+            pglMessages.print(f"  Matching checkpoints: {len(matchedIDs)} | Context ancestors: {contextCount}")
+
+            if contextCount:
+                pglMessages.print("  [context] marks ancestors shown for lineage only; they do not match all filters.")
+
+        pglMessages.print()
+
+        if not grouped:
+            pglMessages.print("  (no matching visible sessions)" if hasFilters else "  (no visible sessions)")
+        else:
+            for line in output:
+                pglMessages.print(line)
+
+        pglMessages.printHeader()
+        return True
+    # +++++++++++++++++++++++++ _readSessionListing ++++++++++++++++++++++++++
+    # Direct callers in this module: printSessions, printStorage.
+    @staticmethod
+    def _readSessionListing(postgres=None, *, settings=None, settingsName=None, sslRootCert=None, includeDeleted=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
+        """Read checkpoints grouped by root experiment and subject.
+
+        Shared by printSessions() and printStorage() so both reports use the
+        same grouping labels, filters, and retained lineage context.
+        dateRange/checkpointDateRange must already be normalized by
+        _printDateRange(). Filter semantics are documented on printSessions().
+
+        Returns None when configuration or the connection is unavailable.
+        Otherwise returns a dictionary with:
+            postgres, databaseName, snapshotTime
+            records: {sessionID: record} for every read checkpoint
+            groupsByRoot: {rootID: {(experiment, subject), ...}}
+            grouped: {experiment: {subject: {sessionID: record}}}
+            displayedIDs / matchedIDs: displayed and filter-matching IDs
+
+        Reads catalog metadata in one SQL snapshot, then verified root
+        experiment-settings files. Does not modify records.
+        """
+        from datetime import date, datetime, timezone
+        from psycopg.rows import tuple_row
+
         # +++++++++++++++++++++++++++ matchesDate +++++++++++++++++++++++++++
         def matchesDate(timestamp, bounds):
             """Compare a database timestamp using its UTC calendar date."""
@@ -4321,18 +4415,10 @@ class pglDatabase:
             startDate, endDate = bounds
             return (startDate is None or calendarDate >= startDate) and (endDate is None or calendarDate <= endDate)
 
-        # +++++++++++++++++++++++++++ rangeLabel ++++++++++++++++++++++++++++
-        def rangeLabel(bounds):
-            """Format inclusive calendar-date boundaries for the report."""
-            startDate, endDate = bounds
-            startLabel = startDate.isoformat() if startDate is not None else "unbounded"
-            endLabel = endDate.isoformat() if endDate is not None else "unbounded"
-            return f"{startLabel} through {endLabel} (inclusive UTC dates)"
-
         postgres = pglDatabase._printPostgres(postgres, settings=settings, settingsName=settingsName)
 
         if postgres is None:
-            return False
+            return None
 
         sessionsTable = sql.Identifier(postgres.databaseSchema, "session")
         linksTable = sql.Identifier(postgres.databaseSchema, "session_files")
@@ -4350,7 +4436,7 @@ class pglDatabase:
 
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None:
-                return False
+                return None
 
             with connection.transaction():
                 connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -4558,56 +4644,550 @@ class pglDatabase:
             displayedIDs.update(includedIDs)
             matchedIDs.update(rootMatches)
 
-        # +++++++++++++++++++++++++++ groupOrder ++++++++++++++++++++++++++++
+        return {
+            "postgres": postgres, "databaseName": databaseName, "snapshotTime": snapshotTime,
+            "records": records, "groupsByRoot": groupsByRoot, "grouped": grouped,
+            "displayedIDs": displayedIDs, "matchedIDs": matchedIDs,
+        }
+
+    # +++++++++++++++++++++++++++++ printStorage ++++++++++++++++++++++++++++
+    # User-facing database API. Also reached through print(storage=True).
+    @staticmethod
+    @_postgresReadAvailability
+    def printStorage(postgres=None, *, settings=None, settingsName=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None, verbose=False, sslRootCert=None, storageOptionsByBackend=None):
+        """Print how much storage the database occupies and what holds it.
+
+        Default:
+            Storage roots, a database-wide summary, and active/deleted totals
+            for each experiment and subject.
+
+            Summary rows:
+                Active checkpoints: copies and matrices of visible checkpoints.
+                Deleted checkpoints: storage held by soft-deleted checkpoints,
+                    and how much of it no active checkpoint still needs.
+                Incomplete saves: checkpoints that never completed.
+                Orphaned files: files under a storage root with no catalog
+                    record (failed saves, abandoned staging, stray files).
+                Missing files: catalog records whose file is not on disk.
+
+        experimentName / subjectID / dateRange / checkpointDateRange:
+            Select experiment/subject groups like printSessions(). Selecting
+            a group also lists its checkpoints line by line. The summary
+            always describes the whole database.
+
+        verbose=True:
+            List every checkpoint line by line with the storage it adds
+            beyond its ancestors (+size), each deleted checkpoint, orphaned
+            folders, and missing files.
+
+        Incremental size counts the copies stored under a checkpoint's own
+        storage folder plus the matrices it first published. Files reused
+        from a parent add nothing. Sizes are bytes on disk for scanned roots
+        (GiB = 1024^3 bytes).
+
+        Starts with the shared database header (see _printHeader); the time
+        shown is the catalog snapshot. Run status() for connectivity and
+        migration checks.
+
+        Read-only: reads catalog metadata in one SQL snapshot, then lists
+        each storage root without opening payloads. Files written after the
+        snapshot are reported separately as recent, not as orphans.
+        Returns the measurement dictionary from _measureStorage(), or False
+        when the database is unavailable.
+        """
+        if type(verbose) is not bool:
+            pglMessages.warning("verbose must be True or False.")
+            return False
+
+        for fieldName, value in (("experimentName", experimentName), ("subjectID", subjectID)):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                pglMessages.warning(f"{fieldName} must be a nonblank string or None.")
+                return False
+
+        dateRange = pglDatabase._printDateRange(dateRange, "dateRange")
+        checkpointDateRange = pglDatabase._printDateRange(checkpointDateRange, "checkpointDateRange")
+        hasFilters = any(value is not None for value in (experimentName, subjectID, dateRange, checkpointDateRange))
+
+        # Deleted checkpoints are included so their storage can be grouped.
+        listing = pglDatabase._readSessionListing(postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=True, storageOptionsByBackend=storageOptionsByBackend, experimentName=experimentName, subjectID=subjectID, dateRange=dateRange, checkpointDateRange=checkpointDateRange)
+        if listing is None: return False
+
+        report = pglDatabase._measureStorage(listing["postgres"], sslRootCert=sslRootCert, storageOptionsByBackend=storageOptionsByBackend)
+        if report is None: return False
+
+        formatBytes = pglDatabase._formatBytes
+        checkpoints = report["checkpoints"]
+        totals = report["totals"]
+
+        def checkpointBytes(sessionID):
+            record = checkpoints.get(sessionID)
+            if record is None: return 0
+            matrixBytes = record["matrixBytes"]
+            return None if matrixBytes is None else record["fileBytes"] + matrixBytes
+
+        def addBytes(total, value):
+            return None if total is None or value is None else total + value
+
+        def sumBytes(sessionIDs, state):
+            total = 0
+            for sessionID in sessionIDs:
+                if checkpoints.get(sessionID, {}).get("state") == state: total = addBytes(total, checkpointBytes(sessionID))
+            return total
+
+        # ++++++++++++++++++++++++++++ table ++++++++++++++++++++++++++++++++
+        def table(rows, headers, textColumns=()):
+            """Print a label column, then value columns (right-aligned unless listed in textColumns)."""
+            widths = [max(len(str(row[index])) for row in rows + [headers]) for index in range(len(headers))]
+            def cell(value, index): return str(value).ljust(widths[index]) if index == 0 or index in textColumns else str(value).rjust(widths[index])
+            for row in [headers] + rows:
+                pglMessages.print(("  " + "  ".join(cell(value, index) for index, value in enumerate(row))).rstrip())
+
+        # Shared header; time is the catalog snapshot the report describes.
+        resolvedSettings = None if postgres is not None else pglDatabase.getSettings(settings=settings, settingsName=settingsName)
+        pglDatabase._printHeader("Database storage", settings=resolvedSettings, settingsName=settingsName, postgres=listing["postgres"], explicitPostgres=postgres is not None, time=report["snapshotTime"])
+
+        # Storage roots and what a listing found there.
+        pglMessages.print("Storage roots")
+        for root in report["roots"]:
+            backends = ", ".join(str(backendID) for backendID in root["backendIDs"])
+            if root["scanned"]:
+                detail = f"{root['fileCount']:,} files, {formatBytes(root['sizeBytes'])}"
+            else:
+                detail = f"not scanned: {root['error']}"
+            pglMessages.print(f"  {root['root']} ({root['kind']}, backend {backends}): {detail}")
+
+        # Database-wide summary.
+        pglMessages.print()
+        pglMessages.print("Summary")
+        deletedText = formatBytes(totals["deleted"]["sizeBytes"])
+        reclaimable = totals["deleted"]["reclaimableBytes"]
+        rows = [
+            ["Active checkpoints", f"{totals['active']['checkpoints']:,}", f"{totals['active']['fileCount']:,}", formatBytes(totals["active"]["sizeBytes"])],
+            ["  stored files", "", f"{totals['active']['fileCount']:,}", formatBytes(totals["active"]["fileBytes"])],
+            ["  matrices", "", f"{totals['active']['matrixCount']:,} bundles", formatBytes(totals["active"]["matrixBytes"])],
+            ["Deleted checkpoints", f"{totals['deleted']['checkpoints']:,}", f"{totals['deleted']['fileCount']:,}", deletedText],
+            ["  no longer needed", "", "", formatBytes(reclaimable)],
+            ["Incomplete saves", f"{totals['incomplete']['checkpoints']:,}", f"{totals['incomplete']['fileCount']:,}", formatBytes(totals["incomplete"]["sizeBytes"])],
+        ]
+        if totals["datasetMatrices"]["count"]:
+            rows.append(["Dataset-only matrices", "", f"{totals['datasetMatrices']['count']:,} bundles", formatBytes(totals["datasetMatrices"]["sizeBytes"])])
+        if totals["unattributed"]["fileCount"]:
+            rows.append(["Registered, no checkpoint", "", f"{totals['unattributed']['fileCount']:,}", formatBytes(totals["unattributed"]["sizeBytes"])])
+        rows.append(["Orphaned files (no catalog record)", "", f"{totals['orphaned']['fileCount']:,}", formatBytes(totals["orphaned"]["sizeBytes"])])
+        if totals["recent"]["fileCount"]:
+            rows.append(["Recent unregistered (after snapshot)", "", f"{totals['recent']['fileCount']:,}", formatBytes(totals["recent"]["sizeBytes"])])
+        rows.append(["Missing files (record, not on disk)", "", f"{totals['missing']['fileCount']:,}", formatBytes(totals["missing"]["sizeBytes"])])
+        rows.append(["Total on disk (scanned roots)", "", f"{totals['onDisk']['fileCount']:,}", formatBytes(totals["onDisk"]["sizeBytes"])])
+        table(rows, ["", "Checkpoints", "Files", "Size"])
+
+        if totals["sizeMismatchCount"]:
+            pglMessages.print(f"  {totals['sizeMismatchCount']:,} registered file(s) differ in size from their catalog record.")
+
+        # Experiment and subject totals, with optional checkpoint lines.
+        grouped = listing["grouped"]
+        showLines = verbose or hasFilters
+
         def groupOrder(value):
-            """Sort labels case-insensitively, with Unknown last."""
             return (value == "Unknown", value.casefold(), value)
 
-        output = []
+        pglMessages.print()
+        pglMessages.print("By experiment and subject" + (" (selection)" if hasFilters else ""))
+        if not grouped:
+            pglMessages.print("  (no matching sessions)" if hasFilters else "  (no sessions)")
 
+        def groupRow(label, sessionIDs):
+            counts = {name: sum(checkpoints.get(sessionID, {}).get("state") == name for sessionID in sessionIDs) for name in ("active", "deleted")}
+            return [label, f"{counts['active']:,}", formatBytes(sumBytes(sessionIDs, "active")), f"{counts['deleted']:,}", formatBytes(sumBytes(sessionIDs, "deleted"))]
+
+        rows = []
+        lineGroups = []
+        displayedRoots = {record["root_session_id"] for experiment in grouped.values() for records in experiment.values() for record in records.values()}
+        sharedRoots = any(len(listing["groupsByRoot"].get(rootID, ())) > 1 for rootID in displayedRoots)
         for experiment in sorted(grouped, key=groupOrder):
-            output.append(pglDatabase._printValue(experiment))
+            # A root with several label pairs appears under each, but counts once per experiment.
+            experimentIDs = set().union(*(records.keys() for records in grouped[experiment].values()))
+            rows.append(groupRow(pglDatabase._printValue(experiment), experimentIDs))
 
             for subject in sorted(grouped[experiment], key=groupOrder):
-                output.append("  " + pglDatabase._printValue(subject))
-                output.extend(pglDatabase._sessionLineageLines(grouped[experiment][subject]))
+                records = grouped[experiment][subject]
+                rows.append(groupRow("  " + pglDatabase._printValue(subject), records))
+                if showLines: lineGroups.append((experiment, subject, records))
 
-            output.append("")
+        if rows: table(rows, ["", "Active", "Size", "Deleted", "Size"])
+        if rows and sharedRoots:
+            pglMessages.print("  Sessions recorded with several subjects are counted under each subject.")
 
-        pglMessages.printHeader("Sessions")
-        pglMessages.message(f"Database: {databaseName}.{postgres.databaseSchema}", wrapText=False)
-        pglMessages.message(f"Metadata snapshot: {snapshotTime}", wrapText=False)
-        pglMessages.print("  Including deleted sessions." if includeDeleted else "  Deleted sessions excluded.")
+        if showLines and lineGroups:
+            pglMessages.print()
+            pglMessages.print("Checkpoints (+storage added beyond ancestors)")
+            for experiment, subject, records in lineGroups:
+                visible = {sessionID: record for sessionID, record in records.items() if record["deleted_at"] is None}
+                if not visible: continue
+                suffixes = {}
+                for sessionID in visible:
+                    size = checkpointBytes(sessionID)
+                    suffixes[sessionID] = f" +{formatBytes(size)}" if size else " +0"
+                pglMessages.print(f"{pglDatabase._printValue(experiment)} / {pglDatabase._printValue(subject)}")
+                for line in pglDatabase._sessionLineageLines(visible, suffixes=suffixes):
+                    pglMessages.print(line)
 
-        if experimentName is not None:
-            pglMessages.print(f"  Experiment filter: {pglDatabase._printValue(experimentName)}")
+        # Deleted checkpoints, each with the storage it holds.
+        if verbose:
+            selected = listing["displayedIDs"] if hasFilters else set(checkpoints)
+            deleted = sorted(sessionID for sessionID in selected if checkpoints.get(sessionID, {}).get("state") == "deleted")
+            pglMessages.print()
+            pglMessages.print("Deleted checkpoints")
+            if not deleted:
+                pglMessages.print("  (none)")
+            else:
+                labels = {}
+                for experiment in grouped:
+                    for subject, records in grouped[experiment].items():
+                        for sessionID in records: labels.setdefault(sessionID, []).append(f"{experiment} / {subject}")
+                rows = []
+                for sessionID in deleted:
+                    record = checkpoints[sessionID]
+                    label = "; ".join(sorted(labels.get(sessionID, ["Unknown"])))
+                    rows.append([str(sessionID), pglDatabase._printValue(label, 40), pglDatabase._formatLocalTime(record["deletedAt"], includeTime=False), f"{record['fileCount']:,}", formatBytes(checkpointBytes(sessionID)), formatBytes(record["reclaimableBytes"])])
+                table(rows, ["Session", "Experiment / subject", "Deleted", "Files", "Stored", "Not needed"], textColumns=(1,))
 
-        if subjectID is not None:
-            pglMessages.print(f"  Subject filter: {pglDatabase._printValue(subjectID)}")
+            # Orphaned files grouped by their top-level storage folder.
+            pglMessages.print()
+            pglMessages.print("Orphaned files by folder")
+            if not report["orphans"]:
+                pglMessages.print("  (none)")
+            else:
+                folders = {}
+                for orphan in report["orphans"]:
+                    key = (orphan["root"], orphan["folder"])
+                    entry = folders.setdefault(key, {"count": 0, "size": 0, "recent": 0})
+                    entry["count"] += 1
+                    entry["size"] += orphan["sizeBytes"]
+                    entry["recent"] += orphan["recent"]
+                rows = []
+                for (root, folder), entry in sorted(folders.items(), key=lambda item: -item[1]["size"]):
+                    note = report["folderNotes"].get(folder, "")
+                    if entry["recent"]: note = (note + "; " if note else "") + f"{entry['recent']} recent"
+                    rows.append([folder, f"{entry['count']:,}", formatBytes(entry["size"]), note])
+                table(rows, ["Folder", "Files", "Size", "Note"], textColumns=(3,))
 
-        if dateRange is not None:
-            pglMessages.print(f"  Original acquisition: {rangeLabel(dateRange)}")
+            if report["missing"]:
+                pglMessages.print()
+                pglMessages.print("Missing files (first 20)")
+                for record in report["missing"][:20]:
+                    pglMessages.print(f"  backend {record['backendID']}: {record['objectKey']} ({formatBytes(record['sizeBytes'])})")
 
-        if checkpointDateRange is not None:
-            pglMessages.print(f"  Checkpoint creation: {rangeLabel(checkpointDateRange)}")
 
-        if hasFilters:
-            contextCount = len(displayedIDs - matchedIDs)
-            pglMessages.print(f"  Matching checkpoints: {len(matchedIDs)} | Context ancestors: {contextCount}")
-
-            if contextCount:
-                pglMessages.print("  [context] marks ancestors shown for lineage only; they do not match all filters.")
-
-        pglMessages.print()
-
-        if not grouped:
-            pglMessages.print("  (no matching visible sessions)" if hasFilters else "  (no visible sessions)")
-        else:
-            for line in output:
-                pglMessages.print(line)
+        for root in report["roots"]:
+            if root["error"] and root["active"]:
+                pglMessages.warning(f"Storage root {root['root']} could not be listed: {root['error']}. Its on-disk, matrix, orphan, and missing totals are incomplete.", level=1)
 
         pglMessages.printHeader()
-        return True
+        return report
+
+    # ++++++++++++++++++++++++++++ _measureStorage ++++++++++++++++++++++++++++
+    # Direct callers in this module: printStorage. Garbage cleaning builds on it.
+    @staticmethod
+    def _measureStorage(postgres, *, sslRootCert=None, storageOptionsByBackend=None):
+        """Classify every stored file by the catalog record that holds it.
+
+        Reads catalog metadata in one REPEATABLE READ snapshot, closes SQL,
+        then lists each active storage root once (roots shared by several
+        backends are listed once). Payloads are never opened.
+
+        Attribution:
+            A registered copy belongs to the checkpoint named by its object
+            key (session######), provided that checkpoint links the file.
+            A matrix bundle belongs to the first checkpoint that links it;
+            matrices linked only by datasets are dataset-owned.
+
+        States: active (complete, not deleted), deleted, incomplete.
+        A deleted/incomplete copy is still needed when an active checkpoint
+        links its content and no active checkpoint holds its own copy;
+        one such copy per file is kept. A matrix is needed while any active
+        checkpoint or dataset links it.
+
+        Returns a JSON-serializable dictionary, or None when the database is
+        unavailable:
+            snapshotTime, roots, checkpoints{sessionID: ...}, matrices,
+            totals, orphans, missing, sizeMismatches, unattributed, folderNotes
+        """
+        import posixpath
+        import re
+        from datetime import datetime, timezone
+        from psycopg.rows import tuple_row
+
+        schema = postgres.databaseSchema
+        table = lambda name: sql.Identifier(schema, name)
+
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+
+            with connection.transaction():
+                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                with connection.cursor(row_factory=tuple_row) as cursor:
+                    def rows(statement, *names):
+                        cursor.execute(sql.SQL(statement).format(*(table(name) for name in names)))
+                        return cursor.fetchall()
+
+                    snapshotTime = rows("SELECT transaction_timestamp()")[0][0]
+
+                    backends = rows("SELECT backend_id, name, kind, url_prefix, is_active FROM {} ORDER BY backend_id", "storage_backends")
+                    sessions = rows("SELECT session_id, status, deleted_at FROM {}", "session")
+                    links = rows("SELECT session_id, file_id FROM {}", "session_files")
+                    copies = rows("SELECT location.backend_id, location.object_key, location.file_id, content.size_bytes FROM {} AS location JOIN {} AS content ON content.file_id = location.file_id ORDER BY location.backend_id, location.object_key", "storage_locations", "files")
+                    matrixRows = rows("SELECT matrix_revision_id::text, backend_id, object_key FROM {} ORDER BY created_at, matrix_revision_id", "matrix_revisions")
+                    sessionMatrices = rows("SELECT session_id, matrix_revision_id::text FROM {}", "session_products")
+                    datasetMatrices = rows("SELECT product.dataset_id, dataset.deleted_at, product.matrix_revision_id::text FROM {} AS product JOIN {} AS dataset ON dataset.dataset_id = product.dataset_id", "dataset_products", "dataset")
+
+        if snapshotTime.tzinfo is None: snapshotTime = snapshotTime.replace(tzinfo=timezone.utc)
+
+        # +++++++++++++++++++++++ checkpoint states +++++++++++++++++++++++++
+        state = {sessionID: "deleted" if deletedAt is not None else ("active" if status == "complete" else "incomplete") for sessionID, status, deletedAt in sessions}
+        checkpoints = {
+            sessionID: {"state": state[sessionID], "deletedAt": deletedAt.isoformat() if deletedAt is not None else None, "fileCount": 0, "fileBytes": 0, "matrixCount": 0, "matrixBytes": 0, "reclaimableBytes": 0}
+            for sessionID, status, deletedAt in sessions
+        }
+        linked = set(links)
+        activeFiles = {fileID for sessionID, fileID in links if state.get(sessionID) == "active"}
+
+        # ++++++++++++++++++++++++ registered copies ++++++++++++++++++++++++
+        ownerPattern = re.compile(r"(?:^|/)session(\d{6})(?:/|$)")
+        copyRecords = []
+        for backendID, objectKey, fileID, sizeBytes in copies:
+            match = ownerPattern.search(objectKey)
+            owner = int(match.group(1)) if match else None
+            if owner is not None and (owner, fileID) not in linked: owner = None
+            copyRecords.append({"backendID": backendID, "objectKey": objectKey, "fileID": fileID, "sizeBytes": sizeBytes, "owner": owner})
+
+        activeCopyFiles = {record["fileID"] for record in copyRecords if record["owner"] is not None and state[record["owner"]] == "active"}
+        keptFiles = set()
+        unattributed = []
+        for record in copyRecords:
+            owner = record["owner"]
+            ownerState = state[owner] if owner is not None else None
+            if ownerState == "active":
+                record["needed"] = True
+            else:
+                # Keep one copy of content an active checkpoint still links.
+                record["needed"] = record["fileID"] in activeFiles and record["fileID"] not in activeCopyFiles and record["fileID"] not in keptFiles
+                if record["needed"]: keptFiles.add(record["fileID"])
+
+            if owner is None:
+                unattributed.append({key: record[key] for key in ("backendID", "objectKey", "sizeBytes", "needed")})
+                continue
+
+            checkpoint = checkpoints[owner]
+            checkpoint["fileCount"] += 1
+            checkpoint["fileBytes"] += record["sizeBytes"]
+            if not record["needed"]: checkpoint["reclaimableBytes"] += record["sizeBytes"]
+
+        # +++++++++++++++++++++++++++ matrices ++++++++++++++++++++++++++++++
+        matrixSessions, matrixDatasets = {}, {}
+        for sessionID, revisionID in sessionMatrices: matrixSessions.setdefault(revisionID, set()).add(sessionID)
+        for datasetID, deletedAt, revisionID in datasetMatrices: matrixDatasets.setdefault(revisionID, {})[datasetID] = deletedAt is None
+
+        matrixRecords = {}
+        for revisionID, backendID, objectKey in matrixRows:
+            linkers = matrixSessions.get(revisionID, set())
+            datasets = matrixDatasets.get(revisionID, {})
+            needed = any(state.get(sessionID) == "active" for sessionID in linkers) or any(datasets.values())
+            owner = min(linkers) if linkers else None
+            matrixRecords[revisionID] = {"backendID": backendID, "objectKey": objectKey, "owner": owner, "datasetIDs": sorted(datasets), "needed": needed, "fileCount": 0, "sizeBytes": None}
+
+        # ++++++++++++++++++++++++++ storage roots ++++++++++++++++++++++++++
+        # Shared roots are listed once; registered keys from every backend
+        # with that root are matched against the same listing.
+        roots = {}
+        for backendID, name, kind, root, active in backends:
+            entry = roots.setdefault(root, {"root": root, "kind": kind, "backendIDs": [], "active": False, "scanned": False, "error": None, "fileCount": 0, "sizeBytes": 0})
+            entry["backendIDs"].append(backendID)
+            entry["active"] = entry["active"] or active
+        rootByBackend = {backendID: root for backendID, name, kind, root, active in backends}
+
+        copiesByRoot, matricesByRoot = {}, {}
+        for record in copyRecords: copiesByRoot.setdefault(rootByBackend[record["backendID"]], {})[record["objectKey"]] = record
+        for revisionID, record in matrixRecords.items(): matricesByRoot.setdefault(rootByBackend[record["backendID"]], {})[record["objectKey"].rstrip("/")] = revisionID
+
+        def modifiedTime(information):
+            value = information.get("mtime", information.get("modified"))
+            if isinstance(value, (int, float)): return datetime.fromtimestamp(value, timezone.utc)
+            if isinstance(value, datetime): return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+            return None
+
+        def folderOf(objectKey):
+            parts = objectKey.split("/")
+            # Publication attempts nest three levels deep (database-*/session*/attempt-*);
+            # matrix bundles two (matrices/matrix-*).
+            depth = {"matrices": 2}.get(parts[0], 3 if parts[0].startswith("database-") else 1)
+            depth = min(depth, len(parts) - 1) or 1
+            return "/".join(parts[:depth]) if len(parts) > depth else "(root)"
+
+        orphans, missing, sizeMismatches = [], [], []
+        seenCopies, seenMatrices = set(), set()
+        with pglDatabaseAccess(postgres, storageOptionsByBackend) as access:
+            for root, entry in roots.items():
+                if not entry["active"]:
+                    entry["error"] = "backend inactive"
+                    continue
+                try:
+                    filesystem, filesystemRoot = access.resolve(entry["backendIDs"][0], root)
+                    if not filesystem.isdir(filesystemRoot): raise FileNotFoundError(f"root directory not found: {filesystemRoot}")
+                    listing = filesystem.find(filesystemRoot, detail=True)
+                except Exception as error:
+                    entry["error"] = f"{type(error).__name__}: {error}"
+                    continue
+
+                entry["scanned"] = True
+                rootCopies = copiesByRoot.get(root, {})
+                rootMatrices = matricesByRoot.get(root, {})
+                base = filesystem._strip_protocol(filesystemRoot).rstrip("/")
+                for path, information in listing.items():
+                    if information.get("type", "file") != "file": continue
+                    objectKey = posixpath.relpath(filesystem._strip_protocol(path), base)
+                    size = information.get("size") or 0
+                    entry["fileCount"] += 1
+                    entry["sizeBytes"] += size
+
+                    record = rootCopies.get(objectKey)
+                    if record is not None:
+                        seenCopies.add((record["backendID"], objectKey))
+                        if size != record["sizeBytes"]: sizeMismatches.append({"backendID": record["backendID"], "objectKey": objectKey, "catalogBytes": record["sizeBytes"], "diskBytes": size})
+                        continue
+
+                    # Files inside a registered matrix bundle directory.
+                    parts = objectKey.split("/")
+                    revisionID = next((rootMatrices[prefix] for prefix in ("/".join(parts[:depth]) for depth in range(1, len(parts))) if prefix in rootMatrices), None)
+                    if revisionID is not None:
+                        matrix = matrixRecords[revisionID]
+                        matrix["sizeBytes"] = (matrix["sizeBytes"] or 0) + size
+                        matrix["fileCount"] += 1
+                        seenMatrices.add(revisionID)
+                        continue
+
+                    modified = modifiedTime(information)
+                    orphans.append({"root": root, "objectKey": objectKey, "folder": folderOf(objectKey), "sizeBytes": size, "recent": modified is not None and modified >= snapshotTime})
+
+        scannedRoots = {root for root, entry in roots.items() if entry["scanned"]}
+        for record in copyRecords:
+            if rootByBackend[record["backendID"]] in scannedRoots and (record["backendID"], record["objectKey"]) not in seenCopies:
+                missing.append({"backendID": record["backendID"], "objectKey": record["objectKey"], "sizeBytes": record["sizeBytes"], "kind": "file"})
+        for revisionID, record in matrixRecords.items():
+            if rootByBackend[record["backendID"]] in scannedRoots and revisionID not in seenMatrices:
+                record["sizeBytes"] = 0
+                missing.append({"backendID": record["backendID"], "objectKey": record["objectKey"], "sizeBytes": None, "kind": "matrix"})
+
+        # Attribute matrix storage to the checkpoint that first published it.
+        for revisionID, record in matrixRecords.items():
+            if record["owner"] is None: continue
+            checkpoint = checkpoints[record["owner"]]
+            checkpoint["matrixCount"] += 1
+            checkpoint["matrixBytes"] = None if checkpoint["matrixBytes"] is None or record["sizeBytes"] is None else checkpoint["matrixBytes"] + record["sizeBytes"]
+            if not record["needed"] and record["sizeBytes"] is not None: checkpoint["reclaimableBytes"] += record["sizeBytes"]
+
+        # ++++++++++++++++++++++++++++ totals +++++++++++++++++++++++++++++++
+        def known(values):
+            values = list(values)
+            return None if any(value is None for value in values) else sum(values)
+
+        totals = {}
+        for name in ("active", "deleted", "incomplete"):
+            members = [record for record in checkpoints.values() if record["state"] == name]
+            fileBytes = sum(record["fileBytes"] for record in members)
+            matrixBytes = known(record["matrixBytes"] for record in members)
+            totals[name] = {
+                "checkpoints": len(members), "fileCount": sum(record["fileCount"] for record in members),
+                "fileBytes": fileBytes, "matrixCount": sum(record["matrixCount"] for record in members), "matrixBytes": matrixBytes,
+                "sizeBytes": None if matrixBytes is None else fileBytes + matrixBytes,
+                "reclaimableBytes": sum(record["reclaimableBytes"] for record in members),
+            }
+        datasetOnly = [record for record in matrixRecords.values() if record["owner"] is None]
+        totals["datasetMatrices"] = {"count": len(datasetOnly), "sizeBytes": known(record["sizeBytes"] for record in datasetOnly)}
+        totals["unattributed"] = {"fileCount": len(unattributed), "sizeBytes": sum(record["sizeBytes"] for record in unattributed)}
+        totals["orphaned"] = {"fileCount": sum(not record["recent"] for record in orphans), "sizeBytes": sum(record["sizeBytes"] for record in orphans if not record["recent"])}
+        totals["recent"] = {"fileCount": sum(record["recent"] for record in orphans), "sizeBytes": sum(record["sizeBytes"] for record in orphans if record["recent"])}
+        totals["missing"] = {"fileCount": len(missing), "sizeBytes": sum(record["sizeBytes"] or 0 for record in missing)}
+        totals["onDisk"] = {"fileCount": sum(entry["fileCount"] for entry in roots.values()), "sizeBytes": sum(entry["sizeBytes"] for entry in roots.values())}
+        totals["sizeMismatchCount"] = len(sizeMismatches)
+
+        # Explain orphan folders named after a known checkpoint.
+        folderNotes = {}
+        for orphan in orphans:
+            folder = orphan["folder"]
+            if folder in folderNotes: continue
+            match = ownerPattern.search(folder)
+            if match is None:
+                folderNotes[folder] = {"staging": "staging area"}.get(folder, "unregistered matrix bundle" if folder.startswith("matrices/") else "")
+            else:
+                sessionID = int(match.group(1))
+                folderNotes[folder] = f"checkpoint {sessionID} is {state[sessionID]}" if sessionID in state else f"checkpoint {sessionID} was never recorded (failed save)"
+
+        matrixReport = {revisionID: {key: value for key, value in record.items()} for revisionID, record in matrixRecords.items()}
+        return {
+            "snapshotTime": snapshotTime.isoformat(), "roots": list(roots.values()), "checkpoints": checkpoints,
+            "matrices": matrixReport, "totals": totals, "orphans": orphans, "missing": missing,
+            "sizeMismatches": sizeMismatches, "unattributed": unattributed, "folderNotes": folderNotes,
+        }
+
+    # ++++++++++++++++++++++++++++++ _printHeader ++++++++++++++++++++++++++++++
+    # Direct callers in this module: status, printStorage.
+    @staticmethod
+    def _printHeader(title, *, settings=None, settingsName=None, postgres=None, explicitPostgres=False, time=None):
+        """Print the shared database report header, then each report adds its own lines.
+
+        Fields: profile, databasePath, username, database, schema, accessTime.
+        settings is the resolved PGL settings (None when unresolved or when an
+        explicit postgres configuration was supplied). time defaults to now and
+        is shown in the local timezone. Unknown values print as (unresolved).
+        """
+        from datetime import datetime
+
+        if settings is not None:
+            profile, databasePath, username = settings.name, settings.databasePath, settings.username
+        elif explicitPostgres and postgres is not None:
+            profile, databasePath, username = "(explicit postgres)", "(not supplied; explicit postgres)", postgres.databaseUser
+        else:
+            profile, databasePath, username = settingsName or "(unresolved)", "(unresolved)", "(unresolved)"
+
+        fields = (
+            ("profile", profile), ("databasePath", databasePath), ("username", username),
+            ("database", postgres.databaseName if postgres is not None else "(unresolved)"),
+            ("schema", postgres.databaseSchema if postgres is not None else "(unresolved)"),
+            ("accessTime", pglDatabase._formatLocalTime(time if time is not None else datetime.now().astimezone())),
+        )
+        pglMessages.printHeader(title)
+        fieldWidth = max(len(name) for name, _ in fields)
+        for name, value in fields:
+            pglMessages.print(f"{name:<{fieldWidth}} = {value}")
+        pglMessages.print("")
+
+    # ++++++++++++++++++++++++++++ _formatLocalTime +++++++++++++++++++++++++++
+    @staticmethod
+    def _formatLocalTime(value, *, includeTime=True):
+        """Format an ISO timestamp in the local timezone: 21:08:59 (PST) Nov 29, 2026.
+
+        Timezone-naive values are treated as UTC. includeTime=False gives Nov 29, 2026.
+        """
+        from datetime import datetime, timezone
+
+        if value is None: return "Unknown"
+        moment = datetime.fromisoformat(value) if isinstance(value, str) else value
+        if moment.tzinfo is None: moment = moment.replace(tzinfo=timezone.utc)
+        moment = moment.astimezone()
+        dateText = f"{moment:%b} {moment.day}, {moment.year}"
+        return f"{moment:%H:%M:%S} ({moment.tzname()}) {dateText}" if includeTime else dateText
+
+    # +++++++++++++++++++++++++++++ _formatBytes ++++++++++++++++++++++++++++
+    @staticmethod
+    def _formatBytes(size):
+        """Format a byte count with binary units; None is Unknown."""
+        if size is None: return "Unknown"
+        value = float(size)
+        for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+            if value < 1024 or unit == "PiB":
+                return f"{value:,.1f} {unit}" if unit != "B" else f"{int(value):,} B"
+            value /= 1024
+
     # +++++++++++++++++++++++++++++ printDatasets +++++++++++++++++++++++++++++
     # User-facing database API. See the docstring for configuration, side effects, and return
     # conventions.
@@ -15115,7 +15695,7 @@ class pglDatabase:
     # ++++++++++++++++++++++++++ _sessionLineageLines +++++++++++++++++++++++++
     # Direct callers in this module: printSessions.
     @staticmethod
-    def _sessionLineageLines(records):
+    def _sessionLineageLines(records, suffixes=None):
         """Format visible session lineage without descriptions.
 
         Parentless roots use behavioral acquisition session names:
@@ -15128,6 +15708,7 @@ class pglDatabase:
 
         Hidden/missing parents are not bypassed by artificial arrows.
         Iterative traversal avoids Python recursion limits.
+        suffixes optionally maps sessionID to text appended to its label.
         """
         children = {sessionID: [] for sessionID in records}
 
@@ -15171,6 +15752,7 @@ class pglDatabase:
             if record.get("filter_context", False):
                 label += " [context]"
 
+            if suffixes: label += suffixes.get(sessionID, "")
             return label
 
         # +++++++++++++++++++++++++++++++ appendTree ++++++++++++++++++++++++++++++
@@ -16100,7 +16682,8 @@ class pglDatabase:
         Uses the configured application connection, including SSH transport.
 
         Does not install, initialize, start, create, migrate, or change database
-        permissions. Prints repair guidance on failure. Returns None.
+        permissions. Prints repair guidance on failure. Returns True when the
+        database is reachable and its schema is up to date, otherwise None.
 
         Reads the saved application password, or prompts if none is available.
         Never saves or deletes PostgreSQL credentials. A rejected password is
@@ -16114,22 +16697,6 @@ class pglDatabase:
         against shipped files; it does not audit every schema object or grant.
         """
         from .pglPostgres import pglPostgres
-
-        def printStatusHeader(name, databasePath, username, *, nameLabel="databaseName"):
-            """Print the header and aligned configuration fields."""
-            pglMessages.printHeader("Database status")
-
-            fields = (
-                (nameLabel, name),
-                ("databasePath", databasePath),
-                ("username", username),
-            )
-            fieldWidth = max(len(name) for name, _ in fields)
-
-            for name, value in fields:
-                pglMessages.print(f"{name:<{fieldWidth}} = {value}")
-
-            pglMessages.print("")
 
         if postgres is not None and (settings is not None or settingsName is not None):
             raise ValueError("Supply either postgres or PGL settings, not both.")
@@ -16154,16 +16721,27 @@ class pglDatabase:
             initCall = f"pglDatabase.initDatabase({settingsArguments})"
             postgresSetup = f"postgres = pglPostgres.fromSettings({settingsArguments})\n"
 
-        if postgres is None:
-            resolvedSettings = cls.getSettings(settings=settings, settingsName=settingsName)
+        # Resolve settings and configuration before printing the shared header,
+        # so it can show the database and schema; problems are reported after it.
+        explicitPostgres = postgres is not None
+        resolvedSettings = None
+        configurationError = None
 
+        if explicitPostgres:
+            if not isinstance(postgres, pglPostgres):
+                raise TypeError("postgres must be a pglPostgres instance.")
+        else:
+            resolvedSettings = cls.getSettings(settings=settings, settingsName=settingsName)
+            if resolvedSettings is not None:
+                try:
+                    postgres = pglPostgres.fromSettings(settings=resolvedSettings)
+                except (TypeError, ValueError) as error:
+                    configurationError = error
+
+        cls._printHeader("Database status", settings=resolvedSettings, settingsName=settingsName, postgres=postgres, explicitPostgres=explicitPostgres)
+
+        if not explicitPostgres:
             if resolvedSettings is None:
-                printStatusHeader(
-                    name=settingsName if settingsName is not None else "(unresolved)",
-                    databasePath="(unresolved)",
-                    username="(unresolved)",
-                    nameLabel="profile",
-                )
                 pglMessages.warning(
                     "Cannot check database: could not resolve PGL settings.\n"
                     "Fix the selected settings profile, or supply a valid settings/settingsName argument.\n"
@@ -16171,18 +16749,9 @@ class pglDatabase:
                 )
                 return
 
-            printStatusHeader(
-                name=resolvedSettings.name,
-                databasePath=resolvedSettings.databasePath,
-                username=resolvedSettings.username,
-                nameLabel="profile",
-            )
-
-            try:
-                postgres = pglPostgres.fromSettings(settings=resolvedSettings)
-            except (TypeError, ValueError) as error:
+            if configurationError is not None:
                 pglMessages.warning(
-                    f"Invalid PostgreSQL configuration: {error}\n"
+                    f"Invalid PostgreSQL configuration: {configurationError}\n"
                     "Correct the configuration at the selected databasePath, then rerun status()."
                 )
                 return
@@ -16195,16 +16764,6 @@ class pglDatabase:
                     "For a remote database, restore access to its existing configuration; do not initialize a replacement locally."
                 )
                 return
-
-        else:
-            if not isinstance(postgres, pglPostgres):
-                raise TypeError("postgres must be a pglPostgres instance.")
-
-            printStatusHeader(
-                name=postgres.databaseName,
-                databasePath="(not supplied; explicit postgres)",
-                username=postgres.databaseUser,
-            )
 
         if not isinstance(postgres, pglPostgres):
             raise TypeError("postgres must be a pglPostgres instance.")
@@ -16219,7 +16778,7 @@ class pglDatabase:
             return
 
         pglMessages.print("✅ PostgreSQL configuration is valid.")
-        target = f"{postgres.connectionHost}:{postgres.connectionPort} / {postgres.databaseName}.{postgres.databaseSchema} as {postgres.databaseUser}"
+        target = f"{postgres.connectionHost}:{postgres.connectionPort} as {postgres.databaseUser}"
         if postgres.connectionTransport == "ssh": target += f" via SSH to {postgres.sshHost}"
         pglMessages.print(f"PostgreSQL target = {target}")
 
@@ -16344,6 +16903,7 @@ class pglDatabase:
 
                 if report["compatible"]:
                     pglMessages.print(f"✅ Schema is up to date: {len(applied)} migration(s) verified.")
+                    return True
                 elif report["pending"]:
                     pendingText = "\n".join(f"    {migration['name']}" for migration in report["pending"])
                     pglMessages.warning(
