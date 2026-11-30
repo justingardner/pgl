@@ -252,7 +252,7 @@ class pglActionHistory(pglTraitSettings):
     actionLogs = Dict(default_value={}, help="Archived command logs indexed by invocation ID and stdout/stderr")
     actionApplication = Dict(default_value={}, help="Preparation/application outcome for this execution; empty for ordinary or legacy actions")
     actionProducts = List(Dict(), help="Products recorded by this execution, with committed/uncommitted outcome")
-    actionProductInputs = List(Dict(), help="Explicit product selectors and exact committed products resolved during execution")
+    actionProductInputs = List(Dict(), help="Explicit product selectors and references to the exact committed products resolved during execution")
 
     def __init__(self, action=None):
         """Create an execution snapshot, or an empty restoration instance."""
@@ -902,11 +902,7 @@ class pglActionable(pglTraitSettings):
         if not isinstance(action, pglAction):
             raise TypeError("Choose a PGL action that runs with session=...")
 
-        runMethod = action._estimate if isinstance(action, pglDeferredAction) else action._run
-        try:
-            inspect.signature(runMethod).bind(session=self)
-        except TypeError as error:
-            raise TypeError(f"{action.name} needs a different execution signature. Run it directly with its required arguments.") from error
+        action._checkPipelineRunInputs(action.name)
 
         pipeline = getattr(self, "_configuredPipeline", None)
         if pipeline is None:
@@ -919,7 +915,7 @@ class pglActionable(pglTraitSettings):
         return pipeline.actions[-1]
 
     # ==============================================================
-    def run(self, *, rerun=False):
+    def run(self, *, rerun=False, compatibility="loose"):
         """Run queued actions in order, starting at the first incomplete step.
 
         Each step records its own execution in the working object's history.
@@ -944,7 +940,7 @@ class pglActionable(pglTraitSettings):
 
         pipeline._configuredRunInProgress = True
         try:
-            return pipeline._runConfigured(working, start)
+            return pipeline._runConfigured(working, start, compatibility=compatibility)
         except Exception as error:
             pglMessages.warning(f"Could not run the configured actions: {error}")
             return None
@@ -1322,13 +1318,13 @@ class pglActionable(pglTraitSettings):
             pglMessages.warning(f"Derived product was not selected: {error}")
             return None
     
-    def getPipeline(self, name=None):
+    def getPipeline(self, name=None, *, compatibility="loose", skipMissingActions=False):
         """Extract an independent recipe from this object's recorded history.
 
         Does not edit history, load checkpoints, or execute actions.
         Extraction does not establish a default replay input.
         """
-        return pglPipeline.fromHistory(self, name=name)
+        return pglPipeline.fromHistory(self, name=name, compatibility=compatibility, skipMissingActions=skipMissingActions)
     
     ################################################################
     # Shared history/product presentation
@@ -2908,9 +2904,34 @@ class pglAction(pglActionable):
         configurationNames = [name for name, trait in self.traits().items() if name not in frameworkTraits and trait.metadata.get("serialize", True)]
         return deepcopy({name: getattr(self, name) for name in sorted(configurationNames)})
 
+    # ==============================================================
+    def _recipeDefaults(self, missing):
+        """Provide values for settings added since a recipe was recorded."""
+        return {name: getattr(self, name) for name in missing}
+
     ################################################################
     # Discover public execution arguments
     ################################################################
+    def _checkPipelineRunInputs(self, path):
+        """Verify that a recipe can call this action with only a session."""
+        runMethod = self._estimate if isinstance(self, pglDeferredAction) else self._run
+        try:
+            inspect.signature(self.run).bind(session=None)
+            inspect.signature(runMethod).bind(session=None)
+        except TypeError as error:
+            raise _pglPipelineInputError(
+                f"{path} cannot replay with session=... alone: {error}. "
+                "Run this action directly with its required inputs, or select a range that excludes it."
+            ) from error
+
+    # ==============================================================
+    def _canStartWithoutSession(self):
+        """Check whether the scientific entry point accepts an empty session."""
+        runMethod = self._estimate if isinstance(self, pglDeferredAction) else self._run
+        sessionParameter = inspect.signature(runMethod).parameters.get("session")
+        return sessionParameter is not None and sessionParameter.default is None
+
+    # ==============================================================
     def _getRunKeywordNames(self):
         """Return explicitly declared execution arguments.
 
@@ -3509,6 +3530,28 @@ class pglActionCollection:
                     pglMessages.print("  No action-specific parameters.")
                     
 ########################
+# Pipeline recipe metadata
+########################
+class _pglPipelineInputError(TypeError):
+    """A selected action requires execution inputs beyond a session."""
+
+
+class _pglPipelineDocument(pglSerialize):
+    """Round-trip recipe metadata before applying action compatibility rules."""
+
+    # ==============================================================
+    @classmethod
+    def fromJSONdict(cls, data, type="all", filename=None):
+        document = cls()
+        document.data = data
+        return document
+
+    # ==============================================================
+    def toJSONdict(self, type="all"):
+        return self.data
+
+
+########################
 # pglPipeline
 ########################
 class pglPipeline(pglAction):
@@ -3528,7 +3571,7 @@ class pglPipeline(pglAction):
     description = Unicode(default_value=None, allow_none=True, help="Description of this recipe")
     pipelineID = Int(default_value=None, allow_none=True, help="Saved pipeline checkpoint ID").tag(serialize=False)
     stepSources = Dict(default_value={}, help="Original execution identity and source snapshot keyed by recipe step key")
-    replayInput = Dict(default_value={}, help="Optional storage-managed checkpoint input and history boundary for default replay")
+    replayInput = Dict(default_value={}, help="Recorded checkpoint input and its history boundary")
     
     def __init__(self, actions=None, *, name=None, description=None):
         """Construct a recipe, copying supplied actions without execution."""
@@ -3571,6 +3614,47 @@ class pglPipeline(pglAction):
         frameworkNames = set(pglAction.class_traits())
         return sorted(name for name, trait in action.traits().items() if name not in frameworkNames and trait.metadata.get("serialize", True))
 
+    # ==============================================================
+    @staticmethod
+    def _validateCompatibility(compatibility, skipMissingActions=False):
+        if compatibility not in ("loose", "strict"):
+            raise ValueError("compatibility must be 'loose' or 'strict'.")
+        if type(skipMissingActions) is not bool:
+            raise TypeError("skipMissingActions must be a boolean.")
+
+    # ==============================================================
+    @classmethod
+    def _restoreActionSettings(cls, action, settings, *, compatibility, path):
+        """Fill newly added settings in loose mode and validate recorded values."""
+        expected = set(cls._configurationNames(action))
+        missing = sorted(expected - settings.keys())
+        unknown = sorted(settings.keys() - expected)
+        if unknown or (missing and compatibility == "strict"):
+            raise ValueError(f"{path}: action settings differ. Missing={missing}, removed or unsupported={unknown}. Edit the recipe or use a compatible action version.")
+        try:
+            action.configureTraits(**deepcopy(settings))
+            if missing:
+                action.configureTraits(**action._recipeDefaults(missing))
+        except Exception as error:
+            raise ValueError(f"{path}: could not restore recorded settings: {error}") from error
+        restored = {name: getattr(action, name) for name in settings}
+        if cls._metadataText(restored) != cls._metadataText(settings):
+            raise ValueError(f"{path}: installed action changed the supplied settings during restoration.")
+        if missing:
+            defaults = ", ".join(f"{name}={getattr(action, name)!r}" for name in missing)
+            pglMessages.warning(f"{path}: using current defaults for added settings ({defaults}).", level=1)
+            action._defaultedRecipeSettings = set(missing)
+
+    # ==============================================================
+    @staticmethod
+    def _metadataText(value):
+        """Compare settings through the shared strict metadata representation."""
+        import json
+        from types import SimpleNamespace
+
+        encoded = pglSerialize.toJSON(SimpleNamespace(value=value), strict=True)
+        return json.dumps(json.loads(encoded), sort_keys=True, separators=(",", ":"), allow_nan=False)
+
     @classmethod
     def _copyConfiguredAction(cls, action, activeObjects=None):
         """Copy configuration into a fresh action without interactive configure.
@@ -3600,6 +3684,7 @@ class pglPipeline(pglAction):
                 copied.actions = [cls._copyConfiguredAction(child, activeObjects) for child in action.actions]
                 copied.stepKeys = [str(uuid4()) for child in copied.actions]
                 copied.stepSources = {newKey: deepcopy(action.stepSources[oldKey]) for oldKey, newKey in zip(action.stepKeys, copied.stepKeys) if oldKey in action.stepSources}
+                copied._compatibility = getattr(action, "_compatibility", "loose")
                 return copied
 
             if action.status not in (pglActionStatus.CONFIGURED, pglActionStatus.SUCCESS, pglActionStatus.FAILED, pglActionStatus.SKIPPED):
@@ -3615,6 +3700,7 @@ class pglPipeline(pglAction):
             copied._failedActionIDs = []
             copied._checkpointBaseline = {}
             copied.status = pglActionStatus.CONFIGURED
+            copied._defaultedRecipeSettings = getattr(action, "_defaultedRecipeSettings", set()).copy()
             return copied
 
         finally:
@@ -3714,6 +3800,7 @@ class pglPipeline(pglAction):
         # not leave half the requested settings installed on the current step.
         candidate = self._copyConfiguredAction(action)
         candidate.configureTraits(**deepcopy(kwargs))
+        candidate._defaultedRecipeSettings.difference_update(kwargs)
         candidate.status = pglActionStatus.CONFIGURED
 
         actions = list(self.actions)
@@ -3875,7 +3962,7 @@ class pglPipeline(pglAction):
         printSteps(self, "  ", set())
 
     # +++++++++++++++++++++++++++++++ run +++++++++++++++++++++++++++++++++++
-    def run(self, *, session=None, sessionID=None, start=None, end=None, allowCodeMismatch=False, settings=None, settingsName=None, storageOptionsByBackend=None, sslRootCert=None, cacheDirectory=None, directLocalPolicy="materialize"):
+    def run(self, *, session=None, sessionID=None, start=None, end=None, compatibility=None, allowCodeMismatch=None, settings=None, settingsName=None, storageOptionsByBackend=None, sslRootCert=None, cacheDirectory=None, directLocalPolicy="materialize"):
         """Run selected recipe steps on a working object or saved checkpoint.
 
         User-facing pipeline execution coordinator. Prepares an independent
@@ -3885,25 +3972,28 @@ class pglPipeline(pglAction):
         Input selection:
             session supplies an existing scientific working object.
             sessionID loads an exact active checkpoint through pglDatabase.
-            With neither, use the verified default recorded in replayInput.
+            With neither, the first selected action must create a session.
+            replayInput records checkpoint provenance for callers to inspect.
 
-        Explicit session/sessionID overrides the default for this execution.
-        Only default replay requires the loaded checkpoint identity and
-        history to match the previously recorded replay input.
-
-        start/end select an inclusive range of top-level steps using the
-        existing step selectors. Recipe and selection validation occur before
-        checkpoint loading. Nested pipelines must receive a working object
-        explicitly rather than load a new checkpoint.
+        start/end select an inclusive range of top-level steps. The default
+        start is step 0. Recipe and selection validation occur before checkpoint
+        loading. Each selected action must accept session=... as its only
+        required input. Nested pipelines receive the current working object.
 
         Database loading options apply only to checkpoint inputs.
         Resolving a checkpoint reads metadata and establishes lazy payload
         backings; selected actions may subsequently load scientific arrays.
 
+        Loose compatibility allows added settings and warns about changed
+        source. Strict compatibility requires exact settings and matching
+        recorded source. An explicit allowCodeMismatch overrides source
+        checking only. Omitted compatibility uses the recipe's extraction mode.
+
         Returns:
             The resulting scientific actionable on success.
-            None if input loading returns no session or action execution fails
-            through the ordinary action runner.
+            None if the first step requires an omitted session, a selected
+            step requires additional execution inputs, input loading returns
+            no session, or an action fails.
 
         Preparation, input-validation, and source-mismatch errors propagate.
         Scientific mutations are not rolled back.
@@ -3922,19 +4012,15 @@ class pglPipeline(pglAction):
         if session is not None and sessionID is not None:
             raise ValueError("Supply session or sessionID, not both.")
 
-        if type(allowCodeMismatch) is not bool:
-            raise ValueError("allowCodeMismatch must be a boolean.")
+        if compatibility is None:
+            compatibility = getattr(self, "_compatibility", "loose")
+        self._validateCompatibility(compatibility)
+        if allowCodeMismatch is None:
+            allowCodeMismatch = compatibility == "loose"
+        elif type(allowCodeMismatch) is not bool:
+            raise ValueError("allowCodeMismatch must be a boolean or None.")
 
         first, last = self._resolveRunRange(start, end)
-        expectedInput = None
-
-        if session is None and sessionID is None:
-            if not self.replayInput:
-                raise ValueError("This pipeline has no verified default input. Supply session or sessionID explicitly.")
-
-            expectedInput = deepcopy(self.replayInput)
-            pglDatabase._validatePipelineReplayInput(expectedInput)
-            sessionID = expectedInput["sessionID"]
 
         if sessionID is not None:
             if type(sessionID) is not int or not 0 <= sessionID <= 9223372036854775807:
@@ -3944,21 +4030,26 @@ class pglPipeline(pglAction):
                 raise ValueError("directLocalPolicy must be 'materialize' or 'immutable'.")
 
             if _activeActionID.get() is not None:
-                raise ValueError("Nested pipeline execution must receive session explicitly, not load a checkpoint.")
+                raise ValueError("Nested pipeline execution cannot load a checkpoint.")
 
         else:
-            if not isinstance(session, pglActionable) or isinstance(session, pglAction):
+            if session is None:
+                firstAction = self.actions[first]
+                if not firstAction._canStartWithoutSession():
+                    pglMessages.warning(f"Pipeline {self.name!r} requires a session for step [{first}] {firstAction.name}. Pass session=session to pipeline.run().")
+                    return None
+            elif not isinstance(session, pglActionable) or isinstance(session, pglAction):
                 raise TypeError("session must be a scientific pglActionable object, not an action.")
 
             databaseOptions = (settings, settingsName, storageOptionsByBackend, sslRootCert, cacheDirectory)
 
             if any(value is not None for value in databaseOptions) or directLocalPolicy != "materialize":
-                raise ValueError("Database loading options apply only to checkpoint inputs.")
+                raise ValueError("Database loading options require sessionID.")
 
         self._pipelineExecutionPrepared = True
 
         try:
-            recipeJSON, executionRecipe = self._prepareExecutionRecipe(first, last, allowCodeMismatch=allowCodeMismatch)
+            recipeJSON, executionRecipe = self._prepareExecutionRecipe(first, last, compatibility=compatibility, allowCodeMismatch=allowCodeMismatch)
 
             if sessionID is not None:
                 pglMessages.message(f"Pipeline {self.name!r}: loading input checkpoint {sessionID}...")
@@ -3968,19 +4059,21 @@ class pglPipeline(pglAction):
                     pglMessages.warning(f"Pipeline {self.name!r} was not run: input checkpoint {sessionID} could not be loaded.", level=2)
                     return None
 
-                # Explicit overrides intentionally select another input.
-                # Default replay must match the recorded checkpoint boundary.
-                pglDatabase._validatePipelineReplayInput(inputRecord, expected=expectedInput)
+                pglDatabase._validatePipelineReplayInput(inputRecord)
                 inputLabel = f"checkpoint {sessionID}"
 
-            else:
+            elif session is not None:
                 inputRecord = {"version": 1, "kind": "workingObject"}
                 inputLabel = "the supplied working object"
+            else:
+                inputRecord = {}
+                inputLabel = "a new session"
 
             snapshot = {
                 "pipelineExecutionVersion": 2,
                 "recipeJSON": recipeJSON,
                 "selection": {"start": first, "end": last, "stepKeys": list(executionRecipe.stepKeys[first:last + 1])},
+                "compatibility": compatibility,
                 "allowCodeMismatch": allowCodeMismatch,
                 "inputMode": "providedObject",
             }
@@ -3993,6 +4086,10 @@ class pglPipeline(pglAction):
             pglMessages.message(f"Running pipeline {self.name!r}: steps [{first}] through [{last}] on {inputLabel}.")
             return super().run(session=session)
 
+        except _pglPipelineInputError as error:
+            pglMessages.warning(f"Pipeline {self.name!r} did not start. {error}")
+            return None
+
         finally:
             self.__dict__.pop("_pipelineExecutionRecipe", None)
             self.__dict__.pop("_pipelineExecutionSnapshot", None)
@@ -4000,20 +4097,26 @@ class pglPipeline(pglAction):
             self._pipelineExecutionPrepared = False
 
     # ==============================================================
-    def _prepareExecutionRecipe(self, first, last, *, allowCodeMismatch=False):
+    def _canStartWithoutSession(self):
+        """Follow the first step of a nested recipe."""
+        return bool(self.actions) and self.actions[0]._canStartWithoutSession()
+
+    # ==============================================================
+    def _prepareExecutionRecipe(self, first, last, *, compatibility, allowCodeMismatch):
         """Snapshot the editable recipe and verify the selected actions."""
+        self._checkExecutionSteps(first, last, compatibility=compatibility, allowCodeMismatch=allowCodeMismatch)
         recipeJSON = self.toJSON(strict=True)
-        recipe = pglPipeline.fromJSON(recipeJSON, strict=True)
-        recipe._checkExecutionSources(first, last, allowCodeMismatch=allowCodeMismatch)
+        recipe = pglPipeline.fromJSON(recipeJSON, strict=True, compatibility=compatibility)
         return recipeJSON, recipe
 
     # ==============================================================
-    def _runConfigured(self, session, start):
+    def _runConfigured(self, session, start, *, compatibility):
         """Run session-queued steps as ordinary recorded actions."""
+        self._validateCompatibility(compatibility)
         first, last = self._resolveRunRange(start)
-        _, recipe = self._prepareExecutionRecipe(first, last)
+        _, recipe = self._prepareExecutionRecipe(first, last, compatibility=compatibility, allowCodeMismatch=compatibility == "loose")
         self._configuredCompleted = first
-        return self._runSteps(session, recipe, first, last, configured=True)
+        return self._runSteps(session, recipe, first, last, compatibility=compatibility, allowCodeMismatch=compatibility == "loose", configured=True)
 
     # ==============================================================
     def _run(self, session):
@@ -4029,10 +4132,10 @@ class pglPipeline(pglAction):
             raise RuntimeError("Pipeline execution resources are missing.")
 
         selection = snapshot["selection"]
-        return self._runSteps(session, recipe, selection["start"], selection["end"], allowCodeMismatch=snapshot["allowCodeMismatch"])
+        return self._runSteps(session, recipe, selection["start"], selection["end"], compatibility=snapshot["compatibility"], allowCodeMismatch=snapshot["allowCodeMismatch"])
 
     # ==============================================================
-    def _runSteps(self, session, recipe, first, last, *, allowCodeMismatch=False, configured=False):
+    def _runSteps(self, session, recipe, first, last, *, compatibility, allowCodeMismatch, configured=False):
         """Execute a prepared recipe range and pass each result to the next step."""
         from .pglExternalTools import pglToolSetupError
 
@@ -4045,7 +4148,7 @@ class pglPipeline(pglAction):
             pglMessages.message(f"{label}: [{index}] {action.name}")
 
             if isinstance(action, pglPipeline):
-                result = action.run(session=working, allowCodeMismatch=allowCodeMismatch)
+                result = action.run(session=working, compatibility=compatibility, allowCodeMismatch=allowCodeMismatch)
             else:
                 result = action.run(session=working)
 
@@ -4090,7 +4193,7 @@ class pglPipeline(pglAction):
     
     # ++++++++++++++++++++++++++ _resolveActionClass +++++++++++++++++++++++++
     @staticmethod
-    def _resolveActionClass(moduleName, qualname):
+    def _resolveActionClass(moduleName, qualname, *, skipMissing=False):
         """Resolve a recorded action identity, loading built-in actions on demand.
 
         Called by recipe restoration, history extraction, and serialization.
@@ -4163,7 +4266,7 @@ class pglPipeline(pglAction):
                 )
 
                 if not isBuiltinActionModule:
-                    raise ValueError(
+                    raise LookupError(
                         f"Action module {moduleName!r} is not loaded and is outside "
                         "the built-in action-module namespace. Import the trusted "
                         "action package before loading this pipeline."
@@ -4184,7 +4287,7 @@ class pglPipeline(pglAction):
                 current = vars(current).get(part)
 
                 if current is None:
-                    raise ValueError(f"Action class is unavailable: {moduleName}.{qualname}")
+                    raise LookupError(f"Action class is unavailable: {moduleName}.{qualname}")
 
             if not isinstance(current, type) or not issubclass(current, pglAction):
                 raise TypeError(f"{moduleName}.{qualname} is not a pglAction class.")
@@ -4196,6 +4299,10 @@ class pglPipeline(pglAction):
 
         except Exception as error:
             # Fail gracefully without swallowing KeyboardInterrupt or SystemExit.
+            if skipMissing:
+                if isinstance(error, (LookupError, ImportError)):
+                    return None
+                raise
             pglMessages.warning(
                 f"Could not resolve action {moduleName!r}.{qualname!r}: "
                 f"{type(error).__name__}: {error}. Returning None."
@@ -4259,7 +4366,7 @@ class pglPipeline(pglAction):
             activeObjects.remove(objectID)
 
     @classmethod
-    def _fromRecipeRecord(cls, record):
+    def _fromRecipeRecord(cls, record, *, compatibility, skipMissingActions, pipelines, path="root"):
         """Restore a recipe whose setting values were decoded by pglSerialize.
 
         Construct fresh actions and assign configuration traits directly.
@@ -4286,55 +4393,55 @@ class pglPipeline(pglAction):
 
         actions = []
         stepKeys = []
+        recordedKeys = []
+        skippedIdentities = {}
 
         for index, step in enumerate(record["steps"]):
-            path = f"pipeline[{index}]"
+            stepPath = f"{path}/{index}"
 
             if not isinstance(step, dict) or step.get("stepType") not in ("action", "pipeline"):
-                raise ValueError(f"{path}: invalid step record.")
+                raise ValueError(f"{stepPath}: invalid step record.")
 
             stepKey = step.get("stepKey")
 
-            if not isinstance(stepKey, str) or not stepKey or stepKey in stepKeys:
-                raise ValueError(f"{path}: missing or duplicate step key.")
+            if not isinstance(stepKey, str) or not stepKey or stepKey in recordedKeys:
+                raise ValueError(f"{stepPath}: missing or duplicate step key.")
+            recordedKeys.append(stepKey)
 
             if step["stepType"] == "pipeline":
                 if set(step) != {"stepKey", "stepType", "recipe"}:
-                    raise ValueError(f"{path}: invalid nested pipeline fields.")
+                    raise ValueError(f"{stepPath}: invalid nested pipeline fields.")
 
-                action = cls._fromRecipeRecord(step["recipe"])
+                action = cls._fromRecipeRecord(step["recipe"], compatibility=compatibility, skipMissingActions=skipMissingActions, pipelines=pipelines, path=stepPath)
+                if skipMissingActions and not action.actions and action._recordedStepKeys:
+                    skippedIdentities[stepKey] = (cls.__module__, cls.__qualname__, action.name, action.version)
+                    continue
 
             else:
                 expectedStepFields = {"stepKey", "stepType", "module", "qualname", "name", "version", "settings"}
 
                 if set(step) != expectedStepFields or not isinstance(step["settings"], dict):
-                    raise ValueError(f"{path}: invalid action fields.")
+                    raise ValueError(f"{stepPath}: invalid action fields.")
 
                 if not isinstance(step["name"], str) or not isinstance(step["version"], str):
-                    raise ValueError(f"{path}: invalid action name or version.")
+                    raise ValueError(f"{stepPath}: invalid action name or version.")
 
-                actionClass = cls._resolveActionClass(step["module"], step["qualname"])
+                actionClass = cls._resolveActionClass(step["module"], step["qualname"], skipMissing=skipMissingActions)
+                if actionClass is None:
+                    identity = f"{step['module']}.{step['qualname']}"
+                    if skipMissingActions:
+                        skippedIdentities[stepKey] = (step["module"], step["qualname"], step["name"], step["version"])
+                        pglMessages.warning(f"{stepPath} ({step['name']}): skipping unavailable action {identity}. Review downstream inputs before replay.", level=1)
+                        continue
+                    raise ValueError(f"{stepPath} ({step['name']}): action {identity} is unavailable. Install the action or load with skipMissingActions=True.")
 
                 if issubclass(actionClass, pglPipeline):
-                    raise ValueError(f"{path}: pipeline actions must use nested recipe records.")
+                    raise ValueError(f"{stepPath}: pipeline actions must use nested recipe records.")
 
                 # Empty construction avoids the kwargs-driven configure() path.
                 # Action constructors must themselves remain lightweight.
                 action = actionClass()
-                configurationNames = set(cls._configurationNames(action))
-                suppliedNames = set(step["settings"])
-
-                if suppliedNames != configurationNames:
-                    missing = sorted(configurationNames - suppliedNames)
-                    unknown = sorted(suppliedNames - configurationNames)
-                    raise ValueError(f"{path}: installed configuration schema differs; missing={missing}, unknown={unknown}.")
-
-                # Assign through trait validation without reopening selectors or
-                # invoking custom interactive configure() methods.
-                try:
-                    action.configureTraits(**deepcopy(step["settings"]))
-                except Exception as error:
-                    raise ValueError(f"{path}: could not restore action configuration: {error}") from error
+                cls._restoreActionSettings(action, step["settings"], compatibility=compatibility, path=f"{stepPath} ({step['name']})")
 
                 action.name = step["name"]
                 action.version = step["version"]
@@ -4354,8 +4461,12 @@ class pglPipeline(pglAction):
         # assigns new keys, whereas restoration must preserve recorded keys.
         restored.actions = actions
         restored.stepKeys = stepKeys
+        restored._recordedStepKeys = recordedKeys
+        restored._skippedRecipeIdentities = skippedIdentities
+        restored._compatibility = compatibility
         restored.status = pglActionStatus.CONFIGURED
         restored._validateStructure()
+        pipelines[path] = restored
         return restored
     
     # +++++++++++++++++++++++++++ toJSONdict ++++++++++++++++++++++++++++++++
@@ -4406,7 +4517,7 @@ class pglPipeline(pglAction):
 
     # ++++++++++++++++++++++++++ fromJSONdict +++++++++++++++++++++++++++++++
     @classmethod
-    def fromJSONdict(cls, data, type="all", filename=None):
+    def fromJSONdict(cls, data, type="all", filename=None, *, compatibility="loose", skipMissingActions=False):
         """Restore a recipe document and optional checkpoint replay metadata.
 
         Called by pglSerialize after decoding the document's values.
@@ -4421,6 +4532,7 @@ class pglPipeline(pglAction):
         """
         from .pglDatabase import pglDatabase
 
+        cls._validateCompatibility(compatibility, skipMissingActions)
         if not isinstance(data, dict):
             raise ValueError("Invalid serialized pipeline document.")
 
@@ -4431,7 +4543,7 @@ class pglPipeline(pglAction):
         if hasReplayInput:
             pglDatabase._validatePipelineReplayInput(replayInput)
 
-        restored = cls._fromRecipeDocument(document, type=type, filename=filename)
+        restored = cls._fromRecipeDocument(document, compatibility=compatibility, skipMissingActions=skipMissingActions)
 
         if hasReplayInput:
             restored.replayInput = deepcopy(replayInput)
@@ -4439,7 +4551,7 @@ class pglPipeline(pglAction):
         return restored
 
     @classmethod
-    def _fromRecipeDocument(cls, data, type="all", filename=None):
+    def _fromRecipeDocument(cls, data, *, compatibility, skipMissingActions):
         """Restore recipe structure and optional historical source associations."""
         if not isinstance(data, dict):
             raise ValueError("Invalid serialized pipeline document.")
@@ -4453,7 +4565,8 @@ class pglPipeline(pglAction):
         if not legacy and (data["sourceMetadataVersion"].__class__ is not int or data["sourceMetadataVersion"] != 1):
             raise ValueError("Unsupported pipeline source metadata version.")
 
-        restored = cls._fromRecipeRecord(data["recipe"])
+        pipelines = {}
+        restored = cls._fromRecipeRecord(data["recipe"], compatibility=compatibility, skipMissingActions=skipMissingActions, pipelines=pipelines)
 
         if legacy:
             return restored
@@ -4463,22 +4576,14 @@ class pglPipeline(pglAction):
         if not isinstance(sources, dict) or not sources:
             raise ValueError("Pipeline source metadata must be a nonempty mapping.")
 
-        pipelines = {}
-
-        def collect(pipeline, path):
-            pipelines[path] = pipeline
-
-            for index, action in enumerate(pipeline.actions):
-                if isinstance(action, pglPipeline):
-                    collect(action, f"{path}/{index}")
-
-        collect(restored, "root")
-
         for path, records in sources.items():
             if path not in pipelines or not isinstance(records, dict) or not records:
                 raise ValueError(f"Invalid source metadata for pipeline path {path!r}.")
 
+            pipeline = pipelines[path]
             for key, record in records.items():
+                if key not in pipeline._recordedStepKeys:
+                    raise ValueError(f"Source metadata refers to an unrecorded step {key!r}.")
                 if not isinstance(record, dict) or set(record) != {"historyIndex", "actionID", "actionCode", "actionSettings"}:
                     raise ValueError(f"Invalid source metadata for step {key!r}.")
 
@@ -4491,8 +4596,8 @@ class pglPipeline(pglAction):
                 if not isinstance(record["actionCode"], dict) or not isinstance(record["actionSettings"], dict):
                     raise ValueError(f"Invalid source configuration or code record for step {key!r}.")
 
-            pipelines[path].stepSources = deepcopy(records)
-            pipelines[path]._validateStructure()
+            pipeline.stepSources = {key: deepcopy(records[key]) for key in pipeline.stepKeys if key in records}
+            pipeline._validateStructure()
 
         return restored
 
@@ -4501,18 +4606,28 @@ class pglPipeline(pglAction):
         return super().toJSON(type=type, filename=filename, strict=strict)
 
     @classmethod
-    def fromJSON(cls, jsonString, filename=None, loadAsClass=None, *, strict=True):
-        """Delegate recipe decoding to pglSerialize and verify the result."""
-        result = super().fromJSON(jsonString, filename=filename, loadAsClass=loadAsClass, strict=strict)
+    def fromJSON(cls, jsonString, filename=None, loadAsClass=None, *, strict=True, compatibility="loose", skipMissingActions=False):
+        """Decode a recipe, then apply action compatibility independently of JSON validation."""
+        import json
 
-        if not isinstance(result, cls):
+        cls._validateCompatibility(compatibility, skipMissingActions)
+        if type(strict) is not bool:
+            raise TypeError("strict must be a boolean.")
+        envelope = json.loads(jsonString)
+        if not isinstance(envelope, dict) or "__class__" not in envelope or (envelope["__class__"] != cls.__name__ and loadAsClass is not cls):
             raise TypeError("Serialized document did not restore a pipeline.")
-
-        return result
+        if strict:
+            # Verify the original wire document before any defaults or skips
+            # change the working recipe.
+            document = pglSerialize.fromJSON(jsonString, filename=filename, loadAsClass=_pglPipelineDocument, strict=True).data
+        else:
+            del envelope["__class__"]
+            document = pglSerialize.fromJSON(json.dumps(envelope), filename=filename)
+        return cls.fromJSONdict(document, filename=filename, compatibility=compatibility, skipMissingActions=skipMissingActions)
     
     # +++++++++++++++++++++++++++ fromHistory +++++++++++++++++++++++++++++++
     @classmethod
-    def fromHistory(cls, actionable, *, name=None):
+    def fromHistory(cls, actionable, *, name=None, compatibility="loose", skipMissingActions=False, _includeCheckpointHistory=False):
         """Extract an independent recipe and any recorded checkpoint input.
 
         Called by pglActionable.getPipeline() and the database extraction
@@ -4521,7 +4636,8 @@ class pglPipeline(pglAction):
         Finds the earliest successful top-level pipeline execution carrying
         explicit checkpoint-input metadata. Verifies the corresponding
         in-memory history prefix against its recorded fingerprints before
-        excluding that prefix from the executable recipe.
+        setting the input. The database coordinator can retain the prefix in
+        the extracted recipe for inspection.
 
         Histories without this evidence remain extractable but have no default
         replay input. A checkpoint is never inferred from sessionID alone.
@@ -4538,8 +4654,7 @@ class pglPipeline(pglAction):
         Does not modify source history, copy scientific payloads, or execute
         actions. KeyboardInterrupt and SystemExit propagate.
 
-        Current database correspondence is checked later when default replay
-        loads its checkpoint.
+        Pass sessionID explicitly to load a checkpoint during replay.
         """
         import hashlib
         import json
@@ -4564,13 +4679,13 @@ class pglPipeline(pglAction):
                     candidates.append((index, entry))
 
             if not candidates:
-                pipeline = cls._fromHistoryRecipe(actionable, name=name)
+                pipeline = cls._fromHistoryRecipe(actionable, name=name, compatibility=compatibility, skipMissingActions=skipMissingActions)
 
                 # The extractor has already emitted the failure warning.
                 if pipeline is None:
                     return None
 
-                pglMessages.message("Pipeline extracted without a verified default input; supply session or sessionID when running it.")
+                pglMessages.message("Pipeline extracted from working history.")
                 return pipeline
 
             sourceIndex, sourceEntry = candidates[0]
@@ -4607,12 +4722,19 @@ class pglPipeline(pglAction):
                 if actualHash != expectedHash:
                     raise ValueError(f"History entry {index} does not match the recorded checkpoint input. Cannot safely exclude the checkpoint history prefix.")
 
+            if _includeCheckpointHistory:
+                pipeline = cls._fromHistoryRecipe(actionable, name=name, compatibility=compatibility, skipMissingActions=skipMissingActions, replayBoundary=boundary)
+                if pipeline is not None:
+                    pipeline.replayInput = inputRecord
+                    pglMessages.message(f"Pipeline extracted from full history. Recorded replay input: checkpoint {inputRecord['sessionID']}.")
+                return pipeline
+
             # Use a lightweight history view rather than copying scientific data.
             # The extractor reads historical entries without editing them.
             view = pglActionable()
             view.actionHistory = list(history[boundary:])
             view._failedActionIDs = list(actionable._failedActionIDs)
-            pipeline = cls._fromHistoryRecipe(view, name=name)
+            pipeline = cls._fromHistoryRecipe(view, name=name, compatibility=compatibility, skipMissingActions=skipMissingActions)
 
             # Do not attach replay metadata or traverse a failed extraction.
             # The extractor has already emitted the failure warning.
@@ -4632,7 +4754,7 @@ class pglPipeline(pglAction):
             restoreHistoryIndices(pipeline)
             pipeline.replayInput = inputRecord
 
-            pglMessages.message(f"Pipeline default input: checkpoint {inputRecord['sessionID']}; excluded {boundary} history entries already represented by that checkpoint.")
+            pglMessages.message(f"Pipeline recorded input: checkpoint {inputRecord['sessionID']}; excluded {boundary} history entries already represented by that checkpoint.")
             return pipeline
 
         except Exception as error:
@@ -4647,7 +4769,7 @@ class pglPipeline(pglAction):
     
     # +++++++++++++++++++++++++ _fromHistoryRecipe ++++++++++++++++++++++++++
     @classmethod
-    def _fromHistoryRecipe(cls, actionable, *, name=None):
+    def _fromHistoryRecipe(cls, actionable, *, name=None, compatibility="loose", skipMissingActions=False, replayBoundary=0):
         """Extract successful execution trees into an independent recipe.
 
         Pipeline executions become nested recipe steps. Their recorded
@@ -4658,20 +4780,17 @@ class pglPipeline(pglAction):
         Missing parents, duplicate IDs, cycles, and inconsistent successful
         execution records are rejected rather than guessed.
 
-        Extraction failures emit pglMessages.warning and return None for the
-        entire pipeline. No partial recipe is returned and missing settings
-        are never filled from installed defaults.
+        Loose extraction fills added settings with current defaults and warns.
+        Unknown settings and invalid recorded values stop extraction. Unavailable
+        actions stop extraction unless skipMissingActions is explicitly enabled.
 
         Does not modify history, load checkpoints, or establish a replay input.
         KeyboardInterrupt and SystemExit propagate.
         """
-        import json
-        from types import SimpleNamespace
-        from .pglSerialize import pglSerialize
-
         pipelineName = "extracted-pipeline" if name is None else name
 
         try:
+            cls._validateCompatibility(compatibility, skipMissingActions)
             if not isinstance(actionable, pglActionable):
                 raise TypeError("Pipeline extraction requires a pglActionable object.")
 
@@ -4718,6 +4837,8 @@ class pglPipeline(pglAction):
 
                 if parentIndex == index:
                     raise ValueError(f"history[{index}]: an execution cannot be its own parent.")
+                if (index < replayBoundary) != (parentIndex < replayBoundary):
+                    raise ValueError(f"history[{index}]: the replay checkpoint splits this execution tree.")
 
                 parentByIndex[index] = parentIndex
                 childrenByIndex[parentIndex].append(index)
@@ -4743,11 +4864,6 @@ class pglPipeline(pglAction):
 
                 finished.update(chain)
 
-            def metadataText(value):
-                """Compare values through the shared strict metadata representation."""
-                encoded = pglSerialize.toJSON(SimpleNamespace(value=value), strict=True)
-                return json.dumps(json.loads(encoded), sort_keys=True, separators=(",", ":"), allow_nan=False)
-
             def sourceRecord(index):
                 """Preserve original provenance independently of editable settings."""
                 entry = history[index]
@@ -4760,17 +4876,23 @@ class pglPipeline(pglAction):
                 path = f"history[{index}]({entry.actionName})"
 
                 if not isinstance(code, dict) or not code.get("module") or not code.get("qualname"):
+                    if skipMissingActions:
+                        pglMessages.warning(f"{path}: skipping action with no recorded class identity. Review downstream inputs before replay.", level=1)
+                        return None
                     raise ValueError(f"{path}: this legacy entry has no recorded action class identity. It cannot be reconstructed safely from its display name alone.")
 
-                actionClass = cls._resolveActionClass(code["module"], code["qualname"])
+                actionClass = cls._resolveActionClass(code["module"], code["qualname"], skipMissing=skipMissingActions)
 
                 # The resolver warns and returns None on failure. Do not pass
                 # that result to issubclass() or attempt to instantiate it.
                 if actionClass is None:
+                    if skipMissingActions:
+                        pglMessages.warning(f"{path}: skipping unavailable action {code['module']}.{code['qualname']}. Review downstream inputs before replay.", level=1)
+                        return None
                     raise ValueError(
                         f"{path}: could not resolve recorded action class "
                         f"{code['module']}.{code['qualname']}. "
-                        "See the preceding resolver warning for details."
+                        "Install the action or extract with skipMissingActions=True."
                     )
 
                 return actionClass
@@ -4784,26 +4906,7 @@ class pglPipeline(pglAction):
                     raise ValueError(f"{path}: this ordinary action contains child executions. An explicit extraction adapter is needed; refusing to flatten them.")
 
                 action = actionClass()
-                expectedNames = set(cls._configurationNames(action))
-                suppliedNames = set(entry.actionSettings)
-
-                if suppliedNames != expectedNames:
-                    missing = sorted(expectedNames - suppliedNames)
-                    unknown = sorted(suppliedNames - expectedNames)
-                    raise ValueError(
-                        f"{path}: installed configuration schema differs; "
-                        f"missing={missing}, unknown={unknown}. "
-                        "'missing' lists settings required by the installed action "
-                        "but absent from the recorded configuration; 'unknown' lists "
-                        "recorded settings no longer supported by the installed action. "
-                        "Use a compatible action implementation or explicitly migrate "
-                        "the recipe; defaults will not be substituted."
-                    )
-
-                try:
-                    action.configureTraits(**deepcopy(entry.actionSettings))
-                except Exception as error:
-                    raise ValueError(f"{path}: could not restore configuration: {error}") from error
+                cls._restoreActionSettings(action, entry.actionSettings, compatibility=compatibility, path=path)
 
                 action.name = entry.actionName
                 action.version = entry.actionVersion
@@ -4813,16 +4916,11 @@ class pglPipeline(pglAction):
                 action._failedActionIDs = []
                 action._checkpointBaseline = {}
 
-                restoredSettings = {field: getattr(action, field) for field in cls._configurationNames(action)}
-
-                if metadataText(restoredSettings) != metadataText(entry.actionSettings):
-                    raise ValueError(f"{path}: installed action changed the recorded configuration during extraction.")
-
                 currentCode = pglActionHistory.captureActionCode(action)
                 recordedCode = entry.actionCode
 
                 if recordedCode.get("status") == "captured" and currentCode.get("status") == "captured" and recordedCode.get("sha256") != currentCode.get("sha256"):
-                    pglMessages.warning(f"{path}: installed source differs from recorded source. Extraction is allowed for editing; execution still requires an explicit mismatch override.", level=2)
+                    pglMessages.warning(f"{path}: installed source differs from recorded source.", level=1)
 
                 return action
 
@@ -4833,11 +4931,13 @@ class pglPipeline(pglAction):
                 snapshot = entry.actionSettings
                 expectedFields = {"pipelineExecutionVersion", "recipeJSON", "selection", "allowCodeMismatch", "inputMode"}
 
-                if set(snapshot) != expectedFields or type(snapshot["pipelineExecutionVersion"]) is not int or snapshot["pipelineExecutionVersion"] != 2:
+                if set(snapshot) - {"compatibility"} != expectedFields or type(snapshot["pipelineExecutionVersion"]) is not int or snapshot["pipelineExecutionVersion"] != 2:
                     raise ValueError(f"{path}: unsupported pipeline execution snapshot; expected version 2 with recipeJSON.")
 
                 if not isinstance(snapshot["recipeJSON"], str) or type(snapshot["allowCodeMismatch"]) is not bool:
                     raise ValueError(f"{path}: malformed pipeline execution snapshot.")
+                if "compatibility" in snapshot:
+                    cls._validateCompatibility(snapshot["compatibility"])
 
                 if snapshot["inputMode"] != "providedObject":
                     raise ValueError(f"{path}: unsupported recorded pipeline input mode.")
@@ -4851,17 +4951,17 @@ class pglPipeline(pglAction):
                 last = selection["end"]
 
                 try:
-                    recorded = pglPipeline.fromJSON(snapshot["recipeJSON"], strict=True)
+                    recorded = pglPipeline.fromJSON(snapshot["recipeJSON"], strict=True, compatibility=compatibility, skipMissingActions=skipMissingActions)
                 except Exception as error:
                     raise ValueError(f"{path}: could not restore the recorded pipeline recipe: {error}") from error
 
                 if recorded is None:
                     raise ValueError(f"{path}: restoration of the recorded pipeline recipe returned None.")
 
-                if type(first) is not int or type(last) is not int or not 0 <= first <= last < len(recorded.actions):
+                if type(first) is not int or type(last) is not int or not 0 <= first <= last < len(recorded._recordedStepKeys):
                     raise ValueError(f"{path}: recorded selection is outside the recipe.")
 
-                selectedKeys = recorded.stepKeys[first:last + 1]
+                selectedKeys = recorded._recordedStepKeys[first:last + 1]
 
                 if selection["stepKeys"] != selectedKeys:
                     raise ValueError(f"{path}: selected step identities differ from the recorded recipe.")
@@ -4876,18 +4976,27 @@ class pglPipeline(pglAction):
 
                 restoredActions = []
                 restoredSources = {}
+                expectedActions = dict(zip(recorded.stepKeys, recorded.actions))
 
                 # The current runner is sequential. Direct children therefore have
                 # the same completion order as their selected recipe steps.
                 for offset, childIndex in enumerate(childIndices):
                     childEntry = history[childIndex]
-                    expectedAction = recorded.actions[first + offset]
                     stepKey = selectedKeys[offset]
+                    expectedAction = expectedActions.get(stepKey)
 
                     if childEntry.actionStatus != pglActionStatus.SUCCESS:
                         raise ValueError(f"{path}: successful pipeline contains a non-successful child at history[{childIndex}].")
 
                     actualAction = restoreExecution(childIndex)
+                    if actualAction is None and expectedAction is None:
+                        childCode = childEntry.actionCode
+                        childIdentity = (childCode.get("module"), childCode.get("qualname"), childEntry.actionName, childEntry.actionVersion)
+                        if childIdentity != recorded._skippedRecipeIdentities[stepKey]:
+                            raise ValueError(f"{path}: skipped child history[{childIndex}] differs from the recorded step identity.")
+                        continue
+                    if actualAction is None or expectedAction is None:
+                        raise ValueError(f"{path}: availability of child history[{childIndex}] differs from the recorded recipe.")
 
                     if type(actualAction) is not type(expectedAction) or actualAction.name != expectedAction.name or actualAction.version != expectedAction.version:
                         raise ValueError(f"{path}: child history[{childIndex}] differs from selected step {first + offset}.")
@@ -4898,26 +5007,33 @@ class pglPipeline(pglAction):
                         actualSettings = actualAction._toRecipeRecord()
                         expectedSettings = expectedAction._toRecipeRecord()
                     else:
-                        actualSettings = {field: getattr(actualAction, field) for field in cls._configurationNames(actualAction)}
-                        expectedSettings = {field: getattr(expectedAction, field) for field in cls._configurationNames(expectedAction)}
+                        defaulted = getattr(expectedAction, "_defaultedRecipeSettings", set())
+                        expectedSettings = {field: getattr(expectedAction, field) for field in cls._configurationNames(expectedAction) if field not in defaulted}
+                        actualSettings = childEntry.actionSettings
 
-                    if metadataText(actualSettings) != metadataText(expectedSettings):
+                    if cls._metadataText(actualSettings) != cls._metadataText(expectedSettings):
                         raise ValueError(f"{path}: child history[{childIndex}] configuration differs from the selected recipe step.")
 
                     restoredActions.append(actualAction)
                     restoredSources[stepKey] = sourceRecord(childIndex)
 
+                if skipMissingActions and not restoredActions:
+                    return None
+
                 extracted = pglPipeline(name=recorded.name, description=recorded.description)
                 extracted.version = recorded.version
                 extracted.actions = restoredActions
-                extracted.stepKeys = list(selectedKeys)
+                extracted.stepKeys = list(restoredSources)
                 extracted.stepSources = restoredSources
+                extracted._compatibility = compatibility
                 extracted._validateStructure()
                 return extracted
 
             def restoreExecution(index):
                 """Dispatch by recorded class identity, never by display name."""
                 actionClass = resolveClass(index)
+                if actionClass is None:
+                    return None
 
                 if issubclass(actionClass, pglPipeline):
                     if actionClass is not pglPipeline:
@@ -4942,6 +5058,8 @@ class pglPipeline(pglAction):
                     continue
 
                 action = restoreExecution(index)
+                if action is None:
+                    continue
                 stepKey = str(uuid4())
                 actions.append(action)
                 stepKeys.append(stepKey)
@@ -4951,6 +5069,7 @@ class pglPipeline(pglAction):
             pipeline.actions = actions
             pipeline.stepKeys = stepKeys
             pipeline.stepSources = stepSources
+            pipeline._compatibility = compatibility
             pipeline._validateStructure()
 
             if omitted:
@@ -4988,8 +5107,8 @@ class pglPipeline(pglAction):
 
         return first, last
     
-    def _checkExecutionSources(self, first, last, *, allowCodeMismatch=False, path="pipeline"):
-        """Check source expectations for selected steps and nested recipes.
+    def _checkExecutionSteps(self, first, last, *, compatibility, allowCodeMismatch, path="pipeline"):
+        """Check required inputs and source expectations for selected recipe steps.
 
         This compares inspect snapshots, not complete dependency environments.
         Unselected steps are not checked for execution compatibility.
@@ -5002,7 +5121,12 @@ class pglPipeline(pglAction):
             action = self.actions[index]
             stepKey = self.stepKeys[index]
             stepPath = f"{path}[{index}]({action.name})"
+            if not isinstance(action, pglPipeline):
+                action._checkPipelineRunInputs(stepPath)
             source = self.stepSources.get(stepKey)
+            if compatibility == "strict" and getattr(action, "_defaultedRecipeSettings", None):
+                added = ", ".join(sorted(action._defaultedRecipeSettings))
+                raise ValueError(f"{stepPath}: strict replay requires explicit settings for {added}. Configure them or use compatibility='loose'.")
 
             if source is not None:
                 recorded = source.get("actionCode")
@@ -5027,9 +5151,9 @@ class pglPipeline(pglAction):
                         reason = "installed source differs" if installed.get("status") == "captured" else "installed source cannot be inspected"
 
                         if not allowCodeMismatch:
-                            raise ValueError(f"{stepPath}: {reason}. Review the code, then explicitly use allowCodeMismatch=True if this execution is intentional.")
+                            raise ValueError(f"{stepPath}: {reason}. Use matching source or select compatibility='loose' after review.")
 
-                        pglMessages.warning(f"{stepPath}: {reason}; proceeding with the recorded allowCodeMismatch=True override.", level=2)
+                        pglMessages.warning(f"{stepPath}: {reason}. Replaying with the currently installed action.", level=1)
 
                 else:
                     pglMessages.warning(f"{stepPath}: historical source was unavailable; code equivalence cannot be verified.", level=0)
@@ -5038,7 +5162,7 @@ class pglPipeline(pglAction):
                 if not action.actions:
                     raise ValueError(f"{stepPath}: nested pipeline is empty.")
 
-                action._checkExecutionSources(0, len(action.actions) - 1, allowCodeMismatch=allowCodeMismatch, path=stepPath)
+                action._checkExecutionSteps(0, len(action.actions) - 1, compatibility=compatibility, allowCodeMismatch=allowCodeMismatch, path=stepPath)
                 
     def _captureHistorySettings(self):
         """Return the prepared recipe and selection for this execution.

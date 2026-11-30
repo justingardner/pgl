@@ -34,7 +34,7 @@ class pglActionsFixes(pglActionCollection):
             super().__init__(**kwargs)
             self.version = "1.0"
 
-        def _run(self, session=None):
+        def _run(self, session):
             """Validate every run, then optionally migrate directories and task IDs.
 
             Inspects resolved lazy fields without loading legacy task directories.
@@ -260,7 +260,7 @@ class pglActionsFixes(pglActionCollection):
             super().__init__(**kwargs)
             self.version = "1.0"
 
-        def _run(self, session=None):
+        def _run(self, session):
             """Validate all candidate bundles, then optionally relocate their files."""
             import json
             import posixpath
@@ -780,7 +780,7 @@ class pglActionsFixes(pglActionCollection):
         ################################################################
         # Prepare and apply all matched-run replacements
         ################################################################
-        def _run(self, session=None):
+        def _run(self, session):
             """Prepare every replacement before assigning any run's events."""
             import math
             from numbers import Real

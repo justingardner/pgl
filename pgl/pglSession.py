@@ -2511,6 +2511,8 @@ class pglSession(pglActionable):
 
         The database coordinator binds self.sessionID and saved source identity
         only after successful publication and connection cleanup.
+        Deferred acquisition readers then use the checkpoint. Loaded data and
+        working attachments are preserved.
         Does not bind a new history baseline or clear action history.
 
         SQL writes are transactional; payload writes are not.
@@ -3135,8 +3137,9 @@ class pglSession(pglActionable):
         Returns a new/reused checkpoint ID, or None for rejection, cancellation,
         unavailable configuration, or handled operational failure.
 
-        Identity, annotations, and baseline update only after commit and
-        connection cleanup. Working matrices and action history remain attached.
+        After commit and connection cleanup, the identity, annotations, baseline,
+        and deferred readers switch to the saved checkpoint. Loaded data,
+        working matrices, and action history remain attached.
 
         Payload writes are not transactional. Failed saves may leave files.
         Integrity/programming errors and KeyboardInterrupt propagate.
@@ -3147,17 +3150,23 @@ class pglSession(pglActionable):
         return pglDatabase.saveSession(self, parentSessionID=parentSessionID, settings=settings, settingsName=settingsName, backendID=backendID, checkpointName=checkpointName, description=description, ingestMethod=ingestMethod, storageOptions=storageOptions, sslRootCert=sslRootCert, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds)
     
     # +++++++++++++++++++++++++++ getPipeline +++++++++++++++++++++++++++++++
-    def getPipeline(self, name=None, *, settings=None, settingsName=None, storageOptionsByBackend=None, sslRootCert=None):
-        """Extract an analysis recipe with its recorded replay boundary.
+    def getPipeline(self, name=None, *, currentCheckpointOnly=False, compatibility="loose", skipMissingActions=False, settings=None, settingsName=None, storageOptionsByBackend=None, sslRootCert=None):
+        """Extract the full recorded recipe, including the raw import actions.
 
         User-facing convenience wrapper for pglDatabase.getSessionPipeline().
 
         With a saved checkpoint baseline:
-            Inspect active checkpoint ancestry and verified manifest/history
-            metadata to identify the raw input and subsequent analysis.
+            replayInput identifies the recorded raw checkpoint. Set
+            currentCheckpointOnly=True to extract only actions saved at this
+            checkpoint and record its parent as the input, if any.
+            Pass a session explicitly when the first selected step requires one.
 
         Without a saved checkpoint baseline:
-            Delegate to the existing history-only extraction path.
+            Extract the full working history.
+
+        Loose compatibility uses current defaults for added settings.
+        Strict compatibility requires the recorded settings to match.
+        skipMissingActions=True omits unavailable actions with a warning.
 
         Returns:
             An extracted pipeline, or None when configuration/connection is
@@ -3171,10 +3180,11 @@ class pglSession(pglActionable):
 
         Usage:
             pipeline = session.getPipeline(name="preprocessing")
+            checkpointPipeline = session.getPipeline(currentCheckpointOnly=True)
         """
         from .pglDatabase import pglDatabase
 
-        return pglDatabase.getSessionPipeline(self, name=name, settings=settings, settingsName=settingsName, storageOptionsByBackend=storageOptionsByBackend, sslRootCert=sslRootCert)
+        return pglDatabase.getSessionPipeline(self, name=name, currentCheckpointOnly=currentCheckpointOnly, compatibility=compatibility, skipMissingActions=skipMissingActions, settings=settings, settingsName=settingsName, storageOptionsByBackend=storageOptionsByBackend, sslRootCert=sslRootCert)
         
     def exportFig(self, fig, filename=None, *, filesystem=None, storageOptions=None, dpi=100, overwrite=True):
         """Export a figure or open it in the browser.

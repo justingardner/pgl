@@ -189,13 +189,18 @@ class pglActions(pglActionCollection):
             if not self.selectedPaths:
                 raise ValueError("No runs selected. Configure loadSession before running it.")
 
-            if self.selectedFilesystem is None:
-                raise ValueError("No source filesystem configured. Configure loadSession before running it.")
+            filesystem = getattr(self, "selectedFilesystem", None)
+            if filesystem is None:
+                from .pglStorage import pglStorage
+
+                filesystem, _, _ = pglStorage.validateFilesystem(dataPath=self.selectedPaths[0], filesystemPrefix=self.filesystemPrefix)
+                if filesystem is None:
+                    raise ValueError("Could not open the recorded behavioral source. Check its availability or reconfigure loadSession.")
 
             # Construct all incoming run objects before changing an existing
             # session. Run contents remain lazy, as in normal session loading.
             incomingSession = pglSession(
-                filesystem=self.selectedFilesystem,
+                filesystem=filesystem,
                 filesystemPrefix=self.filesystemPrefix,
                 runList=self.selectedPaths
             )
@@ -551,10 +556,9 @@ class pglActions(pglActionCollection):
         It never stores credentials, the SDK client, or caller-local cache
         configuration. Source metadata may identify subjects.
 
-        Restored/copied actions require runtime access supplied again through
-        run(flywheel=..., cacheDirectory=...). They do not reconnect silently.
-        Analysis replay should normally begin at the saved raw checkpoint,
-        excluding this ingestion action through the recorded history boundary.
+        Restored actions reconnect using their recorded import profile.
+        Callers can also supply runtime access through
+        run(flywheel=..., cacheDirectory=...).
         """
 
         settingsName = Unicode("", help="Resolved import-settings profile used to select Flywheel scans")
@@ -567,6 +571,19 @@ class pglActions(pglActionCollection):
         # Runtime resources must not enter action history or pipeline recipes.
         _client = Any(default_value=None, allow_none=True).tag(serialize=False)
         _cacheDirectory = Unicode("").tag(serialize=False)
+
+        # ====================================================================
+        def _recipeDefaults(self, missing):
+            """Recover NIfTI mode for recipes saved before DICOM support."""
+            defaults = super()._recipeDefaults(missing)
+            if "dicom" in defaults and self.selectedScans:
+                try:
+                    sourceNames = [scan["sourceMetadata"]["selection"]["fileName"] for scan in self.selectedScans]
+                except (TypeError, KeyError):
+                    return defaults
+                if all(isinstance(name, str) and name.lower().endswith((".nii", ".nii.gz")) for name in sourceNames):
+                    defaults["dicom"] = False
+            return defaults
 
         # ====================================================================
         def configure(self, settingsName=None, *, experimentName=None, subjectID=None, showScanCounts=False, dicom=True, projectName=None, verbose=False):
@@ -827,6 +844,7 @@ class pglActions(pglActionCollection):
             from .pglFlywheel import pglFlywheel, pglFlywheelMRIBacking, pglFlywheelSession
             from .pglMRI import pglMRI, pglMRIScan
             from .pglSession import pglSession
+            from .pglSettings import pglSettingsManager
 
             progress = currentProgress()
             if progress is not None: progress(0, "Preparing Flywheel scan sources")
@@ -842,21 +860,25 @@ class pglActions(pglActionCollection):
 
             # Use the configured runtime client unless explicitly overridden.
             client = self._client
+            cacheValue = self._cacheDirectory if cacheDirectory is None else cacheDirectory
             if flywheel is not None:
                 if not isinstance(flywheel, pglFlywheel) or flywheel.fw is None:
                     self.setError("Supply a working pglFlywheel instance.")
                     return None
                 client = flywheel.fw
+            elif client is None and self.settingsName:
+                importSettings = pglSettingsManager.getImportSettings(settingsName=self.settingsName)
+                if importSettings is not None:
+                    client = pglFlywheel(settings=importSettings).fw
+                    if cacheDirectory is None:
+                        cacheValue = importSettings.cacheDir
 
-            # Restored/copied actions must receive runtime access explicitly.
-            # The recorded settings name does not trigger an automatic login.
             if client is None:
-                self.setError("Flywheel runtime access is missing. Create a connection with pglFlywheel(settingsName=action.settingsName), then use action.run(session=session, flywheel=connection, cacheDirectory=...).")
+                self.setError("Flywheel runtime access is missing. Check the recorded profile with importSettings(), or run loadFlywheel with an explicit Flywheel connection and cache directory.")
                 return None
 
             try:
                 # Resolve and validate the runtime cache path without creating it.
-                cacheValue = self._cacheDirectory if cacheDirectory is None else cacheDirectory
                 cacheText = os.fspath(cacheValue)
                 if not isinstance(cacheText, str) or not cacheText.strip() or "://" in cacheText or "::" in cacheText or any(character in cacheText for character in ("\x00", "\n", "\r")):
                     raise ValueError("A local cacheDirectory is required.")
