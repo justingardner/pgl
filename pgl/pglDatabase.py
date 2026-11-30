@@ -825,8 +825,14 @@ class pglDatabase:
                     databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
 
                     table = sql.Identifier(postgres.databaseSchema, "session")
-                    statement = sql.SQL("SELECT origin, contract_version, description, checkpoint_name, meta FROM {} WHERE session_id = %s AND (%s OR deleted_at IS NULL)").format(table)
+                    statement = sql.SQL("SELECT origin, contract_version, description, checkpoint_name, meta FROM {} WHERE session_id = %s AND (%s OR deleted_at IS NULL) AND removed_at IS NULL").format(table)
                     checkpoint = connection.execute(statement, (sessionID, includeDeleted)).fetchone()
+
+                    # Removed checkpoints keep a record but no payloads.
+                    removedAt = None
+                    if checkpoint is None:
+                        row = connection.execute(sql.SQL("SELECT removed_at FROM {} WHERE session_id = %s").format(table), (sessionID,)).fetchone()
+                        removedAt = row[0] if row is not None else None
 
                     if checkpoint is not None:
                         origin, contractVersion, description, checkpointName, checkpointMeta = checkpoint
@@ -889,6 +895,9 @@ class pglDatabase:
 
             # SQL and its tunnel have closed. The returned session retains
             # independently owned contexts for deferred payload reads.
+            if checkpoint is None and removedAt is not None:
+                pglMessages.warning(f"Checkpoint {sessionID} was permanently removed by cleanUp() on {cls._formatLocalTime(removedAt)}; its data no longer exists.\nprint(sessionID={sessionID}, includeRemoved=True) shows its record.")
+                return None
             if checkpoint is None:
                 reason = "Unknown checkpoint" if includeDeleted else "Unknown or deleted checkpoint"
                 pglMessages.warning(f"{reason}: {sessionID}", level=0)
@@ -3151,7 +3160,7 @@ class pglDatabase:
     # conventions.
     @staticmethod
     @_postgresReadAvailability
-    def print(details=None, postgres=None, *, settings=None, settingsName=None, sessionID=None, summary=False, datasets=False, storage=False, nRows=10, maxWidth=48, sslRootCert=None, includeDeleted=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
+    def print(details=None, postgres=None, *, settings=None, settingsName=None, sessionID=None, summary=False, datasets=False, storage=False, nRows=10, maxWidth=48, sslRootCert=None, includeDeleted=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None, includeRemoved=False):
         """Select a session listing, dataset listing, or database report.
 
         Default:
@@ -3199,6 +3208,8 @@ class pglDatabase:
         nRows limits table detail views only, not readable listings.
 
         includeDeleted includes soft-deleted checkpoints.
+        includeRemoved also includes checkpoints whose storage cleanUp()
+        removed (session listing and sessionID only).
         storageOptionsByBackend applies to the session listing's verified
         acquisition-settings reads.
 
@@ -3212,6 +3223,9 @@ class pglDatabase:
 
         if type(storage) is not bool:
             raise ValueError("storage must be a boolean.")
+
+        if type(includeRemoved) is not bool:
+            raise ValueError("includeRemoved must be a boolean.")
 
         if type(includeDeleted) is not bool:
             raise ValueError("includeDeleted must be a boolean.")
@@ -3239,12 +3253,12 @@ class pglDatabase:
             return pglDatabase.printDatasets(postgres=postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted)
 
         if sessionID is not None:
-            return pglDatabase.printSession(sessionID, postgres=postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted)
+            return pglDatabase.printSession(sessionID, postgres=postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted, includeRemoved=includeRemoved)
 
         if details is not None or summary:
             return pglDatabase.printTables(details=details, postgres=postgres, settings=settings, settingsName=settingsName, nRows=nRows, maxWidth=maxWidth, sslRootCert=sslRootCert, includeDeleted=includeDeleted)
 
-        return pglDatabase.printSessions(postgres=postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted, storageOptionsByBackend=storageOptionsByBackend, experimentName=experimentName, subjectID=subjectID, dateRange=dateRange, checkpointDateRange=checkpointDateRange)
+        return pglDatabase.printSessions(postgres=postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted, includeRemoved=includeRemoved, storageOptionsByBackend=storageOptionsByBackend, experimentName=experimentName, subjectID=subjectID, dateRange=dateRange, checkpointDateRange=checkpointDateRange)
 
     # +++++++++++++++++++++++++ printSessionDatabase ++++++++++++++++++++++++++
     @classmethod
@@ -3986,7 +4000,7 @@ class pglDatabase:
     # Direct callers in this module: print.
     @staticmethod
     @_postgresReadAvailability
-    def printSession(sessionID, postgres=None, *, settings=None, settingsName=None, sslRootCert=None, includeDeleted=False):
+    def printSession(sessionID, postgres=None, *, settings=None, settingsName=None, sslRootCert=None, includeDeleted=False, includeRemoved=False):
         """Print one checkpoint's metadata, linked subjects, and linked files.
 
         Shows:
@@ -4021,6 +4035,9 @@ class pglDatabase:
 
             # Include soft-deleted session/file/location records.
             pglDatabase.printSession(77, includeDeleted=True)
+
+            # Inspect a checkpoint whose storage cleanUp() removed.
+            pglDatabase.printSession(77, includeRemoved=True)
 
             # Use a caller-supplied PostgreSQL configuration.
             pglDatabase.printSession(77, postgres=postgres)
@@ -4063,17 +4080,26 @@ class pglDatabase:
                     cursor.execute("SELECT current_database(), transaction_timestamp()")
                     databaseName, snapshotTime = cursor.fetchone()
 
+                    # includeRemoved implies includeDeleted: removed checkpoints are deleted.
+                    includeDeleted = includeDeleted or includeRemoved
                     statement = sql.SQL("""
                         SELECT checkpoint.*,
                                creator.username AS creator_username,
-                               creator.display_name AS creator_display_name
-                        FROM {} AS checkpoint
-                        LEFT JOIN {} AS creator
+                               creator.display_name AS creator_display_name,
+                               deleter.username AS deleter_username,
+                               remover.username AS remover_username
+                        FROM {sessions} AS checkpoint
+                        LEFT JOIN {users} AS creator
                           ON creator.user_id = checkpoint.created_by
+                        LEFT JOIN {users} AS deleter
+                          ON deleter.user_id = (to_jsonb(checkpoint) ->> 'deleted_by')::bigint
+                        LEFT JOIN {users} AS remover
+                          ON remover.user_id = (to_jsonb(checkpoint) ->> 'removed_by')::bigint
                         WHERE checkpoint.session_id = %s
                           AND (%s OR checkpoint.deleted_at IS NULL)
-                    """).format(sessionsTable, usersTable)
-                    cursor.execute(statement, (sessionID, includeDeleted))
+                          AND (%s OR (to_jsonb(checkpoint) ->> 'removed_at') IS NULL)
+                    """).format(sessions=sessionsTable, users=usersTable)
+                    cursor.execute(statement, (sessionID, includeDeleted, includeRemoved))
                     row = cursor.fetchone()
 
                     if row is not None:
@@ -4245,7 +4271,7 @@ class pglDatabase:
     # +++++++++++++++++++++++++++++ printSessions +++++++++++++++++++++++++++
     @staticmethod
     @_postgresReadAvailability
-    def printSessions(postgres=None, *, settings=None, settingsName=None, sslRootCert=None, includeDeleted=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
+    def printSessions(postgres=None, *, settings=None, settingsName=None, sslRootCert=None, includeDeleted=False, includeRemoved=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
         """Print sessions grouped by root experiment and subject.
 
         Called directly or by print() with its default selection.
@@ -4312,7 +4338,7 @@ class pglDatabase:
             endLabel = endDate.isoformat() if endDate is not None else "unbounded"
             return f"{startLabel} through {endLabel} (inclusive UTC dates)"
 
-        listing = pglDatabase._readSessionListing(postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted, storageOptionsByBackend=storageOptionsByBackend, experimentName=experimentName, subjectID=subjectID, dateRange=dateRange, checkpointDateRange=checkpointDateRange)
+        listing = pglDatabase._readSessionListing(postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted, includeRemoved=includeRemoved, storageOptionsByBackend=storageOptionsByBackend, experimentName=experimentName, subjectID=subjectID, dateRange=dateRange, checkpointDateRange=checkpointDateRange)
         if listing is None: return False
         databaseName, snapshotTime = listing["databaseName"], listing["snapshotTime"]
         postgres, grouped = listing["postgres"], listing["grouped"]
@@ -4337,7 +4363,7 @@ class pglDatabase:
         pglMessages.printHeader("Sessions")
         pglMessages.message(f"Database: {databaseName}.{postgres.databaseSchema}", wrapText=False)
         pglMessages.message(f"Metadata snapshot: {snapshotTime}", wrapText=False)
-        pglMessages.print("  Including deleted sessions." if includeDeleted else "  Deleted sessions excluded.")
+        pglMessages.print("  Including deleted and removed sessions." if includeRemoved else "  Including deleted sessions." if includeDeleted else "  Deleted sessions excluded.")
 
         if experimentName is not None:
             pglMessages.print(f"  Experiment filter: {pglDatabase._printValue(experimentName)}")
@@ -4371,13 +4397,14 @@ class pglDatabase:
     # +++++++++++++++++++++++++ _readSessionListing ++++++++++++++++++++++++++
     # Direct callers in this module: printSessions, printStorage.
     @staticmethod
-    def _readSessionListing(postgres=None, *, settings=None, settingsName=None, sslRootCert=None, includeDeleted=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
+    def _readSessionListing(postgres=None, *, settings=None, settingsName=None, sslRootCert=None, includeDeleted=False, includeRemoved=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
         """Read checkpoints grouped by root experiment and subject.
 
         Shared by printSessions() and printStorage() so both reports use the
         same grouping labels, filters, and retained lineage context.
         dateRange/checkpointDateRange must already be normalized by
         _printDateRange(). Filter semantics are documented on printSessions().
+        includeRemoved also reads removed checkpoints (which are deleted).
 
         Returns None when configuration or the connection is unavailable.
         Otherwise returns a dictionary with:
@@ -4458,16 +4485,18 @@ class pglDatabase:
                                checkpoint.meta,
                                checkpoint.checkpoint_name,
                                checkpoint.created_at,
-                               root.acquired_at
+                               root.acquired_at,
+                               (to_jsonb(checkpoint) ->> 'removed_at')::timestamptz
                         FROM {sessions} AS checkpoint
                         LEFT JOIN {sessions} AS root
                           ON root.session_id = checkpoint.root_session_id
                         WHERE (%s OR checkpoint.deleted_at IS NULL)
+                          AND (%s OR (to_jsonb(checkpoint) ->> 'removed_at') IS NULL)
                         ORDER BY checkpoint.session_id
                     """).format(sessions=sessionsTable)
-                    cursor.execute(statement, (includeDeleted,))
+                    cursor.execute(statement, (includeDeleted or includeRemoved, includeRemoved))
 
-                    for sessionID, parentID, rootID, origin, status, deletedAt, meta, checkpointName, createdAt, acquiredAt in cursor.fetchall():
+                    for sessionID, parentID, rootID, origin, status, deletedAt, meta, checkpointName, createdAt, acquiredAt, removedAt in cursor.fetchall():
                         record = {
                             "session_id": sessionID,
                             "parent_session_id": parentID,
@@ -4475,6 +4504,7 @@ class pglDatabase:
                             "origin": origin,
                             "status": status,
                             "deleted_at": deletedAt,
+                            "removed_at": removedAt,
                             "meta": meta,
                             "checkpoint_name": checkpointName,
                             "created_at": createdAt,
@@ -4498,7 +4528,8 @@ class pglDatabase:
                             groupsByRoot[rootID] = {("Unknown", "Unknown")}
                             continue
 
-                        visibleRootIDs.append(rootID)
+                        # Removed roots no longer have settings payloads to read.
+                        if record["removed_at"] is None: visibleRootIDs.append(rootID)
                         meta = record["meta"] or {}
 
                         if "pgl_session_labels" in meta:
@@ -4666,6 +4697,8 @@ class pglDatabase:
                 Deleted checkpoints: storage held by soft-deleted checkpoints,
                     and how much of it no active checkpoint still needs.
                 Incomplete saves: checkpoints that never completed.
+                Removed checkpoints: records whose storage cleanUp()
+                    deleted, with any copies active checkpoints still need.
                 Orphaned files: files under a storage root with no catalog
                     record (failed saves, abandoned staging, stray files).
                 Missing files: catalog records whose file is not on disk.
@@ -4769,6 +4802,9 @@ class pglDatabase:
             ["  no longer needed", "", "", formatBytes(reclaimable)],
             ["Incomplete saves", f"{totals['incomplete']['checkpoints']:,}", f"{totals['incomplete']['fileCount']:,}", formatBytes(totals["incomplete"]["sizeBytes"])],
         ]
+        if totals["removed"]["checkpoints"]:
+            # Removed checkpoints keep only copies active checkpoints still need.
+            rows.append(["Removed checkpoints (records only)", f"{totals['removed']['checkpoints']:,}", f"{totals['removed']['fileCount']:,}", formatBytes(totals["removed"]["sizeBytes"])])
         if totals["datasetMatrices"]["count"]:
             rows.append(["Dataset-only matrices", "", f"{totals['datasetMatrices']['count']:,} bundles", formatBytes(totals["datasetMatrices"]["sizeBytes"])])
         if totals["unattributed"]["fileCount"]:
@@ -4848,8 +4884,8 @@ class pglDatabase:
                 for sessionID in deleted:
                     record = checkpoints[sessionID]
                     label = "; ".join(sorted(labels.get(sessionID, ["Unknown"])))
-                    rows.append([str(sessionID), pglDatabase._printValue(label, 40), pglDatabase._formatLocalTime(record["deletedAt"], includeTime=False), f"{record['fileCount']:,}", formatBytes(checkpointBytes(sessionID)), formatBytes(record["reclaimableBytes"])])
-                table(rows, ["Session", "Experiment / subject", "Deleted", "Files", "Stored", "Not needed"], textColumns=(1,))
+                    rows.append([str(sessionID), pglDatabase._printValue(label, 40), pglDatabase._formatLocalTime(record["deletedAt"], includeTime=False), record["deletedBy"] or "unknown", f"{record['fileCount']:,}", formatBytes(checkpointBytes(sessionID)), formatBytes(record["reclaimableBytes"])])
+                table(rows, ["Session", "Experiment / subject", "Deleted", "By", "Files", "Stored", "Not needed"], textColumns=(1, 3))
 
             # Orphaned files grouped by their top-level storage folder.
             pglMessages.print()
@@ -4885,8 +4921,565 @@ class pglDatabase:
         pglMessages.printHeader()
         return report
 
+    # ++++++++++++++++++++++++++++++++ cleanUp ++++++++++++++++++++++++++++++++
+    # User-facing database API.
+    @staticmethod
+    @_postgresReadAvailability
+    def cleanUp(*, removeDeleted=False, minimumAgeHours=24, settings=None, settingsName=None, sslRootCert=None, storageOptionsByBackend=None):
+        """Permanently delete storage that the database no longer uses.
+
+        Default:
+            Deletes orphaned files: files under a storage root with no catalog
+            record (failed saves, abandoned staging, stray files). Kept: files
+            modified within minimumAgeHours (a save may not have registered
+            them yet) and files of an export or publication still in progress.
+
+            Deleted checkpoints are kept. The plan and confirmation dialog say
+            how much removing them would recover, and how to do it.
+
+        Storage roots other than the main (first configured) one are retired
+        when nothing is left registered there, e.g. roots made by tests: any
+        record files of removed checkpoints on them are first copied to main
+        storage and verified, then the root's catalog entry and empty folder
+        are deleted.
+
+        removeDeleted=True:
+            Also deletes the storage of deleted checkpoints and marks them
+            removed, recording when and by whom. A removed checkpoint keeps its
+            catalog record (lineage and file list) but can no longer be loaded
+            or undeleted; print(includeRemoved=True) lists it.
+            Kept: copies an active checkpoint still needs, and deleted
+            checkpoints that a dataset references (as a member or ancestor).
+
+        Shows the plan and asks for confirmation in a dialog. Then, holding the session
+        lifecycle lock (saves and deletions wait; reports continue):
+            1. Rechecks every planned item against a fresh catalog read.
+            2. Commits the catalog changes (location rows, removal marks).
+            3. Deletes the files and any folders left empty.
+        Interruption is safe: before step 2 commits nothing changes; after it,
+        leftover files are unregistered and the next cleanUp() run deletes
+        them. An interruption warns with what was completed.
+
+        Returns a JSON-serializable summary of what was deleted, or None when
+        cancelled, nothing needs cleaning, or the database is unavailable.
+        """
+        if type(removeDeleted) is not bool:
+            pglMessages.warning("removeDeleted must be True or False.")
+            return None
+        if isinstance(minimumAgeHours, bool) or not isinstance(minimumAgeHours, (int, float)) or minimumAgeHours < 1:
+            pglMessages.warning("minimumAgeHours must be a number of at least 1. It keeps files that a save in progress has not registered yet.")
+            return None
+
+        resolvedSettings = pglDatabase.getSettings(settings=settings, settingsName=settingsName)
+        if resolvedSettings is None: return None
+        username = resolvedSettings.username
+        if not isinstance(username, str) or not username.strip() or "\x00" in username:
+            pglMessages.warning("Cannot clean storage: set a valid username in PGL settings. It is recorded on removed checkpoints.")
+            return None
+        postgres = pglDatabase._printPostgres(None, settings=resolvedSettings)
+        if postgres is None: return None
+
+        report = pglDatabase._measureStorage(postgres, sslRootCert=sslRootCert, storageOptionsByBackend=storageOptionsByBackend)
+        if report is None: return None
+        pglDatabase._printHeader("Database cleanup", settings=resolvedSettings, postgres=postgres, time=report["snapshotTime"])
+
+        # An unreadable root blocks cleanup only if something is registered there;
+        # an empty one (e.g. a deleted test folder) is simply retired.
+        def holdsRecords(root):
+            backendIDs = set(root["backendIDs"])
+            return any(record["backendID"] in backendIDs for record in report["copies"]) or any(record["backendID"] in backendIDs for record in report["matrices"].values())
+        unscanned = [f"{root['root']}: {root['error']}" for root in report["roots"] if root["active"] and not root["scanned"] and holdsRecords(root)]
+        if unscanned:
+            pglMessages.warning("Some storage roots could not be listed, so cleanup cannot tell what is unused there:\n  " + "\n  ".join(unscanned) + "\nRestore access to them (printStorage shows each root), then rerun cleanUp().")
+            return None
+        if removeDeleted and not report["removalSupported"]:
+            pglMessages.warning("Removing deleted checkpoints needs database migration 0018_session_removal.\nRun pglDatabase.applyMigrations() on the installation machine, then rerun cleanUp(removeDeleted=True).")
+            return None
+
+        mainRoot = postgres.storageLocations[0] if postgres.storageLocations else None
+        plan = pglDatabase._planStorageCleanup(report, removeDeleted=removeDeleted, minimumAgeHours=minimumAgeHours, mainRoot=mainRoot)
+
+        # Without removeDeleted, say what removing deleted checkpoints would recover and how.
+        deletedPreview = None
+        if not removeDeleted:
+            preview = pglDatabase._planStorageCleanup(report, removeDeleted=True, minimumAgeHours=minimumAgeHours, mainRoot=mainRoot)
+            if preview["sessions"]:
+                arguments = ["removeDeleted=True"] + ([f"settingsName={settingsName!r}"] if settingsName is not None else ["settings=settings"] if settings is not None else [])
+                deletedPreview = {
+                    "count": len(preview["sessions"]), "bytes": sum(preview["sessionBytes"].values()),
+                    "call": f"pglDatabase.cleanUp({', '.join(arguments)})", "migrationNeeded": not report["removalSupported"],
+                }
+
+        planText = pglDatabase._storageCleanupPlanText(plan, removeDeleted=removeDeleted, minimumAgeHours=minimumAgeHours, deletedPreview=deletedPreview)
+        for line in planText: pglMessages.print(line)
+        if not (plan["orphans"] or plan["sessions"] or plan["copies"] or plan["matrices"] or plan["retire"]):
+            pglMessages.print("Nothing to clean.")
+            pglMessages.printHeader()
+            return None
+
+        retireText = f"retire {len(plan['retire'])} unused storage root(s)"
+        if not plan["totalBytes"]: summaryText = retireText.capitalize() + "?"
+        else: summaryText = f"Permanently delete {plan['totalText']} of unused storage" + (f" and {retireText}?" if plan["retire"] else "?")
+        if deletedPreview is not None:
+            summaryText += f"\n\nDeleted checkpoints are kept by this run. Removing them would recover {pglDatabase._formatBytes(deletedPreview['bytes'])}; run {deletedPreview['call']}."
+        approved = pglDialogs.confirm(
+            summaryText,
+            title="Confirm database storage cleanup",
+            details="\n".join(planText + ["", "Files are deleted permanently."] + (["Removed checkpoints keep their record but cannot be loaded or undeleted."] if removeDeleted else []) + ["If cleanup is interrupted, rerun cleanUp() to finish; leftover files are unregistered and are deleted then."]),
+            confirmButtonText="Delete storage",
+            copyText="Copy cleanup plan",
+        ) is True
+        if not approved:
+            pglMessages.print("Cleanup cancelled. Nothing was changed.")
+            return None
+
+        progress = {"catalogCommitted": False, "deletedFiles": 0}
+        try:
+            summary = pglDatabase._executeStorageCleanup(postgres, plan, username=username, minimumAgeHours=minimumAgeHours, sslRootCert=sslRootCert, storageOptionsByBackend=storageOptionsByBackend, progress=progress)
+        except KeyboardInterrupt:
+            if progress["catalogCommitted"]:
+                state = f"Removal records were committed and {progress['deletedFiles']:,} file(s) were deleted. The remaining files are no longer registered."
+            else:
+                state = f"No catalog changes were committed; {progress['deletedFiles']:,} orphaned file(s) were deleted."
+            pglMessages.warning(f"Storage cleanup was interrupted. {state}\nRerun cleanUp(removeDeleted={removeDeleted}) to finish; it deletes what is left.")
+            return None
+        formatBytes = pglDatabase._formatBytes
+        pglMessages.print()
+        pglMessages.print("Cleanup result")
+        pglMessages.print(f"  Checkpoints removed : {len(summary['removedSessions']):,}")
+        pglMessages.print(f"  Files deleted       : {summary['deletedFiles']:,} ({formatBytes(summary['deletedBytes'])})")
+        pglMessages.print(f"  Matrix bundles      : {summary['deletedMatrices']:,}")
+        pglMessages.print(f"  Folders removed     : {summary['removedFolders']:,}")
+        if summary["retiredRoots"] or plan["retire"]:
+            pglMessages.print(f"  Roots retired       : {len(summary['retiredRoots']):,} ({summary['relocatedFiles']:,} record file(s) moved to main storage)")
+        if summary["skipped"]:
+            pglMessages.print(f"  Kept after recheck  : {summary['skipped']:,} item(s) changed since the plan was made")
+        if summary["failures"]:
+            details = "\n".join(f"  {failure}" for failure in summary["failures"][:20])
+            pglMessages.warning(f"{len(summary['failures'])} item(s) could not be deleted:\n{details}\nThey are no longer registered; fix access and rerun cleanUp() to delete them.", level=1)
+        pglMessages.printHeader()
+        return summary
+
+    # +++++++++++++++++++++++++ _planStorageCleanup +++++++++++++++++++++++++++
+    # Direct callers in this module: cleanUp.
+    @staticmethod
+    def _planStorageCleanup(report, *, removeDeleted, minimumAgeHours, mainRoot=None):
+        """Select what cleanup may delete from a _measureStorage() report. Pure; no I/O.
+
+        Orphans: unprotected, and modified at least minimumAgeHours before the
+        snapshot or inside a removed checkpoint's folder.
+        Sessions (removeDeleted): deleted, not held by a dataset.
+        Copies: not needed, owned by a session being removed or already removed.
+        Matrices: not needed, present, linked only by sessions being removed or already removed.
+        Roots: storage roots other than mainRoot left holding only record files
+        of removed checkpoints (moved to mainRoot) or nothing; see _retirableRoots().
+        """
+        from datetime import datetime, timedelta
+
+        cutoff = datetime.fromisoformat(report["snapshotTime"]) - timedelta(hours=minimumAgeHours)
+        checkpoints = report["checkpoints"]
+        rootBackend = {root["root"]: root["backendIDs"][0] for root in report["roots"]}
+
+        state = {sessionID: record["state"] for sessionID, record in checkpoints.items()}
+        orphans, young, protected = [], [], []
+        for orphan in report["orphans"]:
+            # Leftovers of removed checkpoints (an interrupted cleanup) skip the age rule.
+            oldEnough = (orphan["modifiedAt"] is not None and datetime.fromisoformat(orphan["modifiedAt"]) <= cutoff) or pglDatabase._removedOwner(orphan["objectKey"], state)
+            if orphan["protected"]: protected.append(orphan)
+            elif not oldEnough: young.append(orphan)
+            else: orphans.append(dict(orphan, backendID=rootBackend[orphan["root"]]))
+
+        sessions = sorted(sessionID for sessionID, record in checkpoints.items() if removeDeleted and record["state"] == "deleted" and not record["heldByDataset"])
+        held = sorted(sessionID for sessionID, record in checkpoints.items() if removeDeleted and record["heldByDataset"])
+        owners = set(sessions) | {sessionID for sessionID, record in checkpoints.items() if record["state"] == "removed"}
+        copies = [record for record in report["copies"] if record["owner"] in owners and not record["needed"]]
+        keptCopies = [record for record in report["copies"] if record["owner"] in set(sessions) and record["needed"] and not record["keptAsRecord"]]
+        keptRecords = [record for record in report["copies"] if record["owner"] in set(sessions) and record["keptAsRecord"]]
+        matrices = sorted(revisionID for revisionID, record in report["matrices"].items() if not record["needed"] and record["sessionIDs"] and set(record["sessionIDs"]) <= owners and (record["sizeBytes"] or 0) > 0)
+
+        # Roots left with nothing (or only removed checkpoints' record files) are retired.
+        mainRegistered = any(root["root"] == mainRoot for root in report["roots"])
+        retire = [
+            candidate for candidate in pglDatabase._retirableRoots(
+                roots=report["roots"], copies=report["copies"], matrices=report["matrices"], reservedBackends=report["reservedBackends"], owners=owners,
+                deletingCopies={(record["backendID"], record["objectKey"]) for record in copies}, mainRoot=mainRoot, keptOrphanRoots={item["root"] for item in young + protected},
+            )
+            if mainRegistered or not candidate["relocate"]
+        ]
+
+        return {
+            "snapshotTime": report["snapshotTime"], "orphans": orphans, "sessions": sessions, "copies": copies, "matrices": matrices, "retire": retire, "mainRoot": mainRoot,
+            "matrixBytes": sum(report["matrices"][revisionID]["sizeBytes"] or 0 for revisionID in matrices),
+            "sessionBytes": {sessionID: sum(record["sizeBytes"] for record in copies if record["owner"] == sessionID) + sum(report["matrices"][revisionID]["sizeBytes"] or 0 for revisionID in matrices if report["matrices"][revisionID]["owner"] == sessionID) for sessionID in sessions},
+            "deletedAt": {sessionID: checkpoints[sessionID]["deletedAt"] for sessionID in sessions},
+            "deletedBy": {sessionID: checkpoints[sessionID]["deletedBy"] for sessionID in sessions},
+            "skipped": {"young": len(young), "youngBytes": sum(item["sizeBytes"] for item in young), "protected": len(protected), "protectedBytes": sum(item["sizeBytes"] for item in protected), "heldSessions": held, "keptCopies": len(keptCopies), "keptBytes": sum(record["sizeBytes"] for record in keptCopies), "keptRecords": len(keptRecords), "keptRecordBytes": sum(record["sizeBytes"] for record in keptRecords)},
+        }
+
+    # +++++++++++++++++++++++ _storageCleanupPlanText +++++++++++++++++++++++++
+    # Direct callers in this module: cleanUp.
+    @staticmethod
+    def _storageCleanupPlanText(plan, *, removeDeleted, minimumAgeHours, deletedPreview=None):
+        """Return the cleanup plan as lines: what will be deleted and what is kept.
+
+        Printed to the console and shown in the confirmation dialog. Also sets
+        plan["totalText"] to the formatted total. deletedPreview (count, bytes,
+        call, migrationNeeded) describes deleted checkpoints this run keeps.
+        """
+        formatBytes = pglDatabase._formatBytes
+        orphanBytes = sum(item["sizeBytes"] for item in plan["orphans"])
+        copyBytes = sum(record["sizeBytes"] for record in plan["copies"])
+        skipped = plan["skipped"]
+        lines = ["Orphaned files to delete (no catalog record)"]
+
+        if not plan["orphans"]:
+            lines.append("  (none)")
+        else:
+            folders = {}
+            for orphan in plan["orphans"]:
+                entry = folders.setdefault(orphan["folder"], [0, 0])
+                entry[0] += 1
+                entry[1] += orphan["sizeBytes"]
+            width = max(len(folder) for folder in folders)
+            for folder, (count, size) in sorted(folders.items(), key=lambda item: -item[1][1]):
+                lines.append(f"  {folder:<{width}}  {count:>7,} files  {formatBytes(size):>10}")
+        if skipped["young"]: lines.append(f"  Kept: {skipped['young']:,} file(s), {formatBytes(skipped['youngBytes'])}, modified within {minimumAgeHours:g} h")
+        if skipped["protected"]: lines.append(f"  Kept: {skipped['protected']:,} file(s), {formatBytes(skipped['protectedBytes'])}, of an export or publication in progress")
+
+        if removeDeleted:
+            lines += ["", "Deleted checkpoints to remove"]
+            if not plan["sessions"]: lines.append("  (none)")
+            for sessionID in plan["sessions"]:
+                deletedText = pglDatabase._formatLocalTime(plan["deletedAt"][sessionID], includeTime=False)
+                deletedBy = plan["deletedBy"].get(sessionID) or "unknown"
+                lines.append(f"  {sessionID:>6}  deleted {deletedText:<13} by {deletedBy:<12}  {formatBytes(plan['sessionBytes'][sessionID]):>10}")
+            if skipped["heldSessions"]: lines.append(f"  Kept: deleted checkpoint(s) {', '.join(map(str, skipped['heldSessions']))}, referenced by a dataset")
+            if skipped["keptCopies"]: lines.append(f"  Kept: {skipped['keptCopies']:,} file(s), {formatBytes(skipped['keptBytes'])}, still needed by active checkpoints")
+            if skipped["keptRecords"]: lines.append(f"  Kept as record: {skipped['keptRecords']:,} file(s), {formatBytes(skipped['keptRecordBytes'])} (manifest, history, experiment settings)")
+
+        leftover = [record for record in plan["copies"] if record["owner"] not in set(plan["sessions"])]
+        if leftover: lines.append(f"  Also: {len(leftover):,} file(s) of already-removed checkpoints that are no longer needed")
+
+        if plan["retire"]:
+            lines += ["", "Storage roots to retire (nothing else is registered there)"]
+            for candidate in plan["retire"]:
+                backends = ", ".join(map(str, candidate["backendIDs"]))
+                moved = candidate["relocate"]
+                detail = f"move {len(moved)} record file(s), {formatBytes(sum(record['sizeBytes'] for record in moved))}, to {plan['mainRoot']}" if moved else "empty"
+                lines.append(f"  {candidate['root']} (backend {backends}): {detail}")
+            lines.append("  Each root's catalog entry is deleted, and its folder too once empty.")
+
+        if deletedPreview is not None:
+            lines += ["", "Deleted checkpoints: KEPT by this run"]
+            lines.append(f"  {deletedPreview['count']:,} deleted checkpoint(s) hold {formatBytes(deletedPreview['bytes'])} that removing them would recover.")
+            lines.append("  To remove them too (permanent; they can no longer be undeleted), run:")
+            lines.append(f"    {deletedPreview['call']}")
+            if deletedPreview["migrationNeeded"]: lines.append("  This first needs migration 0018: run pglDatabase.applyMigrations() on the installation machine.")
+
+        plan["totalBytes"] = orphanBytes + copyBytes + plan["matrixBytes"]
+        plan["totalText"] = formatBytes(plan["totalBytes"])
+        lines += ["", f"Total to delete: {plan['totalText']}"]
+        return lines
+
+    # +++++++++++++++++++++++ _executeStorageCleanup ++++++++++++++++++++++++++
+    # Direct callers in this module: cleanUp.
+    @staticmethod
+    def _executeStorageCleanup(postgres, plan, *, username, minimumAgeHours, sslRootCert=None, storageOptionsByBackend=None, progress=None):
+        """Apply a confirmed cleanup plan under the session lifecycle lock.
+
+        Transaction 1 (only when the plan has catalog work): lock lifecycle
+        tables, recheck the plan against a fresh catalog read, delete location
+        rows of unneeded copies, mark sessions removed, commit.
+
+        Transaction 2: lock the session table against publication, list each
+        affected root again, and delete only files that are still unregistered
+        (and, for orphans, still old enough and unprotected), whole matrix
+        bundles still removable, then folders left empty.
+
+        Last: delete the catalog entry of each retired root whose folder is gone.
+
+        progress (optional dict) is updated as work completes: catalogCommitted
+        becomes True after transaction 1 commits, deletedFiles counts deletions.
+        An interruption leaves no partial catalog change: transaction 1 rolls
+        back, and files left after it commits are unregistered, so a later
+        cleanup deletes them (no minimum age inside removed checkpoints).
+
+        Returns a JSON-serializable summary.
+        """
+        import posixpath
+        from datetime import datetime, timedelta, timezone
+        from psycopg.rows import tuple_row
+
+        schema = postgres.databaseSchema
+        table = lambda name: sql.Identifier(schema, name)
+        summary = {"removedSessions": [], "removedAt": None, "deletedFiles": 0, "deletedBytes": 0, "deletedMatrices": 0, "removedFolders": 0, "retiredRoots": [], "relocatedFiles": 0, "skipped": 0, "failures": []}
+        plannedCopies = {(record["backendID"], record["objectKey"]) for record in plan["copies"]}
+        finalCopies, finalMatrices, retired = [], [], []
+
+        def lockTables(connection, names, mode="EXCLUSIVE"):
+            connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            connection.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(f"{int(postgres.lockTimeoutSeconds * 1000)}ms")))
+            connection.execute(sql.SQL("LOCK TABLE {} IN " + mode + " MODE").format(sql.SQL(", ").join(table(name) for name in names)))
+
+        # ++++++++++++++++++++++ catalog changes ++++++++++++++++++++++++++++
+        if plan["sessions"] or plan["copies"] or plan["matrices"] or plan["retire"]:
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                with connection.transaction():
+                    lockTables(connection, ("session", "session_files", "files", "storage_locations", "storage_backends", "session_deletion_groups", "session_deletion_group_members", "dataset_members", "dataset_products", "session_products"))
+                    with connection.cursor(row_factory=tuple_row) as cursor:
+                        catalog = pglDatabase._readStorageCatalog(cursor, postgres)
+                        classified = pglDatabase._classifyStorage(catalog)
+                        checkpoints = classified["checkpoints"]
+
+                        sessions = [sessionID for sessionID in plan["sessions"] if checkpoints.get(sessionID, {}).get("state") == "deleted" and not checkpoints[sessionID]["heldByDataset"]]
+                        owners = set(sessions) | {sessionID for sessionID, record in checkpoints.items() if record["state"] == "removed"}
+                        finalCopies = [record for record in classified["copies"] if (record["backendID"], record["objectKey"]) in plannedCopies and record["owner"] in owners and not record["needed"]]
+                        for revisionID in plan["matrices"]:
+                            record = classified["matrices"].get(revisionID)
+                            if record is not None and not record["needed"] and record["sessionIDs"] and set(record["sessionIDs"]) <= owners: finalMatrices.append(dict(record, revisionID=revisionID))
+                        summary["skipped"] += (len(plan["sessions"]) - len(sessions)) + (len(plannedCopies) - len(finalCopies)) + (len(plan["matrices"]) - len(finalMatrices))
+
+                        if finalCopies:
+                            cursor.execute(
+                                sql.SQL("DELETE FROM {} AS location USING unnest(%s::bigint[], %s::text[]) AS doomed(backend_id, object_key) WHERE location.backend_id = doomed.backend_id AND location.object_key = doomed.object_key").format(table("storage_locations")),
+                                ([record["backendID"] for record in finalCopies], [record["objectKey"] for record in finalCopies]),
+                            )
+                        if sessions:
+                            userID = pglDatabase.getOrCreateUser(connection, postgres, username)
+                            cursor.execute(
+                                sql.SQL("UPDATE {} SET removed_at = statement_timestamp(), removed_by = %s WHERE session_id = ANY(%s::bigint[]) AND deleted_at IS NOT NULL AND removed_at IS NULL RETURNING session_id, removed_at").format(table("session")),
+                                (userID, sessions),
+                            )
+                            removed = cursor.fetchall()
+                            summary["removedSessions"] = sorted(sessionID for sessionID, removedAt in removed)
+                            summary["removedAt"] = removed[0][1].isoformat() if removed else None
+
+                        if plan["retire"]:
+                            retired = pglDatabase._retireStorageRoots(connection, cursor, postgres, plan, catalog, classified, owners=owners, finalCopies=finalCopies, summary=summary, storageOptionsByBackend=storageOptionsByBackend)
+            if progress is not None: progress["catalogCommitted"] = True
+
+        # ++++++++++++++++++++++++++ file deletion ++++++++++++++++++++++++++
+        deleteKeys = {}
+        for record in finalCopies: deleteKeys.setdefault(record["backendID"], {})[record["objectKey"]] = "copy"
+        for orphan in plan["orphans"]: deleteKeys.setdefault(orphan["backendID"], {})[orphan["objectKey"]] = "orphan"
+        matrixByBackend = {}
+        for record in finalMatrices: matrixByBackend.setdefault(record["backendID"], []).append(record)
+        if not deleteKeys and not matrixByBackend and not retired: return summary
+
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            with connection.transaction():
+                # Publication takes SHARE ROW EXCLUSIVE on session; this waits for and blocks it.
+                lockTables(connection, ("session",))
+                with connection.cursor(row_factory=tuple_row) as cursor:
+                    catalog = pglDatabase._readStorageCatalog(cursor, postgres)
+                classified = pglDatabase._classifyStorage(catalog)
+                now = catalog["snapshotTime"] if catalog["snapshotTime"].tzinfo is not None else catalog["snapshotTime"].replace(tzinfo=timezone.utc)
+                cutoff = now - timedelta(hours=minimumAgeHours)
+                rootByBackend = {backendID: root for backendID, name, kind, root, active in catalog["backends"]}
+                retiredBackendIDs = {backendID for candidate in retired for backendID in candidate["backendIDs"]}
+
+                # Everything registered on each root right now.
+                registeredByRoot, matrixKeysByRoot = {}, {}
+                for record in classified["copies"]: registeredByRoot.setdefault(rootByBackend[record["backendID"]], set()).add(record["objectKey"])
+                for revisionID, record in classified["matrices"].items(): matrixKeysByRoot.setdefault(rootByBackend[record["backendID"]], {})[record["objectKey"].rstrip("/")] = revisionID
+
+                with pglDatabaseAccess(postgres, storageOptionsByBackend) as access:
+                    for backendID in sorted(set(deleteKeys) | set(matrixByBackend)):
+                        # Roots being retired are handled below.
+                        if backendID in retiredBackendIDs: continue
+                        root = rootByBackend[backendID]
+                        try:
+                            filesystem, filesystemRoot = access.resolve(backendID, root)
+                            listing = pglDatabase._listStorageRoot(filesystem, filesystemRoot)
+                        except Exception as error:
+                            summary["failures"].append(f"{root}: could not list ({type(error).__name__}: {error})")
+                            continue
+
+                        registered = registeredByRoot.get(root, set())
+                        matrixKeys = matrixKeysByRoot.get(root, {})
+                        protectedPrefixes = pglDatabase._protectedStoragePrefixes(listing, catalog["liveAttemptPrefixes"])
+                        touchedFolders = set()
+
+                        for objectKey, kind in sorted(deleteKeys.get(backendID, {}).items()):
+                            information = listing.get(objectKey)
+                            if information is None: continue
+                            stillOrphan = objectKey not in registered and pglDatabase._matrixForKey(objectKey, matrixKeys) is None
+                            if kind == "orphan":
+                                modified = information["modifiedAt"]
+                                oldEnough = (modified is not None and modified <= cutoff) or pglDatabase._removedOwner(objectKey, classified["state"])
+                                stillOrphan = stillOrphan and oldEnough and pglDatabase._protectionFor(objectKey, protectedPrefixes) is None
+                            if not stillOrphan:
+                                summary["skipped"] += 1
+                                continue
+                            try:
+                                filesystem.rm(posixpath.join(filesystemRoot, objectKey))
+                            except Exception as error:
+                                summary["failures"].append(f"{root}/{objectKey}: {type(error).__name__}: {error}")
+                                continue
+                            summary["deletedFiles"] += 1
+                            summary["deletedBytes"] += information["sizeBytes"]
+                            if progress is not None: progress["deletedFiles"] = summary["deletedFiles"]
+                            touchedFolders.add(posixpath.dirname(objectKey))
+
+                        for record in matrixByBackend.get(backendID, []):
+                            current = classified["matrices"].get(record["revisionID"])
+                            if current is None or current["needed"] or current["state"] != "removed":
+                                summary["skipped"] += 1
+                                continue
+                            bundleKey = record["objectKey"].rstrip("/")
+                            bundleFiles = {key: value for key, value in listing.items() if key.startswith(bundleKey + "/")}
+                            try:
+                                filesystem.rm(posixpath.join(filesystemRoot, bundleKey), recursive=True)
+                            except Exception as error:
+                                summary["failures"].append(f"{root}/{bundleKey}: {type(error).__name__}: {error}")
+                                continue
+                            summary["deletedMatrices"] += 1
+                            summary["deletedFiles"] += len(bundleFiles)
+                            summary["deletedBytes"] += sum(value["sizeBytes"] for value in bundleFiles.values())
+                            touchedFolders.add(posixpath.dirname(bundleKey))
+
+                        # Remove empty folders inside each touched top folder (session######,
+                        # or database-*/session*/attempt-*), deepest first. Never the root,
+                        # and never inside matrices/, where other bundles live.
+                        scopes = set()
+                        for folder in touchedFolders:
+                            parts = [part for part in folder.split("/") if part not in ("", ".")]
+                            if not parts or parts[0] == "matrices": continue
+                            scopes.add("/".join(parts[:3] if parts[0].startswith("database-") else parts[:1]))
+                        for scope in sorted(scopes):
+                            scopePath = posixpath.join(filesystemRoot, scope)
+                            try:
+                                if not filesystem.isdir(scopePath): continue
+                                folders = [filesystem._strip_protocol(path) for path, information in filesystem.find(scopePath, withdirs=True, detail=True).items() if information.get("type") == "directory"]
+                                for path in sorted(set(folders) | {filesystem._strip_protocol(scopePath)}, key=lambda value: -value.count("/")):
+                                    if not filesystem.ls(path, detail=False):
+                                        filesystem.rmdir(path)
+                                        summary["removedFolders"] += 1
+                            except Exception as error:
+                                summary["failures"].append(f"{root}/{scope}/: {type(error).__name__}: {error}")
+
+                    # Roots being retired: delete moved record files and planned files, then the empty tree.
+                    emptiedRoots = []
+                    for candidate in retired:
+                        root = candidate["root"]
+                        try:
+                            filesystem, filesystemRoot = access.resolve(candidate["backendIDs"][0], root)
+                            listing = pglDatabase._listStorageRoot(filesystem, filesystemRoot) if filesystem.isdir(filesystemRoot) else {}
+                        except Exception as error:
+                            summary["failures"].append(f"{root}: retired, but its files could not be listed ({type(error).__name__}: {error}); delete the folder by hand.")
+                            continue
+                        protectedPrefixes = pglDatabase._protectedStoragePrefixes(listing, catalog["liveAttemptPrefixes"])
+                        keys = {record["objectKey"]: "copy" for record in candidate["relocate"]}
+                        for backendID in candidate["backendIDs"]: keys.update(deleteKeys.get(backendID, {}))
+                        for objectKey, kind in sorted(keys.items()):
+                            information = listing.get(objectKey)
+                            if information is None: continue
+                            oldEnough = (information["modifiedAt"] is not None and information["modifiedAt"] <= cutoff) or pglDatabase._removedOwner(objectKey, classified["state"])
+                            if kind == "orphan" and not (oldEnough and pglDatabase._protectionFor(objectKey, protectedPrefixes) is None):
+                                summary["skipped"] += 1
+                                continue
+                            try:
+                                filesystem.rm(posixpath.join(filesystemRoot, objectKey))
+                            except Exception as error:
+                                summary["failures"].append(f"{root}/{objectKey}: {type(error).__name__}: {error}")
+                                continue
+                            summary["deletedFiles"] += 1
+                            summary["deletedBytes"] += information["sizeBytes"]
+                            if progress is not None: progress["deletedFiles"] = summary["deletedFiles"]
+                        try:
+                            if filesystem.isdir(filesystemRoot):
+                                folders = [filesystem._strip_protocol(path) for path, information in filesystem.find(filesystemRoot, withdirs=True, detail=True).items() if information.get("type") == "directory"]
+                                for path in sorted(set(folders) | {filesystem._strip_protocol(filesystemRoot)}, key=lambda value: -value.count("/")):
+                                    if not filesystem.ls(path, detail=False):
+                                        filesystem.rmdir(path)
+                                        summary["removedFolders"] += 1
+                            if not filesystem.isdir(filesystemRoot): emptiedRoots.append(candidate)
+                            else: summary["failures"].append(f"{root}: kept registered because files remain there; a later cleanUp() retires it.")
+                        except Exception as error:
+                            summary["failures"].append(f"{root}/: {type(error).__name__}: {error}")
+
+        # Last: delete the catalog entries of roots whose folder is gone. The
+        # foreign keys refuse a root that something still references.
+        for candidate in emptiedRoots:
+            try:
+                with postgres.connect(sslRootCert=sslRootCert) as connection:
+                    with connection.transaction():
+                        connection.execute(sql.SQL("DELETE FROM {} WHERE backend_id = ANY(%s::bigint[])").format(table("storage_backends")), (candidate["backendIDs"],))
+                summary["retiredRoots"].append(candidate["root"])
+            except Exception as error:
+                summary["failures"].append(f"{candidate['root']}: folder removed, but its catalog entry was kept ({type(error).__name__}: {error}).")
+
+        return summary
+
+    # ++++++++++++++++++++++++ _retireStorageRoots +++++++++++++++++++++++++++
+    # Direct callers in this module: _executeStorageCleanup.
+    @staticmethod
+    def _retireStorageRoots(connection, cursor, postgres, plan, catalog, classified, *, owners, finalCopies, summary, storageOptionsByBackend=None):
+        """Empty planned storage roots inside cleanup's locked catalog transaction.
+
+        Rechecks each planned root against the fresh catalog. For each root,
+        in its own savepoint: copies its record files to main storage (exclusive
+        create, verified), registers them there, and deletes the root's
+        location rows. The backend row stays until the file step has emptied
+        the folder, so an interrupted cleanup leaves an empty registered root
+        that the next run retires. A failure rolls back that root only and is
+        reported; copies it made are unregistered and a later cleanup deletes
+        them. Returns the candidates whose catalog step succeeded.
+        """
+        import posixpath
+
+        table = lambda name: sql.Identifier(postgres.databaseSchema, name)
+        roots = {}
+        for backendID, name, kind, root, active in catalog["backends"]:
+            entry = roots.setdefault(root, {"root": root, "backendIDs": [], "active": False})
+            entry["backendIDs"].append(backendID)
+            entry["active"] = entry["active"] or active
+
+        planned = {candidate["root"] for candidate in plan["retire"]}
+        candidates = [
+            candidate for candidate in pglDatabase._retirableRoots(
+                roots=list(roots.values()), copies=classified["copies"], matrices=classified["matrices"], reservedBackends=catalog["reservedBackends"],
+                owners=owners, deletingCopies={(record["backendID"], record["objectKey"]) for record in finalCopies}, mainRoot=plan["mainRoot"],
+            )
+            if candidate["root"] in planned
+        ]
+        summary["skipped"] += len(planned) - len(candidates)
+
+        retired = []
+        mainBackendID = None
+        with pglDatabaseAccess(postgres, storageOptionsByBackend) as access:
+            for candidate in candidates:
+                try:
+                    with connection.transaction():
+                        if candidate["relocate"]:
+                            if mainBackendID is None: mainBackendID = pglDatabase._getConfiguredStorageBackend(connection, postgres)
+                            destinationFilesystem, destinationRoot = access.resolve(mainBackendID, plan["mainRoot"])
+                            registeredMain = {record["objectKey"]: record["fileID"] for record in classified["copies"] if record["backendID"] == mainBackendID}
+
+                        for record in candidate["relocate"]:
+                            objectKey = record["objectKey"]
+                            expected = {"sha256": record["sha256"], "size_bytes": record["sizeBytes"]}
+                            if objectKey in registeredMain:
+                                if registeredMain[objectKey] != record["fileID"]: raise ValueError(f"main storage already registers different content at {objectKey}")
+                                continue
+                            if destinationFilesystem.exists(posixpath.join(destinationRoot, objectKey)):
+                                # Same key already present (e.g. an earlier interrupted move): verify, then register.
+                                pglDatabase.verifyAndRegisterStorageLocation(connection, postgres, record["fileID"], mainBackendID, objectKey, accessContext=access)
+                            else:
+                                sourceFilesystem, sourceRoot = access.resolve(record["backendID"], candidate["root"])
+                                pglStorage.copyVerifiedFile(sourceFilesystem, posixpath.join(sourceRoot, objectKey), destinationFilesystem, destinationRoot, expected, objectKey=objectKey)
+                                pglDatabase.verifyAndRegisterStorageLocation(connection, postgres, record["fileID"], mainBackendID, objectKey, accessContext=access, storedIdentity=expected)
+
+                        cursor.execute(sql.SQL("DELETE FROM {} WHERE backend_id = ANY(%s::bigint[])").format(table("storage_locations")), (candidate["backendIDs"],))
+                except Exception as error:
+                    summary["failures"].append(f"{candidate['root']}: not retired ({type(error).__name__}: {error})")
+                    continue
+                retired.append(candidate)
+                summary["relocatedFiles"] += len(candidate["relocate"])
+        return retired
+
     # ++++++++++++++++++++++++++++ _measureStorage ++++++++++++++++++++++++++++
-    # Direct callers in this module: printStorage. Garbage cleaning builds on it.
+    # Direct callers in this module: printStorage, cleanUp.
     @staticmethod
     def _measureStorage(postgres, *, sslRootCert=None, storageOptionsByBackend=None):
         """Classify every stored file by the catalog record that holds it.
@@ -4895,125 +5488,45 @@ class pglDatabase:
         then lists each active storage root once (roots shared by several
         backends are listed once). Payloads are never opened.
 
-        Attribution:
-            A registered copy belongs to the checkpoint named by its object
-            key (session######), provided that checkpoint links the file.
-            A matrix bundle belongs to the first checkpoint that links it;
-            matrices linked only by datasets are dataset-owned.
-
-        States: active (complete, not deleted), deleted, incomplete.
-        A deleted/incomplete copy is still needed when an active checkpoint
-        links its content and no active checkpoint holds its own copy;
-        one such copy per file is kept. A matrix is needed while any active
-        checkpoint or dataset links it.
+        Classification rules are in _classifyStorage(). Orphans belonging to
+        an export or publication still in progress are marked protected.
 
         Returns a JSON-serializable dictionary, or None when the database is
         unavailable:
-            snapshotTime, roots, checkpoints{sessionID: ...}, matrices,
-            totals, orphans, missing, sizeMismatches, unattributed, folderNotes
+            snapshotTime, removalSupported, roots, checkpoints{sessionID: ...},
+            copies, matrices, totals, orphans, missing, sizeMismatches,
+            unattributed, folderNotes
         """
-        import posixpath
-        import re
-        from datetime import datetime, timezone
+        from datetime import timezone
         from psycopg.rows import tuple_row
-
-        schema = postgres.databaseSchema
-        table = lambda name: sql.Identifier(schema, name)
 
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None: return None
-
             with connection.transaction():
                 connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 with connection.cursor(row_factory=tuple_row) as cursor:
-                    def rows(statement, *names):
-                        cursor.execute(sql.SQL(statement).format(*(table(name) for name in names)))
-                        return cursor.fetchall()
+                    catalog = pglDatabase._readStorageCatalog(cursor, postgres)
 
-                    snapshotTime = rows("SELECT transaction_timestamp()")[0][0]
-
-                    backends = rows("SELECT backend_id, name, kind, url_prefix, is_active FROM {} ORDER BY backend_id", "storage_backends")
-                    sessions = rows("SELECT session_id, status, deleted_at FROM {}", "session")
-                    links = rows("SELECT session_id, file_id FROM {}", "session_files")
-                    copies = rows("SELECT location.backend_id, location.object_key, location.file_id, content.size_bytes FROM {} AS location JOIN {} AS content ON content.file_id = location.file_id ORDER BY location.backend_id, location.object_key", "storage_locations", "files")
-                    matrixRows = rows("SELECT matrix_revision_id::text, backend_id, object_key FROM {} ORDER BY created_at, matrix_revision_id", "matrix_revisions")
-                    sessionMatrices = rows("SELECT session_id, matrix_revision_id::text FROM {}", "session_products")
-                    datasetMatrices = rows("SELECT product.dataset_id, dataset.deleted_at, product.matrix_revision_id::text FROM {} AS product JOIN {} AS dataset ON dataset.dataset_id = product.dataset_id", "dataset_products", "dataset")
-
+        snapshotTime = catalog["snapshotTime"]
         if snapshotTime.tzinfo is None: snapshotTime = snapshotTime.replace(tzinfo=timezone.utc)
-
-        # +++++++++++++++++++++++ checkpoint states +++++++++++++++++++++++++
-        state = {sessionID: "deleted" if deletedAt is not None else ("active" if status == "complete" else "incomplete") for sessionID, status, deletedAt in sessions}
-        checkpoints = {
-            sessionID: {"state": state[sessionID], "deletedAt": deletedAt.isoformat() if deletedAt is not None else None, "fileCount": 0, "fileBytes": 0, "matrixCount": 0, "matrixBytes": 0, "reclaimableBytes": 0}
-            for sessionID, status, deletedAt in sessions
-        }
-        linked = set(links)
-        activeFiles = {fileID for sessionID, fileID in links if state.get(sessionID) == "active"}
-
-        # ++++++++++++++++++++++++ registered copies ++++++++++++++++++++++++
-        ownerPattern = re.compile(r"(?:^|/)session(\d{6})(?:/|$)")
-        copyRecords = []
-        for backendID, objectKey, fileID, sizeBytes in copies:
-            match = ownerPattern.search(objectKey)
-            owner = int(match.group(1)) if match else None
-            if owner is not None and (owner, fileID) not in linked: owner = None
-            copyRecords.append({"backendID": backendID, "objectKey": objectKey, "fileID": fileID, "sizeBytes": sizeBytes, "owner": owner})
-
-        activeCopyFiles = {record["fileID"] for record in copyRecords if record["owner"] is not None and state[record["owner"]] == "active"}
-        keptFiles = set()
-        unattributed = []
-        for record in copyRecords:
-            owner = record["owner"]
-            ownerState = state[owner] if owner is not None else None
-            if ownerState == "active":
-                record["needed"] = True
-            else:
-                # Keep one copy of content an active checkpoint still links.
-                record["needed"] = record["fileID"] in activeFiles and record["fileID"] not in activeCopyFiles and record["fileID"] not in keptFiles
-                if record["needed"]: keptFiles.add(record["fileID"])
-
-            if owner is None:
-                unattributed.append({key: record[key] for key in ("backendID", "objectKey", "sizeBytes", "needed")})
-                continue
-
-            checkpoint = checkpoints[owner]
-            checkpoint["fileCount"] += 1
-            checkpoint["fileBytes"] += record["sizeBytes"]
-            if not record["needed"]: checkpoint["reclaimableBytes"] += record["sizeBytes"]
-
-        # +++++++++++++++++++++++++++ matrices ++++++++++++++++++++++++++++++
-        matrixSessions, matrixDatasets = {}, {}
-        for sessionID, revisionID in sessionMatrices: matrixSessions.setdefault(revisionID, set()).add(sessionID)
-        for datasetID, deletedAt, revisionID in datasetMatrices: matrixDatasets.setdefault(revisionID, {})[datasetID] = deletedAt is None
-
-        matrixRecords = {}
-        for revisionID, backendID, objectKey in matrixRows:
-            linkers = matrixSessions.get(revisionID, set())
-            datasets = matrixDatasets.get(revisionID, {})
-            needed = any(state.get(sessionID) == "active" for sessionID in linkers) or any(datasets.values())
-            owner = min(linkers) if linkers else None
-            matrixRecords[revisionID] = {"backendID": backendID, "objectKey": objectKey, "owner": owner, "datasetIDs": sorted(datasets), "needed": needed, "fileCount": 0, "sizeBytes": None}
+        classified = pglDatabase._classifyStorage(catalog)
+        state, checkpoints = classified["state"], classified["checkpoints"]
+        copyRecords, matrixRecords, unattributed = classified["copies"], classified["matrices"], classified["unattributed"]
+        ownerPattern = pglDatabase._storageOwnerPattern()
 
         # ++++++++++++++++++++++++++ storage roots ++++++++++++++++++++++++++
         # Shared roots are listed once; registered keys from every backend
         # with that root are matched against the same listing.
         roots = {}
-        for backendID, name, kind, root, active in backends:
+        for backendID, name, kind, root, active in catalog["backends"]:
             entry = roots.setdefault(root, {"root": root, "kind": kind, "backendIDs": [], "active": False, "scanned": False, "error": None, "fileCount": 0, "sizeBytes": 0})
             entry["backendIDs"].append(backendID)
             entry["active"] = entry["active"] or active
-        rootByBackend = {backendID: root for backendID, name, kind, root, active in backends}
+        rootByBackend = {backendID: root for backendID, name, kind, root, active in catalog["backends"]}
 
         copiesByRoot, matricesByRoot = {}, {}
         for record in copyRecords: copiesByRoot.setdefault(rootByBackend[record["backendID"]], {})[record["objectKey"]] = record
         for revisionID, record in matrixRecords.items(): matricesByRoot.setdefault(rootByBackend[record["backendID"]], {})[record["objectKey"].rstrip("/")] = revisionID
-
-        def modifiedTime(information):
-            value = information.get("mtime", information.get("modified"))
-            if isinstance(value, (int, float)): return datetime.fromtimestamp(value, timezone.utc)
-            if isinstance(value, datetime): return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-            return None
 
         def folderOf(objectKey):
             parts = objectKey.split("/")
@@ -5032,8 +5545,7 @@ class pglDatabase:
                     continue
                 try:
                     filesystem, filesystemRoot = access.resolve(entry["backendIDs"][0], root)
-                    if not filesystem.isdir(filesystemRoot): raise FileNotFoundError(f"root directory not found: {filesystemRoot}")
-                    listing = filesystem.find(filesystemRoot, detail=True)
+                    listing = pglDatabase._listStorageRoot(filesystem, filesystemRoot)
                 except Exception as error:
                     entry["error"] = f"{type(error).__name__}: {error}"
                     continue
@@ -5041,11 +5553,9 @@ class pglDatabase:
                 entry["scanned"] = True
                 rootCopies = copiesByRoot.get(root, {})
                 rootMatrices = matricesByRoot.get(root, {})
-                base = filesystem._strip_protocol(filesystemRoot).rstrip("/")
-                for path, information in listing.items():
-                    if information.get("type", "file") != "file": continue
-                    objectKey = posixpath.relpath(filesystem._strip_protocol(path), base)
-                    size = information.get("size") or 0
+                protectedPrefixes = pglDatabase._protectedStoragePrefixes(listing, catalog["liveAttemptPrefixes"])
+                for objectKey, information in listing.items():
+                    size = information["sizeBytes"]
                     entry["fileCount"] += 1
                     entry["sizeBytes"] += size
 
@@ -5056,8 +5566,7 @@ class pglDatabase:
                         continue
 
                     # Files inside a registered matrix bundle directory.
-                    parts = objectKey.split("/")
-                    revisionID = next((rootMatrices[prefix] for prefix in ("/".join(parts[:depth]) for depth in range(1, len(parts))) if prefix in rootMatrices), None)
+                    revisionID = pglDatabase._matrixForKey(objectKey, rootMatrices)
                     if revisionID is not None:
                         matrix = matrixRecords[revisionID]
                         matrix["sizeBytes"] = (matrix["sizeBytes"] or 0) + size
@@ -5065,8 +5574,13 @@ class pglDatabase:
                         seenMatrices.add(revisionID)
                         continue
 
-                    modified = modifiedTime(information)
-                    orphans.append({"root": root, "objectKey": objectKey, "folder": folderOf(objectKey), "sizeBytes": size, "recent": modified is not None and modified >= snapshotTime})
+                    modified = information["modifiedAt"]
+                    orphans.append({
+                        "root": root, "objectKey": objectKey, "folder": folderOf(objectKey), "sizeBytes": size,
+                        "modifiedAt": modified.isoformat() if modified is not None else None,
+                        "recent": modified is not None and modified >= snapshotTime,
+                        "protected": pglDatabase._protectionFor(objectKey, protectedPrefixes),
+                    })
 
         scannedRoots = {root for root, entry in roots.items() if entry["scanned"]}
         for record in copyRecords:
@@ -5075,7 +5589,8 @@ class pglDatabase:
         for revisionID, record in matrixRecords.items():
             if rootByBackend[record["backendID"]] in scannedRoots and revisionID not in seenMatrices:
                 record["sizeBytes"] = 0
-                missing.append({"backendID": record["backendID"], "objectKey": record["objectKey"], "sizeBytes": None, "kind": "matrix"})
+                # Payloads of removed checkpoints' matrices are expected to be gone.
+                if record["state"] != "removed": missing.append({"backendID": record["backendID"], "objectKey": record["objectKey"], "sizeBytes": None, "kind": "matrix"})
 
         # Attribute matrix storage to the checkpoint that first published it.
         for revisionID, record in matrixRecords.items():
@@ -5091,7 +5606,7 @@ class pglDatabase:
             return None if any(value is None for value in values) else sum(values)
 
         totals = {}
-        for name in ("active", "deleted", "incomplete"):
+        for name in ("active", "deleted", "incomplete", "removed"):
             members = [record for record in checkpoints.values() if record["state"] == name]
             fileBytes = sum(record["fileBytes"] for record in members)
             matrixBytes = known(record["matrixBytes"] for record in members)
@@ -5116,18 +5631,255 @@ class pglDatabase:
             folder = orphan["folder"]
             if folder in folderNotes: continue
             match = ownerPattern.search(folder)
-            if match is None:
+            if orphan["protected"]:
+                folderNotes[folder] = orphan["protected"]
+            elif match is None:
                 folderNotes[folder] = {"staging": "staging area"}.get(folder, "unregistered matrix bundle" if folder.startswith("matrices/") else "")
             else:
                 sessionID = int(match.group(1))
                 folderNotes[folder] = f"checkpoint {sessionID} is {state[sessionID]}" if sessionID in state else f"checkpoint {sessionID} was never recorded (failed save)"
 
-        matrixReport = {revisionID: {key: value for key, value in record.items()} for revisionID, record in matrixRecords.items()}
         return {
-            "snapshotTime": snapshotTime.isoformat(), "roots": list(roots.values()), "checkpoints": checkpoints,
-            "matrices": matrixReport, "totals": totals, "orphans": orphans, "missing": missing,
+            "snapshotTime": snapshotTime.isoformat(), "removalSupported": catalog["removalSupported"], "reservedBackends": catalog["reservedBackends"], "roots": list(roots.values()),
+            "checkpoints": checkpoints, "copies": copyRecords, "matrices": matrixRecords, "totals": totals, "orphans": orphans, "missing": missing,
             "sizeMismatches": sizeMismatches, "unattributed": unattributed, "folderNotes": folderNotes,
         }
+
+    # ++++++++++++++++++++++++++ _readStorageCatalog ++++++++++++++++++++++++++
+    # Direct callers in this module: _measureStorage, _executeStorageCleanup.
+    @staticmethod
+    def _readStorageCatalog(cursor, postgres):
+        """Read the catalog rows storage accounting needs, in the caller's transaction.
+
+        Works before migration 0018 (removed_at and deleted_by read as NULL
+        and removalSupported is False). Live publication attempts are read only
+        when that table is installed.
+        """
+        schema = postgres.databaseSchema
+        table = lambda name: sql.Identifier(schema, name)
+
+        def rows(statement, *names, parameters=()):
+            cursor.execute(sql.SQL(statement).format(*(table(name) for name in names)), parameters)
+            return cursor.fetchall()
+
+        cursor.execute("SELECT transaction_timestamp()")
+        snapshotTime = cursor.fetchone()[0]
+        cursor.execute("SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = %s AND table_name = 'session' AND column_name = 'removed_at')", (schema,))
+        removalSupported = cursor.fetchone()[0]
+        removedColumn = "checkpoint.removed_at" if removalSupported else "NULL::timestamptz"
+        deleterSelect = "(SELECT username FROM {} WHERE user_id = checkpoint.deleted_by)" if removalSupported else "NULL::text"
+        deleterTables = ("users", "session") if removalSupported else ("session",)
+
+        catalog = {
+            "snapshotTime": snapshotTime, "removalSupported": removalSupported,
+            "backends": rows("SELECT backend_id, name, kind, url_prefix, is_active FROM {} ORDER BY backend_id", "storage_backends"),
+            "sessions": rows(f"SELECT checkpoint.session_id, checkpoint.parent_session_id, checkpoint.status, checkpoint.deleted_at, {removedColumn} FROM {{}} AS checkpoint", "session"),
+            "deleters": dict(rows(f"SELECT checkpoint.session_id, {deleterSelect} FROM {{}} AS checkpoint WHERE checkpoint.deleted_at IS NOT NULL", *deleterTables)),
+            "links": rows("SELECT session_id, file_id, name, role FROM {}", "session_files"),
+            "copies": rows("SELECT location.backend_id, location.object_key, location.file_id, content.size_bytes, content.sha256 FROM {} AS location JOIN {} AS content ON content.file_id = location.file_id ORDER BY location.backend_id, location.object_key", "storage_locations", "files"),
+            "matrices": rows("SELECT matrix_revision_id::text, backend_id, object_key FROM {} ORDER BY created_at, matrix_revision_id", "matrix_revisions"),
+            "sessionMatrices": rows("SELECT session_id, matrix_revision_id::text FROM {}", "session_products"),
+            "datasetMatrices": rows("SELECT dataset_id, matrix_revision_id::text FROM {}", "dataset_products"),
+            "datasetMembers": rows("SELECT DISTINCT session_id FROM {}", "dataset_members"),
+            "liveAttemptPrefixes": [], "reservedBackends": [],
+        }
+
+        # Durable publication attempts still running own their object prefix.
+        cursor.execute("SELECT to_regclass(%s)", (f"{schema}.publication_attempts",))
+        if cursor.fetchone()[0] is not None:
+            catalog["liveAttemptPrefixes"] = [prefix for (prefix,) in rows("SELECT object_prefix FROM {} WHERE state IN ('reserved', 'transferring', 'interrupted', 'cleanup_pending')", "publication_attempts")]
+            # Reservations reference their backend, so such a root cannot be retired.
+            catalog["reservedBackends"] = sorted({backendID for (backendID,) in rows("SELECT DISTINCT backend_id FROM {}", "publication_reservations")})
+        return catalog
+
+    # +++++++++++++++++++++++++++ _classifyStorage ++++++++++++++++++++++++++++
+    # Direct callers in this module: _measureStorage, _executeStorageCleanup.
+    @staticmethod
+    def _classifyStorage(catalog):
+        """Attribute registered copies and matrices to checkpoints; decide what is still needed.
+
+        States: active (complete, not deleted), incomplete, deleted, removed.
+
+        Held checkpoints: deleted checkpoints that are dataset members or
+        ancestors of a member (any dataset, deleted or not). Active and held
+        checkpoints are protected.
+
+        A copy belongs to the checkpoint named by its object key (session######)
+        when that checkpoint links the file. A copy is needed when its owner
+        is protected, or when a protected checkpoint links its content and no
+        protected checkpoint holds its own copy (one such copy per file).
+
+        Record files of deleted and removed checkpoints (manifest.json,
+        history.json, runs/*/experimentSettings.json) are always needed
+        (keptAsRecord), so a removed checkpoint still documents what it held
+        and how it was made.
+
+        A matrix belongs to the first checkpoint linking it, and is needed
+        while a protected checkpoint or any dataset links it. Its state is
+        removed when every linking checkpoint is removed.
+
+        Pure: no I/O. Returns state, checkpoints, copies, matrices, unattributed.
+        """
+        import re
+
+        ownerPattern = pglDatabase._storageOwnerPattern()
+        parents = {sessionID: parentID for sessionID, parentID, status, deletedAt, removedAt in catalog["sessions"]}
+        state = {
+            sessionID: "removed" if removedAt is not None else "deleted" if deletedAt is not None else "active" if status == "complete" else "incomplete"
+            for sessionID, parentID, status, deletedAt, removedAt in catalog["sessions"]
+        }
+
+        # Dataset members and their ancestors.
+        held = set()
+        for (memberID,) in catalog["datasetMembers"]:
+            current = memberID
+            while current is not None and current not in held:
+                held.add(current)
+                current = parents.get(current)
+        protected = {sessionID for sessionID, value in state.items() if value == "active" or (value == "deleted" and sessionID in held)}
+
+        checkpoints = {
+            sessionID: {
+                "state": state[sessionID], "deletedAt": deletedAt.isoformat() if deletedAt is not None else None,
+                "removedAt": removedAt.isoformat() if removedAt is not None else None, "heldByDataset": state[sessionID] == "deleted" and sessionID in held,
+                "deletedBy": catalog["deleters"].get(sessionID),
+                "fileCount": 0, "fileBytes": 0, "matrixCount": 0, "matrixBytes": 0, "reclaimableBytes": 0,
+            }
+            for sessionID, parentID, status, deletedAt, removedAt in catalog["sessions"]
+        }
+        linked = {(sessionID, fileID) for sessionID, fileID, name, role in catalog["links"]}
+        protectedFiles = {fileID for sessionID, fileID, name, role in catalog["links"] if sessionID in protected}
+        settingsPattern = re.compile(r"runs/[0-9]+/experimentSettings[.]json")
+        recordFiles = {(sessionID, fileID) for sessionID, fileID, name, role in catalog["links"] if role in ("manifest", "history") or settingsPattern.fullmatch(name)}
+
+        # ++++++++++++++++++++++++ registered copies ++++++++++++++++++++++++
+        copies = []
+        for backendID, objectKey, fileID, sizeBytes, sha256 in catalog["copies"]:
+            match = ownerPattern.search(objectKey)
+            owner = int(match.group(1)) if match else None
+            if owner is not None and (owner, fileID) not in linked: owner = None
+            copies.append({"backendID": backendID, "objectKey": objectKey, "fileID": fileID, "sizeBytes": sizeBytes, "sha256": sha256, "owner": owner})
+
+        protectedCopyFiles = {record["fileID"] for record in copies if record["owner"] in protected}
+        keptFiles = set()
+        unattributed = []
+        for record in copies:
+            record["keptAsRecord"] = state.get(record["owner"]) in ("deleted", "removed") and (record["owner"], record["fileID"]) in recordFiles
+            if record["owner"] in protected or record["keptAsRecord"]:
+                record["needed"] = True
+            else:
+                # Keep one copy of content a protected checkpoint still links.
+                record["needed"] = record["fileID"] in protectedFiles and record["fileID"] not in protectedCopyFiles and record["fileID"] not in keptFiles
+                if record["needed"]: keptFiles.add(record["fileID"])
+
+            if record["owner"] is None:
+                unattributed.append({key: record[key] for key in ("backendID", "objectKey", "sizeBytes", "needed")})
+                continue
+
+            checkpoint = checkpoints[record["owner"]]
+            checkpoint["fileCount"] += 1
+            checkpoint["fileBytes"] += record["sizeBytes"]
+            if not record["needed"]: checkpoint["reclaimableBytes"] += record["sizeBytes"]
+
+        # +++++++++++++++++++++++++++ matrices ++++++++++++++++++++++++++++++
+        matrixSessions, matrixDatasets = {}, {}
+        for sessionID, revisionID in catalog["sessionMatrices"]: matrixSessions.setdefault(revisionID, set()).add(sessionID)
+        for datasetID, revisionID in catalog["datasetMatrices"]: matrixDatasets.setdefault(revisionID, set()).add(datasetID)
+
+        matrices = {}
+        for revisionID, backendID, objectKey in catalog["matrices"]:
+            linkers = matrixSessions.get(revisionID, set())
+            datasets = matrixDatasets.get(revisionID, set())
+            removed = bool(linkers) and not datasets and all(state.get(sessionID) == "removed" for sessionID in linkers)
+            matrices[revisionID] = {
+                "backendID": backendID, "objectKey": objectKey, "owner": min(linkers) if linkers else None,
+                "sessionIDs": sorted(linkers), "datasetIDs": sorted(datasets), "state": "removed" if removed else "registered",
+                "needed": bool(linkers & protected) or bool(datasets), "fileCount": 0, "sizeBytes": None,
+            }
+
+        return {"state": state, "checkpoints": checkpoints, "copies": copies, "matrices": matrices, "unattributed": unattributed}
+
+    # ++++++++++++++++++++++++++ _listStorageRoot +++++++++++++++++++++++++++++
+    @staticmethod
+    def _listStorageRoot(filesystem, filesystemRoot):
+        """List every file under a storage root: {objectKey: {sizeBytes, modifiedAt}}. Metadata only."""
+        import posixpath
+        from datetime import datetime, timezone
+
+        if not filesystem.isdir(filesystemRoot): raise FileNotFoundError(f"root directory not found: {filesystemRoot}")
+        base = filesystem._strip_protocol(filesystemRoot).rstrip("/")
+        files = {}
+        for path, information in filesystem.find(filesystemRoot, detail=True).items():
+            if information.get("type", "file") != "file": continue
+            value = information.get("mtime", information.get("modified"))
+            if isinstance(value, (int, float)): modified = datetime.fromtimestamp(value, timezone.utc)
+            elif isinstance(value, datetime): modified = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+            else: modified = None
+            files[posixpath.relpath(filesystem._strip_protocol(path), base)] = {"sizeBytes": information.get("size") or 0, "modifiedAt": modified}
+        return files
+
+    # +++++++++++++++++++++++++++ _retirableRoots ++++++++++++++++++++++++++++++
+    # Direct callers in this module: _planStorageCleanup, _executeStorageCleanup.
+    @staticmethod
+    def _retirableRoots(*, roots, copies, matrices, reservedBackends, owners, deletingCopies, mainRoot, keptOrphanRoots=()):
+        """Storage roots (other than the main one) that hold nothing once cleanup finishes.
+
+        A root qualifies when, after this cleanup's deletions, its only
+        registered files are record files of removed (or now-removed)
+        checkpoints, it has no matrix revisions or publication reservations,
+        and cleanup keeps no orphaned files there. Its record files are listed
+        under relocate (moved to main storage before the root is retired).
+        A root that could not be listed (inactive or missing) qualifies only
+        when nothing is registered there.
+        Pure; no I/O.
+        """
+        reserved = set(reservedBackends)
+        retirable = []
+        for root in roots:
+            if root["root"] == mainRoot or root["root"] in keptOrphanRoots: continue
+            backendIDs = set(root["backendIDs"])
+            if backendIDs & reserved or any(record["backendID"] in backendIDs for record in matrices.values()): continue
+            remaining = [record for record in copies if record["backendID"] in backendIDs and (record["backendID"], record["objectKey"]) not in deletingCopies]
+            if any(not (record["keptAsRecord"] and record["owner"] in owners) for record in remaining): continue
+            if not root.get("scanned", True) and remaining: continue
+            retirable.append({
+                "root": root["root"], "backendIDs": sorted(backendIDs),
+                "relocate": [{key: record[key] for key in ("backendID", "objectKey", "fileID", "sizeBytes", "sha256", "owner")} for record in remaining],
+            })
+        return retirable
+
+    # +++++++++++++++++++++++ storage key helpers +++++++++++++++++++++++++++++
+    @staticmethod
+    def _storageOwnerPattern():
+        """Object-key pattern naming the owning checkpoint (session######)."""
+        import re
+        return re.compile(r"(?:^|/)session(\d{6})(?:/|$)")
+
+    @staticmethod
+    def _matrixForKey(objectKey, matrixKeys):
+        """Return the revision whose bundle directory contains objectKey, if any."""
+        parts = objectKey.split("/")
+        return next((matrixKeys[prefix] for prefix in ("/".join(parts[:depth]) for depth in range(1, len(parts))) if prefix in matrixKeys), None)
+
+    @staticmethod
+    def _protectedStoragePrefixes(listing, liveAttemptPrefixes):
+        """Prefixes owned by work in progress: resumable exports (<prefix>.pending.json) and live publication attempts."""
+        prefixes = {key[:-len(".pending.json")]: "export in progress" for key in listing if "/" not in key and key.endswith(".pending.json")}
+        prefixes.update({prefix.rstrip("/"): "publication in progress" for prefix in liveAttemptPrefixes})
+        return prefixes
+
+    @staticmethod
+    def _removedOwner(objectKey, state):
+        """True when objectKey lies in the folder of a removed checkpoint (state: {sessionID: state})."""
+        match = pglDatabase._storageOwnerPattern().search(objectKey)
+        return match is not None and state.get(int(match.group(1))) == "removed"
+
+    @staticmethod
+    def _protectionFor(objectKey, prefixes):
+        """Return why objectKey must be kept (export/publication in progress), or None."""
+        for prefix, reason in prefixes.items():
+            if objectKey == prefix + ".pending.json" or objectKey.startswith(prefix + "/"): return reason
+        return None
 
     # ++++++++++++++++++++++++++++++ _printHeader ++++++++++++++++++++++++++++++
     # Direct callers in this module: status, printStorage.
@@ -7742,7 +8494,7 @@ class pglDatabase:
 
         sessions = sql.Identifier(postgres.databaseSchema, "session")
 
-        statement = sql.SQL("SELECT origin, status, contract_version, manifest_hash FROM {} WHERE session_id = %s AND (%s OR deleted_at IS NULL)").format(sessions)
+        statement = sql.SQL("SELECT origin, status, contract_version, manifest_hash FROM {} WHERE session_id = %s AND (%s OR deleted_at IS NULL) AND removed_at IS NULL").format(sessions)
         checkpoint = connection.execute(statement, (sessionID, includeDeleted)).fetchone()
 
         if checkpoint is None: raise ValueError(f"Unknown or deleted checkpoint: {sessionID}")
@@ -8264,7 +9016,7 @@ class pglDatabase:
         locationsTable = sql.Identifier(postgres.databaseSchema, "storage_locations")
         backendsTable = sql.Identifier(postgres.databaseSchema, "storage_backends")
 
-        statement = sql.SQL("SELECT status, origin, contract_version, manifest_hash FROM {} WHERE session_id = %s AND (%s OR deleted_at IS NULL)").format(sessionsTable)
+        statement = sql.SQL("SELECT status, origin, contract_version, manifest_hash FROM {} WHERE session_id = %s AND (%s OR deleted_at IS NULL) AND removed_at IS NULL").format(sessionsTable)
         checkpoint = connection.execute(statement, (sessionID, includeDeleted)).fetchone()
 
         if checkpoint is None:
@@ -14849,6 +15601,15 @@ class pglDatabase:
 
                 approvedSessionIDs = [record["session_id"] for record in candidates]
 
+            # Deletion records who deleted (deleted_by); undeletion clears it.
+            username = None
+            if deleted:
+                resolvedSettings = cls.getSettings(settings=settings, settingsName=settingsName)
+                username = getattr(resolvedSettings, "username", None)
+                if not isinstance(username, str) or not username.strip() or "\x00" in username:
+                    pglMessages.warning("Cannot delete session: set a valid username in PGL settings. It is recorded as deleted_by.", level=1)
+                    return None
+
             # A fresh transaction performs the authoritative checks.
             with postgres.connect(sslRootCert=sslRootCert) as connection:
                 if connection is None:
@@ -14856,7 +15617,8 @@ class pglDatabase:
 
                 with connection.transaction():
                     connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                    changed = cls._setSessionDeleted(connection, postgres, sessionID, deleted=deleted, approvedSessionIDs=approvedSessionIDs)
+                    deletedBy = cls.getOrCreateUser(connection, postgres, username) if deleted else None
+                    changed = cls._setSessionDeleted(connection, postgres, sessionID, deleted=deleted, approvedSessionIDs=approvedSessionIDs, deletedBy=deletedBy)
 
         except cls._UnknownLifecycleSession as error:
             pglMessages.warning(str(error), level=0)
@@ -14979,7 +15741,7 @@ class pglDatabase:
     # +++++++++++++++++++++++++++ _setSessionDeleted ++++++++++++++++++++++++++
     # Direct callers in this module: _changeSessionDeletionState.
     @classmethod
-    def _setSessionDeleted(cls, connection, postgres, sessionID, *, deleted, approvedSessionIDs=None):
+    def _setSessionDeleted(cls, connection, postgres, sessionID, *, deleted, approvedSessionIDs=None, deletedBy=None):
         """Atomically delete a group or restore an existing deletion group.
 
         Internal lifecycle operation; no confirmation prompt or payload I/O.
@@ -14989,6 +15751,8 @@ class pglDatabase:
             Otherwise, must exactly match all sessions to be newly deleted.
             The public wrapper supplies this only after user confirmation.
             Not permitted for restoration.
+
+        deletedBy: user ID recorded as deleted_by on newly deleted sessions.
 
         Returns True for a change, False for an unchanged state.
         Unknown sessions and blocked operations raise dedicated ValueError
@@ -15126,7 +15890,7 @@ class pglDatabase:
                     """).format(members)
                     cursor.execute(statement, (groupID, affectedIDs))
 
-                    cls._applySessionDeletionMarkers(connection, postgres, affectedIDs, marker)
+                    cls._applySessionDeletionMarkers(connection, postgres, affectedIDs, marker, deletedBy=deletedBy)
                     return True
 
                 # Restoration: resolve outstanding membership first.
@@ -15212,6 +15976,12 @@ class pglDatabase:
                     details = ", ".join(f"session {childID} requires parent {parentID}" for childID, parentID in blockedParents)
                     raise cls._SessionLifecycleBlocked(f"Cannot restore session {sessionID}: {details}. Restore the required parent or its top-level deletion group first. Nothing was changed.")
 
+                # Removed checkpoints have no payloads left to restore.
+                cursor.execute(sql.SQL("SELECT session_id FROM {} WHERE session_id = ANY(%s::bigint[]) AND removed_at IS NOT NULL ORDER BY session_id").format(sessions), (affectedIDs,))
+                removedIDs = [row[0] for row in cursor.fetchall()]
+                if removedIDs:
+                    raise cls._SessionLifecycleBlocked(f"Cannot restore session {sessionID}: session(s) {', '.join(map(str, removedIDs))} in this group were permanently removed by cleanUp(). Their data no longer exists. Nothing was changed.")
+
                 cls._applySessionDeletionMarkers(connection, postgres, affectedIDs, None)
 
                 if groupID is not None:
@@ -15226,13 +15996,14 @@ class pglDatabase:
     # ++++++++++++++++++++++ _applySessionDeletionMarkers +++++++++++++++++++++
     # Direct callers in this module: _setSessionDeleted.
     @staticmethod
-    def _applySessionDeletionMarkers(connection, postgres, sessionIDs, marker):
+    def _applySessionDeletionMarkers(connection, postgres, sessionIDs, marker, *, deletedBy=None):
         """Apply coordinated markers to an already-validated session set.
 
         Internal write primitive. Caller must hold all lifecycle locks,
         own the transaction, and perform group/lineage validation first.
 
         marker is a timestamp for deletion or None for restoration.
+        deletedBy is the deleting user's ID (deleted_by); restoration clears it.
         Does not commit, inspect payloads, or manage group records.
         """
         sessions = sql.Identifier(postgres.databaseSchema, "session")
@@ -15244,11 +16015,11 @@ class pglDatabase:
         # link guards see the correct session deletion marker.
         statement = sql.SQL("""
             UPDATE {}
-            SET deleted_at = %s
+            SET deleted_at = %s, deleted_by = %s
             WHERE session_id = ANY(%s::bigint[])
               AND deleted_at IS DISTINCT FROM %s::timestamptz
         """).format(sessions)
-        connection.execute(statement, (marker, sessionIDs, marker))
+        connection.execute(statement, (marker, deletedBy if marker is not None else None, sessionIDs, marker))
 
         statement = sql.SQL("""
             UPDATE {}
@@ -15743,7 +16514,9 @@ class pglDatabase:
                 if checkpointName:
                     label += f" ({pglDatabase._printValue(checkpointName)})"
 
-            if record["deleted_at"] is not None:
+            if record.get("removed_at") is not None:
+                label += " [removed]"
+            elif record["deleted_at"] is not None:
                 label += " [deleted]"
 
             if record["status"] != "complete":
