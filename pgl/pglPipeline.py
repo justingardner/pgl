@@ -2044,46 +2044,103 @@ class pglDerivedProduct:
         Existing explicit-session calls remain supported:
             product.getFile(session, "matrices")
 
-        Checks producer correspondence and attachment identity before
+        Accepts a role, a recorded relative path, or a zero-based index
+        from listArtifacts(). Checks producer correspondence and attachment identity before
         delegating byte verification/retrieval to getDerivedFile().
 
         Never reloads a session, regenerates a payload, or substitutes another
         product automatically. Ordinary failures warn and return None.
         """
+        from numbers import Integral
+
         try:
             # Preserve the previous (session, role) interface while allowing
             # the normal single-argument call to specify only the artifact role.
-            if isinstance(session, str) and role is None:
+            if isinstance(session, (str, Integral)) and role is None:
                 role, session = session, None
-
-            if not isinstance(role, str) or not role.strip():
-                raise ValueError("Supply a nonblank artifact role.")
-
-            session = self._requireOwner(session)
-            self._findProducingAction(session)
-
-            if role not in self._record["artifacts"]:
-                raise ValueError(f"Product {self.name!r} has no artifact role {role!r}.")
-
-            artifact = self._record["artifacts"][role]
-            attachment = session.derivedFiles.get(artifact["attachmentName"])
-            if attachment is None:
-                raise ValueError("The product payload is not attached; it may have been discarded.")
-
-            for field in ("sha256", "size_bytes"):
-                if attachment.get(field) != artifact[field]:
-                    raise ValueError("The attachment identity differs from the recorded product.")
-
-            path = session.getDerivedFile(
-                artifact["attachmentName"],
-                cacheDirectory=cacheDirectory,
-            )
-            if path is None: raise ValueError("The registered product payload is unavailable.")
-            return path
+            return self._getFile(self._artifactRole(role), session, cacheDirectory=cacheDirectory)
 
         except Exception as error:
             pglMessages.warning(f"Product file could not be resolved: {error}")
             return None
+
+    # ================================================================
+    def listArtifacts(self):
+        """Return file roles in zero-based selection order without opening files."""
+        return sorted(self._record["artifacts"])
+
+    # ================================================================
+    def _artifactRole(self, selection):
+        """Resolve a file role, display path, or stable zero-based position."""
+        from numbers import Integral
+
+        roles = self._record["artifacts"]
+        if isinstance(selection, Integral) and not isinstance(selection, bool):
+            if 0 <= selection < len(roles): return self.listArtifacts()[selection]
+        elif isinstance(selection, str):
+            if selection in roles: return selection
+            for artifact in self._record["metadata"].get("supportArtifacts", []):
+                if isinstance(artifact, dict) and artifact.get("relativePath") == selection and artifact.get("role") in roles:
+                    return artifact["role"]
+        raise ValueError(f"Unknown artifact {selection!r} in {self.name!r}. Use listArtifacts() for available roles.")
+
+    # ================================================================
+    def _getFile(self, role, session=None, *, cacheDirectory=None):
+        """Resolve an attachment with its recorded identity or raise one error."""
+        session = self._requireOwner(session)
+        self._findProducingAction(session)
+        artifact = self._record["artifacts"][role]
+        attachment = session.derivedFiles.get(artifact["attachmentName"])
+        if attachment is None:
+            raise ValueError("The product payload is not attached; it may have been discarded.")
+        if any(attachment.get(field) != artifact[field] for field in ("sha256", "size_bytes")):
+            raise ValueError("The attachment identity differs from the recorded product.")
+        path = session.getDerivedFile(artifact["attachmentName"], cacheDirectory=cacheDirectory)
+        if path is None: raise ValueError("The registered product payload is unavailable.")
+        return path
+
+    # ================================================================
+    def listMatrices(self):
+        """Return the recorded roles of MRI matrix outputs without loading them."""
+        return sorted(item["role"] for item in self._record["metadata"].get("matrices", [])
+                      if isinstance(item, dict) and "matrixUUID" in item and "role" in item)
+
+    # ================================================================
+    def getMatrix(self, role):
+        """Return a verified MRI matrix attachment by role or zero-based index."""
+        from numbers import Integral
+
+        try:
+            if isinstance(role, Integral) and not isinstance(role, bool):
+                roles = self.listMatrices()
+                if 0 <= role < len(roles): role = roles[role]
+            return self._getMatrix(role)
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
+            pglMessages.warning(f"Product matrix could not be resolved: {error}")
+            return None
+
+    # ================================================================
+    def _getMatrix(self, role):
+        """Resolve a recorded MRI matrix using its UUID, provenance, and schema."""
+        owner = self._requireOwner()
+        self._findProducingAction(owner)
+        declared = next(
+            (item for item in self._record["metadata"].get("matrices", [])
+             if isinstance(item, dict) and item.get("role") == role and "matrixUUID" in item),
+            None,
+        )
+        mri = getattr(owner, "mri", None)
+        matrix = None if declared is None or mri is None else mri.dataMatrices.get(declared["matrixName"])
+        if matrix is None:
+            raise ValueError(f"Matrix {role!r} is unavailable. Use listMatrices() or reload the checkpoint containing it.")
+        data = matrix.requireData()
+        if (
+            matrix.uuid != declared["matrixUUID"] or matrix.provenance.get("productID") != self.productID
+            or matrix.provenance.get("outputRole") != role or list(data.dims) != declared["dimensions"]
+            or list(data.shape) != declared["shape"] or str(data.dtype) != declared["dtype"]
+        ):
+            raise ValueError(f"Matrix {role!r} disagrees with the recorded output.")
+        return matrix
 
     ################################################################
     # Explicitly reload and verify the owning checkpoint
@@ -2155,7 +2212,7 @@ class pglDerivedProduct:
     ################################################################
     # Display a recorded scientific product
     ################################################################
-    def display(self, **options):
+    def display(self, selection=None, /, **options):
         """Display a saved product using registered, action-specific, or default code.
 
         Precedence:
@@ -2167,10 +2224,14 @@ class pglDerivedProduct:
         text is never executed and no action instance is constructed.
 
         Legacy history without class identity uses the generic/base implementation.
+        A positional file name or index is equivalent to the role keyword.
         """
         import inspect
 
         try:
+            if selection is not None:
+                if "role" in options: raise ValueError("Supply one display selection.")
+                options["role"] = selection
             owner = self._requireOwner()
             entry = self._findProducingAction(owner)
             adapter = type(self)._displayAdapters.get(self.kind)
@@ -2199,12 +2260,14 @@ class pglDerivedProduct:
         
         
     ################################################################
-    # Print
+    # Print the product summary and its numbered outputs
     ################################################################
     def print(self, verbose=False):
         """Print the producing action and readable product information.
 
         Uses the owner's history line when the owner is still available.
+        File numbers match getFile() and display(), and matrix numbers match
+        getMatrix(). Both lists start at zero.
         Reads recorded metadata only; never retrieves scientific payloads.
 
         verbose=True adds provenance IDs, attachment names, and hashes.
@@ -2254,7 +2317,6 @@ class pglDerivedProduct:
         if verbose or status != "committed": information["Status"] = status
 
         information["Artifact files"] = len(artifacts)
-        if artifacts: information["File roles"] = ", ".join(artifacts)
 
         if verbose:
             information["Product ID"] = self.productID
@@ -2271,18 +2333,27 @@ class pglDerivedProduct:
         for label, value in information.items():
             pglMessages.print(f"    {label:<{labelWidth}} : {text(value, 240)}")
 
-        # Attachment bookkeeping belongs only in the explicit technical view.
-        if verbose and artifacts:
+        if artifacts:
             pglMessages.print()
-            pglMessages.printHeader("Artifact details")
-            roleWidth = max(len(text(role)) for role in artifacts)
+            pglMessages.printHeader("Files")
+            pglMessages.print("Use product.getFile(index) for any file or product.display(index) for an image.")
+            for index, role in enumerate(self.listArtifacts()):
+                pglMessages.print(f"    {index:>3}  {text(role)}")
+                if verbose:
+                    artifact = artifacts[role]
+                    size = artifact.get("size_bytes")
+                    sizeText = f"{size:,} bytes" if type(size) is int else "size not recorded"
+                    pglMessages.print(f"        Size: {sizeText}")
+                    pglMessages.print(f"        Attachment: {text(artifact.get('attachmentName'))}")
+                    pglMessages.print(f"        SHA-256: {text(artifact.get('sha256'))}")
 
-            for role, artifact in artifacts.items():
-                size = artifact.get("size_bytes")
-                sizeText = f"{size:,} bytes" if type(size) is int else "size not recorded"
-                pglMessages.print(f"    {text(role):<{roleWidth}}  {sizeText}")
-                pglMessages.print(f"        Attachment: {text(artifact.get('attachmentName'))}")
-                pglMessages.print(f"        SHA-256: {text(artifact.get('sha256'))}")
+        matrixRoles = self.listMatrices()
+        if matrixRoles:
+            pglMessages.print()
+            pglMessages.printHeader("Matrices")
+            pglMessages.print("Use product.getMatrix(index) to retrieve a matrix.")
+            for index, role in enumerate(matrixRoles):
+                pglMessages.print(f"    {index:>3}  {text(role)}")
         
     ################################################################
     # Register a display implementation for a scientific product kind
@@ -2344,11 +2415,13 @@ class pglDerivedProduct:
             )
             return False
 
+    # ================================================================
     def displayArtifacts(self, role=None, *, cacheDirectory=None, show=True):
         """Display saved raster images through verified artifact retrieval.
 
         With role=None, displays all supported image artifacts.
-        Explicit role selects one image. Unsupported files remain retrievable
+        A role, recorded relative path, or index from listArtifacts() selects one image.
+        Unsupported files remain retrievable
         through getFile(); they are never executed or unpickled for display.
 
         Returns Matplotlib figures. show=False leaves presentation to the caller.
@@ -2369,8 +2442,7 @@ class pglDerivedProduct:
         imageTypes = {"image/png", "image/jpeg", "image/tiff", "image/bmp"}
         imageExtensions = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
 
-        if role is not None and (not isinstance(role, str) or role not in artifacts):
-            raise ValueError(f"Unknown image artifact role: {role!r}.")
+        if role is not None: role = self._artifactRole(role)
 
         selected = []
         for artifactRole, artifact in artifacts.items():
@@ -2398,8 +2470,7 @@ class pglDerivedProduct:
         for artifactRole, label in selected:
             figure = None
             try:
-                path = self.getFile(role=artifactRole, cacheDirectory=cacheDirectory)
-                if path is None: raise ValueError("Image artifact could not be retrieved.")
+                path = self._getFile(artifactRole, owner, cacheDirectory=cacheDirectory)
                 image = mpimg.imread(path)
                 height, width = image.shape[:2]
                 figure, axis = plt.subplots(figsize=(10, max(2, min(14, 10 * height / width))))
@@ -2411,7 +2482,10 @@ class pglDerivedProduct:
                 figures.append(figure)
             except Exception as error:
                 if figure is not None: plt.close(figure)
-                pglMessages.warning(f"Could not display {label!r}: {type(error).__name__}: {error}", level=1)
+                pglMessages.warning(
+                    f"Could not display {label!r}: {error}",
+                    level=2 if len(selected) == 1 else 1,
+                )
 
         return figures
  

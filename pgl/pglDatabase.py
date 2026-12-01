@@ -27425,6 +27425,42 @@ class pglDatabaseAccess:
             self._resolved[key] = (filesystem, filesystemRoot)
             return self._resolved[key]
 
+    # ++++++++++++++++++++++++++ _discardDisconnectedReader ++++++++++++++++++++++++++
+    def _discardDisconnectedReader(self, backendID, registeredRoot, filesystem, error):
+        """Discard a lost owned SSH connection so a verified read can restart."""
+        from contextlib import suppress
+        from paramiko import AuthenticationException, BadHostKeyException, SSHException
+
+        if isinstance(error, (FileNotFoundError, PermissionError, AuthenticationException, BadHostKeyException)):
+            return False
+        if not isinstance(error, (OSError, EOFError, SSHException)):
+            return False
+
+        key = (backendID, registeredRoot)
+        with self._lock:
+            ownedIndex = next((index for index, owned in enumerate(self._ownedFilesystems) if owned is filesystem), None)
+            if self._closed or ownedIndex is None:
+                return False
+
+            transport = filesystem.client.get_transport()
+            message = str(error).strip().casefold().rstrip(".")
+            disconnected = (
+                transport is None or not transport.is_active()
+                or isinstance(error, (ConnectionError, EOFError, TimeoutError))
+                or message.startswith("server connection dropped")
+                or message in {"socket is closed", "ssh session not active", "no existing session", "channel closed"}
+            )
+            if not disconnected:
+                return False
+
+            cached = self._resolved.get(key)
+            if cached is not None and cached[0] is filesystem:
+                del self._resolved[key]
+            self._ownedFilesystems.pop(ownedIndex)
+            with suppress(Exception):
+                filesystem.close()
+            return True
+
     # +++++++++++++++++++++++++++++++ close +++++++++++++++++++++++++++++++++
     def close(self):
         """Release owned inferred-SSH connections without deleting anything.
@@ -27720,8 +27756,11 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         needs the SSH connection after verification has completed.
 
         Read and integrity failures may advance to another replica.
+        A lost owned SSH connection gets one retry from the start of the file.
         Authentication/security exceptions outside those categories propagate.
         """
+        from paramiko import SSHException
+
         if self._pglClosed:
             raise ValueError("Checkpoint filesystem is closed.")
 
@@ -27738,46 +27777,66 @@ class pglCheckpointFilesystem(AbstractFileSystem):
 
         for location in record["locations"]:
             backendID = location["backend_id"]
-            buffer = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+            registeredRoot = location["url_prefix"]
 
-            try:
-                filesystem, root = self._resolveLocation(location)
-                payloadPath = posixpath.join(root, location["object_key"])
-                digest = hashlib.sha256()
-                sizeBytes = 0
+            for attempt in range(2):
+                filesystem = None
+                buffer = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
 
-                with filesystem.open(payloadPath, "rb") as source:
-                    while True:
-                        chunk = source.read(1024 * 1024)
+                try:
+                    filesystem, root = self._resolveLocation(location)
+                    payloadPath = posixpath.join(root, location["object_key"])
+                    digest = hashlib.sha256()
+                    sizeBytes = 0
 
-                        if not chunk:
-                            break
+                    with filesystem.open(payloadPath, "rb") as source:
+                        while True:
+                            chunk = source.read(1024 * 1024)
 
-                        sizeBytes += len(chunk)
+                            if not chunk:
+                                break
 
-                        if sizeBytes > record["size_bytes"]:
-                            raise ValueError("Payload exceeds expected size.")
+                            sizeBytes += len(chunk)
 
-                        digest.update(chunk)
+                            if sizeBytes > record["size_bytes"]:
+                                raise ValueError("Payload exceeds expected size.")
 
-                        if buffer.write(chunk) != len(chunk):
-                            raise OSError("Incomplete checkpoint verification-buffer write.")
+                            digest.update(chunk)
 
-                if sizeBytes != record["size_bytes"] or digest.hexdigest() != record["sha256"]:
-                    raise ValueError("Payload integrity check failed.")
+                            if buffer.write(chunk) != len(chunk):
+                                raise OSError("Incomplete checkpoint verification-buffer write.")
 
-                buffer.seek(0)
+                    if sizeBytes != record["size_bytes"] or digest.hexdigest() != record["sha256"]:
+                        raise ValueError("Payload integrity check failed.")
 
-            except (OSError, ValueError) as error:
-                buffer.close()
-                failures.append(f"backend {backendID}: {type(error).__name__}")
-                continue
+                    buffer.seek(0)
 
-            except BaseException:
-                buffer.close()
-                raise
+                except (OSError, ValueError, EOFError, SSHException) as error:
+                    buffer.close()
+                    disconnected = self._accessContext is not None and self._accessContext._discardDisconnectedReader(backendID, registeredRoot, filesystem, error)
+                    if disconnected and attempt == 0:
+                        continue
+                    if not disconnected and not isinstance(error, (OSError, ValueError)):
+                        raise
+                    if disconnected:
+                        reason = "SSH connection failed again after reconnecting"
+                    elif isinstance(error, FileNotFoundError):
+                        reason = "registered file is missing"
+                    elif isinstance(error, PermissionError):
+                        reason = "permission denied reading the registered file"
+                    elif isinstance(error, TimeoutError):
+                        reason = "reading the registered file timed out"
+                    else:
+                        reason = type(error).__name__
+                    failures.append(f"backend {backendID}: {reason}")
+                    break
 
-            return buffer
+                except BaseException:
+                    buffer.close()
+                    raise
+
+                else:
+                    return buffer
 
         raise OSError(f"No verified copy available for {entry['name']!r}: {'; '.join(failures)}")
 

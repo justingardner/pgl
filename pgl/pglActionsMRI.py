@@ -395,7 +395,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             return session
 
     ################################################################
-    # Export a GLMsingle analysis with an R2 overlay and voxel interrogator
+    # Export a GLMsingle analysis with diagnostic overlays and an interrogator
     ################################################################
     class exportGLMsingleToMLR(pglAction):
         """Add a committed GLMsingle fit to an existing PGL-exported mrTools session."""
@@ -426,34 +426,28 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             product = selector.resolve(session)
             if product is None or product.kind != "GLMsingleAnalysis":
                 raise ValueError("Select a committed GLMsingleAnalysis product.")
-            path = product.getFile("analysis.json")
-            if path is None: raise ValueError("The GLMsingle analysis manifest is unavailable.")
+            path = product._getFile("analysis.json")
             manifest = json.loads(path.read_text(encoding="utf-8"))
             if manifest.get("operation") != "GLMsingleAnalysis" or manifest.get("productID") != product.productID or manifest.get("voxelOrder") != "C":
                 raise ValueError("The GLMsingle manifest has an incompatible fit identity or voxel order.")
 
-            declarations = {record["role"]: record for record in product.metadata["matrices"]}
+            roles = set(product.listMatrices())
             fields = {"betasmd": ("voxel", "trial"), "R2": ("voxel",), "HRFindex": ("voxel",)}
             model = self.model or next((
-                choice for choice in ("D", "C", "B") if all(f"type{choice.lower()}.{field}" in declarations for field in fields)
+                choice for choice in ("D", "C", "B") if all(f"type{choice.lower()}.{field}" in roles for field in fields)
             ), None)
             if model is None: raise ValueError("This fit has no retained Type B, C, or D trial-beta model.")
 
             arrays = {}
-            for field, dimensions in fields.items():
-                role = f"type{model.lower()}.{field}"
-                declared = declarations.get(role)
-                matrix = None if declared is None else session.mri.dataMatrices.get(declared["matrixName"])
-                if matrix is None:
-                    raise ValueError(f"GLMsingle output {role} is unavailable. Select a retained model or reload its checkpoint.")
-                data = matrix.requireData()
-                if (
-                    matrix.uuid != declared["matrixUUID"] or matrix.provenance.get("productID") != product.productID
-                    or matrix.provenance.get("outputRole") != role or data.dims != dimensions
-                    or list(data.shape) != declared["shape"] or data.dtype.kind not in "iuf"
-                ):
-                    raise ValueError(f"GLMsingle matrix {role} disagrees with the committed fit.")
+            for field, dims in fields.items():
+                data = product._getMatrix(f"type{model.lower()}.{field}").requireData()
+                if data.dims != dims or data.dtype.kind not in "iuf":
+                    raise ValueError(f"Type {model} {field} has incompatible dimensions or dtype.")
                 arrays[field] = data.data
+            for field, role in (("onoffR2", "typea.onoffR2"), ("FRACvalue", f"type{model.lower()}.FRACvalue")):
+                if role in roles: arrays[field] = product._getMatrix(role).requireData().data
+            if "onoffR2" not in arrays:
+                pglMessages.warning("This fit has no saved on-off R². To export that overlay, refit with retainIntermediateModels=True.", level=1)
             return manifest, model, arrays
 
         ################################################################
@@ -505,9 +499,46 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             return group, matched, reference[0]
 
         ################################################################
-        # Write the voxel-readable beta sidecar and R2/HRF data for MATLAB
+        # Estimate noise-ceiling SNR for a block of voxels
         ################################################################
-        def _writeFit(self, staging, fit, arrays, shape):
+        @staticmethod
+        def _ncsnr(betas, repeatedColumns):
+            import numpy as np
+
+            # Match the voxel plot: weight repeated conditions equally, and
+            # subtract residual noise in the condition means from signal variance.
+            count = np.zeros(betas.shape[0], dtype=int)
+            mean = np.zeros(betas.shape[0])
+            sumSquares = np.zeros(betas.shape[0])
+            noise = np.zeros(betas.shape[0])
+            residual = np.zeros(betas.shape[0])
+            for columns in repeatedColumns:
+                values = betas[:, columns].astype(np.float64)
+                finite = np.isfinite(values)
+                n = finite.sum(axis=1)
+                valid = n >= 2
+                values = values[valid]
+                finite = finite[valid]
+                n = n[valid]
+                conditionMean = np.where(finite, values, 0).sum(axis=1) / n
+                variance = np.square(np.where(finite, values - conditionMean[:, None], 0)).sum(axis=1) / (n - 1)
+                count[valid] += 1
+                delta = conditionMean - mean[valid]
+                mean[valid] += delta / count[valid]
+                sumSquares[valid] += delta * (conditionMean - mean[valid])
+                noise[valid] += variance
+                residual[valid] += variance / n
+
+            valid = (count >= 2) & (noise > 0)
+            result = np.full(len(count), np.nan, dtype=np.float32)
+            signal = np.maximum(sumSquares[valid] / (count[valid] - 1) - residual[valid] / count[valid], 0)
+            result[valid] = np.sqrt(signal / (noise[valid] / count[valid]))
+            return result
+
+        ################################################################
+        # Write the voxel-readable beta sidecar and overlay data for MATLAB
+        ################################################################
+        def _writeFit(self, staging, fit, arrays, shape, model):
             import h5py
             import numpy as np
             from scipy.io import savemat
@@ -539,6 +570,11 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             if not np.isfinite(tr) or tr <= 0: raise ValueError("The GLMsingle fit has no valid HRF sampling interval.")
 
             betas = arrays["betasmd"]
+            columnsByCondition = [[] for _ in conditions]
+            for column, condition in enumerate(conditionIndices):
+                columnsByCondition[condition].append(column)
+            repeatedColumns = [columns for columns in columnsByCondition if len(columns) >= 2]
+            ncsnr = np.empty(nVoxels, dtype=np.float32)
             with h5py.File(staging / f"{self.analysisName}_betas.h5", "x") as output:
                 target = output.create_dataset(
                     "betas", shape=betas.shape, dtype=betas.dtype,
@@ -547,19 +583,39 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 blockSize = max(1, min(nVoxels, (16 * 1024**2) // (nTrials * betas.dtype.itemsize)))
                 for start in range(0, nVoxels, blockSize):
                     stop = min(start + blockSize, nVoxels)
-                    target[start:stop] = np.asarray(betas[start:stop])
+                    block = np.asarray(betas[start:stop])
+                    target[start:stop] = block
+                    ncsnr[start:stop] = self._ncsnr(block, repeatedColumns)
 
-            savemat(staging / "fit.mat", {
-                "r2": np.asarray(arrays["R2"]).reshape(shape, order="C"),
+            maps = [
+                ("r2", f"Type {model} R2", arrays["R2"], [0, 100]),
+                ("ncsnr", "ncsnr", ncsnr, None),
+                ("hrfIndex", "HRF index", np.where(valid, hrfColumns, np.nan), [1, max(2, library.shape[1])]),
+            ]
+            if "onoffR2" in arrays: maps.insert(1, ("onoffR2", "On-off R2", arrays["onoffR2"], [0, 100]))
+            if "FRACvalue" in arrays: maps.append(("ridgeFraction", "Ridge fraction", arrays["FRACvalue"], [0, 1]))
+
+            overlays = []
+            payload = {
                 "hrfColumns": hrfColumns,
                 "hrfLibrary": library,
                 "hrfTimes": np.arange(library.shape[0]) * tr,
                 "conditionIndices": np.asarray(conditionIndices) + 1,
-            }, do_compression=True)
-            return [str(row["name"]) for row in conditions], "Beta (% BOLD)" if settings.get("wantpercentbold") else "Beta"
+            }
+            for key, name, values, limits in maps:
+                values = np.asarray(values)
+                if values.shape != (nVoxels,) or values.dtype.kind not in "iuf":
+                    raise ValueError(f"Overlay {name!r} disagrees with the saved voxel grid.")
+                if limits is None:
+                    finite = values[np.isfinite(values)]
+                    limits = [0, float(finite.max()) if finite.size and finite.max() > 0 else 1]
+                payload[key] = values.reshape(shape, order="C")
+                overlays.append({"key": key, "name": name, "range": limits})
+            savemat(staging / "fit.mat", payload, do_compression=True)
+            return overlays, [str(row["name"]) for row in conditions], "Beta (% BOLD)" if settings.get("wantpercentbold") else "Beta"
 
         ################################################################
-        # Build and reload one native mrTools analysis in a staging session
+        # Build and reload a native multi-overlay mrTools analysis in staging
         ################################################################
         @staticmethod
         def _initialize(staging, matlab):
@@ -575,23 +631,29 @@ group = viewGet(view, 'groupNum', config.group);
 assert(~isempty(group), 'The exported mrTools group is unavailable.');
 view = viewSet(view, 'currentGroup', group);
 
-overlay.name = 'R2';
 overlay.groupName = config.group;
 overlay.interrogator = 'glmSinglePlot';
-overlay.range = [0 100];
 overlay.data = cell(1, viewGet(view, 'nScans'));
+overlay.params.scanList = [config.scans.scanNumber];
+overlay.params.tseriesFile = {config.scans.filename};
 for i = 1:numel(config.scans)
     scan = config.scans(i).scanNumber;
     assert(strcmp(viewGet(view, 'tseriesFile', scan), config.scans(i).filename), 'The mrTools scan order changed.');
-    overlay.data{scan} = fit.r2;
 end
-overlay.params.scanList = [config.scans.scanNumber];
-overlay.params.tseriesFile = {config.scans.filename};
+for i = 1:numel(config.overlays)
+    spec = config.overlays(i);
+    overlay.name = spec.name;
+    overlay.range = spec.range(:)';
+    for scan = overlay.params.scanList
+        overlay.data{scan} = fit.(spec.key);
+    end
+    overlays(i) = overlay;
+end
 
 analysis.name = config.name;
 analysis.groupName = config.group;
 analysis.type = 'pglGLMsingle';
-analysis.overlays = overlay;
+analysis.overlays = overlays;
 analysis.curOverlay = 1;
 analysis.params.pglGLMsingle = config;
 analysis.params.pglGLMsingle.hrfColumns = fit.hrfColumns;
@@ -607,8 +669,14 @@ assert(isfile(fullfile(folder, filename)), 'The GLMsingle analysis was not saved
 view = viewSet(view, 'deleteAnalysis', viewGet(view, 'currentAnalysis'));
 view = loadAnalysis(view, filename, folder);
 saved = viewGet(view, 'analysis');
-assert(numel(saved.overlays) == 1 && strcmp(saved.overlays.interrogator, 'glmSinglePlot'), 'The GLMsingle overlay failed to reload.');
-assert(isequaln(saved.overlays.data{config.scans(1).scanNumber}, fit.r2), 'The saved GLMsingle R2 data changed.');
+assert(numel(saved.overlays) == numel(config.overlays), 'The GLMsingle overlays failed to reload.');
+for i = 1:numel(saved.overlays)
+    spec = config.overlays(i);
+    assert(strcmp(saved.overlays(i).name, spec.name) && strcmp(saved.overlays(i).interrogator, 'glmSinglePlot'), 'The saved GLMsingle overlay identity changed.');
+    for scan = [config.scans.scanNumber]
+        assert(isequaln(saved.overlays(i).data{scan}, fit.(spec.key)), 'The saved GLMsingle overlay data changed.');
+    end
+end
 fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 """, "PGL_GLM_OVERLAY_VERIFIED")
 
@@ -646,11 +714,12 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     stagedSession = staging / "session"
                     (stagedSession / group).mkdir(parents=True)
                     shutil.copyfile(directory / "mrSession.mat", stagedSession / "mrSession.mat")
-                    labels, betaLabel = self._writeFit(staging, fit, arrays, shape)
+                    overlays, labels, betaLabel = self._writeFit(staging, fit, arrays, shape, model)
                     (staging / "analysis.json").write_text(json.dumps({
                         "name": self.analysisName, "group": group, "scans": matched, "shape": shape,
                         "productID": fit["productID"], "model": model, "conditionLabels": labels,
                         "betaLabel": betaLabel, "betaFile": sidecarPath.name, "nTrials": fit["nTrials"],
+                        "overlays": overlays,
                     }, ensure_ascii=True), encoding="utf-8")
                     self._initialize(staging, matlab)
 
@@ -668,7 +737,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 self.setError(errorString=f"Could not export the GLMsingle overlay. {error}")
                 return
 
-            pglMessages.message(f"Exported Type {model} GLMsingle R² and voxel plots to {analysisPath}")
+            pglMessages.message(f"Exported {len(overlays)} Type {model} GLMsingle overlays and the interrogator data to {analysisPath}")
             return session
 
     ################################################################
@@ -3112,9 +3181,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         ridge. Stimulus duration is read from the selected task segment when it
         is fixed; otherwise, supply stimDur explicitly.
 
-        By default, retain the selected model's beta weights and useful fit
-        measures, plus diagnostic figures. Set retainIntermediateModels=True
-        to retain the other computed model results and GLMsingle support files.
+        By default, retain beta weights and fit measures for all models through
+        the selected model, plus GLMsingle support files and diagnostic figures.
         """
 
         scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Ordered matched MRI scan indices; None uses all saved matches.")
@@ -3123,7 +3191,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         stimDur = Float(default_value=None, allow_none=True, help="Stimulus duration in seconds; None uses the selected task segment's fixed length.")
         model = Enum(["A", "B", "C", "D"], default_value="D", help="Highest GLMsingle model to run; Type D is the default.")
         glmOptions = Dict(default_value={}, help="Additional GLMsingle options; model flags and output routing are action-managed.")
-        retainIntermediateModels = Bool(False, help="Retain other computed model results and GLMsingle support files.")
+        retainIntermediateModels = Bool(True, help="Retain earlier models, including the on-off fit, and GLMsingle support files.")
+        retainFigures = Bool(True, help="Store GLMsingle diagnostic figures with the analysis product.")
         outputName = Unicode("GLMsingle", help="Name of the GLMsingle analysis product.")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl.")
         showFigures = Bool(True, help="Display diagnostic figures after a successful fit.")
@@ -3203,8 +3272,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 f"  Model {self.model}: {modelDescriptions[self.model]}\n"
                 "  Fitting may take a long time.\n\n"
                 "Outputs\n"
-                "  Beta weights, fit measures, and diagnostic figures\n"
-                "  Intermediate results are not retained unless requested\n"
+                "  Beta weights and fit measures\n"
+                f"  Retain intermediate models and support files: {self.retainIntermediateModels}\n"
+                f"  Retain diagnostic figures: {self.retainFigures}\n"
                 "  The source MRI images are not changed"
             )
         
@@ -3242,6 +3312,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     params=params,
                     cacheDirectory=self.cacheDirectory,
                     modelType=self.model,
+                    retainIntermediateModels=self.retainIntermediateModels,
                 )
 
                 retainRoles = self._defaultRetainRoles(fitted["matrices"])
@@ -3333,6 +3404,13 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     commands=("pglGLMsingle.validate(timeout=120, repair=True)",),
                 ) from error
 
+        # ================================================================
+        @staticmethod
+        def _memoryOutputs(model, retainIntermediateModels):
+            modelIndex = "ABCD".index(model)
+            return [int(index == modelIndex or (retainIntermediateModels and index < modelIndex)) for index in range(4)]
+
+        # ================================================================
         def _modelParams(self):
             """Build explicit model and output settings for GLMsingle."""
             from copy import deepcopy
@@ -3343,19 +3421,12 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 "C": {"wantlibrary": 1, "wantglmdenoise": 1, "wantfracridge": 0},
                 "D": {"wantlibrary": 1, "wantglmdenoise": 1, "wantfracridge": 1},
             }
-            modelIndex = ["A", "B", "C", "D"].index(self.model)
-            memoryOutputs = [0, 0, 0, 0]
-            if self.retainIntermediateModels:
-                memoryOutputs[:modelIndex + 1] = [1] * (modelIndex + 1)
-            else:
-                memoryOutputs[modelIndex] = 1
-
             params = deepcopy(self.glmOptions)
             params.update(modelFlags[self.model])
             params.update({
                 "wantlss": 0,
                 "wantfileoutputs": [0, 0, 0, 0],
-                "wantmemoryoutputs": memoryOutputs,
+                "wantmemoryoutputs": self._memoryOutputs(self.model, self.retainIntermediateModels),
                 "wanthdf5": 0,
             })
             params.setdefault("seed", 1)
@@ -4017,39 +4088,41 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if not isinstance(results[modelKey], dict):
                 raise TypeError(f"GLMsingle Type {model} results must be a dictionary.")
 
-            # Each entry specifies native shape and explicit analysis dimensions.
+            # Keep the spatial shape through GLMsingle so it can produce volume
+            # figures, then restore the same C-order voxel axis as the input.
+            spatialShape = tuple(prepared["runs"][0]["spatialShape"])
             specifications = {
                 "typea": {
-                    "betasmd": ((nVoxels, 1, 1, 1), ("voxel", "onoff")),
-                    "onoffR2": ((nVoxels, 1, 1), ("voxel",)),
-                    "meanvol": ((nVoxels, 1, 1), ("voxel",)),
+                    "betasmd": ((*spatialShape, 1), ("voxel", "onoff")),
+                    "onoffR2": (spatialShape, ("voxel",)),
+                    "meanvol": (spatialShape, ("voxel",)),
                 },
                 "typeb": {
-                    "betasmd": ((nVoxels, 1, 1, nTrials), ("voxel", "trial")),
-                    "R2": ((nVoxels, 1, 1), ("voxel",)),
-                    "R2run": ((nVoxels, 1, 1, nRuns), ("voxel", "fitRun")),
-                    "meanvol": ((nVoxels, 1, 1), ("voxel",)),
-                    "FitHRFR2": ((nVoxels, 1, 1, nHRFs), ("voxel", "hrf")),
-                    "FitHRFR2run": ((nVoxels, 1, 1, nRuns, nHRFs), ("voxel", "fitRun", "hrf")),
-                    "HRFindex": ((nVoxels, 1, 1), ("voxel",)),
-                    "HRFindexrun": ((nVoxels, 1, 1, nRuns), ("voxel", "fitRun")),
+                    "betasmd": ((*spatialShape, nTrials), ("voxel", "trial")),
+                    "R2": (spatialShape, ("voxel",)),
+                    "R2run": ((*spatialShape, nRuns), ("voxel", "fitRun")),
+                    "meanvol": (spatialShape, ("voxel",)),
+                    "FitHRFR2": ((*spatialShape, nHRFs), ("voxel", "hrf")),
+                    "FitHRFR2run": ((*spatialShape, nRuns, nHRFs), ("voxel", "fitRun", "hrf")),
+                    "HRFindex": (spatialShape, ("voxel",)),
+                    "HRFindexrun": ((*spatialShape, nRuns), ("voxel", "fitRun")),
                 },
                 "typec": {
-                    "betasmd": ((nVoxels, 1, 1, nTrials), ("voxel", "trial")),
-                    "R2": ((nVoxels, 1, 1), ("voxel",)),
-                    "R2run": ((nVoxels, 1, 1, nRuns), ("voxel", "fitRun")),
-                    "meanvol": ((nVoxels, 1, 1), ("voxel",)),
-                    "HRFindex": ((nVoxels, 1, 1), ("voxel",)),
-                    "HRFindexrun": ((nVoxels, 1, 1, nRuns), ("voxel", "fitRun")),
+                    "betasmd": ((*spatialShape, nTrials), ("voxel", "trial")),
+                    "R2": (spatialShape, ("voxel",)),
+                    "R2run": ((*spatialShape, nRuns), ("voxel", "fitRun")),
+                    "meanvol": (spatialShape, ("voxel",)),
+                    "HRFindex": (spatialShape, ("voxel",)),
+                    "HRFindexrun": ((*spatialShape, nRuns), ("voxel", "fitRun")),
                 },
                 "typed": {
-                    "betasmd": ((nVoxels, 1, 1, nTrials), ("voxel", "trial")),
-                    "R2": ((nVoxels, 1, 1), ("voxel",)),
-                    "R2run": ((nVoxels, 1, 1, nRuns), ("voxel", "fitRun")),
-                    "meanvol": ((nVoxels, 1, 1), ("voxel",)),
-                    "HRFindex": ((nVoxels, 1, 1), ("voxel",)),
-                    "HRFindexrun": ((nVoxels, 1, 1, nRuns), ("voxel", "fitRun")),
-                    "FRACvalue": ((nVoxels, 1, 1), ("voxel",)),
+                    "betasmd": ((*spatialShape, nTrials), ("voxel", "trial")),
+                    "R2": (spatialShape, ("voxel",)),
+                    "R2run": ((*spatialShape, nRuns), ("voxel", "fitRun")),
+                    "meanvol": (spatialShape, ("voxel",)),
+                    "HRFindex": (spatialShape, ("voxel",)),
+                    "HRFindexrun": ((*spatialShape, nRuns), ("voxel", "fitRun")),
+                    "FRACvalue": (spatialShape, ("voxel",)),
                 },
             }
 
@@ -4106,9 +4179,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     for field, (expectedShape, dimensions) in specifications[modelName].items():
                         native = np.asarray(modelResults[field])
 
-                        # Remove only validated singleton spatial axes.
+                        # Collapse the validated spatial axes into PGL voxel order.
                         # No filtering, replacement, or fit-quality threshold is applied.
-                        values = native[:, 0, 0, ...]
+                        values = native.reshape((nVoxels, *native.shape[3:]), order="C")
                         role = f"{modelName}.{field}"
                         nonfiniteCount = int(np.count_nonzero(~np.isfinite(values)))
 
@@ -4239,10 +4312,11 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                         "Values will not be silently replaced."
                     )
 
-                fitData.append(values)
+                spatialData = values.reshape((*record["spatialShape"], record["nVolumes"]), order="C")
+                fitData.append(spatialData)
                 pglMessages.message(
                     f"Loaded GLMsingle input {fitRunIndex + 1}/{len(runs)}: "
-                    f"scan {record['scanIndex']}; shape={values.shape}; "
+                    f"scan {record['scanIndex']}; shape={spatialData.shape}; "
                     f"source={record['input']['sourceStageID']}"
                 )
 
@@ -4308,10 +4382,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             # Reject conflicting requests instead of silently overriding them.
             outputOptions = {
                 "wantfileoutputs": [0, 0, 0, 0],
-                "wantmemoryoutputs": [
-                    int(retainIntermediateModels or index == ["A", "B", "C", "D"].index(modelType))
-                    for index in range(4)
-                ],
+                "wantmemoryoutputs": self._memoryOutputs(modelType, retainIntermediateModels),
                 "wanthdf5": 0,
             }
             for name, expected in outputOptions.items():
@@ -4406,6 +4477,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 # The external model may retain its own references until this method exits.
                 fitData = None
                 fitDesigns = None
+                expectedModels = {f"type{letter}" for letter, retain in zip("abcd", fitParams["wantmemoryoutputs"]) if retain}
+                if not isinstance(results, dict) or not expectedModels.issubset(results):
+                    raise ValueError(f"GLMsingle did not return all requested models: {sorted(expectedModels)}.")
 
                 designInfoPath = outputDirectory / "DESIGNINFO.npy"
                 if not designInfoPath.is_file():
@@ -4455,11 +4529,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     for path in sorted(workspace.rglob("*"))
                     if path.is_file()
                     and (
-                        retainIntermediateModels
-                        or (
-                            path.is_relative_to(figureDirectory)
-                            and path.suffix.lower() in {".png", ".pdf"}
-                        )
+                        (path.is_relative_to(figureDirectory) and self.retainFigures)
+                        or (path.is_relative_to(outputDirectory) and retainIntermediateModels)
                     )
                 ]
                 modelSummary = self._modelSummary(results)
@@ -4504,8 +4575,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             Always retains:
                 Trial, condition, run, geometry, and input provenance mappings.
                 Requested/submitted options and the saved library parameter snapshot.
-                Diagnostic figures. Intermediate support files and designs are
-                retained only when retainIntermediateModels is true.
+                Figures when retainFigures is true. Intermediate support files and
+                designs when retainIntermediateModels is true.
 
             Large model matrices omitted by retainRoles are explicitly recorded.
             Native support files may contain nested structures and remain file artifacts.
@@ -4633,6 +4704,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 "retainedModelMatrixRoles": list(retainRoles),
                 "omittedModelMatrixRoles": omittedRoles,
                 "retainIntermediateModels": retainIntermediateModels,
+                "retainFigures": self.retainFigures,
                 "designMatricesRetained": retainIntermediateModels,
                 "hrfIndexBase": 0,
                 "hrfIndexConvention": "zeroBasedIndexIntoSavedHRFLibrary",
@@ -4883,6 +4955,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                         "retainedModelMatrixRoles": list(retainRoles),
                         "omittedModelMatrixRoles": omittedRoles,
                         "retainIntermediateModels": retainIntermediateModels,
+                        "retainFigures": self.retainFigures,
                         "designMatricesRetained": retainIntermediateModels,
                         "nRuns": len(prepared["runs"]),
                         "nConditions": len(prepared["conditions"]),
@@ -4910,9 +4983,11 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if not attachmentAttempted:
                     for matrix in opened.values():
                         matrix.close()
+
+        # ================================================================
         def _afterSuccess(self, session):
             """Display committed results through the shared saved-product interface."""
-            if not self.showFigures or not self.actionHistory: return
+            if not self.showFigures or not self.retainFigures or not self.actionHistory: return
 
             records = [
                 record for record in self.actionHistory[-1].actionProducts
