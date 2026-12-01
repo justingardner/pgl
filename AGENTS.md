@@ -1,0 +1,39 @@
+# Local PGL instructions
+
+## PGL development conventions
+
+- Use camelCaps for PGL names. Keep simple statements on one line unless
+  wrapping improves clarity, and keep each trait declaration on one line.
+- Add comments where they clarify intent or behavior. Preserve existing
+  comments unless they need a factual update.
+- Group related methods in the appropriate class. Mark the start of each
+  function or method with a clear comment divider, such as a row of `=`
+  characters. Use more prominent dividers for sections of related functions.
+- Keep the public API simple. Choose sensible defaults so callers can use
+  the common path with minimal configuration.
+- Use the public PGL API to read data in PGL actions, notebooks, and other
+  analyses. Do not bypass it with one-off SQL queries, storage reads, manual
+  parsing of backend files, or access to private fields and helpers.
+  Use `getBehaviorTable()` for behavioral trial tables and `getBehaviorData()`
+  for behavioral matrices on a session or dataset. For saved analysis products
+  such as GLMsingle, use `session.getProduct()` (singular) for inspection and
+  `pglProductSelector(...).resolve(session)` inside actions to record the input
+  dependency. Retrieve the selected product's outputs with its public
+  `getMatrix()` and `getFile()` methods.
+- If the public API does not expose a value needed for an analysis, stop the
+  affected analysis and tell the user which value is missing and why it is
+  needed. Propose specific public API additions or extensions that would expose
+  the value. Get the user's approval before changing the API, and explain that
+  the approved API change needs a GitHub pull request for review.
+- Keep history lightweight and JSON-serializable for every PGL action.
+  Record the settings, identifiers, outcome, and artifact references and
+  hashes needed to understand an execution. Store large derived outputs and
+  configuration inputs separately as lazily loaded artifacts. Later actions
+  should reference the same artifact instead of storing another copy.
+- Add functions to an existing related class first. If a new class is needed,
+  prefer the existing file that best fits its purpose. Ask before creating a
+  new file.
+- Handle failures with `pglMessages.warning`. Use the default `level=2` when
+  an operation must stop, explain what went wrong, include a fix when known,
+  and return cleanly. Reserve `level=1` for very minor issues that callers can
+  safely ignore and where processing can continue.
