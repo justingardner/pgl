@@ -4389,6 +4389,65 @@ responsePath.write_text(json.dumps(response), encoding="utf-8")
 '''
 
     ################################################################
+    # Select a directory on the filesystem used by the kernel
+    ################################################################
+    # ========================================================================
+    @staticmethod
+    def selectDirectory(title="Select a directory", *, initialDirectory=None):
+        """Return the chosen Path, or None on cancellation."""
+        import json
+
+        directory = Path.cwd() if initialDirectory is None else Path(initialDirectory).expanduser().resolve()
+        while not directory.is_dir() and directory != directory.parent:
+            directory = directory.parent
+
+        script = r'''
+import json
+import os
+import sys
+from pathlib import Path
+
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
+
+if __name__ == "__main__":
+    requestPath, responsePath = map(Path, sys.argv[1:])
+request = json.loads(requestPath.read_text(encoding="utf-8"))
+app = QApplication.instance() or QApplication([])
+dialog = QFileDialog()
+bridgeDirectory = os.environ.get("PGL_DIALOG_FRAME_DIRECTORY")
+if bridgeDirectory: dialog.setOption(QFileDialog.Option.DontUseNativeDialog)
+dialog.setWindowTitle(request["title"])
+dialog.setDirectory(request["directory"])
+dialog.setFileMode(QFileDialog.FileMode.Directory)
+dialog.setOption(QFileDialog.Option.ShowDirsOnly)
+bridge = None
+if bridgeDirectory and __name__ == "__main__":
+    from pgl.pglTraitsDialogStandalone import _TraitsDisplayBridge
+    bridge = _TraitsDisplayBridge(app, dialog, Path(bridgeDirectory))
+accepted = dialog.exec() == QDialog.DialogCode.Accepted
+if bridge is not None and bridge.failed:
+    raise RuntimeError("The desktop directory picker could not be displayed.")
+selected = dialog.selectedFiles()[0] if accepted else None
+responsePath.write_text(json.dumps(selected), encoding="utf-8")
+'''
+        with tempfile.TemporaryDirectory(prefix="pgl-directory-") as temporary:
+            root = Path(temporary)
+            request, response = root / "request.json", root / "response.json"
+            request.write_text(json.dumps({"title": title, "directory": str(directory)}), encoding="utf-8")
+            if not pglDialogs._insideMirroredWindow() and pglRemoteDialog._isRemote():
+                command = [sys.executable, "-c", script, str(request), str(response)]
+                with (root / "stderr.log").open("w+", encoding="utf-8") as stderr:
+                    code = pglRemoteDialog._runQtWindow(command, title, stderr=stderr)
+                    if code == 1 and not response.exists(): return None
+                    if code != 0:
+                        stderr.seek(0)
+                        raise RuntimeError(f"Directory picker exited with status {code}. {stderr.read(4000).strip()}")
+            else:
+                pglDialogs._runDialogScript(script, request, response, "Directory picker")
+            selected = json.loads(response.read_text(encoding="utf-8"))
+            return None if selected is None else Path(selected)
+
+    ################################################################
     # Select from a list of strings
     ################################################################
     # ========================================================================

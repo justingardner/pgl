@@ -64,12 +64,43 @@ end
     # Export a new mrTools session
     ################################################################
     class exportToMLR(pglAction):
-        """Initialize a standalone mrTools session with scans and anatomies."""
+        """Export scans, anatomies, and matched stimulus timing to mrTools."""
 
-        destination = Unicode("", isPath=True, pathType="saveFile", help="New local mrTools session directory. Its parent must exist.")
+        destination = Unicode("", isPath=True, pathType="directory", help="Local parent directory for the session-named mrTools folder. Missing directories are created.")
         scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Ordered zero-based MRI scan indices. None uses the saved scan/run matches.")
         anatomyScanIndex = Int(default_value=None, min=0, allow_none=True, help="Zero-based index of the anatomical acquisition. None exports all labeled anatomies.")
         anatomyFile = Unicode("", isPath=True, pathType="file", help="Optional local anatomical NIfTI in place of a scan from the session.")
+        exportStimVolumes = Bool(True, help="Export one pooled stimulus condition for each scan with usable matched behavioral timing.")
+        taskName = Unicode(default_value=None, allow_none=True, help="Task for stimulus timing. None uses the matched run's main task.")
+        segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based onset segment for stimulus timing. None uses trial START.")
+
+        ################################################################
+        # Find the export folder from the destination and session labels
+        ################################################################
+        def _destinationDirectory(self, session):
+            import os
+            import re
+            from pathlib import Path
+
+            if not self.destination.strip() or "://" in self.destination or any(char in self.destination for char in ("\x00", "\n", "\r")):
+                raise ValueError("Supply a local parent directory as destination.")
+            parent = Path(self.destination).expanduser().resolve()
+            if parent.exists() and not parent.is_dir():
+                raise ValueError(f"Destination must be a directory: {parent}.")
+
+            name = (session.checkpointName or "").strip()
+            if not name:
+                labels = (session.experimentName, session.subjectID)
+                parts = [label.strip() for label in labels if label and label.strip()]
+                if session.sessionID is not None: parts.append(f"session{session.sessionID}")
+                name = "_".join(parts)
+            # A session label must remain a single folder name on the export filesystem.
+            name = re.sub(r"[\\/:\x00-\x1f\x7f]", "_", name)
+            if name in ("", ".", ".."): name = f"session-{session.uuid}"
+            directory = parent / name
+            if os.path.lexists(directory):
+                raise FileExistsError(f"Session folder already exists: {directory}. Choose a different destination parent.")
+            return directory
 
         ################################################################
         # Resolve matched scans and committed stages
@@ -242,6 +273,82 @@ end
                 matrix.close()
 
         ################################################################
+        # Write the pooled, one-based mrTools stimvols for a matched scan
+        ################################################################
+        def _writeStimVolumes(self, session, record, etc):
+            import numpy as np
+            from scipy.io import savemat
+
+            from .pglExternalTools import pglExternalTool
+            from .pglMRI import pglMRINiftiMetadata
+
+            runIndex = record["runIndex"]
+            if not self.exportStimVolumes or runIndex is None: return None
+            label = f"Scan {record['scanIndex']}, run {runIndex}"
+            run = session.runs[runIndex]
+            indices = record["volumeIndices"]
+            if any(right != left + 1 for left, right in zip(indices, indices[1:])):
+                pglMessages.warning(f"{label}: stimulus timing requires consecutive volumes in acquisition order. Export a contiguous stage to include it.", level=1)
+                return None
+
+            try:
+                info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True)
+                if info is None:
+                    raise ValueError("No usable task or segment was found. Check taskName and segmentNum.")
+                data = run.data
+                if data is None: raise ValueError("The matched run has no recorded volume triggers.")
+                triggerTimes = [event.timestamp for event in data.events if event.type == "volumeTrigger"]
+                if record["stageID"].startswith("acquisition:"):
+                    nAcquired = record["volumeCount"]
+                else:
+                    scan = session.mri.scans[record["scanIndex"]]
+                    snapshot = scan.sourceMetadata.get("nifti")
+                    if snapshot is None:
+                        snapshot = pglMRINiftiMetadata.readBacking(scan._backing) if scan._backing is not None else pglMRINiftiMetadata.read(scan.localPath)
+                    nAcquired = snapshot["fields"]["dim"][4]
+                if len(triggerTimes) != nAcquired:
+                    raise ValueError(
+                        f"Found {len(triggerTimes)} behavioral triggers for {nAcquired} acquired volumes. "
+                        "Check the scan/run match and trigger log."
+                    )
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
+                pglMessages.warning(f"{label}: stimulus timing unavailable. {error}", level=1)
+                return None
+
+            rows = {volume: index for index, volume in enumerate(indices, 1)}
+            halfTR = record["trSeconds"] / 2
+            onsets = [
+                rows[volume] for volume, timestamp in zip(info.volumes[0], info.onsetTimestamps[0])
+                if volume in rows and triggerTimes[0] - halfTR <= timestamp < triggerTimes[-1] + halfTR
+            ]
+            stimVolumes = sorted(set(onsets))
+            outsideCount = info.nTrialsTotal - len(onsets)
+            coincidentCount = len(onsets) - len(stimVolumes)
+            if outsideCount or coincidentCount:
+                pglMessages.warning(
+                    f"{label}: excluded {outsideCount} onsets outside the exported scan and combined "
+                    f"{coincidentCount} onsets that share a volume.", level=1,
+                )
+
+            path = etc / f"stimvols-scan-{record['scanNumber']:04d}.mat"
+            volumes = np.empty((1, 1), dtype=object)
+            volumes[0, 0] = np.asarray(stimVolumes, dtype=np.float64).reshape(1, -1)
+            condition = info.groupNames[0]
+            savemat(path, {"stimvol": volumes, "stimNames": np.array([[condition]], dtype=object)})
+            return {
+                "filename": path.name,
+                "condition": condition,
+                "taskName": info.taskName,
+                "segmentNum": info.segmentNum,
+                "onsetCount": len(stimVolumes),
+                "blankTrialCount": len(info.omittedTrialNums["blankStimulus"]),
+                "missingSegmentCount": len(info.omittedTrialNums["missingSegmentStart"]),
+                "outsideScanCount": outsideCount,
+                "coincidentOnsetCount": coincidentCount,
+                **pglExternalTool._fileIdentity(path),
+            }
+
+        ################################################################
         # Initialize and reopen the staged session in isolated MATLAB
         ################################################################
         @staticmethod
@@ -273,6 +380,9 @@ for scan = 1:numel(runs)
     params.niftiHdr.hdr_name = fullfile(manifest.group, 'TSeries', runs(scan).filename);
     params.niftiHdr.img_name = params.niftiHdr.hdr_name;
     view = viewSet(view, 'scanParams', params, scan, 1);
+    if ~isempty(runs(scan).stimulusTiming)
+        view = viewSet(view, 'stimFileName', runs(scan).stimulusTiming.filename, scan, 1);
+    end
 end
 saveSession(0);
 
@@ -286,6 +396,17 @@ for scan = 1:numel(runs)
         'mrTools frame count verification failed.');
     assert(abs(params.framePeriod - runs(scan).trSeconds) < 1e-7, 'mrTools TR verification failed.');
     assert(isfile(fullfile(manifest.group, 'TSeries', params.fileName)), 'mrTools time series is missing.');
+    timing = runs(scan).stimulusTiming;
+    if ~isempty(timing)
+        assert(isequal(groups.auxParams(scan).stimFileName, timing.filename), 'The stimulus link did not persist in mrSession.mat.');
+        view = viewSet(view, 'curScan', scan);
+        stimfiles = viewGet(view, 'stimFile', scan, 1);
+        [volumes, names] = getStimvol(view);
+        assert(iscell(stimfiles) && numel(stimfiles) == 1 && strcmp(stimfiles{1}.filetype, 'stimvol'), ...
+            'mrTools could not load the linked stimulus file.');
+        assert(isequal(names, {timing.condition}) && numel(volumes{1}) == timing.onsetCount ...
+            && isequal(volumes{1}, stimfiles{1}.stimvol{1}), 'mrTools changed the linked stimulus condition or volumes.');
+    end
 end
 for anatomyIndex = 1:numel(manifest.anatomies)
     filename = manifest.anatomies(anatomyIndex).filename;
@@ -319,23 +440,19 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
         ################################################################
         def _run(self, session):
             import json
-            import os
             import re
             from pathlib import Path
             from tempfile import TemporaryDirectory
 
-            from .pglExternalTools import pglMATLAB, pglToolSetupError
+            from .pglExternalTools import pglExternalTool, pglMATLAB, pglToolSetupError
+            from .pglPipeline import pglActionStatus
 
             try:
-                if not self.destination.strip() or "://" in self.destination or "\x00" in self.destination:
-                    raise ValueError("Supply a new local mrTools session directory as destination.")
-                requested = Path(self.destination).expanduser()
-                destination = requested.parent.resolve(strict=True) / requested.name
-                if os.path.lexists(destination):
-                    raise FileExistsError(f"Destination already exists: {destination}. Choose a new mrTools session directory.")
+                destination = self._destinationDirectory(session)
                 group, scans, anatomies = self._plan(session)
                 matlab = pglMATLAB()
                 matlab._requireAvailable()
+                destination.parent.mkdir(parents=True, exist_ok=True)
                 with TemporaryDirectory(prefix=".pgl-mrtools-", dir=destination.parent) as temporary:
                     staging = Path(temporary)
                     stagedSession = staging / "session"
@@ -375,7 +492,9 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                             "volumeIndices": indices,
                             "trSeconds": tr,
                         })
-                    (etc / "pglExport.json").write_text(json.dumps({
+                        record["stimulusTiming"] = self._writeStimVolumes(session, record, etc)
+                    manifestPath = etc / "pglExport.json"
+                    manifestPath.write_text(json.dumps({
                         "schemaVersion": 2,
                         "group": group,
                         "subject": session.subjectID or "",
@@ -384,7 +503,24 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                         "anatomies": anatomyRecords,
                     }, indent=2, allow_nan=False) + "\n", encoding="utf-8")
                     self._initialize(staging, matlab)
+                    productName = f"mrTools export at {destination}"
+                    previous = next((
+                        record["productID"] for entry in reversed(session.actionHistory)
+                        if entry.actionStatus == pglActionStatus.SUCCESS
+                        for record in entry.actionProducts
+                        if record.get("name") == productName and record.get("kind") == "mrToolsSession"
+                        and record.get("recordStatus") == "committed"
+                    ), None)
+                    self.registerProduct(
+                        productName, "mrToolsSession", session=session, supersedesProductID=previous,
+                        metadata={
+                            "sessionDirectory": str(destination),
+                            "manifestPath": "Etc/pglExport.json",
+                            "manifestIdentity": pglExternalTool._fileIdentity(manifestPath),
+                        },
+                    )
                     self._publish(stagedSession, destination)
+                    session.mri.mlrDirectory = str(destination)
             except pglToolSetupError:
                 raise
             except (ValueError, OSError, RuntimeError) as error:
@@ -401,7 +537,8 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
         """Add a committed GLMsingle fit to an existing PGL-exported mrTools session."""
 
         product = Instance(pglProductSelector, default_value=None, allow_none=True, help="GLMsingle product selector. None uses the latest committed fit.")
-        sessionDirectory = Unicode(default_value=None, allow_none=True, isPath=True, help="mrTools session directory. None uses the latest successful MRI export.")
+        sessionDirectory = Unicode(default_value=None, allow_none=True, isPath=True, help="mrTools session folder. None uses the remembered folder, export history, or a folder picker.")
+        browse = Bool(False, help="Choose a mrTools session folder even when an export is already known.")
         model = Enum(["B", "C", "D"], default_value=None, allow_none=True, help="GLMsingle model. None uses the highest retained trial-beta model.")
         analysisName = Unicode("GLMsingle", help="Name for the new analysis in mrLoadRet.")
 
@@ -458,6 +595,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             import nibabel as nib
             import numpy as np
 
+            progress = currentProgress()
             group = exported.get("group")
             if exported.get("schemaVersion") not in (1, 2) or group not in ("Raw", "motionComp"):
                 raise ValueError("Use a session created by exportToMLR.")
@@ -469,7 +607,10 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             unitsToMM = {"mm": 1.0, "m": 1000.0, "um": 0.001}
             matched = []
             reference = None
-            for run in fit["runs"]:
+            runs = fit["runs"]
+            for index, run in enumerate(runs):
+                if progress is not None:
+                    progress(index / len(runs), f"Checking scan geometry — scan {index + 1} of {len(runs)}")
                 record = byUUID.get(run["scanUUID"])
                 if record is None:
                     raise ValueError(f"Fit scan {run['scanIndex']} is missing from the mrTools export.")
@@ -539,10 +680,13 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
         # Write the voxel-readable beta sidecar and overlay data for MATLAB
         ################################################################
         def _writeFit(self, staging, fit, arrays, shape, model):
+            from time import monotonic
+
             import h5py
             import numpy as np
             from scipy.io import savemat
 
+            progress = currentProgress()
             nVoxels, nTrials = fit["nVoxels"], fit["nTrials"]
             if (
                 nVoxels != np.prod(shape) or nTrials < 1 or arrays["betasmd"].shape != (nVoxels, nTrials)
@@ -575,6 +719,9 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 columnsByCondition[condition].append(column)
             repeatedColumns = [columns for columns in columnsByCondition if len(columns) >= 2]
             ncsnr = np.empty(nVoxels, dtype=np.float32)
+            if progress is not None:
+                progress(0.04, f"Writing betas and estimating ncsnr — 0/{nVoxels:,} voxels")
+                lastReport = monotonic()
             with h5py.File(staging / f"{self.analysisName}_betas.h5", "x") as output:
                 target = output.create_dataset(
                     "betas", shape=betas.shape, dtype=betas.dtype,
@@ -586,7 +733,13 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     block = np.asarray(betas[start:stop])
                     target[start:stop] = block
                     ncsnr[start:stop] = self._ncsnr(block, repeatedColumns)
+                    if progress is not None:
+                        now = monotonic()
+                        if stop == nVoxels or now - lastReport >= 0.5:
+                            progress(0.04 + 0.86 * stop / nVoxels, f"Writing betas and estimating ncsnr — {stop:,}/{nVoxels:,} voxels")
+                            lastReport = now
 
+            if progress is not None: progress(0.91, "Preparing mrTools overlays")
             maps = [
                 ("r2", f"Type {model} R2", arrays["R2"], [0, 100]),
                 ("ncsnr", "ncsnr", ncsnr, None),
@@ -611,6 +764,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     limits = [0, float(finite.max()) if finite.size and finite.max() > 0 else 1]
                 payload[key] = values.reshape(shape, order="C")
                 overlays.append({"key": key, "name": name, "range": limits})
+            if progress is not None: progress(0.97, "Saving mrTools overlay data")
             savemat(staging / "fit.mat", payload, do_compression=True)
             return overlays, [str(row["name"]) for row in conditions], "Beta (% BOLD)" if settings.get("wantpercentbold") else "Beta"
 
@@ -683,6 +837,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         ################################################################
         # Export the overlay and plot data beside one another without overwrite
         ################################################################
+        @operationProgress("Exporting GLMsingle to mrTools")
         def _run(self, session):
             import json
             import os
@@ -692,38 +847,51 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             from tempfile import TemporaryDirectory
 
             from .pglExternalTools import pglMATLAB, pglToolSetupError
+            from .pglPipeline import pglActionStatus
 
+            progress = currentProgress()
             try:
                 if session.mri is None: raise ValueError("Attach the MRI data and GLMsingle fit before exporting.")
                 if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", self.analysisName):
                     raise ValueError("Use an analysisName that starts with a letter and contains up to 63 letters, numbers, or underscores.")
-                directory = session.mri._resolveMLRDirectory(self.sessionDirectory)
+                progress(0, "Resolving the mrTools session folder")
+                directory = session.mri._resolveMLRDirectory(self.sessionDirectory, browse=self.browse, requireExport=True)
+                if directory is None:
+                    self.status = pglActionStatus.SKIPPED
+                    pglMessages.message("GLMsingle export canceled. No mrTools session was selected.")
+                    return
                 with (directory / "Etc" / "pglExport.json").open(encoding="utf-8") as source:
                     exported = json.load(source)
-                fit, model, arrays = self._fit(session)
-                group, matched, shape = self._matchScans(directory, fit, exported)
+                fit, model, arrays = progressCall(progress, 0.04, 0.12, "Loading the saved GLMsingle fit", self._fit, session)
+                group, matched, shape = progressCall(
+                    progress, 0.12, 0.19, "Checking scan geometry", self._matchScans, directory, fit, exported,
+                )
                 analysisDirectory = directory / group / "pglGLMsingle"
                 analysisPath = analysisDirectory / f"{self.analysisName}.mat"
                 sidecarPath = analysisDirectory / f"{self.analysisName}_betas.h5"
                 if any(os.path.lexists(path) for path in (analysisPath, sidecarPath)):
                     raise FileExistsError(f"Analysis {self.analysisName} already exists. Choose a new analysisName.")
+                progress(0.19, "Checking MATLAB availability")
                 matlab = pglMATLAB()
-                matlab._requireAvailable()
+                progressCall(progress, 0.19, 0.28, "Checking MATLAB availability", matlab._requireAvailable)
                 with TemporaryDirectory(prefix=".pgl-glmsingle-", dir=directory) as temporary:
                     staging = Path(temporary)
                     stagedSession = staging / "session"
                     (stagedSession / group).mkdir(parents=True)
                     shutil.copyfile(directory / "mrSession.mat", stagedSession / "mrSession.mat")
-                    overlays, labels, betaLabel = self._writeFit(staging, fit, arrays, shape, model)
+                    overlays, labels, betaLabel = progressCall(
+                        progress, 0.28, 0.82, "Preparing beta and HRF data", self._writeFit, staging, fit, arrays, shape, model,
+                    )
                     (staging / "analysis.json").write_text(json.dumps({
                         "name": self.analysisName, "group": group, "scans": matched, "shape": shape,
                         "productID": fit["productID"], "model": model, "conditionLabels": labels,
                         "betaLabel": betaLabel, "betaFile": sidecarPath.name, "nTrials": fit["nTrials"],
                         "overlays": overlays,
                     }, ensure_ascii=True), encoding="utf-8")
-                    self._initialize(staging, matlab)
+                    progressCall(progress, 0.82, 0.97, "Building and verifying the analysis in MATLAB", self._initialize, staging, matlab)
 
                     # Publish the sidecar first. The analysis file marks a complete export.
+                    progress(0.97, "Publishing the verified GLMsingle analysis")
                     analysisDirectory.mkdir(exist_ok=True)
                     os.link(staging / sidecarPath.name, sidecarPath)
                     try:

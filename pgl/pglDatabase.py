@@ -10184,6 +10184,7 @@ class pglDatabase:
         historySnapshot = cls._sessionHistoryBytes(session, acquisition=False)
 
         scans = list(mriData.scans) if mriData is not None else []
+        mlrDirectory = mriData.mlrDirectory if mriData is not None else None
         scanSnapshots = [
             {
                 "uuid": scan.uuid,
@@ -10218,6 +10219,8 @@ class pglDatabase:
                 raise ValueError("Scan/run correspondence changed while saving.")
 
             if mriData is not None:
+                if mriData.mlrDirectory != mlrDirectory:
+                    raise ValueError("The mrTools session folder changed while saving.")
                 currentScans = list(mriData.scans)
                 if len(currentScans) != len(scans) or any(left is not right for left, right in zip(currentScans, scans)):
                     raise ValueError("MRI scan collection changed while saving.")
@@ -11180,6 +11183,7 @@ class pglDatabase:
             raise TypeError("MRI checkpoint staging requires a pglMRI instance.")
 
         scans = list(mri.scans)
+        mlrDirectory = mri.mlrDirectory
         if not scans:
             raise ValueError("MRI checkpoint staging requires at least one scan.")
 
@@ -11235,6 +11239,8 @@ class pglDatabase:
 
         def requireUnchanged():
             """Inspect runtime bindings and metadata without resolving data."""
+            if mri.mlrDirectory != mlrDirectory:
+                raise ValueError("The mrTools session folder changed during checkpoint staging.")
             current = list(mri.scans)
             if len(current) != len(scans) or any(left is not right for left, right in zip(current, scans)):
                 raise ValueError("MRI collection changed during checkpoint staging.")
@@ -11407,6 +11413,7 @@ class pglDatabase:
             files.append({"name": logicalName, **identity})
 
         descriptor = {"contract": "pgl.mri.derived.v1", "scans": records}
+        if mlrDirectory is not None: descriptor["mlrDirectory"] = mlrDirectory
         pglMRIBundle.validateDerivedDescriptor(descriptor)
         requireUnchanged()
 
@@ -12606,6 +12613,7 @@ class pglDatabase:
         historyBytes = cls._sessionHistoryBytes(session, acquisition=False)
 
         scans = list(mriData.scans) if hasMRI else []
+        mlrDirectory = mriData.mlrDirectory if mriData is not None else None
         scanSnapshots = [
             {
                 "uuid": scan.uuid,
@@ -12641,6 +12649,8 @@ class pglDatabase:
                 raise ValueError("Scan/run correspondence changed during checkpoint staging.")
 
             if hasMRI:
+                if mriData.mlrDirectory != mlrDirectory:
+                    raise ValueError("The mrTools session folder changed during checkpoint staging.")
                 currentScans = list(mriData.scans)
                 if len(currentScans) != len(scans) or any(left is not right for left, right in zip(currentScans, scans)):
                     raise ValueError("MRI scan collection changed during checkpoint staging.")

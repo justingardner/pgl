@@ -538,10 +538,13 @@ class pglExperimentBase(pglStateDataSettings):
         pglMessages.message(f"Selected {taskLabel(index, tasks[index])}: most recorded trial STARTs ({maxTrials}); no task is marked main.")
         return tasks[index]
 
-    def getTrialsInfo(self, parameterName=None, taskName=None, *, segmentNum=None, includeBlank=False, direction="nearest"):
-        """Group recorded trial information by stimulus or parameter.
+    # ================================================================
+    def getTrialsInfo(self, parameterName=None, taskName=None, *, segmentNum=None, includeBlank=False, direction="nearest", groupAll=False):
+        """Group recorded trial information by stimulus, parameter, or pooled condition.
 
         parameterName=None groups by stimulus; otherwise groups by parameter.
+        groupAll=True pools trials into one group and supports tasks without a
+        stimulus database. Recorded blank trials are excluded unless includeBlank.
         taskName=None uses getMainTask(). Explicit names match taskName first,
         then taskSaveName, case-insensitively.
 
@@ -607,6 +610,10 @@ class pglExperimentBase(pglStateDataSettings):
 
         if type(includeBlank) is not bool:
             raise TypeError("includeBlank must be Boolean.")
+        if type(groupAll) is not bool:
+            raise TypeError("groupAll must be Boolean.")
+        if groupAll and parameterName is not None:
+            raise ValueError("Select groupAll or parameterName.")
         if parameterName is not None and includeBlank:
             raise ValueError("includeBlank applies only to stimulus grouping.")
         if direction not in ("nearest", "before", "after"):
@@ -685,8 +692,11 @@ class pglExperimentBase(pglStateDataSettings):
         else:
             database = task.stimulusDatabase
             if not isinstance(database, pglStimulusDatabase):
-                pglMessages.warning("The selected task has no pglStimulusDatabase.", level=1)
-                return None
+                if not groupAll:
+                    pglMessages.warning("The selected task has no pglStimulusDatabase.", level=1)
+                    return None
+                database = None
+            if groupAll: groups = {0: newGroup()}
 
         # Index recorded START events once. Never accidentally use a trial END.
         # Segment events have no trialNum: associate them through event order,
@@ -768,7 +778,7 @@ class pglExperimentBase(pglStateDataSettings):
 
                 groupIndex = matchingGroups[0]
 
-            else:
+            elif database is not None:
                 if not 0 <= trialIndex < database.nTrials:
                     raise ValueError(f"Trial {trialIndex} has no corresponding stimulus trial.")
 
@@ -793,8 +803,10 @@ class pglExperimentBase(pglStateDataSettings):
                     if trial.stimulus is not database.stimuli[stimulusNum]:
                         raise ValueError("Trial stimulus differs from the current inventory.")
 
-                groupIndex = stimulusNum
+                groupIndex = 0 if groupAll else stimulusNum
                 if groupIndex not in groups: groups[groupIndex] = newGroup()
+            else:
+                groupIndex = 0
 
             # The matcher returns zero-based behavioral trigger indices.
             # Retain None: absence of a trigger match must not erase a trial.
@@ -829,6 +841,11 @@ class pglExperimentBase(pglStateDataSettings):
                 "parameter": parameter,
             }
 
+        elif groupAll:
+            groupIndices = [0]
+            groupNames = ["All stimuli"]
+            groupValues = list(groupNames)
+            extra = {}
         else:
             # Inventory order, with the optional blank group last.
             groupIndices = sorted(groups, key=lambda index: (index == blankStimulusNum, index))
@@ -868,7 +885,7 @@ class pglExperimentBase(pglStateDataSettings):
         return SimpleNamespace(
             taskName=task.settings.taskName,
             taskSaveName=task.settings.taskSaveName,
-            groupBy="parameter" if parameter is not None else "stimulus",
+            groupBy="all" if groupAll else ("parameter" if parameter is not None else "stimulus"),
             segmentNum=segmentNum,
             direction=direction,
             groupValues=groupValues,

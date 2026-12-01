@@ -1705,6 +1705,7 @@ class pglMRI(pglActionable):
 
     scans = List(Instance(pglMRIScan), help="Ordered MRI scans")
     dataMatrices = Dict(default_value={},help="MRI-owned scientific matrices, including retained image stages and analysis results; persisted explicitly through session checkpoint integration",serialize=False)
+    mlrDirectory = Unicode(default_value=None, allow_none=True, help="Last verified local mrTools session folder. Saved with derived MRI checkpoints.")
     _sessionReference = Any(default_value=None, allow_none=True, help="Runtime weak reference to the owning session", serialize=False)
 
     def add(self, filename, *, name=None, sourceMetadata=None, sidecar=None):
@@ -2224,65 +2225,112 @@ class pglMRI(pglActionable):
             return None
         
     ################################################################
-    # Resolve an explicit or most recently exported mrTools directory
+    # Try the remembered folder before resolving the latest export history
     ################################################################
-    def _resolveMLRDirectory(self, sessionDirectory=None):
+    def _candidateMLRDirectories(self):
         from .pglPipeline import pglActionStatus
 
-        if sessionDirectory is None:
-            session = self._getSession(required=False)
-            history = session.actionHistory if session is not None else ()
-            export = next((
-                entry for entry in reversed(history)
-                if entry.actionName in ("exportToMLR", "exportToMrTools") and entry.actionStatus == pglActionStatus.SUCCESS
-            ), None)
-            destination = export.actionSettings.get("destination") if export is not None else None
-            if not destination:
-                raise ValueError("No successful mrTools export was found. Run exportToMLR or supply sessionDirectory.")
-            sessionDirectory = Path(destination).expanduser()
-            if not sessionDirectory.is_absolute():
-                # The batch staging directory was created beside the export.
-                for invocation in reversed(export.actionInvocations):
-                    specification = invocation.get("specification", {})
-                    workingDirectory = specification.get("workingDirectory")
-                    if invocation.get("status") == "success" and workingDirectory and Path(workingDirectory).name.startswith(".pgl-mrtools-"):
-                        sessionDirectory = Path(workingDirectory).parent / sessionDirectory.name
-                        break
-                if not sessionDirectory.is_absolute():
-                    raise ValueError("The export history contains only a relative path. Supply sessionDirectory explicitly.")
+        if self.mlrDirectory is not None: yield self.mlrDirectory
+        session = self._getSession(required=False)
+        history = session.actionHistory if session is not None else ()
+        export = next((
+            entry for entry in reversed(history)
+            if entry.actionName in ("exportToMLR", "exportToMrTools") and entry.actionStatus == pglActionStatus.SUCCESS
+        ), None)
+        if export is None: return
+        destination = next((
+            product["metadata"]["sessionDirectory"] for product in export.actionProducts
+            if product.get("kind") == "mrToolsSession" and product.get("recordStatus") == "committed"
+        ), None)
+        # Older exports configured the whole session directory as destination.
+        if not destination: destination = export.actionSettings.get("destination")
+        if not destination: return
+        directory = Path(destination).expanduser()
+        if directory.is_absolute():
+            yield directory
+            return
+        for invocation in reversed(export.actionInvocations):
+            working = invocation.get("specification", {}).get("workingDirectory")
+            if invocation.get("status") == "success" and working and Path(working).name.startswith(".pgl-mrtools-"):
+                yield Path(working).parent / directory.name
+                return
 
-        directory = Path(sessionDirectory).expanduser().resolve()
-        if not (directory / "mrSession.mat").is_file():
-            raise FileNotFoundError(f"No mrSession.mat in {directory}. If the export moved, supply its current directory.")
-        return directory
+    ################################################################
+    # Resolve and remember the folder used by viewers and export actions
+    ################################################################
+    def _resolveMLRDirectory(self, sessionDirectory=None, *, browse=False, requireExport=False):
+        def remember(candidate):
+            """Check the files needed by this caller before remembering the path."""
+            directory = Path(candidate).expanduser().resolve()
+            if not (directory / "mrSession.mat").is_file():
+                raise FileNotFoundError(f"No mrSession.mat in {directory}. Select the folder containing the session file.")
+            if requireExport and not (directory / "Etc" / "pglExport.json").is_file():
+                raise FileNotFoundError(f"No Etc/pglExport.json in {directory}. Select a session made by exportToMLR.")
+            self.mlrDirectory = str(directory)
+            return directory
+
+        if sessionDirectory is not None and not browse: return remember(sessionDirectory)
+
+        initialDirectory = sessionDirectory or self.mlrDirectory
+        if not browse:
+            for candidate in self._candidateMLRDirectories():
+                try:
+                    return remember(candidate)
+                except (OSError, RuntimeError):
+                    if initialDirectory is None: initialDirectory = candidate
+
+        from .pglDialog import pglDialogs
+
+        pglMessages.printHeader("Select an mrTools session")
+        if requireExport:
+            pglMessages.print("Choose the session folder created by exportToMLR. It contains mrSession.mat and Etc/pglExport.json.")
+        else:
+            pglMessages.print("Choose the session-named folder that contains mrSession.mat, inside your export destination.")
+        while True:
+            selected = pglDialogs.selectDirectory(
+                "mrTools session folder — Choose the folder containing mrSession.mat",
+                initialDirectory=initialDirectory,
+            )
+            if selected is None: return None
+            try:
+                return remember(selected)
+            except (OSError, RuntimeError) as error:
+                pglMessages.warning(str(error), level=1)
+                initialDirectory = selected
+
+    ################################################################
+    # Resolve the session directory directly
+    ################################################################
+    def getMLRDirectory(self, sessionDirectory=None, *, browse=False):
+        """Return and remember a verified mrTools folder, or None on cancellation."""
+        try:
+            return self._resolveMLRDirectory(sessionDirectory, browse=browse)
+        except (TypeError, ValueError, OSError, RuntimeError) as error:
+            pglMessages.warning(f"Could not find a mrTools session. {error}")
+            return None
 
     ################################################################
     # Open an exported mrTools session in mrLoadRet
     ################################################################
-    def openMLR(self, sessionDirectory=None, *, matlabExecutable=None, installation=None, timeout=None):
+    def openMLR(self, sessionDirectory=None, *, browse=False, matlabExecutable=None, installation=None, timeout=None):
         """Open mrLoadRet without MATLAB Desktop and return its viewer record.
 
-        By default use the owning session's most recent successful mrTools
-        export. Pass a local session directory to open a moved or older export.
-        The returned tool retains its MATLAB Engine session for the viewer.
+        Uses the remembered folder or the latest available export, with a folder
+        picker as fallback. Pass browse=True to choose a folder directly.
+        Pass sessionDirectory to open a known folder by path.
+        Uses the configured MATLAB installation. The viewer can also run in a
+        standalone MATLAB process when this kernel lacks the Python Engine.
         """
         from .pglExternalTools import pglMATLAB
 
         try:
-            directory = self._resolveMLRDirectory(sessionDirectory)
+            directory = self._resolveMLRDirectory(sessionDirectory, browse=browse)
+            if directory is None: return None
+
             matlab = pglMATLAB.getViewerSession(
                 matlabExecutable=matlabExecutable, installation=installation, sessionDirectory=directory,
             )
-            matlab.startSession(desktop=False)
-            implementation = matlab.feval("which", "mrLoadRet", nargout=1, timeout=timeout)
-            if not implementation:
-                raise RuntimeError("mrLoadRet is not on MATLAB's path. Check the mrTools directory in PGL's MATLAB settings.")
-            matlab.feval("cd", str(directory), nargout=0, timeout=timeout)
-            if not matlab.eval("~isempty(mrLoadRet())", nargout=1, timeout=timeout):
-                raise RuntimeError(f"mrLoadRet did not open the session at {directory}. Check MATLAB's output.")
-            matlab.feval("drawnow", nargout=0, timeout=timeout)
-            pglMessages.message(f"Opened mrLoadRet session at {directory}")
-            return {"tool": matlab, "sessionDirectory": directory, "mrLoadRet": implementation}
+            return matlab.openMrLoadRet(directory, timeout=timeout)
 
         except Exception as error:
             pglMessages.warning(f"mrLoadRet could not be opened. {error}")
@@ -4021,6 +4069,7 @@ class pglMRIBundle:
 
         mri = pglMRI()
         mri.scans = scans
+        mri.mlrDirectory = descriptor.get("mlrDirectory")
         return mri
     
     ################################################################
@@ -4061,6 +4110,7 @@ class pglMRIBundle:
 
         scans = list(mri.scans)
         if not scans: raise ValueError("Derived MRI export requires at least one scan.")
+        mlrDirectory = mri.mlrDirectory
 
         pathText = os.fspath(dataPath)
         if not isinstance(pathText, str) or not pathText.strip():
@@ -4157,6 +4207,8 @@ class pglMRIBundle:
 
         def requireUnchanged():
             """Detect collection, metadata, and source-binding replacement."""
+            if mri.mlrDirectory != mlrDirectory:
+                raise ValueError("The mrTools session folder changed during MRI export.")
             current = list(mri.scans)
             if len(current) != len(scans) or any(left is not right for left, right in zip(current, scans)):
                 raise ValueError("MRI collection changed during export.")
@@ -4240,6 +4292,7 @@ class pglMRIBundle:
             "contract": "pgl.mri.derived.v1",
             "scans": records,
         }
+        if mlrDirectory is not None: descriptor["mlrDirectory"] = mlrDirectory
         cls.validateDerivedDescriptor(descriptor)
         requireUnchanged()
 
@@ -4276,9 +4329,19 @@ class pglMRIBundle:
         Does not read NIfTI payloads or mutate the supplied descriptor.
         """
         from copy import deepcopy
+        from pathlib import PurePosixPath, PureWindowsPath
 
-        if type(descriptor) is not dict or set(descriptor) != {"contract", "scans"}:
+        if type(descriptor) is not dict or set(descriptor) not in (
+            {"contract", "scans"}, {"contract", "scans", "mlrDirectory"},
+        ):
             raise ValueError("Invalid derived MRI descriptor fields.")
+        if "mlrDirectory" in descriptor:
+            directory = descriptor["mlrDirectory"]
+            if (
+                not isinstance(directory, str) or any(char in directory for char in ("\x00", "\n", "\r"))
+                or not (PurePosixPath(directory).is_absolute() or PureWindowsPath(directory).is_absolute())
+            ):
+                raise ValueError("The saved mrTools session folder must be an absolute local path.")
         if descriptor["contract"] != "pgl.mri.derived.v1":
             raise ValueError("Unsupported derived MRI descriptor contract.")
         if type(descriptor["scans"]) is not list or not descriptor["scans"]:

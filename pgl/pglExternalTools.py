@@ -7868,6 +7868,132 @@ print(marker + json.dumps(record, allow_nan=False), flush=True)
             sessions[key] = tool
         return sessions[key]
 
+    ################################################################
+    # Open a complete mrTools session with the selected MATLAB installation
+    ################################################################
+    def openMrLoadRet(self, sessionDirectory, *, timeout=None):
+        """Open mrLoadRet without MATLAB Desktop, using Engine when installed."""
+        from pathlib import Path
+
+        from .pglMessages import pglMessages
+
+        self._requireInteractiveContext()
+        self._checkEngineTimeout(timeout)
+        directory = Path(sessionDirectory).expanduser().resolve()
+        if not (directory / "mrSession.mat").is_file():
+            raise FileNotFoundError(f"Select a mrTools session folder containing mrSession.mat: {directory}")
+
+        try:
+            self.startSession(desktop=False, timeout=120 if timeout is None else timeout)
+        except ModuleNotFoundError as error:
+            if error.name not in ("matlab", "matlab.engine"): raise
+            pglMessages.message("This Python kernel has no MATLAB Engine. Opening mrLoadRet through the configured MATLAB executable.")
+            result = self._launchMrLoadRet(directory, timeout=120 if timeout is None else timeout)
+        else:
+            implementation = self.feval("which", "mrLoadRet", nargout=1, timeout=timeout)
+            if not implementation:
+                raise RuntimeError("mrLoadRet is not on MATLAB's path. Check the mrTools directory in PGL's MATLAB settings.")
+            self.feval("cd", str(directory), nargout=0, timeout=timeout)
+            if not self.eval("~isempty(mrLoadRet())", nargout=1, timeout=timeout):
+                raise RuntimeError(f"mrLoadRet did not open the session at {directory}. Check MATLAB's output.")
+            self.feval("drawnow", nargout=0, timeout=timeout)
+            result = {"mrLoadRet": implementation}
+
+        pglMessages.message(f"Opened mrLoadRet session at {directory}")
+        return {"tool": self, "sessionDirectory": directory, **result}
+
+    ################################################################
+    # Launch mrLoadRet in a standalone MATLAB process
+    ################################################################
+    def _launchMrLoadRet(self, directory, *, timeout):
+        import json
+        import os
+        import subprocess
+        import time
+
+        toolboxes = self._resolvedToolboxPaths()
+        working = self._newMatlabDirectory("pgl-mrloadret-")
+        script = working / "openMrLoadRet.m"
+        ready = working / "ready.txt"
+        log = working / "matlab.log"
+        (working / "viewer.json").write_text(json.dumps({
+            "directory": str(directory), "toolboxes": [path for path in toolboxes.values() if path],
+            "ready": str(ready),
+        }), encoding="utf-8")
+        script.write_text(r"""
+config = jsondecode(fileread(fullfile(fileparts(mfilename('fullpath')), 'viewer.json')));
+for index = 1:numel(config.toolboxes)
+    addpath(genpath(config.toolboxes{index}));
+end
+cd(config.directory);
+implementation = which('mrLoadRet');
+assert(~isempty(implementation), 'Configure the mrTools directory in PGL MATLAB settings.');
+view = mrLoadRet();
+assert(~isempty(view), 'mrLoadRet did not open the selected session.');
+window = viewGet(view, 'figNum');
+assert(isscalar(window) && isgraphics(window), 'mrLoadRet did not create a viewer window.');
+drawnow;
+signal = fopen(config.ready, 'w', 'n', 'UTF-8');
+assert(signal ~= -1, 'Could not record the viewer startup result.');
+fprintf(signal, '%s\n', implementation);
+fclose(signal);
+waitfor(window);
+""", encoding="utf-8")
+        environment = dict(os.environ, PGL_MRLOADRET_SCRIPT=str(script))
+        # Keep the process alive while the graphical viewer is open.
+        startupOptions = ["-nodesktop"]
+        if os.name == "nt": startupOptions.append("-wait")
+        command = [
+            str(self.executable), *startupOptions, "-r",
+            "try, run(getenv('PGL_MRLOADRET_SCRIPT')); catch err, disp(getReport(err)); exit(1); end; exit(0);",
+        ]
+        with log.open("wb") as output:
+            process = subprocess.Popen(
+                command, cwd=working, env=environment, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=os.name == "posix",
+            )
+
+        deadline = time.monotonic() + timeout
+        try:
+            while process.poll() is None:
+                if ready.is_file():
+                    implementation = ready.read_text(encoding="utf-8")
+                    if implementation.endswith("\n"):
+                        return {"mrLoadRet": implementation.strip(), "process": process, "logPath": log}
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"mrLoadRet did not report startup within {timeout:g} seconds. MATLAB log: {log}")
+                time.sleep(0.1)
+            raise RuntimeError(f"MATLAB exited with status {process.returncode} during mrLoadRet startup. See {log}")
+        except BaseException:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            raise
+
+    ################################################################
+    # Resolve configured toolbox directories for Engine and executable viewers
+    ################################################################
+    def _resolvedToolboxPaths(self):
+        from pathlib import Path
+
+        resolved = {}
+        for label, configured in (("mgl", self.mglDirectory), ("mrTools", self.mrToolsDirectory)):
+            if not configured.strip():
+                resolved[label] = None
+                continue
+            directory = Path(configured).expanduser().resolve()
+            if not directory.is_dir():
+                raise FileNotFoundError(f"Configured {label} directory is unavailable: {directory}. Configure an existing checkout or clear the field.")
+            resolved[label] = str(directory)
+        return resolved
+
+    ################################################################
+    # Configure toolbox paths in an Engine session
+    ################################################################
     def _configureToolboxPaths(self, *, timeout=60.0):
         """Configure this session using addpath(genpath(directory)).
 
@@ -7881,24 +8007,7 @@ print(marker + json.dumps(record, allow_nan=False), flush=True)
         If an Engine call fails partway through, the session and logs remain;
         successful earlier path changes are not rolled back.
         """
-        from pathlib import Path
-
-        resolved = {}
-        for label, configured in (
-            ("mgl", self.mglDirectory),
-            ("mrTools", self.mrToolsDirectory),
-        ):
-            if not configured.strip():
-                resolved[label] = None
-                continue
-            directory = Path(configured).expanduser().resolve()
-            if not directory.is_dir():
-                raise FileNotFoundError(
-                    f"Configured {label} directory is unavailable: {directory}. "
-                    "Configure an existing checkout or clear the field to disable it. "
-                    "No download was attempted."
-                )
-            resolved[label] = str(directory)
+        resolved = self._resolvedToolboxPaths()
 
         report = {"directories": resolved, "mlrVol": None}
         for label, directory in resolved.items():
