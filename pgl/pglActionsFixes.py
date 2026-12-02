@@ -961,6 +961,225 @@ class pglActionsFixes(pglActionCollection):
                 )
 
     ################################################################
+    # Fill missing volume triggers and remove a manual final trigger
+    ################################################################
+    class fixVolumeTimes(pglAction):
+        """Fill clearly missing volume triggers and remove a manual final trigger.
+
+        Uses run.data.getVolumeTimingDiagnostics(), the same analysis that the
+        run printout uses for possible missing volumes:
+            A gap near a multiple of the median trigger interval is filled
+            with evenly spaced triggers, but only when the filled spacing is
+            within maxStd standard deviations of the regular intervals (those
+            without a missing volume). Otherwise the action fails, so an
+            irregular gap is never papered over.
+            A final gap longer than 1.5x the median (and not near 2x) is a
+            suspected manually added trigger; that final trigger is removed.
+
+        Configuring with a session prints what will change in each run and
+        warns when the run would fail. Other interval discrepancies are left
+        unchanged. Inserted triggers are marked isEstimated=True with
+        timestampMethod="evenlySpacedMissingVolume". Raw keyboard and digital
+        events are not changed. Running again on a repaired run changes nothing.
+
+        Run before extracting the behavioral matrix. Updates the working
+        session only; saveSession() records the repaired triggers.
+
+        Usage:
+            session = pglActionsFixes.fixVolumeTimes.execute(session=session)
+        """
+
+        runIndices = List(Int(), default_value=None, allow_none=True, help="Zero-based behavioral run indices; None repairs all runs")
+        maxStd = Float(2.0, help="Largest allowed difference between a filled interval and the regular-interval mean, in standard deviations")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "2.0"
+
+        ################################################################
+        # Configure and preview the repairs for each run
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            super().configure(session=session, **kwargs)
+            if session is None: return
+
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"fixVolumeTimes: {error}")
+                return
+
+            self._printPlan(plan)
+            failing = [record["runIndex"] for record in plan if record["problems"]]
+            if failing:
+                pglMessages.warning(f"fixVolumeTimes will fail: run(s) {failing} have missing-volume gaps too irregular to fill (listed above). Nothing will be changed. Exclude those runs with runIndices, or raise maxStd if the gaps are acceptable.")
+
+        ################################################################
+        # Analyze each selected run with the shared timing diagnostics
+        ################################################################
+        def _plan(self, session):
+            """Return one repair record per selected run; raises ValueError for invalid settings."""
+            if not isinstance(session, pglSession): raise TypeError("Supply a pglSession.")
+            runs = list(session.runs or [])
+            if not runs: raise ValueError("The session has no behavioral runs.")
+            if "behavior" in session.dataMatrices: raise ValueError("A cached behavioral matrix already exists. Fix volume times before extracting behavioral data (getBehaviorData/getBehaviorTable).")
+
+            selected = list(range(len(runs))) if self.runIndices is None else list(self.runIndices)
+            if not selected: raise ValueError("runIndices must be nonempty, or None for all runs.")
+            invalid = [index for index in selected if not 0 <= index < len(runs)]
+            if invalid: raise ValueError(f"runIndices {invalid} are out of range; the session has runs 0-{len(runs) - 1}.")
+            if len(set(selected)) != len(selected): raise ValueError("runIndices must not contain duplicates.")
+
+            plan = []
+            for runIndex in selected:
+                record = {"runIndex": runIndex, "nVolumes": 0, "median": None, "regularMean": None, "regularStd": None, "fills": [], "removeFinal": None, "problems": [], "nOtherDiscrepancies": 0}
+                plan.append(record)
+                runData = runs[runIndex].data
+                if runData is None:
+                    record["problems"].append("experiment data is unavailable")
+                    continue
+
+                diagnostics = runData.getVolumeTimingDiagnostics(repairStdLimit=self.maxStd)
+                record.update(nVolumes=diagnostics["nVolumes"], median=diagnostics["median"], regularMean=diagnostics["regularMean"], regularStd=diagnostics["regularStd"])
+                if not diagnostics["valid"]:
+                    record["problems"].append(diagnostics["error"])
+                    continue
+
+                for gap in diagnostics["missingIntervals"]:
+                    if gap["repairable"]: record["fills"].append({"afterTrigger": gap["firstTrigger"], "interval": gap["interval"], "nMissing": gap["nMissing"], "spacing": gap["adjustedInterval"]})
+                    else: record["problems"].append(f"trigger {gap['firstTrigger']} → {gap['secondTrigger']} (gap {gap['interval']:.3f}s): {gap['repairReason']}")
+
+                manualFinal = diagnostics["suspectedManualFinal"]
+                if manualFinal is not None: record["removeFinal"] = {"trigger": manualFinal["secondTrigger"], "interval": manualFinal["interval"]}
+                record["nOtherDiscrepancies"] = sum(1 for interval in diagnostics["timingIntervals"] if not interval["nMissing"])
+            return plan
+
+        # ==============================================================
+        def _printPlan(self, plan):
+            pglMessages.print(f"Volume trigger repairs (fill gaps within {self.maxStd:g} std of the regular intervals):")
+            for record in plan:
+                timing = f"median {record['median']:.3f}s" if record["median"] is not None else "no intervals"
+                if record["regularStd"] is not None: timing += f", regular {record['regularMean']:.4f} ± {record['regularStd']:.4f}s"
+                changes = record["fills"] or record["removeFinal"] or record["problems"]
+                pglMessages.print(f"  Run {record['runIndex']}: {record['nVolumes']} triggers, {timing}{'' if changes else ' — no changes'}")
+                for fill in record["fills"]:
+                    pglMessages.print(f"    Fill {fill['nMissing']} missing volume(s) between triggers {fill['afterTrigger']} → {fill['afterTrigger'] + 1} (gap {fill['interval']:.3f}s, spacing {fill['spacing']:.4f}s)")
+                if record["removeFinal"]:
+                    pglMessages.print(f"    Remove suspected manual final trigger {record['removeFinal']['trigger']} (gap {record['removeFinal']['interval']:.3f}s)")
+                for problem in record["problems"]:
+                    pglMessages.print(f"    \033[31mCannot fix: {problem}\033[0m")
+                if record["nOtherDiscrepancies"]:
+                    pglMessages.print(f"    {record['nOtherDiscrepancies']} other interval timing discrepancy(ies) left unchanged")
+
+        ################################################################
+        # Apply all repairs after every run validates
+        ################################################################
+        def _run(self, session):
+            import math
+            from uuid import uuid4
+
+            # Reset runtime reporting when an action instance is reused.
+            self._executionApplication = {"schemaVersion": 1, "operation": "fixVolumeTimes", "applicationStatus": "notStarted", "maxStd": self.maxStd, "runs": []}
+
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                self.setError(f"Volume triggers were not changed: {error}")
+                return None
+
+            failing = [f"run {record['runIndex']}: {problem}" for record in plan for problem in record["problems"]]
+            if failing:
+                self.setError("Volume triggers were not changed. These missing-volume gaps are too irregular to fill: " + "; ".join(failing) + ". Exclude those runs with runIndices, or raise maxStd if the gaps are acceptable.")
+                return None
+
+            actionID = self.actionHistory[-1].actionID
+            prepared = []
+            records = []
+
+            for record in plan:
+                if not record["fills"] and record["removeFinal"] is None: continue
+                runData = session.runs[record["runIndex"]].data
+                originalEvents = list(runData.events)
+                volumePositions = [index for index, event in enumerate(originalEvents) if event.type == "volumeTrigger"]
+
+                # Evenly spaced triggers for each gap, keyed by the position of
+                # the trigger that opens it (diagnostics count triggers from 1).
+                generatedByPosition = {}
+                filled = []
+                for fill in record["fills"]:
+                    startTime = float(originalEvents[volumePositions[fill["afterTrigger"] - 1]].timestamp)
+                    generated = []
+                    for step in range(1, fill["nMissing"] + 1):
+                        event = pglEventVolumeTrigger(timestamp=startTime + step * fill["spacing"])
+                        event.eventId = str(uuid4())
+                        event.sourceType = "fixVolumeTimes"
+                        event.isEstimated = True
+                        event.timestampMethod = "evenlySpacedMissingVolume"
+                        event.repairActionID = actionID
+                        generated.append(event)
+                    generatedByPosition[volumePositions[fill["afterTrigger"] - 1]] = generated
+                    filled.append({"afterTrigger": fill["afterTrigger"], "nMissing": fill["nMissing"], "timestamps": [event.timestamp for event in generated]})
+
+                removedPosition = volumePositions[-1] if record["removeFinal"] else None
+
+                # Insert generated triggers before the next recorded event at or
+                # after their time, never before the trigger that opens the gap.
+                # Recorded events are never reordered.
+                events = []
+                pending = []
+                for position, event in enumerate(originalEvents):
+                    timestamp = getattr(event, "timestamp", None)
+                    if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool) and math.isfinite(timestamp):
+                        while pending and pending[0].timestamp <= timestamp: events.append(pending.pop(0))
+                    if position == removedPosition: continue
+                    events.append(event)
+                    pending.extend(generatedByPosition.get(position, []))
+                events.extend(pending)
+
+                removed = None
+                if removedPosition is not None: removed = {"trigger": record["removeFinal"]["trigger"], "timestamp": originalEvents[removedPosition].timestamp, "interval": record["removeFinal"]["interval"]}
+                records.append({"runIndex": record["runIndex"], "nVolumesBefore": len(volumePositions), "nVolumesAfter": sum(event.type == "volumeTrigger" for event in events), "filled": filled, "removedFinal": removed})
+                prepared.append((runData, originalEvents, events))
+
+            # Check all event collections before beginning assignment.
+            for runData, originalEvents, events in prepared:
+                currentEvents = runData.events
+                if len(currentEvents) != len(originalEvents) or any(current is not original for current, original in zip(currentEvents, originalEvents)):
+                    raise ValueError("An event collection changed while preparing the volume trigger repair.")
+
+            self._executionApplication["runs"] = records
+            if not prepared:
+                self._executionApplication["applicationStatus"] = "unchanged"
+                return session
+
+            self._executionApplication["applicationStatus"] = "running"
+            try:
+                for runData, originalEvents, events in prepared: runData.events = events
+            except BaseException:
+                # Framework failure handling marks the session unsafe to save.
+                self._executionApplication["applicationStatus"] = "failed"
+                raise
+
+            self._executionApplication["applicationStatus"] = "applied"
+            return session
+
+        ################################################################
+        # Report only after successful execution/history finalization
+        ################################################################
+        def _afterSuccess(self, session):
+            records = self._executionApplication["runs"]
+            if not records:
+                pglMessages.message("No missing volumes or manual final triggers to fix; nothing changed.")
+                return
+
+            for record in records:
+                nFilled = sum(fill["nMissing"] for fill in record["filled"])
+                parts = [f"filled {nFilled} missing volume(s)"] if nFilled else []
+                if record["removedFinal"]: parts.append(f"removed manual final trigger {record['removedFinal']['trigger']}")
+                pglMessages.message(f"Run {record['runIndex']}: {', '.join(parts)}; {record['nVolumesBefore']} → {record['nVolumesAfter']} volume triggers")
+            pglMessages.message("Use session.saveSession() to save the repaired triggers in a new checkpoint.")
+
+    ################################################################
     # Correct the subject ID recorded for behavioral runs
     ################################################################
     class setSubjectID(pglAction):
