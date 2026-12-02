@@ -61,6 +61,234 @@ end
                 raise RuntimeError("MATLAB exited before verifying the mrTools output. Review the MATLAB logs.")
 
     ################################################################
+    # Propose and set scan/run matches from recorded acquisition times
+    ################################################################
+    class matchScansToRuns(pglAction):
+        """Match behavioral runs to MRI scans by acquisition time.
+
+        Each run is anchored at its first volume trigger (its start time when
+        it has no triggers) and compared with each functional scan's recorded
+        acquisition start. The scanner and behavioral computer clocks may
+        differ, so a single clock offset is estimated: the offset that lines
+        up the most run/scan pairs within maxResidual seconds. Each run then
+        gets the closest remaining scan after removing that offset.
+
+        Only scans with an acquisition timestamp and more than one volume are
+        considered. Volume counts need not agree, for example when the run was
+        stopped before the scan; such pairs are printed in red with a note.
+
+        Configuring with a session prints the proposed matches with start
+        times, durations, volume counts, and TRs. Running sets them with
+        session.setScanRunMatches(), replacing any existing matches. Use
+        setScanRunMatches() directly to change a proposal by hand.
+
+        Usage:
+            session.configure(pglActionsMRI.matchScansToRuns)
+            session = session.run()
+        """
+
+        maxClockOffset = Float(300.0, min=0.0, help="Largest expected difference between the scanner and behavioral computer clocks, in seconds")
+        maxResidual = Float(30.0, min=0.0, help="Largest difference, after removing the clock offset, between a run's first trigger and its scan's start, in seconds")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+
+        ################################################################
+        # Configure and print the proposed matches
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            super().configure(session=session, **kwargs)
+            if session is None: return
+
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"matchScansToRuns: {error}")
+                return
+
+            self._printPlan(plan, session)
+            if not plan["pairs"]:
+                pglMessages.warning(f"matchScansToRuns found no run/scan pairs within {self.maxResidual:g} s after a clock offset of at most {self.maxClockOffset:g} s. Check the acquisition times above, raise maxClockOffset or maxResidual, or set matches with session.setScanRunMatches().")
+
+        ################################################################
+        # Collect run and scan timing, estimate the clock offset, and pair
+        ################################################################
+        def _plan(self, session):
+            """Return the proposed pairs and the timing used to choose them."""
+            import math
+            import numpy as np
+            from .pglSession import pglSession
+            from .pglPlots import pglScanTimelinePlot
+
+            if not isinstance(session, pglSession): raise TypeError("Supply a pglSession.")
+            runs = list(session.runs or [])
+            scans = list(session.mri.scans) if session.mri is not None else []
+            if not runs: raise ValueError("The session has no behavioral runs.")
+            if not scans: raise ValueError("The session has no MRI scans. Load them first, for example with pglActions.loadFlywheel.")
+
+            # Behavioral timing on the behavioral computer's clock (UTC seconds).
+            runInfo, unusableRuns = [], []
+            for runIndex, run in enumerate(runs):
+                try:
+                    data = run.data
+                    if data is None: raise ValueError("experiment data is unavailable")
+                    start = pglScanTimelinePlot.getUtcSeconds(data.startDateTime, "startDateTime")
+                    triggers = [start + pglScanTimelinePlot.getEventOffset(event, data.startTime, runIndex) for event in data.events if event.type == "volumeTrigger"]
+                except ValueError as error:
+                    unusableRuns.append({"runIndex": runIndex, "reason": str(error)})
+                    continue
+                tr = float(np.median(np.diff(triggers))) if len(triggers) > 1 else None
+                duration = triggers[-1] - triggers[0] + tr if tr is not None else float(data.endTime - data.startTime)
+                runInfo.append({"runIndex": runIndex, "start": start, "firstTrigger": triggers[0] if triggers else None, "anchor": triggers[0] if triggers else start, "nTriggers": len(triggers), "tr": tr, "duration": duration})
+
+            # Functional scans on the scanner's clock (UTC seconds).
+            scanInfo, skippedScans = [], []
+            for scanIndex, scan in enumerate(scans):
+                # Series name only; Flywheel names append ": <file name>".
+                name = " ".join((scan.name or f"Scan {scanIndex}").split(": ")[0].split())
+                acquisition = scan.sourceMetadata.get("acquisition", {})
+                timestamp = acquisition.get("timestamp") if isinstance(acquisition, dict) else None
+                try:
+                    start = pglScanTimelinePlot.getUtcSeconds(timestamp, "acquisition timestamp")
+                    summary = scan.getScanSummary()
+                except (ValueError, OSError) as error:
+                    skippedScans.append({"scanIndex": scanIndex, "name": name, "reason": str(error)})
+                    continue
+                dims = summary["scanDims"]
+                nVolumes = int(dims[3]) if dims is not None and len(dims) > 3 else 1
+                tr = summary["trSeconds"]
+                if nVolumes < 2 or tr is None or not math.isfinite(tr) or tr <= 0:
+                    skippedScans.append({"scanIndex": scanIndex, "name": name, "reason": "not a functional time series"})
+                    continue
+                scanInfo.append({"scanIndex": scanIndex, "name": name, "start": start, "nVolumes": nVolumes, "tr": float(tr), "duration": nVolumes * float(tr)})
+
+            # ==============================================================
+            def assign(offset):
+                """Greedily pair runs and scans by residual after removing offset."""
+                candidates = sorted((abs(scan["start"] - run["anchor"] - offset), run["runIndex"], scan["scanIndex"]) for run in runInfo for scan in scanInfo)
+                pairs, usedRuns, usedScans = [], set(), set()
+                for residual, runIndex, scanIndex in candidates:
+                    if residual > self.maxResidual: break
+                    if runIndex in usedRuns or scanIndex in usedScans: continue
+                    pairs.append((runIndex, scanIndex))
+                    usedRuns.add(runIndex)
+                    usedScans.add(scanIndex)
+                return pairs
+
+            # Try each plausible pairwise difference as the clock offset; keep
+            # the one pairing the most runs, then the smallest total residual.
+            runsByIndex = {run["runIndex"]: run for run in runInfo}
+            scansByIndex = {scan["scanIndex"]: scan for scan in scanInfo}
+            difference = lambda runIndex, scanIndex: scansByIndex[scanIndex]["start"] - runsByIndex[runIndex]["anchor"]
+            best, bestScore = (0.0, []), None
+            for run in runInfo:
+                for scan in scanInfo:
+                    offset = scan["start"] - run["anchor"]
+                    if abs(offset) > self.maxClockOffset: continue
+                    pairs = assign(offset)
+                    score = (len(pairs), -sum(abs(difference(*pair) - offset) for pair in pairs))
+                    if bestScore is None or score > bestScore: best, bestScore = (offset, pairs), score
+
+            # Refine the offset as the median over the chosen pairs.
+            offset, pairs = best
+            if pairs:
+                offset = float(np.median([difference(*pair) for pair in pairs]))
+                pairs = assign(offset)
+
+            records = []
+            for runIndex, scanIndex in sorted(pairs):
+                run, scan = runsByIndex[runIndex], scansByIndex[scanIndex]
+                notes = []
+                if run["nTriggers"] != scan["nVolumes"]:
+                    note = f"volumes don't match: run has {run['nTriggers']} triggers, scan has {scan['nVolumes']} volumes"
+                    if run["nTriggers"] < scan["nVolumes"]: note += " (the run may have stopped before the scan)"
+                    notes.append(note)
+                if run["tr"] is not None and abs(run["tr"] - scan["tr"]) > 0.05 * scan["tr"]:
+                    notes.append(f"TRs don't match: run {run['tr']:.3f}s, scan {scan['tr']:.3f}s")
+                records.append({"runIndex": runIndex, "scanIndex": scanIndex, "residual": difference(runIndex, scanIndex) - offset, "notes": notes})
+
+            matchedRuns = {record["runIndex"] for record in records}
+            matchedScans = {record["scanIndex"] for record in records}
+            return {
+                "clockOffset": offset if records else None,
+                "pairs": records,
+                "runs": runsByIndex,
+                "scans": scansByIndex,
+                "unmatchedRuns": [index for index in runsByIndex if index not in matchedRuns],
+                "unmatchedScans": [index for index in scansByIndex if index not in matchedScans],
+                "unusableRuns": unusableRuns,
+                "skippedScans": skippedScans,
+            }
+
+        # ==============================================================
+        def _printPlan(self, plan, session):
+            from datetime import datetime
+
+            clock = lambda seconds: datetime.fromtimestamp(seconds).strftime("%H:%M:%S")
+            length = lambda seconds: f"{int(seconds // 60)}m {seconds % 60:04.1f}s"
+            red = lambda text: f"\033[31m{text}\033[0m"
+            runs, scans = plan["runs"], plan["scans"]
+
+            if plan["clockOffset"] is not None:
+                pglMessages.print(f"Proposed scan/run matches (scanner clock − behavioral clock ≈ {plan['clockOffset']:+.1f} s; local times):")
+            for record in plan["pairs"]:
+                run, scan = runs[record["runIndex"]], scans[record["scanIndex"]]
+                trigger = f", first trigger {clock(run['firstTrigger'])}" if run["firstTrigger"] is not None else ", no volume triggers"
+                runTR = f", TR {run['tr']:.3f}s" if run["tr"] is not None else ""
+                lines = [
+                    f"  Run {record['runIndex']} ↔ Scan {record['scanIndex']} ({scan['name']})",
+                    f"      run:  started {clock(run['start'])}{trigger}, {length(run['duration'])}, {run['nTriggers']} volumes{runTR}",
+                    f"      scan: started {clock(scan['start'])} ({record['residual']:+.1f} s from expected), {length(scan['duration'])}, {scan['nVolumes']} volumes, TR {scan['tr']:.3f}s",
+                ] + [f"      Note: {note}" for note in record["notes"]]
+                for line in lines: pglMessages.print(red(line) if record["notes"] else line)
+
+            for runIndex in plan["unmatchedRuns"]:
+                pglMessages.print(f"  Run {runIndex}: no matching scan (started {clock(runs[runIndex]['start'])}, {runs[runIndex]['nTriggers']} volumes)")
+            for scanIndex in plan["unmatchedScans"]:
+                scan = scans[scanIndex]
+                pglMessages.print(f"  Scan {scanIndex} ({scan['name']}): no matching run (started {clock(scan['start'])}, {scan['nVolumes']} volumes)")
+            for record in plan["unusableRuns"]:
+                pglMessages.print(red(f"  Run {record['runIndex']}: cannot be matched: {record['reason']}"))
+            if plan["skippedScans"]:
+                pglMessages.print(f"  {len(plan['skippedScans'])} scan(s) without a timestamp or volume series were not considered (e.g. anatomy): {[record['scanIndex'] for record in plan['skippedScans']]}")
+            if session.scanRunCorrespondence is not None and plan["pairs"]:
+                existing = set(session.getScanRunMatches())
+                proposed = {(record["scanIndex"], record["runIndex"]) for record in plan["pairs"]}
+                pglMessages.print("  Same as the existing matches." if existing == proposed else "  Running this replaces the existing matches.")
+
+        ################################################################
+        # Set the proposed matches on the session
+        ################################################################
+        def _run(self, session):
+            self._executionApplication = {"schemaVersion": 1, "operation": "matchScansToRuns", "applicationStatus": "notStarted", "clockOffset": None, "pairs": []}
+
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                self.setError(f"Scan/run matches were not set: {error}")
+                return None
+            if not plan["pairs"]:
+                self.setError(f"Scan/run matches were not set: no run/scan pairs were found within {self.maxResidual:g} s after a clock offset of at most {self.maxClockOffset:g} s. Raise maxClockOffset or maxResidual, or set matches with session.setScanRunMatches().")
+                return None
+
+            matches = [(record["scanIndex"], record["runIndex"]) for record in plan["pairs"]]
+            self._executionApplication["clockOffset"] = plan["clockOffset"]
+            self._executionApplication["pairs"] = [{"scanIndex": record["scanIndex"], "runIndex": record["runIndex"], "scanUUID": session.mri.scans[record["scanIndex"]].uuid, "behaviorDataUUID": session.runs[record["runIndex"]].data.uuid, "residual": record["residual"], "notes": record["notes"]} for record in plan["pairs"]]
+            session.setScanRunMatches(matches, verbose=False)
+            self._executionApplication["applicationStatus"] = "applied"
+            return session
+
+        ################################################################
+        # Report only after successful execution/history finalization
+        ################################################################
+        def _afterSuccess(self, session):
+            session.printScanRunMatches()
+            nMismatched = sum(1 for record in self._executionApplication["pairs"] if record["notes"])
+            if nMismatched: pglMessages.message(f"{nMismatched} matched pair(s) have notes (see the proposal above).")
+            pglMessages.message("Check with session.displayScanRunMapping(), and use session.saveSession() to save the matches.")
+
+    ################################################################
     # Export a new mrTools session
     ################################################################
     class exportToMLR(pglAction):
