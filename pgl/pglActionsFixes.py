@@ -959,3 +959,126 @@ class pglActionsFixes(pglActionCollection):
                     f"TR={record['trSeconds']:.9g}s; "
                     f"first timestamp={record['firstTimestamp']:.9f} retained."
                 )
+
+    ################################################################
+    # Correct the subject ID recorded for behavioral runs
+    ################################################################
+    class setSubjectID(pglAction):
+        """Correct the subjectID recorded in behavioral runs' experiment settings.
+
+        Configure with the corrected subjectID. Configuring with a session
+        prints each run's current subjectID and what will change.
+
+        Running sets run.experimentSettings.subjectID on the selected runs
+        (all runs by default). A cached behavioral matrix is rebuilt so its
+        subjectID labels match. History records each run's previous value.
+
+        Updates the working session only. saveSession() records the corrected
+        labels in the new derived checkpoint. The raw acquisition checkpoint
+        and its original experimentSettings.json are not changed.
+
+        Usage:
+            session = pglActionsFixes.setSubjectID.execute(session=session, subjectID="s0002", runIndices=[3])
+        """
+
+        subjectID = Unicode("", help="Corrected subject ID")
+        runIndices = List(Int(), default_value=None, allow_none=True, help="Zero-based behavioral run indices to change; None changes all runs")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+
+        ################################################################
+        # Configure and preview the change for each run
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            super().configure(session=session, **kwargs)
+            if session is None: return
+
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"setSubjectID: {error}")
+                return
+
+            pglMessages.print(f"Subject ID for each run (new subjectID: {self.subjectID}):")
+            for record in plan:
+                if not record["selected"]: change = "(not selected)"
+                elif record["changed"]: change = f"→ {record['subjectID']}"
+                else: change = "(already set)"
+                pglMessages.print(f"  Run {record['runIndex']}: {record['previousSubjectID'] or 'Unknown'} {change}")
+
+        ################################################################
+        # Validate settings and list each run's current and new subjectID
+        ################################################################
+        def _plan(self, session):
+            """Return one record per run; raises ValueError for invalid settings."""
+            if not isinstance(session, pglSession): raise TypeError("Supply a pglSession.")
+            runs = list(session.runs or [])
+            if not runs: raise ValueError("The session has no behavioral runs. For a session without runs, set session.subjectID instead.")
+
+            subjectID = pglSession._normalizeSessionLabel(self.subjectID, "subjectID")
+            if subjectID is None: raise ValueError("Configure a nonblank subjectID.")
+
+            selected = range(len(runs)) if self.runIndices is None else list(self.runIndices)
+            if not selected: raise ValueError("runIndices must be nonempty, or None for all runs.")
+            invalid = [index for index in selected if not 0 <= index < len(runs)]
+            if invalid: raise ValueError(f"runIndices {invalid} are out of range; the session has runs 0-{len(runs) - 1}.")
+            if len(set(selected)) != len(selected): raise ValueError("runIndices must not contain duplicates.")
+
+            plan = []
+            for record in session.getSessionLabels():
+                isSelected = record["runIndex"] in selected
+                plan.append({"runIndex": record["runIndex"], "previousSubjectID": record["subjectID"], "subjectID": subjectID if isSelected else record["subjectID"], "selected": isSelected, "changed": isSelected and record["subjectID"] != subjectID})
+            return plan
+
+        ################################################################
+        # Apply the subjectID to the selected runs
+        ################################################################
+        def _run(self, session):
+            # Reset runtime reporting when an action instance is reused.
+            self._executionApplication = {"schemaVersion": 1, "operation": "setSubjectID", "applicationStatus": "notStarted", "runs": [], "rebuiltBehaviorMatrix": False}
+
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                self.setError(f"Subject ID was not changed: {error}")
+                return None
+
+            changes = [record for record in plan if record["changed"]]
+            self._executionApplication["runs"] = [{"runIndex": record["runIndex"], "previousSubjectID": record["previousSubjectID"], "subjectID": record["subjectID"]} for record in changes]
+            if not changes:
+                self._executionApplication["applicationStatus"] = "unchanged"
+                return session
+
+            self._executionApplication["applicationStatus"] = "running"
+            try:
+                for record in changes: session.runs[record["runIndex"]].experimentSettings.subjectID = record["subjectID"]
+
+                # The behavioral matrix copies subjectID labels from the runs,
+                # so rebuild a cached one from the corrected settings.
+                if "behavior" in session.dataMatrices:
+                    pglMessages.warning("Rebuilding the cached behavioral matrix so its subjectID labels match. The rebuilt matrix also reflects any behavioral extraction code changes made since it was created.", level=1)
+                    session.dataMatrices = {name: matrix for name, matrix in session.dataMatrices.items() if name != "behavior"}
+                    session.getBehaviorData()
+                    self._executionApplication["rebuiltBehaviorMatrix"] = True
+            except BaseException:
+                # Framework failure handling marks the session unsafe to save.
+                self._executionApplication["applicationStatus"] = "failed"
+                raise
+
+            self._executionApplication["applicationStatus"] = "applied"
+            return session
+
+        ################################################################
+        # Report only after successful execution/history finalization
+        ################################################################
+        def _afterSuccess(self, session):
+            application = self._executionApplication
+            if not application["runs"]:
+                pglMessages.message(f"All selected runs already have subjectID {self.subjectID}; nothing changed.")
+                return
+
+            for record in application["runs"]:
+                pglMessages.message(f"Run {record['runIndex']}: subjectID {record['previousSubjectID'] or 'Unknown'} → {record['subjectID']}")
+            pglMessages.message("Use session.saveSession() to save the correction in a new checkpoint.")
