@@ -3682,6 +3682,7 @@ class pglRemoteDialog:
             raise RuntimeError("This pilot requires a Linux or macOS SSH host.")
         requestHash = hashlib.sha256(requestText.encode("utf-8")).hexdigest()
         frame = json.dumps({"version": 2, "mode": mode, "request": requestText}, ensure_ascii=False).encode("utf-8")
+        if mode != "qtWindow": pglDialogs._announceDialog(requestText)
         if len(frame) > 64 * 1024: raise ValueError("The remote dialog is too large. Shorten the text or reduce the number of items.")
 
         requestID = uuid.uuid4().hex
@@ -3923,6 +3924,27 @@ class pglDialogs:
 
     # ========================================================================
     @staticmethod
+    def _announceDialog(request, label="dialog"):
+        """Print which window is waiting for an answer before it opens.
+
+        request is the dialog's request (dict, JSON text, or JSON file path);
+        its title names the window. A dialog hidden behind other windows or
+        on another display is then obvious from the notebook output.
+        """
+        import json
+        from .pglMessages import pglMessages
+
+        title = None
+        try:
+            if isinstance(request, (str, Path)) and Path(request).is_file(): request = Path(request).read_text(encoding="utf-8")
+            if isinstance(request, str): request = json.loads(request)
+            if isinstance(request, dict) and isinstance(request.get("title"), str) and request["title"].strip(): title = request["title"]
+        except (OSError, ValueError):
+            pass
+        pglMessages.message(f"Waiting for your answer in the '{title}' window." if title else f"Waiting for your answer in the {label.lower()} window.")
+
+    # ========================================================================
+    @staticmethod
     def _runDialogScript(script, inputFile, outputFile, label):
         if pglDialogs._insideMirroredWindow():
             # Use the same dialog within the existing Qt loop so callbacks can
@@ -3931,6 +3953,7 @@ class pglDialogs:
                 "__name__": "_pglNestedDialog", "requestPath": inputFile, "responsePath": outputFile,
             })
             return
+        pglDialogs._announceDialog(inputFile, label)
         result = subprocess.run(
             [sys.executable, "-c", script, str(inputFile), str(outputFile)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", check=False,
@@ -3965,6 +3988,7 @@ class pglDialogs:
                 scriptPath = Path(__file__).parent / "pglTraitsDialogStandalone.py"
                 command = [sys.executable, str(scriptPath), str(inFile), str(outFile)]
                 if width is not None: command.append(str(width))
+                pglDialogs._announceDialog(None, "settings")
                 if pglRemoteDialog._isRemote():
                     errorPath = tmpDir / "stderr.log"
                     with errorPath.open("wb") as stderr:
@@ -4381,6 +4405,10 @@ if screen is not None:
     dialog.move(available.center() - dialog.rect().center())
 
 cancelButton.setFocus()
+# Started from a kernel, the dialog is a background app; bring it forward.
+dialog.show()
+dialog.raise_()
+dialog.activateWindow()
 confirmed = dialog.exec() == QDialog.DialogCode.Accepted
 
 # Return explicit confirmation bound to the request that was displayed.
@@ -4424,6 +4452,10 @@ bridge = None
 if bridgeDirectory and __name__ == "__main__":
     from pgl.pglTraitsDialogStandalone import _TraitsDisplayBridge
     bridge = _TraitsDisplayBridge(app, dialog, Path(bridgeDirectory))
+# Started from a kernel, the dialog is a background app; bring it forward.
+dialog.show()
+dialog.raise_()
+dialog.activateWindow()
 accepted = dialog.exec() == QDialog.DialogCode.Accepted
 if bridge is not None and bridge.failed:
     raise RuntimeError("The desktop directory picker could not be displayed.")
@@ -4436,6 +4468,7 @@ responsePath.write_text(json.dumps(selected), encoding="utf-8")
             request.write_text(json.dumps({"title": title, "directory": str(directory)}), encoding="utf-8")
             if not pglDialogs._insideMirroredWindow() and pglRemoteDialog._isRemote():
                 command = [sys.executable, "-c", script, str(request), str(response)]
+                pglDialogs._announceDialog(request, "directory picker")
                 with (root / "stderr.log").open("w+", encoding="utf-8") as stderr:
                     code = pglRemoteDialog._runQtWindow(command, title, stderr=stderr)
                     if code == 1 and not response.exists(): return None
@@ -4596,6 +4629,10 @@ if screen is not None:
     dialog.resize(min(dialog.width(), max(1, available.width() - 40)), min(dialog.height(), max(1, available.height() - 60)))
     dialog.move(available.center() - dialog.rect().center())
 
+# Started from a kernel, the dialog is a background app; bring it forward.
+dialog.show()
+dialog.raise_()
+dialog.activateWindow()
 selection = selectedIndices() if dialog.exec() == QDialog.DialogCode.Accepted else None
 responsePath.write_text(json.dumps(selection), encoding="utf-8")
 '''
