@@ -6834,6 +6834,9 @@ class pglMATLAB(pglExternalTool):
         """Open an independent NIfTI copy through this persistent Engine.
 
         Lazily starts MATLAB without desktop. Later calls reuse the session.
+        When this Python kernel has no MATLAB Engine, mlrVol opens in its own
+        MATLAB process (the configured executable) that exits when the window
+        closes; the result then includes that process and its logPath.
         mlrDirectory optionally adds the directory containing mlrVol.m.
         Other mrTools dependencies must already be configured.
 
@@ -6862,17 +6865,31 @@ class pglMATLAB(pglExternalTool):
             if not (mlrPath / "mlrVol.m").is_file():
                 raise ValueError("mlrDirectory must contain mlrVol.m.")
 
-        self.startSession(cacheDirectory=cacheDirectory)
+        from .pglMessages import pglMessages
+
+        # Without the MATLAB Engine in this kernel, run mlrVol in its own MATLAB.
+        try:
+            self.startSession(cacheDirectory=cacheDirectory)
+            hasEngine = True
+        except ModuleNotFoundError as error:
+            if error.name not in ("matlab", "matlab.engine"): raise
+            hasEngine = False
+
         directory = self._newMatlabDirectory("pgl-mlrvol-", cacheDirectory)
         viewerImage = directory / source.name
-
-        from .pglMessages import pglMessages
 
         pglMessages.message(
             f"Creating independent viewer copy: {viewerImage}\n"
             "The acquisition file will not be passed to mlrVol."
         )
         shutil.copyfile(source, viewerImage)
+
+        if not hasEngine:
+            pglMessages.message("This Python kernel has no MATLAB Engine. Opening mlrVol through the configured MATLAB executable.")
+            result = self._launchMlrVol(viewerImage, mlrDirectory=mlrPath, timeout=120 if timeout is None else timeout)
+            self.lastViewer = {"tool": self, "viewerImage": viewerImage, "workingDirectory": directory, **result}
+            pglMessages.message(f"Opened mlrVol. Viewer copy retained: {viewerImage}")
+            return dict(self.lastViewer)
 
         if mlrPath is not None:
             self.feval("addpath", str(mlrPath), nargout=0, timeout=timeout)
@@ -7906,32 +7923,66 @@ print(marker + json.dumps(record, allow_nan=False), flush=True)
     # Launch mrLoadRet in a standalone MATLAB process
     ################################################################
     def _launchMrLoadRet(self, directory, *, timeout):
-        import json
-        import os
-        import subprocess
-        import time
-
-        toolboxes = self._resolvedToolboxPaths()
-        working = self._newMatlabDirectory("pgl-mrloadret-")
-        script = working / "openMrLoadRet.m"
-        ready = working / "ready.txt"
-        log = working / "matlab.log"
-        (working / "viewer.json").write_text(json.dumps({
-            "directory": str(directory), "toolboxes": [path for path in toolboxes.values() if path],
-            "ready": str(ready),
-        }), encoding="utf-8")
-        script.write_text(r"""
-config = jsondecode(fileread(fullfile(fileparts(mfilename('fullpath')), 'viewer.json')));
-for index = 1:numel(config.toolboxes)
-    addpath(genpath(config.toolboxes{index}));
-end
+        body = r"""
 cd(config.directory);
 implementation = which('mrLoadRet');
 assert(~isempty(implementation), 'Configure the mrTools directory in PGL MATLAB settings.');
 view = mrLoadRet();
 assert(~isempty(view), 'mrLoadRet did not open the selected session.');
 window = viewGet(view, 'figNum');
-assert(isscalar(window) && isgraphics(window), 'mrLoadRet did not create a viewer window.');
+"""
+        result = self._launchViewerProcess("mrLoadRet", body, {"directory": str(directory)}, timeout=timeout)
+        return {"mrLoadRet": result.pop("implementation"), **result}
+
+    # ==============================================================
+    def _launchMlrVol(self, image, *, mlrDirectory=None, timeout):
+        body = r"""
+if ~isempty(config.mlrDirectory), addpath(config.mlrDirectory); end
+implementation = which('mlrVol');
+assert(~isempty(implementation), 'mlrVol is not on MATLAB''s path. Configure the mrTools directory in PGL MATLAB settings.');
+mlrVol(config.image);
+% The newest mlrVol system holds the viewer window.
+global gVol;
+window = [];
+for index = numel(gVol):-1:1
+    if ~isempty(gVol{index}) && isfield(gVol{index}, 'fig') && ~isempty(gVol{index}.fig) && isgraphics(gVol{index}.fig(1)), window = gVol{index}.fig(1); break; end
+end
+"""
+        config = {"image": str(image), "mlrDirectory": str(mlrDirectory) if mlrDirectory is not None else ""}
+        result = self._launchViewerProcess("mlrVol", body, config, timeout=timeout)
+        return {"mlrVol": result.pop("implementation"), **result}
+
+    ################################################################
+    # Run a MATLAB viewer in its own process until its window closes
+    ################################################################
+    def _launchViewerProcess(self, name, body, config, *, timeout):
+        """Start MATLAB without desktop and wait until the viewer reports startup.
+
+        body runs after the configured toolboxes are on the path, reads its
+        settings from config, and must set implementation (the viewer's
+        path) and window (its figure). The process stays alive until that
+        window closes. Used when this Python kernel has no MATLAB Engine.
+        """
+        import json
+        import os
+        import subprocess
+        import time
+
+        toolboxes = self._resolvedToolboxPaths()
+        working = self._newMatlabDirectory(f"pgl-{name.lower()}-")
+        script = working / f"open{name[0].upper()}{name[1:]}.m"
+        ready = working / "ready.txt"
+        log = working / "matlab.log"
+        (working / "viewer.json").write_text(json.dumps({
+            **config, "toolboxes": [path for path in toolboxes.values() if path], "ready": str(ready),
+        }), encoding="utf-8")
+        script.write_text(r"""
+config = jsondecode(fileread(fullfile(fileparts(mfilename('fullpath')), 'viewer.json')));
+for index = 1:numel(config.toolboxes)
+    addpath(genpath(config.toolboxes{index}));
+end
+""" + body + rf"""
+assert(isscalar(window) && isgraphics(window), '{name} did not create a viewer window.');
 drawnow;
 signal = fopen(config.ready, 'w', 'n', 'UTF-8');
 assert(signal ~= -1, 'Could not record the viewer startup result.');
@@ -7939,13 +7990,13 @@ fprintf(signal, '%s\n', implementation);
 fclose(signal);
 waitfor(window);
 """, encoding="utf-8")
-        environment = dict(os.environ, PGL_MRLOADRET_SCRIPT=str(script))
+        environment = dict(os.environ, PGL_VIEWER_SCRIPT=str(script))
         # Keep the process alive while the graphical viewer is open.
         startupOptions = ["-nodesktop"]
         if os.name == "nt": startupOptions.append("-wait")
         command = [
             str(self.executable), *startupOptions, "-r",
-            "try, run(getenv('PGL_MRLOADRET_SCRIPT')); catch err, disp(getReport(err)); exit(1); end; exit(0);",
+            "try, run(getenv('PGL_VIEWER_SCRIPT')); catch err, disp(getReport(err)); exit(1); end; exit(0);",
         ]
         with log.open("wb") as output:
             process = subprocess.Popen(
@@ -7959,11 +8010,11 @@ waitfor(window);
                 if ready.is_file():
                     implementation = ready.read_text(encoding="utf-8")
                     if implementation.endswith("\n"):
-                        return {"mrLoadRet": implementation.strip(), "process": process, "logPath": log}
+                        return {"implementation": implementation.strip(), "process": process, "logPath": log}
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"mrLoadRet did not report startup within {timeout:g} seconds. MATLAB log: {log}")
+                    raise TimeoutError(f"{name} did not report startup within {timeout:g} seconds. MATLAB log: {log}")
                 time.sleep(0.1)
-            raise RuntimeError(f"MATLAB exited with status {process.returncode} during mrLoadRet startup. See {log}")
+            raise RuntimeError(f"MATLAB exited with status {process.returncode} during {name} startup. See {log}")
         except BaseException:
             if process.poll() is None:
                 process.terminate()
