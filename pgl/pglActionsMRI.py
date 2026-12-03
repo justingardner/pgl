@@ -301,11 +301,33 @@ end
         exportStimVolumes = Bool(True, help="Export one pooled stimulus condition for each scan with usable matched behavioral timing.")
         taskName = Unicode(default_value=None, allow_none=True, help="Task for stimulus timing. None uses the matched run's main task.")
         segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based onset segment for stimulus timing. None uses trial START.")
+        sessionName = Unicode(default_value=None, allow_none=True, help="Name of the exported mrTools session folder. None uses the session name recorded in the pglRuns.")
 
         ################################################################
-        # Find the export folder from the destination and session labels
+        # Choose the session name from the override or the pglRuns
         ################################################################
-        def _destinationDirectory(self, session):
+        def _sessionName(self, session, runIndices=None):
+            if self.sessionName is not None and self.sessionName.strip(): return self.sessionName.strip()
+            runs = list(session.runs or [])
+            # Prefer the runs matched to exported scans, and fall back to every run.
+            indices = [index for index in (runIndices or []) if index is not None and 0 <= index < len(runs)] or range(len(runs))
+            names = []
+            for index in indices:
+                name = (runs[index].experimentSettings.sessionName or "").strip()
+                if name and name not in names: names.append(name)
+            if len(names) > 1:
+                raise ValueError(f"The pglRuns record different session names: {', '.join(names)}. Set sessionName to choose the mrTools session folder name.")
+            if names: return names[0]
+            # Runs without a session name fall back to the session labels.
+            labels = (session.experimentName, session.subjectID)
+            parts = [label.strip() for label in labels if label and label.strip()]
+            if session.sessionID is not None: parts.append(f"session{session.sessionID}")
+            return "_".join(parts)
+
+        ################################################################
+        # Find the export folder from the destination and session name
+        ################################################################
+        def _destinationDirectory(self, session, runIndices=None):
             import os
             import re
             from pathlib import Path
@@ -316,12 +338,7 @@ end
             if parent.exists() and not parent.is_dir():
                 raise ValueError(f"Destination must be a directory: {parent}.")
 
-            name = (session.checkpointName or "").strip()
-            if not name:
-                labels = (session.experimentName, session.subjectID)
-                parts = [label.strip() for label in labels if label and label.strip()]
-                if session.sessionID is not None: parts.append(f"session{session.sessionID}")
-                name = "_".join(parts)
+            name = self._sessionName(session, runIndices)
             # A session label must remain a single folder name on the export filesystem.
             name = re.sub(r"[\\/:\x00-\x1f\x7f]", "_", name)
             if name in ("", ".", ".."): name = f"session-{session.uuid}"
@@ -676,8 +693,8 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             from .pglPipeline import pglActionStatus
 
             try:
-                destination = self._destinationDirectory(session)
                 group, scans, anatomies = self._plan(session)
+                destination = self._destinationDirectory(session, [record["runIndex"] for record in scans])
                 matlab = pglMATLAB()
                 matlab._requireAvailable()
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -3566,6 +3583,432 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
             figures = product.display(cacheDirectory=self.cacheDirectory)
             if figures: plt.show(block=False)
+
+    ################################################################
+    # Compute a brain mask with AFNI and carry it to each scan
+    ################################################################
+    class mriBrainMaskAFNI(pglAction):
+        """Compute a brain mask in one scan and carry it to other scans.
+
+        The mask is computed with AFNI in the scan chosen by maskScan:
+            An EPI uses its current data (the latest committed replacement,
+            such as motion-corrected data, otherwise raw), averaged over time.
+            An anatomy uses its acquisition image. For an MP2RAGE, choose the
+            INV2 image; the UNI image has a noisy background.
+
+        method="automask" (default) uses 3dAutomask, which keeps the scalp
+        on a T1 image and so gives a generous mask. method="skullstrip" uses
+        3dSkullStrip, which keeps brain only but is slower.
+
+        Each scan in scanIndices gets its own mask on its own voxel grid.
+        For every voxel of that scan, its qform gives the position in magnet
+        space, and the inverse qform of the mask scan gives the nearest mask
+        voxel. Positions outside the mask scan count as outside the mask.
+        Qforms record where the scanner placed each image, so head motion
+        between the mask scan and a scan is not accounted for.
+
+        The product holds a uint8 NIfTI mask for each scan, the mask on the
+        mask scan's grid, and a figure for each: every slice, with voxels
+        inside the mask tinted green and outside red. product.display()
+        shows the figures with a menu to choose the scan.
+
+        Configuring with a session prints the plan. Without maskScan, it
+        opens a picker. Running again with the same outputName replaces the
+        earlier mask; history keeps the earlier version.
+
+        Usage:
+            session.configure(pglActionsMRI.mriBrainMaskAFNI, maskScan=12)
+            session = session.run()
+            session.getProduct("brainMask").display()
+        """
+
+        maskScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to compute the mask in: an EPI (current data averaged over time) or an anatomy. None opens a picker.")
+        scanIndices = Union([Int(min=0), List(Int(min=0))], default_value=None, allow_none=True, help="Scan or list of scans to make masks for. None uses all scans matched to runs.")
+        method = Enum(["automask", "skullstrip"], default_value="automask", help="AFNI method: automask (3dAutomask) or skullstrip (3dSkullStrip).")
+        dilate = Int(1, min=0, help="Number of voxels to grow the AFNI mask by.")
+        outputName = Unicode("brainMask", help="Name of the brain-mask product.")
+        showMask = Bool(True, help="Display the mask figures after success.")
+        afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory.")
+        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl.")
+        timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for each AFNI command.")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+            self._productID = None
+
+        ################################################################
+        # Configure, choosing the mask scan when it is not given
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            from .pglPipeline import pglActionStatus
+
+            self.status = pglActionStatus.INITIALIZED
+            self.configureTraits(**kwargs)
+            if session is None:
+                super().configure()
+                return
+
+            try:
+                if self.maskScan is None:
+                    index = self._pickMaskScan(session)
+                    if index is None: return
+                    self.maskScan = index
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"mriBrainMaskAFNI: {error}")
+                return
+
+            self._printPlan(plan)
+            super().configure(session=session)
+
+        # ==============================================================
+        def _pickMaskScan(self, session):
+            """Ask for the one scan to compute the mask in."""
+            from .pglDialog import pglDialogs
+
+            if session.mri is None or not session.mri.scans:
+                raise ValueError("Attach MRI scans to the session first.")
+            labels = []
+            for index, scan in enumerate(session.mri.scans):
+                try:
+                    dims = scan.getScanSummary(readHeaders=False)["scanDims"]
+                    size = "×".join(str(value) for value in dims[:3]) + (f", {dims[3]} volumes" if dims[3] > 1 else "")
+                except (TypeError, ValueError, KeyError):
+                    size = "size unknown"
+                name = scan.name.replace("\n", " ").replace("\r", " ")
+                labels.append(f"{index}: {name} ({size})")
+
+            selected = pglDialogs.selectItems(labels, title="Select ONE scan to compute the brain mask in")
+            if selected is None:
+                pglMessages.message("Brain-mask scan selection cancelled; the action was not configured.")
+                return None
+            if len(selected) != 1:
+                pglMessages.warning(f"Select exactly one scan to compute the brain mask in ({len(selected)} were selected). Configure again, or pass maskScan.")
+                return None
+            return selected[0]
+
+        ################################################################
+        # Resolve the mask scan and the scans that receive masks
+        ################################################################
+        def _plan(self, session):
+            from .pglSession import pglSession
+
+            if not isinstance(session, pglSession) or session.mri is None or not session.mri.scans:
+                raise ValueError("A brain mask needs a session with MRI scans.")
+            scans = list(session.mri.scans)
+            if self.maskScan is None:
+                raise ValueError("Choose the scan to compute the mask in with maskScan, or configure with a session to pick one.")
+            if not 0 <= self.maskScan < len(scans):
+                raise ValueError(f"maskScan {self.maskScan} is out of range; valid scans are 0 through {len(scans) - 1}.")
+
+            if self.scanIndices is None:
+                matches = session.getScanRunMatches() if session.scanRunCorrespondence is not None else []
+                if not matches:
+                    raise ValueError("No scans are matched to runs. Supply scanIndices, or match them first with pglActionsMRI.matchScansToRuns.")
+                indices = [scanIndex for scanIndex, _ in matches]
+            elif isinstance(self.scanIndices, int):
+                indices = [self.scanIndices]
+            else:
+                indices = list(self.scanIndices)
+            pglActionsMRI._selectAcquisitionScans(session.mri, indices)
+
+            def describe(index):
+                summary = scans[index].getScanSummary(readHeaders=False)
+                dims = summary["scanDims"]
+                return {"scanIndex": index, "scanUUID": scans[index].uuid, "name": scans[index].name.replace("\n", " ").replace("\r", " "), "shape": [int(value) for value in dims[:3]], "nVolumes": int(dims[3])}
+
+            return {"mask": describe(self.maskScan), "scans": [describe(index) for index in indices]}
+
+        # ==============================================================
+        def _printPlan(self, plan):
+            mask = plan["mask"]
+            size = lambda record: "×".join(str(value) for value in record["shape"]) + (f", {record['nVolumes']} volumes" if record["nVolumes"] > 1 else "")
+            tool = "3dAutomask" if self.method == "automask" else "3dSkullStrip"
+            image = "current data averaged over time" if mask["nVolumes"] > 1 else "acquisition image"
+            pglMessages.printHeader("brain mask plan")
+            pglMessages.print(f"Compute the mask in scan {mask['scanIndex']}: {mask['name']} ({size(mask)})")
+            pglMessages.print(f"  Uses its {image}, {tool}, dilated by {self.dilate} voxel(s).")
+            pglMessages.print(f"Carry the mask to {len(plan['scans'])} scan(s) by qform, nearest voxel:")
+            for record in plan["scans"]:
+                pglMessages.print(f"  {record['scanIndex']:>3}: {record['name']} ({size(record)})")
+
+        ################################################################
+        # Read one scan as a 3D image with its qform in millimeters
+        ################################################################
+        def _loadScanImage(self, session, scanIndex):
+            import nibabel as nib
+            import numpy as np
+
+            scan = session.mri.scans[scanIndex]
+            dims = scan.getScanSummary(readHeaders=False)["scanDims"]
+            if dims[3] > 1:
+                # Time series: the current committed stage, averaged over time.
+                matrix = session.mri.getDataMatrix(scanIndex, cacheDirectory=self.cacheDirectory)
+                if matrix is None: raise ValueError(f"Scan {scanIndex} data could not be read.")
+                data = matrix.requireData()
+                metadata = data.attrs["pglMRI"]
+                shape = tuple(int(value) for value in metadata["spatialShape"])
+                pglMessages.message(f"Averaging scan {scanIndex} over {data.shape[1]} volumes")
+                volume = np.asarray(data.mean(dim="volume").values, dtype=np.float32).reshape(shape)
+                transforms = (metadata.get("nifti") or {}).get("transforms") or {}
+                units = metadata.get("spatialUnits")
+                stageID = metadata["sourceStageID"]
+                nVolumes = int(data.shape[1])
+            else:
+                source = pglActionsMRI._resolveImageSource(session, {"schemaVersion": 1, "kind": "acquisition", "scanUUID": scan.uuid}, cacheDirectory=self.cacheDirectory)
+                volume = np.asarray(nib.load(str(source["localPath"])).dataobj, dtype=np.float32)
+                if volume.ndim == 4: volume = volume[..., 0]
+                shape = tuple(int(value) for value in volume.shape)
+                transforms = source["nifti"]["transforms"]
+                units = {1: "m", 2: "mm", 3: "um"}.get(source["nifti"]["fields"]["xyzt_units"] & 7, "unknown")
+                stageID = source["sourceStageID"]
+                nVolumes = 1
+
+            if not transforms.get("qform_code"):
+                raise ValueError(f"Scan {scanIndex} has no coded qform, so its position in magnet space is unknown.")
+            scale = {"mm": 1.0, "m": 1000.0, "um": 0.001}.get(units)
+            if scale is None: raise ValueError(f"Scan {scanIndex} has unknown spatial units, so its qform cannot be read in millimeters.")
+            qform = np.asarray(transforms["qform"], dtype=float)
+            if qform.shape != (4, 4) or not np.isfinite(qform).all(): raise ValueError(f"Scan {scanIndex} has an invalid qform.")
+            qform[:3] *= scale
+            volume[~np.isfinite(volume)] = 0
+            return {"scanIndex": scanIndex, "scanUUID": scan.uuid, "sourceStageID": stageID, "shape": shape, "nVolumes": nVolumes, "qformMM": qform, "volume": volume}
+
+        ################################################################
+        # Carry a mask to another grid through the two qforms
+        ################################################################
+        @staticmethod
+        def _resampleMask(mask, maskQform, shape, qform):
+            """For every voxel of the target grid, take the nearest mask voxel.
+
+            The target qform maps voxel indices to magnet space and the inverse
+            mask qform maps back to mask indices, which are rounded. Voxels
+            that land outside the mask image are outside the mask.
+            """
+            import numpy as np
+
+            toMask = np.linalg.inv(maskQform) @ qform
+            indices = np.indices(shape).reshape(3, -1)
+            nearest = np.rint(toMask[:3, :3] @ indices + toMask[:3, 3:4]).astype(np.int64)
+            inside = np.all((nearest >= 0) & (nearest < np.asarray(mask.shape)[:, None]), axis=0)
+            result = np.zeros(indices.shape[1], dtype=bool)
+            result[inside] = mask[nearest[0, inside], nearest[1, inside], nearest[2, inside]]
+            return result.reshape(shape)
+
+        # ==============================================================
+        @staticmethod
+        def _writeNifti(values, qform, path):
+            """Write a 3D image with the given millimeter qform as both transforms."""
+            import nibabel as nib
+
+            image = nib.Nifti1Image(values, qform)
+            image.set_qform(qform, code=1)
+            image.set_sform(qform, code=1)
+            image.header.set_xyzt_units("mm")
+            nib.save(image, str(path))
+
+        ################################################################
+        # Draw every slice with the mask tinted green and the rest red
+        ################################################################
+        @staticmethod
+        def _maskFigure(volume, mask, title, path, *, maxSlices=None):
+            import math
+
+            import numpy as np
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.figure import Figure
+
+            nx, ny, nz = volume.shape
+            slices = list(range(nz))
+            if maxSlices is not None and nz > maxSlices: slices = slices[::math.ceil(nz / maxSlices)]
+            columns = math.ceil(math.sqrt(len(slices)))
+            rows = math.ceil(len(slices) / columns)
+
+            finite = volume[np.isfinite(volume) & (volume != 0)]
+            low, high = np.percentile(finite, [1, 99.5]) if finite.size else (0.0, 1.0)
+            gray = np.clip((volume - low) / max(high - low, 1e-12), 0, 1)
+
+            canvas = np.zeros((rows * ny, columns * nx, 3), dtype=np.float32)
+            alpha = 0.3
+            green, red = np.array([0.0, 0.85, 0.0]), np.array([0.9, 0.0, 0.0])
+            for position, k in enumerate(slices):
+                # x runs across and y up within each tile.
+                tileGray = np.flipud(gray[:, :, k].T)[..., None]
+                tileMask = np.flipud(mask[:, :, k].T)[..., None]
+                tile = (1 - alpha) * tileGray + alpha * np.where(tileMask, green, red)
+                row, column = divmod(position, columns)
+                canvas[row * ny:(row + 1) * ny, column * nx:(column + 1) * nx] = tile
+
+            width, titleHeight = 12.0, 0.7
+            figure = Figure(figsize=(width, width * canvas.shape[0] / canvas.shape[1] + titleHeight))
+            FigureCanvasAgg(figure)
+            axis = figure.add_axes([0, 0, 1, 1 - titleHeight / figure.get_figheight()])
+            axis.imshow(canvas, interpolation="nearest")
+            axis.set_axis_off()
+            figure.suptitle(title, fontsize=12, y=1 - 0.08 / figure.get_figheight(), va="top")
+            figure.savefig(str(path), dpi=150, facecolor="white")
+
+        ################################################################
+        # Compute, carry, draw, attach, and register the masks
+        ################################################################
+        def _run(self, session):
+            import os
+            import tempfile
+            from pathlib import Path
+
+            import nibabel as nib
+            import numpy as np
+
+            from .pglExternalTools import pglAFNI, pglExternalTool
+            from .pglPipeline import pglActionStatus
+
+            self._productID = None
+            self._executionApplication = {"schemaVersion": 1, "operation": "brainMask", "applicationStatus": "notStarted"}
+            plan = self._plan(session)
+            if not self.outputName.strip() or any(character in self.outputName for character in ("\x00", "\n", "\r", "/")):
+                raise ValueError("outputName must be nonblank and contain no slashes, NULs, or newlines.")
+
+            cacheRoot = Path.home() / ".cache" / "pgl" if self.cacheDirectory is None else Path(os.fspath(self.cacheDirectory)).expanduser().absolute()
+            workspaceRoot = cacheRoot / "brainMask"
+            workspaceRoot.mkdir(parents=True, exist_ok=True)
+            workspace = Path(tempfile.mkdtemp(prefix="mask-", dir=workspaceRoot))
+            (workspace / "figures").mkdir()
+
+            # Compute the mask in the chosen scan.
+            maskRecord = plan["mask"]
+            source = self._loadScanImage(session, maskRecord["scanIndex"])
+            sourcePath = workspace / "maskSourceImage.nii.gz"
+            self._writeNifti(source["volume"], source["qformMM"], sourcePath)
+            pglMessages.message(f"Computing the brain mask in scan {source['scanIndex']} with AFNI ({self.method})")
+            result = pglAFNI(directory=self.afniDirectory).brainMask(sourcePath, method=self.method, dilate=self.dilate, cacheDirectory=workspace, timeout=self.timeout)
+            if result is None: raise RuntimeError("AFNI did not return a brain mask.")
+            output = result.provenance["invocation"]["result"]["outputs"]["mask"]
+            sourceMask = np.asanyarray(nib.load(output["localPath"]).dataobj)
+            if sourceMask.ndim == 4: sourceMask = sourceMask[..., 0]
+            sourceMask = sourceMask != 0
+            if sourceMask.shape != source["shape"]: raise ValueError("The AFNI mask is not on the mask scan's grid.")
+
+            pending = []
+            sourceRecord = {key: source[key] for key in ("scanIndex", "scanUUID", "sourceStageID", "nVolumes")}
+            sourceRecord.update({"name": maskRecord["name"], "spatialShape": list(source["shape"]), "qformMM": source["qformMM"].tolist(), "voxelCount": int(sourceMask.sum()), "fraction": float(sourceMask.mean()), "maskRole": "maskSource.nii.gz", "figureRole": "figures/maskSource.png"})
+            path = workspace / "maskSource.nii.gz"
+            self._writeNifti(sourceMask.astype(np.uint8), source["qformMM"], path)
+            pending.append(("maskSource.nii.gz", path, "application/gzip"))
+            path = workspace / "figures" / "maskSource.png"
+            self._maskFigure(source["volume"], sourceMask, f"Mask source, scan {source['scanIndex']}: {maskRecord['name'].split(': ')[0]}\n{sourceRecord['voxelCount']:,} voxels in mask ({sourceRecord['fraction']:.1%})", path, maxSlices=120)
+            pending.append(("figures/maskSource.png", path, "image/png"))
+
+            # Carry the mask to each scan on its own grid.
+            scanRecords = []
+            for record in plan["scans"]:
+                target = source if record["scanIndex"] == source["scanIndex"] else self._loadScanImage(session, record["scanIndex"])
+                mask = self._resampleMask(sourceMask, source["qformMM"], target["shape"], target["qformMM"])
+                stem = f"scan{record['scanIndex']:02d}"
+                scanRecord = {key: target[key] for key in ("scanIndex", "scanUUID", "sourceStageID", "nVolumes")}
+                scanRecord.update({"name": record["name"], "spatialShape": list(target["shape"]), "qformMM": target["qformMM"].tolist(), "voxelCount": int(mask.sum()), "fraction": float(mask.mean()), "maskRole": f"{stem}_mask.nii.gz", "figureRole": f"figures/{stem}_mask.png"})
+                if scanRecord["voxelCount"] == 0:
+                    raise ValueError(f"The mask does not overlap scan {record['scanIndex']}. Check that the mask scan and this scan come from the same session.")
+                path = workspace / f"{stem}_mask.nii.gz"
+                self._writeNifti(mask.astype(np.uint8), target["qformMM"], path)
+                pending.append((scanRecord["maskRole"], path, "application/gzip"))
+                path = workspace / "figures" / f"{stem}_mask.png"
+                self._maskFigure(target["volume"], mask, f"Scan {record['scanIndex']}: {record['name'].split(': ')[0]}\n{scanRecord['voxelCount']:,} voxels in mask ({scanRecord['fraction']:.1%})", path)
+                pending.append((scanRecord["figureRole"], path, "image/png"))
+                scanRecords.append(scanRecord)
+                pglMessages.message(f"Scan {record['scanIndex']}: {scanRecord['voxelCount']:,} of {mask.size:,} voxels in mask ({scanRecord['fraction']:.1%})")
+
+            # Attach the files, keeping extensions at the end of versioned names.
+            files = {}
+            for role, path, mediaType in pending:
+                name = Path(role).name
+                extension = ".nii.gz" if name.endswith(".nii.gz") else Path(name).suffix
+                baseName = f"{self.outputName}_{name[:-len(extension)]}"
+                attachmentName = f"{baseName}{extension}"
+                suffix = 2
+                while attachmentName in session.derivedFiles:
+                    attachmentName = f"{baseName}_v{suffix}{extension}"
+                    suffix += 1
+                identity = pglExternalTool._fileIdentity(path)
+                session.addDerivedFile(attachmentName, path, mediaType=mediaType)
+                if any(session.derivedFiles[attachmentName][key] != identity[key] for key in ("sha256", "size_bytes")):
+                    raise ValueError("A brain-mask file changed while it was attached.")
+                files[role] = attachmentName
+
+            # Running again with the same name replaces the earlier mask.
+            previous = next((
+                record["productID"] for entry in reversed(session.actionHistory)
+                if entry.actionStatus == pglActionStatus.SUCCESS
+                for record in entry.actionProducts
+                if record.get("name") == self.outputName and record.get("kind") == "brainMask" and record.get("recordStatus") == "committed"
+            ), None)
+            figureRoles = [sourceRecord["figureRole"]] + [record["figureRole"] for record in scanRecords]
+            product = self.registerProduct(
+                self.outputName, "brainMask", session=session, files=files, supersedesProductID=previous, invocationIDs=[result.invocationID],
+                metadata={
+                    "schemaVersion": 1,
+                    "operation": "brainMask",
+                    "backend": "AFNI",
+                    "method": self.method,
+                    "dilate": self.dilate,
+                    "maskSource": sourceRecord,
+                    "scans": scanRecords,
+                    "mapping": "For each voxel of a scan, its qform gives the magnet-space position and the inverse mask-scan qform gives the nearest mask voxel. Positions outside the mask scan are outside the mask.",
+                    "supportArtifacts": [{"role": role, "relativePath": role} for role in figureRoles],
+                },
+            )
+            self._productID = product["productID"]
+            self._executionApplication.update({"applicationStatus": "applied", "productID": self._productID, "maskScanIndex": source["scanIndex"], "voxelCounts": {str(record["scanIndex"]): record["voxelCount"] for record in scanRecords}})
+            return session
+
+        # ==============================================================
+        def _afterSuccess(self, session):
+            if not self.showMask or self._productID is None: return
+            product = session.getProduct(productID=self._productID)
+            if product is not None: product.display(cacheDirectory=self.cacheDirectory)
+
+        ################################################################
+        # Show the saved figures with a menu to choose the scan
+        ################################################################
+        @classmethod
+        def displayProduct(cls, product, *, scan=None, cacheDirectory=None):
+            """Show the mask figures, with a menu to choose the scan in a notebook.
+
+            scan selects the scan shown first (default: the first scan).
+            Outside a notebook, shows that scan's figure only.
+            """
+            metadata = product.metadata
+            # Scan names may end with the source filename after ": ".
+            entries = [(f"Scan {record['scanIndex']}: {record['name'].split(': ')[0]}", record["figureRole"], record["scanIndex"]) for record in metadata["scans"]]
+            source = metadata["maskSource"]
+            entries.append((f"Mask source, scan {source['scanIndex']}: {source['name'].split(': ')[0]}", source["figureRole"], None))
+            first = next((role for _, role, index in entries if index == scan), entries[0][1])
+
+            try:
+                from IPython import get_ipython
+                shell = get_ipython()
+                inNotebook = shell is not None and "IPKernelApp" in shell.config
+            except ImportError:
+                inNotebook = False
+            if not inNotebook: return product.displayArtifacts(role=first, cacheDirectory=cacheDirectory)
+
+            import ipywidgets as widgets
+            from IPython.display import Image, display
+
+            menu = widgets.Dropdown(options=[(label, role) for label, role, _ in entries], value=first, description="Scan", layout=widgets.Layout(width="60%"))
+            output = widgets.Output()
+
+            def show(role):
+                path = product.getFile(role=role, cacheDirectory=cacheDirectory)
+                with output:
+                    output.clear_output(wait=True)
+                    if path is None: pglMessages.warning(f"The mask figure {role} could not be retrieved.", level=1)
+                    else: display(Image(filename=str(path)))
+
+            menu.observe(lambda change: show(change["new"]), names="value")
+            display(widgets.VBox([menu, output]))
+            show(first)
+            return None
 
     ############################            
     # GLMsingle

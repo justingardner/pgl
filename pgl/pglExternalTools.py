@@ -3622,8 +3622,8 @@ Installation documentation:
     ################################################################
     # Estimate and interpret within-run rigid motion
     ################################################################
-    def _motionExecutables(self):
-        """Resolve all motion commands from the same AFNI installation."""
+    def _motionExecutables(self, commandNames=("afni", "3dvolreg", "3dAttribute")):
+        """Resolve AFNI commands, by default the motion commands, from one installation."""
         import os
         import shutil
         import sys
@@ -3656,7 +3656,7 @@ Installation documentation:
 
         try:
             environment = dict(os.environ)
-            commands = {name: self._resolveExecutable(str(selected / name), environment) for name in ("afni", "3dvolreg", "3dAttribute")}
+            commands = {name: self._resolveExecutable(str(selected / name), environment) for name in commandNames}
         except FileNotFoundError as error:
             detail = f"{error} Check any afniDirectory override on this action."
             raise self._setupError("Configured installation incomplete", detail) from error
@@ -4530,6 +4530,174 @@ Installation documentation:
             pglMessages.warning(f"AFNI run-reference alignment stopped: {type(error).__name__}: {error}")
             return None
         
+    ################################################################
+    # Compute a brain mask from one 3D image
+    ################################################################
+    def brainMask(self, inputImage, *, method="automask", dilate=1, cacheDirectory=None, timeout=None):
+        """Compute a binary brain mask on the grid of a 3D NIfTI image.
+
+        method:
+            "automask" (default): 3dAutomask, suited to mean EPI images.
+                Keeps the scalp on a T1 image, which gives a generous mask.
+            "skullstrip": 3dSkullStrip, then 3dmask_tool to binarize.
+                Brain only, but slower. For an MP2RAGE, use the INV2 image.
+
+        dilate:
+            Number of voxels to grow the mask by. 0 leaves it unchanged.
+
+        The output mask has the input's voxel grid. Callers keep using the
+        input's own geometry; the output header is not reinterpreted.
+
+        Returns pglToolResult with outputs["mask"] under
+        provenance["invocation"]["result"]. Freeform failures warn and return
+        None. Within an action, failures propagate so the action stops.
+        """
+        import math
+        import os
+        import tempfile
+        from contextlib import nullcontext
+        from pathlib import Path
+
+        import nibabel as nib
+        import numpy as np
+
+        from .pglMessages import pglMessages
+
+        self.lastResult = None
+        activeRecorder = getExecutionRecorder()
+
+        try:
+            if method not in ("automask", "skullstrip"):
+                raise ValueError("method must be 'automask' or 'skullstrip'.")
+            if type(dilate) is not int or dilate < 0:
+                raise ValueError("dilate must be a nonnegative integer.")
+            if timeout is not None and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
+                raise ValueError("timeout must be positive and finite, or None.")
+
+            source = Path(inputImage).expanduser().resolve()
+            if not source.is_file() or not source.name.lower().endswith((".nii", ".nii.gz")):
+                raise ValueError("inputImage must be an existing local .nii or .nii.gz file.")
+            # AFNI interprets selectors in dataset arguments.
+            if any(character in str(source) for character in ("[", "]", "<", ">", "\x00", "\n", "\r")):
+                raise ValueError("The image path contains characters ambiguous in an AFNI dataset argument.")
+
+            cacheRoot = None
+            if cacheDirectory is not None:
+                cacheText = os.fspath(cacheDirectory)
+                if not isinstance(cacheText, str) or not cacheText.strip() or "://" in cacheText or any(character in cacheText for character in ("\x00", "\n", "\r")):
+                    raise ValueError("cacheDirectory must be an ordinary local path.")
+                cacheRoot = Path(cacheText).expanduser().resolve()
+
+            recorder = activeRecorder
+            standalone = recorder is None
+            if standalone: recorder = pglExecutionRecorder()
+            context = recorder.activate() if standalone else nullcontext()
+
+            with context:
+                invocationID = recorder.beginInvocation({
+                    "adapter": f"{type(self).__module__}.{type(self).__qualname__}",
+                    "operation": "brainMask",
+                    "parameters": {"method": method, "dilate": dilate},
+                    "inputPath": str(source),
+                    "timeoutSeconds": timeout,
+                })
+                result = pglToolResult(invocationID)
+                details = {"inputs": {}, "outputs": {}, "childInvocationIDs": [], "reportedVersion": None, "workingDirectory": None}
+                executionError = None
+                failureRecord = None
+
+                try:
+                    sourceIdentity = self._fileIdentity(source)
+                    image = nib.load(str(source), mmap=True)
+                    if not isinstance(image, (nib.Nifti1Image, nib.Nifti2Image)) or len(image.shape) != 3:
+                        raise ValueError("A brain mask requires a single 3D NIfTI image.")
+                    shape = tuple(int(size) for size in image.shape)
+                    details["inputs"]["image"] = {"localPath": str(source), **sourceIdentity, "shape": list(shape)}
+                    del image
+
+                    names = ["afni", "3dAutomask"] if method == "automask" else ["afni", "3dSkullStrip", "3dmask_tool"]
+                    selectedDirectory, executables = self._motionExecutables(tuple(names))
+
+                    if cacheRoot is not None: cacheRoot.mkdir(parents=True, exist_ok=True)
+                    outputDirectory = Path(tempfile.mkdtemp(prefix="pgl-brainmask-", dir=None if cacheRoot is None else str(cacheRoot)))
+                    details["workingDirectory"] = str(outputDirectory)
+                    result.logDirectory = outputDirectory
+
+                    versionResult, versionText = self._verifyMotionVersion(executables["afni"], outputDirectory)
+                    details["childInvocationIDs"].append(versionResult.invocationID)
+                    details["reportedVersion"] = versionText
+                    details["executableDirectory"] = str(selectedDirectory)
+
+                    maskPath = outputDirectory / "mask.nii.gz"
+                    steps = []
+                    if method == "automask":
+                        arguments = ["-prefix", str(maskPath)]
+                        if dilate: arguments += ["-dilate", str(dilate)]
+                        steps.append(("3dAutomask", arguments + [str(source)]))
+                    else:
+                        strippedPath = outputDirectory / "skullStripped.nii.gz"
+                        steps.append(("3dSkullStrip", ["-input", str(source), "-prefix", str(strippedPath)]))
+                        arguments = ["-input", str(strippedPath), "-prefix", str(maskPath)]
+                        if dilate: arguments += ["-dilate_inputs", str(dilate)]
+                        steps.append(("3dmask_tool", arguments))
+
+                    for name, arguments in steps:
+                        commandResult = self._runCommand(str(executables[name]), arguments=arguments, cwd=outputDirectory, timeout=timeout, cacheDirectory=outputDirectory, streamOutput=True)
+                        details["childInvocationIDs"].append(commandResult.invocationID)
+                        result.returnCode = commandResult.returnCode
+                        result.stdoutPath = commandResult.stdoutPath
+                        result.stderrPath = commandResult.stderrPath
+
+                    # A successful process is not enough: require a mask on the input grid.
+                    if maskPath.is_symlink() or not maskPath.is_file():
+                        raise ValueError("AFNI did not write the expected mask image.")
+                    values = np.asanyarray(nib.load(str(maskPath)).dataobj)
+                    if values.ndim == 4 and values.shape[3] == 1: values = values[..., 0]
+                    if tuple(values.shape) != shape or not np.isfinite(values).all():
+                        raise ValueError(f"The AFNI mask has shape {values.shape}; expected the input grid {shape}.")
+                    voxelCount = int(np.count_nonzero(values))
+                    if voxelCount == 0: raise ValueError("The AFNI mask is empty. Check the input image.")
+
+                    if self._fileIdentity(source) != sourceIdentity:
+                        raise ValueError("The source image changed during mask estimation.")
+                    details["outputs"] = {"mask": {"localPath": str(maskPath), **self._fileIdentity(maskPath), "shape": list(shape), "voxelCount": voxelCount}}
+                    result.status = "success"
+
+                except BaseException as error:
+                    executionError = error
+                    result.status = "interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed"
+                    if isinstance(error, pglToolExecutionError):
+                        child = error.result
+                        if child.invocationID not in details["childInvocationIDs"]: details["childInvocationIDs"].append(child.invocationID)
+                        result.returnCode = child.returnCode
+                        result.stdoutPath = child.stdoutPath
+                        result.stderrPath = child.stderrPath
+                    failureRecord = {"errorType": type(error).__name__, "message": str(error)}
+
+                finally:
+                    children = set(details["childInvocationIDs"])
+                    childInvocations = [record for record in recorder.exportInvocations() if record["invocationID"] in children]
+                    recorder.finishInvocation(invocationID, status=result.status, result=details, error=failureRecord)
+                    if standalone: recorder.close()
+                    invocation = next(record for record in recorder.exportInvocations() if record["invocationID"] == invocationID)
+                    invocation["result"]["childInvocations"] = childInvocations
+                    result._provenance = {"schemaVersion": 1, "environment": recorder.exportEnvironment(), "invocation": invocation}
+                    self.lastResult = result
+
+                if executionError is not None:
+                    if not isinstance(executionError, Exception): raise executionError
+                    location = f" Retained working files: {result.logDirectory}" if result.logDirectory is not None else ""
+                    raise pglToolExecutionError(f"Brain mask estimation failed: {failureRecord['message']}{location}", result) from executionError
+
+                return result
+
+        except Exception as error:
+            if isinstance(error, pglToolExecutionError): self.lastResult = error.result
+            if activeRecorder is not None and activeRecorder.actionID is not None:
+                raise
+            pglMessages.warning(f"AFNI brain mask stopped: {type(error).__name__}: {error}")
+            return None
+
     ################################################################
     # Display an acquisition in an external viewer
     ################################################################
