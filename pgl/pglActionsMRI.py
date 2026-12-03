@@ -3727,11 +3727,12 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             tool = "3dAutomask" if self.method == "automask" else "3dSkullStrip"
             image = "current data averaged over time" if mask["nVolumes"] > 1 else "acquisition image"
             pglMessages.printHeader("brain mask plan")
-            pglMessages.print(f"Compute the mask in scan {mask['scanIndex']}: {mask['name']} ({size(mask)})")
+            # Scan names may end with the source filename after ": ".
+            pglMessages.print(f"Compute the mask in scan {mask['scanIndex']}: {mask['name'].split(': ')[0]} ({size(mask)})")
             pglMessages.print(f"  Uses its {image}, {tool}, dilated by {self.dilate} voxel(s).")
             pglMessages.print(f"Carry the mask to {len(plan['scans'])} scan(s) by qform, nearest voxel:")
             for record in plan["scans"]:
-                pglMessages.print(f"  {record['scanIndex']:>3}: {record['name']} ({size(record)})")
+                pglMessages.print(f"  {record['scanIndex']:>3}: {record['name'].split(': ')[0]} ({size(record)})")
 
         ################################################################
         # Read one scan as a 3D image with its qform in millimeters
@@ -4030,6 +4031,13 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         with NaN (or -1 for HRF indices) outside the mask. Without a mask for
         every run, the full volume is fit and a warning recommends the mask action.
 
+        Running again with the same outputName replaces the earlier analysis
+        (replaceExisting=True, default). History keeps the earlier record, but
+        its matrices and support files are released after the new fit
+        succeeds, so they are left out of later saves and can no longer be
+        loaded. product.print(verbose=True) shows which product supersedes
+        which. replaceExisting=False refuses to run when the name is taken.
+
         R² figures show every slice of the on-off R² and of each computed
         model's R² in a hot colormap over the mean image. The on-off cutoff is
         GLMsingle's own brain R² threshold; other cutoffs are the tail threshold
@@ -4046,6 +4054,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         retainIntermediateModels = Bool(True, help="Retain earlier models, including the on-off fit, and GLMsingle support files.")
         retainFigures = Bool(True, help="Store GLMsingle diagnostic figures with the analysis product.")
         outputName = Unicode("GLMsingle", help="Name of the GLMsingle analysis product.")
+        replaceExisting = Bool(True, help="Replace an existing analysis with the same outputName and release its matrices after success. False refuses to run.")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl.")
         showFigures = Bool(True, help="Display diagnostic figures after a successful fit.")
 
@@ -4062,18 +4071,28 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 raise TypeError("confirm must be Boolean.")
             self.configureTraits(**kwargs)
 
+            # Check an existing product name now rather than after earlier queued steps run.
+            if session is not None:
+                existing = self._existingProduct(session)
+                if existing is not None and (not self.replaceExisting or existing.get("kind") != "GLMsingleAnalysis"):
+                    reason = " that is not a GLMsingle analysis" if existing.get("kind") != "GLMsingleAnalysis" else ", and replaceExisting=False"
+                    pglMessages.warning(f"This session already has a product named {self.outputName!r}{reason}. Configure GLMsingle with a different outputName, for example outputName=\"{self.outputName}2\".")
+                    return False
+                if existing is not None:
+                    pglMessages.message(f"This fit will replace the existing GLMsingle analysis {self.outputName!r}. Its matrices are released after the new fit succeeds.")
+
             if not confirm:
                 # Scripted recipes may depend on products from earlier steps.
                 # The runner prepares inputs from the session at execution time.
                 super().configure(session=session)
                 return self.isConfigured()
 
+            # Without a session there is no plan to confirm, for example when
+            # the action is constructed with arguments. Configure settings only;
+            # the plan is confirmed when configured with session=....
             if session is None:
-                pglMessages.warning(
-                    "GLMsingle plan confirmation needs a session. "
-                    "Pass session=... or use confirm=False for scripted configuration."
-                )
-                return False
+                super().configure()
+                return self.isConfigured()
 
             prepared = self._prepareInputs(
                 session,
@@ -4083,7 +4102,11 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 stimDur=self.stimDur,
             )
             try:
-                prepared["voxelMask"] = self._resolveBrainMask(session, prepared)
+                # A brain-mask step queued before this one makes the mask at run time.
+                pipeline = getattr(session, "_configuredPipeline", None)
+                prepared["voxelMaskQueued"] = self.brainMask and any(isinstance(action, pglActionsMRI.mriBrainMaskAFNI) for action in (pipeline.actions if pipeline is not None else []))
+                prepared["voxelMask"] = None if prepared["voxelMaskQueued"] else self._resolveBrainMask(session, prepared)
+                prepared["replacesExisting"] = self._existingProduct(session) is not None
                 from .pglDialog import pglDialogs
 
                 if not pglDialogs.confirm(
@@ -4117,11 +4140,12 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 else f"{prepared['stimDur']:.3g} seconds, supplied explicitly"
             )
             voxelMask = prepared.get("voxelMask")
-            maskDescription = (
-                f"{voxelMask['record']['nFitVoxels']:,} of {prepared['nVoxels']:,} voxels inside the brain mask"
-                if voxelMask is not None else
-                f"all {prepared['nVoxels']:,} voxels (no brain mask)"
-            )
+            if prepared.get("voxelMaskQueued"):
+                maskDescription = "voxels inside the brain mask from the queued mriBrainMaskAFNI step"
+            elif voxelMask is not None:
+                maskDescription = f"{voxelMask['record']['nFitVoxels']:,} of {prepared['nVoxels']:,} voxels inside the brain mask"
+            else:
+                maskDescription = f"all {prepared['nVoxels']:,} voxels (no brain mask)"
             return (
                 "Inputs\n"
                 f"  MRI runs: {len(prepared['runs'])}\n"
@@ -4133,7 +4157,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 "  Fitting may take a long time.\n\n"
                 "Outputs\n"
                 "  Beta weights and fit measures\n"
-                f"  Retain intermediate models and support files: {self.retainIntermediateModels}\n"
+                + (f"  Replaces the existing {self.outputName!r} analysis; its matrices are released after success\n" if prepared.get("replacesExisting") else "")
+                + f"  Retain intermediate models and support files: {self.retainIntermediateModels}\n"
                 f"  Retain diagnostic figures: {self.retainFigures}\n"
                 "  The source MRI images are not changed"
             )
@@ -4231,12 +4256,15 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 raise RuntimeError("Run GLMsingle through the ordinary action runner, not by calling _run() directly.")
             if not self.outputName.strip() or any(character in self.outputName for character in ("\x00", "\n", "\r")):
                 raise ValueError("outputName must be nonblank without NUL or newlines.")
-            if any(
-                record.get("name") == self.outputName and record.get("recordStatus") == "committed"
-                for entry in session.actionHistory
-                for record in entry.actionProducts
-            ):
-                raise ValueError(f"Product {self.outputName!r} already exists.")
+            # An existing analysis of this name is replaced unless replaceExisting=False.
+            existing = self._existingProduct(session)
+            self._replacedProductID = None
+            if existing is not None:
+                if existing.get("kind") != "GLMsingleAnalysis":
+                    raise ValueError(f"Product {self.outputName!r} already exists and is not a GLMsingle analysis. Choose a different outputName.")
+                if not self.replaceExisting:
+                    raise ValueError(f"Product {self.outputName!r} already exists. Choose a different outputName, or set replaceExisting=True.")
+                self._replacedProductID = existing["productID"]
             if any(record["name"] == self.outputName for record in recorder.exportProducts()):
                 raise ValueError("This execution already registered the requested outputName.")
 
@@ -4264,6 +4292,18 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     status, f"{error}. After a successful repair, restart the notebook kernel.",
                     commands=("pglGLMsingle.validate(timeout=120, repair=True)",),
                 ) from error
+
+        # ================================================================
+        def _existingProduct(self, session):
+            """Return the current committed product named outputName, or None."""
+            from .pglPipeline import pglActionStatus
+
+            return next((
+                record for entry in reversed(session.actionHistory)
+                if entry.actionStatus == pglActionStatus.SUCCESS
+                for record in entry.actionProducts
+                if record.get("name") == self.outputName and record.get("recordStatus") == "committed"
+            ), None)
 
         # ================================================================
         @staticmethod
@@ -6013,6 +6053,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 product = self.registerProduct(
                     outputName,
                     "GLMsingleAnalysis",
+                    supersedesProductID=getattr(self, "_replacedProductID", None),
                     session=session,
                     productID=productID,
                     files=files,
@@ -6059,9 +6100,61 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     for matrix in opened.values():
                         matrix.close()
 
+        ################################################################
+        # Release the matrices and files of the analysis this fit replaced
+        ################################################################
+        def _releaseReplaced(self, session, productID):
+            """Detach the replaced analysis's matrices and support files.
+
+            Runs after the new fit has committed, outside action execution.
+            History keeps the replaced product's record, so loading its
+            outputs later fails explicitly with the reason. Detached outputs
+            are left out of later saves. Saved checkpoints and cache files are
+            not changed. Only attachments whose UUID or hash matches the
+            replaced product's records are removed; action logs are kept.
+            """
+            from .pglData import pglDataMatrix
+
+            record = next((
+                product for entry in session.actionHistory for product in entry.actionProducts
+                if product.get("productID") == productID
+            ), None)
+            if record is None: raise ValueError("The replaced GLMsingle analysis is not in this session's history.")
+
+            mri = session.mri
+            attachments = dict(mri.dataMatrices)
+            release = [
+                declaration["matrixName"] for declaration in record.get("metadata", {}).get("matrices", [])
+                if isinstance(attachments.get(declaration["matrixName"]), pglDataMatrix)
+                and attachments[declaration["matrixName"]].uuid == declaration["matrixUUID"]
+            ]
+            files = dict(session.derivedFiles)
+            releaseFiles = [
+                artifact["attachmentName"] for artifact in record.get("artifacts", {}).values()
+                if artifact.get("attachmentName") in files
+                and files[artifact["attachmentName"]].get("sha256") == artifact.get("sha256")
+            ]
+            if not release and not releaseFiles:
+                pglMessages.message("The replaced GLMsingle analysis has no attached outputs to release.")
+                return
+            # One assignment each detaches the complete set.
+            if release: mri.dataMatrices = {name: matrix for name, matrix in attachments.items() if name not in release}
+            if releaseFiles: session.derivedFiles = {name: attachment for name, attachment in files.items() if name not in releaseFiles}
+            pglMessages.message(
+                f"Released {len(release)} matrices and {len(releaseFiles)} support files of the replaced GLMsingle analysis "
+                f"{record.get('name')!r} (product {productID}). History keeps its record; the next saveSession() leaves them out."
+            )
+
         # ================================================================
         def _afterSuccess(self, session):
-            """Display committed results through the shared saved-product interface."""
+            """Release a replaced analysis's matrices, then display the new results."""
+            if getattr(self, "_replacedProductID", None) is not None:
+                try:
+                    self._releaseReplaced(session, self._replacedProductID)
+                except Exception as error:
+                    pglMessages.warning(f"The new GLMsingle fit succeeded, but the replaced analysis's outputs were not released: {type(error).__name__}: {error}. They remain attached.", level=1)
+                finally:
+                    self._replacedProductID = None
             if not self.showFigures or not self.retainFigures or not self.actionHistory: return
 
             records = [
