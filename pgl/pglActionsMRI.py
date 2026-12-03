@@ -4022,6 +4022,18 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
         By default, retain beta weights and fit measures for all models through
         the selected model, plus GLMsingle support files and diagnostic figures.
+
+        With brainMask=True (default), only voxels inside the brain mask are
+        fit, which is much faster. Each run's scan uses its mask from the most
+        recent brain-mask product covering that scan (pglActionsMRI.mriBrainMaskAFNI);
+        voxels inside any run's mask are fit. Results keep the full voxel grid,
+        with NaN (or -1 for HRF indices) outside the mask. Without a mask for
+        every run, the full volume is fit and a warning recommends the mask action.
+
+        R² figures show every slice of the on-off R² and of each computed
+        model's R² in a hot colormap over the mean image. The on-off cutoff is
+        GLMsingle's own brain R² threshold; other cutoffs are the tail threshold
+        of each map's distribution (GLMsingle's findtailthreshold).
         """
 
         scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Ordered matched MRI scan indices; None uses all saved matches.")
@@ -4030,6 +4042,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         stimDur = Float(default_value=None, allow_none=True, help="Stimulus duration in seconds; None uses the selected task segment's fixed length.")
         model = Enum(["A", "B", "C", "D"], default_value="D", help="Highest GLMsingle model to run; Type D is the default.")
         glmOptions = Dict(default_value={}, help="Additional GLMsingle options; model flags and output routing are action-managed.")
+        brainMask = Bool(True, help="Fit only voxels inside each scan's brain mask from mriBrainMaskAFNI. Without a mask, the full volume is fit.")
         retainIntermediateModels = Bool(True, help="Retain earlier models, including the on-off fit, and GLMsingle support files.")
         retainFigures = Bool(True, help="Store GLMsingle diagnostic figures with the analysis product.")
         outputName = Unicode("GLMsingle", help="Name of the GLMsingle analysis product.")
@@ -4070,6 +4083,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 stimDur=self.stimDur,
             )
             try:
+                prepared["voxelMask"] = self._resolveBrainMask(session, prepared)
                 from .pglDialog import pglDialogs
 
                 if not pglDialogs.confirm(
@@ -4102,11 +4116,18 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if prepared["stimDurSource"] == "task"
                 else f"{prepared['stimDur']:.3g} seconds, supplied explicitly"
             )
+            voxelMask = prepared.get("voxelMask")
+            maskDescription = (
+                f"{voxelMask['record']['nFitVoxels']:,} of {prepared['nVoxels']:,} voxels inside the brain mask"
+                if voxelMask is not None else
+                f"all {prepared['nVoxels']:,} voxels (no brain mask)"
+            )
             return (
                 "Inputs\n"
                 f"  MRI runs: {len(prepared['runs'])}\n"
                 f"  Task: {taskName}\n"
-                f"  Stimulus length: {durationDescription}\n\n"
+                f"  Stimulus length: {durationDescription}\n"
+                f"  Voxels fit: {maskDescription}\n\n"
                 "What GLMsingle will do\n"
                 f"  Model {self.model}: {modelDescriptions[self.model]}\n"
                 "  Fitting may take a long time.\n\n"
@@ -4142,6 +4163,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     segmentNum=self.segmentNum,
                     stimDur=self.stimDur,
                 )
+                prepared["voxelMask"] = self._resolveBrainMask(session, prepared)
 
                 fitted = progressCall(
                     progress, 0.1, 0.8,
@@ -4759,6 +4781,82 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     matrix.close()
                 raise
         
+        ################################################################
+        # Find each run's brain mask and combine them into the voxels to fit
+        ################################################################
+        def _resolveBrainMask(self, session, prepared):
+            """Return the voxels to fit, or None to fit the full volume.
+
+            For each run's scan, uses the most recent committed brain-mask
+            product that covers the scan. Voxels inside any run's mask are fit,
+            because GLMsingle fits every run on one shared set of voxels.
+            Without a mask for every run, warns and returns None.
+            """
+            import nibabel as nib
+            import numpy as np
+
+            from .pglPipeline import pglActionStatus
+
+            if not self.brainMask: return None
+
+            # Most recent first, so a scan takes its newest mask.
+            candidates = [
+                record for entry in reversed(session.actionHistory)
+                if entry.actionStatus == pglActionStatus.SUCCESS
+                for record in entry.actionProducts
+                if record.get("kind") == "brainMask" and record.get("recordStatus") == "committed"
+            ]
+            found, missing = [], []
+            for run in prepared["runs"]:
+                match = next((
+                    (record, scanRecord) for record in candidates
+                    for scanRecord in record.get("metadata", {}).get("scans", [])
+                    if scanRecord.get("scanUUID") == run["scanUUID"]
+                ), None)
+                if match is None: missing.append(run["scanIndex"])
+                else: found.append((run, *match))
+
+            if missing:
+                pglMessages.warning(
+                    f"No brain mask was found for scan(s) {missing}, so GLMsingle will fit the full volume "
+                    f"({prepared['nVoxels']:,} voxels). To fit faster, run pglActionsMRI.mriBrainMaskAFNI first.",
+                    level=1,
+                )
+                return None
+
+            combined = np.zeros(prepared["nVoxels"], dtype=bool)
+            scans = []
+            for run, record, scanRecord in found:
+                # Resolving by exact ID records the dependency inside an action.
+                product = pglProductSelector(productID=record["productID"], kind="brainMask").resolve(session)
+                if product is None: raise ValueError(f"Brain-mask product {record['name']!r} could not be resolved.")
+                if list(scanRecord["spatialShape"]) != list(run["spatialShape"]):
+                    raise ValueError(f"Scan {run['scanIndex']}: the brain mask grid {scanRecord['spatialShape']} differs from the data grid {run['spatialShape']}. Run mriBrainMaskAFNI again.")
+                path = product.getFile(role=scanRecord["maskRole"], cacheDirectory=self.cacheDirectory)
+                if path is None: raise ValueError(f"Scan {run['scanIndex']}: the brain mask file could not be retrieved.")
+                values = np.asanyarray(nib.load(str(path)).dataobj)
+                if tuple(values.shape) != tuple(run["spatialShape"]):
+                    raise ValueError(f"Scan {run['scanIndex']}: the brain mask file has shape {values.shape}, not {tuple(run['spatialShape'])}.")
+                mask = values.reshape(-1, order="C") != 0
+                combined |= mask
+                scans.append({"scanIndex": run["scanIndex"], "scanUUID": run["scanUUID"], "productID": record["productID"], "productName": record["name"], "maskRole": scanRecord["maskRole"], "voxelCount": int(mask.sum())})
+
+            nFit = int(combined.sum())
+            if nFit == 0: raise ValueError("The brain masks contain no voxels. Check the mriBrainMaskAFNI product.")
+            names = sorted({scan["productName"] for scan in scans})
+            pglMessages.message(f"Brain mask {', '.join(names)}: fitting {nFit:,} of {prepared['nVoxels']:,} voxels ({nFit / prepared['nVoxels']:.1%})")
+            return {
+                "mask": combined,
+                "record": {
+                    "productIDs": sorted({scan["productID"] for scan in scans}),
+                    "scans": scans,
+                    "combination": "union across runs",
+                    "nFitVoxels": nFit,
+                    "nVoxels": prepared["nVoxels"],
+                    "outsideMaskValues": {"float": "NaN", "integer": -1},
+                },
+            }
+
         def _matrixLabel(self, role):
             """Return a readable label without changing native result keys."""
             labels = {
@@ -4929,7 +5027,15 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
             # Keep the spatial shape through GLMsingle so it can produce volume
             # figures, then restore the same C-order voxel axis as the input.
-            spatialShape = tuple(prepared["runs"][0]["spatialShape"])
+            # Masked fits pass voxels by time, which GLMsingle returns as (voxels, 1, 1).
+            voxelMask = prepared.get("voxelMask")
+            if voxelMask is None:
+                spatialShape = tuple(prepared["runs"][0]["spatialShape"])
+                nFitVoxels = nVoxels
+            else:
+                nFitVoxels = voxelMask["record"]["nFitVoxels"]
+                spatialShape = (nFitVoxels, 1, 1)
+                fitVoxels = np.flatnonzero(voxelMask["mask"])
             specifications = {
                 "typea": {
                     "betasmd": ((*spatialShape, 1), ("voxel", "onoff")),
@@ -4984,6 +5090,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if extras:
                     additionalOutputs[modelName] = extras
 
+            # Native extras of a masked fit are in fit-voxel order; keep the mapping.
+            if additionalOutputs and voxelMask is not None: additionalOutputs["pglFitVoxelIndices"] = fitVoxels
             if additionalOutputs and retainIntermediateModels:
                 if artifactDirectory is None:
                     raise ValueError("Additional GLMsingle outputs require artifactDirectory for preservation.")
@@ -5008,6 +5116,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 "stimDurSource": prepared["stimDurSource"],
                 "tr": float(prepared["tr"]),
                 "nonfiniteOutputPolicy": "preserveNativeValues",
+                "voxelMask": None if voxelMask is None else deepcopy(voxelMask["record"]),
             }
 
             matrices = {}
@@ -5020,9 +5129,16 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
                         # Collapse the validated spatial axes into PGL voxel order.
                         # No filtering, replacement, or fit-quality threshold is applied.
-                        values = native.reshape((nVoxels, *native.shape[3:]), order="C")
+                        values = native.reshape((nFitVoxels, *native.shape[3:]), order="C")
                         role = f"{modelName}.{field}"
                         nonfiniteCount = int(np.count_nonzero(~np.isfinite(values)))
+                        if voxelMask is not None:
+                            # Restore the full grid; outside the mask is NaN, or -1 for integers.
+                            full = np.full((nVoxels, *values.shape[1:]), np.nan if values.dtype.kind == "f" else -1, dtype=values.dtype)
+                            full[fitVoxels] = values
+                            values = full
+                            modelResults[field] = None
+                        del native
 
                         data = xr.DataArray(
                             values,
@@ -5035,6 +5151,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                                 "nativeShape": list(expectedShape),
                                 "nonfiniteCount": nonfiniteCount,
                                 "nonfiniteOutputPolicy": "preserveNativeValues",
+                                "voxelMask": voxelMask is not None,
                             },
                         )
 
@@ -5053,7 +5170,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                             pglMessages.message(f"GLMsingle {role}: retaining {nonfiniteCount} nonfinite output values without replacement.")
 
                 pglMessages.message(
-                    f"Validated GLMsingle Type {model} dimensions and mappings: {nVoxels} voxels; "
+                    f"Validated GLMsingle Type {model} dimensions and mappings: {nVoxels} voxels ({nFitVoxels} fit); "
                     f"{nTrials} chronological trial betas; {nRuns} runs; {nHRFs} HRF candidates."
                 )
                 return matrices
@@ -5061,6 +5178,105 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             except BaseException:
                 for matrix in matrices.values(): matrix.close()
                 raise
+
+        ################################################################
+        # Draw R² maps for every slice in a hot colormap
+        ################################################################
+        def _writeR2Figures(self, matrices, prepared, directory, *, brainR2=None):
+            """Write one R² figure per computed map: on-off, then models B-D.
+
+            The on-off cutoff is GLMsingle's brain R² threshold. Other maps use
+            the tail threshold of their own distribution. Values below the
+            cutoff show the mean image in gray.
+            """
+            import numpy as np
+
+            spatialShape = tuple(prepared["runs"][0]["spatialShape"])
+            underlayRole = next((role for role in ("typea.meanvol", "typeb.meanvol", "typec.meanvol", "typed.meanvol") if role in matrices), None)
+            underlay = None if underlayRole is None else np.asarray(matrices[underlayRole].requireData().values, dtype=np.float32).reshape(spatialShape)
+            maps = [("typea.onoffR2", "R2_typeA_onoff.png", "On-off R²"), ("typeb.R2", "R2_typeB.png", "Type B R²"), ("typec.R2", "R2_typeC.png", "Type C R²"), ("typed.R2", "R2_typeD.png", "Type D R²")]
+            for role, filename, label in maps:
+                if role not in matrices: continue
+                values = np.asarray(matrices[role].requireData().values, dtype=np.float32).reshape(spatialShape)
+                if role == "typea.onoffR2" and brainR2 is not None and np.isfinite(brainR2):
+                    cutoff, source = float(brainR2), "GLMsingle brain R² threshold"
+                else:
+                    cutoff, source = self._r2TailThreshold(values), "tail threshold"
+                if cutoff is None: source = "no cutoff found"
+                self._r2Figure(values, underlay, f"{label} (%), {self.outputName}", directory / filename, cutoff=cutoff, cutoffSource=source)
+
+        # ================================================================
+        @staticmethod
+        def _r2TailThreshold(values):
+            """GLMsingle's two-Gaussian tail threshold, or None if it fails."""
+            import numpy as np
+
+            from glmsingle.gmm.findtailthreshold import findtailthreshold
+
+            finite = values[np.isfinite(values)].ravel()
+            if finite.size < 100: return None
+            try:
+                cutoff = float(findtailthreshold(finite)[0])
+            except Exception:
+                return None
+            # A cutoff outside the data range separates nothing.
+            return cutoff if np.isfinite(cutoff) and finite.min() < cutoff < finite.max() else None
+
+        # ================================================================
+        @staticmethod
+        def _r2Figure(values, underlay, title, path, *, cutoff=None, cutoffSource=""):
+            """Draw every slice: values above the cutoff in hot, the rest as gray underlay."""
+            import math
+
+            import matplotlib
+            import numpy as np
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.colors import Normalize
+            from matplotlib.figure import Figure
+
+            nx, ny, nz = values.shape
+            columns = math.ceil(math.sqrt(nz))
+            rows = math.ceil(nz / columns)
+            finite = values[np.isfinite(values)]
+            low = cutoff if cutoff is not None else max(0.0, float(np.min(finite))) if finite.size else 0.0
+            shown = finite[finite > low]
+            high = float(np.percentile(shown, 99)) if shown.size else low + 1.0
+            if high <= low: high = low + 1.0
+            norm = Normalize(vmin=low, vmax=high, clip=True)
+            colormap = matplotlib.colormaps["hot"]
+
+            if underlay is not None and np.isfinite(underlay).any():
+                base = underlay[np.isfinite(underlay) & (underlay != 0)]
+                floor, ceiling = np.percentile(base, [1, 99.5]) if base.size else (0.0, 1.0)
+                gray = np.clip((np.nan_to_num(underlay) - floor) / max(ceiling - floor, 1e-12), 0, 1) * 0.6
+            else:
+                gray = np.zeros(values.shape, dtype=np.float32)
+
+            canvas = np.zeros((rows * ny, columns * nx, 3), dtype=np.float32)
+            for k in range(nz):
+                # x runs across and y up within each tile.
+                tileValues = np.flipud(values[:, :, k].T)
+                tile = np.repeat(np.flipud(gray[:, :, k].T)[..., None], 3, axis=2)
+                above = np.isfinite(tileValues) & (tileValues > low)
+                tile[above] = colormap(norm(tileValues[above]))[:, :3]
+                row, column = divmod(k, columns)
+                canvas[row * ny:(row + 1) * ny, column * nx:(column + 1) * nx] = tile
+
+            width, titleHeight, barHeight = 12.0, 0.7, 0.9
+            imageHeight = width * canvas.shape[0] / canvas.shape[1]
+            figure = Figure(figsize=(width, imageHeight + titleHeight + barHeight))
+            FigureCanvasAgg(figure)
+            total = figure.get_figheight()
+            axis = figure.add_axes([0, barHeight / total, 1, imageHeight / total])
+            axis.imshow(canvas, interpolation="nearest")
+            axis.set_axis_off()
+            # Leave room below the bar for its tick labels.
+            barAxis = figure.add_axes([0.3, 0.5 * barHeight / total, 0.4, 0.2 * barHeight / total])
+            figure.colorbar(matplotlib.cm.ScalarMappable(norm=norm, cmap=colormap), cax=barAxis, orientation="horizontal")
+            nAbove = int(np.count_nonzero(finite > low))
+            detail = f"shown above {low:.3g}% ({cutoffSource}); {nAbove:,} voxels" if cutoff is not None else f"{cutoffSource}; all values above {low:.3g}% shown"
+            figure.suptitle(f"{title}\n{detail}", fontsize=12, y=1 - 0.08 / total, va="top")
+            figure.savefig(str(path), dpi=150, facecolor="white")
 
         def _modelSummary(self, results):
             """Keep small model-selection diagnostics in the analysis manifest."""
@@ -5096,8 +5312,10 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if not matrices or len(matrices) != len(runs):
                 raise ValueError("Prepared MRI matrix/run counts are inconsistent.")
 
+            voxelMask = prepared.get("voxelMask")
+            nFitVoxels = prepared["nVoxels"] if voxelMask is None else voxelMask["record"]["nFitVoxels"]
             inputBytes = sum(
-                prepared["nVoxels"] * record["nVolumes"] * np.dtype(np.float32).itemsize
+                nFitVoxels * record["nVolumes"] * np.dtype(np.float32).itemsize
                 for record in runs
             )
             betaBytes = prepared["nVoxels"] * prepared["nTrials"] * np.dtype(np.float32).itemsize
@@ -5151,7 +5369,12 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                         "Values will not be silently replaced."
                     )
 
-                spatialData = values.reshape((*record["spatialShape"], record["nVolumes"]), order="C")
+                if voxelMask is None:
+                    spatialData = values.reshape((*record["spatialShape"], record["nVolumes"]), order="C")
+                else:
+                    # Masked fits pass voxels by time; indexing makes an owned copy.
+                    spatialData = values[voxelMask["mask"]]
+                del values
                 fitData.append(spatialData)
                 pglMessages.message(
                     f"Loaded GLMsingle input {fitRunIndex + 1}/{len(runs)}: "
@@ -5342,6 +5565,10 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     artifactDirectory=outputDirectory,
                 )
                 
+                # R² figures for every slice, written beside GLMsingle's own figures.
+                figureDirectory.mkdir(exist_ok=True)
+                self._writeR2Figures(converted, prepared, figureDirectory, brainR2=glmSingle.params.get("brainR2"))
+
                 # Report resolved values, not presumed defaults. DESIGNINFO records the
                 # library's parameter snapshot when it writes that support artifact.
                 savedParams = designInfo["params"]
@@ -5530,6 +5757,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 "stimDurSource": prepared["stimDurSource"],
                 "tr": prepared["tr"],
                 "nVoxels": prepared["nVoxels"],
+                "voxelMask": None if prepared.get("voxelMask") is None else prepared["voxelMask"]["record"],
                 "nTrials": prepared["nTrials"],
                 "voxelOrder": "C",
                 "voxelMapping": "voxel = ((x * ny) + y) * nz + z",
@@ -5561,6 +5789,13 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 product = pglProductSelector(productID=identifier, kind="image").resolve(session)
                 if product is None:
                     raise ValueError("A consumed image product is no longer available.")
+
+            # The brain masks that selected the fit voxels are dependencies too.
+            if prepared.get("voxelMask") is not None:
+                for identifier in prepared["voxelMask"]["record"]["productIDs"]:
+                    if pglProductSelector(productID=identifier, kind="brainMask").resolve(session) is None:
+                        raise ValueError("A consumed brain-mask product is no longer available.")
+                    dependencies.append(identifier)
 
             # Account for and verify every generated support/figure artifact.
             supportFiles = []
@@ -5799,6 +6034,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                         "nRuns": len(prepared["runs"]),
                         "nConditions": len(prepared["conditions"]),
                         "nTrials": prepared["nTrials"],
+                        "voxelMask": None if prepared.get("voxelMask") is None else prepared["voxelMask"]["record"],
                         "conditionIdentityMethod": prepared["conditionIdentityMethod"],
                         "outputStorage": "pgl.matrix.zarr.v1",
                     }),
