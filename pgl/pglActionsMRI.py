@@ -292,7 +292,20 @@ end
     # Export a new mrTools session
     ################################################################
     class exportToMLR(pglAction):
-        """Export scans, anatomies, and matched stimulus timing to mrTools."""
+        """Export scans, anatomies, and matched stimulus timing to mrTools.
+
+        When the session folder already exists, configuring with a session
+        opens a dialog comparing its time series with what this export would
+        write (size, volumes, voxel size, TR, and, for PGL exports, the same
+        acquisitions). Connect records the existing folder as this session's
+        mrTools export without writing anything; Create new exports to the
+        next free numbered folder, such as session_2026-12-01_2.
+        existingFolder="connect", "new", or "stop" chooses without a dialog.
+
+        Usage:
+            session.configure(pglActionsMRI.exportToMLR, destination="~/proj/mlr")
+            session = session.run()
+        """
 
         destination = Unicode("", isPath=True, pathType="directory", help="Local parent directory for the session-named mrTools folder. Missing directories are created.")
         scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Ordered zero-based MRI scan indices. None uses the saved scan/run matches.")
@@ -302,6 +315,173 @@ end
         taskName = Unicode(default_value=None, allow_none=True, help="Task for stimulus timing. None uses the matched run's main task.")
         segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based onset segment for stimulus timing. None uses trial START.")
         sessionName = Unicode(default_value=None, allow_none=True, help="Name of the exported mrTools session folder. None uses the session name recorded in the pglRuns.")
+        existingFolder = Enum(["ask", "connect", "new", "stop"], default_value="ask", help="When the session folder exists: ask (dialog when configured with a session), connect to it, create a new numbered folder, or stop.")
+
+        ################################################################
+        # Configure, asking what to do when the session folder exists
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            import os
+
+            from .pglPipeline import pglActionStatus
+
+            self.status = pglActionStatus.INITIALIZED
+            self.configureTraits(**kwargs)
+            if session is not None and self.existingFolder == "ask" and self.destination.strip():
+                try:
+                    group, scans, _ = self._plan(session)
+                    directory = self._folderPath(session, [record["runIndex"] for record in scans])
+                except (TypeError, ValueError) as error:
+                    pglMessages.warning(f"exportToMLR: {error}")
+                    return
+                if os.path.lexists(directory):
+                    choice = self._askExisting(session, directory, group, scans)
+                    if choice is None:
+                        pglMessages.message("mrTools export cancelled; the action was not configured.")
+                        return
+                    self.existingFolder = choice
+            super().configure(session=session)
+
+        # ==============================================================
+        def _askExisting(self, session, directory, group, scans):
+            """Show the comparison and return "connect", "new", or None."""
+            from .pglDialog import pglDialogs
+
+            newFolder = self._nextFreeFolder(directory)
+            details = self._describeExisting(session, directory, group, scans)
+            pglMessages.message(details, format=False, wrapText=False)
+            createLabel = f"Create {newFolder.name}"
+            result = pglDialogs.confirm(
+                f"An mrTools session folder already exists at {directory}. Connect uses that folder as this session's mrTools session and writes nothing to it. "
+                f"Create {newFolder.name} exports this session to a new folder instead.",
+                title="mrTools session already exists",
+                details=details,
+                confirmButtonText="Connect",
+                additionalButtons=[createLabel],
+            )
+            if result is True: return "connect"
+            return "new" if result == createLabel else None
+
+        # ==============================================================
+        @staticmethod
+        def _nextFreeFolder(directory):
+            import os
+
+            suffix = 2
+            while os.path.lexists(directory.with_name(f"{directory.name}_{suffix}")): suffix += 1
+            return directory.with_name(f"{directory.name}_{suffix}")
+
+        ################################################################
+        # Compare an existing mrTools folder with the planned export
+        ################################################################
+        def _describeExisting(self, session, directory, group, scans):
+            """Return readable text comparing folder time series with the export.
+
+            Reads NIfTI headers and Etc/pglExport.json only, never voxel data.
+            """
+            import json
+
+            import nibabel as nib
+            import numpy as np
+
+            def describe(shape, volumes, voxelSize, tr):
+                size = "×".join(str(value) for value in shape) if shape else "?"
+                voxels = "×".join(f"{value:.2f}" for value in voxelSize) + " mm" if voxelSize else "? mm"
+                return f"{size}, {volumes if volumes is not None else '?'} volumes, {voxels}, TR {f'{tr:.3f} s' if tr else '?'}"
+
+            lines = [f"Existing folder: {directory}"]
+            hasSession = (directory / "mrSession.mat").is_file()
+            lines.append(f"  mrSession.mat: {'present' if hasSession else 'missing — this is not an mrTools session, so Connect will fail'}")
+            manifest = None
+            manifestPath = directory / "Etc" / "pglExport.json"
+            if manifestPath.is_file():
+                try:
+                    manifest = json.loads(manifestPath.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    manifest = None
+            if manifest is not None:
+                lines.append(f"  Made by exportToMLR: yes ({manifest.get('group', '?')} group, {len(manifest.get('scans', []))} scans)")
+            else:
+                lines.append("  Made by exportToMLR: no Etc/pglExport.json, so exportGLMsingleToMLR cannot add fits to it")
+            groups = sorted(path.parent.name for path in directory.glob("*/TSeries") if path.is_dir())
+            for name in groups:
+                count = len([path for path in (directory / name / "TSeries").iterdir() if path.name.lower().endswith((".nii", ".nii.gz"))])
+                lines.append(f"  Group {name}: {count} time series")
+            anatomy = directory / "Anatomy"
+            if anatomy.is_dir():
+                names = sorted(path.name for path in anatomy.iterdir() if path.name.lower().endswith((".nii", ".nii.gz")))
+                lines.append(f"  Anatomy: {len(names)} file(s)" + (f": {', '.join(names[:4])}" + (", ..." if len(names) > 4 else "") if names else ""))
+
+            # Compare with the group this export would write, else the folder's PGL group.
+            folderGroup = group if (directory / group / "TSeries").is_dir() else (manifest or {}).get("group", group)
+            seriesDirectory = directory / folderGroup / "TSeries"
+            series = sorted(path for path in seriesDirectory.iterdir() if path.name.lower().endswith((".nii", ".nii.gz"))) if seriesDirectory.is_dir() else []
+            manifestScans = {record.get("filename"): record for record in (manifest or {}).get("scans", []) if isinstance(record, dict)}
+            lines.append("")
+            lines.append(f"Comparing the folder's {len(series)} time series in {folderGroup}/TSeries with this session's {len(scans)} matched {group} scans:")
+
+            matches = sameAcquisitions = 0
+            for position in range(max(len(series), len(scans))):
+                lines.append("")
+                folderInfo = sessionInfo = None
+                if position < len(series):
+                    path = series[position]
+                    try:
+                        header = nib.load(str(path)).header
+                        shape = header.get_data_shape()
+                        zooms = header.get_zooms()
+                        units = header.get_xyzt_units()[1]
+                        tr = float(zooms[3]) * {"sec": 1.0, "msec": 0.001, "usec": 1e-6}.get(units, 1.0) if len(zooms) > 3 else None
+                        folderInfo = (tuple(int(value) for value in shape[:3]), int(shape[3]) if len(shape) > 3 else 1, tuple(float(value) for value in zooms[:3]), tr)
+                        lines.append(f"  {position + 1:>2}. folder : {path.name} — {describe(*folderInfo)}")
+                    except Exception as error:
+                        lines.append(f"  {position + 1:>2}. folder : {path.name} — header unreadable ({type(error).__name__})")
+                else:
+                    lines.append(f"  {position + 1:>2}. folder : (none)")
+                if position < len(scans):
+                    record = scans[position]
+                    scan = session.mri.scans[record["scanIndex"]]
+                    summary = scan.getScanSummary(readHeaders=False)
+                    dims = summary.get("scanDims") or [None] * 4
+                    acquisition = scan.sourceMetadata.get("acquisition") if isinstance(scan.sourceMetadata, dict) else None
+                    timestamp = acquisition.get("timestamp") if isinstance(acquisition, dict) else None
+                    acquired = ""
+                    if timestamp:
+                        # Show acquisition times in local time.
+                        try:
+                            from datetime import datetime
+                            local = datetime.fromisoformat(str(timestamp)).astimezone()
+                            acquired = f", acquired {local.strftime('%Y-%m-%d %H:%M:%S')} {local.tzname()}"
+                        except ValueError:
+                            acquired = f", acquired {timestamp}"
+                    sessionInfo = (tuple(int(value) for value in dims[:3]), int(dims[3]), tuple(float(value) for value in summary.get("voxelDims") or ()), summary.get("trSeconds"))
+                    lines.append(f"      session: scan {record['scanIndex']} {scan.name.split(': ')[0]}{acquired} — {describe(*sessionInfo)}")
+                else:
+                    lines.append("      session: (none)")
+
+                if folderInfo is None or sessionInfo is None:
+                    lines.append("      ✗ only one side has this scan")
+                    continue
+                differences = []
+                if folderInfo[0] != sessionInfo[0]: differences.append("size")
+                if folderInfo[1] != sessionInfo[1]: differences.append(f"volumes {folderInfo[1]} vs {sessionInfo[1]}")
+                if len(folderInfo[2]) != len(sessionInfo[2]) or not np.allclose(folderInfo[2], sessionInfo[2], atol=0.01): differences.append("voxel size")
+                if folderInfo[3] is None or sessionInfo[3] is None or abs(folderInfo[3] - sessionInfo[3]) > 0.001: differences.append("TR")
+                exported = manifestScans.get(series[position].name)
+                if exported is not None:
+                    if exported.get("scanUUID") == record["scanUUID"]: sameAcquisitions += 1
+                    else: differences.append(f"different acquisition (exported from scan {exported.get('scanIndex')})")
+                if differences: lines.append("      ✗ differs: " + ", ".join(differences))
+                else:
+                    matches += 1
+                    lines.append("      ✓ matches")
+
+            lines.append("")
+            verdict = f"Summary: {matches} of {max(len(series), len(scans))} scans match in size, volumes, voxel size and TR."
+            if manifest is not None: verdict += f" {sameAcquisitions} are the same acquisitions as this session's scans."
+            else: verdict += " Acquisition times are not recorded in a folder made outside PGL."
+            lines.append(verdict)
+            return "\n".join(lines)
 
         ################################################################
         # Choose the session name from the override or the pglRuns
@@ -327,8 +507,8 @@ end
         ################################################################
         # Find the export folder from the destination and session name
         ################################################################
-        def _destinationDirectory(self, session, runIndices=None):
-            import os
+        def _folderPath(self, session, runIndices=None):
+            """Return the session folder path, whether or not it exists."""
             import re
             from pathlib import Path
 
@@ -342,10 +522,51 @@ end
             # A session label must remain a single folder name on the export filesystem.
             name = re.sub(r"[\\/:\x00-\x1f\x7f]", "_", name)
             if name in ("", ".", ".."): name = f"session-{session.uuid}"
-            directory = parent / name
-            if os.path.lexists(directory):
-                raise FileExistsError(f"Session folder already exists: {directory}. Choose a different destination parent.")
-            return directory
+            return parent / name
+
+        # ==============================================================
+        def _destinationDirectory(self, session, runIndices=None):
+            """Return (folder, connect) after applying existingFolder."""
+            import os
+
+            directory = self._folderPath(session, runIndices)
+            if not os.path.lexists(directory): return directory, False
+            if self.existingFolder == "connect": return directory, True
+            if self.existingFolder == "new": return self._nextFreeFolder(directory), False
+            raise FileExistsError(
+                f"Session folder already exists: {directory}. Configure exportToMLR with session=... to compare it and choose, "
+                "or set existingFolder=\"connect\" to use it or existingFolder=\"new\" to export to a new numbered folder."
+            )
+
+        # ==============================================================
+        def _connect(self, session, directory):
+            """Record an existing mrTools folder as this session's export."""
+            from .pglExternalTools import pglExternalTool
+            from .pglPipeline import pglActionStatus
+
+            if not (directory / "mrSession.mat").is_file():
+                raise ValueError(f"{directory} has no mrSession.mat, so it is not an mrTools session. Set existingFolder=\"new\" to export to a new folder.")
+            manifestPath = directory / "Etc" / "pglExport.json"
+            productName = f"mrTools export at {directory}"
+            previous = next((
+                record["productID"] for entry in reversed(session.actionHistory)
+                if entry.actionStatus == pglActionStatus.SUCCESS
+                for record in entry.actionProducts
+                if record.get("name") == productName and record.get("kind") == "mrToolsSession"
+                and record.get("recordStatus") == "committed"
+            ), None)
+            self.registerProduct(
+                productName, "mrToolsSession", session=session, supersedesProductID=previous,
+                metadata={
+                    "sessionDirectory": str(directory),
+                    "connectedExisting": True,
+                    "manifestPath": "Etc/pglExport.json" if manifestPath.is_file() else None,
+                    "manifestIdentity": pglExternalTool._fileIdentity(manifestPath) if manifestPath.is_file() else None,
+                },
+            )
+            session.mri.mlrDirectory = str(directory)
+            pglMessages.message(f"Connected this session to the existing mrTools session at {directory}. Nothing was written to it.")
+            return session
 
         ################################################################
         # Resolve matched scans and committed stages
@@ -694,7 +915,8 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
 
             try:
                 group, scans, anatomies = self._plan(session)
-                destination = self._destinationDirectory(session, [record["runIndex"] for record in scans])
+                destination, connect = self._destinationDirectory(session, [record["runIndex"] for record in scans])
+                if connect: return self._connect(session, destination)
                 matlab = pglMATLAB()
                 matlab._requireAvailable()
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -967,17 +1189,42 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             if progress is not None:
                 progress(0.04, f"Writing betas and estimating ncsnr — 0/{nVoxels:,} voxels")
                 lastReport = monotonic()
-            with h5py.File(staging / f"{self.analysisName}_betas.h5", "x") as output:
+            # Read whole stored voxel chunks so each compressed chunk is read once,
+            # grouping small chunks to about 64 MiB. Unchunked arrays use 64 MiB blocks.
+            rowBytes = nTrials * betas.dtype.itemsize
+            targetRows = max(1, (64 * 1024**2) // rowBytes)
+            storedRows = getattr(betas, "chunks", None)
+            storedRows = list(storedRows[0]) if storedRows and isinstance(storedRows[0], tuple) else []
+            boundaries, start, rows = [], 0, 0
+            for size in storedRows or [targetRows] * (-(-nVoxels // targetRows)):
+                rows += size
+                if rows >= targetRows:
+                    boundaries.append((start, min(start + rows, nVoxels)))
+                    start, rows = start + rows, 0
+            if start < nVoxels: boundaries.append((start, nVoxels))
+
+            def readBlock(bounds):
+                import dask
+
+                # Decompress the chunks of one block in parallel.
+                with dask.config.set(scheduler="threads"):
+                    return np.asarray(betas[bounds[0]:bounds[1]])
+
+            from concurrent.futures import ThreadPoolExecutor
+
+            with h5py.File(staging / f"{self.analysisName}_betas.h5", "x") as output, ThreadPoolExecutor(max_workers=1) as reader:
                 target = output.create_dataset(
                     "betas", shape=betas.shape, dtype=betas.dtype,
                     chunks=(min(nVoxels, 64), min(nTrials, 256)), compression="gzip",
                 )
-                blockSize = max(1, min(nVoxels, (16 * 1024**2) // (nTrials * betas.dtype.itemsize)))
-                for start in range(0, nVoxels, blockSize):
-                    stop = min(start + blockSize, nVoxels)
-                    block = np.asarray(betas[start:stop])
+                # Read the next block while writing and scoring the current one.
+                pending = reader.submit(readBlock, boundaries[0])
+                for position, (start, stop) in enumerate(boundaries):
+                    block = pending.result()
+                    if position + 1 < len(boundaries): pending = reader.submit(readBlock, boundaries[position + 1])
                     target[start:stop] = block
                     ncsnr[start:stop] = self._ncsnr(block, repeatedColumns)
+                    del block
                     if progress is not None:
                         now = monotonic()
                         if stop == nVoxels or now - lastReport >= 0.5:
@@ -1008,7 +1255,9 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     finite = values[np.isfinite(values)]
                     limits = [0, float(finite.max()) if finite.size and finite.max() > 0 else 1]
                 payload[key] = values.reshape(shape, order="C")
-                overlays.append({"key": key, "name": name, "range": limits})
+                # R² maps use hot; others keep mrTools' default jet. Every overlay
+                # names one so MATLAB decodes the list as a struct array.
+                overlays.append({"key": key, "name": name, "range": limits, "colormap": "hot" if key in ("r2", "onoffR2") else "jet"})
             if progress is not None: progress(0.97, "Saving mrTools overlay data")
             savemat(staging / "fit.mat", payload, do_compression=True)
             return overlays, [str(row["name"]) for row in conditions], "Beta (% BOLD)" if settings.get("wantpercentbold") else "Beta"
@@ -1043,6 +1292,8 @@ for i = 1:numel(config.overlays)
     spec = config.overlays(i);
     overlay.name = spec.name;
     overlay.range = spec.range(:)';
+    assert(any(strcmp(spec.colormap, {'hot', 'jet'})), 'Unsupported overlay colormap.');
+    overlay.colormap = feval(spec.colormap, 256);
     for scan = overlay.params.scanList
         overlay.data{scan} = fit.(spec.key);
     end
@@ -1072,6 +1323,7 @@ assert(numel(saved.overlays) == numel(config.overlays), 'The GLMsingle overlays 
 for i = 1:numel(saved.overlays)
     spec = config.overlays(i);
     assert(strcmp(saved.overlays(i).name, spec.name) && strcmp(saved.overlays(i).interrogator, 'glmSinglePlot'), 'The saved GLMsingle overlay identity changed.');
+    assert(isequal(saved.overlays(i).colormap, feval(spec.colormap, 256)), 'The saved GLMsingle overlay colormap changed.');
     for scan = [config.scans.scanNumber]
         assert(isequaln(saved.overlays(i).data{scan}, fit.(spec.key)), 'The saved GLMsingle overlay data changed.');
     end

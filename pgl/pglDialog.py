@@ -4174,7 +4174,7 @@ class pglDialogs:
     ################################################################
     # ========================================================================
     @staticmethod
-    def confirm(summary, title="Confirm", *, details=None, confirmButtonText="Ok", copyText=None):
+    def confirm(summary, title="Confirm", *, details=None, confirmButtonText="Ok", copyText=None, additionalButtons=None):
         """Request confirmation in PySide6 or on the VS Code Remote SSH desktop.
 
         summary is required nonblank string.
@@ -4186,8 +4186,17 @@ class pglDialogs:
         It copies details when supplied, otherwise summary.
         Text remains selectable without a copy button.
 
-        Returns True only after explicit confirmation.
-        Cancel, Escape, window closure, or dialog failure returns False.
+        additionalButtons optionally lists labels for more action buttons,
+        shown between Cancel and the confirm button. Clicking one returns its
+        label. Because a label is truthy, callers that pass additionalButtons
+        should test the result with "is True" or == label, not plain if.
+        Over VS Code Remote SSH, the installed desktop dialog shows only
+        Cancel and the confirm button, so each additional button is then
+        offered in turn as its own confirmation.
+
+        Returns True only after explicit confirmation, or the label of the
+        additional button clicked. Cancel, Escape, window closure, or dialog
+        failure returns False.
         KeyboardInterrupt propagates without granting approval.
 
         All displayed content is plain text. This dialog does not execute
@@ -4208,6 +4217,15 @@ class pglDialogs:
                 confirmButtonText="Install",
                 copyText="Copy instructions",
             )
+
+            result = pglDialogs.confirm(
+                "An mrTools session already exists here.",
+                details=comparison,
+                confirmButtonText="Connect",
+                additionalButtons=["Create new"],
+            )
+            if result is True: ...                # Connect
+            elif result == "Create new": ...
         """
         import hashlib
         import json
@@ -4229,6 +4247,16 @@ class pglDialogs:
             if not value.strip(): raise ValueError(f"{name} must be nonblank when supplied.")
             if "\x00" in value: raise ValueError(f"{name} must not contain NUL.")
 
+        if additionalButtons is not None:
+            if isinstance(additionalButtons, str) or not isinstance(additionalButtons, (list, tuple)) or not additionalButtons:
+                raise TypeError("additionalButtons must be a nonempty list of button labels or None.")
+            additionalButtons = list(additionalButtons)
+            for label in additionalButtons:
+                if not isinstance(label, str) or not label.strip() or "\x00" in label:
+                    raise ValueError("Each additional button label must be a nonblank string without NUL.")
+            if len(set(additionalButtons + [confirmButtonText, "Cancel"])) != len(additionalButtons) + 2:
+                raise ValueError("Button labels must differ from each other, the confirm button, and Cancel.")
+
         request = {
             "title": title,
             "summary": summary,
@@ -4236,10 +4264,18 @@ class pglDialogs:
             "confirmButtonText": confirmButtonText,
             "copyText": copyText,
         }
+        # Only present when used, so existing requests are unchanged.
+        if additionalButtons is not None: request["additionalButtons"] = additionalButtons
 
         # Bind the response to the complete request, including button labels.
         # Successful process exit alone is never interpreted as confirmation.
         requestText = json.dumps(request, ensure_ascii=False, sort_keys=True)
+        if not pglDialogs._insideMirroredWindow() and pglRemoteDialog._isRemote() and additionalButtons is not None:
+            # The installed desktop dialog has two buttons: ask in turn.
+            if pglDialogs.confirm(summary, title, details=details, confirmButtonText=confirmButtonText, copyText=copyText): return True
+            for label in additionalButtons:
+                if pglDialogs.confirm(f"{label} instead?", title, confirmButtonText=label): return label
+            return False
         if not pglDialogs._insideMirroredWindow() and pglRemoteDialog._isRemote():
             try:
                 confirmed = pglRemoteDialog._requestDialog("confirm", requestText, resultKey="confirmed")
@@ -4271,14 +4307,17 @@ class pglDialogs:
 
                 response = json.loads(outputFile.read_text(encoding="utf-8"))
 
+                additional = response.get("additionalButton") if isinstance(response, dict) else None
                 if (
                     not isinstance(response, dict)
-                    or set(response) != {"confirmed", "requestHash"}
+                    or set(response) - {"additionalButton"} != {"confirmed", "requestHash"}
                     or type(response["confirmed"]) is not bool
                     or response["requestHash"] != requestHash
+                    or (additional is not None and (type(additional) is not int or not 0 <= additional < len(additionalButtons or [])))
                 ):
                     raise ValueError("Invalid or mismatched confirmation response.")
 
+                if additional is not None: return additionalButtons[additional]
                 return response["confirmed"]
 
         except Exception as error:
@@ -4389,6 +4428,13 @@ confirmButton.clicked.connect(dialog.accept)
 
 buttons.addStretch(1)
 buttons.addWidget(cancelButton)
+# Additional action buttons return result codes 2, 3, ... in list order.
+for position, label in enumerate(request.get("additionalButtons") or []):
+    extraButton = QPushButton(label)
+    extraButton.setAutoDefault(False)
+    extraButton.setDefault(False)
+    extraButton.clicked.connect(lambda checked=False, code=position + 2: dialog.done(code))
+    buttons.addWidget(extraButton)
 buttons.addWidget(confirmButton)
 layout.addLayout(buttons)
 
@@ -4409,10 +4455,12 @@ cancelButton.setFocus()
 dialog.show()
 dialog.raise_()
 dialog.activateWindow()
-confirmed = dialog.exec() == QDialog.DialogCode.Accepted
+resultCode = dialog.exec()
+confirmed = resultCode == QDialog.DialogCode.Accepted
 
 # Return explicit confirmation bound to the request that was displayed.
 response = {"confirmed": confirmed, "requestHash": requestHash}
+if resultCode >= 2: response["additionalButton"] = resultCode - 2
 responsePath.write_text(json.dumps(response), encoding="utf-8")
 '''
 

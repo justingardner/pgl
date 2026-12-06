@@ -18,7 +18,7 @@ from traitlets import Any, Dict, Instance, List, Unicode, validate
 from .pglPipeline import pglActionable
 from .pglSettings import pglTraitSettings
 from .pglData import pglDataMatrix
-from .pglMessages import pglMessages
+from .pglMessages import pglMessages, pglHelp
 
 ################################################################
 # MRI filesystem backing
@@ -1696,12 +1696,16 @@ class pglMRIScan(pglTraitSettings):
 ################################################################
 # MRI collection
 ################################################################
-class pglMRI(pglActionable):
+class pglMRI(pglActionable, pglHelp):
     """Ordered MRI scans, independent of behavioral runs.
+
+    Help order: Information, View, Data, Image stages, History and products,
+    Actions, Storage
 
     This initial implementation attaches local NIfTI references.
     It does not copy files, publish checkpoints, or infer behavioral matching.
     """
+
 
     scans = List(Instance(pglMRIScan), help="Ordered MRI scans")
     dataMatrices = Dict(default_value={},help="MRI-owned scientific matrices, including retained image stages and analysis results; persisted explicitly through session checkpoint integration",serialize=False)
@@ -1709,7 +1713,7 @@ class pglMRI(pglActionable):
     _sessionReference = Any(default_value=None, allow_none=True, help="Runtime weak reference to the owning session", serialize=False)
 
     def add(self, filename, *, name=None, sourceMetadata=None, sidecar=None):
-        """Attach a local NIfTI without opening its header or voxel array.
+        """Data: Attach a local NIfTI without opening its header or voxel array.
 
         Returns the new pglMRIScan.
 
@@ -1721,6 +1725,9 @@ class pglMRI(pglActionable):
         File existence and extension are checked here. NIfTI format validation
         occurs on first image access. Recorded source hashes are not verified
         by this attachment operation.
+
+        Example:
+            session.mri.add("func_run01.nii.gz", name="run01")
         """
         path = Path(filename).expanduser().absolute()
 
@@ -1758,17 +1765,17 @@ class pglMRI(pglActionable):
         return scan
     
     def saveAcquisitionBundle(self, dataPath, *, filesystem=None):
-        """Save original MRI acquisition files and portable scan metadata."""
+        """Storage: Save original MRI acquisition files and portable scan metadata."""
         return pglMRIBundle.saveAcquisition(self, dataPath, filesystem=filesystem)
     
     @classmethod
     def loadAcquisitionBundle(cls, dataPath, *, filesystem=None, cacheDirectory):
-        """Restore acquisition metadata and deferred MRI file references."""
+        """Storage: Restore acquisition metadata and deferred MRI file references."""
         return pglMRIBundle.loadAcquisition(dataPath, filesystem=filesystem, cacheDirectory=cacheDirectory)
     
     # ========================================================================
     def print(self, *, match=None, scanNum=None, verbose=False, displayXform=False, readHeaders=True):
-        """Print aligned geometry summaries for all or matching scans.
+        """Information: Print aligned geometry summaries for all or matching scans.
 
         match optionally selects scans whose acquisition label contains the
         supplied string, ignoring case. Filtering occurs before header reads.
@@ -1798,6 +1805,11 @@ class pglMRI(pglActionable):
 
         Voxel dimensions and FOV use millimeters.
         Transform matrices retain the original header's spatial units.
+
+        Example:
+            session.mri.print()
+            session.mri.print(scanNum=1, verbose=True)
+            session.mri.print(match="nsdmini")
         """
         import math
         from numbers import Integral
@@ -2141,13 +2153,13 @@ class pglMRI(pglActionable):
     # Display an acquisition in an external viewer
     ################################################################
     def viewer(self, scanNum=0, *, backend="mlrvol", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
-        """Open a selected original acquisition in AFNI or MATLAB mlrVol.
+        """View #1: Open a selected original acquisition in AFNI or MATLAB mlrVol.
 
         scanNum:
             Zero-based index in this MRI collection's scans.
 
         backend:
-            "afni" (default) or "mlrVol", case-insensitive.
+            "mlrVol" (default) or "afni", case-insensitive.
 
         afniDirectory:
             Optional AFNI executable directory.
@@ -2168,6 +2180,10 @@ class pglMRI(pglActionable):
         Does not access scan.data or implicitly select corrected-image products.
         mlrVol receives an independent copy because it supports editing/saving.
         MATLAB calls reuse a retained Engine session without the desktop.
+
+        Example:
+            session.mri.viewer(4)                   # mlrVol
+            session.mri.viewer(4, backend="afni")
         """
         from pathlib import Path
 
@@ -2302,7 +2318,11 @@ class pglMRI(pglActionable):
     # Resolve the session directory directly
     ################################################################
     def getMLRDirectory(self, sessionDirectory=None, *, browse=False):
-        """Return and remember a verified mrTools folder, or None on cancellation."""
+        """View: Return and remember a verified mrTools folder, or None on cancellation.
+
+        Example:
+            directory = session.mri.getMLRDirectory()
+        """
         try:
             return self._resolveMLRDirectory(sessionDirectory, browse=browse)
         except (TypeError, ValueError, OSError, RuntimeError) as error:
@@ -2313,13 +2333,17 @@ class pglMRI(pglActionable):
     # Open an exported mrTools session in mrLoadRet
     ################################################################
     def openMLR(self, sessionDirectory=None, *, browse=False, matlabExecutable=None, installation=None, timeout=None):
-        """Open mrLoadRet without MATLAB Desktop and return its viewer record.
+        """View #2: Open mrLoadRet without MATLAB Desktop and return its viewer record.
 
         Uses the remembered folder or the latest available export, with a folder
         picker as fallback. Pass browse=True to choose a folder directly.
         Pass sessionDirectory to open a known folder by path.
         Uses the configured MATLAB installation. The viewer can also run in a
         standalone MATLAB process when this kernel lacks the Python Engine.
+
+        Example:
+            session.mri.openMLR()
+            session.mri.openMLR(browse=True)   # choose a different mrTools folder
         """
         from .pglExternalTools import pglMATLAB
 
@@ -2337,7 +2361,7 @@ class pglMRI(pglActionable):
             return None
 
     def getAcquisitionDataMatrix(self, scanNum=0, *, cacheDirectory=None):
-        """Return an original acquisition as a lazy MRI image matrix.
+        """Data: Return an original acquisition as a lazy MRI image matrix.
 
         scanNum:
             Zero-based index in this collection.
@@ -2363,6 +2387,9 @@ class pglMRI(pglActionable):
 
         Keep source/cache files unchanged and available while the matrix or
         any lazy views depend on them. Close the matrix when finished.
+
+        Example:
+            matrix = session.mri.getAcquisitionDataMatrix(4)
         """
         from numbers import Integral
         from pathlib import Path
@@ -2648,7 +2675,7 @@ class pglMRI(pglActionable):
         return stages, bindings
     
     def getDataMatrix(self, scanNum=0, *, source=None, stageID=None, lazy=True, cacheDirectory=None):
-        """Return a selected MRI image as a voxel-by-volume pglDataMatrix.
+        """Data #1: Return a selected MRI image as a voxel-by-volume pglDataMatrix.
 
         scanNum:
             Zero-based index in this MRI collection.
@@ -2685,6 +2712,10 @@ class pglMRI(pglActionable):
 
         Lazy views borrow their source resources. Keep the owning session and
         source matrices/files available while using them.
+
+        Example:
+            matrix = session.mri.getDataMatrix(4)                # current stage
+            original = session.mri.getDataMatrix(4, source="raw")
         """
         from copy import deepcopy
         from numbers import Integral
@@ -2804,7 +2835,7 @@ class pglMRI(pglActionable):
         return result
     
     def publishImageReplacement(self, action, matrix, *, scanNum=0, inputStageID, replacesStageID, outputName, cacheDirectory):
-        """Publish one replacement through the shared multi-scan publisher.
+        """Image stages: Publish one replacement through the shared multi-scan publisher.
 
         Retains the existing single-scan API. Publication, validation, Zarr
         storage, and action commitment semantics are implemented centrally.
@@ -2825,7 +2856,7 @@ class pglMRI(pglActionable):
         
     @operationProgress("Publishing MRI replacements")
     def publishImageReplacements(self, action, replacements, *, outputName, cacheDirectory, metadata=None, inputProductIDs=None):
-        """Publish multiple scan replacements as one committed image product.
+        """Image stages: Publish multiple scan replacements as one committed image product.
 
         replacements:
             Nonempty list of dictionaries containing exactly:
@@ -3163,7 +3194,7 @@ class pglMRI(pglActionable):
                     matrix.close()
             
     def releaseImageIntermediates(self, *, keepStageIDs=None, dryRun=False):
-        """Release superseded image attachments while preserving provenance.
+        """Image stages: Release superseded image attachments while preserving provenance.
 
         Always keeps:
             Each scan's current committed replacement.
@@ -3189,6 +3220,10 @@ class pglMRI(pglActionable):
         Validation completes before a single dictionary replacement.
         Failed working objects are rejected. Concurrent execution/mutation is
         unsupported. Automatic action integration is not implemented here.
+
+        Example:
+            session.mri.releaseImageIntermediates(dryRun=True)   # preview
+            session.mri.releaseImageIntermediates()
         """
         from .pglExternalTools import getExecutionRecorder
 
@@ -3373,7 +3408,7 @@ class pglMRI(pglActionable):
         return kept
 
     def keepImageStage(self, stageID, *, keep=True):
-        """Protect or unprotect a committed image stage from future cleanup.
+        """Image stages: Protect or unprotect a committed image stage from future cleanup.
 
         keep=True:
             Require an available, valid replacement matrix and persist its pin.
@@ -3389,6 +3424,10 @@ class pglMRI(pglActionable):
 
         Does not restore previously released payloads, delete files, or run
         processing. Must be called outside action execution on a safe session.
+
+        Example:
+            session.mri.keepImageStage(stageID)              # stageID from history(showProducts=True)
+            session.mri.keepImageStage(stageID, keep=False)
         """
         from .pglExternalTools import getExecutionRecorder
 
