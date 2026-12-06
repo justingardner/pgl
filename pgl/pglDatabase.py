@@ -7939,7 +7939,8 @@ class pglDatabase:
         Does not query SQL, write payloads, register locations, or modify the
         supplied PostgreSQL configuration.
 
-        Resolution may open an SSH/backend connection.
+        Resolution may open an SSH/backend connection. SSH/SFTP setup retries
+        once if the server greeting fails.
         A returned inferred-SSH filesystem is caller-owned: retain it while
         lazy readers depend on it, then close it when no longer needed.
 
@@ -7966,6 +7967,23 @@ class pglDatabase:
 
         options = dict(storageOptions or {})
 
+        # ++++++++++++++++++++++++++ openSSHStorage ++++++++++++++++++++++++++
+        def openSSHStorage(openStorage, *args, **kwargs):
+            """Retry a failed SSH greeting before any storage I/O begins."""
+            from time import sleep
+            from paramiko import AuthenticationException, BadHostKeyException, SSHException
+
+            try:
+                return openStorage(*args, **kwargs)
+            except (AuthenticationException, BadHostKeyException):
+                raise
+            except SSHException as error:
+                if not str(error).strip().lower().startswith("error reading ssh protocol banner"):
+                    raise
+                pglMessages.warning("SSH greeting failed while opening storage. Reconnecting once.", level=1)
+                sleep(0.5)
+                return openStorage(*args, **kwargs)
+
         # A URI can contain :: within an IPv6 authority. Examine filesystem
         # chaining outside that authority instead of rejecting IPv6 URLs.
         explicitURL = "://" in registeredRoot
@@ -7978,6 +7996,9 @@ class pglDatabase:
                 raise NotImplementedError("Filesystem chains are not supported for database backend roots.")
 
             protocol = parsed.scheme.lower()
+
+            if protocol in {"ssh", "sftp"}:
+                return openSSHStorage(url_to_fs, registeredRoot, **options)
 
             if protocol not in {"file", "local"}:
                 return url_to_fs(registeredRoot, **options)
@@ -8031,7 +8052,7 @@ class pglDatabase:
             from .pglSSH import pglSSHFilesystem
 
             access = postgres.getSSHAccessConfiguration()
-            filesystem = pglSSHFilesystem(access, ioTimeoutSeconds=postgres.ioTimeoutSeconds)
+            filesystem = openSSHStorage(pglSSHFilesystem, access, ioTimeoutSeconds=postgres.ioTimeoutSeconds)
             return filesystem, serverRoot
 
         if postgres.connectionTransport == "direct":
@@ -8655,7 +8676,7 @@ class pglDatabase:
                 }
 
             # Empty v1 expectations still reject unexpected product links.
-            # Each matrix creates its own storage context when first accessed.
+            # Matrix readers acquire shared backend access on first use.
             matrices = cls._loadSessionProducts(
                 connection, postgres, sessionID,
                 manifest.get("products", []),
@@ -13694,6 +13715,14 @@ class pglDatabase:
         products must be a snapshot from _snapshotSessionMatrices().
         Optional progress reports product-level publication and registration.
 
+        Matrices restored from a published revision and still unchanged
+        (pglDataMatrix.isUnchangedRestoredRevision: never opened, or the
+        same restored lazy data) reference that existing revision when it
+        is registered in this database. Actions create matrices rather than
+        modify them, so saving a loaded session republishes nothing; only
+        new or changed matrices are written. Reused revisions are neither
+        opened nor rewritten.
+
         Zarr writes do not currently expose byte-level progress here.
         Does not mutate working matrix revision IDs or session attachments.
         Failed publication may leave unregistered matrix bundles.
@@ -13705,9 +13734,20 @@ class pglDatabase:
 
         cls._requireSessionMatricesUnchanged(session, products)
 
+        # Unchanged restored matrices keep their registered revision.
+        revisions = sql.Identifier(postgres.databaseSchema, "matrix_revisions")
+        registeredStatement = sql.SQL("SELECT contract_version FROM {} WHERE matrix_revision_id = %s::uuid").format(revisions)
+        reusedRevisions = {}
+
         for productName, matrix in products.items():
+            if matrix.isUnchangedRestoredRevision() and connection.execute(registeredStatement, (matrix.matrixRevisionID,)).fetchone() == ("pgl.matrix.zarr.v1",):
+                reusedRevisions[productName] = matrix.matrixRevisionID
+
+        for index, (productName, matrix) in enumerate(products.items(), 1):
+            if progress is not None:
+                progress(0, f"Checking matrix {index}/{len(products)}: {productName}")
             pglStorage.requireSafeSave(matrix)
-            pglStorage.validateDataMatrixEncoding(matrix.requireData())
+            if productName not in reusedRevisions: pglStorage.validateDataMatrixEncoding(matrix.requireData())
 
         if not products:
             if progress is not None:
@@ -13718,15 +13758,23 @@ class pglDatabase:
         backends = sql.Identifier(postgres.databaseSchema, "storage_backends")
         statement = sql.SQL("SELECT is_active FROM {} WHERE backend_id = %s FOR SHARE").format(backends)
 
-        if connection.execute(statement, (backendID,)).fetchone() != (True,):
+        if len(reusedRevisions) < len(products) and connection.execute(statement, (backendID,)).fetchone() != (True,):
             raise ValueError("Matrix destination backend is missing or inactive.")
 
         productRoot = posixpath.join(destinationRoot, "matrices")
         records = []
         productCount = len(products)
 
+        if progress is not None and reusedRevisions:
+            progress(0, f"Reusing {len(reusedRevisions)} unchanged matrix revision(s); publishing {productCount - len(reusedRevisions)}")
+
         for index, (productName, matrix) in enumerate(products.items()):
             cls._requireSessionMatricesUnchanged(session, products)
+
+            # Reference the existing revision; nothing is read or written.
+            if productName in reusedRevisions:
+                records.append({"name": productName, "matrixRevisionID": reusedRevisions[productName]})
+                continue
 
             if progress is not None:
                 progress(index / productCount, f"Publishing matrix {index + 1}/{productCount}: {productName}")
@@ -13910,20 +13958,20 @@ class pglDatabase:
 
     # +++++++++++++++++++++++++ _openRegisteredMatrix ++++++++++++++++++++++++
     @classmethod
-    def _openRegisteredMatrix(cls, postgres, *, revisionID, backendID, objectKey, contractVersion, descriptor, registeredRoot, storageOptionsByBackend=None):
+    def _openRegisteredMatrix(cls, postgres, *, revisionID, backendID, objectKey, contractVersion, descriptor, registeredRoot, storageOptionsByBackend=None, borrowAccess=None):
         """Open a catalog-resolved matrix and retain its payload access.
 
         Called by database product loaders after querying the revision and
         checking that its backend is active.
 
-        Owns a separate access context for this matrix. Reads matrix.json,
+        Borrows session matrix access or opens a standalone context. Reads matrix.json,
         checks it against the catalog descriptor, then delegates standalone
         Zarr restoration to pglStorage.
 
         Returns:
             A pglDataMatrix whose scientific variables remain lazy.
-            Its xarray close callback releases both the underlying reader
-            and this matrix's owned access context.
+            Its xarray close callback releases the underlying reader and
+            this matrix's hold on the access context.
 
         No SQL connection is opened or retained. The caller supplies catalog
         metadata from its own database lookup.
@@ -13936,7 +13984,9 @@ class pglDatabase:
         Call matrix.close() after its deferred readers are no longer needed.
         Derived xarray views must not outlive their source matrix's resources.
         """
+        from contextlib import ExitStack
         from uuid import UUID
+        from weakref import finalize
 
         if not isinstance(revisionID, str):
             raise ValueError("Matrix revision ID must be a canonical UUID string.")
@@ -13961,10 +14011,11 @@ class pglDatabase:
         if not isinstance(objectKey, str) or objectKey.startswith("/") or "\\" in objectKey or "\x00" in objectKey or any(part in {"", ".", ".."} for part in objectKey.split("/")):
             raise ValueError("Registered matrix has an invalid relative object key.")
 
-        access = pglDatabaseAccess(postgres, storageOptionsByBackend)
+        resources = ExitStack()
         matrix = None
 
         try:
+            access = resources.enter_context(borrowAccess() if borrowAccess else pglDatabaseAccess(postgres, storageOptionsByBackend))
             filesystem, root = access.resolve(backendID, registeredRoot)
             bundlePath = posixpath.join(root, objectKey)
             storedDescriptor = pglStorage._readMatrixDescriptor(filesystem, bundlePath)
@@ -13990,11 +14041,12 @@ class pglDatabase:
             if originalClose is not None and not callable(originalClose):
                 raise RuntimeError("The restored xarray close callback is invalid.")
 
+            releaseAccess = finalize(data, resources.close)
             closed = False
 
             # +++++++++++++++++++++++ closePayload ++++++++++++++++++++++++++
             def closePayload():
-                """Release the Zarr reader before its owned access context."""
+                """Release the Zarr reader before releasing backend access."""
                 nonlocal closed
 
                 if closed:
@@ -14006,7 +14058,7 @@ class pglDatabase:
                     if originalClose is not None:
                         originalClose()
                 finally:
-                    access.close()
+                    releaseAccess()
 
             data.set_close(closePayload)
             return matrix
@@ -14020,7 +14072,7 @@ class pglDatabase:
                         # Preserve the original loading/validation error.
                         pass
             finally:
-                access.close()
+                resources.close()
 
             raise
 
@@ -14031,9 +14083,11 @@ class pglDatabase:
 
         Checks exact manifest links and reconstructs wrapper metadata. Each
         wrapper verifies and opens its published Zarr bundle on first data
-        access, using its own storage context without retaining SQL.
+        access. Open matrices from this checkpoint share one access context.
         """
+        from contextlib import contextmanager
         from functools import partial
+        from threading import RLock
 
         records = cls._validatedMatrixLinks(records)
         products = cls._readCheckpointProducts(connection, postgres, sessionID)
@@ -14046,6 +14100,29 @@ class pglDatabase:
         fields = ("matrixRevisionID", "backendID", "objectKey", "contractVersion", "descriptor", "registeredRoot", "backendActive")
         catalog = {product["productName"]: tuple(product[field] for field in fields) for product in products}
         restored = {}
+
+        accessLock = RLock()
+        sharedAccess = None
+        readers = 0
+
+        # ================================================================
+        @contextmanager
+        def borrowAccess():
+            """Keep one connection per backend until the last open reader closes."""
+            nonlocal sharedAccess, readers
+            with accessLock:
+                if sharedAccess is None:
+                    sharedAccess = pglDatabaseAccess(postgres, storageOptionsByBackend)
+                readers += 1
+                access = sharedAccess
+            try:
+                yield access
+            finally:
+                with accessLock:
+                    readers -= 1
+                    if readers == 0:
+                        sharedAccess = None
+                        access.close()
 
         for record in records:
             productName = record["name"]
@@ -14062,7 +14139,7 @@ class pglDatabase:
             if matrix.matrixRevisionID != revisionID:
                 raise ValueError(f"Session product {productName!r} has the wrong descriptor revision.")
 
-            openMatrix = partial(cls._openRegisteredMatrix, postgres, revisionID=revisionID, backendID=backendID, objectKey=objectKey, contractVersion=contractVersion, descriptor=descriptor, registeredRoot=registeredRoot, storageOptionsByBackend=storageOptionsByBackend)
+            openMatrix = partial(cls._openRegisteredMatrix, postgres, revisionID=revisionID, backendID=backendID, objectKey=objectKey, contractVersion=contractVersion, descriptor=descriptor, registeredRoot=registeredRoot, borrowAccess=borrowAccess)
             matrix.lazyBind("data", openMatrix, replace=True)
             restored[productName] = matrix
 
@@ -25143,6 +25220,7 @@ class pglDatabase:
         from paramiko.ssh_exception import AuthenticationException, BadHostKeyException
 
         lockFailure = False
+        bannerFailed = False
 
         if isinstance(error, (AuthenticationException, BadHostKeyException)):
             return False
@@ -25155,6 +25233,7 @@ class pglDatabase:
             lockFailure = True
         elif isinstance(error, SSHException):
             message = str(error).strip().lower()
+            bannerFailed = message.startswith("error reading ssh protocol banner")
             dropped = message.startswith("server connection dropped:") or message in {
                 "socket is closed",
                 "socket is closed.",
@@ -25163,10 +25242,10 @@ class pglDatabase:
                 "no existing session",
             }
 
-            if not dropped:
+            if not (bannerFailed or dropped):
                 return False
 
-            reason = "the SSH/SFTP connection was lost"
+            reason = "the server closed or failed to send its SSH greeting" if bannerFailed else "the SSH/SFTP connection was lost"
         elif isinstance(error, (psycopg.OperationalError, psycopg.InterfaceError)):
             # Explicit authentication/authorization failures remain visible.
             if getattr(error, "sqlstate", None) in {"28000", "28P01", "42501"}:
@@ -25206,6 +25285,8 @@ class pglDatabase:
             "activity while the wait is occurring; a timed-out waiter may already "
             "have disappeared. Idle database state does not prove abandonment."
             if lockFailure else
+            "Check SSH/SFTP access to the host used for this operation before retrying."
+            if bannerFailed else
             "Restore VPN/network access and check pglDatabase.inspectPostgres() "
             "with the same settings before retrying."
         )
@@ -25218,7 +25299,7 @@ class pglDatabase:
             f"{inspection}\n"
             f"Inspect saved checkpoints with {report}. "
             "Partial or unregistered files/matrix bundles may remain. "
-            "No automatic retry, connection termination, or payload deletion occurred.",
+            "PGL did not retry checkpoint publication, terminate sessions, or delete payloads.",
             level=2,
         )
         return True

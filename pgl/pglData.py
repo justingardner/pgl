@@ -100,7 +100,50 @@ class pglDataMatrix(pglLazyLoad, pglActionable):
         """Transfer the xarray reader and its close callback to this matrix."""
         matrix = openMatrix()
         self._payloadReference = matrix._payloadReference
-        return matrix.requireData()
+        data = matrix.requireData()
+        self._markRestored(data)
+        return data
+
+    # ========================================================================
+    def _markRestored(self, data):
+        """Remember the xarray object attached when this matrix was restored.
+
+        Called by pglStorage._openMatrixPayload() and _loadRegisteredData().
+        Records the object itself and its Dask token. For Zarr-backed lazy
+        data the token is built from array names, chunking, coordinates, and
+        attributes, so computing it reads no scientific values.
+        """
+        from dask.base import tokenize
+
+        self._pglRestoredData = data
+        self._pglRestoredToken = tokenize(data)
+
+    # ========================================================================
+    def isUnchangedRestoredRevision(self):
+        """Report whether this matrix still is its published revision.
+
+        Used by checkpoint saves to reference the existing revision instead
+        of writing another copy of an unchanged matrix.
+
+        True when the matrix was restored from a published revision and
+        either its data was never opened (still deferred, so nothing was
+        read or changed) or the attached xarray object is the one restored
+        and its Dask token is unchanged. Assigning new data, writing into
+        the arrays, changing attributes or coordinates, or loading values
+        in place (xarray .load()) changes the token, so the matrix is then
+        published as a new revision. Computing the token reads no values
+        for lazy data; for data already loaded into memory it hashes the
+        loaded values.
+        """
+        if not self.matrixRevisionID: return False
+        if self.lazyIsPending("data"): return True
+
+        restored = getattr(self, "_pglRestoredData", None)
+        data = self._trait_values.get("data")
+        if restored is None or data is not restored: return False
+
+        from dask.base import tokenize
+        return tokenize(data) == self._pglRestoredToken
 
     def requireData(self):
         """Return scientific contents without computing them."""

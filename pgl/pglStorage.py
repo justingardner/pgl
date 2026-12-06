@@ -276,6 +276,11 @@ class pglStorage:
             cls.validateDataMatrixEncoding(data)
             matrix.data = data
 
+            # Remember the restored data so a later checkpoint save can
+            # reference this revision when the matrix is unchanged
+            # (pglDataMatrix.isUnchangedRestoredRevision).
+            matrix._markRestored(data)
+
             # A runtime origin reference, not a claim that exposed arrays
             # remain unchanged after loading.
             matrix._payloadReference = {

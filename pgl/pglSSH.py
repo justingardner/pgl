@@ -6,6 +6,7 @@
 #         by: JLG
 ################################################################
 
+import atexit
 import io
 import os
 import posixpath
@@ -110,7 +111,9 @@ class _pglSFTPFile(io.BufferedIOBase):
                 if self._sizeBytes is None: self._sizeBytes = self._handle.stat().st_size
                 start = self._handle.tell()
                 end = self._sizeBytes if size is None or size < 0 else min(start + size, self._sizeBytes)
-                if end > start: self._handle.prefetch(file_size=end)
+                if end <= start: return b""
+                if end - start >= self.prefetchThreshold:
+                    self._handle.prefetch(file_size=end)
 
             return self._handle.read(size)
 
@@ -393,6 +396,141 @@ def _localRsync():
 
 
 # =========================================================================
+# SHARED SSH CONNECTIONS
+# =========================================================================
+
+class _pglSSHConnectionPool:
+    """Share authenticated SSH connections among filesystem instances.
+
+    Used by pglSSHFilesystem._connect() and close().
+
+    Each filesystem still opens its own SFTP channel and keeps its own
+    operation lock, but the channels ride on a few pooled SSH connections per
+    server and SSH identity. Without sharing, every database access context
+    opened a separate connection. A notebook holding many lazily loaded
+    products could then exhaust the server's connection limit (macOS Remote
+    Login accepts at most 42 concurrent connections) and lock out every SSH
+    login to that machine, including the save that needed one more.
+
+    usersPerConnection keeps each connection under OpenSSH's default
+    MaxSessions of 10 open channels: one SFTP channel per filesystem, plus
+    room for the parallel hash commands of serverSHA256Many (parallel=4).
+
+    One idle connection per server is kept open so sequential short-lived
+    accesses do not repeat the SSH handshake; other connections close when
+    their last user releases them. Connections are per process: a forked
+    child never reuses or closes its parent's sockets.
+    """
+
+    usersPerConnection = 5
+
+    _lock = RLock()
+    _entries = {}
+
+    # +++++++++++++++++++++++++++++++ _key ++++++++++++++++++++++++++++++++++
+    @staticmethod
+    def _key(access):
+        """Identify connections that are interchangeable for this process."""
+        return (os.getpid(), access["host"], access["port"], access["username"], tuple(access["identityFiles"]), tuple(access["knownHostsFiles"]), access["agentAvailable"])
+
+    # ++++++++++++++++++++++++++++ _isActive ++++++++++++++++++++++++++++++++
+    @staticmethod
+    def _isActive(entry):
+        """Report whether a pooled connection's transport is still usable."""
+        transport = entry["client"].get_transport()
+        return transport is not None and transport.is_active()
+
+    # +++++++++++++++++++++++++++ _closeQuietly +++++++++++++++++++++++++++++
+    @staticmethod
+    def _closeQuietly(entry):
+        """Close a pooled connection without raising cleanup errors."""
+        try:
+            entry["client"].close()
+        except Exception:
+            pass
+
+    # +++++++++++++++++++++++++++++ acquire +++++++++++++++++++++++++++++++++
+    @classmethod
+    def acquire(cls, access, connect):
+        """Return a pooled connection entry with one more user.
+
+        connect() must return a newly authenticated paramiko.SSHClient. It is
+        called outside the pool lock, so a slow handshake to one server does
+        not block users of another. Prefers the busiest connection that still
+        has room, so connections are added only when the others are full.
+        """
+        key = cls._key(access)
+
+        with cls._lock:
+            entries = cls._entries.setdefault(key, [])
+
+            # Retire dropped connections; close them once nobody uses them.
+            for entry in list(entries):
+                if entry["usable"] and not cls._isActive(entry): entry["usable"] = False
+                if not entry["usable"] and entry["users"] == 0:
+                    entries.remove(entry)
+                    cls._closeQuietly(entry)
+
+            candidates = [entry for entry in entries if entry["usable"] and entry["users"] < cls.usersPerConnection]
+
+            if candidates:
+                entry = max(candidates, key=lambda candidate: candidate["users"])
+                entry["users"] += 1
+                return entry
+
+        entry = {"key": key, "client": connect(), "users": 1, "usable": True}
+
+        with cls._lock:
+            cls._entries.setdefault(key, []).append(entry)
+
+        return entry
+
+    # +++++++++++++++++++++++++++++ release +++++++++++++++++++++++++++++++++
+    @classmethod
+    def release(cls, entry):
+        """Drop one user; close the connection unless it is the idle spare."""
+        with cls._lock:
+            entry["users"] -= 1
+            if entry["users"] > 0: return
+
+            entries = cls._entries.get(entry["key"], [])
+            otherIdle = any(other is not entry and other["users"] == 0 and other["usable"] for other in entries)
+
+            if entry["usable"] and not otherIdle and cls._isActive(entry): return
+            if entry in entries: entries.remove(entry)
+
+        cls._closeQuietly(entry)
+
+    # +++++++++++++++++++++++++++ retireEntry +++++++++++++++++++++++++++++++
+    @classmethod
+    def retireEntry(cls, entry):
+        """Stop giving a connection to new users (for example, when the
+        server refuses another channel on it). Current users keep it."""
+        with cls._lock:
+            entry["usable"] = False
+
+    # +++++++++++++++++++++++++++ connectionCount +++++++++++++++++++++++++++
+    @classmethod
+    def connectionCount(cls):
+        """Return how many pooled SSH connections this process holds open."""
+        with cls._lock:
+            return sum(len(entries) for key, entries in cls._entries.items() if key[0] == os.getpid())
+
+    # +++++++++++++++++++++++++++++ closeAll ++++++++++++++++++++++++++++++++
+    @classmethod
+    def closeAll(cls):
+        """Close this process's pooled connections at interpreter exit."""
+        with cls._lock:
+            ownEntries = [entry for key, entries in cls._entries.items() if key[0] == os.getpid() for entry in entries]
+            for key in [key for key in cls._entries if key[0] == os.getpid()]: del cls._entries[key]
+
+        for entry in ownEntries: cls._closeQuietly(entry)
+
+
+atexit.register(_pglSSHConnectionPool.closeAll)
+
+
+# =========================================================================
 # VERIFIED SSH FILESYSTEM
 # =========================================================================
 
@@ -415,7 +553,9 @@ class pglSSHFilesystem(SFTPFileSystem):
         Supported fsspec operations and returned file handles share one lock.
         Threaded Dask execution is permitted, but network I/O on this
         filesystem is serialized.
-        Separate filesystem instances have independent locks/connections.
+        Separate filesystem instances have independent locks and SFTP
+        channels, carried on pooled SSH connections shared within the process
+        (see _pglSSHConnectionPool).
         Multiprocessing/distributed transfer of live readers is not supported.
 
     Timeouts:
@@ -505,6 +645,7 @@ class pglSSHFilesystem(SFTPFileSystem):
         self._pglDaskToken = uuid4().hex
         self._pglClosed = False
         self._remoteHashCommand = None
+        self._pglConnection = None
         self.client = None
         self.ftp = None
 
@@ -532,74 +673,110 @@ class pglSSHFilesystem(SFTPFileSystem):
     def _connect(self):
         """Verify the host, authenticate, and install serialized SFTP access.
 
-        Called by construction. Failures close the newly created SSH client.
-        Known-host marker directives and certificate identities remain
-        unsupported rather than being silently ignored.
+        Called by construction. Borrows a pooled SSH connection (opening and
+        verifying a new one only when the pool has none with room) and opens
+        this filesystem's own SFTP channel on it. Failures release the
+        borrowed connection; a newly created client that fails to
+        authenticate is closed. Known-host marker directives and certificate
+        identities remain unsupported rather than being silently ignored.
         """
         access = self._accessConfiguration
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        timeout = access["connectTimeoutSeconds"]
 
-        try:
-            loadedFiles = 0
+        # ++++++++++++++++++++++++ connectClient +++++++++++++++++++++++++++
+        def connectClient():
+            """Open, verify, and authenticate one new SSH connection."""
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
-            for filename in access["knownHostsFiles"]:
-                path = Path(filename)
+            try:
+                loadedFiles = 0
 
-                if not path.exists():
-                    continue
+                for filename in access["knownHostsFiles"]:
+                    path = Path(filename)
 
-                if not path.is_file():
-                    raise ValueError("A configured known-hosts path is not a regular file.")
+                    if not path.exists():
+                        continue
 
-                for line in path.read_text(encoding="utf-8").splitlines():
-                    stripped = line.strip()
+                    if not path.is_file():
+                        raise ValueError("A configured known-hosts path is not a regular file.")
 
-                    if stripped and not stripped.startswith("#") and stripped.startswith("@"):
-                        raise NotImplementedError("Known-hosts marker directives require additional support; this adapter refuses to ignore them.")
+                    for line in path.read_text(encoding="utf-8").splitlines():
+                        stripped = line.strip()
 
-                client.load_host_keys(str(path))
-                loadedFiles += 1
+                        if stripped and not stripped.startswith("#") and stripped.startswith("@"):
+                            raise NotImplementedError("Known-hosts marker directives require additional support; this adapter refuses to ignore them.")
 
-            if not loadedFiles:
-                raise ValueError("No configured known-hosts file could be loaded.")
+                    client.load_host_keys(str(path))
+                    loadedFiles += 1
 
-            keyFiles = []
+                if not loadedFiles:
+                    raise ValueError("No configured known-hosts file could be loaded.")
 
-            for filename in access["identityFiles"]:
-                path = Path(filename)
+                keyFiles = []
 
-                if not path.is_file():
-                    continue
+                for filename in access["identityFiles"]:
+                    path = Path(filename)
 
-                if path.name.endswith("-cert.pub") or Path(str(path) + "-cert.pub").exists():
-                    raise NotImplementedError("SSH certificate identities are not supported by this adapter.")
+                    if not path.is_file():
+                        continue
 
-                keyFiles.append(str(path))
+                    if path.name.endswith("-cert.pub") or Path(str(path) + "-cert.pub").exists():
+                        raise NotImplementedError("SSH certificate identities are not supported by this adapter.")
 
-            timeout = access["connectTimeoutSeconds"]
-            client.connect(hostname=access["host"], port=access["port"], username=access["username"], key_filename=keyFiles or None, allow_agent=access["agentAvailable"], look_for_keys=False, timeout=timeout, banner_timeout=timeout, auth_timeout=timeout, channel_timeout=timeout)
+                    keyFiles.append(str(path))
 
-            transport = client.get_transport()
+                client.connect(hostname=access["host"], port=access["port"], username=access["username"], key_filename=keyFiles or None, allow_agent=access["agentAvailable"], look_for_keys=False, timeout=timeout, banner_timeout=timeout, auth_timeout=timeout, channel_timeout=timeout)
 
-            if transport is None or not transport.is_active():
-                raise OSError("SSH transport is not active after authentication.")
+                transport = client.get_transport()
 
-            transport.set_keepalive(15)
+                if transport is None or not transport.is_active():
+                    raise OSError("SSH transport is not active after authentication.")
 
+                transport.set_keepalive(15)
+                return client
+
+            except BaseException:
+                client.close()
+                raise
+
+        # +++++++++++++++++++++++++ openChannel ++++++++++++++++++++++++++++
+        def openChannel(entry):
+            """Open this filesystem's SFTP channel on a pooled connection."""
             # Set the channel timeout before SFTP's initial protocol exchange,
             # not just after open_sftp() has completed.
-            channel = transport.open_session(timeout=timeout)
-            channel.settimeout(self._ioTimeoutSeconds)
-            channel.invoke_subsystem("sftp")
-            sftp = paramiko.SFTPClient(channel)
+            channel = entry["client"].get_transport().open_session(timeout=timeout)
 
-            self.client = client
-            self.ftp = _pglSFTPClient(sftp, self._ioLock)
+            try:
+                channel.settimeout(self._ioTimeoutSeconds)
+                channel.invoke_subsystem("sftp")
+                return paramiko.SFTPClient(channel)
+            except BaseException:
+                channel.close()
+                raise
+
+        entry = _pglSSHConnectionPool.acquire(access, connectClient)
+
+        try:
+            try:
+                sftp = openChannel(entry)
+            except paramiko.ChannelException:
+                # The server refused another channel on this connection (its
+                # MaxSessions is lower than assumed). Stop sharing it and
+                # retry once on a connection with room.
+                _pglSSHConnectionPool.retireEntry(entry)
+                _pglSSHConnectionPool.release(entry)
+                entry = None
+                entry = _pglSSHConnectionPool.acquire(access, connectClient)
+                sftp = openChannel(entry)
 
         except BaseException:
-            client.close()
+            if entry is not None: _pglSSHConnectionPool.release(entry)
             raise
+
+        self._pglConnection = entry
+        self.client = entry["client"]
+        self.ftp = _pglSFTPClient(sftp, self._ioLock)
 
     # +++++++++++++++++++++++++++++++ _open +++++++++++++++++++++++++++++++++
     def _open(self, path, mode="rb", block_size=None, **kwargs):
@@ -886,8 +1063,11 @@ class pglSSHFilesystem(SFTPFileSystem):
 
     # +++++++++++++++++++++++++++++++ close +++++++++++++++++++++++++++++++++
     def close(self):
-        """Close SFTP and SSH after all dependent readers have finished.
+        """Close this filesystem's SFTP channel after dependent readers finish.
 
+        Releases the pooled SSH connection, which closes once no other
+        filesystem in the process uses it (one idle connection per server is
+        kept for reuse; see _pglSSHConnectionPool).
         Idempotent. Does not delete files or modify catalog records.
         Acquires the operation lock; it is not a cancellation mechanism for
         active transfers or an alternative to joining worker tasks.
@@ -902,5 +1082,6 @@ class pglSSHFilesystem(SFTPFileSystem):
                 if self.ftp is not None:
                     self.ftp.close()
             finally:
-                if self.client is not None:
-                    self.client.close()
+                if self._pglConnection is not None:
+                    _pglSSHConnectionPool.release(self._pglConnection)
+                    self._pglConnection = None
