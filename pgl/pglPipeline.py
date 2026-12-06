@@ -875,11 +875,16 @@ class pglActionable(pglTraitSettings):
     # Configure and run actions on the working object
     ################################################################
     def configure(self, action, **kwargs):
-        """Configure and append a replayable action, or append a configured instance.
+        """Actions #1: Configure and append a replayable action, or append a configured instance.
 
         The action must accept the working object as its sole required execution
         input. Returns the queued action, or None if configuration failed or
         was cancelled. The queue lives on the working object in memory.
+
+        Example:
+            session.configure(pglActionsMRI.matchScansToRuns)
+            session.configure(pglActionsFixes.fixVolumeTimes, maxStd=3.0)
+            session = session.run()
         """
         try:
             if isinstance(action, type) and issubclass(action, pglAction):
@@ -916,13 +921,18 @@ class pglActionable(pglTraitSettings):
 
     # ==============================================================
     def run(self, *, rerun=False, compatibility="loose"):
-        """Run queued actions in order, starting at the first incomplete step.
+        """Actions #2: Run queued actions in order, starting at the first incomplete step.
 
         Each step records its own execution in the working object's history.
         Returns the resulting working object, or None on failure. Steps that
         succeeded before a failure are skipped on the next call. A failed step
         may have changed the working object. Use rerun=True to run the whole
         queue again on the current working object.
+
+        Example:
+            session.configure(pglActionsFixes.fixVolumeTimes)
+            newSession = session.run()
+            if newSession: session = newSession
         """
         pipeline = getattr(self, "_configuredPipeline", None)
         if pipeline is None:
@@ -960,7 +970,7 @@ class pglActionable(pglTraitSettings):
             self._failedActionIDs = [*self._failedActionIDs, actionID]
 
     def history(self, actionIndex=None, *, verbose=False, showProducts=False, showLogs=False, tail=None, cacheDirectory=None):
-        """List history or inspect one action and its saved command logs.
+        """History and products #1: List history or inspect one action and its saved command logs.
 
         history():
             Numbered action list with archived-log counts.
@@ -973,10 +983,18 @@ class pglActionable(pglTraitSettings):
             technical product-summary metadata when showProducts=True.
 
         history(index):
-            Detailed action information, including available log references.
-            Negative indices count from the end, just like a Python list:
-            history(-1) selects the last action; history(-2) the preceding one.
-            The displayed history index remains nonnegative.
+            One action in detail: its configuration, the products it
+            consumed (input products) and made (output products), external
+            commands, and log files. Negative indices count from the end,
+            just like a Python list: history(-1) selects the last action;
+            history(-2) the preceding one. The displayed history index
+            remains nonnegative.
+
+        history(index, showProducts=True):
+            Also list each output product's numbered files and matrices, the
+            same numbers product.getFile(i), product.display(i), and
+            product.getMatrix(i) take. verbose=True adds IDs, hashes, paths,
+            and the remaining recorded metadata.
 
         history(index, showLogs=True, tail=None):
             Retrieve and print logs. tail optionally limits each log to its
@@ -986,11 +1004,15 @@ class pglActionable(pglTraitSettings):
         Listing and product summaries read history metadata only.
         No session/run overview is printed.
         Only showLogs requests log payload retrieval.
+
+        Example:
+            session.history()                      # every action
+            session.history(3, verbose=True)       # one action in detail
+            session.history(5, showProducts=True)  # with its files and matrices
+            session.history(3, showLogs=True)      # with its command logs
         """
-        import shlex
         from collections import deque
         from pathlib import Path
-        from pprint import pformat
 
         # Preserve the previous history(verbose) positional calling convention.
         if type(actionIndex) is bool:
@@ -1038,60 +1060,56 @@ class pglActionable(pglTraitSettings):
                 if verbose: self._printSettingsSummary(entry.actionSettings, emptyText="(No saved configuration parameters)")
             return
 
+        # One action in detail. The output products section below covers
+        # what the per-action summary rows would show.
         entry = self.actionHistory[actionIndex]
         pglMessages.print(self._historyActionLine(actionIndex, entry))
-        if showProducts: self._printProductRows(entry, widths=widths, verbose=verbose)
-
-        pglMessages.print(f"Execution ID: {entry.actionID}")
-        if entry.parentActionID: pglMessages.print(f"Parent execution: {entry.parentActionID}")
-        if entry.actionError is not None: pglMessages.print(f"Error: {entry.actionError}")
+        if verbose:
+            pglMessages.print(f"    Execution ID: {entry.actionID}")
+            if entry.parentActionID: pglMessages.print(f"    Parent execution: {entry.parentActionID}")
+        if entry.actionError is not None: pglMessages.print(f"    Error: {entry.actionError}")
 
         pglMessages.printHeader("configuration")
         self._printSettingsSummary(entry.actionSettings, emptyText="(No saved configuration parameters)")
 
         if entry.actionApplication:
             pglMessages.printHeader("application")
-            pglMessages.print(pformat(entry.actionApplication, sort_dicts=False))
+            for key, value in entry.actionApplication.items():
+                if key != "schemaVersion": pglMessages.print(f"    {key} = {self._productDisplayText(value, 160)}")
 
+        # Products the action consumed, each resolved from a selector
         pglMessages.printHeader("input products")
         if entry.actionProductInputs:
+            # A product chosen two ways (by name, then by its exact ID) is one input.
+            groups = {}
             for productInput in entry.actionProductInputs:
-                pglMessages.print(pformat(productInput, sort_dicts=False))
+                key = ((productInput.get("product") or {}).get("productID"), repr(productInput.get("checkpoint")))
+                groups.setdefault(key, []).append(productInput)
+            for productInputs in groups.values(): self._printInputProduct(productInputs, verbose=verbose)
         else:
-            pglMessages.print("(No recorded product dependencies)")
+            pglMessages.print("(None)")
 
+        # Products the action made
         pglMessages.printHeader("output products")
         if entry.actionProducts:
-            for product in entry.actionProducts:
-                pglMessages.print(
-                    f"{product.get('name')} [{product.get('kind')}] "
-                    f"ID={product.get('productID')} "
-                    f"status={product.get('recordStatus', 'unspecified')}"
-                )
+            for record in entry.actionProducts: self._printOutputProduct(entry, record, listContents=showProducts, verbose=verbose)
+            if not showProducts: pglMessages.print(f"List files and matrices: session.history({actionIndex}, showProducts=True)")
         else:
-            pglMessages.print("(No recorded products)")
+            pglMessages.print("(None)")
 
         pglMessages.printHeader("external commands")
         if not entry.actionInvocations:
-            pglMessages.print("(No recorded external invocations)")
-
-        for invocation in entry.actionInvocations:
-            invocationID = invocation.get("invocationID", "(unknown)")
-            invocationResult = invocation.get("result", {})
-            executable = invocationResult.get("resolvedExecutable") if isinstance(invocationResult, dict) else None
-
-            # Show the actual executable when recorded. Invocation IDs remain
+            pglMessages.print("(None)")
+        elif verbose:
+            # Every invocation with its full command. Invocation IDs remain
             # the authoritative association between commands and log files.
-            label = str(executable) if executable else invocation.get("operation", "invocation")
-            pglMessages.print(f"{invocationID}: {label} — {invocation.get('status', 'unknown')}")
-
-            # Some recorders retain command specifications in a nested field.
-            specification = invocation.get("specification", invocation)
-            if isinstance(specification, dict):
-                arguments = specification.get("arguments")
-                commandName = executable or specification.get("requestedExecutable")
-                if commandName and isinstance(arguments, (list, tuple)):
-                    pglMessages.print(f"    {shlex.join([str(commandName), *map(str, arguments)])}")
+            for invocation in entry.actionInvocations:
+                label, command = self._invocationCommand(invocation)
+                pglMessages.print(f"    {label} — {invocation.get('status', 'unknown')} | {invocation.get('invocationID', '(unknown)')}")
+                if command: pglMessages.print(f"        {command}")
+        else:
+            self._printInvocationSummary(entry.actionInvocations)
+            pglMessages.print(f"Every command in full: session.history({actionIndex}, verbose=True)")
 
         pglMessages.printHeader("log files")
         records = list(self._historyLogRecords(entry))
@@ -1102,19 +1120,54 @@ class pglActionable(pglTraitSettings):
         attachments = getattr(self, "derivedFiles", {})
         getFile = getattr(self, "getDerivedFile", None)
 
+        # Label each log by the program that wrote it; console logs first.
+        programs = {invocation.get("invocationID"): self._invocationCommand(invocation)[0] for invocation in entry.actionInvocations}
+        def logSource(invocationID): return "console" if str(invocationID).endswith(":console") else programs.get(invocationID, str(invocationID))
+        records.sort(key=lambda item: logSource(item[0]) != "console")
+
+        # Default: console logs one per line, command logs grouped by program.
+        if not verbose and not showLogs:
+            grouped = {}
+            for invocationID, stream, record in records:
+                source = logSource(invocationID)
+                if source != "console":
+                    grouped.setdefault(source, []).append(record)
+                    continue
+                size = record.get("size_bytes")
+                sizeText = f"{size:,} bytes" if type(size) is int else "size not recorded"
+                state = record.get("archiveStatus", "unknown") + ("" if record.get("attachmentName") in attachments else ", not attached here")
+                pglMessages.print(f"    console {stream}: {record.get('attachmentName')} | {sizeText} | {state}")
+            if grouped:
+                sourceWidth = max(len(source) for source in grouped)
+                for source, group in grouped.items():
+                    archivedCount = sum(1 for record in group if record.get("archiveStatus") == "archived")
+                    missing = sum(1 for record in group if record.get("attachmentName") not in attachments)
+                    state = "all archived" if archivedCount == len(group) else f"{archivedCount} of {len(group)} archived"
+                    if missing: state += f", {missing} not attached here"
+                    totalBytes = sum(record.get("size_bytes") or 0 for record in group)
+                    pglMessages.print(f"    {source:<{sourceWidth}}  {len(group):>4} logs | {totalBytes:,} bytes | {state}")
+                pglMessages.print(f"Every log file: session.history({actionIndex}, verbose=True)")
+            if any(record.get("archiveStatus") == "archived" for _, _, record in records):
+                pglMessages.print(f"Show contents: session.history({actionIndex}, showLogs=True), or add tail=50 for the last lines")
+            return
+
         for invocationID, stream, record in records:
             attachmentName = record.get("attachmentName")
             attachment = attachments.get(attachmentName)
             archived = record.get("archiveStatus") == "archived"
 
-            pglMessages.print(f"{invocationID} — {stream}")
-            pglMessages.print(f"    Attachment: {attachmentName}")
-            pglMessages.print(f"    Archive status: {record.get('archiveStatus', 'unknown')}")
-            pglMessages.print(f"    Attached to this object: {'yes' if attachment is not None else 'no'}")
-            if "size_bytes" in record: pglMessages.print(f"    Size: {record['size_bytes']} bytes")
-            if record.get("originalPath"): pglMessages.print(f"    Original path: {record['originalPath']}")
-            if record.get("localPath"): pglMessages.print(f"    Original archive location: {record['localPath']}")
-            if record.get("error"): pglMessages.print(f"    Archival diagnostic: {record['error']}")
+            # One line per log: source, file, size, and whether it is here.
+            source = logSource(invocationID)
+            size = record.get("size_bytes")
+            sizeText = f"{size:,} bytes" if type(size) is int else "size not recorded"
+            state = record.get("archiveStatus", "unknown") + ("" if attachment is not None else ", not attached here")
+            pglMessages.print(f"    {source} {stream}: {attachmentName} | {sizeText} | {state}")
+            if verbose:
+                pglMessages.print(f"        Invocation: {invocationID}")
+                if record.get("originalPath"): pglMessages.print(f"        Original path: {record['originalPath']}")
+                if record.get("localPath") and record.get("localPath") != record.get("originalPath"):
+                    pglMessages.print(f"        Archived from: {record['localPath']}")
+            if record.get("error"): pglMessages.print(f"        Archival diagnostic: {record['error']}")
 
             if not showLogs: continue
 
@@ -1144,7 +1197,7 @@ class pglActionable(pglTraitSettings):
                     if pglExternalTool._fileIdentity(path) != expected:
                         raise ValueError("The local archive identity differs from history.")
 
-                pglMessages.printHeader(f"{stream}: {invocationID}")
+                pglMessages.printHeader(f"{source} {stream}")
 
                 if record.get("size_bytes") == 0:
                     pglMessages.print("(Empty log)")
@@ -1161,12 +1214,234 @@ class pglActionable(pglTraitSettings):
                     f"Could not display {stream} for invocation {invocationID}: {error}",
                     level=1,
                 )
-    
+
+        if not showLogs and any(record.get("archiveStatus") == "archived" for _, _, record in records):
+            pglMessages.print(f"Show contents: session.history({actionIndex}, showLogs=True), or add tail=50 for the last lines")
+
+    # ==============================================================
+    def _productGetCommand(self, record):
+        """Return the simplest getProduct call that selects exactly this product.
+
+        The name alone when it resolves to this product (the current
+        version). When the name is ambiguous, such as an earlier version a
+        rerun replaced, the name with its history entry's actionNum. The
+        exact productID only if neither selects it.
+        """
+        name, productID = record.get("name"), record.get("productID")
+        try:
+            if name and pglProductSelector(name)._resolve(self).productID == productID:
+                return f"session.getProduct({name!r})"
+        except Exception:
+            pass
+
+        # The entry that made this product, if the name is unique there.
+        for index, entry in enumerate(self.actionHistory):
+            if not any(other.get("productID") == productID for other in entry.actionProducts): continue
+            try:
+                if name and self._getProductFromAction(name, index).productID == productID:
+                    return f"session.getProduct({name!r}, actionNum={index})"
+            except Exception:
+                pass
+            break
+        return f"session.getProduct(productID={productID!r})"
+
+    # ==============================================================
+    @staticmethod
+    def _invocationCommand(invocation):
+        """Return (label, full command line or None) for one recorded invocation.
+
+        The label is the executable's name, or the recorded operation for a
+        step that ran other commands.
+        """
+        import shlex
+        from pathlib import Path
+
+        result = invocation.get("result") if isinstance(invocation.get("result"), dict) else {}
+        specification = invocation.get("specification", invocation)
+        if not isinstance(specification, dict): specification = {}
+        executable = result.get("resolvedExecutable") or specification.get("requestedExecutable")
+        label = Path(str(executable)).name if executable else specification.get("operation") or invocation.get("operation") or "step"
+        arguments = specification.get("arguments")
+        command = shlex.join([str(executable), *map(str, arguments)]) if executable and isinstance(arguments, (list, tuple)) else None
+        return label, command
+
+    # ==============================================================
+    def _printInvocationSummary(self, invocations):
+        """Print one line per program or step: runs, failures, time, and an example."""
+        import re
+        from pathlib import Path
+
+        groups = {}
+        for invocation in invocations:
+            label, command = self._invocationCommand(invocation)
+            groups.setdefault(label, []).append((invocation, command))
+
+        labelWidth = max(len(label) for label in groups)
+        directories, versions = set(), set()
+        for label, items in groups.items():
+            failed = sum(1 for invocation, _ in items if invocation.get("status") != "success")
+            seconds = sum(invocation.get("durationSeconds") or 0 for invocation, _ in items)
+            outcome = "all succeeded" if not failed else f"{failed} failed"
+            line = f"    {label:<{labelWidth}}  {len(items):>4} run{'s' if len(items) != 1 else ' '}  {outcome}, {pglTimestamp.formatDuration(seconds)}"
+
+            # One example command, with paths shortened to their file names.
+            example = next((command for _, command in items if command), None)
+            if example:
+                example = re.sub(r"(?:/[^\s/']+)+/([^\s/']+)", r"\1", example)
+                line += f"  e.g. {self._productDisplayText(example, 90)}"
+            pglMessages.print(line)
+
+            for invocation, _ in items:
+                result = invocation.get("result") if isinstance(invocation.get("result"), dict) else {}
+                if result.get("resolvedExecutable"): directories.add(str(Path(result["resolvedExecutable"]).parent))
+                if result.get("reportedVersion"): versions.add(str(result["reportedVersion"]))
+
+        if directories: pglMessages.print(f"    Programs from: {', '.join(sorted(directories))}")
+        if versions: pglMessages.print(f"    Reported version: {'; '.join(sorted(versions))}")
+
+    # ==============================================================
+    def _printInputProduct(self, productInputs, *, verbose=False):
+        """Print one consumed product: what it is, what made it, and how it was chosen.
+
+        productInputs are the recorded inputs that resolved to the same
+        product through the same checkpoint. Reads the recorded selectors,
+        product reference, and checkpoint only.
+        """
+        text = self._productDisplayText
+        product = productInputs[0].get("product") or {}
+        checkpoint = productInputs[0].get("checkpoint")
+
+        pglMessages.print(f"    {text(product.get('name') or '(unnamed)')} [{text(product.get('kind') or 'unspecified')}]")
+
+        # The producing action, found by its execution ID in this history.
+        producerID = product.get("producerActionID")
+        producerIndex = next((index for index, candidate in enumerate(self.actionHistory) if producerID and candidate.actionID == producerID), None)
+        madeBy = "an action not in this history" if producerIndex is None else f"history entry {producerIndex} ({self.actionHistory[producerIndex].actionName})"
+        pglMessages.print(f"        Made by: {madeBy}")
+
+        # The selectors the action used (a name or an exact product ID).
+        chosen = []
+        for productInput in productInputs:
+            selector = productInput.get("selector") or {}
+            kindText = f", kind {selector['kind']!r}" if selector.get("kind") else ""
+            if selector.get("productID"): description = "exact product ID"
+            elif selector.get("productName"): description = f"name {selector['productName']!r}{kindText}"
+            else: description = "not recorded"
+            if description not in chosen: chosen.append(description)
+        pglMessages.print(f"        Selected by: {', then '.join(chosen)}")
+
+        # The saved checkpoint the product was read through, if any.
+        if isinstance(checkpoint, dict):
+            pglMessages.print(f"        Read from: saved session {checkpoint.get('sessionID')} in the {checkpoint.get('databaseName')} database")
+        else:
+            pglMessages.print("        Read from: an unsaved working session")
+
+        if verbose:
+            pglMessages.print(f"        Product ID: {product.get('productID')}")
+            pglMessages.print(f"        Producer action ID: {producerID}")
+            if product.get("sha256"): pglMessages.print(f"        Record SHA-256: {product['sha256']}")
+
+    # ==============================================================
+    def _printOutputProduct(self, entry, record, *, listContents=False, verbose=False):
+        """Print one product an action made, with how to get and inspect it.
+
+        listContents=True lists numbered files and matrices in the order
+        product.getFile(i), product.display(i), and product.getMatrix(i) use.
+        Reads recorded metadata and attachment presence only.
+        """
+        from collections import Counter
+        from pathlib import Path
+
+        text = self._productDisplayText
+        metadata = record.get("metadata") or {}
+        artifacts = record.get("artifacts") or {}
+        status = record.get("recordStatus") or "unspecified"
+        productID = record.get("productID")
+        committed = entry.actionStatus == pglActionStatus.SUCCESS and status == "committed" and isinstance(productID, str) and bool(productID.strip())
+
+        heading = f"    {text(record.get('name') or '(unnamed)')} [{text(record.get('kind') or 'unspecified')}]"
+        pglMessages.print(heading if committed else f"{heading} | {text(status)}, not selectable")
+
+        # Short scalar descriptions, in the same order as product.print().
+        usefulKeys = (
+            "backend", "operation", "description", "summary",
+            "nScans", "nRuns", "nConditions", "nTrials", "nVolumes", "nMatrices", "nTransforms",
+            "units", "coordinateSystem",
+        )
+        details = [f"{key}={text(metadata[key], 90)}" for key in usefulKeys if type(metadata.get(key)) in (str, bool, int, float)]
+        if details: pglMessages.print(f"        {'; '.join(details)}")
+
+        # File and matrix counts, noting anything no longer attached here.
+        derivedFiles = getattr(self, "derivedFiles", {})
+        mri = getattr(self, "mri", None)
+        attachedMatrices = getattr(mri, "dataMatrices", {}) if mri is not None else getattr(self, "dataMatrices", {})
+        matrices = sorted(
+            (item for item in metadata.get("matrices", []) if isinstance(item, dict) and "matrixUUID" in item and "role" in item),
+            key=lambda item: item["role"],
+        )
+        filesGone = sum(1 for artifact in artifacts.values() if artifact.get("attachmentName") not in derivedFiles)
+        matricesGone = sum(1 for item in matrices if item.get("matrixName") not in attachedMatrices)
+        fileTypes = Counter(Path(role).suffix.lstrip(".").lower() or "other" for role in artifacts)
+        # Break down by type only when some files have an extension.
+        typeText = ", ".join(f"{count} {suffix}" for suffix, count in fileTypes.most_common()) if set(fileTypes) - {"other"} else ""
+        contents = [f"{len(artifacts)} files" + (f" ({typeText})" if typeText else "")]
+        if filesGone: contents[-1] += f", {filesGone} not attached here"
+        if matrices: contents.append(f"{len(matrices)} matrices" + (f", {matricesGone} not attached here" if matricesGone else ""))
+        pglMessages.print(f"        Contents: {'; '.join(contents)}")
+
+        # Replacement relationships recorded through supersedesProductID.
+        supersedesID = (metadata.get("_productRevision") or {}).get("supersedesProductID")
+        for index, candidate in enumerate(self.actionHistory):
+            for other in candidate.actionProducts:
+                if other.get("recordStatus") != "committed": continue
+                if supersedesID and other.get("productID") == supersedesID:
+                    pglMessages.print(f"        Replaces: {text(other.get('name'))} from history entry {index}")
+                if productID and ((other.get("metadata") or {}).get("_productRevision") or {}).get("supersedesProductID") == productID:
+                    released = " Its released files and matrices are no longer available." if filesGone or matricesGone else ""
+                    pglMessages.print(f"        Superseded by: {text(other.get('name'))} from history entry {index}.{released}")
+
+        # How to get the product.
+        if committed:
+            pglMessages.print(f"        Get: product = {self._productGetCommand(record)}")
+
+        if verbose:
+            pglMessages.print(f"        Product ID: {productID}")
+            pglMessages.print(f"        Status: {text(status)}")
+            # Remaining metadata, with nested records shown by size only.
+            for key in sorted(set(metadata) - set(usefulKeys)):
+                if key.startswith("_") or key == "matrices": continue
+                value = metadata[key]
+                valueText = f"{len(value)} items" if isinstance(value, (list, tuple, dict)) else text(value, 100)
+                pglMessages.print(f"        {text(key, 40)}: {valueText}")
+
+        if not listContents: return
+
+        # Numbered files: images can be shown, any file can be fetched.
+        if artifacts:
+            pglMessages.print("        Files:")
+            for index, role in enumerate(sorted(artifacts)):
+                artifact = artifacts[role]
+                note = "" if artifact.get("attachmentName") in derivedFiles else "  (not attached here)"
+                pglMessages.print(f"        {index:>5}  {text(role)}{note}")
+                if verbose:
+                    size = artifact.get("size_bytes")
+                    pglMessages.print(f"               {size:,} bytes | {text(artifact.get('attachmentName'))} | SHA-256 {artifact.get('sha256')}" if type(size) is int else f"               {text(artifact.get('attachmentName'))}")
+
+        # Numbered matrices with their recorded shape and type.
+        if matrices:
+            pglMessages.print("        Matrices:")
+            for index, item in enumerate(matrices):
+                shape = item.get("shape")
+                description = [f"{tuple(shape)}" if shape is not None else "", str(item.get("dtype") or "")]
+                if item.get("matrixName") not in attachedMatrices: description.append("(not attached here)")
+                pglMessages.print(f"        {index:>5}  {text(item['role']):<24} {' '.join(part for part in description if part)}")
+                if verbose: pglMessages.print(f"               {text(item.get('matrixName'))} | UUID {item.get('matrixUUID')}")
+
     ################################################################
     # Find a committed named scientific product
     ################################################################
-    def getProduct(self, name=None, *, productID=None):
-        """Get a committed product by name, kind, history index, or exact ID.
+    def getProduct(self, name=None, *, productID=None, actionNum=None):
+        """History and products #2: Get a committed product by name, kind, history index, or exact ID.
 
         Integer:
             Zero-based actionHistory index. Select from that execution's products.
@@ -1182,15 +1457,28 @@ class pglActionable(pglTraitSettings):
         Explicit productID:
             Resolve that exact product without a dialog.
 
+        actionNum:
+            With a name (or kind), select the product of that name made by
+            history entry actionNum. Use it when the name alone is
+            ambiguous, such as an earlier version a rerun replaced.
+            Negative numbers count from the end, as in history().
+
         Does not load payloads, rerun producers, or record scientific consumption.
         Scientific actions should continue using pglProductSelector directly.
+
+        Example:
+            motion = session.getProduct("motion")   # by product name
+            product = session.getProduct(5)         # from history() entry 5
+            old = session.getProduct("GLMsingle", actionNum=5)   # that entry's version
         """
         from numbers import Integral
 
         try:
             if productID is not None:
-                if name is not None: raise ValueError("Supply either name or productID, not both.")
+                if name is not None or actionNum is not None: raise ValueError("Supply either productID alone, or a name with an optional actionNum.")
                 return pglProductSelector(productID=productID)._resolve(self)
+
+            if actionNum is not None: return self._getProductFromAction(name, actionNum)
 
             if isinstance(name, bool):
                 raise TypeError("Supply a product name, kind, or integer history index—not a Boolean.")
@@ -1265,9 +1553,37 @@ class pglActionable(pglTraitSettings):
         except Exception as error:
             pglMessages.warning(f"Derived product was not selected: {error}")
             return None
-    
+
+    # ==============================================================
+    def _getProductFromAction(self, name, actionNum):
+        """Return the committed product named (or of kind) name from one history entry.
+
+        Raises ValueError with what that entry made when nothing matches.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("actionNum selects within one history entry; also supply the product name, e.g. getProduct('motion', actionNum=3).")
+        if type(actionNum) is not int:
+            raise TypeError("actionNum must be an integer history index.")
+        count = len(self.actionHistory)
+        if not -count <= actionNum < count:
+            raise ValueError(f"actionNum {actionNum} is outside this object's history (0-{count - 1}).")
+        if actionNum < 0: actionNum += count
+
+        entry = self.actionHistory[actionNum]
+        if entry.actionStatus != pglActionStatus.SUCCESS:
+            raise ValueError(f"History entry {actionNum} ({entry.actionName}) did not succeed, so it has no usable products.")
+        records = [record for record in entry.actionProducts if record.get("recordStatus") == "committed"]
+
+        # A name takes precedence over a kind, as in getProduct(name).
+        matches = [record for record in records if record.get("name") == name] or [record for record in records if record.get("kind") == name]
+        if len(matches) != 1:
+            made = ", ".join(f"{record.get('name')} [{record.get('kind')}]" for record in records) or "no committed products"
+            problem = "no product" if not matches else f"{len(matches)} products"
+            raise ValueError(f"History entry {actionNum} ({entry.actionName}) made {problem} named or of kind {name!r}. It made: {made}.")
+        return pglProductSelector(productID=matches[0]["productID"])._resolve(self)
+
     def getPipeline(self, name=None, *, compatibility="loose", skipMissingActions=False):
-        """Extract an independent recipe from this object's recorded history.
+        """History and products: Extract an independent recipe from this object's recorded history.
 
         Does not edit history, load checkpoints, or execute actions.
         Extraction does not establish a default replay input.
@@ -1334,6 +1650,14 @@ class pglActionable(pglTraitSettings):
                 keys = [self._productDisplayText(key, 40) for key in islice(value, 4)]
                 valueText = f"{len(value)} field(s); keys=" + ", ".join(keys) if value else "{}"
                 if len(value) > 4: valueText += f", +{len(value) - 4} more"
+
+            elif (
+                isinstance(value, (list, tuple)) and len(value) > 4
+                and all(item is None or type(item) in (int, float, bool, str) for item in value)
+                and len(repr(value)) <= 160
+            ):
+                # Short lists of plain values, such as scan indices, in full.
+                valueText = repr(value)
 
             else:
                 valueText = formatter.repr(value)
@@ -1428,15 +1752,21 @@ class pglActionable(pglTraitSettings):
             if verbose:
                 details.append("records: " + ", ".join(f"{self._productDisplayText(status)}={count}" for status, count in statuses.items()))
 
-                roles = Counter(role for product in products for role in product.get("artifacts", {}))
-                if roles:
-                    details.append("artifacts: " + ", ".join(f"{self._productDisplayText(role)}={count}" for role, count in roles.items()))
+                # Count files by type rather than naming every file.
+                from pathlib import Path
+                fileTypes = Counter(Path(role).suffix.lstrip(".").lower() or "other" for product in products for role in product.get("artifacts", {}))
+                if fileTypes:
+                    typeText = ", ".join(f"{count} {suffix}" for suffix, count in fileTypes.most_common())
+                    details.append(f"files: {typeText}" if set(fileTypes) - {"other"} else f"files: {sum(fileTypes.values())}")
 
                 # Remaining metadata belongs at the end, and only in the
-                # explicitly requested technical view.
+                # explicitly requested technical view. Nested records show
+                # their size; history(index, verbose=True) has the rest.
                 remainingKeys = set().union(*(set(metadata) for metadata in metadataRecords)) - displayedKeys
                 for key in sorted(remainingKeys):
+                    if key.startswith("_"): continue
                     values = [metadata[key] for metadata in metadataRecords if key in metadata]
+                    values = [f"{len(value)} items" if isinstance(value, (list, tuple, dict)) else value for value in values]
                     details.append(f"{self._productDisplayText(key, 40)}={summarizeValues(values)}")
 
             rows.append((kind, len(products), "; ".join(details)))
@@ -1500,7 +1830,7 @@ class pglActionable(pglTraitSettings):
 
             pglMessages.print(f"        {name} [{kind}] | {status}")
             if canSelect:
-                pglMessages.print(f"            Get: product = session.getProduct(productID={identifier!r})")
+                pglMessages.print(f"            Get: product = {self._productGetCommand(product)}")
                 pglMessages.print("            Display: product.display()")
             else:
                 pglMessages.print("            Get: unavailable — no committed selectable record")
@@ -1595,7 +1925,7 @@ class pglActionable(pglTraitSettings):
             pglMessages.print("(No recorded products or command logs)")
 
     def printProducts(self, actionIndex=None):
-        """Print producing actions with one aligned summary per product kind.
+        """History and products: Print producing actions with one aligned summary per product kind.
 
         Uses the same action lines and indices as history().
         Includes recorded command logs and explicitly labels product outcomes.
@@ -1603,15 +1933,22 @@ class pglActionable(pglTraitSettings):
         Historical versions remain visible. This is not a current-attachment
         inventory, and missing provenance is never inferred from filenames.
         Reads history metadata only; does not retrieve or verify payload bytes.
+
+        Example:
+            session.printProducts()
+            session.printProducts(5)
         """
         self._printRecordedProducts(actionIndex, details=False)
 
     def printDataProducts(self, actionIndex=None):
-        """Print product summaries plus individual names, IDs, and artifact roles.
+        """History and products: Print product summaries plus individual names, IDs, and artifact roles.
 
         Optionally select one zero-based history index.
         Includes recorded log attachment names without opening their files.
         Products and attachments without recorded history are not inferred.
+
+        Example:
+            session.printDataProducts()
         """
         self._printRecordedProducts(actionIndex, details=True)
     
@@ -2092,12 +2429,42 @@ class pglDerivedProduct:
         artifact = self._record["artifacts"][role]
         attachment = session.derivedFiles.get(artifact["attachmentName"])
         if attachment is None:
+            superseded = self._supersededText(session)
+            if superseded is not None: raise ValueError(f"File {role!r} was released because {superseded}")
             raise ValueError("The product payload is not attached; it may have been discarded.")
         if any(attachment.get(field) != artifact[field] for field in ("sha256", "size_bytes")):
             raise ValueError("The attachment identity differs from the recorded product.")
         path = session.getDerivedFile(artifact["attachmentName"], cacheDirectory=cacheDirectory)
         if path is None: raise ValueError("The registered product payload is unavailable.")
         return path
+
+    # ================================================================
+    def _supersession(self, owner=None):
+        """Return the products this one replaces and is replaced by.
+
+        Each is None or (historyIndex, record), found in the owner's committed
+        history through the recorded supersedesProductID.
+        """
+        if owner is None: owner = self._ownerReference() if self._ownerReference is not None else None
+        if owner is None: return None, None
+        supersedesID = (self._record.get("metadata", {}).get("_productRevision") or {}).get("supersedesProductID")
+        supersedes = supersededBy = None
+        for index, entry in enumerate(owner.actionHistory):
+            for record in entry.actionProducts:
+                if record.get("recordStatus") != "committed": continue
+                if supersedesID is not None and record.get("productID") == supersedesID: supersedes = (index, record)
+                revision = record.get("metadata", {}).get("_productRevision") or {}
+                if revision.get("supersedesProductID") == self.productID: supersededBy = (index, record)
+        return supersedes, supersededBy
+
+    # ================================================================
+    def _supersededText(self, owner=None):
+        """Name the product that superseded this one, or return None."""
+        _, supersededBy = self._supersession(owner)
+        if supersededBy is None: return None
+        index, record = supersededBy
+        return (f"this product was superseded by history entry {index} (product {record['productID']}). "
+                f"Use session.getProduct({record['name']!r}) for the current product.")
 
     # ================================================================
     def listMatrices(self):
@@ -2132,6 +2499,8 @@ class pglDerivedProduct:
         mri = getattr(owner, "mri", None)
         matrix = None if declared is None or mri is None else mri.dataMatrices.get(declared["matrixName"])
         if matrix is None:
+            superseded = self._supersededText(owner)
+            if superseded is not None: raise ValueError(f"Matrix {role!r} was released because {superseded}")
             raise ValueError(f"Matrix {role!r} is unavailable. Use listMatrices() or reload the checkpoint containing it.")
         data = matrix.requireData()
         if (
@@ -2209,6 +2578,30 @@ class pglDerivedProduct:
             pglMessages.warning(f"Product session was not reloaded: {type(error).__name__}: {error}")
             return None
         
+    ################################################################
+    # Restore an archived analysis notebook to an editable Jupyter file
+    ################################################################
+    def exportNotebook(self, destination, *, cacheDirectory=None):
+        """Write a notebook product to a new .ipynb file and return its path."""
+        from .pglActions import pglActions
+
+        try:
+            if self.kind != "notebook": raise ValueError("Select a product created by saveNotebook.")
+            return pglActions.saveNotebook._exportNotebook(self._requireOwner(), self, destination, cacheDirectory)
+        except Exception as error:
+            pglMessages.warning(f"Could not export the notebook. {error}")
+            return None
+
+    ################################################################
+    # Keep the verified session available to a notebook product viewer
+    ################################################################
+    def _displayNotebook(self, *, openBrowser=True, cacheDirectory=None):
+        from .pglActions import pglActions
+
+        return pglActions.saveNotebook._openViewer(
+            self._requireOwner(), self, openBrowser=openBrowser, cacheDirectory=cacheDirectory,
+        )
+
     ################################################################
     # Display a recorded scientific product
     ################################################################
@@ -2328,10 +2721,33 @@ class pglDerivedProduct:
             if record.get("inputProductIDs"): information["Input product IDs"] = record["inputProductIDs"]
             if record.get("invocationIDs"): information["Invocation IDs"] = record["invocationIDs"]
 
+            # Replacement relationships recorded through supersedesProductID.
+            if owner is not None:
+                supersedes, supersededBy = self._supersession(owner)
+                if supersedes is not None:
+                    information["Supersedes"] = f"history entry {supersedes[0]}, product {supersedes[1]['productID']} ({supersedes[1]['name']})"
+                if supersededBy is not None:
+                    information["Superseded by"] = f"history entry {supersededBy[0]}, product {supersededBy[1]['productID']} ({supersededBy[1]['name']})"
+
         labelWidth = max(len(label) for label in information)
 
         for label, value in information.items():
             pglMessages.print(f"    {label:<{labelWidth}} : {text(value, 240)}")
+
+        # A superseded product may keep only its history record.
+        released = None
+        if owner is not None and self._supersession(owner)[1] is not None:
+            mri = getattr(owner, "mri", None)
+            attachedMatrices = {} if mri is None else mri.dataMatrices
+            filesGone = sum(1 for artifact in artifacts.values() if artifact.get("attachmentName") not in getattr(owner, "derivedFiles", {}))
+            matricesGone = sum(1 for item in metadata.get("matrices", []) if isinstance(item, dict) and item.get("matrixName") not in attachedMatrices)
+            if filesGone or matricesGone:
+                counts = " and ".join(text for text in (f"{matricesGone} matrices" if matricesGone else "", f"{filesGone} files" if filesGone else "") if text)
+                released = f"Released: {counts} are no longer available because {self._supersededText(owner)}"
+
+        if released is not None:
+            pglMessages.print()
+            pglMessages.print(released)
 
         if artifacts:
             pglMessages.print()
