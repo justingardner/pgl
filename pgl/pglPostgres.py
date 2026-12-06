@@ -442,7 +442,7 @@ class pglPostgres(pglTraitSettings):
         Internally created SFTP filesystems:
             Bypass the instance cache.
             Close their SFTP/SSH resources after reading.
-            Retry once if the connection drops during the read.
+            Retry once if the SSH banner exchange fails or the connection drops during the read.
 
         Caller-supplied filesystems:
             Are not replaced, closed, or retried.
@@ -542,10 +542,20 @@ class pglPostgres(pglTraitSettings):
                 return ownedFilesystem, path, isLocal, data
 
             except Exception as error:
-                if not ownedSFTP or not connectionDropped(error):
+                from paramiko import SSHException
+                from paramiko.ssh_exception import AuthenticationException, BadHostKeyException
+
+                # A banner failure can occur before fsspec returns the owned filesystem.
+                bannerFailed = (
+                    isinstance(error, SSHException)
+                    and not isinstance(error, (AuthenticationException, BadHostKeyException))
+                    and str(error).lower().startswith("error reading ssh protocol banner")
+                )
+                if not bannerFailed and (not ownedSFTP or not connectionDropped(error)):
                     raise
 
                 if attempt == 1:
+                    if bannerFailed: raise
                     raise RuntimeError(
                         "Could not read PostgreSQL configuration: the SFTP "
                         "connection failed again after reconnecting. "
@@ -553,7 +563,8 @@ class pglPostgres(pglTraitSettings):
                     ) from error
 
                 pglMessages.warning(
-                    "Configuration SFTP connection was lost; reconnecting once...",
+                    "SSH greeting failed while opening the configuration; reconnecting once."
+                    if bannerFailed else "Configuration SFTP connection was lost; reconnecting once...",
                     level=0,
                 )
 

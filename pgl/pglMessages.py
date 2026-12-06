@@ -9,6 +9,7 @@
 # Import
 #############
 import inspect
+import re
 from IPython.display import display, HTML
 import time
 import threading
@@ -300,3 +301,206 @@ class pglMessages:
         print(str,flush=flush,end=end)
         if emphasize>1:print("✅"*80)
         elif emphasize:print("+="*40)
+
+
+#################################################################
+# Grouped public API help for PGL classes
+#################################################################
+class pglHelp:
+    """Give a class grouped, numbered help on its public API.
+
+    A function joins help by starting its docstring with its category:
+
+        def saveSession(self, ...):
+            '''Save: Publish current contents as a derived database checkpoint.
+
+    Every public (non-underscore) function is listed: tagged ones under
+    their category and untagged ones under "Other".
+
+    Ordering, both optional:
+        A "Help order:" line in the class docstring lists categories in
+        display order, e.g. "Help order: Load, Save, Information". Unlisted
+        categories follow alphabetically, with "Other" last. A long line
+        continues onto the next when it ends with a comma.
+        "#n" after a function's category sets its place in that category,
+        e.g. "Save #1: Publish ...". Numbered functions come first by
+        number; ties and unnumbered functions keep source order.
+
+    help(number),
+    help("name"), or help("category") show one function in detail or one
+    category. Generic serialization and trait helpers shared by all PGL
+    objects are left out.
+
+    Works on the class or an instance: pglSession.help() or session.help().
+    """
+
+    # A category is a short capitalized phrase, an optional "#n" order, then ": ".
+    _helpTagPattern = re.compile(r"^([A-Z][A-Za-z/& ]{0,30}?)(?:\s+#(\d+))?:\s+(\S.*)$")
+
+    # Framework bases whose public helpers (serialization, lazy loading,
+    # trait plumbing) are not part of a class's scientific API.
+    _helpFrameworkBases = ("pglHelp", "pglSerialize", "pglTraitSettings", "pglLazyLoad", "pglStateDataSettings", "HasTraits", "HasDescriptors", "object")
+
+    # ==============================================================
+    @classmethod
+    def help(cls, topic=None):
+        """Print the public API grouped by category, or details for one function.
+
+        topic:
+            None lists every category with numbered one-line descriptions.
+            A number or function name shows that function's usage and full
+            description. A category heading, such as "save", lists only
+            that category.
+
+        Example:
+            session.help()               # everything, numbered
+            session.help("save")         # one category
+            session.help("saveSession")  # one function in detail
+            session.help(3)              # the same, by number
+        """
+        entries = cls._helpEntries()
+        variable = cls._helpVariableName()
+
+        if topic is None:
+            summary = cls._helpDocumentation(cls).split("\n")[0]
+            pglMessages.printHeader(f"{cls.__name__} help")
+            if summary: pglMessages.print(summary)
+            for heading in dict.fromkeys(entry["heading"] for entry in entries):
+                cls._helpPrintCategory(heading, entries)
+            pglMessages.printHeader()
+            pglMessages.print(f"Details: {variable}.help(1) or {variable}.help(\"{entries[0]['name'] if entries else 'name'}\"). One category: {variable}.help(\"{entries[0]['heading'].lower() if entries else 'heading'}\").")
+            return
+
+        entry = None
+        if isinstance(topic, int) and not isinstance(topic, bool) or isinstance(topic, str) and topic.strip().isdigit():
+            number = int(topic)
+            entry = next((item for item in entries if item["number"] == number), None)
+            if entry is None:
+                pglMessages.warning(f"{cls.__name__}.help(): there is no entry {number}; entries are numbered 1-{len(entries)}. Use {variable}.help() to list them.")
+                return
+        elif isinstance(topic, str):
+            text = topic.strip().lower()
+            headings = list(dict.fromkeys(item["heading"] for item in entries))
+            # An exact function name wins; then a heading, matched in full or
+            # by one of its words ("matching"); then a name in any case.
+            entry = next((item for item in entries if item["name"] == topic.strip()), None)
+            heading = None if entry is not None else next((value for value in headings if text == value.lower() or text in value.lower().replace("/", " ").split()), None)
+            if heading is not None:
+                cls._helpPrintCategory(heading, entries)
+                return
+            entry = entry or next((item for item in entries if item["name"].lower() == text), None)
+            if entry is None:
+                pglMessages.warning(f"{cls.__name__}.help(): no function or category named {topic!r}. Categories: {', '.join(headings)}. Use {variable}.help() to list everything.")
+                return
+        else:
+            pglMessages.warning(f"{cls.__name__}.help() takes a number, a function name, or a category heading.")
+            return
+
+        cls._helpPrintEntry(entry)
+
+    # ==============================================================
+    @classmethod
+    def _helpEntries(cls):
+        """Return numbered entries for every tagged public function."""
+        found = []
+        for name in dir(cls):
+            if name.startswith("_"): continue
+            ownerIndex, owner = next(((index, base) for index, base in enumerate(cls.__mro__) if name in vars(base)), (None, None))
+            if owner is None or owner.__name__ in cls._helpFrameworkBases or not owner.__module__.startswith("pgl"): continue
+            member = cls._helpMember(name)
+            if member is None: continue
+            firstLine = member["documentation"].split("\n")[0].strip()
+            match = cls._helpTagPattern.match(firstLine)
+            if match: heading, number, summary = match.group(1).strip(), match.group(2), match.group(3)
+            else: heading, number, summary = "Other", None, firstLine or "(No description.)"
+            # Numbered first, then most-derived class and source order.
+            line = getattr(getattr(member["function"], "__code__", None), "co_firstlineno", 0)
+            rank = (0, int(number)) if number is not None else (1, 0)
+            found.append({"heading": heading, "summary": summary, "name": name, "order": (rank, ownerIndex, line), **member})
+
+        # Listed categories in the class's order; the rest alphabetically, Other last.
+        sectionOrder = [heading.lower() for heading in cls._helpSectionOrder()]
+        def sectionKey(heading):
+            if heading.lower() in sectionOrder: return (0, sectionOrder.index(heading.lower()), "")
+            return (1, heading == "Other", heading.lower())
+        found.sort(key=lambda entry: (sectionKey(entry["heading"]), entry["order"]))
+        for number, entry in enumerate(found, 1): entry["number"] = number
+        return found
+
+    # ==============================================================
+    @classmethod
+    def _helpSectionOrder(cls):
+        """Read the "Help order:" line from the nearest class docstring that has one."""
+        for base in cls.__mro__:
+            lines = inspect.cleandoc(vars(base).get("__doc__") or "").splitlines()
+            for index, line in enumerate(lines):
+                if not line.lower().startswith("help order:"): continue
+                text = line.split(":", 1)[1]
+                # A trailing comma continues the list on the next line.
+                while text.rstrip().endswith(",") and index + 1 < len(lines):
+                    index += 1
+                    text += lines[index]
+                return [item.strip() for item in text.split(",") if item.strip()]
+        return []
+
+    # ==============================================================
+    @classmethod
+    def _helpMember(cls, name):
+        """Describe one attribute as a function, class function, or property."""
+        owner = next((base for base in cls.__mro__ if name in vars(base)), None)
+        if owner is None: return None
+        raw = vars(owner)[name]
+        if isinstance(raw, property): return {"kind": "property", "function": raw.fget, "dropFirst": True, "documentation": cls._helpDocumentation(raw)}
+        if isinstance(raw, (classmethod, staticmethod)): kind, function = "class", raw.__func__
+        elif inspect.isfunction(raw): kind, function = "method", raw
+        else: return None
+        # Instance and class methods drop self/cls from the usage line.
+        return {"kind": kind, "function": function, "dropFirst": not isinstance(raw, staticmethod), "documentation": cls._helpDocumentation(function)}
+
+    # ==============================================================
+    @staticmethod
+    def _helpDocumentation(member):
+        return inspect.cleandoc(getattr(member, "__doc__", None) or "")
+
+    # ==============================================================
+    @classmethod
+    def _helpVariableName(cls):
+        """Name the object in usage lines: pglSession -> session, pglMRI -> mri."""
+        name = cls.__name__[3:] if cls.__name__.startswith("pgl") else cls.__name__
+        return name.lower() if name.isupper() else name[0].lower() + name[1:]
+
+    # ==============================================================
+    @classmethod
+    def _helpUsage(cls, entry):
+        """Build the call line from the real signature, so it never goes stale."""
+        prefix = cls.__name__ if entry["kind"] == "class" else cls._helpVariableName()
+        if entry["kind"] == "property": return f"{prefix}.{entry['name']}"
+        try:
+            signature = inspect.signature(entry["function"])
+            parameters = list(signature.parameters.values())
+            if entry["dropFirst"] and parameters: parameters = parameters[1:]
+            text = str(signature.replace(parameters=parameters))
+        except (TypeError, ValueError):
+            text = "(...)"
+        return f"{prefix}.{entry['name']}{text}"
+
+    # ==============================================================
+    @classmethod
+    def _helpPrintCategory(cls, heading, entries):
+        pglMessages.printHeader(heading)
+        for entry in (item for item in entries if item["heading"] == heading):
+            summary = entry["summary"]
+            label = f"{entry['name']} (property)" if entry["kind"] == "property" else entry["name"]
+            pglMessages.print(f"{entry['number']:>3}. {label}: {summary}")
+
+    # ==============================================================
+    @classmethod
+    def _helpPrintEntry(cls, entry):
+        pglMessages.printHeader(f"{entry['number']}. {entry['name']} ({entry['heading']})")
+        pglMessages.print(f"Usage: {cls._helpUsage(entry)}")
+        pglMessages.print()
+        lines = entry["documentation"].splitlines() or [""]
+        lines[0] = entry["summary"]
+        for line in lines:
+            pglMessages.print(f"  {line}" if line else "")
+        pglMessages.printHeader()

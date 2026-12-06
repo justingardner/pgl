@@ -29,6 +29,8 @@ BASE = [
     "ipywidgets",
     "ipykernel",
     "jupyterlab",
+    "nbformat",
+    "nbconvert>=7.16",
     "matplotlib",
     "pyside6",
     "pillow",

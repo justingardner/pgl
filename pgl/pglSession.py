@@ -17,7 +17,7 @@ from traitlets import validate
 from fsspec import AbstractFileSystem
 from .pglSettings import pglSettings, pglSettingsManager, pglTraitSettings
 from .pglPipeline import pglActionable
-from .pglMessages import pglMessages
+from .pglMessages import pglMessages, pglHelp
 from types import SimpleNamespace
 import pandas as pd
 from .pglExperiment import pglTask
@@ -37,7 +37,14 @@ from .pglMRI import pglMRI
 ##################################
 # pglRun
 ##################################
-class pglRun(pglLazyLoad, pglExperimentBase):
+class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
+    """One behavioral run: its experiment settings, events, and tasks.
+
+    Help order: Information, Tasks, Volumes, Save
+
+    Get a run from a session, for example run = session.runs[0].
+    """
+
 
     filesystem = Instance(AbstractFileSystem, allow_none=True, help="Filesystem for serialization").tag(serialize=False)
     fullDataPath = Unicode(allow_none=True, default_value="", help="Full path to data", visible=False)
@@ -67,8 +74,13 @@ class pglRun(pglLazyLoad, pglExperimentBase):
         
     def getTask(self, taskName='', taskID=None):
         '''
-        get the task, if taskName is not set get the task that has the largest number of trials run, preferring
+        Tasks #3: Return the named task, or by default the task with the most trials.
+
+        If taskName is not set, get the task that has the largest number of trials run, preferring
         tasks in which settings.nTrials has been set (i.e. that have been set to run nTrials and have completed those trials)
+
+        Example:
+            task = session.runs[0].getTask()   # the task with the most trials
         '''
         if taskName == '':
             hasNTrialsSet = False
@@ -115,7 +127,11 @@ class pglRun(pglLazyLoad, pglExperimentBase):
         return task
 
     def getTaskAt(self, taskIndex):
-        """Load one task without resolving the full tasks field."""
+        """Tasks: Load one task without resolving the full tasks field.
+
+        Example:
+            task = session.runs[0].getTaskAt(0)
+        """
         if not isinstance(taskIndex, int):
             raise TypeError(f"taskIndex must be an int, got {type(taskIndex).__name__}")
 
@@ -193,15 +209,21 @@ class pglRun(pglLazyLoad, pglExperimentBase):
                 
     def getTaskNames(self):
         '''
-        Extracts task names from experimentSettings
+        Tasks #1: Return the run's task names from its experiment settings.
+
+        Example:
+            session.runs[0].getTaskNames()
         '''
         return(", ".join(self.experimentSettings.tasks))
     
     def display(self, fig=None):
         """
-        Display plot of the run.
+        Information #2: Plot the run's event timeline, with one panel per task.
 
         If fig is provided, replace its contents with the run plots.
+
+        Example:
+            session.runs[0].display()
         """
         try:
             nTasks = len(self.tasks)
@@ -233,7 +255,7 @@ class pglRun(pglLazyLoad, pglExperimentBase):
 
         
     def saveDerivedRun(self, dataPath, filesystem=None, filesystemPrefix=None):
-        """Export current behavioral contents to a fresh directory.
+        """Save: Export current behavioral contents to a fresh directory.
 
         Preserves cached edits and the existing behavioral bundle layout.
         Reads acquisition state only for export when self.state is None.
@@ -241,6 +263,9 @@ class pglRun(pglLazyLoad, pglExperimentBase):
 
         Not atomic: failed exports may leave partial destination files.
         Does not copy acquisition artifacts or register a checkpoint.
+
+        Example:
+            session.runs[0].saveDerivedRun("/tmp/run0")
         """
         from .pglSerialize import pglSerialize
 
@@ -665,7 +690,14 @@ class pglMNECache:
 ##################################
 # pglMNE
 ##################################
-class pglMNE(pglLazyLoad, pglActionable):
+class pglMNE(pglLazyLoad, pglActionable, pglHelp):
+    """MEG/EEG recordings of a session and their MNE processing state.
+
+    Help order: Data, Sensors, Report, History and products, Actions, Storage
+
+    Reach it through a session, for example session.mne.
+    """
+
     
     raws = List(Any(), help="Ordered Raw recordings", lazyload=True, loader="_loadRaws", serialize=False)
     _rawCache = Dict(default_value={}, help="Individually resolved Raw recordings").tag(serialize=False)
@@ -692,7 +724,10 @@ class pglMNE(pglLazyLoad, pglActionable):
         
     def add(self, data, filename: str = None, filesystemPrefix: str = None):
         '''
-        add data to the pglMNE instance. Handles known types like mne raw or epochs
+        Data: Add MNE data, such as a Raw recording or Epochs, to this session's MEG/EEG data.
+
+        Example:
+            session.mne.add(raw)   # an mne.io.Raw recording
         '''
         import mne
         # save either raw or epochs
@@ -708,7 +743,11 @@ class pglMNE(pglLazyLoad, pglActionable):
         self._rawCache = {}
 
     def getRawAt(self, index):
-        """Resolve one recording, preserving duplicate-reference identity."""
+        """Data: Resolve one recording, preserving duplicate-reference identity.
+
+        Example:
+            raw = session.mne.getRawAt(0)
+        """
         if type(index) is not int: raise TypeError("Raw index must be an integer")
         if not self.lazyIsPending("raws"): return self.raws[index]
 
@@ -745,7 +784,11 @@ class pglMNE(pglLazyLoad, pglActionable):
     
     @property
     def raw(self):
-        """Return current Raw, or resolve only the sole recording in raws."""
+        """Data: Return current Raw, or resolve only the sole recording in raws.
+
+        Example:
+            raw = session.mne.raw
+        """
         raw = self._raw
         if raw is not None: return raw
 
@@ -821,14 +864,22 @@ class pglMNE(pglLazyLoad, pglActionable):
         return pglMNEIO.saveReport(value, destination.path, filesystem=destination.fs)
         
     def saveBundle(self, dataPath, filesystem=None):
+        """Storage: Save the MEG/EEG recordings and metadata to a bundle directory.
+
+        Used by pglDatabase when saving checkpoints; use session.saveSession() instead.
+        """
         return pglMNEBundle.save(self, dataPath, filesystem=filesystem)
 
     @classmethod
     def loadBundle(cls, dataPath, filesystem=None, *, cacheDirectory, directLocalPolicy="materialize", verbose=False):
+        """Storage: Restore MEG/EEG data from a bundle directory.
+
+        Used by pglDatabase when loading checkpoints; use pglDatabase.loadSession() instead.
+        """
         return pglMNEBundle.load(dataPath, filesystem=filesystem, cacheDirectory=cacheDirectory, directLocalPolicy=directLocalPolicy, verbose=verbose)
     
     def validatePicks(self, picks=None):
-        """Validate a single MNE selector or choose a plotting type automatically.
+        """Sensors: Validate a single MNE selector or choose a plotting type automatically.
 
         None selects the first usable channel type in this order:
         mag, grad, eeg. Automatic selection excludes channels marked bad.
@@ -842,6 +893,9 @@ class pglMNE(pglLazyLoad, pglActionable):
         Resolving a deferred Raw field may still invoke its storage loader.
 
         Returns the resolved selector. Raises ValueError when unavailable.
+
+        Example:
+            picks = session.mne.validatePicks("mag")
         """
         import mne
 
@@ -887,14 +941,17 @@ class pglMNE(pglLazyLoad, pglActionable):
     
     def isSensor(self, name):
         '''
-        check if the name is a sensor
+        Sensors: Return True if the name matches one of the recording's sensors.
+
+        Example:
+            session.mne.isSensor("MEG0111")
         '''
         if self.lookupSensor(name, verbose=False) is not None:
             return True
         return False
         
     def validateSensors(self, names, *, checkEpochs=False, picks=None, excludeBads=True):
-        """Resolve sensor names and validate their availability.
+        """Sensors: Resolve sensor names and validate their availability.
 
         names accepts a string, a list/tuple of strings, or None.
         None and an empty collection return an empty list.
@@ -914,6 +971,9 @@ class pglMNE(pglLazyLoad, pglActionable):
 
         Reads channel metadata only, although resolving a deferred Raw or
         Epochs object may invoke its existing storage loader.
+
+        Example:
+            names = session.mne.validateSensors(["MEG0111", "MEG0112"])
         """
         if type(checkEpochs) is not bool or type(excludeBads) is not bool:
             raise ValueError("checkEpochs and excludeBads must be booleans.")
@@ -999,13 +1059,16 @@ class pglMNE(pglLazyLoad, pglActionable):
     
     def lookupSensor(self, name, verbose=True):
         '''
-        helper function to lookup the full sensor name from a parital match
+        Sensors: Return the full sensor name matching a partial name, or None.
         
         Args:
             name (str): A parital name of a sensor like R401
             
         Returns:
             str of full name of sensor or None if no match, or no unique match
+
+        Example:
+            session.mne.lookupSensor("R401")
         '''
 
         if self.raw is None:
@@ -1030,7 +1093,11 @@ class pglMNE(pglLazyLoad, pglActionable):
         return(matchingChannels[0])
     
     def getDataMatrix(self, verbose=True, dropBadData=True):
-        """Return epochs as a pglEpochsDataMatrix, or None if import fails."""
+        """Data: Return epochs as a pglEpochsDataMatrix, or None if import fails.
+
+        Example:
+            matrix = session.mne.getDataMatrix()
+        """
         import mne
 
         if self.epochs is None:
@@ -1067,7 +1134,7 @@ class pglMNE(pglLazyLoad, pglActionable):
             return None
 
     def displayReport(self):
-        """Save the current report as temporary HTML and open it in a browser.
+        """Report: Save the current report as temporary HTML and open it in a browser.
 
         Returns the HTML Path, or None if no report is attached.
         Resolves a lazily backed report when necessary.
@@ -1075,6 +1142,9 @@ class pglMNE(pglLazyLoad, pglActionable):
         The temporary directory is retained so the browser can read/reload it.
         Each call creates a new directory; successful exports are not
         automatically removed by this method.
+
+        Example:
+            session.mne.displayReport()
         """
         import shutil
         from pathlib import Path
@@ -2285,7 +2355,16 @@ class pglMNERawAliasBacking:
 ##################################
 # pglSession
 ##################################
-class pglSession(pglActionable):
+class pglSession(pglActionable, pglHelp):
+    """A working session: behavioral runs, MRI or MEG/EEG data, and its history.
+
+    Help order: Load, Save, Information, Behavior, Actions, History and products,
+    Scan/run matching, Attachments, Figures
+
+    Load one with pglDatabase.loadSession(sessionID), or import behavioral
+    data with pglActions.loadSession.
+    """
+
 
     filesystem = Instance(AbstractFileSystem, allow_none=True, serialize=False, help="Filesystem for serialization")
     filesystemPrefix = Unicode(allow_none=True, default_value="", help="Filesystem protocol prefix", visible=False)
@@ -2343,7 +2422,7 @@ class pglSession(pglActionable):
         return value if value.strip() else None
 
     def getSessionLabels(self, *, acquisition=False):
-        """Return experiment/subject labels without discarding run associations.
+        """Information: Return experiment/subject labels without discarding run associations.
 
         Returns a new list of dictionaries:
             runIndex: behavioral run index, or None for an MNE-only session
@@ -2360,6 +2439,10 @@ class pglSession(pglActionable):
 
         Missing label fields become None. Unreadable/malformed settings and
         invalid label values raise; they are not treated as merely unset.
+
+        Example:
+            for label in session.getSessionLabels():
+                print(label["runIndex"], label["subjectID"])
         """
         import json
         import posixpath
@@ -2408,10 +2491,13 @@ class pglSession(pglActionable):
 
     @property
     def experimentName(self):
-        """Return the shared behavioral experiment name or explicit session name.
+        """Information: Return the shared behavioral experiment name or explicit session name.
 
         Returns None if unset or if behavioral runs do not all agree.
         Use getSessionLabels() to inspect individual runs.
+
+        Example:
+            session.experimentName
         """
         if not self.runs:
             return self._experimentName
@@ -2428,10 +2514,13 @@ class pglSession(pglActionable):
 
     @property
     def subjectID(self):
-        """Return the shared behavioral subject ID or explicit session subject.
+        """Information: Return the shared behavioral subject ID or explicit session subject.
 
         Returns None if unset or if behavioral runs do not all agree.
         Use getSessionLabels() to inspect individual runs.
+
+        Example:
+            session.subjectID   # None when runs disagree; see getSessionLabels()
         """
         if not self.runs:
             return self._subjectID
@@ -2447,7 +2536,12 @@ class pglSession(pglActionable):
         self._subjectID = self._normalizeSessionLabel(value, "subjectID")
 
     def add(self, data):
-        """Attach supported modality contents independently of behavior."""
+        """Attachments: Attach supported modality contents independently of behavior.
+
+        Example:
+            from pgl.pglMRI import pglMRI
+            session.add(pglMRI())
+        """
         if isinstance(data, pglMNE):
             self.mne = data
         elif isinstance(data, pglMRI):
@@ -2456,7 +2550,11 @@ class pglSession(pglActionable):
             pglMessages.warning(f"Unknown data type: {type(data).__name__}")
 
     def get(self, dataName):
-        """Return attached modality contents or the current MNE Raw."""
+        """Attachments: Return attached modality contents or the current MNE Raw.
+
+        Example:
+            raw = session.get("mneRaw")
+        """
         if dataName.lower() == "mneraw":
             contents = self.get("mne")
             return contents.raw if contents is not None else None
@@ -2480,7 +2578,7 @@ class pglSession(pglActionable):
 
     # +++++++++++++++++++++++++ saveRawSession ++++++++++++++++++++++++++++++
     def saveRawSession(self, *, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10):
-        """Publish this session as a parentless acquisition checkpoint.
+        """Save #2: Publish this session as a parentless acquisition checkpoint.
 
         Supports behavioral-only, MNE-only, and mixed sessions.
 
@@ -2517,6 +2615,10 @@ class pglSession(pglActionable):
 
         SQL writes are transactional; payload writes are not.
         Failed saves can leave unregistered files.
+
+        Example:
+            session = pglActions.loadSession.execute()
+            session.saveRawSession()
         """
         from .pglDatabase import pglDatabase
 
@@ -2530,7 +2632,7 @@ class pglSession(pglActionable):
         return sessionID
 
     def info(self):
-        """Return a dictionary describing the current working session.
+        """Information #2: Return a dictionary describing the current working session.
 
         Includes checkpoint annotations and cached publication metadata.
         Does not query the database; publication metadata is restored by the
@@ -2550,6 +2652,10 @@ class pglSession(pglActionable):
 
         Acquisition dates for MNE/MRI-only sessions are not extracted here.
         Returns new dictionaries/lists, not references to session collections.
+
+        Example:
+            information = session.info()
+            information["runs"]
         """
         runs = list(self.runs or [])
         labels = self.getSessionLabels()
@@ -2757,7 +2863,7 @@ class pglSession(pglActionable):
         return f"{dateText} at {timeText} {timezoneText}"
     
     def print(self, verbose=False, *, runNum=None, headerOnly=False):
-        """Print the session overview and selected behavioral runs.
+        """Information #1: Print the session overview and selected behavioral runs.
 
         Includes checkpoint name, completion time, and recorded creator.
         Saved timestamps use the recorded publisher timezone when available;
@@ -2776,6 +2882,10 @@ class pglSession(pglActionable):
         Individual run printing may load additional behavioral contents.
         Does not query the database or load MNE/MRI payloads.
         Does not modify timestamps or stored timezone metadata.
+
+        Example:
+            session.print()
+            session.print(runNum=0, verbose=True)   # trial-by-trial detail for run 0
         """
         runs = self.runs or []
 
@@ -2850,13 +2960,30 @@ class pglSession(pglActionable):
         sessionID = sessionInfo["sessionID"]
         checkpointName = sessionInfo["checkpointName"]
         information = {}
-        
+
+        # Latest mrTools export, found the way openMLR() finds it, without a picker.
+        mlrExport = None
+        if getattr(self, "mri", None) is not None:
+            try:
+                mlrExport = next(iter(self.mri._candidateMLRDirectories()), None)
+            except (TypeError, ValueError, OSError):
+                mlrExport = None
+        if mlrExport is not None:
+            mlrExport = Path(mlrExport).expanduser()
+            mlrExport = str(mlrExport) + ("" if (mlrExport / "mrSession.mat").is_file() else " (not found)")
+
         information["Acquired"] = self._formatAcquisitionDateTime(sessionInfo["acquisitionDateTime"])
         information["Experiment"] = displayLabels(sessionInfo["experimentNames"])
         information["Subject"] = displayLabels(sessionInfo["subjectIDs"])
         information["Runs"] = sessionInfo["nRuns"]
         information["MEG/EEG data"] = "Attached" if sessionInfo["hasMNE"] else "None"
         information["MRI data"] = f"{sessionInfo['nScans']} scans" if sessionInfo["hasMRI"] else "None"
+        information["mlrExport"] = "None" if mlrExport is None else mlrExport
+
+        # Saved notebook names in first-saved order; (n=) counts saves sharing a name.
+        notebookCounts = {}
+        for item in self._savedNotebooks(): notebookCounts[item["name"]] = notebookCounts.get(item["name"], 0) + 1
+        information["Notebooks"] = displayText(", ".join(name + (f" (n={count})" if count > 1 else "") for name, count in notebookCounts.items())) if notebookCounts else "None"
 
         information["Checkpoint"] = displayText(checkpointName) if checkpointName is not None and checkpointName.strip() else "Not set"
 
@@ -2889,13 +3016,17 @@ class pglSession(pglActionable):
         self, *, details=False, measureMatrixBundles=False,
         storageOptionsByBackend=None, sslRootCert=None,
     ):
-        """Print storage associated with this session's saved checkpoint.
+        """Information: Print storage associated with this session's saved checkpoint.
 
         Default output summarizes files by run/category and file type.
         details=True additionally lists individual files and storage locations.
         measureMatrixBundles=True reads/hashes matrix bundles to measure them.
 
         All inspection and printing is delegated to pglDatabase.
+
+        Example:
+            session.printDatabase()
+            session.printDatabase(details=True)
         """
         from .pglDatabase import pglDatabase
 
@@ -2906,8 +3037,32 @@ class pglSession(pglActionable):
             storageOptionsByBackend=storageOptionsByBackend,
             sslRootCert=sslRootCert,
         )
-    def display(self):
-        """Display every behavioral run and its tasks."""
+    ################################################################
+    # Display behavioral runs or the committed products of a history entry
+    ################################################################
+    def display(self, actionIndex=None, *, actionName=None, actionNum=None, **options):
+        """Information #3: Display behavior by default, or the products of an action.
+
+        A zero-based or negative index uses the same numbering as history().
+        An action name selects its most recent execution. Pass product display
+        options such as openBrowser=False when selecting an action.
+
+        Example:
+            session.display()                        # behavioral plots
+            session.display(5)                       # products of history() entry 5
+            session.display(actionName="GLMsingle")  # products of its latest run
+        """
+        supplied = sum(value is not None for value in (actionIndex, actionName, actionNum))
+        if supplied > 1:
+            pglMessages.warning("Choose one action index or action name to display.")
+            return []
+        if supplied:
+            selection = actionIndex if actionIndex is not None else actionName if actionName is not None else actionNum
+            return self._displayHistoryProducts(selection, **options)
+        if options:
+            pglMessages.warning("Select an action to use product display options.")
+            return []
+
         if not self.runs:
             pglMessages.warning("No runs have been loaded.")
             return []
@@ -2922,12 +3077,40 @@ class pglSession(pglActionable):
                 figures.append(figure)
 
         return figures
+
+    ################################################################
+    # Resolve display products by the exact execution recorded in history
+    ################################################################
+    def _displayHistoryProducts(self, selection, **options):
+        from .pglPipeline import pglActionStatus
+
+        if type(selection) is int and -len(self.actionHistory) <= selection < len(self.actionHistory):
+            entry = self.actionHistory[selection]
+        elif isinstance(selection, str) and selection.strip():
+            entry = next((action for action in reversed(self.actionHistory) if action.actionName.casefold() == selection.casefold()), None)
+        else:
+            entry = None
+        if entry is None:
+            pglMessages.warning(f"No action matches {selection!r}. Use session.history() to find an action index or name.")
+            return []
+
+        results = []
+        if entry.actionStatus == pglActionStatus.SUCCESS:
+            for record in entry.actionProducts:
+                if record.get("recordStatus") != "committed": continue
+                product = self.getProduct(productID=record["productID"])
+                if product is None: continue
+                displayed = product.display(**options)
+                if displayed is not None and (not isinstance(displayed, list) or displayed):
+                    results.append(displayed)
+        if not results: pglMessages.message(f"No products to display for {entry.actionName}.")
+        return results
     
     ################################################################
     # Display the saved MRI scan/run correspondence
     ################################################################
     def displayScanRunMapping(self, **plotOptions):
-        """Plot saved scan/run matches using current collection indices.
+        """Scan/run matching #3: Plot saved scan/run matches using current collection indices.
 
         Defaults to recorded UTC alignment and continuous matched-scan zoom.
         Additional options are passed to pglScanTimelinePlot.
@@ -3009,7 +3192,7 @@ class pglSession(pglActionable):
     # Register a completed derived file
     ################################################################
     def addDerivedFile(self, name, filename, *, runIndex=None, mediaType="application/octet-stream", overwrite=False):
-        """Attach a completed local file without copying or uploading it.
+        """Attachments: Attach a completed local file without copying or uploading it.
 
         name is a session-wide logical attachment name, not a filesystem path.
         runIndex optionally associates the attachment with a behavioral run.
@@ -3021,6 +3204,9 @@ class pglSession(pglActionable):
         Action settings belong to action history, not this attachment record.
 
         Returns the registered local Path.
+
+        Example:
+            session.addDerivedFile("notes", "results/notes.txt", mediaType="text/plain")
         """
         from pathlib import Path
 
@@ -3065,13 +3251,16 @@ class pglSession(pglActionable):
     # Resolve a registered derived file
     ################################################################
     def getDerivedFile(self, name, *, cacheDirectory=None):
-        """Return a verified local Path, or None for an unknown attachment.
+        """Attachments: Return a verified local Path, or None for an unknown attachment.
 
         Delegates local verification and deferred checkpoint retrieval to
         pglDatabase. Never generates missing derived content.
 
         cacheDirectory optionally overrides the restored local cache location.
         Missing or corrupt registered payloads raise.
+
+        Example:
+            path = session.getDerivedFile("notes")
         """
         from .pglDatabase import pglDatabase
 
@@ -3080,7 +3269,7 @@ class pglSession(pglActionable):
     # +++++++++++++++++++++++++++ loadSession +++++++++++++++++++++++++++++++
     @classmethod
     def loadSession(cls, sessionID, *, settings=None, settingsName=None, storageOptionsByBackend=None, sslRootCert=None, includeDeleted=False, cacheDirectory=None, directLocalPolicy="materialize"):
-        """Load a completed database checkpoint as a working session.
+        """Load: Load a completed database checkpoint as a working session.
 
         User-facing convenience wrapper for pglDatabase.loadSession().
         The database layer resolves registered locations, verifies checkpoint
@@ -3099,6 +3288,10 @@ class pglSession(pglActionable):
         storage remain deferred. Scan/run endpoints are checked when matches
         are resolved. No SQL connection is retained.
 
+        Example:
+            session = pglDatabase.loadSession(136)   # the usual way
+            session = pglSession.loadSession(136)
+
         cacheDirectory overrides settings.cacheDir for MNE checkpoints.
         The cache belongs to the computer running this loader.
 
@@ -3112,7 +3305,7 @@ class pglSession(pglActionable):
         This wrapper does not construct subclasses through cls; reconstruction
         follows the saved contracts implemented by pglDatabase.
 
-        Usage:
+        Example:
             session = pglSession.loadSession(42, settingsName="desktop")
         """
         from .pglDatabase import pglDatabase
@@ -3120,9 +3313,10 @@ class pglSession(pglActionable):
         return pglDatabase.loadSession(sessionID, settings=settings, settingsName=settingsName, storageOptionsByBackend=storageOptionsByBackend, sslRootCert=sslRootCert, includeDeleted=includeDeleted, cacheDirectory=cacheDirectory, directLocalPolicy=directLocalPolicy)
     
     # +++++++++++++++++++++++++++ saveSession +++++++++++++++++++++++++++++++
-    def saveSession(self, *, parentSessionID=None, settings=None, settingsName=None, backendID=None, checkpointName=None, description=None, ingestMethod="manual", storageOptions=None, sslRootCert=None, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10):
-        """Publish current contents as a derived database checkpoint.
+    def saveSession(self, checkpointName=None, *, parentSessionID=None, settings=None, settingsName=None, backendID=None, description=None, ingestMethod="manual", storageOptions=None, sslRootCert=None, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10):
+        """Save #1: Publish current contents as a derived database checkpoint.
 
+        checkpointName may be given positionally: saveSession("aligned").
         None parentSessionID uses self.sessionID.
         None annotations retain their working values; blank strings clear them.
 
@@ -3144,14 +3338,266 @@ class pglSession(pglActionable):
         Payload writes are not transactional. Failed saves may leave files.
         Integrity/programming errors and KeyboardInterrupt propagate.
         Concurrent working-object mutation is unsupported.
+
+        Example:
+            session.saveSession()            # new checkpoint from the loaded one
+            session.saveSession("aligned")   # with a checkpoint name
         """
         from .pglDatabase import pglDatabase
 
         return pglDatabase.saveSession(self, parentSessionID=parentSessionID, settings=settings, settingsName=settingsName, backendID=backendID, checkpointName=checkpointName, description=description, ingestMethod=ingestMethod, storageOptions=storageOptions, sslRootCert=sslRootCert, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds)
     
+    # +++++++++++++++++++++++++++ saveNotebook +++++++++++++++++++++++++++++++
+    def saveNotebook(self, checkpointName=None, *, notebookFile="", outputName="", confirm=True, saveSession=True, cacheDirectory=None):
+        """Archive the calling notebook as a product in this session's history.
+
+        checkpointName names the database checkpoint published afterwards and
+        may be given positionally: saveNotebook("GLMsingle analysis").
+
+        Save the .ipynb in the editor first. Nothing is archived when the file
+        is identical to a notebook already saved. Otherwise a dialog confirms
+        the save, says how long ago the file was saved if that was more than
+        five minutes ago, and lets you edit the notebook's name, which defaults
+        to outputName or the file's name; confirm=False saves without asking.
+        Every save is kept; notebooks with the same name open by their number
+        from printNotebooks(), and by name the newest. Pass notebookFile to override
+        discovery, or set saveSession=False to defer database publication.
+        Returns this session on successful archival.
+
+        Example:
+            session.saveNotebook()                      # archive and publish a checkpoint
+            session.saveNotebook("GLMsingle analysis")  # with a checkpoint name
+            session.saveNotebook(confirm=False)         # save without the dialog
+            session.printNotebooks()                    # list saved notebooks by number
+            session.displayNotebook()                   # view the latest saved notebook
+        """
+        from .pglActions import pglActions
+
+        if checkpointName is not None and not isinstance(checkpointName, str):
+            pglMessages.warning("checkpointName must be a string, for example session.saveNotebook('GLMsingle analysis').")
+            return None
+
+        return pglActions.saveNotebook.execute(session=self, checkpointName=checkpointName or "", notebookFile=notebookFile, outputName=outputName, confirm=bool(confirm), saveSession=saveSession, cacheDirectory=cacheDirectory)
+
+    # +++++++++++++++++++++++++++ printNotebooks +++++++++++++++++++++++++++++
+    def printNotebooks(self, verbose=False):
+        """History and products: List notebooks archived by saveNotebook().
+
+        Each line shows the number displayNotebook() and runNotebook() accept,
+        the notebook's name, when and by whom it was archived, and its
+        sections and figures. Numbers count from 0 in save order. Every save is listed;
+        notebooks that share a name are told apart by number.
+
+        verbose=True adds indented lines with the environment it was saved
+        in: OS and Python, the conda environment, and the PGL commit with a
+        hash of any local changes.
+
+        Example:
+            session.printNotebooks()
+            session.printNotebooks(verbose=True)
+            session.displayNotebook(1)
+        """
+        notebooks = self._savedNotebooks()
+        if not notebooks:
+            pglMessages.message("No notebooks have been saved in this session. Archive the current notebook with session.saveNotebook().")
+            return
+        self._printNotebookList(notebooks, verbose=bool(verbose))
+
+    # ++++++++++++++++++++++++++ displayNotebook +++++++++++++++++++++++++++++
+    def displayNotebook(self, notebook=None, *, openBrowser=True, cacheDirectory=None):
+        """History and products: View a notebook archived by saveNotebook().
+
+        With no argument, open the most recently saved notebook. Pass a number
+        from the list of saved notebooks, or a notebook's name, to open that
+        one instead; session.printNotebooks() lists them. A selection that
+        matches nothing prints the numbered list.
+        Numbers count from 0 in save order; -1 is the latest. A name opens the
+        newest notebook with that name; use a number for the others.
+
+        Returns the viewer ({"url", "close"}), or None when nothing is shown.
+
+        Example:
+            session.displayNotebook()               # latest saved notebook
+            session.displayNotebook(0)              # by number from the list
+            session.displayNotebook("mriPipeline")  # by name
+        """
+        selected = self._selectNotebook(notebook)
+        if selected is None: return None
+        product = self.getProduct(productID=selected["productID"])
+        if product is None: return None
+        return product.display(openBrowser=openBrowser, cacheDirectory=cacheDirectory)
+
+    # +++++++++++++++++++++++++++ runNotebook ++++++++++++++++++++++++++++++++
+    def runNotebook(self, notebook=None, *, destination=None, openEditor=True, cacheDirectory=None):
+        """History and products: Open a saved notebook in VS Code to run or edit it.
+
+        Selects a notebook like displayNotebook(): the latest with no argument,
+        or by number from session.printNotebooks() or by name. Writes it as a
+        regular .ipynb, with its saved outputs, and opens it in the VS Code-
+        family editor (VS Code, Cursor, VSCodium...) running this kernel.
+
+        destination is a folder or .ipynb path; by default the file goes in
+        the current folder as "<name> (session <ID>, notebook <number>).ipynb".
+        If that file already exists it is opened as it is, including any
+        edits; delete it or pass another destination for a fresh copy.
+        openEditor=False only writes the file.
+
+        Returns the notebook's Path, or None when nothing was written.
+
+        Example:
+            session.runNotebook()                  # latest saved notebook
+            session.runNotebook(0)                 # by number from the list
+            session.runNotebook("mriPipeline")     # by name
+        """
+        from .pglDialog import pglDialogs
+
+        selected = self._selectNotebook(notebook)
+        if selected is None: return None
+        product = self.getProduct(productID=selected["productID"])
+        if product is None: return None
+
+        filename = f"{selected['name']} (session {self.sessionID}, notebook {selected['number']}).ipynb"
+        if pglDialogs.validateFilename(filename) is not None: filename = f"notebook (session {self.sessionID}, notebook {selected['number']}).ipynb"
+        try:
+            path = Path.cwd() / filename if destination is None else Path(destination).expanduser()
+            if path.is_dir(): path = path / filename
+            if path.suffix.lower() != ".ipynb": raise ValueError("Use a folder or a path ending in .ipynb.")
+        except (OSError, TypeError, ValueError) as error:
+            pglMessages.warning(f"Cannot write the notebook to {destination!r}. {error}")
+            return None
+
+        if path.exists():
+            pglMessages.message(f"Opening the existing copy {path} as it is. Delete it, or pass destination=, to write a fresh copy of the saved notebook.")
+        else:
+            path = product.exportNotebook(path, cacheDirectory=cacheDirectory)
+            if path is None: return None
+            pglMessages.message(f"Wrote notebook {selected['number']} ({selected['name']!r}) to {path}.")
+
+        if openEditor: pglDialogs._openInEditor(path)
+        return Path(path)
+
+    # +++++++++++++++++++++++++++ _selectNotebook ++++++++++++++++++++++++++++
+    def _selectNotebook(self, notebook):
+        """Pick a saved notebook by number, name, or latest; message and None if none matches.
+
+        Shared by displayNotebook() and runNotebook(). The returned entry from
+        _savedNotebooks() gains its list "number".
+        """
+        notebooks = self._savedNotebooks()
+        if not notebooks:
+            pglMessages.message("No notebooks have been saved in this session. Archive the current notebook with session.saveNotebook().")
+            return None
+
+        # Select by number, by name, or the latest when no argument is given.
+        number = None
+        if notebook is None:
+            number = len(notebooks) - 1
+        elif type(notebook) is int and -len(notebooks) <= notebook < len(notebooks):
+            number = notebook % len(notebooks)
+        elif isinstance(notebook, str) and notebook.strip():
+            number = next((index for index in reversed(range(len(notebooks))) if notebooks[index]["name"].casefold() == notebook.strip().casefold()), None)
+
+        if number is None:
+            pglMessages.message(f"No saved notebook matches {notebook!r}.")
+            self._printNotebookList(notebooks)
+            return None
+        return {**notebooks[number], "number": number}
+
+    # ++++++++++++++++++++++++++ _savedNotebooks +++++++++++++++++++++++++++++
+    def _savedNotebooks(self):
+        """Return every saved notebook product from history, oldest first.
+
+        Used by displayNotebook() and printNotebooks(). Only committed products
+        of kind "notebook" from successful actions are included. updatedBy is
+        the list position of the version that updated (superseded) an entry,
+        or None for the newest version of each name. operatingSystem and
+        python come from the saving action's recorded environment.
+        """
+        from .pglPipeline import pglActionStatus
+
+        records = [
+            (index, entry, record)
+            for index, entry in enumerate(self.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS
+            for record in entry.actionProducts if record.get("recordStatus") == "committed" and record.get("kind") == "notebook"
+        ]
+
+        notebooks = [
+            {"historyIndex": index, "name": record.get("name") or "", "productID": record.get("productID"), "savedAt": entry.runDateTime, "metadata": record.get("metadata") or {}, "updatedBy": None,
+             "operatingSystem": (entry.actionEnvironment or {}).get("operatingSystem") or {}, "python": (entry.actionEnvironment or {}).get("python") or {}}
+            for index, entry, record in records
+        ]
+
+        # An update is recorded on the newer product's revision metadata.
+        position = {item["productID"]: number for number, item in enumerate(notebooks)}
+        for number, item in enumerate(notebooks):
+            older = ((item["metadata"].get("_productRevision") or {}).get("supersedesProductID"))
+            if older in position: notebooks[position[older]]["updatedBy"] = number
+        return notebooks
+
+    # ++++++++++++++++++++++++ _printNotebookList ++++++++++++++++++++++++++++
+    def _printNotebookList(self, notebooks, verbose=False):
+        """Print saved notebooks with the numbers displayNotebook() accepts; verbose adds their environment."""
+        from datetime import datetime
+
+        pglMessages.print("Saved notebooks (view one with session.displayNotebook(number), or run it in VS Code with session.runNotebook(number)):")
+        width = max(len(item["name"]) for item in notebooks)
+
+        for number, item in enumerate(notebooks):
+            metadata = item["metadata"]
+            contents = ", ".join(f"{metadata[key]} {label}" for key, label in (("nSections", "sections"), ("nFigures", "figures")) if isinstance(metadata.get(key), int))
+
+            # History records ISO timestamps; show them as a readable local time.
+            try:
+                savedAt = datetime.fromisoformat(item["savedAt"]).strftime("%b %d, %Y %H:%M")
+            except (TypeError, ValueError):
+                savedAt = item["savedAt"] or "at an unrecorded time"
+
+            updated = f"; updated by {item['updatedBy']}" if item["updatedBy"] is not None else ""
+            savedBy = f" by {metadata['savedBy']}" if isinstance(metadata.get("savedBy"), str) and metadata["savedBy"] else ""
+            pglMessages.print(f"  {number:>2}  {item['name']:<{width}}  saved {savedAt}{savedBy} (history entry {item['historyIndex']})" + (f", {contents}" if contents else "") + updated)
+            if verbose:
+                for line in self._notebookEnvironmentLines(item): pglMessages.print(f"        {line}")
+
+    # +++++++++++++++++++++ _notebookEnvironmentLines +++++++++++++++++++++++
+    def _notebookEnvironmentLines(self, item):
+        """Describe where a saved notebook was archived, one short line per part.
+
+        Shared by printNotebooks(verbose=True) and the notebook viewer.
+        Notebooks saved before environments were recorded still show OS and
+        Python, which every action's history records.
+        """
+        lines = []
+        system, python = item.get("operatingSystem") or {}, item.get("python") or {}
+        if system or python:
+            osText = f"macOS {system['macOSVersion']}" if system.get("macOSVersion") else " ".join(str(system[key]) for key in ("system", "release") if system.get(key))
+            if system.get("machine"): osText += f" ({system['machine']})"
+            pythonText = f"Python {str(python['version']).split()[0]}" if python.get("version") else ""
+            lines.append("; ".join(part for part in (osText.strip(), pythonText) if part))
+
+        environment = item["metadata"].get("environment")
+        if not isinstance(environment, dict):
+            lines.append("Conda environment and PGL checkout were not recorded for this save.")
+            return lines
+
+        conda = environment.get("conda")
+        if isinstance(conda, dict):
+            listHash = f" (package list {conda['packagesSha256'][:8]})" if conda.get("packagesSha256") else ""
+            lines.append(f"Conda: {conda.get('name', '?')}, {conda.get('nPackages', '?')} packages{listHash}")
+        else:
+            lines.append("Conda: not a conda environment")
+
+        repo = environment.get("pgl") or {}
+        if repo.get("error"):
+            lines.append(f"PGL: checkout not recorded ({repo['error']})")
+        else:
+            commit = str(repo.get("commit") or "unknown")
+            changes = f"local changes in {repo.get('nChangedFiles')} files (hash {repo['localChangesSha256'][:8]})" if repo.get("localChangesSha256") else "no local changes"
+            lines.append(f"PGL {repo.get('version', '?')}: commit {commit[:10]} on {repo.get('branch', '?')}, {changes}")
+        return lines
+
     # +++++++++++++++++++++++++++ getPipeline +++++++++++++++++++++++++++++++
     def getPipeline(self, name=None, *, currentCheckpointOnly=False, compatibility="loose", skipMissingActions=False, settings=None, settingsName=None, storageOptionsByBackend=None, sslRootCert=None):
-        """Extract the full recorded recipe, including the raw import actions.
+        """History and products: Extract the full recorded recipe, including the raw import actions.
 
         User-facing convenience wrapper for pglDatabase.getSessionPipeline().
 
@@ -3178,7 +3624,7 @@ class pglSession(pglActionable):
         Does not load scientific payload arrays, modify session history,
         save a recipe, or execute actions.
 
-        Usage:
+        Example:
             pipeline = session.getPipeline(name="preprocessing")
             checkpointPipeline = session.getPipeline(currentCheckpointOnly=True)
         """
@@ -3187,7 +3633,7 @@ class pglSession(pglActionable):
         return pglDatabase.getSessionPipeline(self, name=name, currentCheckpointOnly=currentCheckpointOnly, compatibility=compatibility, skipMissingActions=skipMissingActions, settings=settings, settingsName=settingsName, storageOptionsByBackend=storageOptionsByBackend, sslRootCert=sslRootCert)
         
     def exportFig(self, fig, filename=None, *, filesystem=None, storageOptions=None, dpi=100, overwrite=True):
-        """Export a figure or open it in the browser.
+        """Figures: Export a figure or open it in the browser.
 
         With no filename, render a temporary PNG and open it in the browser,
         including when called from Jupyter. No inline image is displayed.
@@ -3196,19 +3642,27 @@ class pglSession(pglActionable):
         Failures warn and return None rather than failing the analysis.
 
         Filesystem and rendering operations are delegated to pglStorage.
+
+        Example:
+            session.exportFig(fig, "figures/motion.png")
         """
         from .pglStorage import pglStorage
 
         return pglStorage.exportFig(fig, filename, filesystem=filesystem, storageOptions=storageOptions, dpi=dpi, overwrite=overwrite)
     
     def exportFigRows(self, filename=None, *, filesystem=None, storageOptions=None, dpi=100, overwrite=True, maxPixels=100_000_000):
-        """Collect figure rows for a single PNG through pglStorage.
+        """Figures: Collect figure rows for a single PNG through pglStorage.
 
         add(fig) renders a row without retaining the figure.
         finish() explicitly saves the combined image.
         close() removes temporary files without saving unfinished output.
 
         None disables export. Export errors warn without failing analysis.
+
+        Example:
+            rows = session.exportFigRows("figures/runs.png")
+            rows.add(fig)
+            rows.finish()
         """
         from .pglStorage import pglStorage
 
@@ -3216,7 +3670,7 @@ class pglSession(pglActionable):
     
     # +++++++++++++++++++++++++ getBehaviorData +++++++++++++++++++++++++++++
     def getBehaviorData(self):
-        """Return or construct this session's comprehensive behavioral matrix.
+        """Behavior #2: Return or construct this session's comprehensive behavioral matrix.
 
         Called directly by users and internally by getBehaviorTable().
 
@@ -3238,7 +3692,7 @@ class pglSession(pglActionable):
         saveSession() explicitly persists attached matrices through
         pglDatabase; saveRawSession() omits them.
 
-        Usage:
+        Example:
             behavior = session.getBehaviorData()
         """
         from .pglBehavior import pglBehavior
@@ -3266,7 +3720,7 @@ class pglSession(pglActionable):
         return matrix
 
     def getBehaviorTable(self, taskName=None,**options):
-        """Return behavioral trials as an independent pandas DataFrame.
+        """Behavior #1: Return behavioral trials as an independent pandas DataFrame.
 
         Obtains the session-owned behavioral matrix internally. If absent,
         constructs and attaches it; otherwise reuses the existing matrix.
@@ -3442,7 +3896,7 @@ class pglSession(pglActionable):
     # Display an existing stimulus movie
     ################################################################
     def displayStimulus(self, runIndex=0, *, cacheDirectory=None):
-        """Open a registered stimulus movie in the OS default application.
+        """Information #4: Open a registered stimulus movie in the OS default application.
 
         runIndex is a zero-based behavioral run index.
         Saved movies are retrieved into the local cache when necessary.
@@ -3453,6 +3907,9 @@ class pglSession(pglActionable):
 
         Returns the local movie Path after a successful launch request.
         Does not generate movies or save a database checkpoint.
+
+        Example:
+            session.displayStimulus(0)
         """
         import os
         import subprocess
@@ -3664,7 +4121,7 @@ class pglSession(pglActionable):
     # Set scan/run matches using simple current collection indices
     ################################################################
     def setScanRunMatches(self, matches, *, verbose=True):
-        """Replace scan/run correspondence after validating every pair.
+        """Scan/run matching #1: Replace scan/run correspondence after validating every pair.
 
         matches:
             One (scanIndex, runIndex) tuple, or a list/tuple of pairs.
@@ -3679,6 +4136,9 @@ class pglSession(pglActionable):
 
         Changes working metadata only. Use saveSession() to preserve it with
         session contents. Does not establish volume correspondence or clock alignment.
+
+        Example:
+            session.setScanRunMatches([(4, 0), (5, 1)])   # (scanIndex, runIndex) pairs
         """
         import numpy as np
         from numbers import Integral
@@ -3745,12 +4205,15 @@ class pglSession(pglActionable):
     # Get current index pairs from the stored correspondence
     ################################################################
     def getScanRunMatches(self):
-        """Return a new list of current (scanIndex, runIndex) tuples.
+        """Scan/run matching #4: Return a new list of current (scanIndex, runIndex) tuples.
 
         Raises if correspondence is unset, invalid, missing an endpoint, or
         ambiguous. An explicitly configured empty correspondence returns [].
 
         Does not infer matches or modify stored correspondence.
+
+        Example:
+            matches = session.getScanRunMatches()
         """
         if self.scanRunCorrespondence is None:
             raise ValueError("Scan/run correspondence is not configured. Use setScanRunMatches().")
@@ -3761,7 +4224,11 @@ class pglSession(pglActionable):
     # Print resolved pairs and unmatched acquisition indices
     ################################################################
     def printScanRunMatches(self):
-        """Report correspondence without reading MRI headers or task data."""
+        """Scan/run matching #2: Report correspondence without reading MRI headers or task data.
+
+        Example:
+            session.printScanRunMatches()
+        """
         if self.scanRunCorrespondence is None:
             pglMessages.message("Scan/run correspondence is not configured.")
             return
@@ -3792,7 +4259,7 @@ class pglSession(pglActionable):
     # Save correspondence as a standalone portable JSON document
     ################################################################
     def saveScanRunMatches(self, filename, *, filesystem=None):
-        """Save validated correspondence without overwriting an existing file.
+        """Scan/run matching: Save validated correspondence without overwriting an existing file.
 
         filename supports a local path or an fsspec URL. An explicit filesystem
         may be supplied. Local ~ is expanded.
@@ -3806,6 +4273,9 @@ class pglSession(pglActionable):
 
         Failed writes may leave a partial destination. No automatic deletion
         or overwrite occurs. The supplied filesystem remains caller-owned.
+
+        Example:
+            session.saveScanRunMatches("scanRunMatches.json")
         """
         import json
         import os
@@ -3866,7 +4336,7 @@ class pglSession(pglActionable):
     # Load and resolve a standalone correspondence document
     ################################################################
     def loadScanRunMatches(self, filename, *, filesystem=None, verbose=True):
-        """Replace correspondence from JSON after complete validation.
+        """Scan/run matching: Replace correspondence from JSON after complete validation.
 
         Resolves UUIDs against the current scan/run collections, allowing
         reordering but rejecting absent or ambiguous matched identities.
@@ -3876,6 +4346,9 @@ class pglSession(pglActionable):
 
         Returns the resolved list of current index pairs.
         Read/validation failure leaves existing correspondence unchanged.
+
+        Example:
+            session.loadScanRunMatches("scanRunMatches.json")
         """
         import json
         import os
@@ -3981,7 +4454,7 @@ class pglSession(pglActionable):
         sourceSSLRootCert=None, destinationSSLRootCert=None,
         lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10,
     ):
-        """Export the selected saved checkpoint to a named database profile.
+        """Save #3: Export the selected saved checkpoint to a named database profile.
 
         Typical use:
             result = session.export(databaseName="labArchive")
@@ -4002,6 +4475,9 @@ class pglSession(pglActionable):
 
         Payloads and diagnostics are never automatically deleted.
         Advanced runtime options are optional; ordinary profile defaults apply.
+
+        Example:
+            session.export("lab")   # a database profile name from pglDatabase.settings()
         """
         from .pglDatabase import pglDatabase
 

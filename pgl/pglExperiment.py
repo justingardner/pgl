@@ -264,12 +264,16 @@ class pglExperimentBase(pglStateDataSettings):
 
     def print(self, verbose=True, discrepancyMs=100.0):
         '''
-        Print a summary of the experiment events.
+        Information #1: Print a summary of the experiment events.
         Warn and skip summaries whose required contents could not be loaded.
 
         Report possible missing volumes and interval timing discrepancies
         in red. Suspected manual ending triggers are reported separately.
         Detailed intervals are printed when verbose=True.
+
+        Example:
+            run = session.runs[0]
+            run.print(verbose=False)
         '''
         from .pglTimestamp import pglTimestamp
 
@@ -322,7 +326,15 @@ class pglExperimentBase(pglStateDataSettings):
                 printRed(f"Possible missing volumes = {diagnostics['nMissingVolumes']}")
                 if verbose:
                     for record in diagnostics["missingIntervals"]:
-                        printRed(f"  Trigger {record['firstTrigger']} → {record['secondTrigger']}: interval={record['interval']:.3f}s; possibly {record['nMissing']} missing volume(s)")
+                        repair = "can be filled" if record["repairable"] else f"cannot be filled: {record['repairReason']}"
+                        printRed(f"  Trigger {record['firstTrigger']} → {record['secondTrigger']}: interval={record['interval']:.3f}s; possibly {record['nMissing']} missing volume(s); {repair}")
+
+            # Point to the shared repair when it would change this run.
+            if diagnostics["missingIntervals"] or manualFinal is not None:
+                if diagnostics["unrepairableIntervals"]:
+                    pglMessages.print(f"{len(diagnostics['unrepairableIntervals'])} missing-volume gap(s) are too irregular to fill automatically (print with verbose=True for details).")
+                else:
+                    pglMessages.print("pglActionsFixes.fixVolumeTimes can fill the missing volumes and remove a suspected manual final trigger.")
 
             timingIntervals = diagnostics["timingIntervals"]
             if timingIntervals:
@@ -362,7 +374,10 @@ class pglExperimentBase(pglStateDataSettings):
     
     def experimentDuration(self,data=None):
         '''
-        Return the total time of the experiment in seconds.
+        Information: Return the total time of the experiment in seconds.
+
+        Example:
+            seconds = session.runs[0].experimentDuration()
         '''
         # work on passed in data or self data
         if data is None:
@@ -385,7 +400,7 @@ class pglExperimentBase(pglStateDataSettings):
             return data.endTime - data.startTime
 
     def getNearestVolumeTrigger(self, event=None, direction="nearest"):
-        """Return a zero-based volume-trigger index for an event.
+        """Volumes: Return a zero-based volume-trigger index for an event.
 
         direction:
             nearest: Closest timestamp; ties select the earlier trigger.
@@ -401,6 +416,10 @@ class pglExperimentBase(pglStateDataSettings):
         A behavioral trigger index is not automatically an MRI array index:
         missing/extra triggers and discarded MRI volumes require explicit
         correspondence.
+
+        Example:
+            run = session.runs[0]
+            index = run.getNearestVolumeTrigger(run.data.events[10], direction="before")
         """
         import math
         from bisect import bisect_left, bisect_right
@@ -444,7 +463,7 @@ class pglExperimentBase(pglStateDataSettings):
         return index - 1 if timestamp - times[index - 1] <= times[index] - timestamp else index
     
     def getMainTask(self, *, verbose=False):
-        """Return the explicitly marked or heuristically selected main task.
+        """Tasks #2: Return the explicitly marked or heuristically selected main task.
 
         Selection order:
             Exactly one task marked isMainTask: return it.
@@ -459,6 +478,9 @@ class pglExperimentBase(pglStateDataSettings):
 
         Accessing self.tasks may lazy-load saved task metadata/events.
         Does not load stimulus pixels or MRI payloads.
+
+        Example:
+            task = session.runs[0].getMainTask()
         """
         from numbers import Integral
 
@@ -540,7 +562,7 @@ class pglExperimentBase(pglStateDataSettings):
 
     # ================================================================
     def getTrialsInfo(self, parameterName=None, taskName=None, *, segmentNum=None, includeBlank=False, direction="nearest", groupAll=False):
-        """Group recorded trial information by stimulus, parameter, or pooled condition.
+        """Tasks: Group recorded trial information by stimulus, parameter, or pooled condition.
 
         parameterName=None groups by stimulus; otherwise groups by parameter.
         groupAll=True pools trials into one group and supports tasks without a
@@ -587,6 +609,10 @@ class pglExperimentBase(pglStateDataSettings):
 
         Selection failures warn and return None. Invalid arguments or
         inconsistent recorded data raise.
+
+        Example:
+            trials = session.runs[0].getTrialsInfo()
+            trials["nTrials"]
         """
         from copy import deepcopy
         from numbers import Integral, Real
@@ -7110,7 +7136,7 @@ class pglExperimentData(pglTraitSettings):
     ################################################################
     # Shared MRI volume-timing diagnostics
     ################################################################
-    def getVolumeTimingDiagnostics(self, discrepancyMs=100.0):
+    def getVolumeTimingDiagnostics(self, discrepancyMs=100.0, repairStdLimit=2.0):
         """Describe trigger intervals without modifying events.
 
         Missing volumes are inferred from the nearest positive integer
@@ -7130,6 +7156,16 @@ class pglExperimentData(pglTraitSettings):
 
         Normalization estimates average spacing within a gap; it does not
         recover individual missing-trigger timing or measure its jitter.
+
+        Repairability (shared by the run printout and fixVolumeTimes):
+            Regular intervals are those with no inferred missing volume,
+            excluding a suspected manual final gap. Filling a missing-volume
+            gap with evenly spaced triggers gives its adjustedInterval. The gap
+            is repairable when that interval is within repairStdLimit standard
+            deviations of the regular-interval mean (never stricter than 1 ms,
+            so near-zero jitter does not make every repair fail) and at least
+            3 regular intervals exist. Each missing record gets repairable,
+            repairDeviation (seconds), and repairTolerance (seconds).
         """
         import math
         import numpy as np
@@ -7157,7 +7193,15 @@ class pglExperimentData(pglTraitSettings):
             "missingIntervals": [],
             "timingIntervals": [],
             "suspectedManualFinal": None,
+            "repairStdLimit": repairStdLimit,
+            "regularMean": None,
+            "regularStd": None,
+            "nRegularIntervals": 0,
+            "unrepairableIntervals": [],
         }
+
+        if isinstance(repairStdLimit, bool) or not isinstance(repairStdLimit, (int, float)) or not math.isfinite(repairStdLimit) or repairStdLimit <= 0:
+            raise ValueError("repairStdLimit must be a finite positive number.")
 
         if len(volumeEvents) < 2: return result
 
@@ -7229,6 +7273,24 @@ class pglExperimentData(pglTraitSettings):
             result["std"] = float(np.std(adjustedIntervals))
             result["min"] = float(np.min(adjustedIntervals))
             result["max"] = float(np.max(adjustedIntervals))
+
+        # Judge each missing-volume gap against the regular intervals only.
+        manualIndex = result["suspectedManualFinal"]["firstTrigger"] - 1 if result["suspectedManualFinal"] else None
+        missingIndices = {record["firstTrigger"] - 1 for record in result["missingIntervals"]}
+        regular = [float(interval) for index, interval in enumerate(intervals) if index != manualIndex and index not in missingIndices]
+        result["nRegularIntervals"] = len(regular)
+        if regular:
+            result["regularMean"] = float(np.mean(regular))
+            result["regularStd"] = float(np.std(regular))
+
+        for record in result["missingIntervals"]:
+            if len(regular) < 3:
+                record.update(repairable=False, repairDeviation=None, repairTolerance=None, repairReason=f"only {len(regular)} regular interval(s); at least 3 are needed to judge the repair")
+            else:
+                tolerance = max(repairStdLimit * result["regularStd"], 0.001)
+                deviation = abs(record["adjustedInterval"] - result["regularMean"])
+                record.update(repairable=deviation <= tolerance, repairDeviation=deviation, repairTolerance=tolerance, repairReason=None if deviation <= tolerance else f"filled interval {record['adjustedInterval']:.4f}s differs from the regular mean {result['regularMean']:.4f}s by {deviation * 1000:.1f} ms (limit {tolerance * 1000:.1f} ms)")
+            if not record["repairable"]: result["unrepairableIntervals"].append(record)
 
         return result
 

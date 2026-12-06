@@ -216,6 +216,846 @@ class pglActions(pglActionCollection):
             return session
         
     ################################################################
+    # Publish editable notebooks and browse their saved outputs
+    ################################################################
+    class saveNotebook(pglAction):
+        """Archive the calling notebook and publish a session checkpoint.
+
+        Save the .ipynb in the editor before running this action. By default,
+        the action uses the kernel's notebook path and its `session` variable.
+        checkpointName names the database checkpoint published afterwards.
+        Set saveSession=False to keep the product in the working session.
+
+        A notebook byte-for-byte identical to one already saved is not archived
+        again. Otherwise a dialog confirms the save and lets the user edit the
+        notebook's name; confirm=False saves without it. Every save is kept.
+        Notebooks may share a name: displayNotebook(name) opens the newest, and
+        the others open by their number from printNotebooks(). The name
+        actually used is recorded in history.
+        """
+
+        notebookFile = Unicode("", isPath=True, pathType="file", help="Path to a saved .ipynb file. Defaults to the calling notebook.")
+        outputName = Unicode("", help="Product title. Defaults to the notebook's filename stem.")
+        confirm = Bool(True, help="Show a dialog to confirm the save and edit the notebook's name. False saves under outputName without asking.")
+        checkpointName = Unicode("", help="Name of the database checkpoint published after archiving. Blank publishes it without a name.")
+        saveSession = Bool(True, help="Publish a database checkpoint after recording the notebook product in session history.")
+        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local cache for prepared notebook files. None uses ~/.cache/pgl.")
+
+        _kind = "notebook"
+        _mediaExtensions = {
+            "application/json": "json", "application/pdf": "pdf",
+            "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif",
+            "image/webp": "webp", "image/svg+xml": "svg",
+        }
+
+        # ================================================================
+        def run(self, session=None):
+            """Resolve notebook defaults and save after action history is complete."""
+            import os
+
+            try:
+                from IPython import get_ipython
+            except ImportError:
+                shell = None
+            else:
+                shell = get_ipython()
+            namespace = shell.user_ns if shell is not None else {}
+
+            if session is None: session = namespace.get("session")
+            if not isinstance(session, pglSession):
+                pglMessages.warning("Load a PGL session into the notebook variable `session`, or pass session=yourSession.")
+                return None
+
+            configuredPath = self.notebookFile
+            notebookPath = configuredPath or namespace.get("__vsc_ipynb_file__") or os.environ.get("JPY_SESSION_NAME")
+            if not notebookPath:
+                pglMessages.warning("Could not identify the calling notebook. Save it in your editor and pass the .ipynb path as notebookFile.")
+                return None
+            try:
+                source = Path(notebookPath).expanduser().resolve()
+                if source.suffix.lower() != ".ipynb" or not source.is_file():
+                    raise ValueError("Save the notebook in your editor and use a .ipynb path accessible to this kernel.")
+            except (OSError, RuntimeError, TypeError, ValueError) as error:
+                pglMessages.warning(f"Could not open notebook {notebookPath!r}. {error} You can pass the path as notebookFile.")
+                return None
+
+            name = self._resolveSaveName(session, source)
+            if name is None: return None
+
+            # Record the resolved path and name in history while keeping
+            # automatic discovery and defaults for later runs of this action
+            # instance.
+            configuredName = self.outputName
+            self.notebookFile, self.outputName = str(source), name
+            try:
+                result = super().run(session=session)
+            finally:
+                self.notebookFile, self.outputName = configuredPath, configuredName
+
+            if result is None: return result
+            if not self.saveSession:
+                if self.checkpointName.strip():
+                    pglMessages.warning(f"checkpointName {self.checkpointName!r} was not used because saveSession=False. Publish later with session.saveSession({self.checkpointName.strip()!r}).", level=1)
+                return result
+            try:
+                if result.saveSession(self.checkpointName.strip() or None) is not None: return result
+            except Exception as error:
+                pglMessages.warning(f"The notebook was archived in the working session. Database publication did not finish cleanly ({type(error).__name__}: {error}). Check the database before retrying with session.saveSession().")
+            else:
+                pglMessages.warning("The notebook was archived in the working session. See the database message above for the publication outcome and recovery steps.")
+            return result
+
+        # ================================================================
+        def _resolveSaveName(self, session, source):
+            """Check the notebook against saved ones and return the name to use.
+
+            Returns None, after a message, when the notebook is identical to a
+            saved one or the user cancels. Otherwise confirms the save in a
+            dialog where the name can be edited, or with confirm=False reports
+            what is being saved, and returns the name.
+            """
+            import hashlib
+            from datetime import datetime
+            from time import time
+
+            try:
+                digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                secondsSinceSave = time() - source.stat().st_mtime
+            except OSError as error:
+                pglMessages.warning(f"Could not read notebook {str(source)!r}. {error}")
+                return None
+
+            saved = session._savedNotebooks()
+
+            def savedAgo(item):
+                """Describe how long ago a saved notebook was archived."""
+                try:
+                    return f"{self._describeAge((datetime.now().astimezone() - datetime.fromisoformat(item['savedAt'])).total_seconds())} ago"
+                except (TypeError, ValueError):
+                    return "at an unrecorded time"
+
+            # A byte-identical file has nothing new to archive. Notebooks saved
+            # before sourceSha256 was recorded never match.
+            for number in reversed(range(len(saved))):
+                if saved[number]["metadata"].get("sourceSha256") == digest:
+                    pglMessages.message(
+                        f"{source.name} (last saved in your editor {self._describeAge(secondsSinceSave)} ago) is identical to saved notebook {number}, "
+                        f"{saved[number]['name']!r}, archived {savedAgo(saved[number])}. Nothing new was archived or published. "
+                        f"View it with session.displayNotebook({number}). To include newer edits or outputs, save the notebook in your editor and rerun."
+                    )
+                    return None
+
+            stale = f"{source.name} was last saved in your editor {self._describeAge(secondsSinceSave)} ago, so unsaved edits or outputs will not be included." if secondsSinceSave > 5 * 60 else None
+            name = self.outputName.strip() or source.stem
+            existing = next((number for number in reversed(range(len(saved))) if saved[number]["name"] == name), None)
+
+            if not self.confirm:
+                if stale: pglMessages.warning(stale + " To include them, save the notebook in your editor and rerun.", level=1)
+                if existing is not None: pglMessages.message(f"A notebook named {name!r} was already saved {savedAgo(saved[existing])} (notebook {existing}). Both are kept; open others with that name by their number from session.printNotebooks().")
+                return name
+
+            # Notebook names may repeat (each save adds a version), but must not
+            # take the name of another kind of product.
+            otherNames = {record.get("name") for entry in session.actionHistory for record in entry.actionProducts if record.get("recordStatus") == "committed" and record.get("kind") != self._kind}
+
+            def checkName(text):
+                """A notebook name must be a valid filename not used by another kind of product."""
+                return pglDialogs.validateFilename(text) or (f"{text!r} is already the name of a non-notebook product in this session. Choose another name." if text in otherNames else None)
+
+            lines = [f"Save {source.name} to this session's history?"]
+            if stale: lines.append(stale)
+            if existing is not None:
+                lines.append(f"A notebook named {name!r} was already saved {savedAgo(saved[existing])} (notebook {existing}). Both are kept. session.displayNotebook({name!r}) opens the newest; open others with that name by their number from session.printNotebooks().")
+            if self.saveSession: lines.append("A database checkpoint is published afterwards" + (f" as {self.checkpointName.strip()!r}." if self.checkpointName.strip() else "."))
+
+            answer = pglDialogs.confirm(
+                "\n\n".join(lines),
+                title="Save notebook",
+                confirmButtonText=None,
+                additionalButtons=[pglDialogs.textButton("Save as:", name, validator=checkName)],
+            )
+            if isinstance(answer, tuple): return answer[1]
+            pglMessages.message("Notebook save cancelled; nothing was archived. Pass confirm=False to save without the dialog.")
+            return None
+
+        # ================================================================
+        @staticmethod
+        def _describeAge(seconds):
+            """Describe a duration in its largest unit plus the next one when nonzero, e.g. "2 hours 5 minutes"."""
+            seconds = max(0, int(seconds))
+            units = (("day", 86400), ("hour", 3600), ("minute", 60), ("second", 1))
+            for index, (unit, size) in enumerate(units):
+                if seconds >= size or unit == "second": break
+
+            def plural(count, unit): return f"{count} {unit}" + ("" if count == 1 else "s")
+
+            count, remainder = divmod(seconds, size)
+            text = plural(count, unit)
+            if index + 1 < len(units) and remainder // units[index + 1][1]:
+                text += " " + plural(remainder // units[index + 1][1], units[index + 1][0])
+            return text
+
+        # ================================================================
+        def _run(self, session):
+            import base64
+            import hashlib
+            import json
+            import re
+            import shutil
+            from tempfile import mkdtemp
+
+            from .pglPipeline import pglActionStatus
+
+            workspace = None
+            added = []
+            published = False
+            try:
+                try:
+                    import nbformat
+                except ImportError as error:
+                    raise RuntimeError("Install nbformat and nbconvert in the notebook kernel's PGL environment.") from error
+                source = Path(self.notebookFile)
+                name = self.outputName.strip() or source.stem
+                if any(char in name for char in ("\x00", "\n", "\r")):
+                    raise ValueError("Use a one-line outputName for the notebook.")
+
+                # Hash the exact bytes archived so an identical later save can
+                # be recognized without rebuilding the archive.
+                sourceBytes = source.read_bytes()
+                try:
+                    notebook = nbformat.reads(sourceBytes.decode("utf-8"), as_version=4)
+                    nbformat.validate(notebook)
+                except (UnicodeDecodeError, nbformat.reader.NotJSONError, nbformat.validator.NotebookValidationError) as error:
+                    raise ValueError(f"The saved notebook is invalid. Save it again in Jupyter or VS Code. {error}") from error
+                previous = None
+                if any(
+                    record.get("name") == name and record.get("recordStatus") == "committed"
+                    for entry in session.actionHistory if entry.actionStatus == pglActionStatus.SUCCESS
+                    for record in entry.actionProducts
+                ):
+                    previous = session.getProduct(name)
+                    if previous is None or previous.kind != self._kind:
+                        raise ValueError(f"Choose an outputName reserved for this notebook. {name!r} is already in use.")
+
+                cache = Path(self.cacheDirectory).expanduser().resolve() if self.cacheDirectory else Path.home() / ".cache" / "pgl"
+                cache.mkdir(parents=True, exist_ok=True)
+                workspace = Path(mkdtemp(prefix="notebook-", dir=cache))
+                pending, figures = {}, set()
+
+                def store(content, mediaType="application/json"):
+                    """Stage new content once and keep already registered attachments."""
+                    digest = hashlib.sha256(content).hexdigest()
+                    attachmentName = self._attachmentName(mediaType, digest)
+                    reference = {"attachmentName": attachmentName, "sha256": digest, "size_bytes": len(content), "mediaType": mediaType}
+                    existing = session.derivedFiles.get(attachmentName)
+                    if existing is not None:
+                        if any(existing[key] != reference[key] for key in ("sha256", "size_bytes", "mediaType")):
+                            raise ValueError(f"Conflicting notebook attachment: {attachmentName}")
+                    elif attachmentName not in pending:
+                        path = workspace / attachmentName
+                        path.write_bytes(content)
+                        pending[attachmentName] = (path, mediaType)
+                    return reference
+
+                def storeJSON(value):
+                    """Encode notebook structure independently of its binary media."""
+                    return store(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+
+                sections, cells = [], []
+                title = "Introduction"
+                starts = self._outline(notebook.cells)["starts"]
+                for index, cell in enumerate(notebook.cells):
+                    heading = starts.get(index)
+                    if heading:
+                        if cells: sections.append({"title": title, "cells": storeJSON(cells)})
+                        title = heading[0] or "Section"
+                        cells = []
+                    for bundle in self._mediaBundles(cell):
+                        for mediaType, value in list(bundle.items()):
+                            if mediaType not in self._mediaExtensions or mediaType == "application/json": continue
+                            if isinstance(value, list): value = "".join(value)
+                            if mediaType == "image/svg+xml":
+                                content = value.encode("utf-8")
+                            else:
+                                content = base64.b64decode("".join(value.split()), validate=True)
+                            reference = store(content, mediaType)
+                            bundle[mediaType] = {"notebookAsset": reference}
+                            if mediaType.startswith("image/"): figures.add(reference["attachmentName"])
+                    cells.append(cell)
+                if cells or not sections: sections.append({"title": title, "cells": storeJSON(cells)})
+
+                header = storeJSON({key: value for key, value in notebook.items() if key != "cells"})
+                manifest = storeJSON({"schemaVersion": 1, "filename": source.name, "header": header, "sections": sections})
+
+                # The environment summary goes in metadata; the full conda
+                # package list is stored once per distinct environment.
+                environment, condaList = self._environment()
+                files = {"manifest": manifest["attachmentName"]}
+                if condaList is not None:
+                    condaReference = storeJSON(condaList)
+                    environment["conda"]["packagesSha256"] = condaReference["sha256"]
+                    files["condaPackages"] = condaReference["attachmentName"]
+
+                for attachmentName, (path, mediaType) in pending.items():
+                    session.addDerivedFile(attachmentName, path, mediaType=mediaType)
+                    added.append(attachmentName)
+
+                self.registerProduct(
+                    name, self._kind, session=session, files=files,
+                    supersedesProductID=previous.productID if previous is not None else None,
+                    metadata={"filename": source.name, "sourceSha256": hashlib.sha256(sourceBytes).hexdigest(), "savedBy": self._savedBy(), "environment": environment, "nSections": len(sections), "nFigures": len(figures), "nCells": len(notebook.cells)},
+                )
+                published = True
+                pglMessages.message(f"Archived {name!r} with {len(sections)} sections and {len(figures)} distinct figures.")
+                return session
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+                self.setError(errorString=f"Could not archive the notebook. {error}")
+                return None
+            finally:
+                if not published:
+                    if added:
+                        session.derivedFiles = {name: record for name, record in session.derivedFiles.items() if name not in added}
+                    if workspace is not None: shutil.rmtree(workspace, ignore_errors=True)
+                elif workspace is not None and not added:
+                    workspace.rmdir()
+
+        # ================================================================
+        @classmethod
+        def _attachmentName(cls, mediaType, digest):
+            """Give identical notebook payloads a stable attachment identity."""
+            return f"notebook-{digest}.{cls._mediaExtensions[mediaType]}"
+
+        # ================================================================
+        @staticmethod
+        def _savedBy():
+            """Name the person saving: the PGL database username, as checkpoints record it.
+
+            Falls back to the operating-system login when settings are unavailable.
+            """
+            import getpass
+
+            from .pglDatabase import pglDatabase
+
+            try:
+                settings = pglDatabase.getSettings()
+                username = settings.username if settings is not None else ""
+            except Exception:
+                username = ""
+            return username.strip() if isinstance(username, str) and username.strip() else getpass.getuser()
+
+        # ================================================================
+        @staticmethod
+        def _environment():
+            """Return (summary, condaPackages) describing where the notebook was saved.
+
+            The summary records the PGL checkout (commit, branch, changed files
+            and a hash of their contents) and the conda environment (name,
+            path, package count). condaPackages is the sorted name-version-build
+            list read from the environment's conda-meta folder (milliseconds,
+            unlike running conda), or None outside conda. OS, Python, and
+            Python packages are already in the action's history environment.
+            """
+            import sys
+
+            from .pglInfo import pglInfo
+
+            try:
+                repo = pglInfo.getRepoState()
+                changed = repo["changedFiles"]
+                summary = {"pgl": {"version": repo["version"], "commit": repo["commit"], "branch": repo["branch"], "nChangedFiles": len(changed), "changedFiles": changed[:100], "localChangesSha256": repo["localChangesSha256"]}}
+            except Exception as error:
+                summary = {"pgl": {"error": f"{type(error).__name__}: {error}"}}
+
+            meta = Path(sys.prefix) / "conda-meta"
+            if not meta.is_dir(): return summary, None
+            packages = sorted(entry.name[:-5] for entry in meta.glob("*.json"))
+            # The base environment's folder is the conda install itself (it holds envs/).
+            name = "base" if (Path(sys.prefix) / "envs").is_dir() else Path(sys.prefix).name
+            summary["conda"] = {"name": name, "prefix": sys.prefix, "nPackages": len(packages)}
+            return summary, packages
+
+        # ================================================================
+        @staticmethod
+        def _markdownLines(cell):
+            """Return a markdown cell's source lines, or None for other cells."""
+            if cell.get("cell_type") != "markdown": return None
+            source = cell.get("source", "")
+            return ("".join(source) if isinstance(source, list) else source).strip("\r\n").splitlines()
+
+        # ================================================================
+        @staticmethod
+        def _headingLevels(lines):
+            """Levels of the "#" headings in markdown lines, skipping fenced code blocks."""
+            import re
+
+            levels, fence = [], None
+            for line in lines:
+                marker = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
+                if marker:
+                    if fence is None: fence = marker[1][0]
+                    elif marker[1][0] == fence: fence = None
+                    continue
+                heading = re.match(r"^[ \t]{0,3}(#{1,6})[ \t]+\S", line) if fence is None else None
+                if heading: levels.append(len(heading[1]))
+            return levels
+
+        # ================================================================
+        @classmethod
+        def _outline(cls, cells):
+            """Work out a notebook's title, sections, and subsection levels.
+
+            Section rules, applied to the whole notebook:
+              * Title: a "# Title" first line in the first markdown cell, when
+                it is the notebook's only level-1 heading.
+              * Sections: markdown cells that open with a horizontal rule and
+                then a short one-line title (the ---/title/--- style). Without
+                any of those, cells whose first line is a heading at the
+                largest heading level used (fewest #s).
+              * Subsections: the smaller headings, anywhere in markdown cells;
+                the largest of them is depth 1, the next depth 2, and so on.
+
+            Returns {"title", "titleCell", "titleRest", "starts", "depths"}:
+            starts maps a cell index to (sectionTitle, remainingMarkdown), and
+            depths maps a heading level to its subsection depth. Used when
+            archiving and when viewing, so section counts and the viewer agree.
+            """
+            import re
+
+            ruleLine = re.compile(r"\s*(-{3,}|\*{3,}|_{3,})\s*")
+            headingLine = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t#]*$")
+            lines = [cls._markdownLines(cell) for cell in cells]
+            levels = [cls._headingLevels(cellLines) if cellLines else [] for cellLines in lines]
+
+            # A lone level-1 heading opening the first markdown cell titles the page.
+            title = titleCell = titleRest = None
+            first = next((index for index, cellLines in enumerate(lines) if cellLines), None)
+            if first is not None and sum(cellLevels.count(1) for cellLevels in levels) == 1:
+                heading = headingLine.match(lines[first][0])
+                if heading and len(heading[1]) == 1:
+                    title, titleCell, titleRest = heading[2].strip(), first, "\n".join(lines[first][1:])
+                    levels[first] = levels[first][1:]
+
+            def ruleSection(cellLines):
+                """(title, rest) for the ---/title/--- style; the title is one short line."""
+                nonblank = [position for position, line in enumerate(cellLines) if line.strip()]
+                if len(nonblank) < 2 or not ruleLine.fullmatch(cellLines[nonblank[0]]): return None
+                titleLine = cellLines[nonblank[1]].strip()
+                if ruleLine.fullmatch(titleLine) or re.match(r"[#>*\-|`<]", titleLine): return None
+                if len(titleLine) > 80 or titleLine.endswith("."): return None
+                body = cellLines[nonblank[1] + 1:]
+                while body and not body[-1].strip(): body.pop()
+                if body and ruleLine.fullmatch(body[-1]): body.pop()
+                return titleLine, "\n".join(body)
+
+            starts = {index: section for index, cellLines in enumerate(lines) if cellLines and index != titleCell and (section := ruleSection(cellLines))}
+            used = sorted({level for cellLevels in levels for level in cellLevels})
+            if not starts and used:
+                top, used = used[0], used[1:]
+                for index, cellLines in enumerate(lines):
+                    heading = headingLine.match(cellLines[0]) if cellLines and index != titleCell else None
+                    if heading and len(heading[1]) == top: starts[index] = (heading[2].strip(), "\n".join(cellLines[1:]))
+            return {"title": title, "titleCell": titleCell, "titleRest": titleRest, "starts": starts, "depths": {level: depth for depth, level in enumerate(used, 1)}}
+
+        # ================================================================
+        @staticmethod
+        def _mediaBundles(cell):
+            """Yield the standard Jupyter output and Markdown attachment bundles."""
+            for output in cell.get("outputs", []):
+                if "data" in output: yield output["data"]
+            yield from cell.get("attachments", {}).values()
+
+        # ================================================================
+        @classmethod
+        def _readAttachment(cls, session, reference, cacheDirectory):
+            """Read an exact notebook attachment through the session's file API."""
+            import re
+
+            digest = reference["sha256"]
+            mediaType = reference["mediaType"]
+            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None or mediaType not in cls._mediaExtensions:
+                raise ValueError("Invalid notebook attachment identity.")
+            name = cls._attachmentName(mediaType, digest)
+            record = session.derivedFiles.get(name)
+            if reference["attachmentName"] != name or record is None or any(
+                record[key] != reference[key] for key in ("sha256", "size_bytes", "mediaType")
+            ):
+                raise ValueError(f"Notebook attachment disagrees with the session record: {name}")
+            path = session.getDerivedFile(name, cacheDirectory=cacheDirectory)
+            if path is None: raise ValueError(f"Notebook attachment is unavailable: {name}")
+            return path
+
+        # ================================================================
+        @staticmethod
+        def _readManifest(product, cacheDirectory):
+            """Read just the section index and notebook references."""
+            import json
+
+            path = product.getFile("manifest", cacheDirectory=cacheDirectory)
+            if path is None: raise ValueError("The notebook manifest is unavailable.")
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            if manifest.get("schemaVersion") != 1 or not isinstance(manifest.get("sections"), list) or not manifest["sections"]:
+                raise ValueError("Unsupported notebook archive format.")
+            return manifest
+
+        # ================================================================
+        @classmethod
+        def _restoreMedia(cls, session, bundle, cacheDirectory):
+            """Restore native Jupyter MIME data for the editor or Markdown rendering."""
+            import base64
+
+            for mediaType, value in bundle.items():
+                if isinstance(value, dict) and "notebookAsset" in value and mediaType in cls._mediaExtensions and mediaType != "application/json":
+                    reference = value["notebookAsset"]
+                    if reference["mediaType"] != mediaType: raise ValueError("Notebook attachment MIME type mismatch.")
+                    path = cls._readAttachment(session, reference, cacheDirectory)
+                    if mediaType == "image/svg+xml":
+                        bundle[mediaType] = path.read_text(encoding="utf-8")
+                    else:
+                        bundle[mediaType] = base64.b64encode(path.read_bytes()).decode("ascii")
+
+        # ================================================================
+        @classmethod
+        def _exportNotebook(cls, session, product, destination, cacheDirectory):
+            """Rebuild a standard, complete notebook without executing its cells."""
+            import json
+            import os
+            from tempfile import NamedTemporaryFile
+
+            try:
+                import nbformat
+            except ImportError as error:
+                raise RuntimeError("Install nbformat in this PGL environment to export notebooks.") from error
+
+            manifest = cls._readManifest(product, cacheDirectory)
+            destination = Path(destination).expanduser()
+            if destination.suffix.lower() != ".ipynb":
+                raise ValueError("Specify a destination filename ending in .ipynb.")
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError(f"Notebook already exists: {destination}. Choose a new filename.")
+            header = cls._readAttachment(session, manifest["header"], cacheDirectory)
+            document = json.loads(header.read_text(encoding="utf-8"))
+            document["cells"] = []
+            for section in manifest["sections"]:
+                path = cls._readAttachment(session, section["cells"], cacheDirectory)
+                cells = json.loads(path.read_text(encoding="utf-8"))
+                for cell in cells:
+                    for bundle in cls._mediaBundles(cell):
+                        cls._restoreMedia(session, bundle, cacheDirectory)
+                document["cells"].extend(cells)
+            notebook = nbformat.from_dict(document)
+            nbformat.validate(notebook)
+
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(prefix=".pgl-notebook-", dir=destination.parent, mode="w", encoding="utf-8", delete=False) as stream:
+                temporary = Path(stream.name)
+                try:
+                    nbformat.write(notebook, stream)
+                    stream.close()
+                    os.link(temporary, destination)
+                finally:
+                    temporary.unlink()
+            return destination.resolve()
+
+        # ================================================================
+        @classmethod
+        def displayProduct(cls, product, *, openBrowser=True, cacheDirectory=None):
+            """Open a read-only browser viewer for this notebook product."""
+            return product._displayNotebook(openBrowser=openBrowser, cacheDirectory=cacheDirectory)
+
+        # ================================================================
+        @classmethod
+        def _openViewer(cls, session, product, *, openBrowser=True, cacheDirectory=None):
+            """Serve only the requested section and its assets on loopback."""
+            import json
+            import secrets
+            import shutil
+            import webbrowser
+            from datetime import datetime
+            from functools import lru_cache
+            from html import escape
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            from threading import Thread
+            from urllib.parse import urlsplit
+
+            try:
+                import nbformat
+                from nbconvert import HTMLExporter
+            except ImportError as error:
+                raise RuntimeError("Install nbformat and nbconvert in this PGL environment to view notebooks.") from error
+
+            import re
+
+            import bleach
+            from pygments.formatters import HtmlFormatter
+
+            manifest = cls._readManifest(product, cacheDirectory)
+            sections = manifest["sections"]
+            title = escape(product.name)
+            prefix = "/" + secrets.token_urlsafe(24)
+            imageTypes = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml")
+
+            # nbconvert's own sanitizer escapes ordinary markdown tags such as
+            # <p>, <hr>, headings, and <img>, so they would show as raw text.
+            # Render without it and clean the HTML with this allow-list instead.
+            # The page also runs under a script-free Content-Security-Policy.
+            allowedTags = {
+                "a", "abbr", "b", "blockquote", "br", "caption", "code", "col", "colgroup", "dd", "del", "details", "div", "dl", "dt", "em",
+                "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "kbd", "li", "ol", "p", "pre", "s", "samp", "small", "span", "strong",
+                "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u", "ul",
+            }
+
+            # ++++++++++++++++++++++ allowAttribute ++++++++++++++++++++++++
+            def allowAttribute(tag, name, value):
+                """Keep layout attributes, safe links, and this viewer's images."""
+                if name in ("class", "id", "title"): return True
+                if tag == "a" and name == "href": return not value.strip().lower().startswith(("javascript:", "vbscript:", "data:"))
+                if tag == "img" and name == "src": return value.startswith(f"{prefix}/asset/") or value.startswith("data:image/")
+                if tag == "img" and name in ("alt", "loading", "width", "height"): return True
+                return tag in ("td", "th") and name in ("colspan", "rowspan", "align")
+
+            cleaner = bleach.Cleaner(tags=allowedTags, attributes=allowAttribute, protocols=["http", "https", "mailto", "data"], strip=True, strip_comments=True)
+            exporter = HTMLExporter(template_name="basic", sanitize_html=False, exclude_input_prompt=True, exclude_output_prompt=True)
+
+            # ++++++++++++++++++++++++ loadSection +++++++++++++++++++++++++
+            @lru_cache(maxsize=None)
+            def loadSection(index):
+                """Read one archived section; point its figures at viewer asset URLs."""
+                path = cls._readAttachment(session, sections[index]["cells"], cacheDirectory)
+                cells = json.loads(path.read_text(encoding="utf-8"))
+                assets = {}
+                for cell in cells:
+                    for bundle in cell.get("attachments", {}).values():
+                        cls._restoreMedia(session, bundle, cacheDirectory)
+                    for output in cell.get("outputs", []):
+                        if "data" not in output: continue
+                        data = output["data"]
+                        reference = next((
+                            data[mime]["notebookAsset"] for mime in imageTypes
+                            if isinstance(data.get(mime), dict) and "notebookAsset" in data[mime]
+                        ), None)
+                        if reference is not None:
+                            key = cls._attachmentName(reference["mediaType"], reference["sha256"])
+                            assets[key] = reference
+                            src = escape(f"{prefix}/asset/{index}/{key}", quote=True)
+                            output["data"] = {"text/html": f'<img src="{src}" alt="Notebook figure" loading="lazy">'}
+                        else:
+                            output["data"] = {mime: data[mime] for mime in ("text/html", "text/markdown", "text/plain") if mime in data}
+                            if not output["data"]: output["data"] = {"text/plain": "This output is available in the editable notebook."}
+                return cells, assets
+
+            # ++++++++++++++++++++++++ renderCells +++++++++++++++++++++++++
+            def renderCells(cells):
+                """Render cells to cleaned HTML without computing anything."""
+                if not cells: return ""
+                notebook = nbformat.v4.new_notebook(cells=nbformat.from_dict(cells))
+                body, _ = exporter.from_notebook_node(notebook)
+                return cleaner.clean(body)
+
+            # +++++++++++++++++++++++++ renderPage +++++++++++++++++++++++++
+            @lru_cache(maxsize=1)
+            def renderPage():
+                """Render the whole notebook with a section sidebar and foldable sections."""
+                cells = [cell for index in range(len(sections)) for cell in loadSection(index)[0]]
+                outline = cls._outline(cells)
+
+                # Group cells into top-level sections; the title cell's heading
+                # becomes the page title and the rest of it stays as text.
+                # A section is kept even when its heading is all it has; only
+                # an empty Introduction is dropped.
+                groups = [{"title": "Introduction", "cells": []}]
+                for index, cell in enumerate(cells):
+                    if index == outline["titleCell"]:
+                        if outline["titleRest"].strip(): groups[-1]["cells"].append(nbformat.v4.new_markdown_cell(outline["titleRest"]))
+                        continue
+                    start = outline["starts"].get(index)
+                    if start is None:
+                        groups[-1]["cells"].append(cell)
+                        continue
+                    sectionTitle, remaining = start
+                    groups.append({"title": sectionTitle, "cells": [nbformat.v4.new_markdown_cell(remaining)] if remaining.strip() else []})
+                if not groups[0]["cells"] and len(groups) > 1: groups.pop(0)
+
+                headingTag = re.compile(r"<h([1-6])[^>]*>(.*?)</h\1>", re.S)
+
+                def anchorHeadings(html, number, subsections):
+                    """Give markdown headings stable anchors and collect them as subsections."""
+                    def replace(match):
+                        level = int(match[1])
+                        inner = re.sub(r'<a class="anchor-link"[^>]*>.*?</a>', "", match[2], flags=re.S)
+                        anchor = f"section-{number}-{len(subsections)}"
+                        subsections.append((outline["depths"].get(level, 1), anchor, re.sub(r"<[^>]+>", "", inner).strip()))
+                        return f'<h{level} id="{anchor}">{inner}</h{level}>'
+                    return headingTag.sub(replace, html)
+
+                contents, entries = [], []
+                for number, group in enumerate(groups):
+                    anchor = f"section-{number}"
+                    groupTitle = escape(group["title"])
+                    # Cells render one at a time so only markdown headings,
+                    # never headings inside code outputs, become subsections.
+                    subsections, parts = [], []
+                    for cell in group["cells"]:
+                        html = renderCells([cell])
+                        parts.append(anchorHeadings(html, number, subsections) if cell.get("cell_type") == "markdown" else html)
+                    entries += [(0, anchor, groupTitle)] + subsections
+                    contents.append(f'<section id="{anchor}"><details open><summary><h2>{groupTitle}</h2></summary>{"".join(parts)}</details></section>')
+                pageTitle = escape(outline["title"]) if outline["title"] else title
+
+                # Where it was saved: folded at the bottom of the sidebar.
+                saved = next((item for item in session._savedNotebooks() if item["productID"] == product.productID), None)
+                environmentPanel = ""
+                if saved is not None:
+                    by = saved["metadata"].get("savedBy")
+                    try: when = datetime.fromisoformat(saved["savedAt"]).strftime("%b %d, %Y %H:%M")
+                    except (TypeError, ValueError): when = saved["savedAt"] or "an unrecorded time"
+                    lines = [f"Saved {when}" + (f" by {by}" if isinstance(by, str) and by else "")] + session._notebookEnvironmentLines(saved)
+                    changed = ((saved["metadata"].get("environment") or {}).get("pgl") or {}).get("changedFiles") or []
+                    changedList = f'<details><summary>Changed PGL files ({len(changed)})</summary><ul>{"".join(f"<li>{escape(str(name))}</li>" for name in changed)}</ul></details>' if changed else ""
+                    environmentPanel = f'<details class="environment"><summary>Environment</summary><ul>{"".join(f"<li>{escape(line)}</li>" for line in lines)}</ul>{changedList}</details>'
+
+                # Nest sidebar entries by depth. An entry with children folds,
+                # starting closed; its link still jumps to the heading.
+                root = {"children": []}
+                stack = [(-1, root)]
+                for depth, target, label in entries:
+                    node = {"target": target, "label": label, "children": []}
+                    while stack[-1][0] >= depth: stack.pop()
+                    stack[-1][1]["children"].append(node)
+                    stack.append((depth, node))
+
+                def sidebar(nodes):
+                    items = []
+                    for node in nodes:
+                        link = f'<a href="#{node["target"]}">{node["label"]}</a>'
+                        if node["children"]: items.append(f'<li><details><summary>{link}</summary>{sidebar(node["children"])}</details></li>')
+                        else: items.append(f'<li class="leaf">{link}</li>')
+                    return f'<ol>{"".join(items)}</ol>'
+
+                highlight = HtmlFormatter(style="default").get_style_defs(".highlight")
+                page = f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{pageTitle}</title><style>
+:root {{--text:#1d2630; --muted:#5b6876; --accent:#245278; --line:#d5dce3; --code:#f4f6f8; --panel:#fafbfc}}
+* {{box-sizing:border-box}}
+body {{margin:0; font:16px/1.6 -apple-system,BlinkMacSystemFont,"Helvetica Neue",system-ui,sans-serif; color:var(--text); background:#fff}}
+.layout {{display:grid; grid-template-columns:16rem minmax(0,1fr); min-height:100vh}}
+.toc {{position:sticky; top:0; align-self:start; height:100vh; overflow:auto; padding:1.5rem 1rem; background:var(--panel); border-right:1px solid var(--line)}}
+.toc h1 {{font-size:1.05rem; margin:0 0 1rem; line-height:1.3}}
+.toc ol {{list-style:none; margin:0; padding:0}}
+.toc li a {{display:block; padding:.35rem .6rem; border-radius:6px; color:var(--text); text-decoration:none; font-size:.93rem}}
+.toc li a:hover {{background:#e8eef4; color:var(--accent)}}
+.toc summary {{display:flex; align-items:baseline; list-style:none}}
+.toc summary::before {{content:"\\25B8"; flex:none; width:1.2rem; padding:.3rem 0; text-align:center; color:var(--muted); font-size:.95rem; cursor:pointer}}
+.toc details[open] > summary::before {{content:"\\25BE"}}
+.toc summary a {{flex:1}}
+.toc li.leaf {{padding-left:1.2rem}}
+.toc ol ol {{margin:0 0 .2rem .7rem}}
+.toc ol ol a {{padding:.2rem .6rem; font-size:.86rem; color:var(--muted)}}
+.toc .environment {{margin-top:1.5rem; padding-top:.8rem; border-top:1px solid var(--line); font-size:.82rem; color:var(--muted)}}
+.toc .environment summary {{padding:.2rem 0; font-weight:600; cursor:pointer}}
+.toc .environment ul {{margin:.3rem 0 .5rem 1.2rem; padding-left:.8rem; line-height:1.45}}
+.toc .environment li {{margin:.2rem 0; overflow-wrap:anywhere}}
+.toc .environment details details {{margin-left:1.2rem}}
+main h1, main h2, main h3, main h4, main h5, main h6 {{scroll-margin-top:1rem}}
+main {{padding:2rem 2.5rem 6rem; max-width:62rem}}
+section {{scroll-margin-top:1rem; border-bottom:1px solid var(--line); padding:.5rem 0 1rem}}
+summary {{cursor:pointer; list-style:none}} summary::-webkit-details-marker {{display:none}}
+summary h2 {{display:inline-block; margin:.6rem 0; font-size:1.35rem; color:var(--accent)}}
+summary h2::before {{content:"\\25BE"; display:inline-block; width:1.2rem; color:var(--muted); font-size:1rem}}
+details:not([open]) summary h2::before {{content:"\\25B8"}}
+.text_cell_render {{margin:.6rem 0}} .text_cell_render p {{margin:.5rem 0}}
+.code_cell {{margin:.9rem 0}}
+.input_area {{background:var(--code); border:1px solid var(--line); border-radius:8px; padding:.55rem .8rem; overflow:auto}}
+.input_area pre {{margin:0; font:13.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}
+.output_area {{margin:.4rem 0 0 .2rem}}
+.output_area pre {{margin:0; padding:.4rem .2rem; font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; white-space:pre-wrap; color:#2b3540}}
+img {{max-width:100%; height:auto; border-radius:4px}}
+code {{font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.92em; background:var(--code); padding:.05rem .3rem; border-radius:4px}}
+pre code {{background:none; padding:0}}
+table {{border-collapse:collapse; margin:.5rem 0; font-size:.92rem}} td,th {{border:1px solid var(--line); padding:.3rem .55rem}} th {{background:var(--panel)}}
+hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
+@media (max-width:52rem) {{.layout {{display:block}} .toc {{position:static; height:auto; border-right:0; border-bottom:1px solid var(--line)}} main {{padding:1.25rem}}}}
+{highlight}
+</style><div class="layout"><nav class="toc" aria-label="Sections"><h1>{pageTitle}</h1>{sidebar(root["children"])}{environmentPanel}</nav>
+<main>{"".join(contents)}</main></div></html>"""
+                return page.encode("utf-8")
+
+            class Request(BaseHTTPRequestHandler):
+                # ========================================================
+                def log_message(self, format, *args):
+                    """Keep browser asset requests out of the notebook console."""
+
+                # ========================================================
+                def do_GET(self):
+                    """Serve the notebook page or a figure one of its sections references."""
+                    path = urlsplit(self.path).path
+                    if not path.startswith(prefix + "/"):
+                        self.send_error(404)
+                        return
+                    parts = path[len(prefix) + 1:].split("/")
+                    try:
+                        asset = len(parts) == 3 and parts[0] == "asset"
+                        if not asset and len(parts) != 1: raise ValueError("Invalid route.")
+                        index = int(parts[1]) if asset else 0
+                        if not 0 <= index < len(sections): raise ValueError("Invalid section.")
+                    except ValueError:
+                        self.send_error(404)
+                        return
+                    try:
+                        if asset:
+                            _, assets = loadSection(index)
+                            reference = assets.get(parts[2])
+                            if reference is None:
+                                self.send_error(404)
+                                return
+                            source = cls._readAttachment(session, reference, cacheDirectory)
+                            with source.open("rb") as stream:
+                                self._headers(reference["mediaType"], reference["size_bytes"], "sandbox; default-src 'none'")
+                                shutil.copyfileobj(stream, self.wfile)
+                        else:
+                            page = renderPage()
+                            self._headers("text/html; charset=utf-8", len(page), "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+                            self.wfile.write(page)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    except (ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
+                        pglMessages.warning(f"Could not show saved notebook content. {error}")
+                        self.send_error(500, "Saved notebook content could not be loaded.")
+
+                # ========================================================
+                def _headers(self, mediaType, size, policy):
+                    """Set a restrictive policy on both pages and direct asset URLs."""
+                    self.send_response(200)
+                    self.send_header("Content-Type", mediaType)
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Content-Security-Policy", policy)
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Request)
+            thread = Thread(target=server.serve_forever, daemon=True, name="PGL notebook viewer")
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}{prefix}/"
+
+            def close():
+                """Stop serving the viewer and discard rendered sections."""
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                renderPage.cache_clear()
+                loadSection.cache_clear()
+
+            if openBrowser:
+                try:
+                    webbrowser.open(url, new=2)
+                except (OSError, webbrowser.Error):
+                    pass
+            pglMessages.print(url)
+            return {"url": url, "close": close}
+
+    ################################################################
     # makeStimulusMovie
     ################################################################
     class makeStimulusMovie(pglAction):

@@ -3910,6 +3910,29 @@ sys.exit(exitCode)
 
 
 #####################################################################
+# Filename validation shared by the kernel and dialog processes
+#####################################################################
+# ========================================================================
+def _pglFilenameProblem(text):
+    """Return why text is not a portable filename, or None when it is.
+
+    Self-contained (no imports or module globals) because confirm() copies
+    this function's source into its dialog process for live checking.
+    """
+    if not isinstance(text, str) or not text.strip(): return "Enter a name."
+    if text != text.strip(): return "Remove spaces from the start and end of the name."
+    if text in (".", ".."): return f"{text!r} is not a usable name."
+    if any(ord(character) < 32 or ord(character) == 127 for character in text): return "Remove control characters such as tabs or line breaks."
+    bad = sorted({character for character in text if character in '/\\:*?"<>|'})
+    if bad: return "Remove these characters: " + " ".join(bad)
+    if text.endswith("."): return "Do not end the name with a period."
+    if text.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10)), *(f"LPT{n}" for n in range(1, 10))}:
+        return f"{text.split('.')[0]!r} is a reserved device name on Windows."
+    if len(text.encode("utf-8")) > 255: return "Shorten the name to at most 255 bytes."
+    return None
+
+
+#####################################################################
 # pglTraitsDialog: what gets called by the user. This rund
 # pglTraitsDialogStandalone which runs outside the jupyter notebook
 # to avoid crashy-conflicty behavior.
@@ -4174,13 +4197,61 @@ class pglDialogs:
     ################################################################
     # ========================================================================
     @staticmethod
+    def validateFilename(text):
+        """Return None when text is a portable filename, else what to fix.
+
+        Rejects blank names, spaces at either end, "." and "..", control
+        characters, / \\ : * ? " < > |, a trailing period, Windows device
+        names such as CON or COM1, and names longer than 255 bytes.
+        This is the default validator for textButton(); a custom validator
+        can call it and then apply its own rules.
+        """
+        return _pglFilenameProblem(text)
+
+    # ========================================================================
+    @staticmethod
+    def textButton(label, text="", *, validator=None):
+        """Describe a confirm() button with an editable text field beside it.
+
+        Pass the result in confirm(additionalButtons=[...]). The field starts
+        with text. Clicking the button, or pressing Return in the field,
+        returns (label, enteredText) from confirm().
+
+        validator takes the entered text and returns None to accept it or a
+        message saying what to fix. None uses validateFilename(), which also
+        runs live as the user types and disables the button while the text
+        is invalid. A custom validator replaces that check; it runs in the
+        kernel when the button is clicked, and the dialog reopens with the
+        message if the text is rejected. Live, the field must be nonblank.
+
+        Example:
+            used = {"mriPipeline", "mriPipeline 2"}
+            def checkName(name):
+                return pglDialogs.validateFilename(name) or (f"{name!r} is already used." if name in used else None)
+            result = pglDialogs.confirm(
+                "A notebook named 'mriPipeline' is already saved.",
+                confirmButtonText="Replace",
+                additionalButtons=[pglDialogs.textButton("Save new notebook as:", "mriPipeline 3", validator=checkName)],
+            )
+            if result is True: ...                        # Replace
+            elif isinstance(result, tuple): label, name = result
+        """
+        if not isinstance(label, str) or not label.strip() or "\x00" in label: raise ValueError("label must be a nonblank string without NUL.")
+        if not isinstance(text, str) or "\x00" in text: raise ValueError("text must be a string without NUL.")
+        if validator is not None and not callable(validator): raise TypeError("validator must be callable or None.")
+        return {"label": label, "text": text, "validator": validator}
+
+    # ========================================================================
+    @staticmethod
     def confirm(summary, title="Confirm", *, details=None, confirmButtonText="Ok", copyText=None, additionalButtons=None):
         """Request confirmation in PySide6 or on the VS Code Remote SSH desktop.
 
         summary is required nonblank string.
         title is optional and defaults to "Confirm".
         details optionally adds a scrollable, read-only text area.
-        confirmButtonText defaults to "Ok".
+        confirmButtonText defaults to "Ok". None omits the confirm button,
+        for dialogs whose actions are all additionalButtons (for example a
+        single textButton beside Cancel); it requires additionalButtons.
 
         copyText optionally enables a copy button with the supplied label.
         It copies details when supplied, otherwise summary.
@@ -4190,13 +4261,16 @@ class pglDialogs:
         shown between Cancel and the confirm button. Clicking one returns its
         label. Because a label is truthy, callers that pass additionalButtons
         should test the result with "is True" or == label, not plain if.
+        An entry made with pglDialogs.textButton() is shown on its own row
+        with an editable text field and returns (label, enteredText).
         Over VS Code Remote SSH, the installed desktop dialog shows only
         Cancel and the confirm button, so each additional button is then
-        offered in turn as its own confirmation.
+        offered in turn as its own confirmation; a text button is offered
+        with its starting text, which cannot be edited there.
 
-        Returns True only after explicit confirmation, or the label of the
-        additional button clicked. Cancel, Escape, window closure, or dialog
-        failure returns False.
+        Returns True only after explicit confirmation, the label of the
+        additional button clicked, or (label, enteredText) for a text button.
+        Cancel, Escape, window closure, or dialog failure returns False.
         KeyboardInterrupt propagates without granting approval.
 
         All displayed content is plain text. This dialog does not execute
@@ -4228,6 +4302,7 @@ class pglDialogs:
             elif result == "Create new": ...
         """
         import hashlib
+        import inspect
         import json
         import subprocess
         import sys
@@ -4236,7 +4311,9 @@ class pglDialogs:
 
         from .pglMessages import pglMessages
 
+        if confirmButtonText is None and not additionalButtons: raise ValueError("confirmButtonText=None requires additionalButtons.")
         for name, value in (("title", title), ("summary", summary), ("confirmButtonText", confirmButtonText)):
+            if name == "confirmButtonText" and value is None: continue
             if not isinstance(value, str): raise TypeError(f"{name} must be a string.")
             if not value.strip(): raise ValueError(f"{name} must not be blank.")
             if "\x00" in value: raise ValueError(f"{name} must not contain NUL.")
@@ -4247,15 +4324,23 @@ class pglDialogs:
             if not value.strip(): raise ValueError(f"{name} must be nonblank when supplied.")
             if "\x00" in value: raise ValueError(f"{name} must not contain NUL.")
 
+        # Text buttons arrive as textButton() descriptions; plain ones as labels.
+        textSpecs = None
         if additionalButtons is not None:
-            if isinstance(additionalButtons, str) or not isinstance(additionalButtons, (list, tuple)) or not additionalButtons:
-                raise TypeError("additionalButtons must be a nonempty list of button labels or None.")
-            additionalButtons = list(additionalButtons)
+            if isinstance(additionalButtons, (str, dict)) or not isinstance(additionalButtons, (list, tuple)) or not additionalButtons:
+                raise TypeError("additionalButtons must be a nonempty list of button labels or textButton() entries, or None.")
+            textSpecs = [entry if isinstance(entry, dict) else None for entry in additionalButtons]
+            for spec in textSpecs:
+                if spec is not None and set(spec) != {"label", "text", "validator"}: raise ValueError("Create text buttons with pglDialogs.textButton().")
+                if spec is not None: pglDialogs.textButton(spec["label"], spec["text"], validator=spec["validator"])
+            additionalButtons = [entry["label"] if isinstance(entry, dict) else entry for entry in additionalButtons]
             for label in additionalButtons:
                 if not isinstance(label, str) or not label.strip() or "\x00" in label:
                     raise ValueError("Each additional button label must be a nonblank string without NUL.")
-            if len(set(additionalButtons + [confirmButtonText, "Cancel"])) != len(additionalButtons) + 2:
+            reserved = ["Cancel"] + ([confirmButtonText] if confirmButtonText is not None else [])
+            if len(set(additionalButtons + reserved)) != len(additionalButtons) + len(reserved):
                 raise ValueError("Button labels must differ from each other, the confirm button, and Cancel.")
+            if not any(textSpecs): textSpecs = None
 
         request = {
             "title": title,
@@ -4266,15 +4351,37 @@ class pglDialogs:
         }
         # Only present when used, so existing requests are unchanged.
         if additionalButtons is not None: request["additionalButtons"] = additionalButtons
+        # Text fields parallel additionalButtons; the dialog checks filenames
+        # live only when the default validator applies.
+        if textSpecs is not None:
+            request["textFields"] = [
+                None if spec is None else {"text": spec["text"], "liveFilenameCheck": spec["validator"] is None, "error": None}
+                for spec in textSpecs
+            ]
+
+        def validateText(index, text):
+            """Apply a text button's validator in the kernel; return a message or None."""
+            problem = (textSpecs[index]["validator"] or pglDialogs.validateFilename)(text)
+            if problem is not None and not isinstance(problem, str): raise TypeError("A textButton validator must return None or a message string.")
+            return problem
 
         # Bind the response to the complete request, including button labels.
         # Successful process exit alone is never interpreted as confirmation.
         requestText = json.dumps(request, ensure_ascii=False, sort_keys=True)
         if not pglDialogs._insideMirroredWindow() and pglRemoteDialog._isRemote() and additionalButtons is not None:
             # The installed desktop dialog has two buttons: ask in turn.
-            if pglDialogs.confirm(summary, title, details=details, confirmButtonText=confirmButtonText, copyText=copyText): return True
-            for label in additionalButtons:
-                if pglDialogs.confirm(f"{label} instead?", title, confirmButtonText=label): return label
+            if confirmButtonText is not None and pglDialogs.confirm(summary, title, details=details, confirmButtonText=confirmButtonText, copyText=copyText): return True
+            if confirmButtonText is None: pglMessages.message(summary)
+            for index, label in enumerate(additionalButtons):
+                spec = textSpecs[index] if textSpecs is not None else None
+                if spec is None:
+                    if pglDialogs.confirm(f"{label} instead?", title, confirmButtonText=label): return label
+                    continue
+                problem = validateText(index, spec["text"])
+                if problem is not None:
+                    pglMessages.warning(f"Skipping {label!r}: {spec['text']!r} cannot be used. {problem}", level=1)
+                    continue
+                if pglDialogs.confirm(f"{label} {spec['text']}?", title, confirmButtonText=label): return label, spec["text"]
             return False
         if not pglDialogs._insideMirroredWindow() and pglRemoteDialog._isRemote():
             try:
@@ -4284,47 +4391,58 @@ class pglDialogs:
             except Exception as error:
                 pglMessages.warning(f"Confirmation was not obtained. {error}")
                 return False
-        requestHash = hashlib.sha256(requestText.encode("utf-8")).hexdigest()
-
         # Qt lives entirely in the child process. User-supplied text enters
         # through JSON, never through Python source or shell interpolation.
+        # Text fields get the filename rule's own source for live checking.
         dialogScript = pglDialogs._confirmationScript()
+        if textSpecs is not None: dialogScript = inspect.getsource(_pglFilenameProblem) + dialogScript
 
-        try:
-            with tempfile.TemporaryDirectory(prefix="pgl-confirm-") as directory:
-                root = Path(directory)
-                inputFile = root / "request.json"
-                outputFile = root / "response.json"
-                inputFile.write_bytes(requestText.encode("utf-8"))
+        # A text entry rejected by its validator reopens the dialog with the
+        # entered text and the validator's message.
+        while True:
+            requestText = json.dumps(request, ensure_ascii=False, sort_keys=True)
+            requestHash = hashlib.sha256(requestText.encode("utf-8")).hexdigest()
+            try:
+                with tempfile.TemporaryDirectory(prefix="pgl-confirm-") as directory:
+                    root = Path(directory)
+                    inputFile = root / "request.json"
+                    outputFile = root / "response.json"
+                    inputFile.write_bytes(requestText.encode("utf-8"))
 
-                # There is no interaction timeout: users may need time to
-                # review or copy details. subprocess.run cleans up its
-                # child if execution is interrupted.
-                pglDialogs._runDialogScript(dialogScript, inputFile, outputFile, "Confirmation dialog")
+                    # There is no interaction timeout: users may need time to
+                    # review or copy details. subprocess.run cleans up its
+                    # child if execution is interrupted.
+                    pglDialogs._runDialogScript(dialogScript, inputFile, outputFile, "Confirmation dialog")
 
-                if not outputFile.is_file():
-                    raise RuntimeError("Dialog closed without a confirmation response.")
+                    if not outputFile.is_file():
+                        raise RuntimeError("Dialog closed without a confirmation response.")
 
-                response = json.loads(outputFile.read_text(encoding="utf-8"))
+                    response = json.loads(outputFile.read_text(encoding="utf-8"))
 
-                additional = response.get("additionalButton") if isinstance(response, dict) else None
-                if (
-                    not isinstance(response, dict)
-                    or set(response) - {"additionalButton"} != {"confirmed", "requestHash"}
-                    or type(response["confirmed"]) is not bool
-                    or response["requestHash"] != requestHash
-                    or (additional is not None and (type(additional) is not int or not 0 <= additional < len(additionalButtons or [])))
-                ):
-                    raise ValueError("Invalid or mismatched confirmation response.")
+                    additional = response.get("additionalButton") if isinstance(response, dict) else None
+                    isText = additional is not None and type(additional) is int and textSpecs is not None and 0 <= additional < len(textSpecs) and textSpecs[additional] is not None
+                    if (
+                        not isinstance(response, dict)
+                        or set(response) - {"additionalButton", "text"} != {"confirmed", "requestHash"}
+                        or type(response["confirmed"]) is not bool
+                        or response["requestHash"] != requestHash
+                        or (additional is not None and (type(additional) is not int or not 0 <= additional < len(additionalButtons or [])))
+                        or ("text" in response) != isText
+                        or (isText and (not isinstance(response["text"], str) or "\x00" in response["text"]))
+                    ):
+                        raise ValueError("Invalid or mismatched confirmation response.")
 
-                if additional is not None: return additionalButtons[additional]
-                return response["confirmed"]
+            except Exception as error:
+                # Fail closed. Never interpret a launch or decoding failure as
+                # consent, and do not silently switch confirmation interfaces.
+                pglMessages.warning(f"Confirmation was not obtained: {type(error).__name__}: {error}", level=1)
+                return False
 
-        except Exception as error:
-            # Fail closed. Never interpret a launch or decoding failure as
-            # consent, and do not silently switch confirmation interfaces.
-            pglMessages.warning(f"Confirmation was not obtained: {type(error).__name__}: {error}", level=1)
-            return False
+            if additional is None: return response["confirmed"]
+            if not isText: return additionalButtons[additional]
+            problem = validateText(additional, response["text"])
+            if problem is None: return additionalButtons[additional], response["text"]
+            request["textFields"][additional] = {**request["textFields"][additional], "text": response["text"], "error": problem}
 
     # ========================================================================
     @staticmethod
@@ -4335,10 +4453,10 @@ import json
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QHBoxLayout, QLabel, QPlainTextEdit,
+    QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
     QPushButton, QVBoxLayout,
 )
 
@@ -4375,6 +4493,18 @@ dialog.setStyleSheet("""
     QPushButton:hover { background-color: #3f4247; }
     QPushButton:focus { border: 1px solid #4a8cff; }
     QPushButton:default { border: 2px solid #4a8cff; }
+    QPushButton:disabled { color: #6f737a; }
+    QLineEdit {
+        background-color: #2b2d31;
+        color: #eaecef;
+        border: 1px solid #3a3d42;
+        border-radius: 6px;
+        padding: 6px 8px;
+        selection-background-color: #3d6fd1;
+    }
+    QLineEdit:focus { border: 1px solid #4a8cff; }
+    QLineEdit[invalid="true"] { border: 1px solid #e06c75; }
+    QLabel#fieldError { color: #e06c75; font-size: 12px; }
 """)
 
 layout = QVBoxLayout(dialog)
@@ -4405,10 +4535,12 @@ if hasDetails:
 
 buttons = QHBoxLayout()
 cancelButton = QPushButton("Cancel")
-confirmButton = QPushButton(request["confirmButtonText"])
+# The confirm button is omitted when every action is an additional button.
+confirmButton = QPushButton(request["confirmButtonText"]) if request["confirmButtonText"] is not None else None
 
 # Focusing another button must not silently make it the Enter-key default.
 for button in (cancelButton, confirmButton):
+    if button is None: continue
     button.setAutoDefault(False)
     button.setDefault(False)
 
@@ -4424,21 +4556,92 @@ if request["copyText"] is not None:
     buttons.addWidget(copyButton)
 
 cancelButton.clicked.connect(dialog.reject)
-confirmButton.clicked.connect(dialog.accept)
+if confirmButton is not None: confirmButton.clicked.connect(dialog.accept)
 
 buttons.addStretch(1)
 buttons.addWidget(cancelButton)
 # Additional action buttons return result codes 2, 3, ... in list order.
+# A button with a text field gets its own row above the main buttons;
+# the text entered when it is clicked goes back with the response.
+textFields = request.get("textFields") or []
+enteredText = {}
+firstField = None
+returnFilters = []
+
+class ReturnFilter(QObject):
+    """Make Return in a text field press its own button only.
+
+    QLineEdit passes Return on to the dialog, which would also press the
+    default button (Cancel); consuming it here prevents that.
+    """
+    def __init__(self, action):
+        super().__init__(dialog)
+        self.action = action
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.action()
+            return True
+        return False
+
+def addTextRow(label, field, code):
+    """Add [button] [text field] with an error line beneath it."""
+    row = QHBoxLayout()
+    button = QPushButton(label)
+    button.setAutoDefault(False)
+    button.setDefault(False)
+    edit = QLineEdit(field["text"])
+    edit.setMinimumWidth(260)
+    errorLabel = QLabel()
+    errorLabel.setObjectName("fieldError")
+    errorLabel.setTextFormat(Qt.TextFormat.PlainText)
+    errorLabel.setWordWrap(True)
+    row.addWidget(button)
+    row.addWidget(edit, 1)
+    layout.addLayout(row)
+    layout.addWidget(errorLabel)
+
+    def refresh(text, initialError=None):
+        # Live checks: filename rules for the default validator, otherwise
+        # just nonblank; a caller's own validator runs after the click.
+        if field["liveFilenameCheck"]: problem = _pglFilenameProblem(text)
+        else: problem = None if text.strip() else "Enter a name."
+        message = problem or initialError
+        button.setEnabled(problem is None)
+        edit.setProperty("invalid", message is not None)
+        edit.style().unpolish(edit)
+        edit.style().polish(edit)
+        errorLabel.setText(message or "")
+        errorLabel.setVisible(message is not None)
+
+    def choose():
+        if not button.isEnabled(): return
+        enteredText[code] = edit.text()
+        dialog.done(code)
+
+    edit.textEdited.connect(lambda text: refresh(text))
+    returnFilters.append(ReturnFilter(choose))
+    edit.installEventFilter(returnFilters[-1])
+    button.clicked.connect(choose)
+    refresh(edit.text(), field.get("error"))
+    return edit
+
 for position, label in enumerate(request.get("additionalButtons") or []):
+    field = textFields[position] if position < len(textFields) else None
+    if field is not None:
+        edit = addTextRow(label, field, position + 2)
+        firstField = firstField or edit
+        continue
     extraButton = QPushButton(label)
     extraButton.setAutoDefault(False)
     extraButton.setDefault(False)
     extraButton.clicked.connect(lambda checked=False, code=position + 2: dialog.done(code))
     buttons.addWidget(extraButton)
-buttons.addWidget(confirmButton)
+if confirmButton is not None: buttons.addWidget(confirmButton)
 layout.addLayout(buttons)
 
-dialog.resize(900, 650) if hasDetails else dialog.resize(560, 200)
+# Without details, grow the height to fit the wrapped summary and fields.
+dialog.resize(900, 650) if hasDetails else dialog.resize(560, max(200, dialog.heightForWidth(560)))
 
 # Keep the initial dialog within the available desktop area.
 screen = app.primaryScreen()
@@ -4455,14 +4658,99 @@ cancelButton.setFocus()
 dialog.show()
 dialog.raise_()
 dialog.activateWindow()
+# A field gets focus when it is the main action or was reopened after a
+# rejected entry, so Return or typing goes straight to it.
+if firstField is not None and (confirmButton is None or any(field and field.get("error") for field in textFields)):
+    firstField.setFocus()
+    firstField.selectAll()
 resultCode = dialog.exec()
 confirmed = resultCode == QDialog.DialogCode.Accepted
 
 # Return explicit confirmation bound to the request that was displayed.
 response = {"confirmed": confirmed, "requestHash": requestHash}
 if resultCode >= 2: response["additionalButton"] = resultCode - 2
+if resultCode in enteredText: response["text"] = enteredText[resultCode]
 responsePath.write_text(json.dumps(response), encoding="utf-8")
 '''
+
+    ################################################################
+    # Open a file in the editor running this kernel
+    ################################################################
+    # ========================================================================
+    @staticmethod
+    def _editorCommand():
+        """Return the command-line launcher of the VS Code-family editor running this kernel, or None.
+
+        Works for VS Code, Insiders, VSCodium, Cursor, Windsurf and similar
+        forks, which all set VSCODE_PID for kernels they start and ship a
+        launcher in their bin folder. Over Remote SSH the server's remote-cli
+        launcher is used. Falls back to a launcher on PATH.
+        """
+        import os
+        import shutil
+
+        def pick(directory):
+            """Prefer the editor's own launcher (cursor, codium...) over a generic 'code'."""
+            try:
+                names = sorted(entry.name for entry in Path(directory).iterdir() if entry.is_file() and os.access(entry, os.X_OK) and not any(word in entry.name for word in ("tunnel", "shim")))
+            except OSError:
+                return None
+            names = [name for name in names if not name.endswith((".js", ".sh"))]
+            specific = [name for name in names if name.split(".")[0] != "code"]
+            chosen = (specific or names or [None])[0]
+            return str(Path(directory) / chosen) if chosen else None
+
+        if pglRemoteDialog._isRemote():
+            for entry in os.get_exec_path():
+                if Path(entry).name == "remote-cli" and (command := pick(entry)): return command
+
+        pid = os.environ.get("VSCODE_PID")
+        if pid and pid.isdigit():
+            try:
+                import psutil
+                executable = Path(psutil.Process(int(pid)).exe())
+            except Exception:
+                executable = None
+            # macOS: X.app/Contents/MacOS/Code -> Contents/Resources/app/bin;
+            # Linux and Windows: <install>/code(.exe) -> <install>/bin.
+            for ancestor in (executable.parents[:3] if executable else []):
+                for folder in ("Resources/app/bin", "bin"):
+                    if (ancestor / folder).is_dir() and (command := pick(ancestor / folder)): return command
+
+        for name in ("code", "code-insiders", "cursor", "codium", "windsurf"):
+            if command := shutil.which(name): return command
+        return None
+
+    # ========================================================================
+    @staticmethod
+    def _openInEditor(path):
+        """Open path in the VS Code-family editor running this kernel.
+
+        Returns True when the editor accepted the file. Otherwise prints the
+        path to open by hand and returns False.
+        """
+        import os
+
+        path = Path(path).resolve()
+        command = pglDialogs._editorCommand()
+        if command is None:
+            pglMessages.warning(f"Could not find a VS Code-family editor to open the notebook. Open it yourself: {path}", level=1)
+            return False
+
+        # The launcher must start fresh rather than as the kernel's Electron
+        # host, which ELECTRON_RUN_AS_NODE inherited from VS Code would cause.
+        environment = {key: value for key, value in os.environ.items() if key != "ELECTRON_RUN_AS_NODE"}
+        try:
+            result = subprocess.run([command, "--reuse-window", str(path)], env=environment, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            result = None
+            reason = str(error)
+        else:
+            reason = (result.stderr or result.stdout).strip()[-500:]
+        if result is None or result.returncode != 0:
+            pglMessages.warning(f"The editor did not open the notebook ({reason or 'no details'}). Open it yourself: {path}", level=1)
+            return False
+        return True
 
     ################################################################
     # Select a directory on the filesystem used by the kernel

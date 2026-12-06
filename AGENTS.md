@@ -25,17 +25,19 @@
   needed. Propose specific public API additions or extensions that would expose
   the value. Get the user's approval before changing the API, and explain that
   the approved API change needs a GitHub pull request for review.
-- At the end of a PGL analysis notebook, save the executed `.ipynb`, archive
-  it with `pglActions.saveNotebook.execute(session=session, notebookFile=...)`,
-  and use `session.saveSession()` to publish it with the session history.
-  Use a Markdown cell starting with `##` to begin each browser tab.
+- At the end of a PGL analysis notebook, save the executed `.ipynb` in the
+  editor and run `session.saveNotebook()`. By default it archives the
+  calling notebook and publishes a database checkpoint with the action in
+  session history. Supply `notebookFile=` to override discovery, or use
+  `saveSession=False` to defer publishing. Use a Markdown cell starting
+  with `##` to begin each browser tab.
 - Prefer self-contained analysis notebooks. List required code outside PGL and
   the notebook, along with other setup needed to rerun it, in Markdown at the
   top. For a session analysis, prefer loading the session immediately after
-  imports with `pglDatabase.loadSession(sessionID)`. Keep the `sessionID` easy
-  to change so the same notebook can run on another session. For multi-session
-  analyses, prefer loading the input sessions together near the top when it
-  improves readability and reuse.
+  imports with `session = pglDatabase.loadSession(sessionID)`. Keep the
+  `sessionID` easy to change so the same notebook can run on another session.
+  For multi-session analyses, prefer loading the input sessions together near
+  the top when it improves readability and reuse.
 - Keep history lightweight and JSON-serializable for every PGL action.
   Record the settings, identifiers, outcome, and artifact references and
   hashes needed to understand an execution. Store large derived outputs and
