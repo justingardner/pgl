@@ -851,6 +851,8 @@ class pglActionsFixes(pglActionCollection):
                 scan = session.mri.scans[scanIndex]
                 runData = session.runs[runIndex].data
                 if runData is None: raise ValueError(f"Run {runIndex}: experiment data is unavailable.")
+                if session.runs[runIndex].getDiscardedVolumeCount():
+                    raise ValueError(f"Run {runIndex}: leading volumes were removed with mriRemoveSteadyStateVolumes, so its first trigger is no longer the first NIfTI volume. Reconstruct triggers before removing volumes.")
 
                 originalEvents = list(runData.events)
                 volumePositions = [index for index, event in enumerate(originalEvents) if event.type == "volumeTrigger"]

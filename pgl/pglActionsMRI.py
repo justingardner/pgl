@@ -140,7 +140,10 @@ end
                     continue
                 tr = float(np.median(np.diff(triggers))) if len(triggers) > 1 else None
                 duration = triggers[-1] - triggers[0] + tr if tr is not None else float(data.endTime - data.startTime)
-                runInfo.append({"runIndex": runIndex, "start": start, "firstTrigger": triggers[0] if triggers else None, "anchor": triggers[0] if triggers else start, "nTriggers": len(triggers), "tr": tr, "duration": duration})
+                # Volumes removed by mriRemoveSteadyStateVolumes were acquired before the first kept trigger.
+                nDiscarded = run.getDiscardedVolumeCount()
+                anchor = triggers[0] - nDiscarded * (tr or 0.0) if triggers else start
+                runInfo.append({"runIndex": runIndex, "start": start, "firstTrigger": triggers[0] if triggers else None, "anchor": anchor, "nTriggers": len(triggers) + nDiscarded, "tr": tr, "duration": duration + nDiscarded * (tr or 0.0)})
 
             # Functional scans on the scanner's clock (UTC seconds).
             scanInfo, skippedScans = [], []
@@ -287,6 +290,483 @@ end
             nMismatched = sum(1 for record in self._executionApplication["pairs"] if record["notes"])
             if nMismatched: pglMessages.message(f"{nMismatched} matched pair(s) have notes (see the proposal above).")
             pglMessages.message("Check with session.displayScanRunMapping(), and use session.saveSession() to save the matches.")
+
+    ################################################################
+    # Remove the first volumes of each run, acquired before steady state
+    ################################################################
+    class mriRemoveSteadyStateVolumes(pglAction):
+        """Remove the first volumes of each matched run, with their triggers.
+
+        The first volumes of an EPI run are brighter than the rest until the
+        magnetization reaches steady state. This action removes the first
+        nVolumes of each run matched to a scan (session.setScanRunMatches()
+        or pglActionsMRI.matchScansToRuns):
+            Behavioral run: the first nVolumes volume triggers are removed, so
+                trial volume numbers (getTrialsInfo() volumes) count from the
+                first kept volume. run.getDiscardedVolumeCount() reports how
+                many were removed.
+            MRI scan: those volumes are left out of session.mri.getDataMatrix()
+                for every source and stage, including raw and later motion
+                correction; includeDiscarded=True returns them. The
+                originalVolumeIndex coordinate keeps acquisition numbering, and
+                session.mri.getDiscardedVolumes() lists the removed volumes.
+            The scan's BIDS sidecar records the total removed as
+                NumberOfVolumesDiscardedByUser, added to any earlier value.
+        GLMsingle and exportToMLR combine the two, so trial onsets land on the
+        right volumes; mrTools exports leave the removed volumes out.
+
+        Before removing anything, the first 5 x nVolumes acquired volumes of
+        each run (after any already removed) are read and their mean plotted, so you can check that the
+        bright volumes are gone. The mean is over the newest brain mask
+        (pglActionsMRI.mriBrainMaskAFNI) when there is one, otherwise over
+        voxels brighter than the image mean. Each run is shown as percent
+        change from the mean of the volumes after the first kept one. A run
+        whose first kept volume is still more than 3 standard deviations
+        above that mean is flagged; remove more volumes for it.
+
+        Configuring with a session prints the plan and lists existing
+        products that use these runs or scans and may need recomputing.
+        Typically run right after matching scans to runs. Running again
+        removes nVolumes more from each run.
+
+        Usage:
+            session.configure(pglActionsMRI.mriRemoveSteadyStateVolumes, nVolumes=2)
+            session = session.run()
+            session.getProduct("steadyStateRemoval").display()
+        """
+
+        nVolumes = Int(2, min=1, help="Number of volumes to remove from the start of each run")
+        scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Zero-based matched MRI scans; None uses every scan matched to a run")
+        outputName = Unicode("steadyStateRemoval", help="Name of the product recording the removed volumes and the signal figure")
+        showFigure = Bool(True, help="Display the signal figure after success")
+        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl")
+
+        # Volumes read for the figure, as a multiple of nVolumes.
+        plotFactor = 5
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+            self._productID = None
+
+        ################################################################
+        # Configure and print the plan
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            super().configure(session=session, **kwargs)
+            if session is None: return
+
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"mriRemoveSteadyStateVolumes: {error}")
+                return
+            self._printPlan(plan)
+
+        ################################################################
+        # Check each matched run/scan pair and collect what will change
+        ################################################################
+        def _plan(self, session):
+            """Return one record per selected run/scan pair; raises ValueError when it cannot run."""
+            import math
+
+            import numpy as np
+
+            from .pglSession import pglSession
+
+            if not isinstance(session, pglSession): raise TypeError("Supply a pglSession.")
+            if session.mri is None or not session.mri.scans: raise ValueError("The session has no MRI scans. Load them first, for example with pglActions.loadFlywheel.")
+            if not session.runs: raise ValueError("The session has no behavioral runs.")
+            matches = session.getScanRunMatches() if session.scanRunCorrespondence is not None else []
+            if not matches:
+                raise ValueError("No MRI scans are matched to behavioral runs, so it is unknown which volume triggers belong to which scan. Match them first with pglActionsMRI.matchScansToRuns or session.setScanRunMatches().")
+
+            byScan = dict(matches)
+            selected = sorted(byScan) if self.scanIndices is None else list(self.scanIndices)
+            if not selected: raise ValueError("scanIndices must be nonempty, or None for every matched scan.")
+            if len(set(selected)) != len(selected): raise ValueError("scanIndices must not contain duplicates.")
+            unmatched = [index for index in selected if index not in byScan]
+            if unmatched: raise ValueError(f"Scan(s) {unmatched} are not matched to a run. Matched scans: {sorted(byScan)}.")
+
+            scans = list(session.mri.scans)
+            discards = session.mri._getCommittedVolumeDiscards()
+            records = []
+            for scanIndex in selected:
+                runIndex = byScan[scanIndex]
+                scan, run = scans[scanIndex], session.runs[runIndex]
+                label = f"Run {runIndex} ↔ scan {scanIndex}"
+                data = run.data
+                if data is None: raise ValueError(f"{label}: the run's experiment data is unavailable.")
+
+                summary = scan.getScanSummary(readHeaders=False)
+                dims = summary["scanDims"]
+                nAcquired = int(dims[3]) if dims is not None and len(dims) > 3 else 1
+                removed = discards.get(scan.uuid, {}).get("volumeIndices", [])
+                kept = [index for index in range(nAcquired) if index not in set(removed)]
+                triggers = [float(event.timestamp) for event in data.events if event.type == "volumeTrigger"]
+                nRemovedTriggers = run.getDiscardedVolumeCount()
+
+                if len(removed) != nRemovedTriggers:
+                    raise ValueError(f"{label}: the scan has {len(removed)} removed volume(s) but the run has {nRemovedTriggers} removed trigger(s). The scan/run match may have changed since volumes were last removed; check session.printScanRunMatches().")
+                if len(kept) <= self.nVolumes:
+                    raise ValueError(f"{label}: the scan has only {len(kept)} volume(s) left, so {self.nVolumes} cannot be removed.")
+                if len(triggers) <= self.nVolumes:
+                    raise ValueError(f"{label}: the run has only {len(triggers)} volume trigger(s), so {self.nVolumes} cannot be removed.")
+
+                tr = summary["trSeconds"]
+                if tr is None or not math.isfinite(tr) or tr <= 0: tr = float(np.median(np.diff(triggers)))
+                notes = []
+                if len(triggers) + nRemovedTriggers != nAcquired:
+                    notes.append(f"the run has {len(triggers) + nRemovedTriggers} triggers and the scan {nAcquired} volumes; both start together, so removing the first {self.nVolumes} of each keeps them aligned")
+
+                # Trials that start during the removed volumes would be misplaced.
+                firstKept = triggers[self.nVolumes]
+                early = [trial for trial in self._trialStarts(run) if triggers[0] - tr / 2 <= trial[1] < firstKept - tr / 2]
+
+                records.append({
+                    "scanIndex": scanIndex,
+                    "runIndex": runIndex,
+                    "scanUUID": scan.uuid,
+                    "behaviorDataUUID": data.uuid,
+                    "name": " ".join((scan.name or f"Scan {scanIndex}").split(": ")[0].split()),
+                    "nAcquired": nAcquired,
+                    "previouslyRemoved": list(removed),
+                    "removing": kept[:self.nVolumes],
+                    "nVolumesBefore": len(kept),
+                    "nVolumesAfter": len(kept) - self.nVolumes,
+                    "nTriggersBefore": len(triggers),
+                    "nTriggersAfter": len(triggers) - self.nVolumes,
+                    "removedTriggerTimestamps": triggers[:self.nVolumes],
+                    "trSeconds": float(tr),
+                    "earlyTrials": [{"trialNum": trialNum, "secondsBeforeFirstKept": firstKept - timestamp} for trialNum, timestamp in early],
+                    "notes": notes,
+                })
+            return {"runs": records, "affected": self._affectedProducts(session, records)}
+
+        # ==============================================================
+        @staticmethod
+        def _trialStarts(run):
+            """Return (trialNum, timestamp) for each nonblank trial START of the run's main task."""
+            info = run.getTrialsInfo(groupAll=True)
+            if info is None: return []
+            return [(int(trialNum), float(timestamp)) for trialNums, timestamps in zip(info.trialNums, info.onsetTimestamps) for trialNum, timestamp in zip(trialNums, timestamps)]
+
+        # ==============================================================
+        @staticmethod
+        def _affectedProducts(session, records):
+            """List committed products that refer to these scans or runs, and the cached behavioral matrix."""
+            import json
+
+            from .pglPipeline import pglActionStatus
+
+            identifiers = {record["scanUUID"] for record in records} | {record["behaviorDataUUID"] for record in records}
+            affected = []
+            for historyIndex, entry in enumerate(session.actionHistory):
+                if entry.actionStatus != pglActionStatus.SUCCESS: continue
+                for product in entry.actionProducts:
+                    if product.get("recordStatus") != "committed" or product.get("kind") in ("notebook", "volumeDiscard"): continue
+                    # mrTools exports keep scan details in their manifest, not product metadata.
+                    text = json.dumps(product.get("metadata"), default=str)
+                    if product.get("kind") == "mrToolsSession" or any(identifier in text for identifier in identifiers):
+                        affected.append({"name": product.get("name"), "kind": product.get("kind"), "historyIndex": historyIndex, "actionName": entry.actionName})
+            if "behavior" in session.dataMatrices:
+                affected.append({"name": "behavior", "kind": "cached behavioral matrix", "historyIndex": None, "actionName": None})
+            return affected
+
+        # ==============================================================
+        def _printPlan(self, plan):
+            span = lambda indices: f"{indices[0]}" if len(indices) == 1 else f"{indices[0]}–{indices[-1]}"
+            pglMessages.printHeader("remove steady-state volumes plan")
+            pglMessages.print(f"Remove the first {self.nVolumes} volume(s) and volume trigger(s) of {len(plan['runs'])} matched run(s):")
+            for record in plan["runs"]:
+                pglMessages.print(f"  Run {record['runIndex']} ↔ scan {record['scanIndex']} ({record['name']}): volumes {record['nVolumesBefore']} → {record['nVolumesAfter']} (removing acquisition volume(s) {span(record['removing'])}), triggers {record['nTriggersBefore']} → {record['nTriggersAfter']}")
+                if record["previouslyRemoved"]:
+                    pglMessages.print(f"      Already removed: acquisition volume(s) {span(record['previouslyRemoved'])}")
+                for note in record["notes"]: pglMessages.print(f"      Note: {note}")
+            pglMessages.print(f"Plots the mean signal of the first {self.plotFactor * self.nVolumes} volumes of each run before removing them.")
+
+            for record in plan["runs"]:
+                if record["earlyTrials"]:
+                    trials = ", ".join(f"{trial['trialNum']} ({trial['secondsBeforeFirstKept']:.1f} s early)" for trial in record["earlyTrials"])
+                    pglMessages.warning(f"Run {record['runIndex']}: nonblank trial(s) {trials} start during the volumes to be removed. If their stimulus onsets fall there too, GLMsingle will refuse this run and mrTools stimvols will leave them out. Remove fewer volumes, or leave this run out with scanIndices.", level=1)
+
+            if plan["affected"]:
+                lines = ["Existing products that use these runs or scans and may need to be recomputed after removing volumes:"]
+                for product in plan["affected"]:
+                    where = f" (history {product['historyIndex']}: {product['actionName']})" if product["historyIndex"] is not None else " (rebuilt from the runs on next use)"
+                    lines.append(f"  {product['name']} [{product['kind']}]{where}")
+                pglMessages.print("\n".join(lines), emphasize=True)
+
+        ################################################################
+        # Read the first volumes of each run and summarize their mean signal
+        ################################################################
+        def _signalSummary(self, session, plan):
+            """Return one signal record per run and the voxel selection used. Reads current data only."""
+            import nibabel as nib
+            import numpy as np
+
+            from .pglPipeline import pglActionStatus
+
+            nVolumes = self.nVolumes
+            masks = [
+                record for entry in reversed(session.actionHistory)
+                if entry.actionStatus == pglActionStatus.SUCCESS
+                for record in entry.actionProducts
+                if record.get("kind") == "brainMask" and record.get("recordStatus") == "committed"
+            ]
+            results, maskNames = [], set()
+            for position, record in enumerate(plan["runs"]):
+                statusOutput(f"Reading the first volumes of scan {record['scanIndex']} ({position + 1} of {len(plan['runs'])})")
+                # The bright volumes come from the acquisition, which is read from
+                # the local cache; later stages may be stored remotely and slow.
+                # Volumes already removed are left out, so this starts at the
+                # first volume this run will remove.
+                matrix = session.mri.getDataMatrix(record["scanIndex"], source="raw", cacheDirectory=self.cacheDirectory)
+                if matrix is None: raise ValueError(f"Scan {record['scanIndex']}: the acquisition is unavailable.")
+                try:
+                    data = matrix.requireData()
+                    nPlot = min(self.plotFactor * nVolumes, int(data.shape[1]))
+                    window = np.asarray(data[:, :nPlot].values, dtype=np.float32)
+                    indices = [int(index) for index in data.coords["originalVolumeIndex"].values[:nPlot]]
+                    shape = list(data.attrs["pglMRI"]["spatialShape"])
+                finally:
+                    matrix.close()
+
+                # Newest brain mask covering this scan, if its grid matches.
+                mask, maskName = None, None
+                for product in masks:
+                    scanRecord = next((item for item in product.get("metadata", {}).get("scans", []) if item.get("scanUUID") == record["scanUUID"]), None)
+                    if scanRecord is None or list(scanRecord["spatialShape"]) != shape: continue
+                    resolved = pglProductSelector(productID=product["productID"], kind="brainMask").resolve(session)
+                    path = resolved.getFile(role=scanRecord["maskRole"], cacheDirectory=self.cacheDirectory) if resolved is not None else None
+                    if path is None: continue
+                    mask = np.asanyarray(nib.load(str(path)).dataobj).reshape(-1, order="C") != 0
+                    maskName = product["name"]
+                    break
+                if mask is None:
+                    # Voxels brighter than the mean of the kept volumes' average image.
+                    reference = window[:, nVolumes:].mean(axis=1)
+                    mask = reference > reference.mean()
+                maskNames.add(maskName)
+                if not mask.any(): raise ValueError(f"Scan {record['scanIndex']}: no voxels to average.")
+
+                series = window[mask].mean(axis=0, dtype=np.float64)
+                later = series[nVolumes + 1:]
+                if later.size == 0 or not np.isfinite(series).all() or later.mean() == 0:
+                    raise ValueError(f"Scan {record['scanIndex']}: too few volumes to estimate the steady-state signal.")
+                percent = 100 * (series / later.mean() - 1)
+                spread = float(np.std(percent[nVolumes + 1:], ddof=1)) if later.size > 1 else None
+                firstKept = float(percent[nVolumes])
+                z = (firstKept - float(np.mean(percent[nVolumes + 1:]))) / spread if spread else None
+                results.append({
+                    "volumeIndices": indices,
+                    "percentChange": [float(value) for value in percent],
+                    "removedPercentChange": [float(value) for value in percent[:nVolumes]],
+                    "firstKeptPercentChange": firstKept,
+                    "steadyStateSD": spread,
+                    "firstKeptZ": z,
+                    "flagged": bool(z is not None and z > 3),
+                    "nMaskVoxels": int(mask.sum()),
+                    "mask": maskName or "brighterThanMean",
+                })
+
+            names = sorted(name for name in maskNames if name)
+            if names and None not in maskNames: description = f"brain mask {', '.join(names)}"
+            elif names: description = f"brain mask {', '.join(names)} where available, otherwise voxels brighter than the image mean"
+            else: description = "voxels brighter than the image mean"
+            return results, description
+
+        ################################################################
+        # Plot the mean signal of each run around the removed volumes
+        ################################################################
+        def _signalFigure(self, plan, signals, maskDescription, path):
+            import numpy as np
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.figure import Figure
+
+            nVolumes = self.nVolumes
+            gray, blue, orange, ink, muted = "#9e9e9e", "#257de0", "#f47230", "#191919", "#666666"
+            figure = Figure(figsize=(12, 4.6))
+            FigureCanvasAgg(figure)
+            left, right = figure.subplots(1, 2, gridspec_kw={"width_ratios": [1, 1.25]})
+
+            # Median across runs by position from each run's first plotted volume.
+            length = min(len(signal["percentChange"]) for signal in signals)
+            median = np.median([signal["percentChange"][:length] for signal in signals], axis=0)
+            xMedian = signals[0]["volumeIndices"][:length]
+
+            for axis, start in ((left, 0), (right, nVolumes)):
+                for record, signal in zip(plan["runs"], signals):
+                    x, y = signal["volumeIndices"][start:], signal["percentChange"][start:]
+                    if signal["flagged"]:
+                        axis.plot(x, y, color=orange, linewidth=1.5, zorder=3)
+                    else:
+                        axis.plot(x, y, color=gray, linewidth=1, zorder=2)
+                axis.plot(xMedian[start:], median[start:], color=blue, linewidth=2, marker="o", markersize=5, markeredgecolor="white", markeredgewidth=1, zorder=4)
+                axis.axhline(0, color=muted, linewidth=0.8, linestyle=(0, (4, 3)), zorder=1)
+                axis.grid(True, color="#e6e6e6", linewidth=0.6)
+                axis.set_axisbelow(True)
+                for side in ("top", "right"): axis.spines[side].set_visible(False)
+                for side in ("left", "bottom"): axis.spines[side].set_color("#bdbdbd")
+                axis.tick_params(colors=muted, labelsize=9)
+                axis.set_xlabel("Acquisition volume", color=ink, fontsize=10)
+                axis.xaxis.get_major_locator().set_params(integer=True)
+
+            # Shade the removed volumes on the full view.
+            removedEnd = signals[0]["volumeIndices"][nVolumes - 1]
+            left.axvspan(signals[0]["volumeIndices"][0] - 0.5, removedEnd + 0.5, color="#ececec", zorder=0)
+            left.text(removedEnd + 0.4, 0.03, "removed", transform=left.get_xaxis_transform(), ha="right", va="bottom", fontsize=9, color=muted)
+            left.set_ylabel("Signal change from steady state (%)", color=ink, fontsize=10)
+            left.set_title("All plotted volumes", color=ink, fontsize=11, loc="left")
+            right.set_title("Kept volumes only (zoomed)", color=ink, fontsize=11, loc="left")
+
+            from matplotlib.lines import Line2D
+            handles = [Line2D([], [], color=gray, linewidth=1, label=f"each run (n={len(signals)})"), Line2D([], [], color=blue, linewidth=2, marker="o", markersize=5, markeredgecolor="white", label="median across runs")]
+            flagged = [str(record["runIndex"]) for record, signal in zip(plan["runs"], signals) if signal["flagged"]]
+            if flagged:
+                handles.append(Line2D([], [], color=orange, linewidth=1.5, label=f"first kept volume > 3 SD above steady state: run{'s' if len(flagged) > 1 else ''} {', '.join(flagged)}"))
+            right.legend(handles=handles, loc="upper right", frameon=False, fontsize=9, labelcolor=ink)
+
+            laterIndices = signals[0]["volumeIndices"][nVolumes + 1:length]
+            later = f"{laterIndices[0]}–{laterIndices[-1]}" if len(laterIndices) > 1 else f"{laterIndices[0]}"
+            figure.suptitle(f"Signal at the start of each run: first {nVolumes} volume(s) removed", x=0.01, y=0.985, ha="left", fontsize=12, color=ink)
+            figure.text(0.01, 0.915, f"Mean over {maskDescription}, as percent change from the mean of volumes {later} (the volumes after the first kept one)", fontsize=9, color=muted)
+            figure.tight_layout(rect=(0, 0, 1, 0.91))
+            figure.savefig(str(path), dpi=150, facecolor="white")
+
+        ################################################################
+        # Summarize, remove the volumes and triggers, and register the product
+        ################################################################
+        def _run(self, session):
+            import os
+            import tempfile
+            from pathlib import Path
+
+            from .pglExternalTools import pglExternalTool
+            from .pglPipeline import pglActionStatus
+
+            self._productID = None
+            self._executionApplication = {"schemaVersion": 1, "operation": "removeSteadyStateVolumes", "applicationStatus": "notStarted", "runs": []}
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                self.setError(f"Volumes were not removed: {error}")
+                return None
+            if not self.outputName.strip() or any(character in self.outputName for character in ("\x00", "\n", "\r", "/")):
+                self.setError("Volumes were not removed: outputName must be nonblank and contain no slashes, NULs, or newlines.")
+                return None
+
+            # Summarize the signal before changing anything.
+            signals, maskDescription = self._signalSummary(session, plan)
+            cacheRoot = Path.home() / ".cache" / "pgl" if self.cacheDirectory is None else Path(os.fspath(self.cacheDirectory)).expanduser().absolute()
+            (cacheRoot / "steadyState").mkdir(parents=True, exist_ok=True)
+            workspace = Path(tempfile.mkdtemp(prefix="steadyState-", dir=cacheRoot / "steadyState"))
+            figurePath = workspace / "steadyState.png"
+            self._signalFigure(plan, signals, maskDescription, figurePath)
+
+            # Prepare every run's events before changing any run.
+            actionID = self.actionHistory[-1].actionID
+            prepared, declarations = [], []
+            for record, signal in zip(plan["runs"], signals):
+                runData = session.runs[record["runIndex"]].data
+                originalEvents = list(runData.events)
+                removedPositions = set([index for index, event in enumerate(originalEvents) if event.type == "volumeTrigger"][:self.nVolumes])
+                events = [event for index, event in enumerate(originalEvents) if index not in removedPositions]
+                removal = {"actionID": actionID, "scanUUID": record["scanUUID"], "scanIndex": record["scanIndex"], "count": self.nVolumes, "acquisitionVolumeIndices": record["removing"], "timestamps": record["removedTriggerTimestamps"]}
+                prepared.append((runData, originalEvents, events, removal))
+                declarations.append({
+                    **{key: record[key] for key in ("scanUUID", "scanIndex", "runIndex", "behaviorDataUUID", "nVolumesBefore", "nVolumesAfter", "nTriggersBefore", "nTriggersAfter", "removedTriggerTimestamps", "trSeconds")},
+                    "discardedVolumeIndices": sorted(record["previouslyRemoved"] + record["removing"]),
+                    "removedVolumeIndices": record["removing"],
+                    "signal": signal,
+                })
+
+            for runData, originalEvents, events, removal in prepared:
+                if len(runData.events) != len(originalEvents) or any(current is not original for current, original in zip(runData.events, originalEvents)):
+                    raise ValueError("An event collection changed while preparing the volume removal.")
+
+            # Attach the figure, keeping the extension at the end of a versioned name.
+            attachmentName, suffix = f"{self.outputName}_steadyState.png", 2
+            while attachmentName in session.derivedFiles:
+                attachmentName = f"{self.outputName}_steadyState_v{suffix}.png"
+                suffix += 1
+            identity = pglExternalTool._fileIdentity(figurePath)
+            session.addDerivedFile(attachmentName, figurePath, mediaType="image/png")
+            if any(session.derivedFiles[attachmentName][key] != identity[key] for key in ("sha256", "size_bytes")):
+                raise ValueError("The signal figure changed while it was attached.")
+
+            # Running again with the same name supersedes the earlier record;
+            # each record lists every volume removed so far for its scans.
+            previous = next((
+                record["productID"] for entry in reversed(session.actionHistory)
+                if entry.actionStatus == pglActionStatus.SUCCESS
+                for record in entry.actionProducts
+                if record.get("name") == self.outputName and record.get("kind") == "volumeDiscard" and record.get("recordStatus") == "committed"
+            ), None)
+            figureRole = "figures/steadyState.png"
+            product = self.registerProduct(
+                self.outputName, "volumeDiscard", session=session, files={figureRole: attachmentName}, supersedesProductID=previous,
+                metadata={
+                    "schemaVersion": 1,
+                    "operation": "removeSteadyStateVolumes",
+                    "nVolumes": self.nVolumes,
+                    "volumeDiscards": declarations,
+                    "signalMask": maskDescription,
+                    "figureRole": figureRole,
+                    "supportArtifacts": [{"role": figureRole, "relativePath": figureRole}],
+                },
+            )
+
+            # Apply: triggers, BIDS sidecars, and the stale behavioral cache.
+            self._executionApplication["applicationStatus"] = "running"
+            try:
+                for runData, originalEvents, events, removal in prepared:
+                    runData.events = events
+                    runData.discardedVolumeTriggers = [*runData.discardedVolumeTriggers, removal]
+                for record in plan["runs"]:
+                    scan = session.mri.scans[record["scanIndex"]]
+                    previousCount = scan.sidecar.get("NumberOfVolumesDiscardedByUser", 0)
+                    if type(previousCount) is not int or previousCount < 0: previousCount = 0
+                    scan.sidecar = {**scan.sidecar, "NumberOfVolumesDiscardedByUser": previousCount + self.nVolumes}
+                # The cached matrix holds the removed triggers; it is rebuilt from the runs on next use.
+                if "behavior" in session.dataMatrices:
+                    session.dataMatrices = {name: matrix for name, matrix in session.dataMatrices.items() if name != "behavior"}
+            except BaseException:
+                # Framework failure handling marks the session unsafe to save.
+                self._executionApplication["applicationStatus"] = "failed"
+                raise
+
+            self._productID = product["productID"]
+            self._executionApplication.update({"applicationStatus": "applied", "productID": self._productID, "nAffectedProducts": len(plan["affected"]), "runs": [{key: record[key] for key in ("runIndex", "scanIndex", "removing", "nVolumesAfter", "nTriggersAfter")} for record in plan["runs"]]})
+            return session
+
+        ################################################################
+        # Report only after successful execution/history finalization
+        ################################################################
+        def _afterSuccess(self, session):
+            product = session.getProduct(productID=self._productID) if self._productID else None
+            if product is None: return
+            for record in product.metadata["volumeDiscards"]:
+                signal = record["signal"]
+                removed = ", ".join(f"{value:+.1f}%" for value in signal["removedPercentChange"])
+                spread = f" (steady-state SD {signal['steadyStateSD']:.2f}%)" if signal["steadyStateSD"] is not None else ""
+                line = f"Run {record['runIndex']} ↔ scan {record['scanIndex']}: removed {removed}; first kept {signal['firstKeptPercentChange']:+.2f}%{spread}; {record['nVolumesAfter']} volumes left"
+                pglMessages.message(line)
+            flagged = [record["runIndex"] for record in product.metadata["volumeDiscards"] if record["signal"]["flagged"]]
+            if flagged:
+                pglMessages.warning(f"Run(s) {flagged}: the first kept volume is still more than 3 SD above steady state. Check the figure, and consider running again to remove more volumes.", level=1)
+            nAffected = self._executionApplication.get("nAffectedProducts", 0)
+            if nAffected: pglMessages.message(f"{nAffected} existing product(s) may need recomputing (listed in the plan above).")
+            pglMessages.message("Use session.saveSession() to save the change in a new checkpoint.")
+            if self.showFigure: product.display(cacheDirectory=self.cacheDirectory)
+
+        ################################################################
+        # Show the saved signal figure
+        ################################################################
+        @classmethod
+        def displayProduct(cls, product, *, cacheDirectory=None):
+            """Show the figure of each run's mean signal around the removed volumes."""
+            return product.displayArtifacts(role=product.metadata["figureRole"], cacheDirectory=cacheDirectory)
 
     ################################################################
     # Export a new mrTools session
@@ -454,7 +934,8 @@ end
                             acquired = f", acquired {local.strftime('%Y-%m-%d %H:%M:%S')} {local.tzname()}"
                         except ValueError:
                             acquired = f", acquired {timestamp}"
-                    sessionInfo = (tuple(int(value) for value in dims[:3]), int(dims[3]), tuple(float(value) for value in summary.get("voxelDims") or ()), summary.get("trSeconds"))
+                    # Volumes removed by mriRemoveSteadyStateVolumes are not exported.
+                    sessionInfo = (tuple(int(value) for value in dims[:3]), int(dims[3]) - len(session.mri.getDiscardedVolumes(record["scanIndex"])), tuple(float(value) for value in summary.get("voxelDims") or ()), summary.get("trSeconds"))
                     lines.append(f"      session: scan {record['scanIndex']} {scan.name.split(': ')[0]}{acquired} — {describe(*sessionInfo)}")
                 else:
                     lines.append("      session: (none)")
@@ -765,16 +1246,18 @@ end
                 if data is None: raise ValueError("The matched run has no recorded volume triggers.")
                 triggerTimes = [event.timestamp for event in data.events if event.type == "volumeTrigger"]
                 if record["stageID"].startswith("acquisition:"):
-                    nAcquired = record["volumeCount"]
+                    nAcquired = record["acquiredVolumeCount"]
                 else:
                     scan = session.mri.scans[record["scanIndex"]]
                     snapshot = scan.sourceMetadata.get("nifti")
                     if snapshot is None:
                         snapshot = pglMRINiftiMetadata.readBacking(scan._backing) if scan._backing is not None else pglMRINiftiMetadata.read(scan.localPath)
                     nAcquired = snapshot["fields"]["dim"][4]
-                if len(triggerTimes) != nAcquired:
+                # Leading volumes removed with their triggers still count as acquired.
+                triggerOffset = run.getDiscardedVolumeCount()
+                if len(triggerTimes) + triggerOffset != nAcquired:
                     raise ValueError(
-                        f"Found {len(triggerTimes)} behavioral triggers for {nAcquired} acquired volumes. "
+                        f"Found {len(triggerTimes)} behavioral triggers (plus {triggerOffset} removed) for {nAcquired} acquired volumes. "
                         "Check the scan/run match and trigger log."
                     )
             except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
@@ -784,8 +1267,8 @@ end
             rows = {volume: index for index, volume in enumerate(indices, 1)}
             halfTR = record["trSeconds"] / 2
             onsets = [
-                rows[volume] for volume, timestamp in zip(info.volumes[0], info.onsetTimestamps[0])
-                if volume in rows and triggerTimes[0] - halfTR <= timestamp < triggerTimes[-1] + halfTR
+                rows[volume + triggerOffset] for volume, timestamp in zip(info.volumes[0], info.onsetTimestamps[0])
+                if volume is not None and volume + triggerOffset in rows and triggerTimes[0] - halfTR <= timestamp < triggerTimes[-1] + halfTR
             ]
             stimVolumes = sorted(set(onsets))
             outsideCount = info.nTrialsTotal - len(onsets)
@@ -910,6 +1393,8 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             from pathlib import Path
             from tempfile import TemporaryDirectory
 
+            import nibabel as nib
+
             from .pglExternalTools import pglExternalTool, pglMATLAB, pglToolSetupError
             from .pglPipeline import pglActionStatus
 
@@ -949,7 +1434,17 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                         if group == "Raw":
                             path = self._copyNifti(session.mri.scans[record["scanIndex"]], timeSeries, stem)
                             image, tr = self._readNifti(path, 4)
+                            record["acquiredVolumeCount"] = image.shape[3]
                             indices = list(range(image.shape[3]))
+                            # Rewrite without volumes removed by mriRemoveSteadyStateVolumes.
+                            discarded = set(session.mri.getDiscardedVolumes(record["scanIndex"]))
+                            if discarded:
+                                indices = [index for index in indices if index not in discarded]
+                                if indices != list(range(indices[0], indices[-1] + 1)):
+                                    raise ValueError(f"Scan {record['scanIndex']}: removed volumes must be leading volumes to export.")
+                                # The slicer reads the kept volumes into memory before the file is replaced.
+                                nib.save(image.slicer[..., indices[0]:indices[-1] + 1], str(path))
+                                image, tr = self._readNifti(path, 4)
                         else:
                             path = timeSeries / f"{stem}.nii"
                             image, tr, indices = self._writeCorrected(session.mri, record, path, staging)
@@ -4859,9 +5354,12 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     if any(right != left + 1 for left, right in zip(volumeIndices, volumeIndices[1:])):
                         raise ValueError("GLMsingle requires consecutive, ordered MRI volumes.")
 
-                    # Established behavioral correspondence supplies original
-                    # acquisition indices. Map them to the selected data rows.
+                    # Behavioral trigger index k is acquisition volume k + the
+                    # number of leading volumes removed with their triggers
+                    # (mriRemoveSteadyStateVolumes). Map them to data rows.
                     volumeRows = {original: row for row, original in enumerate(volumeIndices)}
+                    triggerOffset = run.getDiscardedVolumeCount()
+                    firstTrigger = next((event.timestamp for event in run.data.events if event.type == "volumeTrigger"), None) if triggerOffset else None
                     rows = []
                     seenTrials, seenStimulusIDs = set(), set()
 
@@ -4942,15 +5440,22 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                             trialNum = int(trialNum)
                             seenTrials.add(trialNum)
 
-                            if not validIndex(volume) or int(volume) not in volumeRows:
+                            if not validIndex(volume) or int(volume) + triggerOffset not in volumeRows:
                                 raise ValueError(
                                     f"Run {runIndex}, trial {trialNum}: onset volume "
                                     f"{volume!r} is unavailable in the selected MRI data."
                                 )
                             if not finiteNumber(timestamp) or not finiteNumber(startTime):
                                 raise ValueError("Trial onset times must be finite.")
+                            # The nearest kept trigger would misplace an onset inside removed volumes.
+                            if firstTrigger is not None and timestamp < firstTrigger - tr / 2:
+                                raise ValueError(
+                                    f"Run {runIndex}, trial {trialNum}: the onset is {firstTrigger - timestamp:.2f} s before "
+                                    f"the first kept volume, inside the {triggerOffset} volume(s) removed by "
+                                    "mriRemoveSteadyStateVolumes. Remove fewer volumes, or leave this run out with scanIndices."
+                                )
 
-                            originalVolume = int(volume)
+                            originalVolume = int(volume) + triggerOffset
                             rows.append({
                                 "fitRunIndex": fitRunIndex,
                                 "scanIndex": scanIndex,

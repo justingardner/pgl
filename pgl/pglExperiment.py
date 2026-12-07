@@ -461,7 +461,27 @@ class pglExperimentBase(pglStateDataSettings):
         if index == len(times): return len(times) - 1
 
         return index - 1 if timestamp - times[index - 1] <= times[index] - timestamp else index
-    
+
+    ################################################################
+    # Number of leading volumes removed with their triggers
+    ################################################################
+    def getDiscardedVolumeCount(self):
+        """Volumes: Return how many leading volumes were removed from this run.
+
+        pglActionsMRI.mriRemoveSteadyStateVolumes removes the first volume
+        triggers of a run together with the matching MRI volumes. Behavioral
+        trigger index k (for example, getTrialsInfo() volumes) then
+        corresponds to original acquisition volume k + this count.
+
+        Returns 0 when no volumes were removed or data is unavailable.
+
+        Example:
+            offset = session.runs[0].getDiscardedVolumeCount()
+        """
+        data = self.data
+        if data is None: return 0
+        return sum(int(record.get("count", 0)) for record in getattr(data, "discardedVolumeTriggers", None) or [])
+
     def getMainTask(self, *, verbose=False):
         """Tasks #2: Return the explicitly marked or heuristically selected main task.
 
@@ -6957,6 +6977,8 @@ class pglExperimentData(pglTraitSettings):
     startDateTime = Unicode("", help="Experiment start date and time in ISO format")
     endTime = Float(0.0, help="Time in secs of end of experiment")
     events = List(Instance(pglEvent), default_value=[], help="List of events from experiment")
+    # One record per removal of leading volume triggers (pglActionsMRI.mriRemoveSteadyStateVolumes).
+    discardedVolumeTriggers = List(Dict(), default_value=[], help="Records of leading volume triggers removed with their MRI volumes")
 
     # make sure that any settings that the experimenter writes into settings get saved
     _serializeUnregisteredFields = True

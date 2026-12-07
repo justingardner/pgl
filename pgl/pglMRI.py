@@ -2375,7 +2375,9 @@ class pglMRI(pglActionable, pglHelp):
             Invalid scan selection or missing source configuration warns and
             returns None. Storage, format, and integrity failures propagate.
 
-        Always reads the original acquisition source. Does not use scan.data,
+        Always reads the original acquisition source with every volume,
+        including volumes removed by mriRemoveSteadyStateVolumes; use
+        getDataMatrix(source="raw") to leave those out. Does not use scan.data,
         which may contain working-image edits.
 
         Deferred sources may require complete download/materialization.
@@ -2673,8 +2675,63 @@ class pglMRI(pglActionable, pglHelp):
                     }
 
         return stages, bindings
-    
-    def getDataMatrix(self, scanNum=0, *, source=None, stageID=None, lazy=True, cacheDirectory=None):
+
+    # ========================================================================
+    def _getCommittedVolumeDiscards(self):
+        """Collect removed acquisition volumes from committed history products.
+
+        Declared by pglActionsMRI.mriRemoveSteadyStateVolumes as products of
+        kind "volumeDiscard" whose metadata["volumeDiscards"] lists, per scan,
+        the cumulative discardedVolumeIndices (original acquisition indices).
+
+        Returns {scanUUID: {"volumeIndices": sorted list, "productIDs": list}}.
+        Reads metadata only. An unattached collection has no discards.
+        """
+        from .pglPipeline import pglActionStatus
+
+        session = self._getSession(required=False)
+        if session is None: return {}
+
+        discards = {}
+        for entry in session.actionHistory:
+            if entry.actionStatus != pglActionStatus.SUCCESS: continue
+            for product in entry.actionProducts:
+                if product.get("kind") != "volumeDiscard" or product.get("recordStatus") != "committed": continue
+                for record in (product.get("metadata") or {}).get("volumeDiscards", []):
+                    indices = record.get("discardedVolumeIndices")
+                    if type(indices) is not list or any(type(index) is not int or index < 0 for index in indices):
+                        raise ValueError(f"Volume-discard product {product.get('name')!r} has invalid discardedVolumeIndices.")
+                    current = discards.setdefault(record["scanUUID"], {"volumeIndices": set(), "productIDs": []})
+                    current["volumeIndices"].update(indices)
+                    if product["productID"] not in current["productIDs"]: current["productIDs"].append(product["productID"])
+
+        return {scanUUID: {"volumeIndices": sorted(value["volumeIndices"]), "productIDs": value["productIDs"]} for scanUUID, value in discards.items()}
+
+    # ========================================================================
+    def getDiscardedVolumes(self, scanNum=0):
+        """Data: Return the original acquisition volume indices removed from a scan.
+
+        Volumes removed by pglActionsMRI.mriRemoveSteadyStateVolumes are left
+        out of every getDataMatrix() view unless includeDiscarded=True. Returns an
+        empty list when none were removed, or None after a warning for an
+        invalid scanNum.
+
+        Example:
+            removed = session.mri.getDiscardedVolumes(4)   # e.g. [0, 1]
+        """
+        from numbers import Integral
+
+        from .pglMessages import pglMessages
+
+        scans = list(self.scans)
+        if isinstance(scanNum, (bool, np.bool_)) or not isinstance(scanNum, Integral) or not 0 <= int(scanNum) < len(scans):
+            validRange = f"0 through {len(scans) - 1}" if scans else "(no scans)"
+            pglMessages.warning(f"scanNum {scanNum!r} is not a valid scan index. Valid indices: {validRange}.", level=1)
+            return None
+        record = self._getCommittedVolumeDiscards().get(scans[int(scanNum)].uuid)
+        return list(record["volumeIndices"]) if record else []
+
+    def getDataMatrix(self, scanNum=0, *, source=None, stageID=None, includeDiscarded=False, lazy=True, cacheDirectory=None):
         """Data #1: Return a selected MRI image as a voxel-by-volume pglDataMatrix.
 
         scanNum:
@@ -2683,6 +2740,13 @@ class pglMRI(pglActionable, pglHelp):
         source:
             None or "current": current committed replacement, otherwise raw.
             "raw": explicitly read the original acquisition.
+
+        includeDiscarded:
+            False (default) leaves out volumes removed by
+            pglActionsMRI.mriRemoveSteadyStateVolumes (see
+            getDiscardedVolumes()), for every source and stage, raw included.
+            True keeps them, for example to inspect the removed volumes.
+        The originalVolumeIndex coordinate keeps acquisition numbering.
 
         stageID:
             Exact retained stage, or acquisition:<scanUUID>.
@@ -2732,6 +2796,8 @@ class pglMRI(pglActionable, pglHelp):
                 raise ValueError("Supply source or stageID, not both.")
         if type(lazy) is not bool:
             raise TypeError("lazy must be Boolean.")
+        if type(includeDiscarded) is not bool:
+            raise TypeError("includeDiscarded must be Boolean.")
 
         scans = list(self.scans)
         if isinstance(scanNum, (bool, np.bool_)) or not isinstance(scanNum, Integral):
@@ -2810,6 +2876,25 @@ class pglMRI(pglActionable, pglHelp):
             producerActionID = binding["producerActionID"]
 
         view = pglMRIData.getDataMatrix(imageMatrix, lazy=lazy)
+
+        # Leave out volumes removed by mriRemoveSteadyStateVolumes from every
+        # source, raw included, unless the caller explicitly asks for them.
+        discarded = None if includeDiscarded else self._getCommittedVolumeDiscards().get(scanUUID)
+        if discarded:
+            originalIndices = view.coords["originalVolumeIndex"].values
+            kept = np.flatnonzero(~np.isin(originalIndices, discarded["volumeIndices"]))
+            if kept.size == 0:
+                raise ValueError(f"Every volume of scan {scanNum} was removed by a volume-discard product.")
+            attrs = deepcopy(view.attrs)
+            view = view.isel(volume=kept)
+            attrs["pglMRI"]["volumeIndices"] = [int(index) for index in originalIndices[kept]]
+            view.attrs = attrs
+            # Inside an action, resolving by exact ID records the dependency.
+            session = self._getSession()
+            for productID in discarded["productIDs"]:
+                if pglProductSelector(productID=productID, kind="volumeDiscard").resolve(session) is None:
+                    raise ValueError("A volume-discard product could not be resolved.")
+
         result = pglDataMatrix(view, name=f"{scan.name or scanUUID} data")
 
         # This records the selection, not a claim that a new processing action
@@ -2827,8 +2912,11 @@ class pglMRI(pglActionable, pglHelp):
             "selection": {
                 "source": source,
                 "stageID": stageID,
+                "includeDiscarded": includeDiscarded,
                 "lazy": lazy,
             },
+            "discardedVolumeIndices": list(discarded["volumeIndices"]) if discarded else [],
+            "volumeDiscardProductIDs": list(discarded["productIDs"]) if discarded else [],
             "sourceProvenance": deepcopy(imageMatrix.provenance),
         }
 
