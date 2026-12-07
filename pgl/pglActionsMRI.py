@@ -1493,6 +1493,483 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             return session
 
     ################################################################
+    # Export the session's MRI data as a BIDS dataset
+    ################################################################
+    class exportBIDS(pglAction):
+        """Export this session's MRI scans and trial events as a BIDS dataset.
+
+        Writes into destination, a BIDS dataset folder that is created if
+        missing (its parent must exist). Other subjects and sessions already
+        in the dataset are kept; an existing folder for this subject and
+        session is never replaced, so the export stops instead.
+
+        sub-<subject>/ses-<session>/:
+            func/: each scan matched to a run (session.getScanRunMatches()), as
+                _task-<task>_run-<NN>_bold.nii.gz with its JSON sidecar
+                (TaskName and RepetitionTime added) and _events.tsv. Volumes
+                removed by mriRemoveSteadyStateVolumes are left out and the
+                sidecar's NumberOfVolumesDiscardedByUser records them.
+                Events: onset in seconds from the first exported volume
+                (negative before it), duration from the task's fixed segment
+                length (n/a otherwise), trial_type (stimulus name, or "blank"),
+                trial_number and stim_id. Onsets are the start of segmentNum,
+                or trial START when segmentNum=None.
+            anat/: anatomical scans found by name (or anatomyScanIndices):
+                MP2RAGE parts as inv-1/inv-2_MP2RAGE, UNIT1 and T1map, other
+                scans as T1w, T2w or FLAIR.
+            fmap/: reverse phase-encode and spin-echo EPI scans as
+                _acq-<se|bold>_dir-<XX>_epi, with IntendedFor listing the runs
+                closest in acquisition order. Needs PhaseEncodingDirection in
+                the sidecars, which scans converted from DICOM have.
+        derivatives/pgl/ (derivatives=True): the current motion-corrected
+            images as _desc-preproc_bold.nii and AFNI motion parameters as
+            _desc-motion_timeseries.tsv. Slow when images are stored remotely.
+
+        dataset_description.json, README, participants.tsv and
+        task-<task>_events.json are created when missing; participants.tsv
+        gains this subject. Files are written to a hidden staging folder and
+        moved into place only after every file was written.
+
+        Usage:
+            session.exportBIDS("~/data/bids/nsd-mini")
+            session.exportBIDS("~/data/bids/nsd-mini", derivatives=True)
+        Validate with: deno run -A jsr:@bids/validator ~/data/bids/nsd-mini
+        """
+
+        destination = Unicode("", help="BIDS dataset folder; created if missing (its parent must exist)")
+        subjectLabel = Unicode(default_value=None, allow_none=True, help="BIDS subject label; None uses the session subject ID without punctuation")
+        sessionLabel = Unicode(default_value=None, allow_none=True, help="BIDS session label; None uses the acquisition date as YYYYMMDD")
+        scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Matched functional scans to export; None exports every matched scan")
+        taskName = Unicode(default_value=None, allow_none=True, help="Behavioral task for the events; None uses each run's main task")
+        segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based segment whose start is each event onset; None uses trial START")
+        anatomy = Bool(True, help="Export anatomical scans to anat/")
+        anatomyScanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Anatomical scans to export; None finds them by name")
+        fieldMaps = Bool(True, help="Export reverse phase-encode and spin-echo EPI scans to fmap/")
+        derivatives = Bool(False, help="Also export the current motion-corrected images and motion parameters to derivatives/pgl")
+        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override")
+
+        bidsVersion = "1.10.0"
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+            self._summary = None
+
+        ################################################################
+        # Configure and print the plan
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            super().configure(session=session, **kwargs)
+            if session is None: return
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"exportBIDS: {error}")
+                return
+            self._printPlan(plan)
+
+        ################################################################
+        # Decide every file to write, without writing anything
+        ################################################################
+        def _plan(self, session):
+            import re
+            from datetime import datetime
+            from pathlib import Path
+
+            from .pglSession import pglSession
+
+            if not isinstance(session, pglSession): raise TypeError("Supply a pglSession.")
+            if not self.destination.strip(): raise ValueError("Supply the BIDS dataset folder, for example session.exportBIDS('~/data/bids/myStudy').")
+            root = Path(self.destination).expanduser().absolute()
+            if not root.parent.is_dir(): raise ValueError(f"The parent folder {root.parent} does not exist. Create it first.")
+            if root.exists() and not root.is_dir(): raise ValueError(f"{root} exists and is not a folder.")
+            description = root / "dataset_description.json"
+            if root.is_dir() and any(root.iterdir()) and not description.is_file():
+                raise ValueError(f"{root} is not empty and has no dataset_description.json, so it is not a BIDS dataset. Choose an empty or new folder.")
+            if session.mri is None or not session.mri.scans: raise ValueError("The session has no MRI scans.")
+            matches = session.getScanRunMatches() if session.scanRunCorrespondence is not None else []
+            if not matches:
+                raise ValueError("No MRI scans are matched to behavioral runs, so the functional runs and their events are unknown. Match them first with pglActionsMRI.matchScansToRuns or session.setScanRunMatches().")
+
+            # Labels: letters and digits only.
+            clean = lambda text: re.sub(r"[^A-Za-z0-9]", "", str(text or ""))
+            subject = clean(self.subjectLabel if self.subjectLabel is not None else session.subjectID)
+            if not subject: raise ValueError("The session has no subject ID. Supply subjectLabel.")
+            if self.sessionLabel is not None: sessionLabel = clean(self.sessionLabel)
+            else:
+                acquired = session.info().get("acquisitionDateTime")
+                sessionLabel = datetime.fromisoformat(acquired).strftime("%Y%m%d") if acquired else ""
+            if not sessionLabel: raise ValueError("The acquisition date is unknown. Supply sessionLabel.")
+            prefix = f"sub-{subject}_ses-{sessionLabel}"
+            sessionPath = Path(f"sub-{subject}") / f"ses-{sessionLabel}"
+            if (root / sessionPath).exists():
+                raise ValueError(f"{root / sessionPath} already exists. Export to another dataset folder, choose another sessionLabel, or remove that folder first.")
+            derivativesPath = Path("derivatives") / "pgl" / sessionPath
+            if self.derivatives and (root / derivativesPath).exists():
+                raise ValueError(f"{root / derivativesPath} already exists. Remove it first, or export without derivatives.")
+
+            scans = list(session.mri.scans)
+            byScan = dict(matches)
+            selected = sorted(byScan) if self.scanIndices is None else sorted(self.scanIndices)
+            unmatched = [index for index in selected if index not in byScan]
+            if unmatched: raise ValueError(f"Scan(s) {unmatched} are not matched to a run. Matched scans: {sorted(byScan)}.")
+            label = lambda index: " ".join((scans[index].name or f"Scan {index}").split(": ")[0].split())
+
+            # Functional runs, numbered within each task in acquisition order.
+            func, runCounts = [], {}
+            for scanIndex in selected:
+                runIndex = byScan[scanIndex]
+                run = session.runs[runIndex]
+                events, taskName = self._events(run)
+                task = clean(taskName)
+                if not task: raise ValueError(f"Run {runIndex}: the task name {taskName!r} has no letters or digits.")
+                runCounts[task] = runCounts.get(task, 0) + 1
+                stem = f"{prefix}_task-{task}_run-{runCounts[task]:02d}"
+                func.append({"scanIndex": scanIndex, "runIndex": runIndex, "name": label(scanIndex), "taskName": taskName, "task": task, "stem": stem, "path": str(sessionPath / "func" / f"{stem}_bold"), "discarded": session.mri.getDiscardedVolumes(scanIndex), "events": events})
+
+            # Anatomy found by name, or the scans given.
+            anat, notes = [], []
+            if self.anatomy:
+                candidates = self.anatomyScanIndices if self.anatomyScanIndices is not None else [index for index in range(len(scans)) if index not in byScan]
+                counts = {}
+                for scanIndex in candidates:
+                    if not 0 <= scanIndex < len(scans): raise ValueError(f"anatomyScanIndices {scanIndex} is out of range.")
+                    kind = self._classifyAnatomy(scans[scanIndex])
+                    if kind is None:
+                        if self.anatomyScanIndices is None: continue
+                        kind = ("T1w", ())
+                        notes.append(f"Scan {scanIndex} ({label(scanIndex)}) was not recognized as an anatomy type; exporting it as T1w.")
+                    counts[kind] = counts.get(kind, 0) + 1
+                    anat.append({"scanIndex": scanIndex, "name": label(scanIndex), "kind": kind})
+                seen = {}
+                for record in anat:
+                    suffix, entities = record["kind"]
+                    run = ""
+                    if counts[record["kind"]] > 1:
+                        seen[record["kind"]] = seen.get(record["kind"], 0) + 1
+                        run = f"_run-{seen[record['kind']]:02d}"
+                    record["stem"] = f"{prefix}{''.join(f'_{key}-{value}' for key, value in entities)}{run}_{suffix}"
+                    record["path"] = str(sessionPath / "anat" / record["stem"])
+
+            # Field maps: reverse phase-encode and spin-echo EPIs on the functional grid.
+            fmap, skippedFieldMaps = [], []
+            if self.fieldMaps:
+                fmap, skippedFieldMaps = self._planFieldMaps(session, func, {record["scanIndex"] for record in anat} | set(byScan), prefix, sessionPath, label)
+
+            # Derivatives: current motion-corrected stages.
+            derived, derivedNote = [], None
+            if self.derivatives:
+                derived, derivedNote = self._planDerivatives(session, func, derivativesPath)
+
+            return {"root": root, "subject": subject, "session": sessionLabel, "sessionPath": sessionPath, "derivativesPath": derivativesPath, "func": func, "anat": anat, "fmap": fmap, "skippedFieldMaps": skippedFieldMaps, "derivatives": derived, "derivativesNote": derivedNote, "notes": notes, "newDataset": not description.is_file()}
+
+        # ==============================================================
+        def _events(self, run):
+            """Return the run's events rows (onset from its first kept volume) and the task name."""
+            import math
+
+            from .pglImage import blankStimulusNum
+
+            info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, includeBlank=True)
+            grouped = info is not None
+            if not grouped: info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True)
+            if info is None: raise ValueError(f"Run {run.experimentSettings.runName if run.experimentSettings else ''}: no task with trials was found. Check taskName.")
+            triggers = [float(event.timestamp) for event in run.data.events if event.type == "volumeTrigger"]
+            if not triggers: raise ValueError("A matched run has no volume triggers, so event onsets cannot be referenced to the scan.")
+
+            duration = "n/a"
+            if self.segmentNum is not None:
+                try:
+                    duration, _ = pglActionsMRI.GLMsingle()._resolveStimDuration(run, info, self.segmentNum, None)
+                except ValueError:
+                    duration = "n/a"
+
+            # TSV cells: no tabs or newlines, n/a when empty.
+            cell = lambda value: " ".join(str(value).split()) or "n/a"
+            rows = []
+            for group in range(info.nGroups):
+                stimulusID = info.stimulusIds[group] if grouped else None
+                trialType = "blank" if grouped and info.stimulusNums[group] == blankStimulusNum else str(info.groupNames[group]) if grouped else "trial"
+                for trialNum, timestamp in zip(info.trialNums[group], info.onsetTimestamps[group]):
+                    if not math.isfinite(timestamp): continue
+                    rows.append({"onset": timestamp - triggers[0], "duration": duration, "trial_type": cell(trialType), "trial_number": int(trialNum), "stim_id": cell(stimulusID) if stimulusID is not None else "n/a"})
+            rows.sort(key=lambda row: (row["onset"], row["trial_number"]))
+            return rows, info.taskName
+
+        # ==============================================================
+        @staticmethod
+        def _classifyAnatomy(scan):
+            """Return (suffix, ((entity, value), ...)) for a recognized 3D anatomy, or None."""
+            import re
+
+            dims = scan.getScanSummary(readHeaders=False)["scanDims"]
+            if dims is None or (len(dims) > 3 and dims[3] > 1) or min(dims[:3]) < 32: return None
+            text = " ".join(str(value) for value in (scan.name, scan.sidecar.get("SeriesDescription"), scan.sidecar.get("ProtocolName")) if value).lower()
+            if re.search(r"scout|localizer|b1map|flash", text): return None
+            if "mp2rage" in text:
+                if re.search(r"inv-?1(?![0-9])", text): return ("MP2RAGE", (("inv", "1"),))
+                if re.search(r"inv-?2(?![0-9])", text): return ("MP2RAGE", (("inv", "2"),))
+                if re.search(r"uni", text): return ("UNIT1", ())
+                if re.search(r"t1_?images|t1_?map", text): return ("T1map", ())
+                return None
+            if re.search(r"flair", text): return ("FLAIR", ())
+            if re.search(r"t2w|t2_space|space_t2|(?<![a-z0-9])t2(?![a-z0-9*])", text): return ("T2w", ())
+            if re.search(r"t1w|mprage|spgr|(?<![a-z0-9])t1(?![a-z0-9])", text): return ("T1w", ())
+            return None
+
+        # ==============================================================
+        @staticmethod
+        def _planFieldMaps(session, func, excluded, prefix, sessionPath, label):
+            """Return (field-map records, skipped scans with reasons)."""
+            import re
+
+            import numpy as np
+
+            scans = list(session.mri.scans)
+            if not func: return [], []
+            funcShape = scans[func[0]["scanIndex"]].getScanSummary(readHeaders=False)["scanDims"][:3]
+            pattern = re.compile(r"rev_?pe|reverse|topup|fmap|field_?map|pepolar|ep2d_se|spin_?echo|(?<![a-z0-9])se(?![a-z0-9])", re.IGNORECASE)
+            candidates = [index for index in range(len(scans)) if index not in excluded and pattern.search(label(index)) and list(scans[index].getScanSummary(readHeaders=False)["scanDims"][:3]) == list(funcShape)]
+            records, skipped = [], []
+            for scanIndex in candidates:
+                scan = scans[scanIndex]
+                image = scan.data
+                direction = scan.sidecar.get("PhaseEncodingDirection")
+                if not isinstance(direction, str) or direction.rstrip("-") not in ("i", "j", "k"):
+                    skipped.append({"scanIndex": scanIndex, "name": label(scanIndex), "reason": "no PhaseEncodingDirection in its sidecar"})
+                    continue
+                # Direction label from where phase encoding points in RAS space.
+                axis = "ijk".index(direction[0])
+                vector = np.asarray(image.affine)[:3, axis] * (-1 if direction.endswith("-") else 1)
+                component = int(np.argmax(np.abs(vector)))
+                labels = (("RL", "LR"), ("AP", "PA"), ("SI", "IS"))[component]
+                records.append({"scanIndex": scanIndex, "name": label(scanIndex), "dir": labels[1] if vector[component] > 0 else labels[0], "acq": "se" if re.search(r"ep2d_se|spin_?echo|(?<![a-z0-9])se(?![a-z0-9])", label(scanIndex), re.IGNORECASE) else "bold"})
+
+            # Number duplicates, and point each run at the nearest field-map set.
+            counts, seen = {}, {}
+            for record in records: counts[(record["acq"], record["dir"])] = counts.get((record["acq"], record["dir"]), 0) + 1
+            for record in records:
+                key = (record["acq"], record["dir"])
+                run = ""
+                if counts[key] > 1:
+                    seen[key] = seen.get(key, 0) + 1
+                    run = f"_run-{seen[key]:02d}"
+                record["stem"] = f"{prefix}_acq-{record['acq']}_dir-{record['dir']}{run}_epi"
+                record["path"] = str(sessionPath / "fmap" / record["stem"])
+                record["intendedFor"] = []
+            # Sets are field maps acquired together (consecutive scan indices).
+            sets = []
+            for record in records:
+                if sets and record["scanIndex"] - sets[-1][-1]["scanIndex"] <= 2: sets[-1].append(record)
+                else: sets.append([record])
+            for runRecord in func:
+                if not sets: break
+                nearest = min(sets, key=lambda members: min(abs(member["scanIndex"] - runRecord["scanIndex"]) for member in members))
+                for member in nearest: member["intendedFor"].append(runRecord["path"])
+            # Leave out sets that no exported run uses, for example when scanIndices selects a few runs.
+            return [record for record in records if record["intendedFor"]], skipped
+
+        # ==============================================================
+        @staticmethod
+        def _planDerivatives(session, func, derivativesPath):
+            """Return (derivative records, note) for runs whose current stage is motion corrected."""
+            from .pglMRI import pglMRIData
+            from .pglPipeline import pglActionStatus
+
+            stages, _ = session.mri._getCommittedImageStages()
+            motionProducts = [record for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS for record in entry.actionProducts if record.get("kind") == "rigidMotion" and record.get("recordStatus") == "committed"]
+            records, missing = [], []
+            for runRecord in func:
+                scan = session.mri.scans[runRecord["scanIndex"]]
+                stage = pglMRIData._resolveImageStage(scan.uuid, stages)
+                if stage is None:
+                    missing.append(runRecord["scanIndex"])
+                    continue
+                motion = next(((product, item) for product in motionProducts for item in product["metadata"].get("scans", []) if item.get("scanUUID") == scan.uuid), None)
+                records.append({"scanIndex": runRecord["scanIndex"], "stageID": stage["stageID"], "stem": runRecord["stem"], "path": str(derivativesPath / "func" / runRecord["stem"]), "rawPath": runRecord["path"], "motion": motion})
+            note = f"Scan(s) {missing} have no motion-corrected images, so they have no derivatives. Run pglActionsMRI.mriEstimateMotionAFNI first." if missing else None
+            return records, note
+
+        # ==============================================================
+        def _printPlan(self, plan):
+            pglMessages.printHeader("BIDS export plan")
+            pglMessages.print(f"Dataset: {plan['root']}{' (new)' if plan['newDataset'] else ''}")
+            pglMessages.print(f"Subject sub-{plan['subject']}, session ses-{plan['session']}:")
+            for record in plan["func"]:
+                removed = f", without removed volume(s) {record['discarded'][0]}–{record['discarded'][-1]}" if record["discarded"] else ""
+                pglMessages.print(f"  func  scan {record['scanIndex']:>2} ↔ run {record['runIndex']}: {record['stem']}_bold (+ {len(record['events'])} events){removed}")
+            for record in plan["anat"]: pglMessages.print(f"  anat  scan {record['scanIndex']:>2} {record['name']}: {record['stem']}")
+            for record in plan["fmap"]: pglMessages.print(f"  fmap  scan {record['scanIndex']:>2} {record['name']}: {record['stem']} (for {len(record['intendedFor'])} run(s))")
+            for record in plan["derivatives"]: pglMessages.print(f"  derivatives  scan {record['scanIndex']:>2}: {record['stem']}_desc-preproc_bold" + (", motion parameters" if record["motion"] else ""))
+            for note in plan["notes"]: pglMessages.warning(note, level=1)
+            if plan["skippedFieldMaps"]:
+                names = ", ".join(f"{record['scanIndex']} ({record['name']})" for record in plan["skippedFieldMaps"])
+                pglMessages.warning(f"Field-map scans {names} were left out: they have no PhaseEncodingDirection in their sidecars. Scans loaded from Flywheel NIfTI files lack the dcm2niix sidecar; load the session from DICOM (pglActions.loadFlywheel, the default) to export field maps.", level=1)
+            if plan["derivativesNote"]: pglMessages.warning(plan["derivativesNote"], level=1)
+
+        ################################################################
+        # Write everything into staging, then move it into the dataset
+        ################################################################
+        def _run(self, session):
+            import json
+            import os
+            import shutil
+            import tempfile
+            from pathlib import Path
+
+            import nibabel as nib
+            import numpy as np
+
+            from .pglInfo import pglInfo
+
+            self._summary = None
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                self.setError(f"Nothing was exported: {error}")
+                return None
+
+            root = plan["root"]
+            root.mkdir(exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=".pgl-bids-", dir=root))
+            written = []
+
+            def writeJSON(path, value):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+            def writeImage(scanIndex, relative, discarded):
+                """Copy the cached acquisition, leaving out removed leading volumes; return the file name."""
+                scan = session.mri.scans[scanIndex]
+                scan.data   # resolves the local cached copy and the sidecar
+                source = Path(scan.localPath)
+                extension = ".nii.gz" if source.name.lower().endswith(".nii.gz") else ".nii"
+                path = staging / f"{relative}{extension}"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if discarded:
+                    image = nib.load(str(source))
+                    first = max(discarded) + 1
+                    if sorted(discarded) != list(range(first)): raise ValueError(f"Scan {scanIndex}: removed volumes must be leading volumes to export.")
+                    nib.save(image.slicer[..., first:], str(path))
+                else:
+                    shutil.copyfile(source, path)
+                written.append(path)
+                return path
+
+            try:
+                for position, record in enumerate(plan["func"]):
+                    statusOutput(f"Writing functional run {position + 1} of {len(plan['func'])}: scan {record['scanIndex']}")
+                    path = writeImage(record["scanIndex"], record["path"], record["discarded"])
+                    record["file"] = path.name
+                    scan = session.mri.scans[record["scanIndex"]]
+                    sidecar = dict(scan.sidecar)
+                    sidecar["TaskName"] = record["taskName"]
+                    if "RepetitionTime" not in sidecar: sidecar["RepetitionTime"] = float(nib.load(str(path)).header.get_zooms()[3])
+                    if record["discarded"] and not sidecar.get("NumberOfVolumesDiscardedByUser"): sidecar["NumberOfVolumesDiscardedByUser"] = len(record["discarded"])
+                    writeJSON(staging / f"{record['path']}.json", sidecar)
+                    eventsPath = staging / f"{record['path'][:-len('_bold')]}_events.tsv"
+                    lines = ["onset\tduration\ttrial_type\ttrial_number\tstim_id"]
+                    for row in record["events"]:
+                        duration = row["duration"] if row["duration"] == "n/a" else f"{row['duration']:.4f}"
+                        lines.append(f"{row['onset']:.4f}\t{duration}\t{row['trial_type']}\t{row['trial_number']}\t{row['stim_id']}")
+                    eventsPath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    written.append(eventsPath)
+
+                for record in plan["anat"]:
+                    statusOutput(f"Writing anatomy: scan {record['scanIndex']}")
+                    writeImage(record["scanIndex"], record["path"], [])
+                    writeJSON(staging / f"{record['path']}.json", dict(session.mri.scans[record["scanIndex"]].sidecar))
+
+                for record in plan["fmap"]:
+                    statusOutput(f"Writing field map: scan {record['scanIndex']}")
+                    writeImage(record["scanIndex"], record["path"], [])
+                    # IntendedFor names the functional files with their actual extensions.
+                    files = {run["path"]: run["file"] for run in plan["func"]}
+                    sidecar = dict(session.mri.scans[record["scanIndex"]].sidecar)
+                    sidecar["IntendedFor"] = [f"bids::{Path(path).parent / files[path]}" for path in record["intendedFor"]]
+                    writeJSON(staging / f"{record['path']}.json", sidecar)
+
+                for position, record in enumerate(plan["derivatives"]):
+                    statusOutput(f"Writing motion-corrected run {position + 1} of {len(plan['derivatives'])}: scan {record['scanIndex']}")
+                    path = staging / f"{record['path']}_desc-preproc_bold.nii"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _, tr, indices = pglActionsMRI.exportToMLR._writeCorrected(session.mri, {"scanIndex": record["scanIndex"], "stageID": record["stageID"]}, path, staging)
+                    written.append(path)
+                    rawFile = next(run["file"] for run in plan["func"] if run["scanIndex"] == record["scanIndex"])
+                    writeJSON(path.with_name(path.name[:-len(".nii")] + ".json"), {"TaskName": next(run["taskName"] for run in plan["func"] if run["scanIndex"] == record["scanIndex"]), "RepetitionTime": tr, "SkullStripped": False, "Sources": [f"bids:raw:{Path(record['rawPath']).parent / rawFile}"], "Description": f"PGL image stage {record['stageID']}: within-run motion correction (and run alignment, when it was applied), on the acquisition grid."})
+                    if record["motion"]:
+                        product, item = record["motion"]
+                        resolved = pglProductSelector(productID=product["productID"], kind="rigidMotion").resolve(session)
+                        parametersFile = resolved.getFile(role=item["motionParametersRole"], cacheDirectory=self.cacheDirectory) if resolved is not None else None
+                        if parametersFile is None: raise ValueError(f"Scan {record['scanIndex']}: the motion parameters could not be retrieved.")
+                        parameters = np.loadtxt(parametersFile, ndmin=2)
+                        if parameters.shape[0] != item["volumeCount"]: raise ValueError(f"Scan {record['scanIndex']}: the motion parameters do not have one row per volume.")
+                        columns = ["afni_roll", "afni_pitch", "afni_yaw", "afni_dS", "afni_dL", "afni_dP"]
+                        tablePath = path.with_name(f"{record['stem']}_desc-motion_timeseries.tsv")
+                        tablePath.write_text("\t".join(columns) + "\n" + "".join("\t".join(f"{value:.6f}" for value in parameters[index]) + "\n" for index in indices), encoding="utf-8")
+                        written.append(tablePath)
+                        writeJSON(tablePath.with_suffix(".json"), {**{name: {"Description": f"AFNI 3dvolreg {name[5:]} relative to volume {item['referenceVolumeIndex']}", "Units": "degrees" if index < 3 else "mm"} for index, name in enumerate(columns)}, "Sources": [f"bids:raw:{Path(record['rawPath']).parent / rawFile}"]})
+
+                # Move the session folders into the dataset, then add dataset files.
+                for relative in (plan["sessionPath"], plan["derivativesPath"]):
+                    if not (staging / relative).exists(): continue
+                    if (root / relative).exists(): raise ValueError(f"{root / relative} appeared during the export; nothing was moved there.")
+                    (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(staging / relative, root / relative)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+
+            repository = pglInfo.getRepoState()
+            generatedBy = [{"Name": "PGL", "Version": str(repository.get("version") or ""), "Description": f"pglActionsMRI.exportBIDS, commit {repository.get('commit') or 'unknown'}"}]
+            if not (root / "dataset_description.json").is_file():
+                writeJSON(root / "dataset_description.json", {"Name": session.experimentName or "PGL export", "BIDSVersion": self.bidsVersion, "DatasetType": "raw", "GeneratedBy": generatedBy})
+            if not (root / "README").is_file():
+                (root / "README").write_text(f"{session.experimentName or 'PGL'} data exported from PGL with pglActionsMRI.exportBIDS.\n\nEvent onsets are in seconds from the first volume of each run; volumes removed before steady state are counted in NumberOfVolumesDiscardedByUser.\n", encoding="utf-8")
+            participants = root / "participants.tsv"
+            rows = participants.read_text(encoding="utf-8").splitlines() if participants.is_file() else ["participant_id"]
+            if f"sub-{plan['subject']}" not in [row.split("\t")[0] for row in rows]:
+                participants.write_text("\n".join(rows + [f"sub-{plan['subject']}" + "\tn/a" * (len(rows[0].split("\t")) - 1)]) + "\n", encoding="utf-8")
+            for task in sorted({record["task"] for record in plan["func"]}):
+                path = root / f"task-{task}_events.json"
+                if not path.is_file():
+                    writeJSON(path, {
+                        "onset": {"Description": "Start of segment" + (f" {self.segmentNum} (zero-based)" if self.segmentNum is not None else "s: trial START") + ", in seconds from the first volume of the run", "Units": "s"},
+                        "duration": {"Description": "Configured length of that task segment", "Units": "s"},
+                        "trial_type": {"Description": "Stimulus name, or blank for a trial without a stimulus"},
+                        "trial_number": {"Description": "Zero-based trial number in the PGL task"},
+                        "stim_id": {"Description": "PGL stimulus identifier"},
+                    })
+            if plan["derivatives"] and not (root / "derivatives" / "pgl" / "dataset_description.json").is_file():
+                writeJSON(root / "derivatives" / "pgl" / "dataset_description.json", {"Name": f"{session.experimentName or 'PGL'} motion correction", "BIDSVersion": self.bidsVersion, "DatasetType": "derivative", "GeneratedBy": generatedBy, "SourceDatasets": [{"URL": "bids:raw"}], "DatasetLinks": {"raw": "../../"}})
+
+            files = sorted(str(path.relative_to(staging)) for path in written)
+            sizes = {name: (root / name).stat().st_size for name in files if (root / name).is_file()}
+            self.registerProduct(
+                f"BIDS export sub-{plan['subject']} ses-{plan['session']} at {root}", "bidsDataset", session=session,
+                metadata={
+                    "schemaVersion": 1,
+                    "destination": str(root),
+                    "subject": plan["subject"],
+                    "session": plan["session"],
+                    "bidsVersion": self.bidsVersion,
+                    "segmentNum": self.segmentNum,
+                    "func": [{key: record[key] for key in ("scanIndex", "runIndex", "taskName", "stem", "discarded")} | {"nEvents": len(record["events"]), "scanUUID": session.mri.scans[record["scanIndex"]].uuid} for record in plan["func"]],
+                    "anat": [{"scanIndex": record["scanIndex"], "stem": record["stem"], "scanUUID": session.mri.scans[record["scanIndex"]].uuid} for record in plan["anat"]],
+                    "fmap": [{"scanIndex": record["scanIndex"], "stem": record["stem"], "intendedFor": record["intendedFor"]} for record in plan["fmap"]],
+                    "derivatives": [{"scanIndex": record["scanIndex"], "stageID": record["stageID"]} for record in plan["derivatives"]],
+                    "files": [{"path": name, "size_bytes": sizes.get(name)} for name in files],
+                },
+            )
+            self._summary = {"root": str(root), "sessionPath": str(root / plan["sessionPath"]), "nFiles": len(files), "nBytes": sum(size for size in sizes.values() if size)}
+            return session
+
+        # ==============================================================
+        def _afterSuccess(self, session):
+            if self._summary is None: return
+            pglMessages.message(f"Exported {self._summary['nFiles']} files ({self._summary['nBytes'] / 1e9:.2f} GB) to {self._summary['sessionPath']}")
+            pglMessages.message(f"Validate with: deno run -A jsr:@bids/validator {self._summary['root']}")
+
+    ################################################################
     # Export a GLMsingle analysis with diagnostic overlays and an interrogator
     ################################################################
     class exportGLMsingleToMLR(pglAction):

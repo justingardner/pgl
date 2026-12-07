@@ -3379,6 +3379,29 @@ class pglSession(pglActionable, pglHelp):
 
         return pglActions.saveNotebook.execute(session=self, checkpointName=checkpointName or "", notebookFile=notebookFile, outputName=outputName, confirm=bool(confirm), saveSession=saveSession, cacheDirectory=cacheDirectory)
 
+    # +++++++++++++++++++++++++++++ exportBIDS +++++++++++++++++++++++++++++++
+    def exportBIDS(self, destination, *, subjectLabel=None, sessionLabel=None, anatomy=True, fieldMaps=True, derivatives=False, scanIndices=None, segmentNum=0, cacheDirectory=None):
+        """Save #4: Export this session's MRI scans and trial events as a BIDS dataset.
+
+        destination is the BIDS dataset folder, created if missing (its
+        parent must exist). Writes sub-<subject>/ses-<session>/ with func/
+        (matched runs, without removed steady-state volumes, and their
+        events.tsv), anat/ and fmap/, adding to a dataset already there.
+        An existing folder for this subject and session is never replaced.
+        derivatives=True also writes the motion-corrected images and motion
+        parameters to derivatives/pgl. Labels default to the subject ID and
+        the acquisition date. Recorded in the session history.
+
+        See help(pglActionsMRI.exportBIDS) for every option.
+
+        Example:
+            session.exportBIDS("~/data/bids/nsd-mini")
+            session.exportBIDS("~/data/bids/nsd-mini", derivatives=True)
+        """
+        from .pglActionsMRI import pglActionsMRI
+
+        return pglActionsMRI.exportBIDS.execute(session=self, destination=str(destination), subjectLabel=subjectLabel, sessionLabel=sessionLabel, anatomy=anatomy, fieldMaps=fieldMaps, derivatives=derivatives, scanIndices=scanIndices, segmentNum=segmentNum, cacheDirectory=cacheDirectory)
+
     # +++++++++++++++++++++++++++ printNotebooks +++++++++++++++++++++++++++++
     def printNotebooks(self, verbose=False):
         """History and products: List notebooks archived by saveNotebook().
