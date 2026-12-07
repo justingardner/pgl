@@ -1516,7 +1516,12 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 or trial START when segmentNum=None.
             anat/: anatomical scans found by name (or anatomyScanIndices):
                 MP2RAGE parts as inv-1/inv-2_MP2RAGE, UNIT1 and T1map, other
-                scans as T1w, T2w or FLAIR.
+                scans as T1w, T2w or FLAIR. When the inversion images lack the
+                metadata BIDS requires for MP2RAGE (RepetitionTimeExcitation,
+                RepetitionTimePreparation, NumberShots and others, which
+                dcm2niix usually does not write), the UNI image is exported as
+                _acq-mp2rage_T1w and the inversion images and T1 map are left
+                out with a warning.
             fmap/: reverse phase-encode and spin-echo EPI scans as
                 _acq-<se|bold>_dir-<XX>_epi, with IntendedFor listing the runs
                 closest in acquisition order. Needs PhaseEncodingDirection in
@@ -1527,7 +1532,9 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
 
         dataset_description.json, README, participants.tsv and
         task-<task>_events.json are created when missing; participants.tsv
-        gains this subject. Files are written to a hidden staging folder and
+        gains this subject. authors and license go into
+        dataset_description.json (added to an existing one if it lacks them).
+        The events description names the PGL version that ran each task. Files are written to a hidden staging folder and
         moved into place only after every file was written.
 
         Usage:
@@ -1546,6 +1553,8 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
         anatomyScanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Anatomical scans to export; None finds them by name")
         fieldMaps = Bool(True, help="Export reverse phase-encode and spin-echo EPI scans to fmap/")
         derivatives = Bool(False, help="Also export the current motion-corrected images and motion parameters to derivatives/pgl")
+        authors = List(Unicode(), default_value=None, allow_none=True, help="Dataset authors for dataset_description.json, one name per entry")
+        license = Unicode(default_value=None, allow_none=True, help="Dataset license for dataset_description.json, for example 'CC0' or 'PDDL'")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override")
 
         bidsVersion = "1.10.0"
@@ -1625,7 +1634,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 if not task: raise ValueError(f"Run {runIndex}: the task name {taskName!r} has no letters or digits.")
                 runCounts[task] = runCounts.get(task, 0) + 1
                 stem = f"{prefix}_task-{task}_run-{runCounts[task]:02d}"
-                func.append({"scanIndex": scanIndex, "runIndex": runIndex, "name": label(scanIndex), "taskName": taskName, "task": task, "stem": stem, "path": str(sessionPath / "func" / f"{stem}_bold"), "discarded": session.mri.getDiscardedVolumes(scanIndex), "events": events})
+                func.append({"scanIndex": scanIndex, "runIndex": runIndex, "name": label(scanIndex), "taskName": taskName, "task": task, "stem": stem, "pglVersion": str(getattr(run.data, "pglVersion", "") or ""), "path": str(sessionPath / "func" / f"{stem}_bold"), "discarded": session.mri.getDiscardedVolumes(scanIndex), "events": events})
 
             # Anatomy found by name, or the scans given.
             anat, notes = [], []
@@ -1650,6 +1659,20 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                         run = f"_run-{seen[record['kind']]:02d}"
                     record["stem"] = f"{prefix}{''.join(f'_{key}-{value}' for key, value in entities)}{run}_{suffix}"
                     record["path"] = str(sessionPath / "anat" / record["stem"])
+
+            # Without the metadata BIDS requires for MP2RAGE, export UNI as T1w only.
+            required = ("InversionTime", "FlipAngle", "MagneticFieldStrength", "RepetitionTimeExcitation", "RepetitionTimePreparation", "NumberShots")
+            inversions = [record for record in anat if record["kind"][0] == "MP2RAGE"]
+            missing = sorted({key for record in inversions for key in required if key not in self._sidecar(scans[record["scanIndex"]])})
+            if missing:
+                dropped = [record for record in anat if record["kind"][0] in ("MP2RAGE", "T1map")]
+                for record in anat:
+                    if record["kind"][0] == "UNIT1":
+                        record["kind"] = ("T1w", (("acq", "mp2rage"),))
+                        record["stem"] = f"{prefix}_acq-mp2rage_T1w"
+                        record["path"] = str(sessionPath / "anat" / record["stem"])
+                anat = [record for record in anat if record not in dropped]
+                notes.append(f"The MP2RAGE inversion images lack required BIDS metadata ({', '.join(missing)}), so the UNI image is exported as acq-mp2rage_T1w and scan(s) {[record['scanIndex'] for record in dropped]} are left out.")
 
             # Field maps: reverse phase-encode and spin-echo EPIs on the functional grid.
             fmap, skippedFieldMaps = [], []
@@ -1695,6 +1718,13 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     rows.append({"onset": timestamp - triggers[0], "duration": duration, "trial_type": cell(trialType), "trial_number": int(trialNum), "stim_id": cell(stimulusID) if stimulusID is not None else "n/a"})
             rows.sort(key=lambda row: (row["onset"], row["trial_number"]))
             return rows, info.taskName
+
+        # ==============================================================
+        @staticmethod
+        def _sidecar(scan):
+            """Return the scan's sidecar, opening its file so the neighboring JSON is read."""
+            scan.data
+            return dict(scan.sidecar)
 
         # ==============================================================
         @staticmethod
@@ -1921,8 +1951,14 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
 
             repository = pglInfo.getRepoState()
             generatedBy = [{"Name": "PGL", "Version": str(repository.get("version") or ""), "Description": f"pglActionsMRI.exportBIDS, commit {repository.get('commit') or 'unknown'}"}]
-            if not (root / "dataset_description.json").is_file():
-                writeJSON(root / "dataset_description.json", {"Name": session.experimentName or "PGL export", "BIDSVersion": self.bidsVersion, "DatasetType": "raw", "GeneratedBy": generatedBy})
+            descriptionPath = root / "dataset_description.json"
+            description = json.loads(descriptionPath.read_text(encoding="utf-8")) if descriptionPath.is_file() else {"Name": session.experimentName or "PGL export", "BIDSVersion": self.bidsVersion, "DatasetType": "raw", "GeneratedBy": generatedBy}
+            changed = not descriptionPath.is_file()
+            for key, value in (("Authors", list(self.authors) if self.authors else None), ("License", self.license)):
+                if value and key not in description:
+                    description[key] = value
+                    changed = True
+            if changed: writeJSON(descriptionPath, description)
             if not (root / "README").is_file():
                 (root / "README").write_text(f"{session.experimentName or 'PGL'} data exported from PGL with pglActionsMRI.exportBIDS.\n\nEvent onsets are in seconds from the first volume of each run; volumes removed before steady state are counted in NumberOfVolumesDiscardedByUser.\n", encoding="utf-8")
             participants = root / "participants.tsv"
@@ -1931,8 +1967,10 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                 participants.write_text("\n".join(rows + [f"sub-{plan['subject']}" + "\tn/a" * (len(rows[0].split("\t")) - 1)]) + "\n", encoding="utf-8")
             for task in sorted({record["task"] for record in plan["func"]}):
                 path = root / f"task-{task}_events.json"
+                versions = sorted({record["pglVersion"] for record in plan["func"] if record["task"] == task and record["pglVersion"]})
                 if not path.is_file():
                     writeJSON(path, {
+                        "StimulusPresentation": {"SoftwareName": "PGL", **({"SoftwareVersion": ", ".join(versions)} if versions else {})},
                         "onset": {"Description": "Start of segment" + (f" {self.segmentNum} (zero-based)" if self.segmentNum is not None else "s: trial START") + ", in seconds from the first volume of the run", "Units": "s"},
                         "duration": {"Description": "Configured length of that task segment", "Units": "s"},
                         "trial_type": {"Description": "Stimulus name, or blank for a trial without a stimulus"},

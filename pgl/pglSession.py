@@ -3380,7 +3380,7 @@ class pglSession(pglActionable, pglHelp):
         return pglActions.saveNotebook.execute(session=self, checkpointName=checkpointName or "", notebookFile=notebookFile, outputName=outputName, confirm=bool(confirm), saveSession=saveSession, cacheDirectory=cacheDirectory)
 
     # +++++++++++++++++++++++++++++ exportBIDS +++++++++++++++++++++++++++++++
-    def exportBIDS(self, destination, *, subjectLabel=None, sessionLabel=None, anatomy=True, fieldMaps=True, derivatives=False, scanIndices=None, segmentNum=0, cacheDirectory=None):
+    def exportBIDS(self, destination, *, subjectLabel=None, sessionLabel=None, anatomy=True, fieldMaps=True, derivatives=False, authors=None, license=None, scanIndices=None, segmentNum=0, cacheDirectory=None):
         """Save #4: Export this session's MRI scans and trial events as a BIDS dataset.
 
         destination is the BIDS dataset folder, created if missing (its
@@ -3389,18 +3389,21 @@ class pglSession(pglActionable, pglHelp):
         events.tsv), anat/ and fmap/, adding to a dataset already there.
         An existing folder for this subject and session is never replaced.
         derivatives=True also writes the motion-corrected images and motion
-        parameters to derivatives/pgl. Labels default to the subject ID and
-        the acquisition date. Recorded in the session history.
+        parameters to derivatives/pgl. authors (list of names) and license
+        (for example "CC0") go into dataset_description.json. Labels default
+        to the subject ID and the acquisition date. Recorded in the session
+        history.
 
         See help(pglActionsMRI.exportBIDS) for every option.
 
         Example:
             session.exportBIDS("~/data/bids/nsd-mini")
             session.exportBIDS("~/data/bids/nsd-mini", derivatives=True)
+            session.exportBIDS("~/data/bids/nsd-mini", authors=["Ada Lovelace", "Alan Turing"], license="CC0")
         """
         from .pglActionsMRI import pglActionsMRI
 
-        return pglActionsMRI.exportBIDS.execute(session=self, destination=str(destination), subjectLabel=subjectLabel, sessionLabel=sessionLabel, anatomy=anatomy, fieldMaps=fieldMaps, derivatives=derivatives, scanIndices=scanIndices, segmentNum=segmentNum, cacheDirectory=cacheDirectory)
+        return pglActionsMRI.exportBIDS.execute(session=self, destination=str(destination), subjectLabel=subjectLabel, sessionLabel=sessionLabel, anatomy=anatomy, fieldMaps=fieldMaps, derivatives=derivatives, authors=list(authors) if authors is not None else None, license=license, scanIndices=scanIndices, segmentNum=segmentNum, cacheDirectory=cacheDirectory)
 
     # +++++++++++++++++++++++++++ printNotebooks +++++++++++++++++++++++++++++
     def printNotebooks(self, verbose=False):
