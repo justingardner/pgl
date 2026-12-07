@@ -782,6 +782,19 @@ end
         next free numbered folder, such as session_2026-12-01_2.
         existingFolder="connect", "new", or "stop" chooses without a dialog.
 
+        Each matched scan gets Etc/stimvols-scan-NNNN.mat, linked in
+        mrSession.mat so getStimvol and the event-related and GLM GUIs use it.
+        Its default condition pools every stimulus onset. Its variables, chosen
+        by varname (a popup in the GUIs; needs an mrTools with stimvol
+        variables), are:
+            stimulusVsBlank: conditions "stimulus" (every stimulus onset) and
+                "blank" (every blank trial between the first and last stimulus,
+                so leading and trailing blanks are left out); blank is omitted
+                for runs with no such blanks.
+            allStimuli: one condition "stimulus" with every stimulus onset.
+        Onsets are the start of segmentNum (or trial START), on volumes
+        counted from the first exported volume.
+
         Usage:
             session.configure(pglActionsMRI.exportToMLR, destination="~/proj/mlr")
             session = session.run()
@@ -791,7 +804,7 @@ end
         scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Ordered zero-based MRI scan indices. None uses the saved scan/run matches.")
         anatomyScanIndex = Int(default_value=None, min=0, allow_none=True, help="Zero-based index of the anatomical acquisition. None exports all labeled anatomies.")
         anatomyFile = Unicode("", isPath=True, pathType="file", help="Optional local anatomical NIfTI in place of a scan from the session.")
-        exportStimVolumes = Bool(True, help="Export one pooled stimulus condition for each scan with usable matched behavioral timing.")
+        exportStimVolumes = Bool(True, help="Export stimulus timing (stimvols) for each scan with usable matched behavioral timing: one pooled stimulus condition, plus the variables stimulusVsBlank and allStimuli for mrTools analyses.")
         taskName = Unicode(default_value=None, allow_none=True, help="Task for stimulus timing. None uses the matched run's main task.")
         segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based onset segment for stimulus timing. None uses trial START.")
         sessionName = Unicode(default_value=None, allow_none=True, help="Name of the exported mrTools session folder. None uses the session name recorded in the pglRuns.")
@@ -1128,6 +1141,9 @@ end
             path = directory / f"{stem}{suffix}"
             if isinstance(source, Path):
                 shutil.copyfile(source, path)
+            elif source.data is not None and source.localPath:
+                # Opening the scan verifies (and, once, downloads) its local cached copy.
+                shutil.copyfile(source.localPath, path)
             elif source.exportSource(path) is None:
                 raise ValueError(f"Could not export MRI acquisition {source.name}. Check that its source is available.")
             return path
@@ -1242,6 +1258,13 @@ end
                 info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True)
                 if info is None:
                     raise ValueError("No usable task or segment was found. Check taskName and segmentNum.")
+                # Blank trials are the pooled trials with blanks minus those without.
+                # Leading and trailing blanks (before the first or after the last
+                # stimulus) are left out, keeping only blanks between stimuli.
+                allInfo = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True, includeBlank=True)
+                stimulusTrials = set(int(trial) for trial in info.trialNums[0])
+                firstStimulus, lastStimulus = (min(stimulusTrials), max(stimulusTrials)) if stimulusTrials else (0, -1)
+                blankOnsets = [(volume, timestamp) for trial, volume, timestamp in zip(allInfo.trialNums[0], allInfo.volumes[0], allInfo.onsetTimestamps[0]) if int(trial) not in stimulusTrials and firstStimulus < int(trial) < lastStimulus]
                 data = run.data
                 if data is None: raise ValueError("The matched run has no recorded volume triggers.")
                 triggerTimes = [event.timestamp for event in data.events if event.type == "volumeTrigger"]
@@ -1266,25 +1289,47 @@ end
 
             rows = {volume: index for index, volume in enumerate(indices, 1)}
             halfTR = record["trSeconds"] / 2
-            onsets = [
-                rows[volume + triggerOffset] for volume, timestamp in zip(info.volumes[0], info.onsetTimestamps[0])
-                if volume is not None and volume + triggerOffset in rows and triggerTimes[0] - halfTR <= timestamp < triggerTimes[-1] + halfTR
-            ]
-            stimVolumes = sorted(set(onsets))
-            outsideCount = info.nTrialsTotal - len(onsets)
-            coincidentCount = len(onsets) - len(stimVolumes)
+
+            # ==============================================================
+            def onsetVolumes(onsets):
+                """One-based exported volumes of onsets inside the scan; duplicates combined."""
+                kept = [
+                    rows[volume + triggerOffset] for volume, timestamp in onsets
+                    if volume is not None and volume + triggerOffset in rows and triggerTimes[0] - halfTR <= timestamp < triggerTimes[-1] + halfTR
+                ]
+                return sorted(set(kept)), len(onsets) - len(kept), len(kept) - len(set(kept))
+
+            stimVolumes, outsideCount, coincidentCount = onsetVolumes(list(zip(info.volumes[0], info.onsetTimestamps[0])))
+            blankVolumes, blankOutside, blankCoincident = onsetVolumes(blankOnsets)
             if outsideCount or coincidentCount:
                 pglMessages.warning(
                     f"{label}: excluded {outsideCount} onsets outside the exported scan and combined "
                     f"{coincidentCount} onsets that share a volume.", level=1,
                 )
+            if blankOutside or blankCoincident:
+                pglMessages.warning(f"{label}: excluded {blankOutside} blank trials outside the exported scan and combined {blankCoincident} that share a volume.", level=1)
 
+            # ==============================================================
+            def cells(values):
+                """A MATLAB 1xN cell array."""
+                array = np.empty((1, len(values)), dtype=object)
+                for position, value in enumerate(values): array[0, position] = value
+                return array
+
+            # Conditions are skipped when empty, so a run without blanks has no "blank" condition.
+            row = lambda values: np.asarray(values, dtype=np.float64).reshape(1, -1)
+            variables = {"stimulusVsBlank": [("stimulus", stimVolumes), ("blank", blankVolumes)], "allStimuli": [("stimulus", stimVolumes)]}
+            variables = {name: [(condition, values) for condition, values in conditions if values] for name, conditions in variables.items()}
             path = etc / f"stimvols-scan-{record['scanNumber']:04d}.mat"
-            volumes = np.empty((1, 1), dtype=object)
-            volumes[0, 0] = np.asarray(stimVolumes, dtype=np.float64).reshape(1, -1)
             condition = info.groupNames[0]
-            savemat(path, {"stimvol": volumes, "stimNames": np.array([[condition]], dtype=object)})
+            savemat(path, {
+                "stimvol": cells([row(stimVolumes)]),
+                "stimNames": cells([condition]),
+                "variables": {name: {"stimvol": cells([row(values) for _, values in conditions]), "stimNames": cells([name for name, _ in conditions])} for name, conditions in variables.items()},
+            })
             return {
+                "variables": [{"name": name, "stimNames": [condition for condition, _ in conditions], "counts": [len(values) for _, values in conditions]} for name, conditions in variables.items()],
+                "blankCount": len(blankVolumes),
                 "filename": path.name,
                 "condition": condition,
                 "taskName": info.taskName,
@@ -1355,6 +1400,16 @@ for scan = 1:numel(runs)
             'mrTools could not load the linked stimulus file.');
         assert(isequal(names, {timing.condition}) && numel(volumes{1}) == timing.onsetCount ...
             && isequal(volumes{1}, stimfiles{1}.stimvol{1}), 'mrTools changed the linked stimulus condition or volumes.');
+        % Each stimvol variable, when this mrTools supports them.
+        if isfield(timing, 'variables') && ~isempty(timing.variables) && ~isempty(strfind(fileread(which('getStimvol')), 'variables'))
+            for variable = reshape(timing.variables, 1, [])
+                [volumes, names] = getStimvol(view, variable.name);
+                expectedNames = cellstr(variable.stimNames);
+                assert(isequal(reshape(names, 1, []), reshape(expectedNames, 1, [])), 'mrTools returned conditions %s for variable %s.', strjoin(names, ', '), variable.name);
+                assert(isequal(cellfun(@numel, volumes(:))', variable.counts(:)'), 'mrTools returned different event counts for variable %s.', variable.name);
+            end
+            fprintf('PGL verified stimvol variables for scan %i\\n', scan);
+        end
     end
 end
 for anatomyIndex = 1:numel(manifest.anatomies)
@@ -2011,13 +2066,19 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
     # Export a GLMsingle analysis with diagnostic overlays and an interrogator
     ################################################################
     class exportGLMsingleToMLR(pglAction):
-        """Add a committed GLMsingle fit to an existing PGL-exported mrTools session."""
+        """Add a committed GLMsingle fit to an existing PGL-exported mrTools session.
+
+        When an analysis named analysisName already exists in the session, a
+        dialog offers to replace it or to save under another name (suggested
+        as analysisName_2, _3, ...). confirm=False replaces it without asking.
+        """
 
         product = Instance(pglProductSelector, default_value=None, allow_none=True, help="GLMsingle product selector. None uses the latest committed fit.")
         sessionDirectory = Unicode(default_value=None, allow_none=True, isPath=True, help="mrTools session folder. None uses the remembered folder, export history, or a folder picker.")
         browse = Bool(False, help="Choose a mrTools session folder even when an export is already known.")
         model = Enum(["B", "C", "D"], default_value=None, allow_none=True, help="GLMsingle model. None uses the highest retained trial-beta model.")
         analysisName = Unicode("GLMsingle", help="Name for the new analysis in mrLoadRet.")
+        confirm = Bool(True, help="When analysisName already exists, ask whether to replace it or save under another name. False replaces it without asking.")
 
         ################################################################
         # Resolve the committed fit and its retained matrix payloads
@@ -2376,8 +2437,18 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 analysisDirectory = directory / group / "pglGLMsingle"
                 analysisPath = analysisDirectory / f"{self.analysisName}.mat"
                 sidecarPath = analysisDirectory / f"{self.analysisName}_betas.h5"
+                replacing = False
                 if any(os.path.lexists(path) for path in (analysisPath, sidecarPath)):
-                    raise FileExistsError(f"Analysis {self.analysisName} already exists. Choose a new analysisName.")
+                    name = self._askExisting(analysisDirectory)
+                    if name is None:
+                        self.status = pglActionStatus.SKIPPED
+                        pglMessages.message(f"GLMsingle export canceled. The existing analysis {self.analysisName} was kept.")
+                        return
+                    replacing = name == self.analysisName
+                    # History records the name actually written.
+                    self.analysisName = name
+                    analysisPath = analysisDirectory / f"{name}.mat"
+                    sidecarPath = analysisDirectory / f"{name}_betas.h5"
                 progress(0.19, "Checking MATLAB availability")
                 matlab = pglMATLAB()
                 progressCall(progress, 0.19, 0.28, "Checking MATLAB availability", matlab._requireAvailable)
@@ -2400,20 +2471,63 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     # Publish the sidecar first. The analysis file marks a complete export.
                     progress(0.97, "Publishing the verified GLMsingle analysis")
                     analysisDirectory.mkdir(exist_ok=True)
-                    os.link(staging / sidecarPath.name, sidecarPath)
-                    try:
-                        os.link(stagedSession / group / "pglGLMsingle" / analysisPath.name, analysisPath)
-                    except BaseException:
-                        sidecarPath.unlink()
-                        raise
+                    stagedAnalysis = stagedSession / group / "pglGLMsingle" / analysisPath.name
+                    if replacing:
+                        # Remove the old analysis file first, so a half-finished
+                        # replacement is never mistaken for a complete export.
+                        analysisPath.unlink(missing_ok=True)
+                        os.replace(staging / sidecarPath.name, sidecarPath)
+                        os.replace(stagedAnalysis, analysisPath)
+                    else:
+                        os.link(staging / sidecarPath.name, sidecarPath)
+                        try:
+                            os.link(stagedAnalysis, analysisPath)
+                        except BaseException:
+                            sidecarPath.unlink()
+                            raise
             except pglToolSetupError:
                 raise
             except (ValueError, KeyError, OSError, RuntimeError) as error:
                 self.setError(errorString=f"Could not export the GLMsingle overlay. {error}")
                 return
 
-            pglMessages.message(f"Exported {len(overlays)} Type {model} GLMsingle overlays and the interrogator data to {analysisPath}")
+            pglMessages.message(f"{'Replaced' if replacing else 'Exported'} {len(overlays)} Type {model} GLMsingle overlays and the interrogator data {'in' if replacing else 'to'} {analysisPath}")
             return session
+
+        ################################################################
+        # Ask whether to replace an existing analysis or use another name
+        ################################################################
+        def _askExisting(self, analysisDirectory):
+            """Return the analysis name to write (analysisName replaces it), or None when canceled."""
+            import itertools
+            import re
+            from datetime import datetime
+
+            from .pglDialog import pglDialogs
+
+            taken = lambda name: any((analysisDirectory / f"{name}{suffix}").exists() for suffix in (".mat", "_betas.h5"))
+            if not self.confirm:
+                pglMessages.message(f"Replacing the existing GLMsingle analysis {self.analysisName} (confirm=False).")
+                return self.analysisName
+            suggestion = next(f"{self.analysisName}_{number}" for number in itertools.count(2) if not taken(f"{self.analysisName}_{number}"))
+
+            # ==============================================================
+            def checkName(text):
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", text): return "Use a name that starts with a letter and contains up to 63 letters, numbers, or underscores."
+                if taken(text): return f"An analysis named {text} already exists in this session."
+                return None
+
+            existing = analysisDirectory / f"{self.analysisName}.mat"
+            when = f", written {datetime.fromtimestamp(existing.stat().st_mtime).strftime('%Y-%m-%d %H:%M')}" if existing.exists() else ""
+            answer = pglDialogs.confirm(
+                f"A GLMsingle analysis named {self.analysisName} already exists in {analysisDirectory}{when}.\n\nReplace it, or save this fit as a separate analysis?",
+                title="GLMsingle analysis exists",
+                confirmButtonText="Replace",
+                additionalButtons=[pglDialogs.textButton("Save as:", suggestion, validator=checkName)],
+            )
+            if answer is True: return self.analysisName
+            if isinstance(answer, tuple): return answer[1]
+            return None
 
     ################################################################
     # Select acquisitions without imposing geometry relationships
