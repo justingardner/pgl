@@ -1782,8 +1782,10 @@ class pglMRI(pglActionable, pglHelp):
         By default, an attached session's scan/run correspondence limits
         output to its matched scans. Use scanNum="all" to include every scan
         or pass a displayed scan number or list to select specific scans.
-        Numbers are one-based, and match applies to the resulting selection.
-        Scans retain their original numbers and collection order.
+        Numbers are zero-based session.mri.scans indices, the same ones that
+        viewer(), getDataMatrix(), and scanIndices= take. match applies to the
+        resulting selection. Scans retain their original numbers and
+        collection order.
 
         The compact view aligns scan numbers and information columns across
         selected scans. It prints the acquisition label first, followed by
@@ -1808,7 +1810,7 @@ class pglMRI(pglActionable, pglHelp):
 
         Example:
             session.mri.print()
-            session.mri.print(scanNum=1, verbose=True)
+            session.mri.print(scanNum=0, verbose=True)
             session.mri.print(match="nsdmini")
         """
         import math
@@ -1834,14 +1836,14 @@ class pglMRI(pglActionable, pglHelp):
                     pglMessages.warning(f"Could not use the saved scan/run matches: {error} Use scanNum='all' to show every scan.")
                     return
                 matchedUUIDs = {pair["scanUUID"] for pair in correspondence["pairs"]}
-                scanNumbers = {index for index, scan in enumerate(scans, start=1) if scan.uuid in matchedUUIDs}
+                scanNumbers = {index for index, scan in enumerate(scans) if scan.uuid in matchedUUIDs}
                 if not scanNumbers:
                     print("No MRI scans have a saved run match.")
                     return
         elif not (isinstance(scanNum, str) and scanNum.casefold() == "all"):
             requested = scanNum if isinstance(scanNum, (list, tuple)) else [scanNum]
-            if any(isinstance(number, bool) or not isinstance(number, Integral) or not 1 <= number <= len(scans) for number in requested):
-                pglMessages.warning(f"Set scanNum to 'all', a displayed scan number, or a list of numbers between 1 and {len(scans)}.")
+            if any(isinstance(number, bool) or not isinstance(number, Integral) or not 0 <= number < len(scans) for number in requested):
+                pglMessages.warning(f"Set scanNum to 'all', a displayed scan number, or a list of zero-based numbers between 0 and {len(scans) - 1}.")
                 return
             if not requested:
                 print("No MRI scan numbers were selected.")
@@ -2066,7 +2068,7 @@ class pglMRI(pglActionable, pglHelp):
         selectedScans = []
         matchText = match.casefold() if match is not None else None
 
-        for index, scan in enumerate(scans, start=1):
+        for index, scan in enumerate(scans):
             if scanNumbers is not None and index not in scanNumbers: continue
             label, filename = scan._getScanLabel()
             if matchText is not None and matchText not in label.casefold(): continue
@@ -2111,14 +2113,14 @@ class pglMRI(pglActionable, pglHelp):
 
             progress.finish(f"Gathered information for {len(selectedScans)} MRI scans")
 
-        numberWidth = len(str(len(scans)))
+        numberWidth = len(str(len(scans) - 1))
         labelWidth = max(len(row["label"]) for row in rows)
         columnNames = ["time", "dims", "voxelDims", "fov", "size"]
         if any(row["extraDims"] for row in rows): columnNames.append("extraDims")
         columnNames.append("date")
         columnWidths = {name: max(len(row[name]) for row in rows) for name in columnNames}
 
-        # Preserve collection order and number scans starting at one.
+        # Preserve collection order and show zero-based scan indices.
         for row in rows:
             summary = row["summary"]
             heading = f"{row['index']:>{numberWidth}}: {row['label']}"
@@ -2220,8 +2222,9 @@ class pglMRI(pglActionable, pglHelp):
             if not source.is_file():
                 raise FileNotFoundError(f"MRI scan {scanNum}'s acquisition file is unavailable: {source}")
 
-            scanName = scan.name.replace("\n", " ").replace("\r", " ")
-            pglMessages.message(f"Opening MRI scan {scanNum} in {backend}: {scanName}")
+            # Identify the scan with the same summary line that print() shows
+            pglMessages.message(f"Opening MRI scan {scanNum} in {'AFNI' if backendName == 'afni' else 'mlrVol'}:")
+            self.print(scanNum=scanNum)
 
             if backendName == "afni":
                 afni = pglAFNI(directory=afniDirectory)
