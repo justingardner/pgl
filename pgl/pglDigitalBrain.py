@@ -392,7 +392,7 @@ class pglNSDMiniTask(pglTask):
                 self.settings.config.runNum = lastRun.settings.config.runNum+1
             else:
                 self.settings.config.runNum = 0
-        pglMessages.print(f"runNum: {self.settings.config.runNum}", messageType="experiment")
+        pglMessages.print(f"runNum: {self.settings.config.runNum}", messageType="experiment", emphasize=2)
             
         # get the image ordering for this run
         trialOrder = self.makeTrialOrder(startImage = self.settings.config.nImagesPerRun*self.settings.config.runNum, seed=42+self.settings.config.runNum, printTrialOrders=False)
