@@ -5438,6 +5438,7 @@ class pglTaskSettings(pglTraitSettings):
     segmin = List(Float(), help="Minimum length of a segment.")
     segmax = List(Float(), help="Maximum length of a segment.")
     waitUntilVolumeTrigger = List(Bool(), help="List of nSegments where if set to true will run through the segment length and then wait for a volume trigger to continue.")
+    waitUntilResponse = List(Bool(), help="List of nSegments where if set to true the segment runs through its length and then, if the subject has not yet responded in this trial, waits for the first accepted response to continue. Combined with waitUntilVolumeTrigger, the segment ends at the first volume trigger after both its length and a response, in either order. jumpSegment() skips both waits.")
     nSegments = Int(help="Number of segments in the task.")
     nTrials = Float(np.inf, help="Number of trials to run for.")
     # old way of doing this - config replaces
@@ -5512,13 +5513,19 @@ class pglTaskSettings(pglTraitSettings):
         
         self.nSegments = len(self.seglen)
         
-        # make length of waitUntilVolumeTrigger same as nSegments
+        # make length of waitUntilVolumeTrigger and waitUntilResponse same as nSegments
         self.waitUntilVolumeTrigger = (self.waitUntilVolumeTrigger + [False] * self.nSegments)[:self.nSegments]
+        self.waitUntilResponse = (self.waitUntilResponse + [False] * self.nSegments)[:self.nSegments]
     
     @observe("waitUntilVolumeTrigger")
     def _updateWaitUntilVolumeTrigger(self, change):
         # make same length as seglen
         self.waitUntilVolumeTrigger = (self.waitUntilVolumeTrigger + [False] * self.nSegments)[:self.nSegments]
+
+    @observe("waitUntilResponse")
+    def _updateWaitUntilResponse(self, change):
+        # make same length as seglen
+        self.waitUntilResponse = (self.waitUntilResponse + [False] * self.nSegments)[:self.nSegments]
     '''
     Settings for pglTask
     '''
@@ -5953,6 +5960,7 @@ class pglTaskBase(pglTraitSettings):
         # Print segment configuration.
         pglMessages.print(f"seglen={self.settings.seglen}")
         pglMessages.print(f"waitUntilVolumeTrigger={self.settings.waitUntilVolumeTrigger}")
+        if any(self.settings.waitUntilResponse): pglMessages.print(f"waitUntilResponse={self.settings.waitUntilResponse}")
 
         # Print fixed parameters.
         pglMessages.print("\n".join(f"{key}={value}" for key, value in self.settings.fixedParameters.items()))
@@ -6150,6 +6158,10 @@ class pglTask(pglTaskBase):
         self.e = None
         self.waitUntilVolumeTrigger = False
 
+        # Runtime response wait (settings.waitUntilResponse marks the segments).
+        self.waitingForResponse = False
+        self._trialResponded = False
+
         # Instance-owned runtime timing and lifecycle state.
         self._thisTrialSeglen = []
         self._taskActive = False
@@ -6212,6 +6224,7 @@ class pglTask(pglTaskBase):
         self.state.currentSegment = -1
         self.state.trialStartTime = startTime
         self._trialActive = True
+        self._trialResponded = False
 
         trialEvent = pglEventTrial(self.state.currentTrial, startTime)
         self.data.events.append(trialEvent)
@@ -6236,8 +6249,12 @@ class pglTask(pglTaskBase):
         ################################################################
         # Randomize and finalize this trial's segment durations
         ################################################################
-        if not (len(self.settings.segmin) == len(self.settings.segmax) == len(self.settings.waitUntilVolumeTrigger) == self.settings.nSegments):
-            raise ValueError("Segment bounds and scanner-wait flags must match settings.nSegments.")
+        if not (len(self.settings.segmin) == len(self.settings.segmax) == len(self.settings.waitUntilVolumeTrigger) == len(self.settings.waitUntilResponse) == self.settings.nSegments):
+            raise ValueError("Segment bounds, scanner-wait flags, and response-wait flags must match settings.nSegments.")
+
+        # Only recorded responses end a response wait; the base handler records none.
+        if any(self.settings.waitUntilResponse) and type(self).handleSubjectResponse is pglTask.handleSubjectResponse:
+            raise ValueError(f"{self.settings.taskName}: settings.waitUntilResponse needs handleSubjectResponse() to return a value for accepted responses; otherwise the segment would wait forever.")
 
         proposedSeglen = [
             float("inf") if math.isinf(minVal) or math.isinf(maxVal)
@@ -6284,6 +6301,7 @@ class pglTask(pglTaskBase):
         # Close bookkeeping before the callback to prevent reentrant duplicates.
         self._trialActive = False
         self.waitUntilVolumeTrigger = False
+        self.waitingForResponse = False
 
         event = pglEventTrial(
             self.state.currentTrial,
@@ -6372,8 +6390,13 @@ class pglTask(pglTaskBase):
             deadline = self._segmentScheduledStart + duration
             jumpRequested = self._segmentJumpRequested or duration == 0
 
+            # An explicit jump ends the segment now, skipping response and trigger waits.
             if jumpRequested:
                 self._startSegment(updateTime)
+
+            elif self.waitingForResponse:
+                # Ended by the first accepted response, handled below.
+                pass
 
             elif self.waitUntilVolumeTrigger:
                 if self.e.state.volumeNumber > self.lastVolumeNumber:
@@ -6406,7 +6429,9 @@ class pglTask(pglTaskBase):
                 )
 
                 if checkTime >= deadline - tolerance:
-                    if waitForTrigger:
+                    if self._mustWaitUntilResponse():
+                        self.waitingForResponse = True
+                    elif waitForTrigger:
                         self.waitUntilVolumeTrigger = True
                         self.lastVolumeNumber = self.e.state.volumeNumber
                     else:
@@ -6420,6 +6445,7 @@ class pglTask(pglTaskBase):
             responseType = self.handleSubjectResponse(subjectResponse, timestamp)
 
             if responseType is not None:
+                self._trialResponded = True
                 self.data.events.append(
                     pglEventSubjectResponse(
                         response=subjectResponse,
@@ -6430,7 +6456,32 @@ class pglTask(pglTaskBase):
 
             if self.data.endTime is not None: return
 
+        # A held segment continues as soon as a response is accepted.
+        if self.waitingForResponse and self._trialResponded:
+            self._endResponseWait(updateTime)
+            if self.data.endTime is not None: return
+
         self.updateScreen()
+    
+    # ================================================================
+    def _mustWaitUntilResponse(self):
+        """True when the current segment is marked waitUntilResponse and this trial has no accepted response yet."""
+        flags = self.settings.waitUntilResponse
+        segment = self.state.currentSegment
+        return bool(0 <= segment < len(flags) and flags[segment] and not self._trialResponded)
+
+    # ================================================================
+    def _endResponseWait(self, updateTime):
+        """Leave a held segment, then honor its volume-trigger wait if it has one."""
+        self.waitingForResponse = False
+        waitForTrigger = self.settings.waitUntilVolumeTrigger[self.state.currentSegment]
+
+        if waitForTrigger:
+            self.waitUntilVolumeTrigger = True
+            self.lastVolumeNumber = self.e.state.volumeNumber
+        else:
+            # Waiting on the subject resets the schedule, like a scanner wait.
+            self._startSegment(updateTime)
     
     def _startSegment(self, updateTime, *, scheduledStart=None):
         """Advance one segment and associate its start with the next flush.
@@ -6471,6 +6522,7 @@ class pglTask(pglTaskBase):
         self.state.currentSegment += 1
         self.state.segmentStartTime = updateTime
         self.waitUntilVolumeTrigger = False
+        self.waitingForResponse = False
         self._segmentJumpRequested = False
 
         frame = getattr(self.e, "_taskFrameTiming", None)
