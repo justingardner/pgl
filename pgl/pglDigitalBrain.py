@@ -1,6 +1,6 @@
 ################################################################
 #   filename: pglDigitalBrain
-#    purpose: Code for digital brain
+#    purpose: Code for digital brain (memory pilot and NSD-mini tasks)
 #         by: JLG
 #       date: Aug 23, 2026
 ################################################################
@@ -10,7 +10,7 @@ from .pglSettings import pglTraitSettings
 from traitlets import Unicode, Int, List, Tuple
 from .pglExperiment import pglTask
 from .pglKeyboardMouse import pglKeyBuffer
-from .pglImage import pglMovieDatabase
+from .pglImage import pglMovieDatabase, pglImageDatabase, pglImageFileNSDMini
 from .pglParameter import pglParameter
 from .pglMessages import pglMessages
 from .pglTasks import pglMessageAckTask, pglEyeTrackingCalibrationTask
@@ -260,3 +260,368 @@ class pglDigitalBrainMemoryTask(pglTask):
         self.e.flush = True
         # do not eat keys
         self.e.setEatAllKeys(False)
+
+###########################################
+###########################################
+# NSD-mini task
+###########################################
+###########################################
+class pglNSDMiniTask(pglTask):
+    '''
+    NSD-mini image task: each trial shows an image (or a blank) and then waits
+    for a volume trigger. Images follow the experiment design's masterordering;
+    experimentFilePath (required) is the folder holding the experiment's files.
+    stimuliFile and expdesignFile name the stimulus HDF5 and experiment design
+    files within it; an absolute path is used as is.
+    runNum=None continues from the last saved run.
+    '''
+
+    ########################
+    # init
+    ########################
+    def __init__(self, pgl, experimentFilePath, stimuliFile="nsdmini_stimuli.hdf5", expdesignFile="nsdmini_expdesign.mat", runNum=None, tr=1.5):
+        super().__init__(pgl)
+
+        # set task parameters, these will automatically be saved in the settings file
+        self.settings.taskName = "NSD-mini"
+
+        # is main task for analysis code
+        self.settings.isMainTask = True
+        self.settings.trialPrintNewline = False
+
+        # fixed parameters, these will automatically be saved in the settings file
+        self.settings.config.imageWidth = 7.4
+        self.settings.config.imageCenterX = 0
+        self.settings.config.imageCenterY = 2.5
+        # locate the stimulus and experiment design files in the experiment folder
+        experimentFolder = Path(experimentFilePath).expanduser()
+        self.settings.config.experimentFilePath = str(experimentFolder)
+        self.settings.config.stimuliFilePath = str(experimentFolder / Path(stimuliFile).expanduser())
+        self.settings.config.expdesignFilePath = str(experimentFolder / Path(expdesignFile).expanduser())
+        for label, filePath in (("stimuli", self.settings.config.stimuliFilePath), ("experiment design", self.settings.config.expdesignFilePath)):
+            if not Path(filePath).is_file(): raise FileNotFoundError(f"NSD-mini {label} file not found: {filePath}")
+        self.settings.config.tr = tr
+        self.settings.config.fixationSize = 0.6
+
+        # trial counts
+        self.settings.config.startBlankTrials = 5
+        self.settings.config.nImagesPerRun = 103
+        self.settings.config.nBlanksPerRun = 6
+        self.settings.config.endBlankTrials = 6
+
+        self.settings.config.minContinuousBlockLen = 12
+        self.settings.config.maxContinuousBlockLen = 19
+
+        # Use the precomputed blank/stimulus pattern by default.
+        self.settings.config.useStimpattern = True
+        self.settings.config.printTrialOrders = False
+
+        # segment 0 is image display, segment 1 is blank
+        self.settings.seglen = [2, 0.8]
+        self.settings.waitUntilVolumeTrigger = [False, True]
+        #self.settings.seglen = [0.2, 0.1]
+        #self.settings.waitUntilVolumeTrigger = [True, True]
+
+        # scipy is only needed to read the experiment design
+        import scipy.io as sio
+
+        # initialize the image database
+        self.stimulusDatabase = pglImageDatabase(
+            dataPath=self.settings.config.stimuliFilePath,
+            stimulusFileClass=pglImageFileNSDMini
+        )
+
+        # get the stimulus ordering (use 0 based indexing)
+        expdesign = sio.loadmat(self.settings.config.expdesignFilePath, simplify_cells=True)
+        self.settings.config.masterOrdering = expdesign['masterordering']-1
+
+        # Validate the precomputed pattern when opening the experiment design.
+        if 'stimpattern' not in expdesign:
+            raise ValueError("Experiment design is missing stimpattern")
+
+        stimpattern = np.asarray(expdesign['stimpattern'])
+        if stimpattern.shape != (10, 120):
+            raise ValueError(f"stimpattern must have shape (10, 120); got {stimpattern.shape}")
+        if not np.all(np.isin(stimpattern, [0, 1])):
+            raise ValueError("stimpattern must contain only 0 (blank) and 1 (stimulus)")
+
+        expectedBlanks = (
+            self.settings.config.startBlankTrials
+            + self.settings.config.nBlanksPerRun
+            + self.settings.config.endBlankTrials
+        )
+        stimulusCounts = np.count_nonzero(stimpattern == 1, axis=1)
+        blankCounts = np.count_nonzero(stimpattern == 0, axis=1)
+        invalidRows = np.flatnonzero(
+            (stimulusCounts != self.settings.config.nImagesPerRun)
+            | (blankCounts != expectedBlanks)
+        )
+        if invalidRows.size:
+            raise ValueError(
+                f"Each stimpattern row must contain {self.settings.config.nImagesPerRun} "
+                f"stimuli and {expectedBlanks} blanks; invalid zero-based rows: {invalidRows.tolist()}"
+            )
+
+        self.settings.config.stimpattern = stimpattern.astype(int)
+
+        # set the runNum, if this is None, it will automatically set it based on the last run
+        self.settings.config.runNum = runNum
+        # add parameter for image number
+        #imageNumParameter = pglParameterBatch('imageNum',np.arange(p['nImages']),batchSize=p['nImagesPerTrial'], catchTrialEvery=p['catchTrialEvery'], catchBatchEvery=p['catchBatchEvery'])
+        #self.addParameter(imageNumParameter)
+
+    ########################
+    # configure
+    ########################
+    def configure(self, e):
+        import math
+
+        # Keep textures on the task, not in serialized settings/state/data.
+        self._images = {}
+        self._currentStimulusTrial = None
+        self._currentImage = None
+
+        # Initialize fixation and response state.
+        self.state.fixColor = [1, 1, 1]
+        self.state.gotResponse = False
+
+        # get the last run
+        if self.settings.config.runNum is None:
+            lastRun = e.getLastRun(task=self)
+            if lastRun is not None:
+                self.settings.config.runNum = lastRun.settings.config.runNum+1
+            else:
+                self.settings.config.runNum = 0
+        pglMessages.print(f"runNum: {self.settings.config.runNum}", messageType="experiment")
+            
+        # get the image ordering for this run
+        trialOrder = self.makeTrialOrder(startImage = self.settings.config.nImagesPerRun*self.settings.config.runNum, seed=42+self.settings.config.runNum, printTrialOrders=False)
+        self.stimulusDatabase.setTrialOrder(trialOrder)
+
+        # compute number of trials
+        self.settings.nTrials = len(trialOrder)
+        
+        # print trial info
+        print(trialOrder)
+        print(f"nTrials={self.settings.nTrials:.0f} nVols={self.settings.nTrials*2+1:.0f} runLen={self.settings.nTrials * math.ceil(sum(self.settings.seglen) / self.settings.config.tr) * self.settings.config.tr}s")
+        print("~="*50)
+
+
+        # preload images
+        # Create one texture per unique image used in this run; skip blanks.
+        for trialNum in range(self.stimulusDatabase.nTrials):
+            trial = self.stimulusDatabase.getTrial(trialNum)
+            if trial.isBlank or trial.stimulusNum in self._images: continue
+
+            # Accessing trial.img loads and caches its PIL image.
+            self._images[trial.stimulusNum] = self.pgl.imageCreate(np.array(trial.img))
+
+        self.stimulusDatabase.startRun()
+
+    ########################
+    # startSegment
+    ########################
+    def startSegment(self, startTime):
+        '''
+        Start a segment
+        '''
+        super().startSegment(startTime)
+        if self.state.currentSegment != 0: return
+
+        # Get the stimulus trial corresponding to this task trial.
+        trial = self.stimulusDatabase.getTrial(self.state.currentTrial)
+        if trial is not self.stimulusDatabase.nextTrial():
+            pglMessages.warning("Task trial and stimulus sequence are out of sync")
+
+        if trial.isBlank:
+            pglMessages.print("Blank trial", messageType="experiment")
+        else:
+            pglMessages.print(f"Stimulus trial {trial.stimulusNum}", messageType="experiment")
+            
+        self._currentStimulusTrial = trial
+        self._currentImage = None if trial.isBlank else self._images[trial.stimulusNum]
+
+        # Reset response and fixation state for this presentation.
+        self.state.gotResponse = False
+        self.state.fixColor = [1, 1, 1, 0.5]
+
+    ########################
+    # endTrial
+    ########################
+    def endTrial(self, endTime):
+        '''
+        Record completion only after all segments of this trial finish.
+        '''
+        super().endTrial(endTime)
+        trial = self._currentStimulusTrial
+        if trial is None: return
+
+        self.stimulusDatabase.completeTrial(trial.trialId)
+
+        self._currentStimulusTrial = None
+        self._currentImage = None
+
+    ########################
+    # updateScreen
+    ########################
+    def updateScreen(self):
+        '''
+        update the screen
+        '''
+        # Clear the previous image, including during blanks and segment 1.
+        # This task owns background clearing; coordinate this if other tasks draw too.
+        self.pgl.clearScreen(0.5)
+
+        if self.state.currentSegment == 0 and self._currentImage is not None:
+            self._currentImage.display(x=self.settings.config.imageCenterX, y=self.settings.config.imageCenterY, width=self.settings.config.imageWidth)
+
+        # draw fixation cross
+        self.pgl.fixationABC(x=self.settings.config.imageCenterX, y=self.settings.config.imageCenterY, size=self.settings.config.fixationSize, color=self.state.fixColor, backgroundColor=0)
+
+    ########################
+    # handleSubjectResponse
+    ########################
+    def handleSubjectResponse(self, response, updateTime):
+        '''
+        Handle the subject response. Response will come in as an integer
+        value of what button was pressed. The order of buttons is set
+        in pgl.settings() in the field "responseKeys"
+        '''
+        # already received a response
+        if self.state.gotResponse: return None
+        if self._currentStimulusTrial is None: return None
+
+        # mark that we got a response
+        self.state.gotResponse = True
+
+        # Count earlier image trials, excluding inserted blanks, to locate this
+        # presentation in the master sequence. Do not include the current image.
+        trial = self._currentStimulusTrial
+        correct = False
+        if not trial.isBlank:
+            precedingImages = sum(
+                not previousTrial.isBlank
+                for previousTrial in self.stimulusDatabase.trials[:trial.trialNum]
+            )
+            masterIndex = self.settings.config.startImage + precedingImages
+            earlierImages = np.asarray(self.settings.config.masterOrdering)[:masterIndex]
+            correct = bool(np.any(earlierImages == trial.stimulusNum))
+
+        # A button press is correct for a repeated image, incorrect otherwise.
+        self.state.fixColor = [0,1,0,0.5] if correct else [1,0,0,0.5]
+
+        # return response type
+        return correct
+    
+    ########################
+    # makeTrialOrder
+    ########################
+    def makeTrialOrder(self, startImage=0, seed=None, useStimpattern=None, printTrialOrders=None):
+        '''
+        Build a trial order using images from masterOrdering and -1 for blanks.
+
+        By default, use the appropriate row of the precomputed stimpattern.
+        Set useStimpattern=False to use the original randomized block method.
+        Set printTrialOrders=True to generate and print both methods, returning
+        only the selected method.
+
+        None flags use their corresponding settings.config values.
+        '''
+        if useStimpattern is None: useStimpattern = self.settings.config.useStimpattern
+        if printTrialOrders is None: printTrialOrders = self.settings.config.printTrialOrders
+
+        if startImage < 0 or startImage + self.settings.config.nImagesPerRun > len(self.settings.config.masterOrdering):
+            pglMessages.warning("Not enough images in masterOrdering for the requested slice")
+            return None
+
+        # get image numbers from masterOrdering
+        selectedImages = np.asarray(self.settings.config.masterOrdering)[startImage:startImage + self.settings.config.nImagesPerRun]
+
+        # Generate only the selected method unless both are requested for printing.
+        loadedOrder = None
+        computedOrder = None
+        if useStimpattern or printTrialOrders:
+            loadedOrder = self._loadTrialOrder(selectedImages, startImage)
+        if not useStimpattern or printTrialOrders:
+            computedOrder = self._computeTrialOrder(selectedImages, seed=seed)
+
+        if printTrialOrders:
+            loadedText = "unavailable" if loadedOrder is None else np.array2string(loadedOrder, threshold=loadedOrder.size)
+            computedText = "unavailable" if computedOrder is None else np.array2string(computedOrder, threshold=computedOrder.size)
+            print(f"Precomputed trial order (startImage={startImage}):\n{loadedText}")
+            print(f"Computed trial order (startImage={startImage}, seed={seed}):\n{computedText}")
+
+        trialOrdering = loadedOrder if useStimpattern else computedOrder
+        if trialOrdering is None: return None
+
+        self.settings.config.startImage = startImage
+
+        return trialOrdering
+
+    ########################
+    # _loadTrialOrder
+    ########################
+    def _loadTrialOrder(self, selectedImages, startImage):
+        '''
+        Fill the selected stimpattern row with image numbers in master order.
+        Zero entries become -1; one entries receive successive image numbers.
+        '''
+        nImagesPerRun = self.settings.config.nImagesPerRun
+        if startImage % nImagesPerRun != 0:
+            pglMessages.warning("Precomputed trial ordering requires startImage to be a multiple of nImagesPerRun")
+            return None
+
+        # configure() uses startImage = nImagesPerRun * runNum.
+        runNum = startImage // nImagesPerRun
+        if not 0 <= runNum < self.settings.config.stimpattern.shape[0]:
+            pglMessages.warning(f"No stimpattern row for zero-based runNum {runNum}")
+            return None
+
+        stimulusMask = self.settings.config.stimpattern[runNum] == 1
+        if np.count_nonzero(stimulusMask) != len(selectedImages):
+            pglMessages.warning("stimpattern stimulus count does not match the requested image count")
+            return None
+
+        trialOrdering = np.full(stimulusMask.size, -1, dtype=int)
+        trialOrdering[stimulusMask] = selectedImages
+
+        return trialOrdering
+
+    ########################
+    # _computeTrialOrder
+    ########################
+    def _computeTrialOrder(self, selectedImages, seed=None):
+        '''
+        Original randomized block method.
+
+        Each run consists of 15-s blank + (103 stimulus trials + 6 blank trials) * 3-s + 18-s blank = 360 s.
+        103*10 = 1030 stimulus trials.
+        Each run has 120 trials (but only 103 are stimulus trials).
+        1030 stimulus trials corresponds to the 515 images being shown 2 times.
+        For the central 103 stimulus trials, blank trials are placed in between these trials such that the minimum continuous duration
+        of stimulus trials is 36 s (12 trials) and the maximum continuous duration of stimulus trials is 57 s (19 trials).
+        '''
+        rng = np.random.default_rng(seed)
+        nBlocks = self.settings.config.nBlanksPerRun + 1
+
+        # Check that the requested images fit within the block-length limits.
+        if not nBlocks * self.settings.config.minContinuousBlockLen <= self.settings.config.nImagesPerRun <= nBlocks * self.settings.config.maxContinuousBlockLen:
+            pglMessages.warning(f"{self.settings.config.nImagesPerRun} images cannot fit into {nBlocks} blocks of {self.settings.config.minContinuousBlockLen}–{self.settings.config.maxContinuousBlockLen} images")
+            return None
+
+        # Start every block at its minimum, then randomly distribute remaining images.
+        blockLengths = np.full(nBlocks, self.settings.config.minContinuousBlockLen, dtype=int)
+        for _ in range(self.settings.config.nImagesPerRun - blockLengths.sum()):
+            blockLengths[rng.choice(np.flatnonzero(blockLengths < self.settings.config.maxContinuousBlockLen))] += 1
+
+        # Split at block boundaries, inserting one blank between blocks.
+        blocks = np.split(selectedImages, np.cumsum(blockLengths)[:-1])
+        trialOrdering = [-1] * self.settings.config.startBlankTrials
+        for blockNum, block in enumerate(blocks):
+            if blockNum > 0: trialOrdering.append(-1)
+            trialOrdering.extend(block.tolist())
+
+        # Append the ending blank trials.
+        trialOrdering.extend([-1] * self.settings.config.endBlankTrials)
+
+        return np.asarray(trialOrdering, dtype=int)

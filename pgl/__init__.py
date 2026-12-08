@@ -83,6 +83,7 @@ _EXPORTS = {
  'pglChooseBlock': ('.pglDigitalBrain', 'pglChooseBlock'),
  'pglDigitalBrainMemoryTask': ('.pglDigitalBrain', 'pglDigitalBrainMemoryTask'),
  'pglDigitalBrainConfigure': ('.pglDigitalBrain', 'pglDigitalBrainConfigure'),
+ 'pglNSDMiniTask': ('.pglDigitalBrain', 'pglNSDMiniTask'),
  'pglChoose': ('.pglChoose', 'pglChoose'),
  'pglChooseRun': ('.pglChoose', 'pglChooseRun'),
  'pglItem': ('.pglChoose', 'pglItem'),
