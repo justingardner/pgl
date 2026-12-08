@@ -43,6 +43,17 @@
   hashes needed to understand an execution. Store large derived outputs and
   configuration inputs separately as lazily loaded artifacts. Later actions
   should reference the same artifact instead of storing another copy.
+- Write each action's `configure()` knowing that earlier actions in the
+  queue may not have run yet. A queued action can change the session before
+  this one runs; for example, `mriRemoveSteadyStateVolumes` changes each
+  scan's volume count. Store only the user's choices as traits at configure
+  time, such as scan selections and rules like `referenceVolume="first"`.
+  In `_run`, re-derive every session-dependent value from the session as it
+  is then: volume counts, removed volumes, timing, file paths and product
+  inputs. Treat values computed at configure time, including those shown in
+  confirmation dialogs, as previews only. Only traits survive the
+  `toJSON`/`fromJSON` rebuild, so private state set in `configure()` is gone
+  by `_run` anyway.
 - Add functions to an existing related class first. If a new class is needed,
   prefer the existing file that best fits its purpose. Ask before creating a
   new file.
