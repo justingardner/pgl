@@ -1386,7 +1386,7 @@ class pglLabJackSettings(pglTraitSettings):
 
     clockCalibrationDuration = Float(
         0.05, min=0.0,
-        traitDisplayName="Clock calibration duration (seconds)",
+        traitDisplayName="Clock calibration duration (secs)",
         help="Target duration for connection-startup clock observations. "
              "50 ms is provisional. Quality checks may reject the collection; "
              "an in-flight native read is not interrupted at the target duration.",

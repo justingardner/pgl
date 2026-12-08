@@ -1819,7 +1819,7 @@ class _pglTraitsDialog(QDialog):
                 spin.setValue(float(value))
 
             spin.setAlignment(Qt.AlignCenter)
-            spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+            self._hideSpinArrows(spin)
 
             spin.setSingleStep(getattr(trait, "step", 1) or 1)
             spin.setToolTip(helpText)
@@ -2700,9 +2700,24 @@ class _pglTraitsDialog(QDialog):
         QWidget#multiSelectRow[focused="true"]:hover {
             background-color: #4a6fa0;
         }        """
+    # ================================================================
+    def _hideSpinArrows(self, spin):
+        """Hide a spin box's arrow buttons while keeping its text area visible.
+
+        With a style sheet, Qt 6.12 shrinks the text area of a NoButtons spin
+        box to 1 pixel, so the value looks blank. Keep the arrows but give them
+        no width or image instead; this renders the same on Qt 6.11 and 6.12.
+        """
+        spin.setButtonSymbols(QAbstractSpinBox.UpDownArrows)
+        spin.setStyleSheet(
+            "QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { width: 0px; border: none; background: transparent; }"
+            "QAbstractSpinBox::up-arrow, QAbstractSpinBox::down-arrow { width: 0px; height: 0px; image: none; }"
+        )
+
+    # ================================================================
     def _wrapSpinSingleStep(self, spin):
         """Wrap a spinbox with a large - on the left and + on the right."""
-        spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self._hideSpinArrows(spin)
         spin.setAlignment(Qt.AlignCenter)          # center the number between buttons
 
         minus = QPushButton("\u2212")              # real minus sign −
@@ -2727,7 +2742,7 @@ class _pglTraitsDialog(QDialog):
         return row
     
     def _wrapSpinDoubleStep(self, spin, bigStep=None):
-        spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self._hideSpinArrows(spin)
         if bigStep is None:
             bigStep = spin.singleStep() * 10
 
@@ -3092,7 +3107,10 @@ class _pglTraitsDialog(QDialog):
         if self.minimumHeight() > maxClientHeight:
             self.setMinimumHeight(maxClientHeight)
 
-        targetWidth = min(self.width(), maxClientWidth)
+        # Widen, never narrow, so the form's labels and fields fit without a
+        # horizontal scrollbar. The current or requested width is a floor.
+        contentWidth = formWidget.minimumSizeHint().width() + 2 * scroll.frameWidth()
+        targetWidth = min(max(self.width(), contentWidth), maxClientWidth)
         self.resize(targetWidth, min(self.height(), maxClientHeight))
 
         mainLayout.invalidate()
@@ -3141,6 +3159,9 @@ class _pglTraitsDialog(QDialog):
 
         if desiredHeight > maxClientHeight:
             scrollbarWidth = scroll.verticalScrollBar().sizeHint().width()
+
+            # A vertical scrollbar takes width from the form; make room for it.
+            targetWidth = min(max(targetWidth, contentWidth + scrollbarWidth), maxClientWidth)
             desiredHeight = (
                 formHeightForWidth(max(1, noScrollWidth - scrollbarWidth))
                 + outsideHeight
