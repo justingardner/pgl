@@ -2663,7 +2663,7 @@ class pglSettings(pglTraitSettings):
     displays = List(Instance(pglDisplaySettings), settingsListKey="name", highlightSelector=False, traitDisplayName="choose display", hideAll=True, help="Display - to edit display settings run pgl.displaySettings")
     calibrateForGamma = List(Float, default_value=[0, 1.0, 2.2], help="What gamma to target calibration for 0.0 = No calibration, 1.0=linear, 2.2 typical for images/movies")
     dataPath = Unicode("~/data",help="Path to data directory").tag(isPath=True)
-    startKey = Unicode("space", allow_none=True, help="Key to start experiment")
+    startKey = Unicode("space", allow_none=True, help="Key to start experiment. Ignored when startOnVolumeTrigger is set, except to end a manualPreStart")
     endKey = Unicode("escape", allow_none=True, help="Key to end experiment")
     volumeTriggerKey = Unicode("`", allow_none=True, help="Key press that signals scanner volume acquisition trigger")
     responseKeys = Unicode("1234", help="Keys used for subject responses. Use compact characters such as 1234 or asdf, or comma-separated key names such as left,right,up,down,space,return. Other examples include tab,escape,delete,enter,f1,f2. A recognized single name such as left or space denotes one key. Listed order maps to response 0,1,2,etc.")
@@ -2675,7 +2675,7 @@ class pglSettings(pglTraitSettings):
     eatKeys = Bool(True, traitDisplayName="Experiment", help="Suppress configured start, end, scanner-volume, and response keys from other applications. Keys remain available to the experiment.")
     eatAllKeys = Bool(False, traitDisplayName="All", rowBreakAfter=True, help="Suppress all captured keyboard keys from other applications. Escape still releases suppression and remains available to end the experiment.")
 
-    startOnVolumeTrigger = Bool(False, rowLabel='start experiment', help="Whether to start the experiment on a keyboard or digital scanner-volume trigger")
+    startOnVolumeTrigger = Bool(False, rowLabel='start experiment', help="Whether to start the experiment on a keyboard or digital scanner-volume trigger. startKey does not start it; press volumeTriggerKey to start by hand")
     manualPreStart = Bool(False, help="Whether to manually start the experiment before the volume trigger")
     verbose = Bool(False, help="Typically set to False so that only essential messages and warnings are printed during experiment run")
     hideCursor = Bool(False, help="Hide cursor when screen initializes")

@@ -1982,7 +1982,9 @@ class pglExperiment(pglExperimentBase):
                                     f"Manual pre-start ended after {manualPreStartVolumes} volumes.",
                                     messageType="experiment",
                                 )
-                            else:
+                            elif not self.settings.startOnVolumeTrigger:
+                                # A volume-triggered start waits for a trigger;
+                                # press volumeTriggerKey to start it by hand.
                                 self.state.experimentStarted = True
 
                         if not self.settings.startOnVolumeTrigger: continue
