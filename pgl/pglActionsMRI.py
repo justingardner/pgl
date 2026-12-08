@@ -3826,7 +3826,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         Single-volume acquisitions cannot be motion-corrected.
 
         This initial action accepts original acquisition sources only.
-        No dummy removal or temporal correction is implicit.
+        No dummy removal or temporal correction is implicit. Every acquired
+        volume is aligned, but referenceVolume picks from the kept volumes:
+        after mriRemoveSteadyStateVolumes, "first" is the first kept volume.
 
         Default execution estimates and applies within-run correction.
         deferApply=True registers motion without creating corrected images.
@@ -3836,7 +3838,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         The inherited _run() coordinates _estimate() and _apply().
         """
         scanIndices = List(Int(), default_value=None, allow_none=True, help="Zero-based MRI scan indices; None uses saved scan/run matches or opens selection.")
-        referenceVolume = Union([Int(min=0), Enum(["mid", "middle", "first", "last"])], default_value="mid", help="Reference within each scan: mid (default), middle, first, last, or a zero-based index.")
+        referenceVolume = Union([Int(min=0), Enum(["mid", "middle", "first", "last"])], default_value="mid", help="Reference within each scan's kept volumes (after steady-state removal): mid (default), middle, first, last, or a zero-based index into the kept volumes.")
         twoPass = Bool(True, help="Use AFNI two-pass motion estimation.")
         outputName = Unicode("motion", help="Name of the motion-estimation product.")
         correctedOutputName = Unicode("motionCorrected", help="Name of the corrected-image product.")
@@ -3932,7 +3934,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     # motion to estimate. Do not print a message for each one.
                     if volumeCount < 2: continue
 
-                    referenceIndex = self._resolveReferenceVolume(volumeCount)
+                    # Removal configured but not yet run is not visible here;
+                    # _estimate() resolves the rule again at run time.
+                    referenceIndex = self._resolveReferenceVolume(volumeCount, session.mri.getDiscardedVolumes(scanIndex))
 
                 except Exception as error:
                     pglMessages.warning(f"Cannot offer MRI scan {scanIndex}: {error}", level=1)
@@ -4024,23 +4028,27 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
                 # Preflight every selected scan before launching AFNI.
                 # Keep the configured rule unchanged; resolve it per source.
+                # Removed volumes are read now, not at configure time, so a
+                # removal queued earlier in the same chain is respected.
+                discarded = session.mri.getDiscardedVolumes(source["scanIndex"]) or []
                 try:
-                    referenceIndex = self._resolveReferenceVolume(source["volumeCount"])
+                    referenceIndex = self._resolveReferenceVolume(source["volumeCount"], discarded)
                 except ValueError as error:
                     raise ValueError(f"MRI scan {source['scanIndex']}: {error}") from error
 
-                sources.append((source, referenceIndex))
+                sources.append((source, referenceIndex, discarded))
 
             afni = pglAFNI(directory=self.afniDirectory)
             generated = []
             invocationIDs = []
 
-            for source, referenceIndex in sources:
+            for source, referenceIndex, discarded in sources:
                 scanName = session.mri.scans[source["scanIndex"]].name.replace("\n", " ").replace("\r", " ")
+                keptNote = f" of the volumes kept after removing {len(discarded)}" if discarded else ""
                 pglMessages.message(
                     f"Estimating within-run motion: scan {source['scanIndex']} {scanName!r}\n"
                     f"  Aligning {source['volumeCount']} volumes to this scan's original "
-                    f"volume {referenceIndex} (zero-based; selection: {self.referenceVolume}).\n"
+                    f"volume {referenceIndex} (zero-based; selection: {self.referenceVolume}{keptNote}).\n"
                     "  No alignment to other scans is performed."
                 )
 
@@ -4186,27 +4194,37 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         ################################################################
         # Resolve the reference independently for each acquisition
         ################################################################
-        def _resolveReferenceVolume(self, volumeCount):
-            """Resolve a reference rule to a zero-based source-volume index."""
+        def _resolveReferenceVolume(self, volumeCount, discarded=None):
+            """Resolve a reference rule to a zero-based source-volume index.
+
+            The rule applies to the kept volumes, the same ones getDataMatrix()
+            returns, so "first" is the first volume after any steady-state
+            removal and an integer counts kept volumes. The result is the
+            original acquisition index, which AFNI and the product record use.
+            """
             if type(volumeCount) is not int or volumeCount < 2:
                 raise ValueError("Within-run motion requires at least two volumes.")
 
+            removed = set(discarded or [])
+            kept = [index for index in range(volumeCount) if index not in removed]
+            if not kept: raise ValueError("Every volume in this scan has been removed.")
+
             choice = self.referenceVolume
             if type(choice) is int:
-                referenceIndex = choice
+                position = choice
             elif choice in ("mid", "middle"):
                 # For an even count, choose the later of the two middle volumes.
-                referenceIndex = volumeCount // 2
+                position = len(kept) // 2
             elif choice == "first":
-                referenceIndex = 0
+                position = 0
             elif choice == "last":
-                referenceIndex = volumeCount - 1
+                position = len(kept) - 1
             else:
                 raise ValueError("referenceVolume must be mid, middle, first, last, or a nonnegative integer.")
 
-            if not 0 <= referenceIndex < volumeCount:
-                raise ValueError(f"Reference volume {referenceIndex} is outside this scan's {volumeCount} volumes.")
-            return referenceIndex
+            if not 0 <= position < len(kept):
+                raise ValueError(f"Reference volume {position} is outside this scan's {len(kept)} kept volumes.")
+            return kept[position]
                 
                 
     ################################################################

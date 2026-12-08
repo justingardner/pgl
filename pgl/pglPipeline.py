@@ -1675,6 +1675,10 @@ class pglActionable(pglTraitSettings):
         unavailableCount = len(records) - archivedCount
         suffix = f" | {archivedCount} archived log(s)" if records else ""
         if unavailableCount: suffix += f", {unavailableCount} unavailable"
+        catalog = entry.actionSettings.get("pipelineCatalog")
+        if entry.actionSettings.get("pipelineExecutionVersion") == 2 and isinstance(catalog, dict):
+            suffix += f" | catalog [{catalog['pipelineID']}] {catalog['name']}"
+            if catalog["recipeHash"] != catalog["executedRecipeHash"]: suffix += " (edited before run)"
         return f"{index}: {entry.toString()}{suffix}"
 
     def _productSummaryRows(self, entry, *, verbose=False):
@@ -4060,7 +4064,7 @@ class pglPipeline(pglAction):
     actions = List(Instance(pglAction), help="Ordered configured actions")
     stepKeys = List(Unicode(), help="Stable identities corresponding to actions")
     description = Unicode(default_value=None, allow_none=True, help="Description of this recipe")
-    pipelineID = Int(default_value=None, allow_none=True, help="Saved pipeline checkpoint ID").tag(serialize=False)
+    pipelineID = Int(default_value=None, allow_none=True, help="Stable ID in the database pipeline catalog").tag(serialize=False)
     stepSources = Dict(default_value={}, help="Original execution identity and source snapshot keyed by recipe step key")
     replayInput = Dict(default_value={}, help="Recorded checkpoint input and its history boundary")
     
@@ -4602,6 +4606,12 @@ class pglPipeline(pglAction):
                 "inputMode": "providedObject",
             }
 
+            catalog = getattr(self, "_catalogReference", None)
+            if catalog is not None:
+                import hashlib
+                executedHash = hashlib.sha256(recipeJSON.encode("utf-8")).hexdigest()
+                snapshot["pipelineCatalog"] = {**catalog, "executedRecipeHash": executedHash}
+
             self._pipelineExecutionRecipe = executionRecipe
             self._pipelineExecutionSnapshot = snapshot
             self._pipelineExecutionInput = inputRecord
@@ -4706,15 +4716,24 @@ class pglPipeline(pglAction):
 
         return working
             
-    def save(self, *args, **kwargs):
-        """Reserve save() for storage-managed pipeline persistence."""
-        raise NotImplementedError("Database pipeline saving is not implemented yet.")
+    # ==============================================================
+    def savePipeline(self, name=None, *, settings=None, settingsName=None, sslRootCert=None):
+        """Publish this recipe and return its stable ID. A different name creates a separate entry."""
+        from .pglDatabase import pglDatabase
 
+        return pglDatabase.savePipeline(self, name=name, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert)
+
+    # ==============================================================
     @classmethod
-    def load(cls, *args, **kwargs):
-        """Reserve load() for storage-managed pipeline reconstruction."""
-        raise NotImplementedError("Database pipeline loading is not implemented yet.")
-    
+    def loadPipeline(cls, selector=None, *, settings=None, settingsName=None, sslRootCert=None, compatibility="loose"):
+        """Load the current recipe by name or numeric ID. With no selector, choose from the catalog."""
+        from .pglDatabase import pglDatabase
+
+        return pglDatabase.loadPipeline(selector, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, compatibility=compatibility)
+
+    save = savePipeline
+    load = loadPipeline
+
     # ++++++++++++++++++++++++++ _resolveActionClass +++++++++++++++++++++++++
     @staticmethod
     def _resolveActionClass(moduleName, qualname, *, skipMissing=False):
@@ -5455,7 +5474,7 @@ class pglPipeline(pglAction):
                 snapshot = entry.actionSettings
                 expectedFields = {"pipelineExecutionVersion", "recipeJSON", "selection", "allowCodeMismatch", "inputMode"}
 
-                if set(snapshot) - {"compatibility"} != expectedFields or type(snapshot["pipelineExecutionVersion"]) is not int or snapshot["pipelineExecutionVersion"] != 2:
+                if set(snapshot) - {"compatibility", "pipelineCatalog"} != expectedFields or type(snapshot["pipelineExecutionVersion"]) is not int or snapshot["pipelineExecutionVersion"] != 2:
                     raise ValueError(f"{path}: unsupported pipeline execution snapshot; expected version 2 with recipeJSON.")
 
                 if not isinstance(snapshot["recipeJSON"], str) or type(snapshot["allowCodeMismatch"]) is not bool:

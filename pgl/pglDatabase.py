@@ -6385,6 +6385,142 @@ class pglDatabase:
     # -------------------------------------------------------------------------
     # Extract recorded analysis using verified checkpoint ancestry without executing the analysis.
 
+    # ==============================================================
+    @classmethod
+    def savePipeline(cls, pipeline, name=None, *, settings=None, settingsName=None, sslRootCert=None):
+        """Create a named recipe, update the loaded entry, or save under a new name."""
+        from .pglPipeline import pglPipeline
+        from .pglPostgres import pglPostgres
+
+        try:
+            if type(pipeline) is not pglPipeline: raise TypeError("Supply a pglPipeline.")
+            name = pipeline.name if name is None else name
+            pipeline._validatePipelineName(name)
+            recipe = pipeline.toJSON(strict=True)
+            if pipeline.name != name:
+                # Use the recipe serializer for save-as without changing the caller before commit.
+                renamed = pglPipeline.fromJSON(recipe)
+                renamed.name = name
+                recipe = renamed.toJSON(strict=True)
+            digest = hashlib.sha256(recipe.encode("utf-8")).hexdigest()
+            reference = getattr(pipeline, "_catalogReference", None)
+            profile = cls.getSettings(settings=settings, settingsName=settingsName)
+            if profile is None: return None
+            postgres = pglPostgres.fromSettings(settings=profile)
+            if postgres is None: return None
+            table = sql.Identifier(postgres.databaseSchema, "pipelines")
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return None
+                with connection.transaction():
+                    databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
+                    if reference and name == reference["name"]:
+                        if databaseID != reference["databaseID"]:
+                            raise ValueError("This pipeline belongs to another database. Select its original database or save under a new name.")
+                        pipelineID = reference["pipelineID"]
+                        row = connection.execute(sql.SQL("SELECT recipe_hash FROM {} WHERE pipeline_id=%s AND name=%s FOR UPDATE").format(table), (pipelineID, name)).fetchone()
+                        if row is None or row[0] not in (reference["recipeHash"], digest):
+                            raise ValueError("The catalog entry changed. Reload the current recipe or save your edits under a new name.")
+                        if row[0] != digest:
+                            author = cls.getOrCreateUser(connection, postgres, profile.username)
+                            connection.execute(sql.SQL("""
+                                UPDATE {} SET description=%s, recipe_json=%s, recipe_hash=%s,
+                                    updated_by=%s, updated_at=statement_timestamp() WHERE pipeline_id=%s
+                            """).format(table), (pipeline.description, recipe, digest, author, pipelineID))
+                    else:
+                        author = cls.getOrCreateUser(connection, postgres, profile.username)
+                        row = connection.execute(sql.SQL("""
+                            INSERT INTO {} (name, description, recipe_json, recipe_hash, created_by, updated_by)
+                            VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (name) DO NOTHING RETURNING pipeline_id
+                        """).format(table), (name, pipeline.description, recipe, digest, author, author)).fetchone()
+                        if row is None:
+                            raise ValueError(f"A pipeline named {name!r} already exists. Load it to edit it, or choose a new name.")
+                        pipelineID = row[0]
+            pipeline.name = name
+            pipeline.pipelineID = pipelineID
+            pipeline._catalogReference = dict(databaseID=databaseID, pipelineID=pipelineID, name=name, recipeHash=digest)
+            return pipelineID
+        except Exception as error:
+            pglMessages.warning(f"Could not save the pipeline. {error}")
+            return None
+
+    # ==============================================================
+    @classmethod
+    def _pipelineCatalogLabels(cls, connection, postgres):
+        """Read display metadata only, indexed by stable pipeline ID."""
+        users = sql.Identifier(postgres.databaseSchema, "users")
+        rows = connection.execute(sql.SQL("""
+            SELECT p.pipeline_id, p.name, p.description, c.username, p.created_at, u.username, p.updated_at
+            FROM {} p JOIN {} c ON c.user_id=p.created_by JOIN {} u ON u.user_id=p.updated_by
+            ORDER BY p.name, p.pipeline_id
+        """).format(sql.Identifier(postgres.databaseSchema, "pipelines"), users, users))
+        return {ident: f"[{ident}] {name} — {description or ''}  (created by {creator}, {cls._formatLocalTime(created)}; updated by {editor}, {cls._formatLocalTime(updated)})"
+                for ident, name, description, creator, created, editor, updated in rows}
+
+    # ==============================================================
+    @classmethod
+    def printPipelines(cls, *, settings=None, settingsName=None, sslRootCert=None):
+        """List the current named recipes in the selected database."""
+        try:
+            postgres = cls._printPostgres(settings=settings, settingsName=settingsName)
+            if postgres is None: return False
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return False
+                with connection.transaction():
+                    cls._requireStableDatabaseIdentity(connection, postgres)
+                    labels = cls._pipelineCatalogLabels(connection, postgres)
+            pglMessages.printHeader("Saved pipelines")
+            if not labels: pglMessages.print("No pipelines have been saved.")
+            for label in labels.values(): pglMessages.print(label)
+            return True
+        except Exception as error:
+            pglMessages.warning(f"Could not list pipelines. {error}")
+            return False
+
+    # ==============================================================
+    @classmethod
+    def loadPipeline(cls, selector=None, *, settings=None, settingsName=None, sslRootCert=None, compatibility="loose"):
+        """Load one independent, editable recipe by name, ID, or interactive selection."""
+        from .pglChoose import pglChoose
+        from .pglPipeline import pglPipeline
+
+        try:
+            pglPipeline._validateCompatibility(compatibility)
+            postgres = cls._printPostgres(settings=settings, settingsName=settingsName)
+            if postgres is None: return None
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return None
+                with connection.transaction():
+                    databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
+                    if selector is None: labels = cls._pipelineCatalogLabels(connection, postgres)
+                if selector is None:
+                    if not labels:
+                        pglMessages.message("No pipelines have been saved.")
+                        return None
+                    pglMessages.printHeader("Choose a saved pipeline")
+                    chosen = pglChoose.chooseItem(list(labels.values()))
+                    if chosen is None: return None
+                    selector = next(key for key, label in labels.items() if label == chosen)
+                if type(selector) is int and selector > 0:
+                    column = "pipeline_id"
+                elif isinstance(selector, str) and selector.strip():
+                    column = "name"
+                else:
+                    raise ValueError("Choose a pipeline by name or positive numeric ID.")
+                table = sql.Identifier(postgres.databaseSchema, "pipelines")
+                row = connection.execute(sql.SQL("SELECT pipeline_id, name, recipe_json, recipe_hash FROM {} WHERE {}=%s").format(table, sql.Identifier(column)), (selector,)).fetchone()
+            if row is None: raise ValueError(f"No saved pipeline matches {selector!r}.")
+            pipelineID, name, recipe, digest = row
+            if hashlib.sha256(recipe.encode("utf-8")).hexdigest() != digest:
+                raise ValueError(f"Recipe hash mismatch for pipeline {pipelineID}.")
+            pipeline = pglPipeline.fromJSON(recipe, compatibility=compatibility)
+            if pipeline is None or pipeline.name != name: raise ValueError("Invalid saved pipeline recipe.")
+            pipeline.pipelineID = pipelineID
+            pipeline._catalogReference = dict(databaseID=databaseID, pipelineID=pipelineID, name=name, recipeHash=digest)
+            return pipeline
+        except Exception as error:
+            pglMessages.warning(f"Could not load the pipeline. {error}")
+            return None
+
     # +++++++++++++++++++++++++++ getSessionPipeline ++++++++++++++++++++++++++
     # User-facing database API. See the docstring for configuration, side effects, and return
     # conventions.
@@ -17912,6 +18048,9 @@ class pglDatabase:
         for name in applicationTables:
             table = sql.Identifier(postgres.databaseSchema, name)
             connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {} TO {}").format(table, application))
+
+        pipelineTable = sql.Identifier(postgres.databaseSchema, "pipelines")
+        connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE (description, recipe_json, recipe_hash, updated_by, updated_at) ON TABLE {} TO {}").format(pipelineTable, application))
 
         # Published matrix records and export mappings are append-only.
         # Triggers additionally reject row mutation by broader-permission callers.

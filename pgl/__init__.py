@@ -74,6 +74,7 @@ _EXPORTS = {
  'pglRemoteDialog': ('.pglDialog', 'pglRemoteDialog'),
  'pglMessages': ('.pglMessages', 'pglMessages'),
  'pglActions': ('.pglActions', 'pglActions'),
+ 'pglPipeline': ('.pglPipeline', 'pglPipeline'),
  'pglFlywheel': ('.pglFlywheel', 'pglFlywheel'),
  'pglFlywheelScan': ('.pglFlywheel', 'pglFlywheelScan'),
  'pglFlywheelChoose': ('.pglFlywheel', 'pglFlywheelChoose'),
