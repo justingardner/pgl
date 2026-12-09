@@ -2734,6 +2734,7 @@ class pglMRI(pglActionable, pglHelp):
         record = self._getCommittedVolumeDiscards().get(scans[int(scanNum)].uuid)
         return list(record["volumeIndices"]) if record else []
 
+    # ========================================================================
     def getDataMatrix(self, scanNum=0, *, source=None, stageID=None, includeDiscarded=False, lazy=True, cacheDirectory=None):
         """Data #1: Return a selected MRI image as a voxel-by-volume pglDataMatrix.
 
@@ -2894,8 +2895,8 @@ class pglMRI(pglActionable, pglHelp):
             view.attrs = attrs
             # Inside an action, resolving by exact ID records the dependency.
             session = self._getSession()
-            for productID in discarded["productIDs"]:
-                if pglProductSelector(productID=productID, kind="volumeDiscard").resolve(session) is None:
+            for discardProductID in discarded["productIDs"]:
+                if pglProductSelector(productID=discardProductID, kind="volumeDiscard").resolve(session) is None:
                     raise ValueError("A volume-discard product could not be resolved.")
 
         result = pglDataMatrix(view, name=f"{scan.name or scanUUID} data")

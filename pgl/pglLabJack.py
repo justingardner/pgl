@@ -1031,7 +1031,90 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
                 events.append(pglEventDigitalInput(channel=channel, eventType=eventType, timestamp=timestamp, sampleIndex=sampleIndex, scanRate=float(scanRate), deviceType="LabJack"))
 
         return events, int(currentStates[-1])
-    
+
+    ################################################################
+    # Convert hardware-counter increments into timestamped rising edges
+    ################################################################
+    # Increments this soon after a trigger belong to the same pulse (for
+    # example a ringing edge); scanner volumes are hundreds of ms apart.
+    counterRefractorySeconds = 0.001
+
+    @staticmethod
+    def _digitalEventsFromCounter(rows, channel, channelBit, bankShift, previousCounter, firstSampleIndex, scanRate, streamStartTimestamp, *, lastTriggerTime=None, gap=None):
+        """
+        Turn counter increments in one batch of decoded rows into rising edges.
+
+        The hardware counter counts every rising edge, however short. A count
+        that rises between samples i-1 and i is a pulse in that interval, so
+        it is timestamped at sample i, the same convention as sampled edges.
+
+        Args:
+            rows: Valid decoded rows with "state" and "counter" fields.
+            channel (str), channelBit (int): The counted input, e.g. CIO1 / 17.
+            bankShift (int): Shift from the bank state word to a DIO bitmask.
+            previousCounter (int or None): Last count from earlier rows; None
+                makes the first row the baseline (no edge).
+            firstSampleIndex (int): Zero-based index of rows[0] in its segment.
+            scanRate (float), streamStartTimestamp (float): Segment timing.
+            lastTriggerTime (float or None): Timestamp of the previous trigger,
+                for folding increments within counterRefractorySeconds.
+            gap (dict or None): Set after a stream restart; the next increment
+                spans the interruption and is marked estimated.
+
+        Returns:
+            (events, previousCounter, lastTriggerTime, gap, info) where info
+            counts sampledHigh, folded and gapTriggers.
+
+        A decreasing count (rollover or reset) raises rather than guessing.
+        """
+        events = []
+        info = {"sampledHigh": 0, "folded": 0, "gapTriggers": 0}
+
+        for offset, row in enumerate(rows):
+            counter = row["counter"]
+            if previousCounter is None:
+                previousCounter = counter
+                gap = None
+                continue
+
+            increment = counter - previousCounter
+            if increment < 0:
+                raise RuntimeError(f"LabJack trigger counter decreased from {previousCounter} to {counter} (rollover or reset).")
+            previousCounter = counter
+
+            # Only the first sample after a restart can hold pulses from the gap.
+            rowGap, gap = gap, None
+            if increment == 0: continue
+
+            sampleIndex = int(firstSampleIndex) + offset
+            timestamp = float(streamStartTimestamp + sampleIndex / scanRate)
+
+            # Fold a ringing edge into the trigger it belongs to.
+            if rowGap is None and lastTriggerTime is not None and timestamp - lastTriggerTime < pglLabJack.counterRefractorySeconds:
+                info["folded"] += increment
+                continue
+
+            sampledHigh = bool((row["state"] << bankShift) & (1 << int(channelBit)))
+            event = pglEventDigitalInput(channel=channel, eventType="rising", timestamp=timestamp, sampleIndex=sampleIndex, scanRate=float(scanRate), deviceType="LabJack")
+            event.triggerSource = "hardwareCounter"
+            event.counterValue = int(counter)
+            event.counterIncrement = int(increment)
+            event.sampledHigh = sampledHigh
+            event.timingResolution = 1.0 / float(scanRate)
+
+            # A pulse during a stream interruption is only bounded in time.
+            if rowGap is not None:
+                event.isEstimated = True
+                event.timingResolution = None
+                event.counterGap = dict(rowGap, upperTimestamp=timestamp)
+                info["gapTriggers"] += 1
+
+            if sampledHigh: info["sampledHigh"] += 1
+            events.append(event)
+            lastTriggerTime = timestamp
+
+        return events, previousCounter, lastTriggerTime, gap, info
+
     ################################################################
     # Initialize runtime-only digital acquisition state
     ################################################################
@@ -1061,11 +1144,13 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
         streamRestartDelay=0.05,
     ):
         """
-        Start digital acquisition with explicit verification/recovery policy.
+        Start digital acquisition with explicit counter/recovery policy.
 
-        Counter verification currently supports the tested CIO1/rising
-        configuration. It adds two stream addresses and rejects requests
-        above 100000 aggregate samples/second.
+        verifyTriggerCounter=True times rising edges from the CIO1 hardware
+        counter instead of from sampled line states, so pulses shorter than
+        the sample interval are still caught and timed to one sample. It
+        supports the tested CIO1/rising configuration, adds two stream
+        addresses, and rejects requests above 100000 aggregate samples/second.
 
         Restart attempts are bounded per discontinuity occurrence.
         Pending events must be polled before starting another acquisition.
@@ -1224,7 +1309,11 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
                             "restartAttempts": 0,
                             "successfulRestarts": 0,
                             "recoveryHistory": [],
-                            "counterMismatchHistory": [],
+                            "counterTriggers": 0,
+                            "counterTriggersSampledHigh": 0,
+                            "counterFoldedIncrements": 0,
+                            "counterGapTriggers": 0,
+                            "lastCounterValue": None,
                             "timingSegments": [],
                         }
 
@@ -1295,7 +1384,7 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
         pglMessages.message(
             f"LabJack digital input: {', '.join(channelBits)}, {edge}, "
             f"{actualRate:g} scans/s, {len(scanNames)} addresses, "
-            f"counter verification={verifyTriggerCounter}, "
+            f"counter timing={verifyTriggerCounter}, "
             f"automatic restart={autoRestartOnStreamOverflow}"
         )
         return float(actualRate)
@@ -1305,7 +1394,10 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
         bankShift=0, bankMask=255,
     ):
         """
-        Acquire edges and counter diagnostics using the startup snapshot.
+        Acquire edges using the startup snapshot.
+
+        With counter timing, triggers come from hardware-counter increments;
+        otherwise they come from sampled line-state edges.
 
         Returned discontinuity markers trigger bounded stream recovery when
         enabled. Native read exceptions remain fatal in this implementation.
@@ -1329,10 +1421,12 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
         currentStart = float(streamStartTimestamp)
         batchRecord = None
 
-        matcher = (
-            pglLabJackCounterMatcher(acquisitionId, "CIO1", 17)
-            if verifyCounter else None
-        )
+        # Counter timing: the counter keeps counting through stream restarts,
+        # so its baseline carries across timing segments.
+        previousCounter = None
+        lastCounterTriggerTime = None
+        counterGap = None
+        lastValidSampleTimestamp = None
 
         def addSegment(before, after):
             with self._digitalEventLock:
@@ -1542,14 +1636,37 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
                 events = []
 
                 if prefix:
-                    states = np.asarray(
-                        [row["state"] << bankShift for row in prefix],
-                        dtype=np.uint32,
-                    )
-                    edges, previousState = self._digitalEventsFromSamples(
-                        states, channelBits, previousState, firstSampleIndex,
-                        currentRate, currentStart, edge=edge,
-                    )
+                    if verifyCounter:
+                        channel, channelBit = next(iter(channelBits.items()))
+                        edges, previousCounter, lastCounterTriggerTime, counterGap, counterInfo = self._digitalEventsFromCounter(
+                            prefix, channel, channelBit, bankShift, previousCounter,
+                            firstSampleIndex, currentRate, currentStart,
+                            lastTriggerTime=lastCounterTriggerTime, gap=counterGap,
+                        )
+                        with self._digitalEventLock:
+                            stats = self._digitalStats
+                            stats["counterTriggers"] += len(edges)
+                            stats["counterTriggersSampledHigh"] += counterInfo["sampledHigh"]
+                            stats["counterFoldedIncrements"] += counterInfo["folded"]
+                            stats["counterGapTriggers"] += counterInfo["gapTriggers"]
+                            stats["lastCounterValue"] = previousCounter
+                        for event in edges:
+                            if event.counterIncrement > 1:
+                                pglMessages.warning(
+                                    f"LabJack counter rose by {event.counterIncrement} at one sample "
+                                    f"(sample {event.sampleIndex}); recorded as one trigger.",
+                                    level=1,
+                                )
+                    else:
+                        states = np.asarray(
+                            [row["state"] << bankShift for row in prefix],
+                            dtype=np.uint32,
+                        )
+                        edges, previousState = self._digitalEventsFromSamples(
+                            states, channelBits, previousState, firstSampleIndex,
+                            currentRate, currentStart, edge=edge,
+                        )
+                    lastValidSampleTimestamp = currentStart + (firstSampleIndex + len(prefix) - 1) / currentRate
                     for event in edges:
                         event.acquisitionId = acquisitionId
                         event.eventId = (
@@ -1567,24 +1684,10 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
                         event.clockMappingId = clockSegment["mappingId"]
                         event.deviceTimestampMethod = "streamStartStampPlusSampleOffset"
                         event.readCompletedTimestamp = deliveredAt
-                        event.isEstimated = False
+                        # Only counter increments that span a stream restart are estimated.
+                        event.isEstimated = bool(getattr(event, "isEstimated", False))
                         event.deviceUUID = str(getattr(self, "uuid", ""))
                     events.extend(edges)
-
-                    if matcher is not None:
-                        for offset, row in enumerate(prefix):
-                            index = firstSampleIndex + offset
-                            reports = matcher.observe(
-                                state=row["state"] << bankShift,
-                                counter=row["counter"],
-                                segmentId=segmentId,
-                                sampleIndex=index,
-                                timestamp=currentStart + index / currentRate,
-                            )
-                            for report in reports:
-                                with self._digitalEventLock:
-                                    self._digitalStats["counterMismatchHistory"].append(deepcopy(report))
-                                events.append(diagnosticEvent(report, deliveredAt))
 
                     with self._digitalEventLock:
                         self._digitalStats["eventsDetected"] += len(edges)
@@ -1651,15 +1754,15 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
                 firstSampleIndex = 0
                 previousState = None
 
-                if matcher is not None:
-                    matcher.noteGap({
+                # Pulses during the interruption appear as the first counter
+                # increment after the restart; their time is only bounded.
+                if verifyCounter:
+                    counterGap = {
                         "reason": "streamRestart",
                         "oldSegmentId": segmentId - 1,
                         "newSegmentId": segmentId,
-                        "missingScans": None,
-                        "detectedTimestamp": deliveredAt,
-                        "restartTimestamp": after,
-                    }, counterContinuityVerified=True)
+                        "lowerTimestamp": lastValidSampleTimestamp,
+                    }
 
                 with self._digitalEventLock:
                     record.update({
@@ -1680,7 +1783,7 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
                     "reason": classification,
                     "missingScans": None,
                     "missingTriggers": None,
-                    "counterVerificationEnabled": verifyCounter,
+                    "counterTimingEnabled": verifyCounter,
                 }, after)])
 
                 pglMessages.warning(
@@ -1699,17 +1802,6 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
             self._setDigitalReadError(f"{type(error).__name__}: {error}")
 
         finally:
-            # Preserve an unsettled final window rather than falsely reporting
-            # it as a settled missing-trigger count.
-            if matcher is not None:
-                with self._digitalEventLock:
-                    self._digitalStats["counterFinalPendingWindow"] = {
-                        "anchorObservation": deepcopy(matcher.anchorObservation),
-                        "lastObservation": deepcopy(matcher.previousObservation),
-                        "measuredObservations": deepcopy(matcher.measuredObservations),
-                        "gapRecords": deepcopy(matcher.gapRecords),
-                    }
-
             try:
                 with self._digitalIOLock:
                     stopStream()
@@ -1904,121 +1996,6 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
             "classificationCounts": classificationCounts,
         }
         
-    @staticmethod
-    def _compareTriggerCounterWindow(
-        counterBefore, counterAfter, measuredEdgeCount,
-        *, windowSettled=False, counterContinuityVerified=False,
-        verifiedWrapCount=None,
-    ):
-        """
-        Compare hardware increments with measured rising edges in one window.
-
-        Requirements imposed on the caller:
-            - Counter and sampled edges refer to the same physical source
-              and rising-edge polarity.
-            - Both observations delimit the same comparison window.
-            - windowSettled=True only after state/counter observation ordering
-              has been resolved, including across read-batch boundaries.
-            - Counter continuity must be established independently.
-            - verifiedWrapCount is supplied only when wrap accounting is
-              independently established. A decreasing count alone does not
-              distinguish rollover from reset.
-
-        Returns:
-            A plain diagnostic dictionary.
-
-        No missing-trigger timestamps or scan-gap lengths are inferred.
-        A negative discrepancy never deletes measured events.
-        """
-        from numbers import Integral
-
-        def validInteger(value):
-            return (
-                not isinstance(value, (bool, np.bool_))
-                and isinstance(value, Integral)
-            )
-
-        for fieldName, value in (
-            ("counterBefore", counterBefore),
-            ("counterAfter", counterAfter),
-        ):
-            if not validInteger(value) or not 0 <= value <= 0xFFFFFFFF:
-                raise ValueError(f"{fieldName} must be an unsigned 32-bit integer.")
-
-        if not validInteger(measuredEdgeCount) or measuredEdgeCount < 0:
-            raise ValueError("measuredEdgeCount must be a nonnegative integer.")
-
-        if type(windowSettled) is not bool:
-            raise TypeError("windowSettled must be Boolean.")
-        if type(counterContinuityVerified) is not bool:
-            raise TypeError("counterContinuityVerified must be Boolean.")
-
-        if verifiedWrapCount is not None:
-            if not validInteger(verifiedWrapCount) or verifiedWrapCount < 0:
-                raise ValueError("verifiedWrapCount must be a nonnegative integer or None.")
-
-        counterBefore = int(counterBefore)
-        counterAfter = int(counterAfter)
-        measuredEdgeCount = int(measuredEdgeCount)
-
-        result = {
-            "outcome": None,
-            "reason": None,
-            "counterBefore": counterBefore,
-            "counterAfter": counterAfter,
-            "measuredEdgeCount": measuredEdgeCount,
-            "windowSettled": windowSettled,
-            "counterContinuityVerified": counterContinuityVerified,
-            "verifiedWrapCount": (
-                None if verifiedWrapCount is None else int(verifiedWrapCount)
-            ),
-            "counterIncrement": None,
-            "edgeDeficit": None,
-            "missingEdgeCount": None,
-        }
-
-        def finish(outcome, reason):
-            result["outcome"] = outcome
-            result["reason"] = reason
-            return result
-
-        # Keep boundary discrepancies pending; do not emit settled mismatches.
-        if not windowSettled:
-            return finish("pending", "observationWindowNotSettled")
-
-        if not counterContinuityVerified:
-            return finish("unresolved", "counterContinuityNotVerified")
-
-        if verifiedWrapCount is None:
-            if counterAfter < counterBefore:
-                return finish("unresolved", "counterRolloverOrReset")
-
-            # The caller's continuity contract must also exclude unobserved
-            # complete wraps. Increasing values alone do not prove continuity.
-            counterIncrement = counterAfter - counterBefore
-        else:
-            counterIncrement = (
-                counterAfter - counterBefore
-                + int(verifiedWrapCount) * (1 << 32)
-            )
-            if counterIncrement < 0:
-                return finish("unresolved", "inconsistentWrapAccounting")
-
-        edgeDeficit = counterIncrement - measuredEdgeCount
-        result["counterIncrement"] = counterIncrement
-        result["edgeDeficit"] = edgeDeficit
-
-        if edgeDeficit > 0:
-            result["missingEdgeCount"] = edgeDeficit
-            return finish("missingEdges", "counterEdgeMismatch")
-
-        if edgeDeficit < 0:
-            # Preserve observed edges; do not turn a surplus into an insertion.
-            return finish("unresolved", "sampledEdgesExceedCounter")
-
-        result["missingEdgeCount"] = 0
-        return finish("matched", "counterAndSampledEdgesAgree")
-    
     def _configureDigitalCounter(self, channelBits, edge):
         """
         Configure the tested CIO1 rising-edge high-speed counter.
@@ -3320,206 +3297,6 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
             raise
 
 
-
-class pglLabJackCounterMatcher:
-    """
-    Stateful comparison of sampled rising edges with a hardware counter.
-
-    Supports one rising-edge source. Physical counter configuration and
-    acquisition ownership remain the driver's responsibility.
-
-    Settled boundaries require consecutive LOW samples with equal counts.
-    The initial boundary establishes a baseline; earlier edges are not
-    retrospectively assessed.
-
-    Counter decreases are unresolved rollover/reset observations. This
-    matcher never assumes that a decrease is a rollover.
-
-    Returned diagnostics are dictionaries for the worker to wrap as events.
-    They contain observation bounds, not estimated missing-edge timestamps.
-    """
-
-    def __init__(self, acquisitionId, channel, channelBit):
-        if not isinstance(acquisitionId, str) or not acquisitionId:
-            raise ValueError("acquisitionId must be a nonempty string.")
-        if not isinstance(channel, str) or not channel:
-            raise ValueError("channel must be a nonempty string.")
-        if (
-            isinstance(channelBit, (bool, np.bool_))
-            or not isinstance(channelBit, (int, np.integer))
-            or not 0 <= channelBit < 23
-        ):
-            raise ValueError("channelBit must be an integer from 0 through 22.")
-
-        self.acquisitionId = acquisitionId
-        self.channel = channel
-        self.channelBit = int(channelBit)
-        self.previousObservation = None
-        self.anchorObservation = None
-        self.measuredObservations = []
-        self.gapRecords = []
-        self.counterContinuityVerified = True
-        self.reportNumber = 0
-
-    def noteGap(self, gapInfo, *, counterContinuityVerified):
-        """
-        Break sampled-state continuity without inventing an edge.
-
-        The worker must call this for every discarded/missing scan region
-        and every stream restart. Preserve a counter baseline only when
-        counter continuity across that interruption is established.
-        """
-        from copy import deepcopy
-
-        if not isinstance(gapInfo, dict):
-            raise TypeError("gapInfo must be a dictionary.")
-        if type(counterContinuityVerified) is not bool:
-            raise TypeError("counterContinuityVerified must be Boolean.")
-
-        self.gapRecords.append(deepcopy(gapInfo))
-        self.previousObservation = None
-        self.counterContinuityVerified = (
-            self.counterContinuityVerified and counterContinuityVerified
-        )
-
-    def observe(self, *, state, counter, segmentId, sampleIndex, timestamp):
-        """
-        Consume one valid sample and report settled counter-window evidence.
-
-        state is a full DIO bitmask, not an unshifted CIO_STATE word.
-
-        Matched windows identify measured edges that agree with the counter.
-        They do not, by themselves, certify an interval crossing another
-        window or a gap. The experiment must check interval continuity.
-
-        Diagnostic timestamps are assigned by the worker at delivery.
-        Observation timestamps below describe sampled acquisition positions.
-        """
-        from copy import deepcopy
-        from numbers import Integral, Real
-
-        def validInteger(value):
-            return (
-                not isinstance(value, (bool, np.bool_))
-                and isinstance(value, Integral)
-            )
-
-        if not validInteger(state) or not 0 <= state < (1 << 23):
-            raise ValueError("state must be a valid full DIO bitmask.")
-        if not validInteger(counter) or not 0 <= counter <= 0xFFFFFFFF:
-            raise ValueError("counter must be an unsigned 32-bit integer.")
-        if not validInteger(segmentId) or segmentId < 0:
-            raise ValueError("segmentId must be a nonnegative integer.")
-        if not validInteger(sampleIndex) or sampleIndex < 0:
-            raise ValueError("sampleIndex must be a nonnegative integer.")
-        if (
-            isinstance(timestamp, (bool, np.bool_))
-            or not isinstance(timestamp, Real)
-            or not np.isfinite(timestamp)
-        ):
-            raise ValueError("timestamp must be finite.")
-
-        observation = {
-            "segmentId": int(segmentId),
-            "sampleIndex": int(sampleIndex),
-            "timestamp": float(timestamp),
-            "counter": int(counter),
-            "inputHigh": bool(int(state) & (1 << self.channelBit)),
-        }
-        previous = self.previousObservation
-
-        if previous is not None:
-            if (
-                observation["segmentId"] != previous["segmentId"]
-                or observation["sampleIndex"] != previous["sampleIndex"] + 1
-            ):
-                raise ValueError("Call noteGap() before a discontinuous sample.")
-            if observation["timestamp"] <= previous["timestamp"]:
-                raise ValueError("Within-segment timestamps must increase.")
-
-            if observation["counter"] < previous["counter"]:
-                self.counterContinuityVerified = False
-                self.gapRecords.append({
-                    "reason": "counterRolloverOrReset",
-                    "before": deepcopy(previous),
-                    "after": deepcopy(observation),
-                })
-
-            # Same first-sample baseline behavior as the edge detector.
-            if not previous["inputHigh"] and observation["inputHigh"]:
-                if self.anchorObservation is not None:
-                    self.measuredObservations.append(deepcopy(observation))
-
-        settled = (
-            previous is not None
-            and not previous["inputHigh"]
-            and not observation["inputHigh"]
-            and previous["counter"] == observation["counter"]
-        )
-        self.previousObservation = observation
-        if not settled: return []
-
-        anchor = self.anchorObservation
-        if anchor is None:
-            self._setAnchor(observation)
-            return []
-
-        comparison = pglLabJack._compareTriggerCounterWindow(
-            anchor["counter"],
-            observation["counter"],
-            len(self.measuredObservations),
-            windowSettled=True,
-            counterContinuityVerified=self.counterContinuityVerified,
-        )
-
-        matched = comparison["outcome"] == "matched"
-        hasEvidence = (
-            not matched
-            or bool(self.measuredObservations)
-            or bool(self.gapRecords)
-        )
-
-        diagnostics = []
-        if hasEvidence:
-            self.reportNumber += 1
-            windowId = f"{self.acquisitionId}:{self.reportNumber}"
-            report = {
-                "type": (
-                    "digitalInputCounterWindow"
-                    if matched else "digitalInputMismatch"
-                ),
-                "acquisitionId": self.acquisitionId,
-                "channel": self.channel,
-                "edge": "rising",
-                "windowId": windowId,
-                "comparison": comparison,
-                "missingEdgeCount": comparison["missingEdgeCount"],
-                "beforeObservation": deepcopy(anchor),
-                "afterObservation": deepcopy(observation),
-                "measuredObservations": deepcopy(self.measuredObservations),
-                "gapRecords": deepcopy(self.gapRecords),
-                "continuousScanTimeline": (
-                    not self.gapRecords
-                    and anchor["segmentId"] == observation["segmentId"]
-                ),
-            }
-            if not matched:
-                report["mismatchId"] = windowId
-            diagnostics.append(report)
-
-        # Advance even after a quiet matched window: later reports have
-        # narrow bounds, and a deficit cannot be counted a second time.
-        self._setAnchor(observation)
-        return diagnostics
-
-    def _setAnchor(self, observation):
-        """Start a new comparison window without erasing returned diagnostics."""
-        from copy import deepcopy
-
-        self.anchorObservation = deepcopy(observation)
-        self.measuredObservations = []
-        self.gapRecords = []
-        self.counterContinuityVerified = True
 
 class pglLabJackClock:
     """

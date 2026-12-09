@@ -1215,14 +1215,16 @@ class pglExperiment(pglExperimentBase):
                 return int(keyCode)
 
             self.state.responseKeyCodesList = [keyboardMouse.charToKeyCode(k) for k in self.responseKeysList]
-            self.state.startKeyCode = getControlKeyCode(self.settings.startKey, "startKey")
+            # A disabled startKey behaves like an empty one.
+            startKey = self.settings.startKey if self.settings.enableStartKey else None
+            self.state.startKeyCode = getControlKeyCode(startKey, "startKey")
             self.state.endKeyCode = getControlKeyCode(self.settings.endKey, "endKey")
             self.state.volumeTriggerKeyCode = getControlKeyCode(self.settings.volumeTriggerKey, "volumeTriggerKey")
 
             # Manual pre-start still requires a keyboard key.
             # Validate scanner synchronization after digital devices initialize.
             if self.settings.manualPreStart and self.state.startKeyCode is None:
-                raise ValueError("manualPreStart requires a startKey.")
+                raise ValueError("manualPreStart requires an enabled startKey (set startKey and check enableStartKey).")
             
             # Apply Experiment, Special, and All; clear unchecked modes.
             self._configureKeyboardSuppression()
@@ -1448,9 +1450,7 @@ class pglExperiment(pglExperimentBase):
     # Run with protected saving and finalization
     ################################################################
     def run(self):
-        """Run using the startup repair snapshot; preserve partial saving."""
-        from copy import deepcopy
-
+        """Run the experiment; preserve partial saving on errors."""
         if not getattr(self, "isInitialized", False):
             pglMessages.warning(
                 "Experiment initialization did not complete. "
@@ -1495,30 +1495,7 @@ class pglExperiment(pglExperimentBase):
         self._recordingOutcome = "error"
 
         try:
-            acquisitionConfig = getattr(self, "_labJackTriggerConfig", None)
-            if acquisitionConfig is None:
-                repairConfig = {"repairMissingVolumeTriggers": False}
-                requestedRepairConfig = None
-            else:
-                snapshot = getattr(self, "_labJackRepairConfig", None)
-                if snapshot is None:
-                    raise RuntimeError(
-                        "LabJack acquisition has no repair-policy snapshot. "
-                        "Initialize a new experiment with the updated initDevices()."
-                    )
-
-                requestedRepairConfig = deepcopy(snapshot)
-                repairConfig = deepcopy(snapshot)
-
-                # Preserve the user's request, but repair cannot operate
-                # without counter verification.
-                repairConfig["repairMissingVolumeTriggers"] = (
-                    repairConfig["repairMissingVolumeTriggers"]
-                    and acquisitionConfig["verifyTriggerCounter"]
-                )
-
-            self.data.volumeTriggerRepairRequested = requestedRepairConfig
-            self._run(**repairConfig)
+            self._run()
 
         except (Exception, KeyboardInterrupt, SystemExit) as error:
             self.state.runFinishedWithError = True
@@ -1822,54 +1799,12 @@ class pglExperiment(pglExperimentBase):
         if errors:
             raise errors[0]
     
-    def _run(
-        self, *,
-        repairMissingVolumeTriggers=True,
-        volumeTriggerMedianWindow=10,
-        volumeTriggerMinIntervals=3,
-    ):
+    def _run(self):
         """Run acquisition with cumulative task timing and frame association."""
-        from numbers import Integral
-
-        if type(repairMissingVolumeTriggers) is not bool:
-            raise TypeError("repairMissingVolumeTriggers must be Boolean.")
-
-        for name, value in (
-            ("volumeTriggerMedianWindow", volumeTriggerMedianWindow),
-            ("volumeTriggerMinIntervals", volumeTriggerMinIntervals),
-        ):
-            if (
-                isinstance(value, (bool, np.bool_))
-                or not isinstance(value, Integral)
-                or value < 1
-            ):
-                raise ValueError(f"{name} must be a positive integer.")
-
-        if volumeTriggerMinIntervals > volumeTriggerMedianWindow:
-            raise ValueError("Minimum interval history cannot exceed its window.")
-
         self.state.runFinishedWithError = True
         if not self.state.openScreen:
             pglMessages.warning("Screen is not open. Call initScreen() first.")
             return
-
-        self._volumeRepairRuntime = {
-            "enabled": repairMissingVolumeTriggers,
-            "medianWindow": int(volumeTriggerMedianWindow),
-            "minIntervals": int(volumeTriggerMinIntervals),
-            "lastTrustedAnchor": None,
-            "handledMismatchIds": set(),
-            "acceptanceBoundary": None,
-        }
-        if not hasattr(self.data, "volumeTriggerRepairAudit"):
-            self.data.volumeTriggerRepairAudit = []
-
-        self.data.volumeTriggerRepairConfiguration = {
-            "enabled": repairMissingVolumeTriggers,
-            "medianWindow": int(volumeTriggerMedianWindow),
-            "minIntervals": int(volumeTriggerMinIntervals),
-            "preStartPolicy": "doNotRetroactivelyChangeAcceptanceBoundary",
-        }
 
         self._initializeTaskTiming()
 
@@ -1891,11 +1826,8 @@ class pglExperiment(pglExperimentBase):
         if self.settings.eyetracker is not None: self.calibrateEyeTracker()
         self._validateVolumeTriggerSource()
 
-        diagnosticTypes = {
-            "digitalInputCounterWindow",
-            "digitalInputMismatch",
-            "digitalInputRecovery",
-        }
+        # LabJack stream-recovery notices are retained but are not task input.
+        diagnosticTypes = {"digitalInputRecovery"}
 
         def matchesKey(event, keyCode, keydownOnly=False):
             return (
@@ -1910,23 +1842,9 @@ class pglExperiment(pglExperimentBase):
             self.data.events.extend(events)
             return events
 
-        def acceptMeasured(event):
-            self._recordVolumeTrigger(event)
-            if self._volumeRepairRuntime["acceptanceBoundary"] is None:
-                self._volumeRepairRuntime["acceptanceBoundary"] = event.timestamp
-
-        def processDiagnostics(events):
-            for event in events:
-                if event.type in diagnosticTypes:
-                    self._consumeVolumeCounterDiagnostic(event)
-
-        # Process retained evidence without accepting pre-gate volumes.
-        processDiagnostics(list(self.data.events))
-
+        # Retain events queued before the start gate without accepting them as volumes.
         for device in getattr(self, "_experimentInputDevices", []):
-            pending = list(device.poll())
-            self.data.events.extend(pending)
-            processDiagnostics(pending)
+            self.data.events.extend(device.poll())
 
         try:
             ################################################################
@@ -1959,7 +1877,6 @@ class pglExperiment(pglExperimentBase):
                     if any(matchesKey(event, self.state.endKeyCode) for event in events):
                         self.state.experimentStarted = True
                         self.state.experimentDone = True
-                        processDiagnostics(events)
                         break
 
                     # Physical controls use timestamp order. Diagnostics retain
@@ -1982,9 +1899,11 @@ class pglExperiment(pglExperimentBase):
                                     f"Manual pre-start ended after {manualPreStartVolumes} volumes.",
                                     messageType="experiment",
                                 )
-                            elif not self.settings.startOnVolumeTrigger:
-                                # A volume-triggered start waits for a trigger;
-                                # press volumeTriggerKey to start it by hand.
+                            else:
+                                # An enabled startKey starts the experiment,
+                                # even when it is also waiting for a volume trigger.
+                                if self.settings.startOnVolumeTrigger and not self.state.experimentStarted:
+                                    pglMessages.message(f"Experiment started by {self.settings.startKey} key before a volume trigger.", messageType="experiment")
                                 self.state.experimentStarted = True
 
                         if not self.settings.startOnVolumeTrigger: continue
@@ -2001,9 +1920,7 @@ class pglExperiment(pglExperimentBase):
                                     messageType="experiment",
                                 )
                             self.state.experimentStarted = True
-                            acceptMeasured(event)
-
-                    processDiagnostics(events)
+                            self._recordVolumeTrigger(event)
             else:
                 self.state.experimentStarted = True
 
@@ -2021,9 +1938,6 @@ class pglExperiment(pglExperimentBase):
             self.data.startTime = self.pgl.getSecs()
             self.data.startDateTime = datetime.now().astimezone().isoformat()
 
-            if self._volumeRepairRuntime["acceptanceBoundary"] is None:
-                self._volumeRepairRuntime["acceptanceBoundary"] = self.data.startTime
-
             if not self.state.phaseNums:
                 raise ValueError("Experiment needs at least one task with a phaseNum.")
 
@@ -2035,7 +1949,6 @@ class pglExperiment(pglExperimentBase):
 
                 if any(matchesKey(event, self.state.endKeyCode) for event in events):
                     self.state.experimentDone = True
-                    processDiagnostics(events)
 
                     stopTime = self.pgl.getSecs()
                     errors = []
@@ -2053,12 +1966,9 @@ class pglExperiment(pglExperimentBase):
                 for event in events:
                     if event.type in diagnosticTypes: continue
                     if self._isVolumeTrigger(event):
-                        acceptMeasured(event)
+                        self._recordVolumeTrigger(event)
                     else:
                         taskEvents.append(event)
-
-                # Retained source edges are available before late repair placement.
-                processDiagnostics(events)
 
                 subjectResponses = [
                     (self.state.responseKeyCodesList.index(event.keyCode), event.timestamp)
@@ -2529,7 +2439,7 @@ class pglExperiment(pglExperimentBase):
         return True
             
     def initDevices(self):
-        """Snapshot LabJack acquisition and experiment repair policy together."""
+        """Snapshot the LabJack acquisition configuration and start acquisition."""
         from copy import deepcopy
         from .pglLabJack import pglLabJack
 
@@ -2537,7 +2447,6 @@ class pglExperiment(pglExperimentBase):
         self._experimentInputDevices = []
         self._labJackTriggerConfig = None
         self._labJackAcquisitionId = None
-        self._labJackRepairConfig = None
 
         for deviceName in self.settings.devices:
             pglMessages.warning(
@@ -2552,20 +2461,17 @@ class pglExperiment(pglExperimentBase):
             raise RuntimeError("LabJack preset was not resolved before device construction.")
         preset = deepcopy(preset)
         config = preset.getDigitalReadConfig()
-        repairConfig = preset.getVolumeTriggerRepairConfig()
 
         labJack = self.getDigitalIODevice(pglLabJack)
         if labJack is None or not labJack.isActive:
             raise self._RequiredDeviceUnavailable('LabJack digital trigger was selected, but no initialized LabJack is available')
 
-        # Both snapshots come from the same preset. Mid-run edits affect neither.
+        # Snapshot the preset; mid-run edits do not affect this acquisition.
         self._labJackTriggerConfig = deepcopy(config)
-        self._labJackRepairConfig = deepcopy(repairConfig)
         self.data.labJackAcquisition = {
             "presetName": preset.name,
             "presetUUID": preset.uuid,
             "requested": deepcopy(config),
-            "volumeTriggerRepair": deepcopy(repairConfig),
             "clockCalibration": preset.getClockCalibrationConfig(),
             "clockEvents": labJack.getClockEvents(),
             "actualScanRate": None,
@@ -2595,19 +2501,6 @@ class pglExperiment(pglExperimentBase):
             "streamBufferSizeBytes": status.get("streamBufferSizeBytes"),
         })
 
-        previousHistory = getattr(self, "_verifiedVolumeTriggerHistory", None)
-        if previousHistory is not None:
-            if not hasattr(self, "_previousVerifiedVolumeTriggerHistories"):
-                self._previousVerifiedVolumeTriggerHistories = []
-            self._previousVerifiedVolumeTriggerHistories.append(previousHistory)
-
-        self._verifiedVolumeTriggerHistory = {
-            "source": (acquisitionId, config["channels"], config["edge"]),
-            "lastVerifiedTrigger": None,
-            "intervals": [],
-            "handledWindowIds": set(),
-        }
-
         if not np.isclose(actualRate, config["scanRate"], rtol=1e-6, atol=0):
             pglMessages.message(
                 f"LabJack requested {config['scanRate']:g} Hz; "
@@ -2619,7 +2512,7 @@ class pglExperiment(pglExperimentBase):
 
         pglMessages.message(
             f"LabJack scanner-trigger input initialized with preset "
-            f"{preset.name!r}; counter verification="
+            f"{preset.name!r}; counter timing="
             f"{config['verifyTriggerCounter']}, automatic restart="
             f"{config['autoRestartOnStreamOverflow']}"
         )
@@ -3956,7 +3849,7 @@ class pglExperiment(pglExperimentBase):
     ################################################################
     # Record an accepted scanner trigger without changing its source event
     ################################################################
-    def _recordVolumeTrigger(self, event, *, reconstruction=None):
+    def _recordVolumeTrigger(self, event):
         """
         Record an accepted trigger in chronological volume-trigger order.
 
@@ -3964,21 +3857,13 @@ class pglExperiment(pglExperimentBase):
         This method does not decide pre-start/ignored-volume eligibility;
         callers must apply those gates before recording.
 
-        reconstruction=None:
-            Record an existing measured source event.
-
-        reconstruction=dict:
-            Record an estimated volume using explicitly supplied evidence.
-            event remains the source diagnostic, not a fabricated digital edge.
-
         Returns:
             The newly recorded pglEventVolumeTrigger.
 
-        Updates the current volume count only. Does not replay task updates
-        or cause a stimulus transition at the estimated timestamp.
+        Updates the current volume count only; does not replay task updates.
         """
         from copy import deepcopy
-        from numbers import Real, Integral
+        from numbers import Real
 
         def validTimestamp(value):
             return (
@@ -3987,38 +3872,7 @@ class pglExperiment(pglExperimentBase):
                 and np.isfinite(value)
             )
 
-        if reconstruction is not None:
-            if not isinstance(reconstruction, dict):
-                raise TypeError("reconstruction must be a dictionary or None.")
-
-            required = {
-                "timestamp", "mismatchId", "missingEdgeOrdinal",
-                "medianInterval", "supportingObservations",
-            }
-            missing = required.difference(reconstruction)
-            if missing:
-                raise ValueError(f"Missing reconstruction evidence: {sorted(missing)}")
-
-            mismatchId = reconstruction["mismatchId"]
-            ordinal = reconstruction["missingEdgeOrdinal"]
-            interval = reconstruction["medianInterval"]
-
-            if not isinstance(mismatchId, str) or not mismatchId:
-                raise ValueError("mismatchId must be a nonempty string.")
-            if (
-                isinstance(ordinal, (bool, np.bool_))
-                or not isinstance(ordinal, Integral)
-                or ordinal < 0
-            ):
-                raise ValueError("missingEdgeOrdinal must be a nonnegative integer.")
-            if not validTimestamp(interval) or interval <= 0:
-                raise ValueError("medianInterval must be finite and positive.")
-            if not isinstance(reconstruction["supportingObservations"], dict):
-                raise TypeError("supportingObservations must be a dictionary.")
-
-            timestamp = reconstruction["timestamp"]
-        else:
-            timestamp = getattr(event, "timestamp", None)
+        timestamp = getattr(event, "timestamp", None)
 
         if not validTimestamp(timestamp):
             raise ValueError("Volume-trigger timestamp must be finite.")
@@ -4042,44 +3896,17 @@ class pglExperiment(pglExperimentBase):
                 raise ValueError("A volume trigger already exists at this timestamp.")
             previousTimestamp = existingTimestamp
 
-            if reconstruction is not None and (
-                getattr(entry, "mismatchId", None) == mismatchId
-                and getattr(entry, "missingEdgeOrdinal", None) == ordinal
-            ):
-                raise ValueError("This missing edge has already been reconstructed.")
-
         from uuid import uuid4
         volumeEvent = pglEventVolumeTrigger(timestamp=timestamp)
         volumeEvent.eventId = str(uuid4())
         volumeEvent.sourceType = event.type
 
-        # Preserve source identity for measured and reconstructed events.
+        # Preserve source identity.
         for fieldName in ("deviceType", "deviceUUID", "serialNumber", "acquisitionId", "channel"):
             if hasattr(event, fieldName):
                 setattr(volumeEvent, fieldName, deepcopy(getattr(event, fieldName)))
 
-        if reconstruction is not None:
-            volumeEvent.edge = getattr(event, "edge", None)
-            volumeEvent.isEstimated = True
-            volumeEvent.timestampMethod = "counterConfirmedMedianInterval"
-            volumeEvent.reconstructionReason = "counterEdgeMismatch"
-            volumeEvent.mismatchId = mismatchId
-            volumeEvent.missingEdgeOrdinal = int(ordinal)
-            volumeEvent.medianInterval = float(interval)
-            volumeEvent.supportingObservations = deepcopy(
-                reconstruction["supportingObservations"]
-            )
-            volumeEvent.reconstructionRecordedTimestamp = pglTimestamp.getSecs()
-            volumeEvent.diagnosticTimestamp = getattr(event, "timestamp", None)
-
-            # An estimated trigger has no measured sample location.
-            volumeEvent.sampleIndex = None
-            volumeEvent.sampleTime = None
-            volumeEvent.scanRate = None
-            volumeEvent.segmentId = None
-            volumeEvent.sampleIndexScope = None
-
-        elif event.type == "digitalInput":
+        if event.type == "digitalInput":
             if getattr(event, "deviceType", None) == "LabJack":
                 sourceId = getattr(event, "eventId", None)
                 if not isinstance(sourceId, str) or not sourceId:
@@ -4094,6 +3921,11 @@ class pglExperiment(pglExperimentBase):
             ):
                 setattr(volumeEvent, fieldName, deepcopy(getattr(event, fieldName, None)))
             volumeEvent.isEstimated = bool(getattr(event, "isEstimated", False))
+
+            # Counter-timed triggers carry their counter evidence and resolution.
+            for fieldName in ("triggerSource", "counterValue", "counterIncrement", "sampledHigh", "timingResolution", "counterGap"):
+                if hasattr(event, fieldName):
+                    setattr(volumeEvent, fieldName, deepcopy(getattr(event, fieldName)))
 
         else:
             volumeEvent.isEstimated = False
@@ -4182,597 +4014,6 @@ class pglExperiment(pglExperimentBase):
             raise
 
         return config
-    
-    @staticmethod
-    def _estimateMissingVolumeTimes(
-        missingCount, measuredIntervals, anchorTimestamp,
-        lowerTimestamp, upperTimestamp, measuredTimestamps,
-        medianWindow=10, minIntervals=3,
-    ):
-        """
-        Estimate counter-confirmed missing volume timestamps.
-
-        measuredIntervals:
-            Chronologically ordered eligible measured intervals only.
-            The caller must exclude intervals spanning scan gaps, missing
-            counter increments, estimated events, or different sources.
-
-        anchorTimestamp:
-            Trusted measured trigger immediately preceding the missing
-            sequence. This helper handles a consecutive missing sequence;
-            it does not assign missing edges among interspersed observations.
-
-        lowerTimestamp, upperTimestamp:
-            Exclusive supported bounds for the missing sequence.
-
-        measuredTimestamps:
-            All measured trigger timestamps in the relevant placement region,
-            including later-delivered observations.
-
-        Returns:
-            Dictionary containing timestamps or an explicit unresolved reason.
-
-        This helper neither mutates events nor updates the volume count.
-        Sample indices and sample times are never manufactured.
-        """
-        import math
-        from numbers import Integral, Real
-        from statistics import median
-
-        def validTimestamp(value):
-            return (
-                not isinstance(value, (bool, np.bool_))
-                and isinstance(value, Real)
-                and math.isfinite(float(value))
-            )
-
-        def validInteger(value):
-            return (
-                not isinstance(value, (bool, np.bool_))
-                and isinstance(value, Integral)
-            )
-
-        if not validInteger(missingCount) or missingCount < 1:
-            raise ValueError("missingCount must be a positive counter-confirmed integer.")
-        if not validInteger(medianWindow) or medianWindow < 1:
-            raise ValueError("medianWindow must be a positive integer.")
-        if not validInteger(minIntervals) or not 1 <= minIntervals <= medianWindow:
-            raise ValueError("minIntervals must be between 1 and medianWindow.")
-
-        result = {
-            "resolved": False,
-            "reason": None,
-            "missingCount": int(missingCount),
-            "timestamps": [],
-            "medianInterval": None,
-            "intervalsUsed": [],
-            "timestampMethod": "counterConfirmedMedianInterval",
-        }
-
-        def unresolved(reason):
-            result["reason"] = reason
-            return result
-
-        if not all(validTimestamp(value) for value in (
-            anchorTimestamp, lowerTimestamp, upperTimestamp,
-        )):
-            return unresolved("invalidTimestampBounds")
-
-        anchorTimestamp = float(anchorTimestamp)
-        lowerTimestamp = float(lowerTimestamp)
-        upperTimestamp = float(upperTimestamp)
-
-        if not anchorTimestamp <= lowerTimestamp < upperTimestamp:
-            return unresolved("inconsistentTimestampBounds")
-
-        intervals = list(measuredIntervals)[-int(medianWindow):]
-        if any(not validTimestamp(value) or value <= 0 for value in intervals):
-            return unresolved("invalidMeasuredIntervalHistory")
-
-        result["intervalsUsed"] = [float(value) for value in intervals]
-        if len(intervals) < minIntervals:
-            return unresolved("insufficientMeasuredIntervalHistory")
-
-        intervalEstimate = float(median(intervals))
-        result["medianInterval"] = intervalEstimate
-
-        observedTimes = list(measuredTimestamps)
-        if any(not validTimestamp(value) for value in observedTimes):
-            return unresolved("invalidMeasuredTriggerTimestamp")
-        observedTimes = sorted(float(value) for value in observedTimes)
-
-        # This placement rule is valid only for a consecutive missing sequence.
-        # A measured trigger between the anchor and the final estimate would
-        # require a different, explicitly supported assignment of missing edges.
-        finalEstimate = anchorTimestamp + int(missingCount) * intervalEstimate
-        firstEstimate = anchorTimestamp + intervalEstimate
-
-        if not math.isfinite(finalEstimate):
-            return unresolved("nonfiniteEstimatedTimestamp")
-        if firstEstimate <= lowerTimestamp or finalEstimate >= upperTimestamp:
-            return unresolved("estimatesOutsideSupportedWindow")
-
-        if any(anchorTimestamp < timestamp <= finalEstimate for timestamp in observedTimes):
-            return unresolved("measuredTriggerIntersectsMissingSequence")
-
-        # Bound the count by the supported window before allocating a list.
-        timestamps = [
-            anchorTimestamp + index * intervalEstimate
-            for index in range(1, int(missingCount) + 1)
-        ]
-
-        if any(
-            not math.isfinite(timestamp)
-            or not lowerTimestamp < timestamp < upperTimestamp
-            for timestamp in timestamps
-        ):
-            return unresolved("estimatesOutsideSupportedWindow")
-
-        if any(right <= left for left, right in zip(
-            [anchorTimestamp] + timestamps, timestamps,
-        )):
-            return unresolved("estimatedTimestampsNotStrictlyIncreasing")
-
-        result.update({
-            "resolved": True,
-            "reason": "counterEdgeMismatch",
-            "timestamps": timestamps,
-        })
-        return result
-    
-    def _updateVerifiedVolumeTriggerHistory(
-        self, event, *, acquisitionId, medianWindow=10,
-    ):
-        """
-        Maintain experiment-side history from settled counter diagnostics.
-
-        Call for diagnostic events regardless of whether scanner volumes are
-        currently accepted by the experiment's start/ignore gates.
-
-        Eligible intervals require:
-            - Two individually verified measured rising edges.
-            - Same acquisition, channel, edge, and timing segment.
-            - Exactly one counter increment between the verified edges.
-            - No intervening reported mismatch or scan discontinuity.
-
-        Multi-edge matched windows are conservatively excluded because their
-        individual counter-to-edge assignments have not been established.
-
-        Original events are not modified. No volume events are inserted.
-        """
-        from copy import deepcopy
-        from numbers import Integral, Real
-
-        if not isinstance(acquisitionId, str) or not acquisitionId:
-            raise ValueError("acquisitionId must be a nonempty string.")
-        if (
-            isinstance(medianWindow, (bool, np.bool_))
-            or not isinstance(medianWindow, Integral)
-            or medianWindow < 1
-        ):
-            raise ValueError("medianWindow must be a positive integer.")
-
-        config = getattr(self, "_labJackTriggerConfig", None)
-        if config is None:
-            raise RuntimeError("No LabJack acquisition configuration is available.")
-
-        source = (acquisitionId, config["channels"], config["edge"])
-        history = getattr(self, "_verifiedVolumeTriggerHistory", None)
-
-        if history is None:
-            history = {
-                "source": source,
-                "lastVerifiedTrigger": None,
-                "intervals": [],
-                "handledWindowIds": set(),
-            }
-            self._verifiedVolumeTriggerHistory = history
-        elif history["source"] != source:
-            raise RuntimeError(
-                "Verified trigger history belongs to another acquisition. "
-                "Initialize fresh history when starting a new acquisition."
-            )
-
-        def result(outcome, reason):
-            return {
-                "outcome": outcome,
-                "reason": reason,
-                "intervals": deepcopy(history["intervals"]),
-                "lastVerifiedTrigger": deepcopy(history["lastVerifiedTrigger"]),
-            }
-
-        def breakContinuity(reason):
-            # Retain earlier trusted intervals; do not bridge this boundary.
-            history["lastVerifiedTrigger"] = None
-            return result("continuityBroken", reason)
-
-        if getattr(event, "acquisitionId", None) != acquisitionId:
-            return result("ignored", "foreignAcquisition")
-        if getattr(event, "deviceType", None) != "LabJack":
-            return result("ignored", "foreignDevice")
-
-        eventType = getattr(event, "type", None)
-        if eventType == "digitalInputRecovery":
-            if config["channels"] not in getattr(event, "channels", []):
-                return result("ignored", "foreignChannel")
-            return breakContinuity("streamRecovery")
-
-        if eventType not in ("digitalInputCounterWindow", "digitalInputMismatch"):
-            return result("ignored", "notCounterEvidence")
-
-        if (
-            getattr(event, "channel", None) != config["channels"]
-            or getattr(event, "edge", None) != config["edge"]
-        ):
-            return result("ignored", "foreignSource")
-
-        windowId = getattr(event, "windowId", None)
-        if not isinstance(windowId, str) or not windowId:
-            return breakContinuity("missingWindowIdentity")
-        if windowId in history["handledWindowIds"]:
-            return result("ignored", "duplicateWindow")
-        history["handledWindowIds"].add(windowId)
-
-        comparison = getattr(event, "comparison", None)
-        if not isinstance(comparison, dict):
-            return breakContinuity("invalidComparison")
-
-        if eventType == "digitalInputMismatch":
-            return breakContinuity("counterMismatch")
-
-        if (
-            comparison.get("outcome") != "matched"
-            or comparison.get("windowSettled") is not True
-            or comparison.get("counterContinuityVerified") is not True
-            or comparison.get("missingEdgeCount") != 0
-        ):
-            return breakContinuity("unverifiedWindow")
-
-        if (
-            getattr(event, "continuousScanTimeline", None) is not True
-            or getattr(event, "gapRecords", None) != []
-        ):
-            return breakContinuity("scanDiscontinuity")
-
-        observations = getattr(event, "measuredObservations", None)
-        if (
-            not isinstance(observations, list)
-            or len(observations) != 1
-            or comparison.get("counterIncrement") != 1
-            or comparison.get("measuredEdgeCount") != 1
-        ):
-            return breakContinuity("individualEdgeAssignmentUnavailable")
-
-        before = getattr(event, "beforeObservation", None)
-        after = getattr(event, "afterObservation", None)
-        measured = observations[0]
-
-        def integer(value):
-            return (
-                not isinstance(value, (bool, np.bool_))
-                and isinstance(value, Integral)
-            )
-
-        def finiteTime(value):
-            return (
-                not isinstance(value, (bool, np.bool_))
-                and isinstance(value, Real)
-                and np.isfinite(value)
-            )
-
-        for observation in (before, measured, after):
-            if not isinstance(observation, dict):
-                return breakContinuity("invalidObservation")
-            if (
-                not integer(observation.get("segmentId"))
-                or observation["segmentId"] < 0
-                or not integer(observation.get("sampleIndex"))
-                or observation["sampleIndex"] < 0
-                or not finiteTime(observation.get("timestamp"))
-                or not integer(observation.get("counter"))
-                or not 0 <= observation["counter"] <= 0xFFFFFFFF
-            ):
-                return breakContinuity("invalidObservation")
-
-        if not (
-            before["segmentId"] == measured["segmentId"] == after["segmentId"]
-            and before["sampleIndex"] < measured["sampleIndex"] < after["sampleIndex"]
-            and before["timestamp"] < measured["timestamp"] < after["timestamp"]
-            and before.get("inputHigh") is False
-            and measured.get("inputHigh") is True
-            and after.get("inputHigh") is False
-            and after["counter"] - before["counter"] == 1
-            and comparison.get("counterBefore") == before["counter"]
-            and comparison.get("counterAfter") == after["counter"]
-        ):
-            return breakContinuity("inconsistentObservationWindow")
-
-        # Use the settled endpoint's count to identify the verified edge.
-        # The counter read at the HIGH sample can be offset by scan ordering.
-        current = {
-            "timestamp": float(measured["timestamp"]),
-            "sampleIndex": int(measured["sampleIndex"]),
-            "segmentId": int(measured["segmentId"]),
-            "settledCounter": int(after["counter"]),
-            "windowId": windowId,
-        }
-        previous = history["lastVerifiedTrigger"]
-
-        if previous is not None and current["timestamp"] <= previous["timestamp"]:
-            return breakContinuity("outOfOrderVerification")
-
-        eligible = (
-            previous is not None
-            and current["segmentId"] == previous["segmentId"]
-            and current["sampleIndex"] > previous["sampleIndex"]
-            and current["settledCounter"] == previous["settledCounter"] + 1
-        )
-
-        history["lastVerifiedTrigger"] = current
-        if not eligible:
-            return result("baseline", "verifiedMeasuredEdge")
-
-        history["intervals"].append({
-            "interval": current["timestamp"] - previous["timestamp"],
-            "firstTimestamp": previous["timestamp"],
-            "secondTimestamp": current["timestamp"],
-            "firstWindowId": previous["windowId"],
-            "secondWindowId": current["windowId"],
-            "segmentId": current["segmentId"],
-        })
-
-        # Only the working median history is bounded. Original diagnostic
-        # events remain in data.events and are not removed by this method.
-        history["intervals"] = history["intervals"][-int(medianWindow):]
-        return result("intervalAdded", "consecutiveCounterVerifiedMeasuredEdges")
-    
-    def _consumeVolumeCounterDiagnostic(self, event):
-        """
-        Consume counter evidence during pre-start or active acquisition.
-
-        Original diagnostic events must already be retained in data.events.
-
-        Conservative reconstruction:
-            - Same active acquisition/channel/edge.
-            - Settled, counter-confirmed positive deficit.
-            - No measured edges interspersed inside the mismatch window.
-            - Trusted measured anchor and sufficient earlier interval history.
-            - Estimates fit the observation bounds.
-            - Estimates occur after the established acceptance boundary.
-            - No duplicate volume timestamps or repeated mismatch handling.
-
-        Never retroactively opens a start gate or changes task timestamps.
-        """
-        from copy import deepcopy
-        from numbers import Integral, Real
-
-        eventType = getattr(event, "type", None)
-        if eventType not in (
-            "digitalInputCounterWindow",
-            "digitalInputMismatch",
-            "digitalInputRecovery",
-        ):
-            return False
-
-        acquisitionId = getattr(self, "_labJackAcquisitionId", None)
-        config = getattr(self, "_labJackTriggerConfig", None)
-        runtime = getattr(self, "_volumeRepairRuntime", None)
-        if runtime is None:
-            raise RuntimeError("Volume-repair runtime has not been initialized.")
-
-        if (
-            not acquisitionId
-            or config is None
-            or getattr(event, "acquisitionId", None) != acquisitionId
-            or getattr(event, "deviceType", None) != "LabJack"
-        ):
-            return True  # Retained source event, but not this acquisition.
-
-        if eventType == "digitalInputRecovery":
-            if config["channels"] not in getattr(event, "channels", []):
-                return True
-        elif (
-            getattr(event, "channel", None) != config["channels"]
-            or getattr(event, "edge", None) != config["edge"]
-        ):
-            return True
-
-        # Keep trusted anchors separately: history breaks adjacency at a gap,
-        # but an earlier measured anchor may still support bounded placement.
-        snapshot = self._updateVerifiedVolumeTriggerHistory(
-            event,
-            acquisitionId=acquisitionId,
-            medianWindow=runtime["medianWindow"],
-        )
-
-        if eventType == "digitalInputCounterWindow":
-            if snapshot["outcome"] in ("baseline", "intervalAdded"):
-                anchor = snapshot["lastVerifiedTrigger"]
-                if anchor is not None:
-                    runtime["lastTrustedAnchor"] = deepcopy(anchor)
-            return True
-
-        if eventType == "digitalInputRecovery":
-            return True
-
-        mismatchId = getattr(event, "mismatchId", None)
-        audit = {
-            "acquisitionId": acquisitionId,
-            "mismatchId": mismatchId,
-            "diagnosticTimestamp": getattr(event, "timestamp", None),
-            "handledTimestamp": pglTimestamp.getSecs(),
-            "status": "unresolved",
-            "reason": None,
-            "insertedTimestamps": [],
-            "evidence": {
-                "comparison": deepcopy(getattr(event, "comparison", None)),
-                "beforeObservation": deepcopy(getattr(event, "beforeObservation", None)),
-                "afterObservation": deepcopy(getattr(event, "afterObservation", None)),
-                "measuredObservations": deepcopy(getattr(event, "measuredObservations", None)),
-                "gapRecords": deepcopy(getattr(event, "gapRecords", None)),
-            },
-        }
-        self.data.volumeTriggerRepairAudit.append(audit)
-
-        def unresolved(reason):
-            audit["reason"] = reason
-            return True
-
-        if not isinstance(mismatchId, str) or not mismatchId:
-            return unresolved("missingMismatchIdentity")
-        if mismatchId in runtime["handledMismatchIds"]:
-            audit["status"] = "duplicate"
-            return unresolved("mismatchAlreadyHandled")
-        runtime["handledMismatchIds"].add(mismatchId)
-
-        if not runtime["enabled"]:
-            return unresolved("reconstructionDisabled")
-
-        comparison = getattr(event, "comparison", None)
-        count = getattr(event, "missingEdgeCount", None)
-        if (
-            not isinstance(comparison, dict)
-            or comparison.get("outcome") != "missingEdges"
-            or comparison.get("windowSettled") is not True
-            or comparison.get("counterContinuityVerified") is not True
-            or isinstance(count, (bool, np.bool_))
-            or not isinstance(count, Integral)
-            or count <= 0
-            or comparison.get("missingEdgeCount") != count
-        ):
-            return unresolved("missingCountNotVerified")
-
-        if getattr(event, "measuredObservations", None) != []:
-            return unresolved("missingSequenceContainsMeasuredEdges")
-
-        def finiteTime(value):
-            return (
-                not isinstance(value, (bool, np.bool_))
-                and isinstance(value, Real)
-                and np.isfinite(value)
-            )
-
-        before = getattr(event, "beforeObservation", None)
-        after = getattr(event, "afterObservation", None)
-        anchor = runtime["lastTrustedAnchor"]
-
-        if not isinstance(before, dict) or not isinstance(after, dict):
-            return unresolved("missingObservationBounds")
-        if anchor is None:
-            return unresolved("noTrustedMeasuredAnchor")
-
-        lower = before.get("timestamp")
-        upper = after.get("timestamp")
-        if not finiteTime(lower) or not finiteTime(upper) or lower >= upper:
-            return unresolved("invalidObservationBounds")
-
-        # The counter at the preceding boundary must still be the anchor's
-        # settled count. Otherwise missing edges may precede this window.
-        if (
-            anchor["timestamp"] > lower
-            or anchor["settledCounter"] != before.get("counter")
-        ):
-            return unresolved("anchorDoesNotPrecedeMissingSequence")
-
-        # Cross-restart bounds are host-clock estimates, not a repaired scan
-        # timeline. Retain that distinction in the reconstruction evidence.
-        audit["boundsMethod"] = (
-            "continuousSampleTimeline"
-            if getattr(event, "continuousScanTimeline", False)
-            else "segmentedHostClockEstimates"
-        )
-
-        # Only interval history preceding the missing window is eligible.
-        intervalRecords = [
-            record for record in snapshot["intervals"]
-            if record["secondTimestamp"] <= lower
-        ]
-        measuredTimes = [
-            entry.timestamp
-            for entry in self.data.events
-            if (
-                getattr(entry, "type", None) == "digitalInput"
-                and getattr(entry, "acquisitionId", None) == acquisitionId
-                and getattr(entry, "channel", None) == config["channels"]
-                and getattr(entry, "eventType", None) == config["edge"]
-                and finiteTime(getattr(entry, "timestamp", None))
-            )
-        ]
-
-        estimate = self._estimateMissingVolumeTimes(
-            missingCount=int(count),
-            measuredIntervals=[record["interval"] for record in intervalRecords],
-            anchorTimestamp=anchor["timestamp"],
-            lowerTimestamp=lower,
-            upperTimestamp=upper,
-            measuredTimestamps=measuredTimes,
-            medianWindow=runtime["medianWindow"],
-            minIntervals=runtime["minIntervals"],
-        )
-        audit["estimate"] = deepcopy(estimate)
-        if not estimate["resolved"]:
-            return unresolved(estimate["reason"])
-
-        timestamps = estimate["timestamps"]
-        boundary = runtime["acceptanceBoundary"]
-        if boundary is None or any(timestamp <= boundary for timestamp in timestamps):
-            return unresolved("repairWouldChangePreStartOrIgnoredVolumeBoundary")
-        if not self.state.experimentStarted or self.state.experimentDone:
-            return unresolved("experimentNotAcceptingVolumes")
-
-        # Preflight the entire insertion before changing events or counts.
-        existingVolumes = [
-            entry for entry in self.data.events
-            if entry.type == "volumeTrigger"
-        ]
-        existingTimes = [entry.timestamp for entry in existingVolumes]
-        if (
-            any(not finiteTime(value) for value in existingTimes)
-            or any(right <= left for left, right in zip(existingTimes, existingTimes[1:]))
-        ):
-            return unresolved("existingVolumeTimelineInvalid")
-        if any(timestamp in existingTimes for timestamp in timestamps):
-            return unresolved("estimatedTimestampDuplicatesVolume")
-        if any(getattr(entry, "mismatchId", None) == mismatchId for entry in existingVolumes):
-            return unresolved("mismatchAlreadyRepresentedByVolumes")
-
-        evidence = {
-            **deepcopy(audit["evidence"]),
-            "boundsMethod": audit["boundsMethod"],
-            "anchor": deepcopy(anchor),
-            "intervalRecords": deepcopy(intervalRecords),
-        }
-
-        try:
-            for ordinal, timestamp in enumerate(timestamps):
-                self._recordVolumeTrigger(
-                    event,
-                    reconstruction={
-                        "timestamp": timestamp,
-                        "mismatchId": mismatchId,
-                        "missingEdgeOrdinal": ordinal,
-                        "medianInterval": estimate["medianInterval"],
-                        "supportingObservations": evidence,
-                    },
-                )
-                audit["insertedTimestamps"].append(timestamp)
-        except Exception as error:
-            # Do not discard any successfully inserted events on failure.
-            audit["status"] = "partialFailure"
-            audit["reason"] = f"{type(error).__name__}: {error}"
-            raise
-
-        audit["status"] = "reconstructed"
-        audit["reason"] = "counterEdgeMismatch"
-        pglMessages.warning(
-            f"Reconstructed {len(timestamps)} counter-confirmed missing volume "
-            f"trigger(s) using a median interval of "
-            f"{estimate['medianInterval']:.6g} seconds. "
-            "Their timestamps are estimated; earlier stimulus transitions "
-            "have not been changed.",
-            level=2,
-        )
-        return True
     
     def _initializeTaskTiming(self):
         """Initialize lightweight frame prediction without renderer queries."""
@@ -4973,7 +4214,8 @@ class pglExperiment(pglExperimentBase):
         Preflight and atomically apply supported event-field corrections in memory.
 
         No event-list sorting, acceptance changes, or volume-count changes.
-        Original reconstruction audits and driver snapshots remain raw evidence.
+        Driver snapshots remain raw evidence. Counter-timed triggers carry the
+        same sample coordinates as sampled edges and are corrected the same way.
         Caller must archive/persist data and retain the mapping events.
         """
         from copy import deepcopy
@@ -4988,7 +4230,6 @@ class pglExperiment(pglExperimentBase):
             "failureReason": None,
             "proposals": [],
             "exclusions": [],
-            "estimatedVolumePolicy": "retainOriginalEstimateAndReportExclusion",
             "diagnosticSnapshotPolicy": "retainOriginalLiveEvidence",
             "volumeOrderPolicy": "rejectBatchIfExistingVolumeOrderWouldNotIncrease",
         }
@@ -5051,7 +4292,7 @@ class pglExperiment(pglExperimentBase):
                         raise ValueError("Duplicate source-event ID in experiment events.")
                     sourceEvents[eventId] = event
 
-            def stageSample(target, path, isObservation=False):
+            def stageSample(target, path):
                 if id(target) in seenTargets:
                     return
                 seenTargets.add(id(target))
@@ -5074,10 +4315,9 @@ class pglExperiment(pglExperimentBase):
                 if not finite(actualRate) or actualRate <= 0:
                     raise ValueError(f"{path}: invalid segment scan rate.")
 
-                if not isObservation:
-                    eventRate = getField(target, "scanRate")
-                    if eventRate != actualRate:
-                        raise ValueError(f"{path}: event/segment scan-rate mismatch.")
+                eventRate = getField(target, "scanRate")
+                if eventRate != actualRate:
+                    raise ValueError(f"{path}: event/segment scan-rate mismatch.")
 
                 # Keep the integer origin separate until adding the sample offset.
                 originTicks = clockSegment["streamStartTicks"]
@@ -5109,7 +4349,7 @@ class pglExperiment(pglExperimentBase):
                 currentMappingId = getField(target, "clockMappingId")
                 if currentMappingId not in (None, oldMappingId, mapping.eventId):
                     raise ValueError(f"{path}: another correction mapping is already attached.")
-                if not isObservation and currentMappingId is None:
+                if currentMappingId is None:
                     raise ValueError(f"{path}: measured event has no mapping reference.")
 
                 if currentMappingId == mapping.eventId:
@@ -5147,33 +4387,11 @@ class pglExperiment(pglExperimentBase):
                     "boundStatus": timing["boundStatus"],
                 })
 
-            def stageObservationTree(value, path):
-                # Only called on explicit counter-observation fields.
-                # Diagnostic host timestamps are never passed here.
-                if isinstance(value, dict):
-                    if all(name in value for name in (
-                        "segmentId", "sampleIndex", "timestamp", "counter", "inputHigh",
-                    )):
-                        stageSample(value, path, isObservation=True)
-                    for name, child in list(value.items()):
-                        if isinstance(child, (dict, list)):
-                            stageObservationTree(child, f"{path}.{name}")
-                elif isinstance(value, list):
-                    for index, child in enumerate(value):
-                        stageObservationTree(child, f"{path}[{index}]")
-
             def stageEvent(event, path):
                 if getattr(event, "deviceType", None) != "LabJack":
                     return
                 if getattr(event, "acquisitionId", None) != acquisitionId:
                     audit["exclusions"].append({"path": path, "reason": "foreignAcquisition"})
-                    return
-
-                if event.type == "volumeTrigger" and getattr(event, "isEstimated", False):
-                    audit["exclusions"].append({
-                        "path": path,
-                        "reason": "estimatedVolumeRetainedWithOriginalReconstruction",
-                    })
                     return
 
                 if event.type == "volumeTrigger":
@@ -5188,13 +4406,6 @@ class pglExperiment(pglExperimentBase):
 
                 elif event.type == "digitalInput":
                     stageSample(event, path)
-
-                elif event.type in ("digitalInputCounterWindow", "digitalInputMismatch"):
-                    for name in (
-                        "beforeObservation", "afterObservation",
-                        "measuredObservations", "gapRecords",
-                    ):
-                        stageObservationTree(getattr(event, name, None), f"{path}.{name}")
 
             owners = [("experiment", self.data)] + [
                 (f"task[{index}]", task.data)
@@ -5228,7 +4439,6 @@ class pglExperiment(pglExperimentBase):
                     event.type == "volumeTrigger"
                     and getattr(event, "deviceType", None) == "LabJack"
                     and getattr(event, "acquisitionId", None) == acquisitionId
-                    and not getattr(event, "isEstimated", False)
                 ):
                     source = sourceEvents[event.sourceEventId]
                     if proposedTimes[id(event)] != proposedTimes[id(source)]:
@@ -5339,7 +4549,6 @@ class pglExperiment(pglExperimentBase):
             # Retain raw diagnostics explicitly as historical live evidence.
             self._snapshotDigitalInputStatus()
             self.data.digitalInputDiagnosticsTiming = "originalLiveClockEvidence"
-            self.data.volumeTriggerRepairAuditTiming = "originalOnlineReconstructionEvidence"
 
             # Preserve independently readable raw snapshots before corrections.
             dataPath = getattr(self, "_runSavePath", None)

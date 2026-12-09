@@ -1027,6 +1027,25 @@ class pglSettingsManager:
     # Load LabJack presets without automatically publishing changes
     ################################################################
     @classmethod
+    def _loadLabJackPreset(cls, settingsPath):
+        """Load one preset file, first rewriting fields saved by older PGL versions."""
+        import json
+
+        data = json.loads(settingsPath.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            migrated, changed = pglLabJackSettings.migrateLegacyFields(data)
+            if changed:
+                # Same layout as pglSerialize writes: sorted keys, 4-space indent.
+                settingsPath.write_text(json.dumps(migrated, sort_keys=True, indent=4) + "\n", encoding="utf-8")
+                pglMessages.message(f"Updated LabJack preset {settingsPath.name} to millisecond durations and current fields.")
+
+        loaded = pglLabJackSettings.load(filename=settingsPath)
+        if not isinstance(loaded, pglLabJackSettings):
+            raise ValueError(f"Could not restore LabJack preset: {settingsPath}")
+        return loaded
+
+    # ========================================================================
+    @classmethod
     def getLabJackSettings(cls, settingsName=None, settings=None, returnSettingsList=False):
         """
         Load LabJack acquisition presets.
@@ -1058,10 +1077,7 @@ class pglSettingsManager:
                 if not settingsPath.is_file():
                     raise FileNotFoundError(f"LabJack preset not found: {settingsPath}")
 
-                loaded = pglLabJackSettings.load(filename=settingsPath)
-                if not isinstance(loaded, pglLabJackSettings):
-                    raise ValueError(f"Could not restore LabJack preset: {settingsPath}")
-
+                loaded = cls._loadLabJackPreset(settingsPath)
                 loaded.getDigitalReadConfig()
                 return loaded
 
@@ -1069,9 +1085,7 @@ class pglSettingsManager:
         identities = set()
 
         for settingsPath in sorted(cls.getLabJackSettingsDir().glob("*.json")):
-            loaded = pglLabJackSettings.load(filename=settingsPath)
-            if not isinstance(loaded, pglLabJackSettings):
-                raise ValueError(f"Could not restore LabJack preset: {settingsPath}")
+            loaded = cls._loadLabJackPreset(settingsPath)
 
             loaded.getDigitalReadConfig()
             if not loaded.uuid or loaded.uuid in identities:
@@ -1384,23 +1398,44 @@ class pglTraitSettings(HasTraits, pglSerialize):
 class pglLabJackSettings(pglTraitSettings):
     """Named T7 digital-trigger configuration, without live hardware state."""
 
-    clockCalibrationDuration = Float(
-        0.05, min=0.0,
-        traitDisplayName="Clock calibration duration (secs)",
-        help="Target duration for connection-startup clock observations. "
-             "50 ms is provisional. Quality checks may reject the collection; "
-             "an in-flight native read is not interrupted at the target duration.",
-    )
+    clockCalibrationDurationMs = Int(50, min=1, traitDisplayName="Clock calibration duration (ms)", help="Target duration in milliseconds for connection-startup clock observations. 50 ms is provisional. Quality checks may reject the collection; an in-flight native read is not interrupted at the target duration.")
 
+    # ================================================================
     def getClockCalibrationConfig(self):
-        """Validated constructor arguments; no mutation or profile writes."""
-        value = self.clockCalibrationDuration
-        if isinstance(value, (bool, np.bool_)):
-            raise ValueError("clockCalibrationDuration must be positive and finite.")
-        value = float(value)
-        if not np.isfinite(value) or value <= 0:
-            raise ValueError("clockCalibrationDuration must be positive and finite.")
-        return {"clockCalibrationDuration": value}
+        """Validated constructor arguments in seconds; no mutation or profile writes."""
+        value = self.clockCalibrationDurationMs
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
+            raise ValueError("clockCalibrationDurationMs must be a positive whole number of milliseconds.")
+        return {"clockCalibrationDuration": int(value) / 1000.0}
+
+    # ================================================================
+    # Presets and runs saved before these fields were in milliseconds
+    # store seconds under the old names, and may carry the removed
+    # volume-trigger repair settings.
+    _legacySecondsFields = {"clockCalibrationDuration": "clockCalibrationDurationMs", "streamRestartDelay": "streamRestartDelayMs"}
+    _removedFields = ("repairMissingVolumeTriggers", "volumeTriggerMedianWindow", "volumeTriggerMinIntervals")
+
+    @classmethod
+    def migrateLegacyFields(cls, data):
+        """Return (data, changed): old seconds fields as milliseconds, removed fields dropped."""
+        migrated = dict(data)
+        changed = False
+        for oldName, newName in cls._legacySecondsFields.items():
+            if oldName not in migrated: continue
+            seconds = migrated.pop(oldName)
+            changed = True
+            if newName not in migrated and seconds is not None: migrated[newName] = int(round(float(seconds) * 1000))
+        for oldName in cls._removedFields:
+            if oldName in migrated:
+                migrated.pop(oldName)
+                changed = True
+        return migrated, changed
+
+    # ================================================================
+    def updateTraitsFromDict(self, data, filename=None, typeConverter=None):
+        """Restore settings, converting fields saved by older PGL versions."""
+        if isinstance(data, dict): data, _ = self.migrateLegacyFields(data)
+        return super().updateTraitsFromDict(data, filename=filename, typeConverter=typeConverter)
 
 
     name = Unicode("New LabJack", help="Name of this LabJack preset")
@@ -1411,43 +1446,8 @@ class pglLabJackSettings(pglTraitSettings):
     streamBufferSizeBytes = Int(32768, min=4096, max=32768, traitDisplayName="Stream buffer (bytes)", stepValues=[4096, 8192, 16384, 32768], help="T7 device buffer: 4096, 8192, 16384, or 32768 bytes. More buffering does not fix sustained overload.", validate="validateStreamBufferSizeBytes")
     autoRestartOnStreamOverflow = Bool(True, traitDisplayName="Automatically restart stream", help="Restart after recognized returned stream-discontinuity markers. Preserve diagnostics and start a new timing segment. Currently does not recover native LJM read exceptions. Independent of counter verification.", validate="validateBoolean")
     maxStreamRestartAttempts = Int(3, min=1, traitDisplayName="Restart attempts per occurrence", help="Maximum restart attempts for each discontinuity. Retries require confirmed stopped-stream ownership; unsafe failures stop sooner.", validate="validateScansPerRead")
-    streamRestartDelay = Float(0.05, min=0.0, traitDisplayName="Restart delay (seconds)", help="Delay before each restart attempt. A stop or close request cancels recovery.", validate="validateStreamRestartDelay")
-    verifyTriggerCounter = Bool(False, traitDisplayName="Verify trigger counter", help="Compare sampled rising edges against the hardware counter. Currently supported only for CIO1/rising. Unsupported source or rate configurations raise at acquisition startup. The driver reports deficits; the experiment estimates timestamps.", validate="validateBoolean")
-    repairMissingVolumeTriggers = Bool(True, traitDisplayName="Repair missing volume triggers", help="Let the experiment reconstruct counter-confirmed missing volume triggers using eligible measured intervals. Requires counter verification. Estimated events are marked and audited; stimulus timing and the start/ignore boundary are not changed retroactively.")
-    volumeTriggerMedianWindow = Int(10, min=1, contingentOn="repairMissingVolumeTriggers", traitDisplayName="Volume interval median window", help="Maximum number of recent eligible counter-verified measured intervals used by the experiment to estimate missing timestamps.")
-    volumeTriggerMinIntervals = Int(3, min=1,  contingentOn="repairMissingVolumeTriggers", traitDisplayName="Minimum verified volume intervals", help="Minimum eligible measured intervals required for reconstruction. Must not exceed the median window.")
-
-    def getVolumeTriggerRepairConfig(self):
-        """Return validated experiment-side repair options without mutation."""
-        enabled = self.repairMissingVolumeTriggers
-        window = self.volumeTriggerMedianWindow
-        minimum = self.volumeTriggerMinIntervals
-
-        if type(enabled) is not bool:
-            raise TypeError("repairMissingVolumeTriggers must be Boolean.")
-
-        for name, value in (
-            ("volumeTriggerMedianWindow", window),
-            ("volumeTriggerMinIntervals", minimum),
-        ):
-            if (
-                isinstance(value, (bool, np.bool_))
-                or not isinstance(value, (int, np.integer))
-                or value < 1
-            ):
-                raise ValueError(f"{name} must be a positive integer.")
-
-        if minimum > window:
-            raise ValueError(
-                "volumeTriggerMinIntervals must not exceed volumeTriggerMedianWindow."
-            )
-
-        return {
-            "repairMissingVolumeTriggers": enabled,
-            "volumeTriggerMedianWindow": int(window),
-            "volumeTriggerMinIntervals": int(minimum),
-        }
-
+    streamRestartDelayMs = Int(50, min=0, traitDisplayName="Restart delay (ms)", help="Delay in milliseconds before each restart attempt. A stop or close request cancels recovery.", validate="validateStreamRestartDelay")
+    verifyTriggerCounter = Bool(False, traitDisplayName="Time triggers with hardware counter", help="Count rising edges with the CIO1 hardware counter and time each trigger at the sample where the count rises, so pulses shorter than the sample interval (e.g. 10 us) are still caught and timed to one sample. Requires CIO1/rising and at most about 33333 scans/s (three stream addresses). Off: triggers come from sampled line states.", validate="validateBoolean")
     ################################################################
     # Canonical physical input naming
     ################################################################
@@ -1517,11 +1517,8 @@ class pglLabJackSettings(pglTraitSettings):
         return type(value) is bool
 
     def validateStreamRestartDelay(self, value):
-        if isinstance(value, (bool, np.bool_)): return False
-        try:
-            return bool(np.isfinite(value) and value >= 0)
-        except (TypeError, ValueError):
-            return False
+        # Whole milliseconds, zero or more.
+        return not isinstance(value, (bool, np.bool_)) and isinstance(value, (int, np.integer)) and value >= 0
 
     ################################################################
     # Validate without silently resetting acquisition values
@@ -1546,7 +1543,7 @@ class pglLabJackSettings(pglTraitSettings):
             ("verifyTriggerCounter", self.validateBoolean),
             ("autoRestartOnStreamOverflow", self.validateBoolean),
             ("maxStreamRestartAttempts", self.validateScansPerRead),
-            ("streamRestartDelay", self.validateStreamRestartDelay),
+            ("streamRestartDelayMs", self.validateStreamRestartDelay),
         )
 
         for fieldName, validator in checks:
@@ -1565,7 +1562,7 @@ class pglLabJackSettings(pglTraitSettings):
             "verifyTriggerCounter": self.verifyTriggerCounter,
             "autoRestartOnStreamOverflow": self.autoRestartOnStreamOverflow,
             "maxStreamRestartAttempts": int(self.maxStreamRestartAttempts),
-            "streamRestartDelay": float(self.streamRestartDelay),
+            "streamRestartDelay": int(self.streamRestartDelayMs) / 1000.0,
         }
 
     ################################################################
@@ -2663,7 +2660,8 @@ class pglSettings(pglTraitSettings):
     displays = List(Instance(pglDisplaySettings), settingsListKey="name", highlightSelector=False, traitDisplayName="choose display", hideAll=True, help="Display - to edit display settings run pgl.displaySettings")
     calibrateForGamma = List(Float, default_value=[0, 1.0, 2.2], help="What gamma to target calibration for 0.0 = No calibration, 1.0=linear, 2.2 typical for images/movies")
     dataPath = Unicode("~/data",help="Path to data directory").tag(isPath=True)
-    startKey = Unicode("space", allow_none=True, help="Key to start experiment. Ignored when startOnVolumeTrigger is set, except to end a manualPreStart")
+    startKey = Unicode("space", allow_none=True, contingentOn="enableStartKey", inlineContingent=True, help="Key to start experiment. Editable only when enable is checked. With startOnVolumeTrigger, the experiment starts on whichever comes first: a volume trigger or this key. With manualPreStart, this key ends the manual pre-start")
+    enableStartKey = Bool(True, traitDisplayName="enable", help="Whether startKey starts the experiment. When checked, startKey starts it even with startOnVolumeTrigger set. When unchecked, startKey is ignored: without startOnVolumeTrigger the experiment starts immediately")
     endKey = Unicode("escape", allow_none=True, help="Key to end experiment")
     volumeTriggerKey = Unicode("`", allow_none=True, help="Key press that signals scanner volume acquisition trigger")
     responseKeys = Unicode("1234", help="Keys used for subject responses. Use compact characters such as 1234 or asdf, or comma-separated key names such as left,right,up,down,space,return. Other examples include tab,escape,delete,enter,f1,f2. A recognized single name such as left or space denotes one key. Listed order maps to response 0,1,2,etc.")
@@ -2675,7 +2673,7 @@ class pglSettings(pglTraitSettings):
     eatKeys = Bool(True, traitDisplayName="Experiment", help="Suppress configured start, end, scanner-volume, and response keys from other applications. Keys remain available to the experiment.")
     eatAllKeys = Bool(False, traitDisplayName="All", rowBreakAfter=True, help="Suppress all captured keyboard keys from other applications. Escape still releases suppression and remains available to end the experiment.")
 
-    startOnVolumeTrigger = Bool(False, rowLabel='start experiment', help="Whether to start the experiment on a keyboard or digital scanner-volume trigger. startKey does not start it; press volumeTriggerKey to start by hand")
+    startOnVolumeTrigger = Bool(False, rowLabel='start experiment', help="Whether to start the experiment on a keyboard or digital scanner-volume trigger. If enableStartKey is checked, startKey also starts it")
     manualPreStart = Bool(False, help="Whether to manually start the experiment before the volume trigger")
     verbose = Bool(False, help="Typically set to False so that only essential messages and warnings are printed during experiment run")
     hideCursor = Bool(False, help="Hide cursor when screen initializes")
