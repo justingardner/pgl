@@ -4895,6 +4895,49 @@ responsePath.write_text(json.dumps(selected), encoding="utf-8")
 
     # ========================================================================
     @staticmethod
+    def chooseItem(items, title="Choose an item", selected=0):
+        """Display a list and return the zero-based position of the one chosen.
+
+        items is a nonempty list of strings. The item at position selected
+        (default 0, the top) is highlighted so OK confirms it; double-click
+        also chooses an item.
+
+        Returns the chosen index, or None on Cancel/failure.
+        """
+        import json
+        import tempfile
+        from pathlib import Path
+
+        if not isinstance(items, list) or not items or not all(isinstance(item, str) for item in items):
+            raise ValueError("items must be a nonempty list of strings.")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("title must be a nonblank string.")
+        if type(selected) is not int or not 0 <= selected < len(items): selected = 0
+
+        request = {"title": title, "items": items, "single": True, "selected": selected}
+        try:
+            if not pglDialogs._insideMirroredWindow() and pglRemoteDialog._isRemote():
+                chosen = pglRemoteDialog._requestDialog("selectItems", json.dumps(request, ensure_ascii=False))
+            else:
+                with tempfile.TemporaryDirectory(prefix="pgl-choose-") as directory:
+                    root = Path(directory)
+                    inputFile = root / "request.json"
+                    outputFile = root / "response.json"
+                    inputFile.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+                    pglDialogs._runDialogScript(pglDialogs._selectionScript(), inputFile, outputFile, "Choice dialog")
+                    if not outputFile.is_file(): raise RuntimeError("Choice dialog returned no response.")
+                    chosen = json.loads(outputFile.read_text(encoding="utf-8"))
+            chosen = pglDialogs._validateSelection(chosen, len(items))
+        except Exception as error:
+            pglMessages.warning(f"Choice was not obtained: {type(error).__name__}: {error}", level=1)
+            return None
+
+        # an older remote extension may not know single mode and allow several
+        if chosen is None: return None
+        return chosen[0]
+
+    # ========================================================================
+    @staticmethod
     def _selectionScript():
         return r'''
 import json
@@ -4940,10 +4983,15 @@ layout = QVBoxLayout(dialog)
 itemList = QListWidget()
 layout.addWidget(itemList, 1)
 
+# single mode chooses exactly one item by highlighting it (no checkboxes)
+single = bool(request.get("single", False))
 for label in request["items"]:
     item = QListWidgetItem(label)
-    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
-    item.setCheckState(Qt.CheckState.Unchecked)
+    if single:
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+    else:
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Unchecked)
     itemList.addItem(item)
 
 buttonRow = QHBoxLayout()
@@ -4956,6 +5004,7 @@ for button in [selectAllButton, selectNoneButton] + buttonBox.buttons():
     button.setAutoDefault(False)
 
 def selectedIndices():
+    if single: return [itemList.row(item) for item in itemList.selectedItems()]
     return [
         index for index in range(itemList.count())
         if itemList.item(index).checkState() == Qt.CheckState.Checked
@@ -4973,6 +5022,17 @@ buttonBox.accepted.connect(dialog.accept)
 buttonBox.rejected.connect(dialog.reject)
 okButton.setEnabled(False)
 
+if single:
+    # highlight the suggested item so OK confirms it, double-click chooses
+    itemList.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+    itemList.setStyleSheet("QListWidget::item:selected { background-color: #2f6f3e; color: #ffffff; }")
+    itemList.itemSelectionChanged.connect(lambda: okButton.setEnabled(bool(selectedIndices())))
+    itemList.itemDoubleClicked.connect(lambda item: dialog.accept())
+    itemList.setCurrentRow(int(request.get("selected", 0)))
+    okButton.setEnabled(bool(selectedIndices()))
+    okButton.setDefault(True)
+    selectAllButton.hide()
+    selectNoneButton.hide()
 buttonRow.addWidget(selectAllButton)
 buttonRow.addWidget(selectNoneButton)
 buttonRow.addStretch(1)

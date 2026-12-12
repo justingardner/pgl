@@ -52,6 +52,9 @@ _EXPORTS = {
                                         'pglDisplayLuminanceCalibrationData'),
  'pglLuminanceCalibrationDeviceDebug': ('.pglCalibration',
                                         'pglLuminanceCalibrationDeviceDebug'),
+ 'pglLuminanceCalibrationDevice': ('.pglCalibration', 'pglLuminanceCalibrationDevice'),
+ 'pglLuminanceCalibrationDevicePR650': ('.pglCalibration', 'pglLuminanceCalibrationDevicePR650'),
+ 'pglDisplaySpectralCalibrationData': ('.pglCalibration', 'pglDisplaySpectralCalibrationData'),
  'pglGammaTable': ('.pglGammaTable', 'pglGammaTable'),
  'pglSettingsManager': ('.pglSettings', 'pglSettingsManager'),
  'pglDisplaySettings': ('.pglSettings', 'pglDisplaySettings'),
@@ -117,6 +120,8 @@ _EXPORTS = {
  'pglGLMsingle': ('.pglExternalTools', 'pglGLMsingle'),
  'pglLabJackSettings': ('.pglSettings', 'pglLabJackSettings'),
  'pglLabJackSettingsList': ('.pglSettings', 'pglLabJackSettingsList'),
+ 'pglCalibrationDeviceSettings': ('.pglSettings', 'pglCalibrationDeviceSettings'),
+ 'pglCalibrationDeviceSettingsList': ('.pglSettings', 'pglCalibrationDeviceSettingsList'),
 }
 
 _resolved_exports = {}

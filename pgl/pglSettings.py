@@ -497,6 +497,7 @@ class pglSettingsManager:
         displaySettingsWindowed.currentDisplayMode = currentDisplayMode
         displaySettingsWindowed.luminanceCalibration = ['None']
         displaySettingsWindowed.temporalCalibration = ['None']
+        displaySettingsWindowed.spectrumCalibration = ['None']
                
         if displayName is not None:
             # find the display with the matching displayName (compare using makeValidFilename to make case insenstive)
@@ -648,7 +649,7 @@ class pglSettingsManager:
         hasLatest = False
         for m in sorted(matches):
             calibrationFile = m / "calibration.json"
-            if calibrationFile.is_file:
+            if calibrationFile.is_file():
                 validCalibrations.append(m.name)
         if len(validCalibrations) > 1:
             validCalibrations.append('Latest')
@@ -727,6 +728,30 @@ class pglSettingsManager:
                 pglMessages.message(f"Error creating directory {luminanceCalibrationDir}: {e}")
                 return None
         return luminanceCalibrationDir
+
+    @classmethod
+    def getDisplaySpectrumCalibrationDir(cls, displaySettings=None, newCalibration=False):
+        '''
+        Get the directory where spectral calibrations live
+
+        Args:
+            displaySettings (default=None): pglDisplaySettings from which displayName will be used
+                to find the matching directory. If not specified, will just return the top level displayDir
+            newCalibration (default=False): Set to True to also make a directory underneath with the date and time
+
+        Returns:
+            Path: The directory path where display spectral calibrations are stored
+        '''
+        spectrumCalibrationDir = cls.getDisplayDir(displaySettings) / "spectrum"
+        if newCalibration:
+            spectrumCalibrationDir = spectrumCalibrationDir / datetime.now().strftime("%Y%m%d_%H%M%S")
+            try:
+                spectrumCalibrationDir.mkdir(parents=True, exist_ok=True)
+                pglMessages.message(f"Created directory: {spectrumCalibrationDir}")
+            except Exception as e:
+                pglMessages.warning(f"Could not create directory {spectrumCalibrationDir}: {e}. Check permissions on the PGL settings directory.")
+                return None
+        return spectrumCalibrationDir
 
     @classmethod
     def getDisplayDir(cls, displaySettings=None, makeDir=False):
@@ -1166,6 +1191,84 @@ class pglSettingsManager:
         # Use existing UUID-based save/rename/trash behavior.
         # Like the existing editors, this is not a multi-file transaction.
         cls._saveModifiedSettings(modified, original)
+
+
+    ################################################################
+    # Calibration device (photometer) settings
+    ################################################################
+    # ================================================================
+    @classmethod
+    def getCalibrationDeviceSettingsDir(cls):
+        """Get the directory containing calibration device settings."""
+        settingsDir = cls.getPGLSettingsDir() / "calibrationDevices"
+        settingsDir.mkdir(parents=True, exist_ok=True)
+        return settingsDir
+
+    # ================================================================
+    @classmethod
+    def getCalibrationDeviceSettings(cls, settingsName=None, returnSettingsList=False):
+        """
+        Get calibration device settings, one per implemented device, with saved
+        choices (port, default, measurement options) applied.
+
+        Args:
+            settingsName: device name (e.g. "PR650" or "Minolta CS-100A"). None returns the default device.
+            returnSettingsList: return all devices, default first
+
+        Returns:
+            pglCalibrationDeviceSettings (or a list), or None if settingsName is not an implemented device.
+        """
+        # devices that are implemented define the list; saved files only update them
+        from .pglCalibration import pglLuminanceCalibrationDevice
+        settingsList = [deviceClass.defaultSettings() for deviceClass in pglLuminanceCalibrationDevice.implementedDevices()]
+
+        for settings in settingsList:
+            settingsPath = settings.saveDir()
+            if not settingsPath.is_file(): continue
+            try:
+                saved = pglCalibrationDeviceSettings.load(filename=settingsPath)
+            except Exception as error:
+                pglMessages.warning(f"Could not read calibration device settings {settingsPath} ({error}). Using defaults for {settings.name}.", level=1)
+                continue
+            if not isinstance(saved, pglCalibrationDeviceSettings): continue
+            # keep the implemented identity, take the user's choices
+            for traitName in ("uuid", "isDefault", "port", "portIdentity", "integrationTimeMs", "averageCount"):
+                setattr(settings, traitName, getattr(saved, traitName))
+
+        # make sure exactly one device is the default
+        defaults = [settings for settings in settingsList if settings.isDefault]
+        for settings in defaults[1:]: settings.isDefault = False
+        if not defaults and settingsList: settingsList[0].isDefault = True
+        settingsList.sort(key=lambda settings: not settings.isDefault)
+
+        if returnSettingsList: return settingsList
+
+        # default device
+        if settingsName is None: return settingsList[0] if settingsList else None
+
+        # named device, matched on name or description, ignoring case
+        for settings in settingsList:
+            if settingsName.casefold() in (settings.name.casefold(), settings.description.casefold()): return settings
+        names = ", ".join(settings.name for settings in settingsList)
+        pglMessages.warning(f"No calibration device named {settingsName!r}. Available devices: {names}")
+        return None
+
+    # ================================================================
+    @classmethod
+    def calibrationDeviceSettings(cls):
+        """Edit calibration device settings (serial port, default device, measurement options). Cancel saves nothing."""
+        original = pglCalibrationDeviceSettingsList(cls.getCalibrationDeviceSettings(returnSettingsList=True))
+        modified = pglDialogs.traitsDialog(original)
+        if modified is None: return
+        if not isinstance(modified, pglCalibrationDeviceSettingsList):
+            raise TypeError("Calibration device editor returned an unexpected settings type")
+
+        # save any device whose settings changed
+        for settings in modified.settingsList:
+            match = next((o for o in original.settingsList if o.name == settings.name), None)
+            if match is not None and match.equals(settings) and settings.saveDir().is_file(): continue
+            pglMessages.message(f"Saving calibration device settings: {settings.name}")
+            settings.save()
 
 
 ##################################################
@@ -1668,6 +1771,71 @@ class pglLabJackSettingsList(pglTraitSettings):
             if settingsList
             else [pglLabJackSettings(name="Default LabJack", isDefault=True)]
         )
+
+##################################################
+# Calibration device (photometer) settings
+##################################################
+class pglCalibrationDeviceSettings(pglTraitSettings):
+    """
+    Settings for one implemented luminance calibration device (photometer).
+    There is one entry per implemented device; the default one is used when
+    a calibration does not name a device.
+    """
+    deviceClass = Unicode("", visible=False, enabled=False, help="Name of the pglLuminanceCalibrationDevice subclass that runs this device")
+    description = Unicode("", traitDisplayName="Device", enabled=False, help="The photometer these settings are for")
+    port = Unicode("", hasSetButton=True, buttonFunction="discoverPort", buttonLabel="discover", traitDisplayName="Serial port", help="Serial port the device is connected to. USB-serial ports often change name, so click discover to check the port is still there and choose it again. When a calibration starts, a saved port that is still present on the same adapter is used without asking; otherwise you are asked to choose.")
+    portIdentity = Dict(visible=False, enabled=False, help="USB vendor, product, serial number and description of the adapter last used, so it can be found again when its port name changes")
+    hasMeasurementOptions = Bool(False, visible=False, enabled=False, help="Whether this device uses the integration time and average count settings")
+    integrationTimeMs = Int(0, min=0, max=6000, traitDisplayName="Integration time (ms)", contingentOn="hasMeasurementOptions", help="Measurement integration time in milliseconds. 0 lets the device choose (adaptive); otherwise 10-6000 ms.")
+    averageCount = Int(1, min=1, max=99, traitDisplayName="Average count", contingentOn="hasMeasurementOptions", help="Number of measurements the device averages for each reading (1-99).")
+
+    # ================================================================
+    def discoverPort(self):
+        """Ask the user to choose this device's serial port, best guess first. Returns the port (unchanged on cancel)."""
+        from ._pglComm import pglSerial
+        portInfo = pglSerial.discoverPort(preferredPort=self.port, preferredIdentity=self.portIdentity, title=f"Choose serial port for {self.name}")
+        if portInfo is None: return self.port
+        self.portIdentity = pglSerial.portIdentity(portInfo)
+        return portInfo["device"]
+
+    # ================================================================
+    def findSavedPort(self):
+        """
+        Return the saved port if it is still present and on the same adapter
+        that was used last time, otherwise None.
+        """
+        from ._pglComm import pglSerial
+        if not self.port: return None
+        for portInfo in pglSerial.listPorts():
+            if portInfo["device"] != self.port: continue
+            identity = pglSerial.portIdentity(portInfo)
+            # an adapter that was never recorded cannot be checked, so accept the path
+            if not self.portIdentity: return self.port
+            if identity.get("vid") == self.portIdentity.get("vid") and identity.get("pid") == self.portIdentity.get("pid"): return self.port
+        return None
+
+    # ================================================================
+    def saveDir(self):
+        """Return this device's settings JSON path."""
+        filename = pglStorage.makeValidFilename(self.name)
+        if not filename or filename.casefold() == "none":
+            raise ValueError("Calibration device settings require a filename-compatible name other than 'None'")
+        return pglSettingsManager.getCalibrationDeviceSettingsDir() / f"{filename}.json"
+
+    # ================================================================
+    def save(self, filename=None, filesystem=None, filesystemPrefix=None):
+        """Save the device settings to the calibration device settings directory."""
+        if filename is None: filename = self.saveDir()
+        return super().save(filename=filename, filesystem=filesystem, filesystemPrefix=filesystemPrefix)
+
+
+class pglCalibrationDeviceSettingsList(pglTraitSettings):
+    # devices are fixed by what is implemented, so no new / copy / delete buttons
+    settingsList = List(Instance(pglCalibrationDeviceSettings), buttons=False, setDefault=True, hideKey=True, settingsListKey="name", traitDisplayName="Calibration device", help="Choose a photometer to edit its settings. The default device is used when a calibration does not name one.")
+
+    def __init__(self, settingsList=None):
+        super().__init__()
+        self.settingsList = list(settingsList) if settingsList else []
 
 ##################################################
 # pglToolSettings
@@ -2433,6 +2601,7 @@ class pglDisplaySettings(pglTraitSettings):
     displayModes = List(Instance(pglDisplayModeSettings), settingsListKey="modeName", hideKey=True, highlightSelector=False, traitDisplayName="pixelDims", contingentOn="setDisplayMode", help="All supported display modes")
     luminanceCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotLuminanceCalibration", default_value=['None'], help="Which luminance calibration to use")
     temporalCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotTemporalCalibration", default_value=['None'], help="Which temporal calibration to use")
+    spectrumCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotSpectrumCalibration", default_value=['None'], help="Which spectral (color) calibration to use")
     
     @classmethod
     def load(cls, filename, filesystem=None, filesystemPrefix=None):
@@ -2474,9 +2643,9 @@ class pglDisplaySettings(pglTraitSettings):
     
     def getCalibrations(self):
         '''
-        Looks into calibrations direcotry of display to find luminance and temporal calibrations
-        This will populate the fields luminanceCalibration and temporalCalibration with a list of
-        directory names of the calibrations
+        Looks into calibrations direcotry of display to find luminance, temporal and spectral calibrations
+        This will populate the fields luminanceCalibration, temporalCalibration and spectrumCalibration
+        with a list of directory names of the calibrations
         '''
         
         # get all the luminance calibrations
@@ -2486,6 +2655,36 @@ class pglDisplaySettings(pglTraitSettings):
         # get all the temporal calibrations
         temporalCalibrationDir = pglSettingsManager.getDisplayTemporalCalibrationDir(displaySettings=self)
         self.temporalCalibration = pglSettingsManager.getCalibrations(temporalCalibrationDir, self.temporalCalibration)
+
+        # get all the spectral calibrations
+        spectrumCalibrationDir = pglSettingsManager.getDisplaySpectrumCalibrationDir(displaySettings=self)
+        self.spectrumCalibration = pglSettingsManager.getCalibrations(spectrumCalibrationDir, self.spectrumCalibration)
+
+    # ================================================================
+    def _getCalibrationDir(self, calibrationType, calibrationName=None):
+        '''
+        Directory of the selected calibration of one type, or None if none is selected or found.
+
+        Args:
+            calibrationType (str): "luminance", "temporal" or "spectrum"
+            calibrationName (str, optional): calibration directory name; defaults to the one
+                selected in the settings, with "Latest" resolved to the newest one
+        '''
+        calibrationDir = pglSettingsManager.getDisplayDir(self) / calibrationType
+        if not calibrationName:
+            selection = getattr(self, f"{calibrationType}Calibration")
+            if not selection or selection[0] == 'None':
+                return None
+            calibrationName = selection[0]
+            if calibrationName == 'Latest':
+                pattern = re.compile(r'^\d{8}(_.*)?$')
+                matches = [p for p in calibrationDir.rglob('*') if p.is_dir() and pattern.match(p.name)]
+                if not matches:
+                    pglMessages.warning(f"{calibrationType.capitalize()} calibration set to Latest: No {calibrationType} calibrations found for {self.name}")
+                    return None
+                calibrationName = max(matches, key=lambda p: p.name).name
+                pglMessages.message(f"{calibrationType.capitalize()} calibration set to Latest: Using {calibrationName} for {self.name}")
+        return calibrationDir / calibrationName
 
 
     def plotLuminanceCalibration(self, fig, selected):
@@ -2508,26 +2707,12 @@ class pglDisplaySettings(pglTraitSettings):
         '''
         get the luminance calibration
         '''
-        if not calibrationName:
-            if not self.luminanceCalibration or self.luminanceCalibration[0] == 'None':
-                return
-            elif self.luminanceCalibration[0] == 'Latest':
-                # get the latest calibration
-                luminanceCalibrationDir = pglSettingsManager.getDisplayLuminanceCalibrationDir(self)
-                pattern = re.compile(r'^\d{8}(_.*)?$')
-                matches = [p for p in luminanceCalibrationDir.rglob('*') if p.is_dir() and pattern.match(p.name)]
-                if not matches:
-                    pglMessages.warning(f"Luminance calibration set to Latest: No luminance calibrations found for {self.name}")
-                    return
-                latestCalibrationDir = max(matches, key=lambda p: p.name)
-                calibrationName = latestCalibrationDir.name
-                pglMessages.message(f"Luminance calibration set to Latest: Using {calibrationName} for {self.name}")
-            else:
-                calibrationName = self.luminanceCalibration[0]
-        
+        luminanceCalibrationDir = self._getCalibrationDir("luminance", calibrationName)
+        if luminanceCalibrationDir is None:
+            return
+
         # load the calibration
         from .pglCalibration import pglDisplayLuminanceCalibrationData
-        luminanceCalibrationDir = pglSettingsManager.getDisplayLuminanceCalibrationDir(self) / calibrationName
         calibration = pglDisplayLuminanceCalibrationData.load(displayName=self.name, filepath=luminanceCalibrationDir)
         if calibration is None:
             pglMessages.warning(f"Could not load luminance calibration from {luminanceCalibrationDir}") 
@@ -2569,34 +2754,50 @@ class pglDisplaySettings(pglTraitSettings):
         '''
         get the temporal calibration
         '''
-        if not calibrationName:
-            if not self.temporalCalibration or self.temporalCalibration[0] == 'None':
-                return
-            elif self.temporalCalibration[0] == 'Latest':
-                # get the latest calibration
-                temporalCalibrationDir = pglSettingsManager.getDisplayTemporalCalibrationDir(self)
-                pattern = re.compile(r'^\d{8}(_.*)?$')
-                matches = [p for p in temporalCalibrationDir.rglob('*') if p.is_dir() and pattern.match(p.name)]
-                if not matches:
-                    pglMessages.warning(f"Temporal calibration set to Latest: No temporal calibrations found for {self.name}")
-                    return
-                latestCalibrationDir = max(matches, key=lambda p: p.name)
-                calibrationName = latestCalibrationDir.name
-                pglMessages.message(f"Temporal calibration set to Latest: Using {calibrationName} for {self.name}")
-            else:
-                calibrationName = self.temporalCalibration[0]
-                print(f"Using temporal calibration: {calibrationName}")
-           
+        filepath = self._getCalibrationDir("temporal", calibrationName)
+        if filepath is None:
+            return
+
         # load the calibration
         from .pglCalibration import pglDisplayTemporalCalibrationData
-        filepath = pglSettingsManager.getDisplayTemporalCalibrationDir(self) / calibrationName
         calibration = pglDisplayTemporalCalibrationData.load(displayName=self.name, filepath=filepath)
         if calibration is None:
-            pglMessages.warning(f"Could not load temporal calibration {filepath} from {temporalCalibrationDir}") 
+            pglMessages.warning(f"Could not load temporal calibration from {filepath}") 
             return
        
         return calibration
-    
+
+    # ================================================================
+    def plotSpectrumCalibration(self, fig, selected):
+        '''
+        load and plot the spectral calibration into the passed in figure
+        '''
+        if selected == "None":
+            return False
+        calibration = self.getSpectrumCalibration()
+        if calibration is None:
+            pglMessages.warning(f"Could not load spectral calibration for {self.name}")
+            return False
+        calibration.display(fig=fig)
+        return True
+
+    # ================================================================
+    def getSpectrumCalibration(self, calibrationName=None):
+        '''
+        get the spectral calibration (pglDisplaySpectralCalibrationData)
+
+        Args:
+            calibrationName (str, optional): calibration directory name, defaults to the selected one
+        '''
+        filepath = self._getCalibrationDir("spectrum", calibrationName)
+        if filepath is None:
+            return None
+        from .pglCalibration import pglDisplaySpectralCalibrationData
+        calibration = pglDisplaySpectralCalibrationData.load(displayName=self.name, filepath=filepath)
+        if calibration is None:
+            pglMessages.warning(f"Could not load spectral calibration from {filepath}")
+        return calibration
+
 
 class pglDisplaySettingsList(pglTraitSettings):
 

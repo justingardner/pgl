@@ -14,6 +14,7 @@ from ._pglComm import pglSerial
 from .pglSettings import pglSettings, pglDisplaySettings, pglSettingsManager, pglTraitSettings
 from traitlets import Unicode, Int, Instance, Dict, Tuple, Float, List
 from datetime import datetime
+import time
 from .pglExperiment import pglExperiment
 from tqdm.notebook import tqdm
 from traitlets import HasTraits
@@ -27,146 +28,571 @@ from .pglSettings import pglSettingsManager
 from datetime import datetime, date as Date
 from .pglStorage import pglStorage
 
-##########################
-# Calibration device class
-##########################
+################################################################
+# Luminance calibration devices (photometers)
+################################################################
 class pglLuminanceCalibrationDevice():
     '''
-    Class representing a calibration device, this 
-    should be subclassed for specific devices
-    '''
-    def __init__(self, description="", verbose=True):
-        '''
-        Initialize the calibration device
-        '''
-        self.description = description
-        self.verbose = verbose
+    Base class for a photometer used to calibrate displays. It handles everything
+    that does not depend on the hardware: settings, choosing and opening the serial
+    port, connection instructions, printing and closing. Subclasses supply the
+    hardware specific parts:
 
+        settingsName, description: name used to select the device and its description
+        serialParameters: dict of pglSerial arguments (baudrate, dataLen, parity, stopBits, timeout)
+        connectInstructions: list of lines telling the user how to connect the device
+        _initDevice(): put the device into remote mode, returns True on success
+        _measure(): returns (luminance, x, y) or None if the measurement failed
+        _measureSpectrum(): returns (wavelength, radiance) arrays (only if supportsSpectrum)
+
+    Create the default device (see pgl.calibrationDeviceSettings()) or a named one with:
+
+        device = pglLuminanceCalibrationDevice.fromSettings()
+        device = pglLuminanceCalibrationDevice.fromSettings("PR650")
+    '''
+    # hardware specific attributes, set by subclasses
+    settingsName = ""
+    description = "Unknown device"
+    serialParameters = None
+    connectInstructions = []
+    supportsSpectrum = False
+    hasMeasurementOptions = False
+    spectrumUnits = "W/(sr m2 nm)"
+
+    # ================================================================
+    def __init__(self, settings=None, port=None, verbose=True):
+        '''
+        Connect to the calibration device.
+
+        Args:
+            settings: pglCalibrationDeviceSettings to use. None loads the saved settings for this device.
+            port: serial port to use. None uses the saved port if it is still present, otherwise asks.
+            verbose: print each measurement
+        '''
+        self.verbose = verbose
+        self.serial = None
+        self.isConnected = False
+        self.lastMeasurement = None
+
+        # get settings for this device
+        if settings is None and self.settingsName:
+            settings = pglSettingsManager.getCalibrationDeviceSettings(self.settingsName)
+        self.settings = settings
+
+        # devices without a serial connection (e.g. debug) are ready now
+        if self.serialParameters is None:
+            self.isConnected = self._initDevice()
+            return
+
+        # tell user how to connect the device
+        pglMessages.printHeader(f"Connect {self.description}")
+        for line in self.connectInstructions: self._print(line)
+        self._print("Press Enter to continue...")
+        input()
+
+        # open the serial port
+        if not self._openSerial(port): return
+
+        # put the device into remote mode
+        if not self._initDevice():
+            pglMessages.warning(f"Could not initialize the {self.description}. Check that it is on and connected to {self.serial.port}, then create the device again.")
+            self.close()
+            return
+
+        self.isConnected = True
+        pglMessages.printHeader(f"{self.description} Connected")
+
+    # ================================================================
     def __del__(self):
         '''
-        Destructor for the luminance calibration device.
+        Close the serial port when the device is deleted.
         '''
-        pass
+        self.close()
 
+    # ================================================================
+    def __repr__(self):
+        port = f" on {self.serial.port}" if self.serial is not None and self.serial.isOpen() else ""
+        return f"<{self.__class__.__name__}: {self.description}{port}>"
+
+    # ================================================================
+    @classmethod
+    def implementedDevices(cls):
+        '''
+        Return the device classes that have settings (one entry each in pgl.calibrationDeviceSettings())
+        '''
+        return [pglLuminanceCalibrationDeviceMinolta, pglLuminanceCalibrationDevicePR650]
+
+    # ================================================================
+    @classmethod
+    def defaultSettings(cls):
+        '''
+        Default pglCalibrationDeviceSettings for this device class.
+        '''
+        from .pglSettings import pglCalibrationDeviceSettings
+        return pglCalibrationDeviceSettings(name=cls.settingsName, description=cls.description, deviceClass=cls.__name__, hasMeasurementOptions=cls.hasMeasurementOptions)
+
+    # ================================================================
+    @staticmethod
+    def fromSettings(settingsName=None, port=None, verbose=True):
+        '''
+        Create and connect the calibration device named in settings.
+
+        Args:
+            settingsName: device name such as "PR650" or "Minolta CS-100A". None uses the default device.
+            port: serial port to use. None uses the saved port if it is still present, otherwise asks.
+            verbose: print each measurement
+
+        Returns:
+            The connected device, or None if it could not be connected.
+        '''
+        settings = pglSettingsManager.getCalibrationDeviceSettings(settingsName)
+        if settings is None: return None
+        deviceClass = next((c for c in pglLuminanceCalibrationDevice.implementedDevices() if c.__name__ == settings.deviceClass), None)
+        if deviceClass is None:
+            pglMessages.warning(f"Calibration device {settings.name!r} names an unknown device class {settings.deviceClass!r}.")
+            return None
+        device = deviceClass(settings=settings, port=port, verbose=verbose)
+        return device if device.isConnected else None
+
+    # ================================================================
+    def _openSerial(self, port=None):
+        '''
+        Open the serial port: the one passed in, else the saved one if it is still
+        on the same adapter, else ask the user (best guess first). A newly chosen
+        port is saved to the device settings. Returns True if the port opened.
+        '''
+        from ._pglComm import pglSerial
+        portIdentity = None
+
+        if port is None and self.settings is not None:
+            # use saved port if it is still there
+            port = self.settings.findSavedPort()
+            if port is not None:
+                self._print(f"Using saved serial port {port}. To change it use pgl.calibrationDeviceSettings()")
+            else:
+                # otherwise discover
+                portInfo = pglSerial.discoverPort(preferredPort=self.settings.port, preferredIdentity=self.settings.portIdentity, title=f"Choose serial port for {self.description}")
+                if portInfo is None:
+                    pglMessages.printHeader("Cancelled")
+                    return False
+                port = portInfo["device"]
+                portIdentity = pglSerial.portIdentity(portInfo)
+
+        # open the port (pglSerial asks for one if port is still None)
+        self.serial = pglSerial(port=port, **self.serialParameters)
+        if not self.serial.isOpen():
+            pglMessages.printHeader("Cancelled")
+            return False
+
+        # remember a newly chosen port
+        if self.settings is not None and (self.serial.port != self.settings.port or portIdentity):
+            if portIdentity is None:
+                portInfo = next((p for p in pglSerial.listPorts() if p["device"] == self.serial.port), None)
+                portIdentity = pglSerial.portIdentity(portInfo)
+            self.settings.port = self.serial.port
+            self.settings.portIdentity = portIdentity
+            try:
+                self.settings.save()
+            except Exception as error:
+                pglMessages.warning(f"Could not save serial port to calibration device settings: {error}", level=1)
+        return True
+
+    # ================================================================
+    def close(self):
+        '''
+        Close the serial port.
+        '''
+        serial = getattr(self, "serial", None)
+        if serial is not None: serial.close()
+        self.serial = None
+        self.isConnected = False
+
+    # ================================================================
+    def _print(self, text, **kwargs):
+        '''
+        Print a message labelled with the device class
+        '''
+        pglMessages.print(f"({self.__class__.__name__}) {text}", **kwargs)
+
+    # ================================================================
+    def _reportError(self, code, errorTable):
+        '''
+        Warn about a device error code using the device's table of error messages
+        '''
+        message = errorTable.get(code, "Unknown error")
+        pglMessages.warning(f"({self.__class__.__name__}) Device error: {message} (code {code})", level=1)
+
+    ################################################################
+    # Measurement
+    ################################################################
+    # ================================================================
     def measure(self):
         '''
-        Should return a luminance measurement from the device
+        Measure luminance. Returns luminance (units()), or None if the measurement failed.
         '''
-        pass
-    
+        luminance, x, y = self.measureColor()
+        return luminance
+
+    # ================================================================
+    def measureColor(self):
+        '''
+        Measure luminance and CIE 1931 chromaticity.
+
+        Returns:
+            (luminance, x, y). Everything is None if the measurement failed;
+            x and y are None if the device does not measure chromaticity.
+        '''
+        if not self._checkConnected(): return (None, None, None)
+        result = self._measure()
+        if result is None: return (None, None, None)
+        luminance, x, y = result
+        self.lastMeasurement = {"luminance": luminance, "x": x, "y": y}
+        if self.verbose: self._print(f"Luminance={luminance} {self.units()}, x={x}, y={y}")
+        return (luminance, x, y)
+
+    # ================================================================
+    def measureSpectrum(self):
+        '''
+        Measure spectral radiance.
+
+        Returns:
+            (wavelength, radiance) numpy arrays, wavelength in nm and radiance in spectrumUnits,
+            or None if the device cannot measure spectra or the measurement failed.
+        '''
+        if not self.supportsSpectrum:
+            pglMessages.warning(f"{self.description} cannot measure spectra. Use a spectroradiometer such as the PR650.")
+            return None
+        if not self._checkConnected(): return None
+        result = self._measureSpectrum()
+        if result is None: return None
+        wavelength, radiance = result
+        if self.verbose: self._print(f"Spectrum: {len(wavelength)} wavelengths {wavelength[0]:g}-{wavelength[-1]:g} nm, peak {np.max(radiance):.4g} {self.spectrumUnits} at {wavelength[np.argmax(radiance)]:g} nm")
+        return (wavelength, radiance)
+
+    # ================================================================
+    def _checkConnected(self):
+        '''
+        Warn and return False if a serial device is not connected
+        '''
+        if self.serialParameters is None: return True
+        if self.serial is not None and self.serial.isOpen(): return True
+        pglMessages.warning(f"{self.description} is not connected. Create the device again to connect it.")
+        return False
+
+    # ================================================================
     def units(self):
         '''
-        units that the device measures in
+        units that the device measures luminance in
         '''
         return 'cd/m2'
-        
 
-# for testing
+    ################################################################
+    # Hardware specific functions (implemented by subclasses)
+    ################################################################
+    # ================================================================
+    def _initDevice(self):
+        '''
+        Put the device into a state ready to measure. Returns True on success.
+        '''
+        return True
+
+    # ================================================================
+    def _measure(self):
+        '''
+        Make one measurement. Returns (luminance, x, y) or None on failure.
+        '''
+        pglMessages.warning(f"{self.__class__.__name__} does not implement _measure.")
+        return None
+
+    # ================================================================
+    def _measureSpectrum(self):
+        '''
+        Make one spectral measurement. Returns (wavelength, radiance) or None on failure.
+        '''
+        pglMessages.warning(f"{self.__class__.__name__} does not implement _measureSpectrum.")
+        return None
+
+
+################################################################
+# Debug device for testing without hardware
+################################################################
 class pglLuminanceCalibrationDeviceDebug(pglLuminanceCalibrationDevice):
     '''
-    Class representing a debug calibration device
+    Calibration device that returns random measurements, for testing without hardware
     '''
-    def measure(self):
+    description = "Debug device"
+    supportsSpectrum = True
+
+    # ================================================================
+    def _measure(self):
         '''
-        Measure the display characteristics using debug device.
+        Random luminance near a white chromaticity
         '''
-        self.currentMeasurement = np.random.rand()
-        pglMessages.message(f"Measurement: {self.currentMeasurement}")
-        return self.currentMeasurement
-    
-####################################################
-# Minolta CS-100A calibration device class
-####################################################
+        return (float(np.random.rand()), 0.31 + 0.01*np.random.randn(), 0.33 + 0.01*np.random.randn())
+
+    # ================================================================
+    def _measureSpectrum(self):
+        '''
+        Random mixture of three gaussian "primaries" from 380 to 780 nm in 4 nm steps
+        '''
+        wavelength = np.arange(380.0, 781.0, 4.0)
+        weights = np.random.rand(3)
+        radiance = sum(w * 0.01 * np.exp(-0.5*((wavelength-peak)/20.0)**2) for w, peak in zip(weights, (450, 540, 610)))
+        return (wavelength, radiance)
+
+
+################################################################
+# Minolta CS-100A
+################################################################
 class pglLuminanceCalibrationDeviceMinolta(pglLuminanceCalibrationDevice):
     '''
-    Class representing a Minolta CS-100A luminance / chrominance meter
+    Minolta CS-100A luminance / chrominance meter
     '''
-    def __init__(self, description="Minolta CS-100A", verbose=True):
-        '''
-        Initialize the Minolta calibration.
-        '''
-        super().__init__(description, verbose)
-        
-        # tell user to connect device and turn on
-        pglMessages.printHeader("Connect Minolta CS-100A")
-        pglMessages.print("(pglCalibrationDeviceMinolta) Connect the Minolta CS-100A to the serial port")
-        pglMessages.print("(pglCalibrationDeviceMinolta) hold down F key and turn it on.")
-        pglMessages.print("(pglCalibrationDeviceMinolta) You should see the letter C on the Minolta display.")
-        pglMessages.print("(pglCalibrationDeviceMinolta) Press Enter to continue...")
-        input()
-        
-        # init serial port
-        pglMessages.printHeader("Choose Serial Port")
-        pglMessages.print("(pglCalibrationDeviceMinolta) Select the serial port that the Minolta CS-100A is connected to.")        
-        pglMessages.print("(pglCalibrationDeviceMinolta) This should appear as something like:")
-        pglMessages.print("(pglCalibrationDeviceMinolta)   /dev/cu.usbserial-110 - USB-Serial Controller Device")
-        self.serial = pglSerial(dataLen=7, parity='e', stopBits=2, baudrate=4800, timeout=5.0)
+    settingsName = "Minolta CS-100A"
+    description = "Minolta CS-100A"
+    serialParameters = {"dataLen": 7, "parity": "e", "stopBits": 2, "baudrate": 4800, "timeout": 5.0}
+    connectInstructions = [
+        "Connect the Minolta CS-100A to the serial port,",
+        "hold down F key and turn it on.",
+        "You should see the letter C on the Minolta display.",
+    ]
+    errorCodes = {
+        '00': 'Offending command',
+        '01': 'Setting error',
+        '11': 'Memory value error',
+        '10': 'Measuring range over',
+        '19': 'Display range over',
+        '20': 'EEPROM error',
+        '30': 'Battery exhausted'
+    }
 
-        if self.serial.isOpen() is False:
-            pglMessages.printHeader("Cancelled")
-        else:
-            pglMessages.printHeader("Minolta CS-100A Connected")
-    def __del__(self):
+    # ================================================================
+    def _measure(self):
         '''
-        Destructor for the Minolta calibration device.
-        '''
-        self.serial.close()
-    
-    def __repr__(self):
-        return f"<pglCalibrationDeviceMinolta: {self.description}>"
-
-    def measure(self):
-        '''
-        Measure the display characteristics using Minolta device.
+        Measure with the Minolta. Returns (luminance, x, y) or None.
         '''
         # send measurement command
         self.serial.write("MES\r\n")
-        
+
         # read response
         r = self.serial.read()
-        
-        errorCodes = {
-            '00': 'Offending command',
-            '01': 'Setting error',
-            '11': 'Memory value error',
-            '10': 'Measuring range over',
-            '19': 'Display range over',
-            '20': 'EEPROM error',
-            '30': 'Battery exhausted'
-        }
-    
+        if r is None: return None
+
         try:
             # Convert bytes to string and strip whitespace/newlines
             s = r.decode('ascii').strip()
-        
+
             # Check for error response
             if s.startswith('ER'):
-                errorCode = s[2:4]
-                errorMessage = errorCodes.get(errorCode, 'Unknown error')
-                pglMessages.warning(f"Error from device: {errorMessage} (Code: {errorCode})")
+                self._reportError(s[2:4], self.errorCodes)
                 return None
-        
+
             # Split at first comma to separate 'OK13' from the rest
             firstComma = s.index(',')
-            statusAndMode = s[:firstComma]   # e.g., 'OK13'
             rest = s[firstComma+1:]            # e.g., '  10.73, .4795, .4287'
-        
-            # Extract status ('OK') and mode (numeric)
-            status = statusAndMode[:2]
-            mode = int(statusAndMode[2:])
-        
+
             # Split the rest of the values and convert to float
             values = [float(v.strip()) for v in rest.split(',')]
             luminance, x, y = values
+            return (luminance, x, y)
 
-            if self.verbose:
-                pglMessages.print(f"(pglCalibrationDeviceMinolta) Luminance={luminance}, x={x}, y={y} (mode={mode})")
-            return luminance
-        
         except Exception as e:
-            pglMessages.warning(f"Error parsing response ({r}): {e}")
+            pglMessages.warning(f"Error parsing response ({r}): {e}", level=1)
             return None
-    
+
+
+################################################################
+# PhotoResearch PR650 SpectraColorimeter
+################################################################
+class pglLuminanceCalibrationDevicePR650(pglLuminanceCalibrationDevice):
+    '''
+    PhotoResearch PR650 SpectraColorimeter. Measures luminance, CIE 1931 x,y
+    and spectral radiance from 380 to 780 nm in 4 nm steps. Protocol from
+    mgl's moncalib.m.
+    '''
+    settingsName = "PR650"
+    description = "PhotoResearch PR650"
+    serialParameters = {"baudrate": 9600, "dataLen": 8, "parity": "n", "stopBits": 1, "timeout": 1.0}
+    supportsSpectrum = True
+    hasMeasurementOptions = True
+    connectInstructions = [
+        "Connect the PR650 to the serial port and leave it turned OFF.",
+        "The PR650 only enters remote mode if it receives a command within",
+        "5 seconds of being turned on, so you will be asked to turn it on",
+        "after the serial port has been opened.",
+    ]
+    # character(s) ending each command
+    commandTerminator = "\n"
+    # seconds between commands sent while waiting for the PR650 to be turned on
+    wakeInterval = 0.5
+    errorCodes = {
+        0: 'Measurement okay', 1: 'No EOS signal at start of measurement', 3: 'No start signal',
+        4: 'No EOS signal to start integration time', 5: 'DMA failure', 6: 'No EOS signal after changed to SYNC mode',
+        7: 'Unable to sync to light source', 8: 'Sync lost during measurement', 10: 'Weak light signal',
+        12: 'Unspecified hardware malfunction', 13: 'Software error', 14: 'No sample in L*u*v* or L*a*b* calculation',
+        16: 'Adaptive integration taking too much time finding correct integration time, indicating a possibly variable light source',
+        17: 'Main battery is low', 18: 'Low light level', 19: 'Light level too high (overload)',
+        20: 'No sync signal', 21: 'RAM error', 29: 'Corrupted data', 30: 'Noisy signal',
+    }
+
+    # ================================================================
+    def _command(self, command):
+        '''
+        Send a command to the PR650
+        '''
+        self.serial.write(command + self.commandTerminator)
+
+    # ================================================================
+    def _measurementTimeout(self):
+        '''
+        Seconds to wait for a measurement: adaptive integration can take several seconds in low light
+        '''
+        integrationTime = self.settings.integrationTimeMs if self.settings is not None else 0
+        averageCount = self.settings.averageCount if self.settings is not None else 1
+        perMeasurement = 6.0 if integrationTime == 0 else integrationTime / 1000.0
+        return 10.0 + 2.0 * perMeasurement * averageCount
+
+    # ================================================================
+    def _initDevice(self):
+        '''
+        Put the PR650 into remote mode. It must get a command within 5 seconds
+        of power on, so commands are sent repeatedly while the user turns it on.
+        '''
+        import threading
+
+        # send the backlight on command (any command will do) until the user presses Enter
+        stopWaking = threading.Event()
+        def wake():
+            while not stopWaking.is_set():
+                self._command("B3")
+                stopWaking.wait(self.wakeInterval)
+        wakeThread = threading.Thread(target=wake, daemon=True)
+        wakeThread.start()
+
+        pglMessages.printHeader("Turn on the PR650")
+        self._print("Turn on the PR650 now. Once its display reads:")
+        self._print("")
+        self._print("    PR-650 REMOTE MODE")
+        self._print("    (CTRL) s/w V1.19")
+        self._print("    CMD B")
+        self._print("")
+        self._print("and the back panel backlight is on, press Enter. Type q and Enter to cancel.")
+        self._print("If it does not show REMOTE MODE, turn it off and on again while this is waiting.")
+        response = input()
+        stopWaking.set()
+        wakeThread.join(timeout=2.0)
+        if response.strip().lower().startswith("q"): return False
+
+        # turn off the backlight so it does not add light to measurements
+        self._command("B0")
+
+        # set measurement parameters: integration time (0 = adaptive, else 10-6000 ms),
+        # number of averages (1-99) and units (1 = cd/m2 / lux, 0 = footLamberts)
+        integrationTime = self.settings.integrationTimeMs if self.settings is not None else 0
+        averageCount = self.settings.averageCount if self.settings is not None else 1
+        self._command(f"S,,,,,{integrationTime},{averageCount},1")
+
+        # discard any replies to setup commands
+        time.sleep(0.5)
+        self.serial.flush()
+        return True
+
+    # ================================================================
+    @staticmethod
+    def _parseMeasurement(line):
+        '''
+        Parse a PR650 measurement line "QQ,U,Y.YYYYEsee,.xxxx,.yyyy" into (quality, luminance, x, y), or None
+        '''
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) != 5: return None
+        try:
+            return (int(fields[0]), float(fields[2]), float(fields[3]), float(fields[4]))
+        except ValueError:
+            return None
+
+    # ================================================================
+    def _measure(self):
+        '''
+        Measure luminance and x, y (command M1). Returns (luminance, x, y) or None.
+        '''
+        self._command("M1")
+
+        # wait for the measurement line, skipping anything else
+        timeout = self._measurementTimeout()
+        startTime = time.time()
+        while (time.time() - startTime) < timeout:
+            line = self.serial.readLine(timeout=timeout - (time.time() - startTime))
+            if line is None: break
+            parsed = self._parseMeasurement(line)
+            if parsed is None: continue
+            quality, luminance, x, y = parsed
+            if quality != 0:
+                self._reportError(quality, self.errorCodes)
+                return None
+            return (luminance, x, y)
+
+        pglMessages.warning(f"No measurement received from the PR650 within {timeout:.0f} s. Check that it is in remote mode.", level=1)
+        return None
+
+    # ================================================================
+    @staticmethod
+    def _parseSpectrum(lines):
+        '''
+        Parse PR650 spectral data lines. A header line carries the quality code,
+        followed by lines of "wavelength,radiance". Returns (quality, wavelength, radiance).
+        '''
+        quality = None
+        wavelength = []
+        radiance = []
+        for line in lines:
+            fields = [field.strip() for field in line.split(",")]
+            # header line: quality code first, not a wavelength,radiance pair
+            if quality is None and not wavelength and len(fields) != 2 and fields[0].isdigit():
+                quality = int(fields[0])
+                continue
+            if len(fields) != 2: continue
+            try:
+                w, r = float(fields[0]), float(fields[1])
+            except ValueError:
+                continue
+            # spectral lines have wavelengths in the visible range
+            if 300 <= w <= 900:
+                wavelength.append(w)
+                radiance.append(r)
+        return (quality, np.array(wavelength), np.array(radiance))
+
+    # ================================================================
+    def _measureSpectrum(self, lastWavelength=780.0):
+        '''
+        Measure spectral radiance (measure with M0, then dump spectral data with D5).
+        Returns (wavelength, radiance) or None.
+        '''
+        self._command("M0")
+        self._command("D5")
+
+        # read lines until the last wavelength arrives
+        timeout = self._measurementTimeout()
+        startTime = time.time()
+        lines = []
+        while (time.time() - startTime) < timeout:
+            line = self.serial.readLine(timeout=timeout - (time.time() - startTime))
+            if line is None: break
+            lines.append(line)
+            fields = line.split(",")
+            try:
+                if len(fields) == 2 and float(fields[0]) >= lastWavelength: break
+            except ValueError:
+                pass
+
+        quality, wavelength, radiance = self._parseSpectrum(lines)
+        if quality not in (None, 0):
+            self._reportError(quality, self.errorCodes)
+            return None
+        if len(wavelength) == 0:
+            pglMessages.warning(f"No spectral data received from the PR650 within {timeout:.0f} s. Received: {lines[:3]}", level=1)
+            return None
+        return (wavelength, radiance)
+
 
 ##########################
 # Calibration class
@@ -175,9 +601,17 @@ class pglDisplayCalibration():
     '''
     Runs calibration for a display
     '''
-    def __init__(self, pgl, luminanceCalibrationDevice : pglLuminanceCalibrationDevice = None, digitalIODevice : pglDigitalIODevice = None, analogInputDevice: pglAnalogInputDevice = None):
+    def __init__(self, pgl, luminanceCalibrationDevice = None, digitalIODevice : pglDigitalIODevice = None, analogInputDevice: pglAnalogInputDevice = None):
         '''
         Initialize the calibration.
+
+        Args:
+            pgl: pgl instance
+            luminanceCalibrationDevice: pglLuminanceCalibrationDevice, or the name of a device in
+                pgl.calibrationDeviceSettings() such as "PR650". If None, the default device is
+                connected when a luminance or spectrum calibration starts.
+            digitalIODevice: pglDigitalIODevice for temporal calibration
+            analogInputDevice: pglAnalogInputDevice for temporal calibration
         '''
         # set the devices
         if not self.addLuminanceCalibrationDevice(luminanceCalibrationDevice): return
@@ -200,18 +634,23 @@ class pglDisplayCalibration():
         # search for min and max values
         self.epsilon = 0.001
     
-    def addLuminanceCalibrationDevice(self, luminanceCalibrationDevice : pglLuminanceCalibrationDevice = None):
+    def addLuminanceCalibrationDevice(self, luminanceCalibrationDevice = None):
         ''''
         add a luminanceCalibrationDevice to run luminanceCalibrations
         
         Args:
-            luminanceCalibrationDevice: pglLuminanceCalibrationDevice for measuring luminance
+            luminanceCalibrationDevice: pglLuminanceCalibrationDevice for measuring luminance, or the
+                name of a device in pgl.calibrationDeviceSettings() (e.g. "PR650") to connect it
         '''
         self.luminanceCalibrationDevice = None
+        # connect a device by name
+        if isinstance(luminanceCalibrationDevice, str):
+            luminanceCalibrationDevice = pglLuminanceCalibrationDevice.fromSettings(luminanceCalibrationDevice)
+            if luminanceCalibrationDevice is None: return False
         if luminanceCalibrationDevice is not None:
             # check luminance calibration device
             if not isinstance(luminanceCalibrationDevice, pglLuminanceCalibrationDevice):
-                pglMessages.warning("luminanceCalibrationDevice must be of type pglCalibrationDevice.", level=2)
+                pglMessages.warning("luminanceCalibrationDevice must be a pglLuminanceCalibrationDevice or the name of a device in pgl.calibrationDeviceSettings().", level=2)
                 return False
             self.luminanceCalibrationDevice = luminanceCalibrationDevice        
             self.luminanceCalibrationDevice.verbose = False
@@ -251,6 +690,17 @@ class pglDisplayCalibration():
             self.analogInputDevice = analogInputDevice
 
         return True
+
+    # ================================================================
+    def _getLuminanceCalibrationDevice(self):
+        '''
+        Return the attached luminance calibration device, connecting the default
+        device from pgl.calibrationDeviceSettings() if none is attached.
+        '''
+        if getattr(self, "luminanceCalibrationDevice", None) is None:
+            pglMessages.message("No luminance calibration device attached, connecting the default device (see pgl.calibrationDeviceSettings())")
+            self.addLuminanceCalibrationDevice(pglLuminanceCalibrationDevice.fromSettings())
+        return self.luminanceCalibrationDevice
 
     @property
     def calibrationMode(self):
@@ -788,7 +1238,7 @@ class pglDisplayCalibration():
 
         return data
             
-    def calibrateLuminance(self, settingsName, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True):
+    def calibrateLuminance(self, settingsName, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None):
         '''
         User faceing function which runs the luminance calibration process. It will get a luminance calibration
         and then validate that you get a linear gamma (gamma=1.0) if runValidation is set and a 2.2 gamma
@@ -805,9 +1255,11 @@ class pglDisplayCalibration():
             nRepeatsValidation (int): Number of times to repeat each measurement in the validation. If None, will use 32
             runGammaValidation (bool): If True, run gamma validation after calibration. This can validate
                 for making a gamma of 2.2 for videos
+            runSpectrum (bool): If True, also measure the spectrum of the primaries and other test colors
+                (see calibrateSpectrum). None (default) does so when the device can measure spectra.
         '''
-        if self.luminanceCalibrationDevice is None:
-            pglMessages.warning("No luminance calibration device specified. Please specify on initialization of pglDisplayCalibration or use addLuminanceCalibrationDevice")
+        if self._getLuminanceCalibrationDevice() is None:
+            pglMessages.warning("No luminance calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
             return None
 
         # initialize calibration data
@@ -847,6 +1299,15 @@ class pglDisplayCalibration():
 
         # and save
         self.saveLuminanceCalibration()
+
+        # measure spectra of primaries if the device can
+        self.spectralCalibrationData = None
+        if runSpectrum is None: runSpectrum = self.luminanceCalibrationDevice.supportsSpectrum
+        if runSpectrum:
+            self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName)
+            if self.spectralCalibrationData is not None:
+                self.spectralCalibrationData.save()
+                self.spectralCalibrationData.display()
         
         # close screen
         e.endScreen()
@@ -861,8 +1322,8 @@ class pglDisplayCalibration():
             nRepeats (int): Number of times to repeat each measurement (None will use the same as calibration)
             nSteps (int): Number of steps in the validation. (None will use the same as calibration)
         '''
-        if self.luminanceCalibrationDevice is None:
-            pglMessages.warning("No luminance calibration device specified. Please specify on initialization of pglDisplayCalibration")
+        if self._getLuminanceCalibrationDevice() is None:
+            pglMessages.warning("No luminance calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
             return None
 
         if not self.checkLuminanceCalibrationData(self.luminanceCalibrationData):
@@ -875,7 +1336,7 @@ class pglDisplayCalibration():
             # open the display with specified settings
             e = pglExperiment(self.pgl, self.luminanceCalibrationData.settingsName)
             if e.isInitialized is False:
-                pglMessages.warning(f"(pglDisplayLuminanceCalibrationData:attachSettings) Could not initialize experiment with settings: {settingsName}")
+                pglMessages.warning(f"(pglDisplayCalibration:validateLuminance) Could not initialize experiment with settings: {self.luminanceCalibrationData.settingsName}")
                 return None
 
             e.initScreen()
@@ -909,10 +1370,123 @@ class pglDisplayCalibration():
         if closeScreenOnEnd:
             self.luminanceValidationData = luminanceValidationData
             e.endScreen()
-            self.save()
+            self.saveLuminanceCalibration()
             
         return luminanceValidationData
  
+    ################################################################
+    # Spectral calibration
+    ################################################################
+    # colors measured by default: primaries, black, white and secondaries
+    defaultSpectrumTestColors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1, 1, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]]
+
+    # ================================================================
+    def calibrateSpectrum(self, settingsName, testColors=None):
+        '''
+        Measure the spectral radiance, luminance and CIE x,y of the display for a set
+        of test colors (by default the R, G, B primaries, black, white and the
+        secondaries), with a linear gamma table. Needs a device that can measure
+        spectra, such as the PR650. Saves to the display's spectrum calibration directory.
+
+        Args:
+            settingsName (str): Name of the screen settings to calibrate.
+            testColors: list of [r, g, b] colors in 0-1 to measure. None uses defaultSpectrumTestColors.
+
+        Returns:
+            pglDisplaySpectralCalibrationData, or None if the calibration could not run.
+        '''
+        device = self._getLuminanceCalibrationDevice()
+        if device is None:
+            pglMessages.warning("No calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
+            return None
+        if not device.supportsSpectrum:
+            pglMessages.warning(f"{device.description} cannot measure spectra. Use a spectroradiometer such as the PR650, e.g. pglDisplayCalibration(pgl, 'PR650').")
+            return None
+
+        # open the display with specified settings
+        e = pglExperiment(self.pgl, settingsName)
+        if e.isInitialized is False:
+            pglMessages.warning(f"(pglDisplayCalibration:calibrateSpectrum) Could not initialize experiment with settings: {settingsName}")
+            return None
+        e.settings.closeScreenOnEnd = True
+        e.initScreen()
+        if self.pgl.isOpen() is False:
+            pglMessages.warning(f"Display {settingsName} did not open, cannot calibrate.")
+            return None
+
+        # measure, save and show
+        self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName, testColors)
+        e.endScreen()
+        if self.spectralCalibrationData is None: return None
+        self.spectralCalibrationData.save()
+        self.spectralCalibrationData.display()
+        return self.spectralCalibrationData
+
+    # ================================================================
+    def _calibrateSpectrum(self, e, settingsName, testColors=None):
+        '''
+        Measure spectra for each test color on an open display. Returns
+        pglDisplaySpectralCalibrationData (not saved), or None on failure.
+        '''
+        device = self.luminanceCalibrationDevice
+        if testColors is None: testColors = self.defaultSpectrumTestColors
+        testColors = np.array(testColors, dtype=float)
+        if testColors.ndim != 2 or testColors.shape[1] != 3:
+            pglMessages.warning("testColors must be a list of [r, g, b] colors.")
+            return None
+
+        # record what was measured
+        data = pglDisplaySpectralCalibrationData()
+        data.creationDateTime = datetime.now()
+        data.settingsName = settingsName
+        data.settings = pglSettingsManager.getSettings(settingsName)
+        data.deviceDescription = device.description
+        data.units = device.units()
+        data.spectrumUnits = device.spectrumUnits
+        data.testColors = testColors
+        displayNumber = data.settings.displays[0].currentDisplayNum
+        try:
+            gpu = next(iter(self.pgl.gpuInfo.values()))
+            data.displayInfo = gpu.get('Displays', [])[displayNumber]
+            data.metalInfo = self.pgl.info()
+        except Exception as ex:
+            pglMessages.warning(f"Could not get display info: {ex}", level=1)
+
+        # measure with a linear gamma table
+        originalGammaTable = self.pgl.getGammaTable(displayNumber)
+        self.pgl.setGammaTableLinear(displayNumber)
+        pglMessages.printHeader(f"Measuring spectrum of {len(testColors)} colors")
+        radiance, luminance, chromaticity = [], [], []
+        try:
+            for color in tqdm(testColors, desc="Measuring spectrum", unit="colors"):
+                # show the color
+                for iFlush in range(2):
+                    self.pgl.clearScreen(list(color))
+                    self.pgl.flush()
+                # spectrum then luminance and x,y
+                spectrum = device.measureSpectrum()
+                if spectrum is None:
+                    pglMessages.warning(f"Spectrum measurement failed for color {list(color)}. Stopping spectral calibration; check the device and try again.")
+                    return None
+                wavelength, thisRadiance = spectrum
+                if data.wavelength is None: data.wavelength = wavelength
+                if len(thisRadiance) != len(data.wavelength):
+                    pglMessages.warning(f"Spectrum for color {list(color)} has {len(thisRadiance)} wavelengths, expected {len(data.wavelength)}. Stopping spectral calibration.")
+                    return None
+                radiance.append(thisRadiance)
+                thisLuminance, x, y = device.measureColor()
+                luminance.append(np.nan if thisLuminance is None else thisLuminance)
+                chromaticity.append([np.nan if x is None else x, np.nan if y is None else y])
+        finally:
+            # restore the original gamma table
+            self.pgl.setGammaTable(displayNumber, originalGammaTable[0], originalGammaTable[1], originalGammaTable[2])
+
+        data.radiance = np.array(radiance)
+        data.luminance = np.array(luminance)
+        data.chromaticity = np.array(chromaticity)
+        return data
+
+    # ================================================================
     def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None):
         '''
         Measure the display characteristics.
@@ -1036,7 +1610,7 @@ class pglDisplayCalibration():
         expectedSize = luminanceCalibrationData.nRepeats * luminanceCalibrationData.nSteps
         if len(luminanceCalibrationData.calibrationValues) != expectedSize or \
         len(luminanceCalibrationData.calibrationMeasurements) != expectedSize:
-            pglMessages.warning(f"Calibration data size mismatch. Expected {expectedSize}, got {len(self.luminanceCalibrationData.calibrationValues)}")
+            pglMessages.warning(f"Calibration data size mismatch. Expected {expectedSize}, got {len(luminanceCalibrationData.calibrationValues)}")
             return False
         return True 
 
@@ -1236,10 +1810,13 @@ class pglDisplayCalibration():
         Measure the display using the calibration device
         '''
         if self.luminanceCalibrationDevice is None:
-            pglMessages.message("No calibration device specified.")
+            pglMessages.warning("No calibration device specified.")
+            return None
 
-        # make measurement
-        self.calibrationMeasurementAppend(self.luminanceCalibrationDevice.measure())
+        # make measurement, keeping chromaticity as well as luminance
+        luminance, x, y = self.luminanceCalibrationDevice.measureColor()
+        self.currentLuminanceCalibrationData.appendChromaticity(x, y, self.saveLocation)
+        self.calibrationMeasurementAppend(luminance)
         
         # increment index
         self.calibrationIndex += 1
@@ -1258,12 +1835,15 @@ class pglDisplayCalibration():
             pglMessages.warning("Calibration data is not valid. Cannot save.")
             return None
         
-        # save the calibration data
-        self.luminanceCalibrationData.save()    
-        if self.checkLuminanceCalibrationData(self.luminanceValidationData):
-            self.luminanceValidationData.save(filename="validation")
-        if self.checkLuminanceCalibrationData(self.luminanceGammaValidationData):
-            self.luminanceGammaValidationData.save(filename="gammaValidation")
+        # save calibration and validations into the same new directory
+        filepath = pglSettingsManager.getDisplayLuminanceCalibrationDir(displaySettings=self.luminanceCalibrationData.settings.displays[0], newCalibration=True)
+        if filepath is None: return None
+        self.luminanceCalibrationData.save(filepath=filepath)
+        if self.checkLuminanceCalibrationData(getattr(self, "luminanceValidationData", None)):
+            self.luminanceValidationData.save(filename="validation", filepath=filepath)
+        if self.checkLuminanceCalibrationData(getattr(self, "luminanceGammaValidationData", None)):
+            self.luminanceGammaValidationData.save(filename="gammaValidation", filepath=filepath)
+        return filepath
         
     @staticmethod
     def chooseCalibrationFilepath(displayName, calibrationType=None, date=None):
@@ -1315,7 +1895,7 @@ class pglDisplayCalibration():
                 printName = dt.strftime("%A %B %-d, %Y %-I:%M%p")
 
                 # try to read a calibration file for extra info
-                calibrationFilename = calibrationDir / d.name / "calibration.json"
+                calibrationFilename = d / "calibration.json"
                 if calibrationFilename.exists():
                     try:
                         calibrationData = pglSerialize.load(calibrationFilename)
@@ -1348,7 +1928,7 @@ class pglDisplayCalibration():
     @staticmethod
     def getCalibrationFilepath(displayName, makePath=False, calibrationType="luminance"):
         '''
-        Get default filepath for displays (usually ~/.pgl/calibrations)
+        Get default calibration filepath for a display (~/.pgl/displays/<display>/<calibrationType>)
         
         Args:
             displayName: the name of the display to get the filepath for
@@ -1357,8 +1937,8 @@ class pglDisplayCalibration():
         '''
         from pgl import pgl
         
-        # make the path be a directory
-        settingsPath = pglSettingsManager().getCalibrationsDir()
+        # calibrations are saved with the display settings (see pglSettingsManager.getDisplayDir)
+        settingsPath = pglSettingsManager.getDisplayDir()
         settingsPath = settingsPath / pglStorage.makeValidFilename(displayName)
         settingsPath = settingsPath / calibrationType
         
@@ -2478,6 +3058,8 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
     initMeasurements = Instance(np.ndarray, allow_none=True, help="Measured luminance values corresponding to initValues calibration")
     calibrationValues = Instance(np.ndarray, allow_none=True, help="Display values used in calibration")
     calibrationMeasurements = Instance(np.ndarray, allow_none=True, help="Measured luminance values from calibration")
+    initChromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y (n x 2) measured with initMeasurements, NaN where the device does not report chromaticity")
+    calibrationChromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y (n x 2) measured with calibrationMeasurements, NaN where the device does not report chromaticity")
     minLuminance = Float(-1.0, help="Minimum measured luminance from calibration")
     maxLuminance = Float(-1.0, help="Maximum measured luminance from calibration")
     gamma = Float(0.0, help="If not 0 then this is a validation run trying to achieve this gamma - i.e. 1.0 = linear")
@@ -2621,6 +3203,8 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             pglMessages.print (f"Gamma Table Size: {self.gammaTableSize}")
         pglMessages.print (f"Creation Date and Time: {self.creationDateTime}")
         pglMessages.print (f"Number of Repeats: {self.nRepeats} number of Steps: {self.nSteps}")
+        white = self.getWhiteChromaticity()
+        if white: pglMessages.print (f"Gray chromaticity (median of top half of range): x={white[0]:.4f} y={white[1]:.4f}")
         if verbose:
             values, measurements, minMeasurements, maxMeasurements = self.getMedianMeasurements()
             for iStep in range(self.nSteps):
@@ -2678,9 +3262,14 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         if gamma is None and self.gamma != 0:
             gamma = self.gamma
 
-        # use the passed-in axis, or create a new figure/axis if none given
-        if fig is None:
-            fig, ax = plt.subplots(figsize=(10, 6))
+        # with chromaticity, add the CIE diagram and x,y by display value on the right
+        hasChromaticity = self.hasChromaticity()
+
+        # use the passed-in figure, or create a new one if none given
+        if fig is None: fig = plt.figure(figsize=(14, 7) if hasChromaticity else (10, 6))
+        if hasChromaticity:
+            grid = fig.add_gridspec(3, 2, width_ratios=[1.3, 1], height_ratios=[1.2, 1.2, 1])
+            ax = fig.add_subplot(grid[:, 0])
         else:
             ax = fig.add_subplot(111)
         # plot raw data points
@@ -2716,7 +3305,111 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
 
         ax.grid(True)
 
+        if hasChromaticity:
+            self.displayChromaticity(fig.add_subplot(grid[0, 1]), fig.add_subplot(grid[1, 1]), fig.add_subplot(grid[2, 1]))
+            if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
+
         plt.show()        
+
+    # ================================================================
+    def hasChromaticity(self):
+        '''
+        True if the measurement device reported CIE x,y for the calibration measurements
+        '''
+        return self.calibrationChromaticity is not None and len(self.calibrationChromaticity) > 0 and bool(np.any(np.isfinite(self.calibrationChromaticity)))
+
+    # ================================================================
+    def getMedianChromaticity(self):
+        '''
+        Median CIE x,y of the measurements at each calibration step.
+
+        Returns:
+            np.ndarray: nSteps x 2 (x, y), NaN where the device gave no chromaticity, or None without chromaticity
+        '''
+        if not self.hasChromaticity(): return None
+        chromaticity = np.full((self.nSteps, 2), np.nan)
+        for iStep in range(self.nSteps):
+            stepValues = self.calibrationChromaticity[iStep*self.nRepeats:(iStep+1)*self.nRepeats]
+            valid = stepValues[np.all(np.isfinite(stepValues), axis=1)]
+            if len(valid): chromaticity[iStep] = np.median(valid, axis=0)
+        return chromaticity
+
+    # ================================================================
+    def getWhiteChromaticity(self, minFraction=0.5):
+        '''
+        Median CIE x,y of the gray levels in the top part of the luminance range,
+        where the measurement is most reliable.
+
+        Args:
+            minFraction (float): use steps whose luminance is above this fraction of the range
+        Returns:
+            tuple: (x, y), or None without chromaticity
+        '''
+        chromaticity = self.getMedianChromaticity()
+        if chromaticity is None: return None
+        _, measurements, _, _ = self.getMedianMeasurements()
+        threshold = self.minLuminance + minFraction * (self.maxLuminance - self.minLuminance)
+        use = (measurements >= threshold) & np.all(np.isfinite(chromaticity), axis=1)
+        if not np.any(use): return None
+        return tuple(np.median(chromaticity[use], axis=0))
+
+    # ================================================================
+    def displayChromaticity(self, axDiagram=None, axZoom=None, axProfile=None):
+        '''
+        Plot the CIE x,y of each gray level on the full chromaticity diagram, on a
+        diagram zoomed in on the gray levels, and x and y as a function of display value.
+        On the diagrams, gray levels next to each other in luminance are joined by a line.
+
+        Args:
+            axDiagram, axZoom, axProfile (matplotlib axis, optional): axes to draw into; a new figure if all are None
+        '''
+        chromaticity = self.getMedianChromaticity()
+        if chromaticity is None:
+            pglMessages.message("No chromaticity data to display.")
+            return
+        if axDiagram is None and axZoom is None and axProfile is None:
+            fig = plt.figure(figsize=(6, 12), layout="constrained")
+            axDiagram, axZoom, axProfile = (fig.add_subplot(3, 1, i) for i in (1, 2, 3))
+        values, measurements, _, _ = self.getMedianMeasurements()
+        valid = np.all(np.isfinite(chromaticity), axis=1)
+        white = self.getWhiteChromaticity()
+        whiteText = f"x={white[0]:.4f} y={white[1]:.4f}" if white else "no reliable measurements"
+
+        # gray levels in order of luminance, so neighbors can be joined
+        order = np.where(valid)[0][np.argsort(measurements[valid], kind="stable")]
+        def plotGrayLevels(ax):
+            pglDisplaySpectralCalibrationData.plotChromaticityDiagram(ax)
+            ax.plot(chromaticity[order, 0], chromaticity[order, 1], "-", color="k", linewidth=0.6, zorder=3)
+            ax.plot(chromaticity[order, 0], chromaticity[order, 1], "o", markersize=4, markerfacecolor="k", markeredgecolor="w", markeredgewidth=0.5, zorder=4)
+
+        # full diagram
+        if axDiagram is not None:
+            plotGrayLevels(axDiagram)
+            axDiagram.set_title(f"Gray chromaticity: {whiteText}", fontsize=9)
+
+        # zoomed in on the gray levels and D65, since they are close together
+        if axZoom is not None:
+            plotGrayLevels(axZoom)
+            xy = np.vstack([chromaticity[valid], [[0.3127, 0.3290]]])
+            center = (xy.min(axis=0) + xy.max(axis=0)) / 2
+            halfWidth = max(0.03, 0.6 * np.max(xy.max(axis=0) - xy.min(axis=0)))
+            axZoom.set_xlim(center[0] - halfWidth, center[0] + halfWidth)
+            axZoom.set_ylim(center[1] - halfWidth, center[1] + halfWidth)
+            axZoom.annotate("D65", (0.3127, 0.3290), textcoords="offset points", xytext=(6, 4), fontsize=7)
+            axZoom.set_title("Gray chromaticity (zoomed, + is D65)", fontsize=9)
+
+        # x and y by display value, with each repeat and the median
+        if axProfile is not None:
+            repeatValues = self.calibrationValues[:len(self.calibrationChromaticity)]
+            for i, (name, color) in enumerate((("x", "tab:red"), ("y", "tab:green"))):
+                axProfile.plot(repeatValues, self.calibrationChromaticity[:, i], ".", color=color, alpha=0.3, markersize=3)
+                axProfile.plot(values[valid], chromaticity[valid, i], "o-", color=color, markersize=3, label=name)
+                if white: axProfile.axhline(white[i], color=color, linestyle="--", linewidth=0.8)
+            axProfile.set_xlabel("Display Value (normalized 0-1)")
+            axProfile.set_ylabel("CIE 1931 x, y")
+            axProfile.legend(fontsize=7)
+            axProfile.grid(True, alpha=0.3)
+            axProfile.set_title("x,y by gray level (dashed: top-half median)", fontsize=9)
         
     def appendValue(self, value, mode="calibration"):
         '''
@@ -2837,6 +3530,20 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             else:
                 self.calibrationMeasurements = np.append(self.calibrationMeasurements, measurement)
                 
+    def appendChromaticity(self, x, y, mode="calibration"):
+        '''
+        Append the CIE 1931 x,y measured along with a luminance measurement.
+
+        Args:
+            x, y (float or None): chromaticity, None if the device does not report it
+            mode (str): "init" or "calibration", as for appendMeasurement
+        '''
+        row = np.array([[np.nan if x is None else x, np.nan if y is None else y]])
+        traitName = "initChromaticity" if mode == "init" else "calibrationChromaticity"
+        current = getattr(self, traitName)
+        setattr(self, traitName, row if current is None else np.vstack([current, row]))
+
+    # ================================================================
     def hasLastMeasurement(self, mode="calibration"):
         '''
         Check if there is a last measurement.
@@ -3007,5 +3714,238 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
 
         # set the gamma table
         pgl.setGammaTable(display.currentDisplayNum, rgbGammaTable=inverseGammaTable)
-        
-        
+
+
+################################################################
+# Spectral calibration data
+################################################################
+class pglDisplaySpectralCalibrationData(pglTraitSettings):
+    '''
+    Spectral radiance, luminance and CIE 1931 x,y of a display for a set of test
+    colors (by default primaries, black, white and secondaries) measured with a
+    linear gamma table. Made by pglDisplayCalibration.calibrateSpectrum and saved in
+    the display's spectrum calibration directory. Used later to compute the
+    RGB to XYZ transformation for the display.
+    '''
+    settingsName = Unicode("Default", help="Settings name used to open display")
+    displayInfo = Dict(help="Display information at time of calibration")
+    settings = Instance(pglSettings, allow_none=True, help="Settings used during calibration")
+    metalInfo = Dict(help="PGL info including display info such as UUID, serial number, and other information at time of calibration")
+    creationDateTime = Instance(datetime, allow_none=True, help="Date and time of calibration creation")
+    deviceDescription = Unicode("Unknown", help="Description of measurement device")
+    units = Unicode("cd/m2", help="Units of luminance")
+    spectrumUnits = Unicode("W/(sr m2 nm)", help="Units of spectral radiance")
+    testColors = Instance(np.ndarray, allow_none=True, help="RGB test colors (n x 3, 0-1) that were measured")
+    wavelength = Instance(np.ndarray, allow_none=True, help="Wavelengths (nm) of the spectral measurements")
+    radiance = Instance(np.ndarray, allow_none=True, help="Spectral radiance (n colors x n wavelengths)")
+    luminance = Instance(np.ndarray, allow_none=True, help="Luminance of each test color")
+    chromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y of each test color (n x 2)")
+
+    # ================================================================
+    def getDisplayName(self):
+        '''
+        Get the display name associated with this data
+        '''
+        return self.displayInfo.get("DisplayName", self.settingsName)
+
+    # ================================================================
+    def save(self, filename=None, filepath=None):
+        '''
+        save
+
+        Args:
+            filename: If none defaults to calibration.json
+            filepath: If none makes a new directory in the display's spectrum calibration directory
+        '''
+        if filepath is None:
+            filepath = pglSettingsManager.getDisplaySpectrumCalibrationDir(displaySettings=self.settings.displays[0], newCalibration=True)
+            if filepath is None: return
+        if filename is None: filename = "calibration"
+        pglMessages.print(filepath / filename)
+        super().save(filepath / filename)
+
+    # ================================================================
+    @classmethod
+    def load(cls, displayName, filename=None, filepath=None, date=None):
+        '''
+        load
+
+        Args:
+            displayName: displayName to load
+            filename: If none defaults to calibration.json
+            filepath: If none asks which calibration in the display's spectrum directory to load
+            date: optional filter for the list of calibrations (str "YYYYMMDD", datetime, or date)
+        '''
+        if filepath is None:
+            filepath = pglDisplayCalibration.chooseCalibrationFilepath(displayName, date=date, calibrationType="spectrum")
+            if filepath is None: return
+        if filename is None: filename = "calibration.json"
+        pglMessages.print(f"Loading {filepath / filename}")
+        return super(pglDisplaySpectralCalibrationData, cls).load(filepath / filename)
+
+    # ================================================================
+    def getColorIndex(self, color):
+        '''
+        Index of a test color (e.g. [1, 0, 0]) in testColors, or None if it was not measured
+        '''
+        if self.testColors is None: return None
+        matches = np.where(np.all(np.isclose(self.testColors, np.array(color, dtype=float)), axis=1))[0]
+        return int(matches[0]) if len(matches) else None
+
+    # ================================================================
+    def print(self):
+        '''
+        Print a summary of the measurements
+        '''
+        pglMessages.printHeader()
+        pglMessages.print(f"Spectral calibration for settings: {self.settingsName} ({self.deviceDescription})")
+        pglMessages.print(f"Creation Date and Time: {self.creationDateTime}")
+        if self.testColors is None: return
+        for i, color in enumerate(self.testColors):
+            pglMessages.print(f"RGB {np.array2string(color, precision=2)}: luminance={self.luminance[i]:.4g} {self.units} x={self.chromaticity[i,0]:.4f} y={self.chromaticity[i,1]:.4f}")
+
+    # ================================================================
+    def display(self, fig=None):
+        '''
+        Plot the measured spectra as filled, transparent curves: the primaries (R, G, B)
+        on top of each other, the secondaries (C, M, Y) below them and then white and
+        black. Secondaries and white also show (dotted) the sum of the primaries that
+        make them up. The measured colors and the display gamut are shown on the CIE
+        1931 xy chromaticity diagram on the right.
+
+        Args:
+            fig (matplotlib.figure, optional): figure to plot into
+        '''
+        if self.radiance is None or self.wavelength is None or self.testColors is None:
+            pglMessages.warning("No spectral data to display.")
+            return
+        if fig is None: fig = plt.figure(figsize=(13, 8))
+        w = self.wavelength
+        iRGB = [self.getColorIndex(c) for c in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
+        haveRGB = all(i is not None for i in iRGB)
+        iBlack = self.getColorIndex([0, 0, 0])
+
+        # sort the test colors into panels
+        groups = {"Primaries": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "Secondaries": [[0, 1, 1], [1, 0, 1], [1, 1, 0]], "White and black": [[1, 1, 1], [0, 0, 0]]}
+        panels, used = [], set()
+        for title, colors in groups.items():
+            indices = [i for i in (self.getColorIndex(c) for c in colors) if i is not None]
+            used.update(indices)
+            if indices: panels.append((title, indices))
+        others = [i for i in range(len(self.testColors)) if i not in used]
+        if others: panels.append(("Other colors", others))
+
+        # fill and outline colors for one test color
+        def colors(i):
+            color = np.clip(self.testColors[i], 0, 1)
+            if np.all(color == 1): return [0.75, 0.75, 0.75], [0.25, 0.25, 0.25]
+            if np.all(color == 0): return [0.15, 0.15, 0.15], [0.0, 0.0, 0.0]
+            # yellow is too light to see as a fill, so darken it a little
+            fill = color * 0.85 if (color[0] > 0.5 and color[1] > 0.5) else color
+            return fill, color * 0.55
+
+        # prediction from the primaries, removing black so it is not counted more than once
+        def predicted(i):
+            black = self.radiance[iBlack] if iBlack is not None else 0
+            return black + sum(c * (self.radiance[j] - black) for c, j in zip(self.testColors[i], iRGB))
+
+        def label(i):
+            name = {(1, 0, 0): "R", (0, 1, 0): "G", (0, 0, 1): "B", (0, 1, 1): "C", (1, 0, 1): "M", (1, 1, 0): "Y", (1, 1, 1): "W", (0, 0, 0): "K"}.get(tuple(self.testColors[i]), np.array2string(self.testColors[i], precision=2))
+            return f"{name}: {self.luminance[i]:.3g} {self.units}  x={self.chromaticity[i,0]:.3f} y={self.chromaticity[i,1]:.3f}"
+
+        # spectra
+        grid = fig.add_gridspec(len(panels), 2, width_ratios=[1.5, 1])
+        axes = []
+        for iPanel, (title, indices) in enumerate(panels):
+            ax = fig.add_subplot(grid[iPanel, 0], sharex=axes[0] if axes else None)
+            axes.append(ax)
+            for i in indices:
+                fill, edge = colors(i)
+                ax.fill_between(w, 0, self.radiance[i], color=fill, alpha=0.35, linewidth=0)
+                ax.plot(w, self.radiance[i], "-", color=edge, linewidth=1.5, label=label(i))
+                if haveRGB and i not in iRGB and i != iBlack: ax.plot(w, predicted(i), ":", color=edge, linewidth=1.5)
+            ax.set_title(title, fontsize=9, loc="left")
+            ax.set_ylabel(f"Radiance\n({self.spectrumUnits})", fontsize=8)
+            ax.set_ylim(bottom=0)
+            ax.legend(fontsize=7, loc="upper right")
+            ax.grid(True, alpha=0.3)
+            if iPanel < len(panels) - 1: ax.tick_params(labelbottom=False)
+        axes[-1].set_xlabel("Wavelength (nm)")
+        axes[-1].set_xlim(w[0], w[-1])
+        if haveRGB and len(panels) > 1: axes[-1].text(1.0, -0.35, "dotted: sum of primaries", transform=axes[-1].transAxes, fontsize=7, ha="right")
+
+        # chromaticity diagram
+        ax = fig.add_subplot(grid[:, 1])
+        self.plotChromaticityDiagram(ax)
+        if haveRGB:
+            triangle = self.chromaticity[iRGB + [iRGB[0]]]
+            ax.plot(triangle[:, 0], triangle[:, 1], "k-", linewidth=1.2, label="display gamut")
+        for i in range(len(self.testColors)):
+            ax.plot(self.chromaticity[i, 0], self.chromaticity[i, 1], "o", markersize=8, markerfacecolor=np.clip(self.testColors[i], 0, 1), markeredgecolor="k")
+        ax.legend(fontsize=7, loc="upper right")
+        dateString = f"{self.creationDateTime:%Y-%m-%d %H:%M}" if self.creationDateTime else ""
+        fig.suptitle(f"{self.getDisplayName()} spectral calibration {dateString} ({self.deviceDescription})", fontsize=10)
+        if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
+        plt.show()
+
+    # ================================================================
+    @staticmethod
+    def _spectralLocus():
+        '''
+        CIE 1931 x,y of monochromatic light from 380 to 700 nm in 1 nm steps (outline of the
+        chromaticity diagram), interpolated from the CIE table in 10 nm steps with 5 nm
+        steps around the bend at 480-540 nm
+        '''
+        table = np.array([
+            [380, 0.1741, 0.0050], [390, 0.1738, 0.0049], [400, 0.1733, 0.0048], [410, 0.1726, 0.0048], [420, 0.1714, 0.0051],
+            [430, 0.1689, 0.0069], [440, 0.1644, 0.0109], [450, 0.1566, 0.0177], [460, 0.1440, 0.0297], [470, 0.1241, 0.0578],
+            [480, 0.0913, 0.1327], [485, 0.0687, 0.2007], [490, 0.0454, 0.2950], [495, 0.0235, 0.4127], [500, 0.0082, 0.5384],
+            [505, 0.0039, 0.6548], [510, 0.0139, 0.7502], [515, 0.0389, 0.8120], [520, 0.0743, 0.8338], [525, 0.1142, 0.8262],
+            [530, 0.1547, 0.8059], [535, 0.1929, 0.7816], [540, 0.2296, 0.7543], [550, 0.3016, 0.6923], [560, 0.3731, 0.6245],
+            [570, 0.4441, 0.5547], [580, 0.5125, 0.4866], [590, 0.5752, 0.4242], [600, 0.6270, 0.3725], [610, 0.6658, 0.3340],
+            [620, 0.6915, 0.3083], [630, 0.7079, 0.2920], [640, 0.7190, 0.2809], [650, 0.7260, 0.2740], [660, 0.7300, 0.2700],
+            [670, 0.7320, 0.2680], [680, 0.7334, 0.2666], [690, 0.7344, 0.2656], [700, 0.7347, 0.2653],
+        ])
+        wavelength = np.arange(380, 701)
+        return np.stack([PchipInterpolator(table[:, 0], table[:, i])(wavelength) for i in (1, 2)], axis=1)
+
+    # ================================================================
+    @staticmethod
+    def plotChromaticityDiagram(ax, colored=True, whitePoint=True):
+        '''
+        Draw the CIE 1931 xy chromaticity diagram (the spectral locus, filled with
+        approximate colors) into ax, for plotting measured chromaticities on top.
+
+        Args:
+            ax (matplotlib axis): axis to draw into
+            colored (bool): fill the diagram with (approximate, sRGB) colors
+            whitePoint (bool): mark the D65 white point
+        '''
+        from matplotlib.path import Path as MplPath
+        from matplotlib.patches import PathPatch
+        locus = pglDisplaySpectralCalibrationData._spectralLocus()
+        outline = np.vstack([locus, locus[:1]])
+        if colored:
+            # color each x,y at Y=1 by converting XYZ to sRGB and scaling to the brightest channel
+            x, y = np.meshgrid(np.linspace(0, 0.8, 320), np.linspace(0, 0.9, 360))
+            y = np.maximum(y, 1e-3)
+            xyz = np.stack([x / y, np.ones_like(x), (1 - x - y) / y], axis=-1)
+            toSRGB = np.array([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]])
+            rgb = np.clip(xyz @ toSRGB.T, 0, None)
+            rgb = rgb / np.maximum(rgb.max(axis=-1, keepdims=True), 1e-9)
+            rgb = np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(rgb, 1 / 2.4) - 0.055)
+            image = ax.imshow(rgb, origin="lower", extent=(0, 0.8, 0, 0.9), alpha=0.55, interpolation="bilinear", zorder=0)
+            patch = PathPatch(MplPath(outline), facecolor="none", edgecolor="none")
+            ax.add_patch(patch)
+            image.set_clip_path(patch)
+        ax.plot(outline[:, 0], outline[:, 1], "-", color=[0.4, 0.4, 0.4], linewidth=1)
+        for nm in (460, 480, 500, 520, 540, 560, 580, 600, 620):
+            lx, ly = locus[nm - 380]
+            ax.annotate(f"{nm}", (lx, ly), textcoords="offset points", xytext=(-14 if nm <= 500 else 4, 0 if nm != 520 else 4), fontsize=6, color=[0.4, 0.4, 0.4])
+        if whitePoint: ax.plot(0.3127, 0.3290, "+", color="k", markersize=10, markeredgewidth=1.5, zorder=5, label="D65")
+        ax.set_xlabel("CIE 1931 x")
+        ax.set_ylabel("CIE 1931 y")
+        ax.set_xlim(0, 0.8)
+        ax.set_ylim(0, 0.9)
+        ax.set_aspect("equal")
+        ax.grid(True, alpha=0.3)

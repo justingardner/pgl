@@ -484,22 +484,40 @@ class pglSerial:
     '''
     Class representing a serial communication interface.    
     '''
+    # USB vendor IDs of common USB to serial adapters, used to rank
+    # candidate ports when discovering which one a device is on
+    usbSerialVendors = {
+        0x0403: "FTDI",
+        0x067B: "Prolific",
+        0x06CD: "Keyspan",
+        0x10C4: "Silicon Labs",
+        0x1A86: "WCH",
+        0x0557: "ATEN",
+        0x2478: "Tripp Lite",
+    }
+    # words in a port name or description that suggest a USB to serial adapter
+    usbSerialKeywords = ("usbserial", "usb-serial", "usb serial", "uart", "keyspan", "usa19", "ftdi", "pl2303", "cp210", "ch34", "serial")
+    # ports that are never an external serial device
+    excludedPortKeywords = ("bluetooth", "debug-console", "wlan-debug")
+
+    # ================================================================
     def __init__(self, port=None, baudrate=9600, dataLen=8, parity='n', stopBits=1, timeout=1):
         '''
         Initialize the serial communication interface.
         Args:
-            port (str, optional): The serial port to connect to. If None, will prompt user to select a port.
+            port (str, optional): The serial port to connect to. If None, will discover candidate ports and ask the user to choose one.
             baudrate (int, optional): The baud rate for the serial communication. Default is 9600.
             dataLen (int, optional): The number of data bits. Default is 8.
             parity (str, optional): The parity bit ('e','o','n'). Default is 'n' (none).
             stopBits (int, optional): The number of stop bits. Default is 1.
             timeout (float, optional): The read timeout in seconds. Default is 1 second.
         '''
+        self.serial = None
+        self.port = None
         try:
             import serial
         except ImportError:
             pglMessages.warning(f"Error: pyserial library is not installed. Please install it to use serial communication.")
-            self.serial = None
             return
 
        # parse arguments
@@ -526,68 +544,185 @@ class pglSerial:
         
         # get port if not provided
         if port is None:
-            
-            # get a list of ports
-            import serial.tools.list_ports
-            ports = list(serial.tools.list_ports.comports())
-            
-            # if there are no ports, then return displaying error
-            if len(ports) == 0:
-                pglMessages.warning("No serial ports found.")
-                self.serial = None
-                return
-            else:
-                # display info about each port
-                for iPort, port in enumerate(ports):
-                    pglMessages.message(f"{iPort}: {port.device} - {port.description}")
-                pglMessages.message(f"{len(ports)}: Cancel")
-                
-                # ask user to select port
-                pglMessages.message(f"Select port [0-{len(ports)}]: ")
-                
-                # wait for user to select port
-                portIndex = int(input(""))
-                # check for out of range
-                if portIndex < 0 or portIndex >= len(ports):
-                    # if len(ports) then user cancelled so no error message
-                    if portIndex == len(ports):
-                        pglMessages.message("Cancelled")
-                    else:
-                        pglMessages.warning("Invalid port index.")
-                    self.serial = None
-                    return
-                
-                # port has been selected
-                port = ports[portIndex].device
+            portInfo = pglSerial.discoverPort()
+            if portInfo is None: return
+            port = portInfo["device"]
+
         try:
             # open port
             self.serial = serial.Serial(port, baudrate, timeout=timeout, bytesize=dataLen, parity=parity, stopbits=stopBits)
+            self.port = port
             pglMessages.message(f"Connected to serial port: {port} at {baudrate} baud.")
         
         except Exception as e:
             # check for error on opening port
             pglMessages.warning(f"Error connecting to serial port {port}: {e}")
             self.serial = None
-    
-    def write(self, data):
+
+    ################################################################
+    # Port discovery
+    ################################################################
+    # ================================================================
+    @staticmethod
+    def listPorts():
         '''
-        Write data to the serial port.
+        List the serial ports on this computer, leaving out ports that are
+        never an external device (e.g. Bluetooth). Each port is a dict with
+        device, description, manufacturer, vid, pid, serialNumber and location.
+        '''
+        try:
+            import serial.tools.list_ports
+        except ImportError:
+            pglMessages.warning("pyserial is not installed. Install it with: python -m pip install pyserial")
+            return []
+
+        ports = []
+        for p in serial.tools.list_ports.comports():
+            text = f"{p.device} {p.description}".lower()
+            if any(keyword in text for keyword in pglSerial.excludedPortKeywords): continue
+            ports.append({"device": p.device, "description": p.description or "", "manufacturer": p.manufacturer or "", "vid": p.vid, "pid": p.pid, "serialNumber": p.serial_number or "", "location": p.location or ""})
+        return ports
+
+    # ================================================================
+    @staticmethod
+    def portIdentity(portInfo):
+        '''
+        The parts of a port that identify the USB adapter itself, which stay the
+        same when the device path changes (e.g. after plugging into another USB socket)
+        '''
+        if portInfo is None: return {}
+        return {key: portInfo.get(key) for key in ("vid", "pid", "serialNumber", "description")}
+
+    # ================================================================
+    @staticmethod
+    def rankPorts(ports, preferredPort=None, preferredIdentity=None):
+        '''
+        Sort ports so that the most likely serial device is first. This is a heuristic:
+        ports matching the adapter used last time come first, then known USB to serial
+        adapters, then anything else. Returns a list of (score, port, reasons).
+
+        Args:
+            ports: list of port dicts from listPorts()
+            preferredPort: device path used last time
+            preferredIdentity: portIdentity() of the adapter used last time
+        '''
+        ranked = []
+        for port in ports:
+            score = 0
+            reasons = []
+            # matches the adapter that was used last time
+            if preferredIdentity and preferredIdentity.get("vid") is not None and port["vid"] == preferredIdentity.get("vid") and port["pid"] == preferredIdentity.get("pid"):
+                score += 100
+                if preferredIdentity.get("serialNumber") and port["serialNumber"] == preferredIdentity.get("serialNumber"): score += 50
+                reasons.append("adapter used last time")
+            # same path as last time
+            if preferredPort and port["device"] == preferredPort:
+                score += 40
+                reasons.append("port used last time")
+            # known USB to serial adapter vendor
+            if port["vid"] in pglSerial.usbSerialVendors:
+                score += 30
+                reasons.append(f"{pglSerial.usbSerialVendors[port['vid']]} USB-serial adapter")
+            # name or description looks like a serial adapter
+            text = f"{port['device']} {port['description']} {port['manufacturer']}".lower()
+            if any(keyword in text for keyword in pglSerial.usbSerialKeywords):
+                score += 20
+                if not reasons: reasons.append("looks like a USB-serial adapter")
+            # on macOS the call-out (cu.) device is the one to open
+            if port["device"].startswith("/dev/tty.") and sys.platform == "darwin": score -= 10
+            ranked.append((score, port, reasons))
+
+        # sort by score, keeping the original order for ties
+        ranked.sort(key=lambda entry: -entry[0])
+        return ranked
+
+    # ================================================================
+    @staticmethod
+    def discoverPort(preferredPort=None, preferredIdentity=None, title="Choose serial port"):
+        '''
+        Find the serial ports, rank them by how likely they are to be the device
+        and ask the user to confirm one in a selection dialog, with the best guess
+        selected at the top.
+
+        Args:
+            preferredPort: device path used last time
+            preferredIdentity: portIdentity() of the adapter used last time
+            title: title for the selection dialog
+
+        Returns:
+            The chosen port dict (see listPorts), or None if there are no ports or the user cancels.
+        '''
+        ports = pglSerial.listPorts()
+        if not ports:
+            pglMessages.warning("No serial ports found. Check that the USB-serial adapter is plugged in and its driver is installed, then try again.")
+            return None
+
+        # rank and make labels for the dialog
+        ranked = pglSerial.rankPorts(ports, preferredPort, preferredIdentity)
+        labels = []
+        for score, port, reasons in ranked:
+            label = f"{port['device']}  -  {port['description']}"
+            if reasons: label += f"   ({', '.join(reasons)})"
+            labels.append(label)
+
+        # ask the user to confirm
+        from .pglDialog import pglDialogs
+        index = pglDialogs.chooseItem(labels, title=title)
+        if index is None:
+            pglMessages.message("Serial port selection cancelled.")
+            return None
+        return ranked[index][1]
+
+    ################################################################
+    # Communication
+    ################################################################
+    # ================================================================
+    def write(self, data, flushInput=True):
+        '''
+        Write data to the serial port, waiting until it has been sent.
+
+        Args:
+            data: str or bytes to write
+            flushInput: discard any unread input before writing, so that a following read only gets the reply
         '''
         if self.serial is None:
             pglMessages.warning("Serial port not initialized.",level=1)
             return
         try:
-            # flush anything in the input buffer
-            self.flush()
+            # discard stale input (but never unsent output)
+            if flushInput: self.serial.reset_input_buffer()
             # convert string data to bytes
             if isinstance(data, str):
                 data = data.encode('utf-8')
-            # write data
+            # write data and wait for it to go out
             self.serial.write(data)
+            self.serial.flush()
             
         except Exception as e:
             pglMessages.warning(f"Error writing to serial port: {e}")
     
+    # ================================================================
+    def readLine(self, timeout=10.0, terminator=b"\n"):
+        '''
+        Read one line from the serial port, waiting up to timeout seconds.
+        Returns the line as a stripped string, or None if nothing arrived.
+        '''
+        if self.serial is None:
+            pglMessages.warning("Serial port not initialized.")
+            return None
+        oldTimeout = self.serial.timeout
+        try:
+            self.serial.timeout = timeout
+            line = self.serial.read_until(terminator)
+        except Exception as e:
+            pglMessages.warning(f"Error reading from serial port: {e}")
+            return None
+        finally:
+            self.serial.timeout = oldTimeout
+        if not line: return None
+        return line.decode("ascii", errors="replace").strip()
+
+    # ================================================================
     def read(self, timeout=10.0):
         """
         Read all available data from the serial port, waiting up to `timeout` seconds
