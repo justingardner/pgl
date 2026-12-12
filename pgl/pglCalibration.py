@@ -12,7 +12,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from ._pglComm import pglSerial
 from .pglSettings import pglSettings, pglDisplaySettings, pglSettingsManager, pglTraitSettings
-from traitlets import Unicode, Int, Instance, Dict, Tuple, Float, List, Bool
+from traitlets import Unicode, Int, Instance, Dict, Tuple, Float, List, Bool, observe
 from datetime import datetime
 import time
 from .pglExperiment import pglExperiment
@@ -3941,17 +3941,251 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         matches = np.where(np.all(np.isclose(self.testColors, np.array(color, dtype=float)), axis=1))[0]
         return int(matches[0]) if len(matches) else None
 
+    ##########################################################################
+    # Color conversion
+    ##########################################################################
+
+    # ================================================================
+    @observe("luminance", "chromaticity", "testColors")
+    def _clearConversionCache(self, change=None):
+        '''
+        Forget the cached conversion matrix when the measurements change
+        '''
+        self._conversion = None
+
+    # ================================================================
+    def _getConversion(self):
+        '''
+        RGB to XYZ matrix, its inverse, black and white XYZ, computed from the
+        measurements on first use and cached. None if a primary was not measured.
+        '''
+        if getattr(self, "_conversion", None) is not None: return self._conversion
+        xyz = self.getMeasuredXYZ()
+        iRGB = [self.getColorIndex(c) for c in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
+        if xyz is None or any(i is None or not np.all(np.isfinite(xyz[i])) for i in iRGB):
+            pglMessages.warning("The red, green and blue primaries were not all measured, so the RGB to XYZ matrix cannot be computed. Rerun calibrateSpectrum.")
+            return None
+        # black is taken as 0 if it was too dim to measure
+        iBlack = self.getColorIndex([0, 0, 0])
+        black = xyz[iBlack] if iBlack is not None and np.all(np.isfinite(xyz[iBlack])) else np.zeros(3)
+        M = np.column_stack([xyz[i] - black for i in iRGB])
+        # white predicted from the primaries, so that white is exactly rgb [1, 1, 1] in Lab
+        self._conversion = {"M": M, "inverse": np.linalg.inv(M), "black": black, "white": M.sum(axis=1) + black}
+        return self._conversion
+
+    # ================================================================
+    @staticmethod
+    def xyY2XYZ(xyY):
+        '''
+        Convert CIE x, y, Y (luminance) to XYZ.
+
+        Args:
+            xyY (array): x, y, Y as (3,) or (n, 3)
+        Returns:
+            np.ndarray: XYZ with the same shape
+        '''
+        xyY = np.asarray(xyY, dtype=float)
+        x, y, Y = xyY[..., 0], xyY[..., 1], xyY[..., 2]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.stack([x / y * Y, Y, (1 - x - y) / y * Y], axis=-1)
+
+    # ================================================================
+    @staticmethod
+    def XYZ2xyY(XYZ):
+        '''
+        Convert CIE XYZ to x, y, Y (luminance).
+
+        Args:
+            XYZ (array): XYZ as (3,) or (n, 3)
+        Returns:
+            np.ndarray: x, y, Y with the same shape
+        '''
+        XYZ = np.asarray(XYZ, dtype=float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            total = XYZ.sum(axis=-1)
+            return np.stack([XYZ[..., 0] / total, XYZ[..., 1] / total, XYZ[..., 1]], axis=-1)
+
+    # ================================================================
+    def getMeasuredXYZ(self):
+        '''
+        CIE XYZ of each test color, from the measured luminance and x, y (Y in the luminance units).
+
+        Returns:
+            np.ndarray: n colors x 3, NaN for colors that could not be measured
+        '''
+        if self.luminance is None or self.chromaticity is None: return None
+        return self.xyY2XYZ(np.column_stack([self.chromaticity, self.luminance]))
+
+    # ================================================================
+    def getRGB2XYZMatrix(self):
+        '''
+        Matrix that converts linear RGB (0-1, proportional to light output) to CIE XYZ:
+        XYZ = M @ rgb + black. The columns of M are the XYZ of the red, green and blue
+        primaries at full intensity, minus black. If black could not be measured (too
+        dim for the device), it is taken as 0.
+
+        Returns:
+            tuple: (M (3 x 3), black XYZ (3,)), or None if a primary was not measured
+        '''
+        conversion = self._getConversion()
+        if conversion is None: return None
+        return conversion["M"].copy(), conversion["black"].copy()
+
+    # ================================================================
+    def getWhiteXYZ(self):
+        '''
+        CIE XYZ of the display white (rgb [1, 1, 1]) predicted from the primaries; the reference white for Lab
+        '''
+        conversion = self._getConversion()
+        return None if conversion is None else conversion["white"].copy()
+
+    # ================================================================
+    def rgb2XYZ(self, rgb):
+        '''
+        Convert linear RGB to CIE XYZ (Y is luminance in the calibration's units).
+
+        Args:
+            rgb (array): linear RGB, 0-1 and proportional to light output (i.e. after
+                gamma correction to a linear display), as (3,) or (n, 3)
+        Returns:
+            np.ndarray: XYZ with the same shape, or None without a matrix
+        '''
+        conversion = self._getConversion()
+        if conversion is None: return None
+        return np.asarray(rgb, dtype=float) @ conversion["M"].T + conversion["black"]
+
+    # ================================================================
+    def XYZ2rgb(self, XYZ):
+        '''
+        Convert CIE XYZ to the linear RGB that produces it on this display. Values
+        outside 0-1 mean the color is outside what the display can show (out of gamut,
+        or dimmer than black).
+
+        Args:
+            XYZ (array): XYZ (Y in the calibration's luminance units), as (3,) or (n, 3)
+        Returns:
+            np.ndarray: linear RGB with the same shape (not clipped), or None without a matrix
+        '''
+        conversion = self._getConversion()
+        if conversion is None: return None
+        return (np.asarray(XYZ, dtype=float) - conversion["black"]) @ conversion["inverse"].T
+
+    # ================================================================
+    def XYZ2lab(self, XYZ, whiteXYZ=None):
+        '''
+        Convert CIE XYZ to CIE 1976 L*a*b*.
+
+        Args:
+            XYZ (array): XYZ as (3,) or (n, 3)
+            whiteXYZ (array, optional): reference white; defaults to the display white
+                (getWhiteXYZ), so display white is L*=100, a*=b*=0
+        Returns:
+            np.ndarray: L*, a*, b* with the same shape, or None without a reference white
+        '''
+        if whiteXYZ is None: whiteXYZ = self.getWhiteXYZ()
+        if whiteXYZ is None: return None
+        ratio = np.asarray(XYZ, dtype=float) / np.asarray(whiteXYZ, dtype=float)
+        delta = 6 / 29
+        f = np.where(ratio > delta ** 3, np.cbrt(ratio), ratio / (3 * delta ** 2) + 4 / 29)
+        return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], axis=-1)
+
+    # ================================================================
+    def lab2XYZ(self, lab, whiteXYZ=None):
+        '''
+        Convert CIE 1976 L*a*b* to CIE XYZ.
+
+        Args:
+            lab (array): L*, a*, b* as (3,) or (n, 3)
+            whiteXYZ (array, optional): reference white; defaults to the display white (getWhiteXYZ)
+        Returns:
+            np.ndarray: XYZ with the same shape, or None without a reference white
+        '''
+        if whiteXYZ is None: whiteXYZ = self.getWhiteXYZ()
+        if whiteXYZ is None: return None
+        lab = np.asarray(lab, dtype=float)
+        fy = (lab[..., 0] + 16) / 116
+        f = np.stack([fy + lab[..., 1] / 500, fy, fy - lab[..., 2] / 200], axis=-1)
+        delta = 6 / 29
+        ratio = np.where(f > delta, f ** 3, 3 * delta ** 2 * (f - 4 / 29))
+        return ratio * np.asarray(whiteXYZ, dtype=float)
+
+    # ================================================================
+    def rgb2lab(self, rgb, whiteXYZ=None):
+        '''
+        Convert linear RGB to CIE 1976 L*a*b*, with the display white as the reference white by default.
+
+        Args:
+            rgb (array): linear RGB (0-1, proportional to light output) as (3,) or (n, 3)
+            whiteXYZ (array, optional): reference white; defaults to the display white (getWhiteXYZ)
+        Returns:
+            np.ndarray: L*, a*, b* with the same shape, or None without a matrix
+        '''
+        XYZ = self.rgb2XYZ(rgb)
+        return None if XYZ is None else self.XYZ2lab(XYZ, whiteXYZ)
+
+    # ================================================================
+    def lab2rgb(self, lab, whiteXYZ=None):
+        '''
+        Convert CIE 1976 L*a*b* to the linear RGB that produces it on this display.
+        Values outside 0-1 mean the color cannot be shown.
+
+        Args:
+            lab (array): L*, a*, b* as (3,) or (n, 3)
+            whiteXYZ (array, optional): reference white; defaults to the display white (getWhiteXYZ)
+        Returns:
+            np.ndarray: linear RGB with the same shape (not clipped), or None without a matrix
+        '''
+        XYZ = self.lab2XYZ(lab, whiteXYZ)
+        return None if XYZ is None else self.XYZ2rgb(XYZ)
+
+    # ================================================================
+    def getAdditivity(self):
+        '''
+        Compare each measured non-primary test color (white, secondaries, ...) with its
+        prediction from the primaries (rgb2XYZ). A display with independent channels
+        predicts well; large errors mean the RGB to XYZ conversion is approximate.
+
+        Returns:
+            list of dicts with "color", "measured" and "predicted" XYZ, "luminanceError"
+            (percent) and "chromaticityError" (distance in x, y), for each measured color
+        '''
+        xyz = self.getMeasuredXYZ()
+        if xyz is None or self.getRGB2XYZMatrix() is None: return []
+        results = []
+        for i, color in enumerate(self.testColors):
+            if np.sum(color > 0) < 2 or not np.all(np.isfinite(xyz[i])): continue
+            predicted = self.rgb2XYZ(color)
+            measuredxyY, predictedxyY = self.XYZ2xyY(xyz[i]), self.XYZ2xyY(predicted)
+            results.append({"color": color.tolist(), "measured": xyz[i], "predicted": predicted,
+                            "luminanceError": 100 * (predicted[1] - xyz[i][1]) / xyz[i][1],
+                            "chromaticityError": float(np.hypot(*(predictedxyY[:2] - measuredxyY[:2])))})
+        return results
+
     # ================================================================
     def print(self):
         '''
-        Print a summary of the measurements
+        Print a summary of the measurements, the RGB to XYZ matrix and the additivity check
         '''
         pglMessages.printHeader()
         pglMessages.print(f"Spectral calibration for settings: {self.settingsName} ({self.deviceDescription})")
         pglMessages.print(f"Creation Date and Time: {self.creationDateTime}")
         if self.testColors is None: return
         for i, color in enumerate(self.testColors):
+            if not np.isfinite(self.luminance[i]):
+                pglMessages.print(f"RGB {np.array2string(color, precision=2)}: not measured (too dim)")
+                continue
             pglMessages.print(f"RGB {np.array2string(color, precision=2)}: luminance={self.luminance[i]:.4g} {self.units} x={self.chromaticity[i,0]:.4f} y={self.chromaticity[i,1]:.4f}")
+        matrix = self.getRGB2XYZMatrix()
+        if matrix is None: return
+        M, black = matrix
+        pglMessages.print(f"\nRGB to XYZ (XYZ = M @ rgb + black, Y in {self.units}):")
+        for row in M: pglMessages.print("    " + "  ".join(f"{value:9.4f}" for value in row))
+        pglMessages.print(f"black = {np.array2string(black, precision=4)}")
+        additivity = self.getAdditivity()
+        if additivity:
+            pglMessages.print("\nAdditivity (prediction from primaries vs measured):")
+            for result in additivity:
+                pglMessages.print(f"RGB {np.array2string(np.array(result['color']), precision=2)}: luminance {result['luminanceError']:+.2f}%, x,y off by {result['chromaticityError']:.4f}")
 
     # ================================================================
     def display(self, fig=None):
