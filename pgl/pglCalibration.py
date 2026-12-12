@@ -12,7 +12,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from ._pglComm import pglSerial
 from .pglSettings import pglSettings, pglDisplaySettings, pglSettingsManager, pglTraitSettings
-from traitlets import Unicode, Int, Instance, Dict, Tuple, Float, List
+from traitlets import Unicode, Int, Instance, Dict, Tuple, Float, List, Bool
 from datetime import datetime
 import time
 from .pglExperiment import pglExperiment
@@ -532,7 +532,26 @@ class pglLuminanceCalibrationDevicePR650(pglLuminanceCalibrationDevice):
             return (luminance, x, y)
 
         pglMessages.warning(f"No measurement received from the PR650 within {timeout:.0f} s. Check that it is in remote mode.", level=1)
+        self._discardLateReply()
         return None
+
+    # ================================================================
+    def _discardLateReply(self, quietTime=1.0):
+        '''
+        After a timeout, the PR650 may still be measuring. Wait for its late reply
+        and discard it, so it is not taken as the result of the next command.
+
+        Args:
+            quietTime (float): seconds without any data that mean the PR650 has finished
+        '''
+        startTime = time.time()
+        lines = []
+        # wait up to one more measurement time for the reply to start, then until it stops
+        line = self.serial.readLine(timeout=self._measurementTimeout())
+        while line is not None and (time.time() - startTime) < 2 * self._measurementTimeout():
+            lines.append(line)
+            line = self.serial.readLine(timeout=quietTime)
+        if lines: self._print(f"Discarded late reply from PR650: {lines[:2]}")
 
     # ================================================================
     @staticmethod
@@ -590,6 +609,11 @@ class pglLuminanceCalibrationDevicePR650(pglLuminanceCalibrationDevice):
             return None
         if len(wavelength) == 0:
             pglMessages.warning(f"No spectral data received from the PR650 within {timeout:.0f} s. Received: {lines[:3]}", level=1)
+            self._discardLateReply()
+            return None
+        if wavelength[-1] < lastWavelength:
+            pglMessages.warning(f"Spectral data from the PR650 stopped at {wavelength[-1]:.0f} nm (expected up to {lastWavelength:.0f} nm) within {timeout:.0f} s.", level=1)
+            self._discardLateReply()
             return None
         return (wavelength, radiance)
 
@@ -633,6 +657,8 @@ class pglDisplayCalibration():
         # to just be considered min or max when doing the
         # search for min and max values
         self.epsilon = 0.001
+        # number of times to try a measurement before recording it as failed (NaN)
+        self.nMeasurementTries = 3
     
     def addLuminanceCalibrationDevice(self, luminanceCalibrationDevice = None):
         ''''
@@ -1238,7 +1264,7 @@ class pglDisplayCalibration():
 
         return data
             
-    def calibrateLuminance(self, settingsName, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None):
+    def calibrateLuminance(self, settingsName, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True):
         '''
         User faceing function which runs the luminance calibration process. It will get a luminance calibration
         and then validate that you get a linear gamma (gamma=1.0) if runValidation is set and a 2.2 gamma
@@ -1257,6 +1283,9 @@ class pglDisplayCalibration():
                 for making a gamma of 2.2 for videos
             runSpectrum (bool): If True, also measure the spectrum of the primaries and other test colors
                 (see calibrateSpectrum). None (default) does so when the device can measure spectra.
+            extrapolateLowLuminance (bool): If the device cannot measure the lowest display values,
+                extrapolate the luminance curve down to black (default). If False, the inverse table
+                starts at the lowest measured value. Saved with the calibration; can be changed later.
         '''
         if self._getLuminanceCalibrationDevice() is None:
             pglMessages.warning("No luminance calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
@@ -1280,7 +1309,7 @@ class pglDisplayCalibration():
             return None
         
         # run calibraiton
-        self.luminanceCalibrationData = self._calibrateLuminance(e, settingsName, nRepeats, nSteps, validate=False)
+        self.luminanceCalibrationData = self._calibrateLuminance(e, settingsName, nRepeats, nSteps, validate=False, extrapolateLowLuminance=extrapolateLowLuminance)
         self.luminanceCalibrationData.display()
 
         if nStepsValidation is None:
@@ -1353,6 +1382,7 @@ class pglDisplayCalibration():
             
         # Calculate inverse gamma table from calibration measurements
         inverseGammaTable = self.luminanceCalibrationData.calculateInverseGamma(gamma=gamma)
+        if inverseGammaTable is None: return None
         
         # Run calibration with the inverse gamma table
         luminanceValidationData = self._calibrateLuminance(
@@ -1456,38 +1486,53 @@ class pglDisplayCalibration():
         originalGammaTable = self.pgl.getGammaTable(displayNumber)
         self.pgl.setGammaTableLinear(displayNumber)
         pglMessages.printHeader(f"Measuring spectrum of {len(testColors)} colors")
-        radiance, luminance, chromaticity = [], [], []
+        radiance, luminance, chromaticity, failedColors = [], [], [], []
         try:
             for color in tqdm(testColors, desc="Measuring spectrum", unit="colors"):
                 # show the color
                 for iFlush in range(2):
                     self.pgl.clearScreen(list(color))
                     self.pgl.flush()
-                # spectrum then luminance and x,y
-                spectrum = device.measureSpectrum()
+                # spectrum then luminance and x,y, trying a few times since dim colors (black) can fail
+                for iTry in range(self.nMeasurementTries):
+                    spectrum = device.measureSpectrum()
+                    if spectrum is not None: break
                 if spectrum is None:
-                    pglMessages.warning(f"Spectrum measurement failed for color {list(color)}. Stopping spectral calibration; check the device and try again.")
-                    return None
+                    # record as not measured (NaN) and carry on with the other colors
+                    failedColors.append(color.tolist())
+                    radiance.append(None)
+                    luminance.append(np.nan)
+                    chromaticity.append([np.nan, np.nan])
+                    continue
                 wavelength, thisRadiance = spectrum
                 if data.wavelength is None: data.wavelength = wavelength
                 if len(thisRadiance) != len(data.wavelength):
                     pglMessages.warning(f"Spectrum for color {list(color)} has {len(thisRadiance)} wavelengths, expected {len(data.wavelength)}. Stopping spectral calibration.")
                     return None
                 radiance.append(thisRadiance)
-                thisLuminance, x, y = device.measureColor()
+                for iTry in range(self.nMeasurementTries):
+                    thisLuminance, x, y = device.measureColor()
+                    if thisLuminance is not None: break
                 luminance.append(np.nan if thisLuminance is None else thisLuminance)
                 chromaticity.append([np.nan if x is None else x, np.nan if y is None else y])
         finally:
             # restore the original gamma table
             self.pgl.setGammaTable(displayNumber, originalGammaTable[0], originalGammaTable[1], originalGammaTable[2])
 
-        data.radiance = np.array(radiance)
+        if data.wavelength is None:
+            pglMessages.warning("No spectrum measurements succeeded. Check that the device is pointed at the display and working.")
+            return None
+        if failedColors:
+            pglMessages.warning(f"Could not measure the spectrum of {failedColors} after {self.nMeasurementTries} tries, probably because the light level is too low for the device. These colors are saved as not measured (NaN); where black is missing, the predictions from the primaries assume black emits no light.", level=1)
+
+        # failed colors get NaN spectra
+        data.radiance = np.array([np.full(len(data.wavelength), np.nan) if r is None else r for r in radiance])
         data.luminance = np.array(luminance)
         data.chromaticity = np.array(chromaticity)
         return data
 
     # ================================================================
-    def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None):
+    def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None, extrapolateLowLuminance=True):
         '''
         Measure the display characteristics.
         
@@ -1497,10 +1542,13 @@ class pglDisplayCalibration():
             nSteps (int): Number of steps in the calibration.
             validate (bool): If True, use inverseGammaTable instead of linear gamma.
             inverseGammaTable: Tuple of (R, G, B) gamma tables to apply for validation.
+            extrapolateLowLuminance (bool): extrapolate below the lowest measurable value (see calibrateLuminance)
         '''
         
         # initialize calibration data
         self.currentLuminanceCalibrationData = pglDisplayLuminanceCalibrationData()
+        # validations only check the corrected output, so they are not extrapolated
+        self.currentLuminanceCalibrationData.extrapolateLowLuminance = extrapolateLowLuminance and not validate
         self.currentLuminanceCalibrationData.deviceDescription = self.luminanceCalibrationDevice.description
         self.currentLuminanceCalibrationData.units = self.luminanceCalibrationDevice.units()
         self.calibrationIndex = 0
@@ -1575,13 +1623,18 @@ class pglDisplayCalibration():
         # restore the original gamma table
         self.pgl.setGammaTable(displayNumber, self.currentGammaTable[0], self.currentGammaTable[1], self.currentGammaTable[2])
         
-        # collect min and max measurements
+        # collect min and max measurements (lowest and highest steps that could be measured)
         _, measurements, _, _ = self.currentLuminanceCalibrationData.getMedianMeasurements()
-        self.currentLuminanceCalibrationData.minLuminance = measurements[0]
-        self.currentLuminanceCalibrationData.maxLuminance = measurements[-1]
-        
+        measured = measurements[np.isfinite(measurements)]
+        if len(measured) == 0:
+            pglMessages.warning("No luminance measurements succeeded. Check that the device is pointed at the display and working.")
+        else:
+            self.currentLuminanceCalibrationData.minLuminance = measured[0]
+            self.currentLuminanceCalibrationData.maxLuminance = measured[-1]
+
         # return the calibration data
         calibrationData = self.currentLuminanceCalibrationData
+        if not validate: calibrationData.warnLowLuminance()
         self.currentLuminanceCalibrationData = None
         return(calibrationData)
     
@@ -1632,12 +1685,12 @@ class pglDisplayCalibration():
         if startProgress:
             self.progressBar = tqdm(total=self.currentLuminanceCalibrationData.nSteps*self.currentLuminanceCalibrationData.nRepeats, desc="Calibrating", unit="measurements")
         else:
-            if self.calibrationMode == "minmax":
-                pglMessages.print(f"{self.calibrationValueGet(-1)}: {self.calibrationMeasurementGet(-1)}")
-            elif self.calibrationMode == "minsearch":
-                pglMessages.print(f"{self.calibrationValueGet(-1)}: {self.calibrationMeasurementGet(-1)}")
+            measurement = self.calibrationMeasurementGet(-1)
+            measurementString = "failed" if not np.isfinite(measurement) else f"{measurement}"
+            if self.calibrationMode in ("minmax", "minsearch"):
+                pglMessages.print(f"{self.calibrationValueGet(-1)}: {measurementString}")
             elif self.calibrationMode == "full":
-                pglMessages.print(f"{self.calibrationMeasurementGet(-1):<6} ", end="")
+                pglMessages.print(f"{measurementString:<6} ", end="")
                 if self.progressBar is not None:
                     self.progressBar.update(1)
         
@@ -1681,7 +1734,8 @@ class pglDisplayCalibration():
             # get the measured min and max
             self.maxCalibrationVal = self.calibrationValueGet(0)
             # see how many measurement failures we had for min
-            nMeasurementFailures = sum(x is None for x in self.calibrationMeasurementGet(self.currentLuminanceCalibrationData.nRepeats, 2*self.currentLuminanceCalibrationData.nRepeats))
+            minMeasurements = np.asarray(self.calibrationMeasurementGet(self.currentLuminanceCalibrationData.nRepeats, 2*self.currentLuminanceCalibrationData.nRepeats), dtype=float)
+            nMeasurementFailures = int(np.sum(~np.isfinite(minMeasurements)))
             if nMeasurementFailures == 0:
                 # get the min value
                 self.minCalibrationVal = self.calibrationValueGet(-1)
@@ -1712,7 +1766,7 @@ class pglDisplayCalibration():
             self.findMinMeasurableVal = self.maxCalibrationVal
         else:
             # see if the last measurement was valid
-            if self.calibrationMeasurementGet(-1) is not None:
+            if np.isfinite(self.calibrationMeasurementGet(-1)):
                 if self.calibrationValueGet(-1) < self.findMinMeasurableVal:
                     self.findMinMeasurableVal = self.calibrationValueGet(-1)
             else:
@@ -1813,10 +1867,13 @@ class pglDisplayCalibration():
             pglMessages.warning("No calibration device specified.")
             return None
 
-        # make measurement, keeping chromaticity as well as luminance
-        luminance, x, y = self.luminanceCalibrationDevice.measureColor()
+        # make measurement, keeping chromaticity as well as luminance. Devices can fail
+        # at low luminance, so try a few times before recording the measurement as failed (NaN)
+        for iTry in range(self.nMeasurementTries):
+            luminance, x, y = self.luminanceCalibrationDevice.measureColor()
+            if luminance is not None: break
         self.currentLuminanceCalibrationData.appendChromaticity(x, y, self.saveLocation)
-        self.calibrationMeasurementAppend(luminance)
+        self.calibrationMeasurementAppend(np.nan if luminance is None else luminance)
         
         # increment index
         self.calibrationIndex += 1
@@ -3066,6 +3123,7 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
     units = Unicode("cd/m2", help="Units that were used for measurement")
     deviceDescription = Unicode("Unknown", help="Desciption of measurement device")
     trimThreshold = Float(allow_none=True, default_value=None, help="Threshold to trim flat portions of curves when computing inverse, value of 1 means trim at either end of curve if the values are not increasing by more than 1/nSteps. Defaults to None, try values of less than one and see them with display")
+    extrapolateLowLuminance = Bool(True, help="If the device could not measure the lowest display values, extrapolate the luminance curve down to display value 0 (fitting luminance = black + b * value^gamma to the lowest measurements) so the inverse table covers the full range. If False, the inverse table starts at the lowest measured value, so black is shown at that luminance")
     def getDisplayName(self):
         '''
         Get the display name associated with this data
@@ -3205,6 +3263,9 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         pglMessages.print (f"Number of Repeats: {self.nRepeats} number of Steps: {self.nSteps}")
         white = self.getWhiteChromaticity()
         if white: pglMessages.print (f"Gray chromaticity (median of top half of range): x={white[0]:.4f} y={white[1]:.4f}")
+        extrapolation = self.getLowLuminanceExtrapolation()
+        if extrapolation is not None:
+            pglMessages.print (f"Lowest measured: display value {extrapolation['minValue']:.4f} = {extrapolation['minLuminance']:.4g} {self.units}; below that extrapolated with gamma {extrapolation['gamma']:.2f} to black = {extrapolation['black']:.4g} {self.units}")
         if verbose:
             values, measurements, minMeasurements, maxMeasurements = self.getMedianMeasurements()
             for iStep in range(self.nSteps):
@@ -3287,6 +3348,11 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         else:
             ax.plot(values, measurements, 'o-', label='Median', color='black', markeredgecolor='white', markersize=8)
             
+        # extrapolation below the lowest measurable value
+        extrapolation = self.getLowLuminanceExtrapolation()
+        if extrapolation is not None:
+            ax.plot(np.append(extrapolation["values"], extrapolation["minValue"]), np.append(extrapolation["luminance"], extrapolation["minLuminance"]), "--", color="gray", label=f"extrapolated (gamma {extrapolation['gamma']:.2f})")
+
         if self.trimThreshold:
             (trimX, trimY) = self.trimFlatRegions(x=values,y=measurements,trimThreshold=self.trimThreshold)
             # plot vertical lines at trimThreshold values
@@ -3478,6 +3544,12 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             # compute median if both value and measurement are available
             if value is not None and measurement is not None:
                 values[iStep] = np.median(value)
+                # failed measurements are NaN; a step where all failed stays NaN
+                measurement = np.asarray(measurement, dtype=float)
+                measurement = measurement[np.isfinite(measurement)]
+                if len(measurement) == 0:
+                    measurements[iStep] = minMeasurement[iStep] = maxMeasurement[iStep] = np.nan
+                    continue
                 measurements[iStep] = np.median(measurement)
                 # compute min and max
                 minMeasurement[iStep] = np.min(measurement)
@@ -3606,15 +3678,22 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         nSteps = self.nSteps
         nRepeats = self.nRepeats
         
-        # Reshape and average
-        calValues = np.array(self.calibrationValues).reshape(nSteps, nRepeats)
-        calMeasurements = np.array(self.calibrationMeasurements).reshape(nSteps, nRepeats)
-        
-        medianValues = np.median(calValues, axis=1)
-        medianMeasurements = np.median(calMeasurements, axis=1)
+        # median of each step, dropping steps where every measurement failed
+        medianValues, medianMeasurements, _, _ = self.getMedianMeasurements()
+        valid = np.isfinite(medianMeasurements)
+        medianValues, medianMeasurements = medianValues[valid], medianMeasurements[valid]
+        if len(medianValues) < 2:
+            pglMessages.warning("Not enough luminance measurements to compute an inverse gamma table. Rerun the calibration.")
+            return None
 
         if trimThreshold:
             (medianValues, medianMeasurements) = self.trimFlatRegions(medianValues, medianMeasurements, trimThreshold)
+
+        # extend the curve down to display value 0 if the lowest values could not be measured
+        extrapolation = self.getLowLuminanceExtrapolation(medianValues, medianMeasurements)
+        if extrapolation is not None:
+            medianValues = np.concatenate([extrapolation["values"], medianValues])
+            medianMeasurements = np.concatenate([extrapolation["luminance"], medianMeasurements])
         
         # Normalize measurements to 0-1 range
         minLum = np.min(medianMeasurements)
@@ -3653,6 +3732,76 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         # For RGB, use the same correction for all channels (can be modified for per-channel)
         return (inverseGamma, inverseGamma.copy(), inverseGamma.copy())
     
+    # ================================================================
+    def getLowLuminanceExtrapolation(self, values=None, measurements=None, nPoints=16):
+        '''
+        Extrapolate the luminance curve below the lowest display value that could be
+        measured, down to display value 0. Fits luminance = black + b * value^gamma to
+        the lower half of the measured curve to get black and gamma, then joins the
+        extrapolation to the lowest measurement: black + (lowest - black) * (value/lowest value)^gamma.
+
+        Args:
+            values, measurements: median display values and luminances of the measured steps
+                (defaults to the calibration, without failed steps)
+            nPoints (int): number of extrapolated points
+
+        Returns:
+            dict with "values", "luminance", "black", "gamma", "minValue" and "minLuminance",
+            or None if the lowest display value was measured or extrapolateLowLuminance is False
+        '''
+        if not self.extrapolateLowLuminance: return None
+        if values is None or measurements is None:
+            medianValues, medianMeasurements, _, _ = self.getMedianMeasurements()
+            valid = np.isfinite(medianMeasurements)
+            values, measurements = medianValues[valid], medianMeasurements[valid]
+        if len(values) == 0: return None
+        minValue, minLuminance = float(values[0]), float(measurements[0])
+        if minValue <= 1e-6: return None
+
+        # fit the lower half of the measured curve (at least 3 points)
+        black, gamma = 0.0, 2.2
+        lower = values <= minValue + 0.5 * (values[-1] - minValue)
+        if np.sum(lower) < 3: lower = np.arange(len(values)) < 3
+        if np.sum(lower) >= 3:
+            try:
+                from scipy.optimize import curve_fit
+                def model(v, black, scale, gamma): return black + scale * np.power(v, gamma)
+                (black, scale, gamma), _ = curve_fit(model, values[lower], measurements[lower], p0=[0.0, max(measurements[-1], 1e-6), 2.2], bounds=([0.0, 0.0, 1.0], [minLuminance, np.inf, 5.0]))
+            except Exception as e:
+                pglMessages.warning(f"Could not fit the low luminance curve ({e}). Extrapolating with gamma 2.2 and black at 0.", level=1)
+                black, gamma = 0.0, 2.2
+
+        # extrapolated values from 0 up to (not including) the lowest measured value
+        extrapolatedValues = np.linspace(0, minValue, nPoints, endpoint=False)
+        extrapolatedLuminance = black + (minLuminance - black) * np.power(extrapolatedValues / minValue, gamma)
+        return {"values": extrapolatedValues, "luminance": extrapolatedLuminance, "black": float(black), "gamma": float(gamma), "minValue": minValue, "minLuminance": minLuminance}
+
+    # ================================================================
+    def warnLowLuminance(self):
+        '''
+        Warn (level 1) if the lowest display values could not be measured, explaining
+        how the inverse table handles them (extrapolation, or starting at the lowest measurement)
+        '''
+        medianValues, medianMeasurements, _, _ = self.getMedianMeasurements()
+        valid = np.isfinite(medianMeasurements)
+        if not np.any(valid): return
+        minValue, minLuminance = medianValues[valid][0], medianMeasurements[valid][0]
+        if minValue <= 1e-6: return
+        nFailed = int(np.sum(~valid))
+        failedText = f" ({nFailed} calibration step{'s' if nFailed != 1 else ''} also failed and {'were' if nFailed != 1 else 'was'} left out)" if nFailed else ""
+        message = f"The {self.deviceDescription} could not measure luminance below display value {minValue:.4f} ({minLuminance:.4g} {self.units}), probably because the light level is too low for it{failedText}. "
+        extrapolation = self.getLowLuminanceExtrapolation()
+        if extrapolation is not None:
+            message += (f"Luminance below that is extrapolated by fitting luminance = black + b * value^gamma to the lower half of the curve "
+                        f"(gamma = {extrapolation['gamma']:.2f}, black = {extrapolation['black']:.4g} {self.units}), so the inverse table covers the full range "
+                        f"down to black. Levels below {minLuminance:.4g} {self.units} follow this fit rather than measurements, and are shown dashed in the plot. "
+                        f"To use only measured levels, set extrapolateLowLuminance=False; black is then shown at {minLuminance:.4g} {self.units}.")
+        else:
+            message += (f"extrapolateLowLuminance is False, so the inverse table starts at the lowest measured level and black is shown at {minLuminance:.4g} {self.units}. "
+                        f"Set extrapolateLowLuminance=True to extrapolate down to black.")
+        pglMessages.warning(message, level=1)
+
+    # ================================================================
     def trimFlatRegions(self, x, y, trimThreshold=0.5):
         """
         Trim flat regions from the start and end of a monotonic curve.
@@ -3703,7 +3852,7 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         self.gammaTableSize = display.gammaTableSize
 
         inverseGammaTable = self.calculateInverseGamma(gamma, self.gammaTableSize)
-        if inverseGammaTable == None:
+        if inverseGammaTable is None:
             pglMessages.warning(f"Not able to compute gamma table for display {display.displayName}")
             return
         
@@ -3821,9 +3970,12 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             return
         if fig is None: fig = plt.figure(figsize=(13, 8))
         w = self.wavelength
+        # colors that could not be measured (too dim for the device) are NaN
+        measured = np.all(np.isfinite(self.radiance), axis=1)
         iRGB = [self.getColorIndex(c) for c in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
-        haveRGB = all(i is not None for i in iRGB)
+        haveRGB = all(i is not None and measured[i] for i in iRGB)
         iBlack = self.getColorIndex([0, 0, 0])
+        if iBlack is not None and not measured[iBlack]: iBlack = None
 
         # sort the test colors into panels
         groups = {"Primaries": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "Secondaries": [[0, 1, 1], [1, 0, 1], [1, 1, 0]], "White and black": [[1, 1, 1], [0, 0, 0]]}
@@ -3851,6 +4003,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
 
         def label(i):
             name = {(1, 0, 0): "R", (0, 1, 0): "G", (0, 0, 1): "B", (0, 1, 1): "C", (1, 0, 1): "M", (1, 1, 0): "Y", (1, 1, 1): "W", (0, 0, 0): "K"}.get(tuple(self.testColors[i]), np.array2string(self.testColors[i], precision=2))
+            if not measured[i]: return f"{name}: not measured (too dim)"
             return f"{name}: {self.luminance[i]:.3g} {self.units}  x={self.chromaticity[i,0]:.3f} y={self.chromaticity[i,1]:.3f}"
 
         # spectra

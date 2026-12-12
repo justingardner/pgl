@@ -97,14 +97,18 @@ class pglMessages:
             print(cls._formatMessage(msg,level,callerNameDepth,wrapText))
     
     @classmethod
-    def _formatMessage(cls, msg, level=2, callerNameDepth=3,wrapText=True):
+    def _formatMessage(cls, msg, level=2, callerNameDepth=2,wrapText=True):
+        # callerNameDepth counts back from the function that called _formatMessage
+        # (add one for the _formatMessage frame itself)
+        callerName = cls.getCallerName(callerNameDepth+1)
         if wrapText: msg = cls.wrapText(msg)
         if level == 0:
-            msg = f"({cls.getCallerName(callerNameDepth)}) ⚠️ {msg} ⚠️"
+            msg = f"({callerName}) ⚠️ {msg} ⚠️"
         elif level == 1:
-            msg = f"({cls.getCallerName(callerNameDepth)}) ❌ {msg} ❌"
+            # minor warning: framed like level 2, but with the warning symbol
+            msg = "⚠️"*80 + "\n" + f"({callerName}) {msg}\n" + "⚠️"*80
         elif level == 2:
-            msg = "❌"*80 + "\n" + f"({cls.getCallerName(callerNameDepth+1)}) {msg}\n" + "❌"*80
+            msg = "❌"*80 + "\n" + f"({callerName}) {msg}\n" + "❌"*80
         return(msg)
     
     @staticmethod
@@ -182,7 +186,7 @@ class pglMessages:
         displayId = str(uuid.uuid4())
         
         # Display with the ID
-        display(HTML(cls._formatMessage(msg,callerNameDepth=3,level=level)), display_id=displayId)
+        display(HTML(cls._formatMessage(msg,callerNameDepth=2,level=level)), display_id=displayId)
         
         # If no duration specified, we're done
         if duration is None:
