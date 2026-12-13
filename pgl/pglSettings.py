@@ -13,7 +13,7 @@ from pathlib import Path
 from IPython.display import display, HTML, clear_output
 from fileinput import filename
 from ipywidgets.widgets import widget
-from traitlets import HasTraits, Float, Int, List, Tuple, TraitError, Unicode, Dict, default, link, Bool, TraitType, Instance
+from traitlets import HasTraits, Float, Int, List, Tuple, TraitError, Unicode, Dict, default, link, Bool, TraitType, Instance, Enum
 from datetime import datetime   
 import numpy as np
 from .pglSerialize import pglSerialize
@@ -2860,6 +2860,7 @@ class pglSettings(pglTraitSettings):
     name = Unicode("default", help="Display name for these settings")
     displays = List(Instance(pglDisplaySettings), settingsListKey="name", highlightSelector=False, traitDisplayName="choose display", hideAll=True, help="Display - to edit display settings run pgl.displaySettings")
     calibrateForGamma = List(Float, default_value=[0, 1.0, 2.2], help="What gamma to target calibration for 0.0 = No calibration, 1.0=linear, 2.2 typical for images/movies")
+    colorBitDepth = Enum(["8 bit", "10 bit", "16 bit float"], default_value="8 bit", help="Bits per color of the frame buffer. 8 bit (bgra8Unorm) gives 256 levels per primary. 10 bit (bgr10a2Unorm: 10 bits each for red, green and blue plus 2 bits of alpha) gives 1024 levels per primary, if the display chain (GPU, cable and display) supports it; check with pglDisplayCalibration.validateBitDepth. 16 bit float (rgba16Float, half float per channel, steps of about 1/2048 near 1) is experimental: macOS may color manage it, and the display connection and panel still limit what is shown. See pgl.setColorBitDepth")
     dataPath = Unicode("~/data",help="Path to data directory").tag(isPath=True)
     startKey = Unicode("space", allow_none=True, contingentOn="enableStartKey", inlineContingent=True, help="Key to start experiment. Editable only when enable is checked. With startOnVolumeTrigger, the experiment starts on whichever comes first: a volume trigger or this key. With manualPreStart, this key ends the manual pre-start")
     enableStartKey = Bool(True, traitDisplayName="enable", help="Whether startKey starts the experiment. When checked, startKey starts it even with startOnVolumeTrigger set. When unchecked, startKey is ignored: without startOnVolumeTrigger the experiment starts immediately")

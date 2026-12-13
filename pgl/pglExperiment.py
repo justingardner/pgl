@@ -1309,6 +1309,10 @@ class pglExperiment(pglExperimentBase):
                 self.pgl.open(whichScreen=whichScreen, backgroundColor=backgroundColor)
 
             if not self.pgl.isOpen(): raise RuntimeError("Failed to open screen.")
+
+            # bits per color of the frame buffer
+            if not self.pgl.setColorBitDepth(self.settings.colorBitDepth):
+                raise RuntimeError(f"Could not set the frame buffer to colorBitDepth {self.settings.colorBitDepth}. Choose another colorBitDepth in pgl.settings().")
             
             # hide/show cursor
             if self.settings.hideCursor:

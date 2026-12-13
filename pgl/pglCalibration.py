@@ -1264,7 +1264,7 @@ class pglDisplayCalibration():
 
         return data
             
-    def calibrateLuminance(self, settingsName, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True):
+    def calibrateLuminance(self, settingsName, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=None):
         '''
         User faceing function which runs the luminance calibration process. It will get a luminance calibration
         and then validate that you get a linear gamma (gamma=1.0) if runValidation is set and a 2.2 gamma
@@ -1288,6 +1288,9 @@ class pglDisplayCalibration():
                 starts at the lowest measured value. Saved with the calibration; can be changed later.
             runColorValidation (bool): If True (default) and the spectrum was measured, validate
                 color conversion with the new luminance and spectral calibrations (see validateColor).
+            runBitDepthValidation (bool): If True, measure whether the display shows more than 8
+                bits per color (see validateBitDepth). None (default) does so when the settings'
+                colorBitDepth is more than 8 bit.
         '''
         if self._getLuminanceCalibrationDevice() is None:
             pglMessages.warning("No luminance calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
@@ -1347,6 +1350,12 @@ class pglDisplayCalibration():
         # validate color conversion with the calibrations just made (whichever are selected in the display settings)
         if runColorValidation and luminanceDir is not None and spectrumDir is not None:
             self.validateColor(settingsName, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
+
+        # check the frame buffer bit depth with the photometer, by default when the settings use more than 8 bits
+        colorBitDepth = e.settings.colorBitDepth
+        if runBitDepthValidation is None: runBitDepthValidation = colorBitDepth != "8 bit"
+        if runBitDepthValidation and luminanceDir is not None:
+            self.validateBitDepth(settingsName, bitDepths=("8 bit", "10 bit" if colorBitDepth == "8 bit" else colorBitDepth), luminanceCalibration=luminanceDir.name)
 
     def validateLuminance(self, e=None, nRepeats=None, nSteps=None, gamma=1.0):
         '''
@@ -1680,6 +1689,148 @@ class pglDisplayCalibration():
         return {"targetDKL": targets.tolist(), "drawnRGB": np.asarray(drawn).tolist(), "targetXYZ": targetXYZ.tolist(), "measuredXYZ": measuredXYZ.tolist(),
                 "measuredDKL": measuredDKL.tolist(), "relativeToMeasuredGray": grayXYZ is not None, "targetLab": targetLab.tolist(), "measuredLab": measuredLab.tolist(),
                 "deltaE": np.linalg.norm(measuredLab - targetLab, axis=-1).tolist()}
+
+    ################################################################
+    # Bit depth validation
+    ################################################################
+    # ================================================================
+    def validateBitDepth(self, settingsName, base=0.5, nSteps=16, nRepeats=16, bitDepths=("8 bit", "10 bit"), save=True, luminanceCalibration=None):
+        '''
+        Measure whether the display shows more than 8 bits per color. For each frame
+        buffer bit depth (the colorBitDepth setting), opens the display, sets a linear
+        gamma table and measures luminance for gray levels from base upward in steps of
+        one 10-bit level (1/1023), nRepeats times each. With 10 bits, luminance rises in
+        even steps; with 8 bits, it rises in a staircase, once every 4 steps. The 8 bit
+        run is the comparison. Many displays sold as 10 bit are 8 bit with temporal
+        dithering; the photometer averages over time, so those measure as finer than 8 bit.
+
+        Each step is a small change in luminance (about 0.4% at 0.5), so it needs repeated
+        measurements: if the steps are not larger than the measurement noise, increase
+        nRepeats. Repeats alternate up and down through the levels so slow drift averages out.
+
+        Results are added to the luminance calibration's bitDepthValidation and plotted
+        (displayBitDepthValidation shows them again).
+
+        Args:
+            settingsName (str): PGL settings that open the display
+            base (float): first gray level (0-1)
+            nSteps (int): number of 10-bit levels to step through (16 spans four 8-bit levels)
+            nRepeats (int): measurements of each level
+            bitDepths (list of str): colorBitDepth settings to test
+            save (bool): save the results in the luminance calibration (default True)
+            luminanceCalibration (str, optional): luminance calibration to save the results in,
+                by directory name; defaults to the one selected for the display
+
+        Returns:
+            list of dict: the results for each bit depth, or None if the test could not run
+        '''
+        device = self._getLuminanceCalibrationDevice()
+        if device is None:
+            pglMessages.warning("No calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
+            return None
+        # exact 10-bit levels, so each step is one level
+        values = (np.round(base * 1023) + np.arange(nSteps)) / 1023
+        if values[-1] > 1 or values[0] < 0:
+            pglMessages.warning(f"Gray levels from base {base} in {nSteps} steps of 1/1023 go outside 0-1. Lower base or nSteps.")
+            return None
+
+        results, luminanceData, luminanceDir = [], None, None
+        validationID = datetime.now().isoformat(timespec="seconds")
+        for bitDepth in bitDepths:
+            # open the display with this bit depth (only for this experiment, settings are not changed)
+            e = pglExperiment(self.pgl, settingsName)
+            if e.isInitialized is False:
+                pglMessages.warning(f"Could not initialize experiment with settings: {settingsName}")
+                return None
+            e.settings.colorBitDepth = bitDepth
+            if luminanceCalibration: e.settings.displays[0].luminanceCalibration = [luminanceCalibration]
+            e.settings.closeScreenOnEnd = True
+            try:
+                e.initScreen()
+            except Exception as error:
+                pglMessages.warning(f"Could not open {settingsName} with colorBitDepth {bitDepth}: {error}")
+                return None
+            if self.pgl.isOpen() is False:
+                pglMessages.warning(f"Display {settingsName} did not open, cannot validate the bit depth.")
+                return None
+            try:
+                # linear gamma table, so each drawn step goes to the display unchanged
+                self.pgl.setGammaTableLinear(e.state.display.currentDisplayNum)
+                luminance = self._measureBitDepthSteps(values, nRepeats, bitDepth)
+                if luminanceData is None:
+                    luminanceData = e.getDisplayCalibrations().luminance
+                    luminanceDir = e._getDisplayCalibrationDir("luminance")
+            finally:
+                # also restores the original gamma table
+                e.endScreen()
+            if luminance is None: return None
+            result = self._analyzeBitDepthSteps(values, luminance)
+            result.update({"validationID": validationID, "bitDepth": bitDepth, "settingsName": settingsName, "device": device.description, "units": device.units()})
+            results.append(result)
+
+        # results go with the luminance calibration
+        if luminanceData is not None:
+            luminanceData.bitDepthValidation = list(luminanceData.bitDepthValidation) + results
+            if save and luminanceDir is not None: luminanceData.save(filepath=luminanceDir)
+        elif save:
+            pglMessages.warning("No luminance calibration is selected for the display, so the bit depth results were not saved.", level=1)
+        pglDisplayLuminanceCalibrationData.plotBitDepthValidation(results)
+        return results
+
+    # ================================================================
+    def _measureBitDepthSteps(self, values, nRepeats, bitDepth):
+        '''
+        Measure luminance for each gray level on an open display, nRepeats times, alternating
+        up and down. Returns an nRepeats x nValues array (NaN where a measurement failed), or None.
+        '''
+        device = self.luminanceCalibrationDevice
+        luminance = np.full((nRepeats, len(values)), np.nan)
+        pglMessages.printHeader(f"Measuring {len(values)} gray levels {nRepeats} times ({bitDepth})")
+        with tqdm(total=nRepeats * len(values), desc=f"Measuring {bitDepth}", unit="measurements") as progress:
+            for iRepeat in range(nRepeats):
+                order = range(len(values)) if iRepeat % 2 == 0 else reversed(range(len(values)))
+                for iValue in order:
+                    for iFlush in range(2):
+                        self.pgl.clearScreen([values[iValue]] * 3)
+                        self.pgl.flush()
+                    for iTry in range(self.nMeasurementTries):
+                        measured = device.measure()
+                        if measured is not None: break
+                    if measured is not None: luminance[iRepeat, iValue] = measured
+                    progress.update(1)
+        if np.all(np.isnan(luminance)):
+            pglMessages.warning("No measurements succeeded. Check that the device is pointed at the display and working.")
+            return None
+        return luminance
+
+    # ================================================================
+    @staticmethod
+    def _analyzeBitDepthSteps(values, luminance):
+        '''
+        Fit a straight line and an 8-bit staircase to the median luminance of each gray level
+        and compare the size of one 10-bit step with the measurement noise. Returns a dict of
+        lists and numbers (JSON serializable).
+        '''
+        median = np.nanmedian(luminance, axis=0)
+        nValid = np.sum(np.isfinite(luminance), axis=0)
+        se = np.nanstd(luminance, axis=0, ddof=1) / np.sqrt(np.maximum(nValid, 1))
+        # straight line: every 10-bit level shown
+        line = np.polyfit(values, median, 1)
+        rmsLine = float(np.sqrt(np.mean((median - np.polyval(line, values))**2)))
+        # staircase: levels rounded to 8 bits
+        values8 = np.round(values * 255) / 255
+        if len(np.unique(values8)) > 1:
+            staircase = np.polyfit(values8, median, 1)
+            rmsStaircase = float(np.sqrt(np.mean((median - np.polyval(staircase, values8))**2)))
+        else:
+            staircase, rmsStaircase = [0.0, float(np.mean(median))], float("nan")
+        step = float(line[0] / 1023)
+        stepToNoise = float(step / np.nanmedian(se))
+        if stepToNoise < 1: behavesLike = "too noisy to tell"
+        elif rmsLine < rmsStaircase: behavesLike = "finer than 8 bit"
+        else: behavesLike = "8 bit"
+        return {"values": values.tolist(), "luminance": luminance.tolist(), "median": median.tolist(), "se": se.tolist(), "line": np.asarray(line).tolist(),
+                "staircase": np.asarray(staircase).tolist(), "rmsLine": rmsLine, "rmsStaircase": rmsStaircase, "step": step, "stepToNoise": stepToNoise, "behavesLike": behavesLike}
 
     # ================================================================
     def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None, extrapolateLowLuminance=True):
@@ -3273,6 +3424,7 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
     units = Unicode("cd/m2", help="Units that were used for measurement")
     deviceDescription = Unicode("Unknown", help="Desciption of measurement device")
     trimThreshold = Float(allow_none=True, default_value=None, help="Threshold to trim flat portions of curves when computing inverse, value of 1 means trim at either end of curve if the values are not increasing by more than 1/nSteps. Defaults to None, try values of less than one and see them with display")
+    bitDepthValidation = List(help="Results of pglDisplayCalibration.validateBitDepth, one entry per frame buffer bit depth tested: luminance measured in steps of one 10-bit level")
     extrapolateLowLuminance = Bool(True, help="If the device could not measure the lowest display values, extrapolate the luminance curve down to display value 0 (fitting luminance = black + b * value^gamma to the lowest measurements) so the inverse table covers the full range. If False, the inverse table starts at the lowest measured value, so black is shown at that luminance")
     def getDisplayName(self):
         '''
@@ -3526,6 +3678,74 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
 
         plt.show()        
+
+    # ================================================================
+    def displayBitDepthValidation(self, validationID=None, fig=None):
+        '''
+        Plot the results of pglDisplayCalibration.validateBitDepth saved with this calibration.
+
+        Args:
+            validationID (str, optional): which validation to show; defaults to the latest
+            fig (matplotlib.figure, optional): figure to plot into
+        '''
+        if not self.bitDepthValidation:
+            pglMessages.warning("No bit depth validation to display. Run pglDisplayCalibration.validateBitDepth first.")
+            return
+        if validationID is None: validationID = self.bitDepthValidation[-1].get("validationID")
+        results = [r for r in self.bitDepthValidation if r.get("validationID") == validationID]
+        self.plotBitDepthValidation(results, fig=fig, title=f"Bit depth: {self.getDisplayName()}")
+
+    # ================================================================
+    @staticmethod
+    def plotBitDepthValidation(results, fig=None, title="Bit depth"):
+        '''
+        Print and plot bit depth results (from pglDisplayCalibration.validateBitDepth): one
+        panel per frame buffer bit depth, with luminance against gray level in 10-bit steps,
+        each measurement (gray), the median and its standard error, a straight line (every
+        10-bit level shown) and an 8-bit staircase (levels rounded to 8 bits).
+
+        Args:
+            results (list of dict): results from validateBitDepth
+            fig (matplotlib.figure, optional): figure to plot into
+            title (str): figure title
+        '''
+        if not results: return
+        # table
+        pglMessages.printHeader(f"{title} ({results[0].get('validationID', '')})")
+        for r in results:
+            pglMessages.print(f"{r['bitDepth']}: {r['behavesLike']}. One 10-bit step is {r['step']:.4g} {r.get('units', '')} ({r['stepToNoise']:.1f}x the measurement noise); rms from a straight line {r['rmsLine']:.4g}, from an 8-bit staircase {r['rmsStaircase']:.4g}")
+
+        # categorical colors in fixed order, gray ink for single measurements and fits
+        seriesColors = ["#257de0", "#f47230", "#00b894", "#f2a600"]
+        ink, faint, grid = "#444444", "#888888", "#e6e6e6"
+        if fig is None: fig = plt.figure(figsize=(6 * len(results), 4.8))
+        axes = np.atleast_1d(fig.subplots(1, len(results), sharey=True))
+        for iResult, (ax, r) in enumerate(zip(axes, results)):
+            color = seriesColors[iResult % len(seriesColors)]
+            values, luminance = np.array(r["values"]), np.array(r["luminance"], dtype=float)
+            level = np.round(values * 1023).astype(int)
+            ax.grid(color=grid, linewidth=0.6)
+            ax.set_axisbelow(True)
+            for side in ("top", "right"): ax.spines[side].set_visible(False)
+            # each measurement, then median and standard error, then the two fits
+            for row in luminance: ax.scatter(level, row, s=8, color=faint, alpha=0.5, linewidths=0)
+            ax.errorbar(level, r["median"], yerr=r["se"], fmt="o", color=color, markersize=6, capsize=0, linewidth=1.2, zorder=3)
+            ax.plot(level, np.polyval(r["line"], values), color=color, linewidth=1.5)
+            ax.step(level, np.polyval(r["staircase"], np.round(values * 255) / 255), where="mid", color=ink, linewidth=1, linestyle="--")
+            ax.set_title(f"{r['bitDepth']} frame buffer: {r['behavesLike']}\none step = {r['stepToNoise']:.1f}x noise", fontsize=10)
+            ax.set_xlabel("Gray level (10-bit level, out of 1023)")
+        axes[0].set_ylabel(f"Luminance ({results[0].get('units', '')})")
+
+        # one legend for the figure
+        from matplotlib.lines import Line2D
+        handles = [Line2D([], [], marker="o", linestyle="none", color=faint, markersize=4, label="measurement"),
+                   Line2D([], [], marker="o", color=ink, linestyle="none", markersize=6, label="median and standard error"),
+                   Line2D([], [], color=ink, linewidth=1.5, label="straight line (every 10-bit level)"),
+                   Line2D([], [], color=ink, linewidth=1, linestyle="--", label="8-bit staircase")]
+        fig.suptitle(title, y=0.995)
+        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.95), ncol=len(handles), frameon=False, fontsize=9)
+        fig.tight_layout(rect=(0, 0, 1, 0.88))
+        plt.show()
 
     # ================================================================
     def hasChromaticity(self):

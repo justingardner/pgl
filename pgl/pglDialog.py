@@ -16,9 +16,10 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox,
     QSlider, QPushButton, QWidget, QScrollArea, QDialogButtonBox, QAbstractSpinBox,
     QStylePainter, QStyleOptionComboBox, QStyle, QMessageBox, QSizePolicy, QListView,
-    QGraphicsDropShadowEffect
+    QGraphicsDropShadowEffect, QToolTip
 )
-from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal
+from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal, QObject, QEvent
+import html
 from PySide6.QtGui import QColor, QStandardItemModel
 from PySide6.QtCore import QPoint, QPropertyAnimation, QEasingCurve
 
@@ -205,6 +206,34 @@ class _pglTraitFlowLayout(QLayout):
 
 
 #####################################################################
+# Show plain-text help tooltips as wrapped boxes
+#####################################################################
+class _pglToolTipFilter(QObject):
+    """
+    Qt shows a plain-text tooltip on one line, however long it is, but word wraps
+    a rich-text one. This application event filter converts the plain-text tooltips
+    of widgets in one window to rich text when they are shown, so trait help appears
+    as a wrapped box. Line breaks in the help text are kept. The tooltip font and
+    colors come from the QToolTip rule in the window's stylesheet.
+    """
+    # ================================================================
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+
+    # ================================================================
+    def eventFilter(self, watched, event):
+        if event.type() != QEvent.ToolTip or not isinstance(watched, QWidget): return False
+        if watched.window() is not self.window: return False
+        text = watched.toolTip()
+        if not text or text.lstrip().startswith("<"): return False
+        # paragraphs separated by blank lines, single line breaks kept
+        paragraphs = [html.escape(paragraph).replace("\n", "<br>") for paragraph in text.split("\n\n")]
+        QToolTip.showText(event.globalPos(), "".join(f"<p>{paragraph}</p>" for paragraph in paragraphs), watched)
+        return True
+
+
+#####################################################################
 # Preserve per-trait visibility after several controls share a form row
 #####################################################################
 class _pglCompactTraitGroup:
@@ -307,6 +336,8 @@ class _pglTraitsDialog(QDialog):
 
             self.setWindowTitle(title)
             self.setStyleSheet(self._darkStyle())
+            # wrap long help tooltips; the filter goes away with the dialog
+            QApplication.instance().installEventFilter(_pglToolTipFilter(self))
             self._selectedSettings = {}
 
             self._buildUI()
@@ -2501,6 +2532,14 @@ class _pglTraitsDialog(QDialog):
         return """
         QDialog {
             background-color: #1e1f22;
+        }
+
+        QToolTip {
+            background-color: #f5f5f7;
+            color: #1d1d1f;
+            border: 1px solid #b8bcc4;
+            padding: 6px;
+            font-size: 15px;
         }
 
         #buttonBar {

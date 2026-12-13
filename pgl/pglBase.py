@@ -233,6 +233,9 @@ class pglBase:
             return False
         self.frameRate = frameRate
 
+        # mglMetal starts with an 8 bit frame buffer
+        self.colorBitDepth = "8 bit"
+
         # clear screen
         if backgroundColor is None:
             backgroundColor = [0.4, 0.2, 0.5]
@@ -428,6 +431,83 @@ class pglBase:
             # restore interrupts
             self.restoreInterrupts()
 
+
+    ################################################################
+    # Frame buffer bit depth
+    ################################################################
+    # bits per color: (format index for mglSetViewColorPixelFormat, format name reported by info())
+    colorBitDepths = {"8 bit": (0, "bgra8Unorm"), "10 bit": (4, "bgr10a2Unorm"), "16 bit float": (2, "rgba16Float")}
+    # bits per color of the open screen's frame buffer, kept by open() and setColorBitDepth()
+    colorBitDepth = "8 bit"
+
+    # ================================================================
+    def setColorBitDepth(self, colorBitDepth="8 bit"):
+        """
+        Set the bits per color of the frame buffer that pgl draws into:
+
+            "8 bit" (default): bgra8Unorm, 8 bits each for red, green, blue and alpha
+                (256 levels per primary, 0-255).
+            "10 bit": bgr10a2Unorm, 10 bits each for red, green and blue plus 2 bits of
+                alpha in the same 32-bit pixel (1024 levels per primary, 0-1023). Colors
+                are blended in floating point in the shader using the drawn alpha, so the
+                2-bit frame buffer alpha does not limit transparency or masks.
+            "16 bit float" (experimental): rgba16Float, a half float per channel. Its 10-bit
+                mantissa gives steps of about 1/2048 between 0.5 and 1 and finer steps for
+                darker values. macOS may treat a float frame buffer as extended range and
+                color manage it, and the display connection and panel still limit what is
+                shown (usually 8 or 10 bits). The grating quantization check skips it.
+
+        Drawn colors, images and textures are floating point, so they use whatever the
+        frame buffer can hold. Whether the display shows the extra levels depends on the
+        GPU, cable and display; measure it with pglDisplayCalibration.validateBitDepth.
+        Experiments set this from the colorBitDepth setting when they open the screen.
+
+        Args:
+            colorBitDepth (str): "8 bit", "10 bit" or "16 bit float"
+
+        Returns:
+            bool: True if the frame buffer now has that bit depth
+        """
+        if colorBitDepth not in self.colorBitDepths:
+            pglMessages.warning(f"Unknown colorBitDepth '{colorBitDepth}'. Use one of {list(self.colorBitDepths)}.")
+            return False
+        if self.s is None or self.isOpen() is False:
+            pglMessages.warning("No screen is open. Open one before setting the color bit depth.")
+            return False
+        formatIndex, formatName = self.colorBitDepths[colorBitDepth]
+        try:
+            # pause interrupts so we don't get interrupted by Ctrl-C
+            self.pauseInterrupts()
+            self.s.writeCommand("mglSetViewColorPixelFormat")
+            self.s.write(np.uint32(formatIndex))
+            self.commandResults = self.s.readCommandResults()
+        finally:
+            self.restoreInterrupts()
+
+        # check that the frame buffer changed
+        currentBitDepth = self.getColorBitDepth()
+        if currentBitDepth is None:
+            pglMessages.warning(f"Could not check that the frame buffer is {colorBitDepth}: mglMetal did not report its format.", level=1)
+        elif currentBitDepth != colorBitDepth:
+            pglMessages.warning(f"Could not set the frame buffer to {colorBitDepth} ({formatName}); it is {currentBitDepth}.")
+            return False
+        self.colorBitDepth = colorBitDepth
+        return True
+
+    # ================================================================
+    def getColorBitDepth(self):
+        """
+        Get the bits per color of the frame buffer pgl draws into (see setColorBitDepth).
+
+        Returns:
+            str: "8 bit", "10 bit" or "16 bit float", the frame buffer format name if it is
+                another one, or None if no screen is open
+        """
+        formatName = self.info().get("view.colorPixelFormatString")
+        if formatName is None: return None
+        for colorBitDepth, (formatIndex, name) in self.colorBitDepths.items():
+            if name == formatName: return colorBitDepth
+        return formatName
 
     ################################################################
     # setWindowFrameInDisplay

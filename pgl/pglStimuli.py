@@ -792,6 +792,15 @@ class pglStimulusGrating(_pglStimulus):
         The aperture fades to the grating's mean color, so draw it on that color for no
         visible edge: pgl.clearScreen(grating.background)
 
+    Bit depth:
+        The frame buffer holds 256 levels per color (colorBitDepth "8 bit") or 1024 ("10 bit"),
+        so a low contrast grating spans only a few levels. When it is made, the grating rounds
+        its colors to those levels and keeps in grating.quantization how many levels it spans,
+        how much rounding changes its contrast and, for isoluminant gratings, how much
+        luminance contrast rounding adds. It warns (once for similar gratings) if there are
+        fewer than 16 levels, contrast changes by more than 10%, or more than 0.5% luminance
+        contrast is added; warnQuantization=False turns this off.
+
     Drifting:
         With temporalFrequency set, one cycle of frames is made ahead of time, and each
         display() shows the frame for the current time (from the frame's target
@@ -821,6 +830,8 @@ class pglStimulusGrating(_pglStimulus):
         edgeWidth (float): width in degrees of the soft (raised cosine) edge of the circular aperture
         temporalFrequency (float): drift in Hz (0 for a static grating)
         direction (int): 1 or -1 to drift either way, 0 for a contrast reversing grating
+        warnQuantization (bool): warn when rounding to the frame buffer's levels changes the
+            grating (see Bit depth above); default True
 
     e.g., isoluminant red-green grating in a circular aperture:
         calibrations = e.getDisplayCalibrations()
@@ -832,7 +843,7 @@ class pglStimulusGrating(_pglStimulus):
     colorShortcuts = {"luminance": ("rgb", [1, 1, 1], [0, 0, 0]), "redGreen": ("dkl", [0, 0.12, 0], [0, -0.12, 0]), "blueYellow": ("dkl", [0, 0, 0.7], [0, 0, -0.7])}
 
     # ================================================================
-    def __init__(self, pgl, width=8, height=8, spatialFrequency=1.0, orientation=0.0, phase=0.0, contrast=1.0, color="luminance", colorSpace="rgb", calibrations=None, aperture="gaussian", std=None, edgeWidth=0.5, temporalFrequency=0.0, direction=1):
+    def __init__(self, pgl, width=8, height=8, spatialFrequency=1.0, orientation=0.0, phase=0.0, contrast=1.0, color="luminance", colorSpace="rgb", calibrations=None, aperture="gaussian", std=None, edgeWidth=0.5, temporalFrequency=0.0, direction=1, warnQuantization=True):
         super().__init__(pgl)
         self.width = pgl.screenWidth.deg if width is None else width
         self.height = pgl.screenHeight.deg if height is None else height
@@ -840,6 +851,9 @@ class pglStimulusGrating(_pglStimulus):
         self.color, self.colorSpace, self.calibrations = color, colorSpace.lower(), calibrations
         self.aperture, self.std, self.edgeWidth = aperture.lower(), std, edgeWidth
         self.temporalFrequency, self.direction = temporalFrequency, direction
+        self.warnQuantization = warnQuantization
+        # what rounding to the frame buffer's levels does to the grating (see _checkQuantization)
+        self.quantization = None
         # drawn rgb of the grating's mean color, to draw it on
         self.background = None
         # one image for a static grating; for a drifting one, a one-row image per frame of a cycle and an aperture mask
@@ -874,6 +888,7 @@ class pglStimulusGrating(_pglStimulus):
         weight = self._getAperture(U, V)
         if weight is None: return
         position = 2 * np.pi * spatialFrequency * u + np.deg2rad(phase)
+        self._checkQuantization(mean, halfDifference, position)
 
         # static: one image with the aperture built in, exact at any gamma
         if temporalFrequency == 0:
@@ -898,6 +913,54 @@ class pglStimulusGrating(_pglStimulus):
         # the display blends the mask in drawn values, which are proportional to light only at gamma 1.0
         if self.calibrations is not None and self.calibrations.gamma != 1.0 and np.any((weight > 0.001) & (weight < 0.999)):
             pglMessages.warning(f"The soft edge of this drifting grating's {self.aperture} aperture is blended into the background by the display in drawn rgb values, which are proportional to light only with calibrateForGamma 1.0 (it is {self.calibrations.gamma}). The stripes are exact, but the falloff to the background will be slightly off in color and luminance. To fix, use calibrateForGamma 1.0, or a hard edge (aperture='circular' with edgeWidth=0, or 'rectangular').", level=1)
+
+    # ================================================================
+    # warned once per bit depth, color and contrast range (factor of 2) in a session
+    _quantizationWarnings = set()
+
+    # ================================================================
+    def _checkQuantization(self, mean, halfDifference, position):
+        '''
+        Round one row across the grating (at full aperture weight) to the frame buffer's levels
+        and check what that does: how many levels the modulation spans, how much its contrast
+        changes and, for an isoluminant grating, how much luminance contrast rounding adds.
+        Keeps the result in self.quantization and warns if rounding changes the grating.
+        '''
+        bitDepth = getattr(self.pgl, "colorBitDepth", None)
+        nLevels = {"8 bit": 255, "10 bit": 1023}.get(bitDepth)
+        if nLevels is None or self.contrast == 0: return
+        drawn = self._linear2drawn(mean + (self.contrast * np.sin(position))[:, None] * halfDifference)
+        shown = np.round(drawn * nLevels) / nLevels
+        result = {"bitDepth": bitDepth, "levels": int(max(len(np.unique(shown[:, channel])) for channel in range(3)))}
+
+        if self.calibrations is not None and self.calibrations.spectrum is not None:
+            # contrast along the grating's direction in DKL space, relative to its mean color
+            intended = self.calibrations.rgb2dkl(drawn, background=self.background)
+            displayed = self.calibrations.rgb2dkl(shown, background=self.background)
+            peak = intended[np.argmax(np.linalg.norm(intended, axis=1))]
+            direction = peak / np.linalg.norm(peak)
+            amplitude = lambda dkl: (np.max(dkl @ direction) - np.min(dkl @ direction)) / 2
+            result["contrastError"] = float(abs(amplitude(displayed) / amplitude(intended) - 1))
+            # an isoluminant grating should have no luminance contrast
+            if np.max(np.abs(intended[:, 0])) < 1e-3: result["addedLuminance"] = float(np.max(np.abs(displayed[:, 0])))
+        else:
+            # without calibrations, contrast in drawn values of the channel that changes most
+            channel = int(np.argmax(np.ptp(drawn, axis=0)))
+            result["contrastError"] = float(abs(np.ptp(shown[:, channel]) / np.ptp(drawn[:, channel]) - 1))
+        self.quantization = result
+
+        # warn once for similar gratings
+        problems = []
+        if result["levels"] < 16: problems.append(f"spans only {result['levels']} levels per color")
+        if result["contrastError"] > 0.1: problems.append(f"rounding changes its contrast by {result['contrastError'] * 100:.0f}%")
+        if result.get("addedLuminance", 0) > 0.005: problems.append(f"rounding adds {result['addedLuminance'] * 100:.1f}% luminance contrast")
+        if not problems or not self.warnQuantization: return
+        key = (bitDepth, str(self.color), self.colorSpace, int(np.floor(np.log2(self.contrast))))
+        if key in pglStimulusGrating._quantizationWarnings: return
+        pglStimulusGrating._quantizationWarnings.add(key)
+        if bitDepth == "8 bit": fix = 'For more levels, set colorBitDepth to "10 bit" in pgl.settings() (check that the display shows them with pglDisplayCalibration.validateBitDepth).'
+        else: fix = "This is near the limit of what the display can show."
+        pglMessages.warning(f"With a {bitDepth} frame buffer, this grating (contrast {self.contrast}) {', and '.join(problems)}. {fix} Similar gratings will not warn again; warnQuantization=False turns this off.", level=1)
 
     # ================================================================
     def _createImage(self, imageData):
@@ -1027,6 +1090,7 @@ class pglStimulusGrating(_pglStimulus):
         '''
         pglMessages.print(self.__repr__())
         if self.background is not None: pglMessages.print(f"Background (mean color) rgb: {np.round(self.background, 4)}")
+        if self.quantization is not None: pglMessages.print(f"Rounded to the {self.quantization['bitDepth']} frame buffer: {self.quantization}")
 
 ################################################################
 # Checkerboard stimulus class
