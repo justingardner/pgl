@@ -1264,7 +1264,7 @@ class pglDisplayCalibration():
 
         return data
             
-    def calibrateLuminance(self, settingsName, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True):
+    def calibrateLuminance(self, settingsName, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True):
         '''
         User faceing function which runs the luminance calibration process. It will get a luminance calibration
         and then validate that you get a linear gamma (gamma=1.0) if runValidation is set and a 2.2 gamma
@@ -1286,6 +1286,8 @@ class pglDisplayCalibration():
             extrapolateLowLuminance (bool): If the device cannot measure the lowest display values,
                 extrapolate the luminance curve down to black (default). If False, the inverse table
                 starts at the lowest measured value. Saved with the calibration; can be changed later.
+            runColorValidation (bool): If True (default) and the spectrum was measured, validate
+                color conversion with the new luminance and spectral calibrations (see validateColor).
         '''
         if self._getLuminanceCalibrationDevice() is None:
             pglMessages.warning("No luminance calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
@@ -1327,19 +1329,24 @@ class pglDisplayCalibration():
             self.luminanceGammaValidationData.display(gamma=2.2)
 
         # and save
-        self.saveLuminanceCalibration()
+        luminanceDir = self.saveLuminanceCalibration()
 
         # measure spectra of primaries if the device can
         self.spectralCalibrationData = None
+        spectrumDir = None
         if runSpectrum is None: runSpectrum = self.luminanceCalibrationDevice.supportsSpectrum
         if runSpectrum:
             self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName)
             if self.spectralCalibrationData is not None:
-                self.spectralCalibrationData.save()
+                spectrumDir = self.spectralCalibrationData.save()
                 self.spectralCalibrationData.display()
         
         # close screen
         e.endScreen()
+
+        # validate color conversion with the calibrations just made (whichever are selected in the display settings)
+        if runColorValidation and luminanceDir is not None and spectrumDir is not None:
+            self.validateColor(settingsName, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
 
     def validateLuminance(self, e=None, nRepeats=None, nSteps=None, gamma=1.0):
         '''
@@ -1411,7 +1418,7 @@ class pglDisplayCalibration():
     defaultSpectrumTestColors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1, 1, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]]
 
     # ================================================================
-    def calibrateSpectrum(self, settingsName, testColors=None):
+    def calibrateSpectrum(self, settingsName, testColors=None, runColorValidation=True):
         '''
         Measure the spectral radiance, luminance and CIE x,y of the display for a set
         of test colors (by default the R, G, B primaries, black, white and the
@@ -1421,6 +1428,8 @@ class pglDisplayCalibration():
         Args:
             settingsName (str): Name of the screen settings to calibrate.
             testColors: list of [r, g, b] colors in 0-1 to measure. None uses defaultSpectrumTestColors.
+            runColorValidation (bool): If True (default), validate color conversion with the new
+                spectral calibration and the luminance calibration selected for the display (see validateColor).
 
         Returns:
             pglDisplaySpectralCalibrationData, or None if the calibration could not run.
@@ -1448,9 +1457,11 @@ class pglDisplayCalibration():
         self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName, testColors)
         e.endScreen()
         if self.spectralCalibrationData is None: return None
-        self.spectralCalibrationData.save()
+        spectrumDir = self.spectralCalibrationData.save()
         self.spectralCalibrationData.display()
-        return self.spectralCalibrationData
+        spectrum = self.spectralCalibrationData
+        if runColorValidation and spectrumDir is not None: self.validateColor(settingsName, spectrumCalibration=spectrumDir.name)
+        return spectrum
 
     # ================================================================
     def _calibrateSpectrum(self, e, settingsName, testColors=None):
@@ -1556,7 +1567,7 @@ class pglDisplayCalibration():
         return np.array(targets, dtype=float), labels
 
     # ================================================================
-    def validateColor(self, settingsName, gammas=(1.0, 2.2), targets=None, save=True):
+    def validateColor(self, settingsName, gammas=(1.0, 2.2), targets=None, save=True, luminanceCalibration=None, spectrumCalibration=None):
         '''
         Validate color conversion: show colors computed from the display's calibrations
         and measure them. For each gamma setting, opens the display through
@@ -1577,6 +1588,9 @@ class pglDisplayCalibration():
                 relative to the mid gray). Defaults to getColorValidationTargets().
                 Include [0, 0, 0] (gray) so measured contrasts are relative to the measured gray.
             save (bool): save the results in the spectral calibration (default True)
+            luminanceCalibration, spectrumCalibration (str, optional): which calibrations to
+                validate, by directory name (e.g. "20261212_143002"); default to the ones
+                selected for the display in pgl.displaySettings()
 
         Returns:
             pglDisplaySpectralCalibrationData with the results, or None if the validation could not run
@@ -1601,6 +1615,9 @@ class pglDisplayCalibration():
                 pglMessages.warning(f"Could not initialize experiment with settings: {settingsName}")
                 return None
             e.settings.calibrateForGamma = [gamma] + [g for g in e.settings.calibrateForGamma if g != gamma]
+            # calibrations to validate, if not the ones selected for the display
+            if luminanceCalibration: e.settings.displays[0].luminanceCalibration = [luminanceCalibration]
+            if spectrumCalibration: e.settings.displays[0].spectrumCalibration = [spectrumCalibration]
             e.settings.closeScreenOnEnd = True
             e.initScreen()
             if self.pgl.isOpen() is False:
@@ -1609,7 +1626,8 @@ class pglDisplayCalibration():
             try:
                 calibrations = e.getDisplayCalibrations()
                 if calibrations.luminance is None or calibrations.spectrum is None:
-                    pglMessages.warning(f"Color validation needs a luminance and a spectral calibration for display {calibrations.displayName}. Select both in pgl.displaySettings() and rerun.")
+                    if luminanceCalibration or spectrumCalibration: pglMessages.warning(f"Could not load the calibrations to validate (luminance {luminanceCalibration or 'selected'}, spectrum {spectrumCalibration or 'selected'}) for display {calibrations.displayName}. Check that they exist in pgl.displaySettings().")
+                    else: pglMessages.warning(f"Color validation needs a luminance and a spectral calibration for display {calibrations.displayName}. Select both in pgl.displaySettings() and rerun.")
                     return None
                 result = self._measureColorTargets(calibrations, targets)
             finally:
@@ -4038,13 +4056,17 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         Args:
             filename: If none defaults to calibration.json
             filepath: If none makes a new directory in the display's spectrum calibration directory
+
+        Returns:
+            the directory saved in, or None
         '''
         if filepath is None:
             filepath = pglSettingsManager.getDisplaySpectrumCalibrationDir(displaySettings=self.settings.displays[0], newCalibration=True)
-            if filepath is None: return
+            if filepath is None: return None
         if filename is None: filename = "calibration"
         pglMessages.print(filepath / filename)
         super().save(filepath / filename)
+        return filepath
 
     # ================================================================
     @classmethod
