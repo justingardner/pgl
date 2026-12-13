@@ -383,7 +383,7 @@ class pglTestTask(pglTask):
             elif self.e.settings.calibrateForGamma[0] == 0:
                 self.pgl.text(f"Using default gamma table", line=-1, xAlign=1, x=self.pgl.screenWidth.deg/2)
             else:
-                self.pgl.text(f"gamma: {self.e.settings.calibrateForGamma[0]} using calibration: {self.e.state.display.luminanceCalibration[0]}", line=-1, xAlign=1, x=self.pgl.screenWidth.deg/2)
+                self.pgl.text(f"gamma: {self.e.settings.calibrateForGamma[0]} using calibration: {self.e.state.calibrations.get('luminance', self.e.state.display.luminanceCalibration[0])}", line=-1, xAlign=1, x=self.pgl.screenWidth.deg/2)
             
             # display events
             if self.eventDescription != "":

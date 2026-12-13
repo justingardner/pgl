@@ -1531,6 +1531,138 @@ class pglDisplayCalibration():
         data.chromaticity = np.array(chromaticity)
         return data
 
+    ################################################################
+    # Color validation
+    ################################################################
+    # ================================================================
+    @staticmethod
+    def getColorValidationTargets():
+        '''
+        Default colors for validateColor, as DKL coordinates (luminance, L-M, S cone contrast
+        relative to the display's mid gray) with labels: the mid gray, luminance contrast
+        +-0.5, and the endpoints of the pglStimulusGrating redGreen and blueYellow
+        gratings at contrast 0.5 and 1.
+
+        Returns:
+            (np.ndarray n x 3, list of str)
+        '''
+        from .pglStimuli import pglStimulusGrating
+        targets, labels = [[0, 0, 0], [0.5, 0, 0], [-0.5, 0, 0]], ["gray", "lighter", "darker"]
+        for shortcut, names in (("redGreen", ("red", "green")), ("blueYellow", ("violet", "yellow"))):
+            colorSpace, first, second = pglStimulusGrating.colorShortcuts[shortcut]
+            for contrast in (0.5, 1.0):
+                targets += [list(contrast * np.array(first)), list(contrast * np.array(second))]
+                labels += [f"{names[0]} {contrast:g}", f"{names[1]} {contrast:g}"]
+        return np.array(targets, dtype=float), labels
+
+    # ================================================================
+    def validateColor(self, settingsName, gammas=(1.0, 2.2), targets=None, save=True):
+        '''
+        Validate color conversion: show colors computed from the display's calibrations
+        and measure them. For each gamma setting, opens the display through
+        pglExperiment (as an experiment would), converts each target color to drawn rgb
+        with e.getDisplayCalibrations(), shows it full screen and measures its
+        luminance and CIE x,y. Results (target and measured XYZ, DKL and Lab, and the
+        errors) are added to the spectral calibration's colorValidation and plotted
+        with its displayColorValidation(). Matching results across gamma settings show
+        that the conversion accounts for the gamma table.
+
+        Needs a device that measures x,y (e.g. the PR650), and a luminance and a
+        spectral calibration selected for the display in pgl.displaySettings().
+
+        Args:
+            settingsName (str): PGL settings that open the display
+            gammas (list of float): calibrateForGamma settings to test
+            targets (array, optional): colors to measure as DKL coordinates (n x 3,
+                relative to the mid gray). Defaults to getColorValidationTargets().
+                Include [0, 0, 0] (gray) so measured contrasts are relative to the measured gray.
+            save (bool): save the results in the spectral calibration (default True)
+
+        Returns:
+            pglDisplaySpectralCalibrationData with the results, or None if the validation could not run
+        '''
+        device = self._getLuminanceCalibrationDevice()
+        if device is None:
+            pglMessages.warning("No calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
+            return None
+        if targets is None: targets, labels = self.getColorValidationTargets()
+        else:
+            targets = np.atleast_2d(np.asarray(targets, dtype=float))
+            labels = [f"DKL {np.round(t, 3).tolist()}" for t in targets]
+        if targets.shape[1] != 3:
+            pglMessages.warning("Color validation targets must be DKL coordinates, 3 values per color.")
+            return None
+
+        spectrum, spectrumDir, validationID = None, None, datetime.now().isoformat(timespec="seconds")
+        for gamma in gammas:
+            # open the display with this gamma setting (only for this experiment, settings are not changed)
+            e = pglExperiment(self.pgl, settingsName)
+            if e.isInitialized is False:
+                pglMessages.warning(f"Could not initialize experiment with settings: {settingsName}")
+                return None
+            e.settings.calibrateForGamma = [gamma] + [g for g in e.settings.calibrateForGamma if g != gamma]
+            e.settings.closeScreenOnEnd = True
+            e.initScreen()
+            if self.pgl.isOpen() is False:
+                pglMessages.warning(f"Display {settingsName} did not open, cannot validate.")
+                return None
+            try:
+                calibrations = e.getDisplayCalibrations()
+                if calibrations.luminance is None or calibrations.spectrum is None:
+                    pglMessages.warning(f"Color validation needs a luminance and a spectral calibration for display {calibrations.displayName}. Select both in pgl.displaySettings() and rerun.")
+                    return None
+                result = self._measureColorTargets(calibrations, targets)
+            finally:
+                e.endScreen()
+            if result is None: return None
+            result.update({"validationID": validationID, "gamma": float(gamma), "labels": labels, "settingsName": settingsName, "device": device.description, "units": device.units(), "calibrations": dict(e.state.calibrations)})
+            # results go with the spectral calibration that was used
+            if spectrum is None: spectrum, spectrumDir = calibrations.spectrum, e._getDisplayCalibrationDir("spectrum")
+            spectrum.colorValidation = list(spectrum.colorValidation) + [result]
+
+        if save and spectrumDir is not None: spectrum.save(filepath=spectrumDir)
+        self.spectralCalibrationData = spectrum
+        spectrum.displayColorValidation()
+        return spectrum
+
+    # ================================================================
+    def _measureColorTargets(self, calibrations, targets):
+        '''
+        Show and measure each DKL target on an open display. Returns a dict of lists
+        (JSON serializable) with target and measured colors, or None on failure.
+        '''
+        device = self.luminanceCalibrationDevice
+        # what to draw and the color it should produce
+        drawn = calibrations.dkl2rgb(targets)
+        targetXYZ = calibrations.dkl2XYZ(targets)
+        if drawn is None or targetXYZ is None: return None
+
+        pglMessages.printHeader(f"Measuring {len(targets)} colors (calibrateForGamma {calibrations.gamma})")
+        measuredXYZ = []
+        for color in tqdm(drawn, desc="Measuring colors", unit="colors"):
+            for iFlush in range(2):
+                self.pgl.clearScreen(list(color))
+                self.pgl.flush()
+            for iTry in range(self.nMeasurementTries):
+                luminance, x, y = device.measureColor()
+                if luminance is not None: break
+            if luminance is not None and x is None:
+                pglMessages.warning(f"{device.description} does not measure CIE x,y, which color validation needs. Use a device such as the PR650.")
+                return None
+            measuredXYZ.append([np.nan] * 3 if luminance is None else calibrations.spectrum.xyY2XYZ([x, y, luminance]))
+        measuredXYZ = np.array(measuredXYZ, dtype=float)
+        if np.isnan(measuredXYZ).any():
+            pglMessages.warning("Some colors could not be measured; they are saved as not measured (NaN).", level=1)
+
+        # contrasts relative to the measured gray if it was measured, otherwise the predicted one
+        iGray = np.where(np.all(targets == 0, axis=1))[0]
+        grayXYZ = measuredXYZ[iGray[0]] if len(iGray) and np.all(np.isfinite(measuredXYZ[iGray[0]])) else None
+        measuredDKL = calibrations.XYZ2dkl(measuredXYZ, backgroundXYZ=grayXYZ)
+        targetLab, measuredLab = calibrations.spectrum.XYZ2lab(targetXYZ), calibrations.spectrum.XYZ2lab(measuredXYZ)
+        return {"targetDKL": targets.tolist(), "drawnRGB": np.asarray(drawn).tolist(), "targetXYZ": targetXYZ.tolist(), "measuredXYZ": measuredXYZ.tolist(),
+                "measuredDKL": measuredDKL.tolist(), "relativeToMeasuredGray": grayXYZ is not None, "targetLab": targetLab.tolist(), "measuredLab": measuredLab.tolist(),
+                "deltaE": np.linalg.norm(measuredLab - targetLab, axis=-1).tolist()}
+
     # ================================================================
     def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None, extrapolateLowLuminance=True):
         '''
@@ -3889,6 +4021,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
     radiance = Instance(np.ndarray, allow_none=True, help="Spectral radiance (n colors x n wavelengths)")
     luminance = Instance(np.ndarray, allow_none=True, help="Luminance of each test color")
     chromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y of each test color (n x 2)")
+    colorValidation = List(help="Results of pglDisplayCalibration.validateColor, one entry per gamma setting tested: target and measured colors and their errors")
 
     # ================================================================
     def getDisplayName(self):
@@ -4276,6 +4409,121 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         plt.show()
 
     # ================================================================
+    def displayColorValidation(self, validationID=None, fig=None):
+        '''
+        Print and plot the results of pglDisplayCalibration.validateColor: target
+        colors (open circles) and measured colors (filled, one color per gamma setting)
+        on the CIE x,y diagram and the DKL isoluminant plane, the luminance contrast
+        error of each color (isoluminant colors should have none) and the color
+        difference delta E*ab of each color (about 2.3 is just noticeable).
+
+        Args:
+            validationID (str, optional): which validation to show; defaults to the latest
+            fig (matplotlib.figure, optional): figure to plot into
+        '''
+        if not self.colorValidation:
+            pglMessages.warning("No color validation to display. Run pglDisplayCalibration.validateColor first.")
+            return
+        if validationID is None: validationID = self.colorValidation[-1].get("validationID")
+        results = [r for r in self.colorValidation if r.get("validationID") == validationID]
+        if not results:
+            pglMessages.warning(f"No color validation with validationID {validationID}.")
+            return
+        labels = results[0]["labels"]
+        targetDKL, targetXYZ = np.array(results[0]["targetDKL"]), np.array(results[0]["targetXYZ"])
+
+        # table of results
+        pglMessages.printHeader(f"Color validation {validationID} ({results[0].get('device', '')})")
+        for r in results:
+            measuredDKL, deltaE = np.array(r["measuredDKL"], dtype=float), np.array(r["deltaE"], dtype=float)
+            pglMessages.print(f"calibrateForGamma {r['gamma']:.1f}: contrasts relative to the {'measured' if r.get('relativeToMeasuredGray') else 'predicted'} gray")
+            pglMessages.print(f"  {'color':<12}{'target DKL (lum, L-M, S)':<28}{'measured DKL':<28}{'delta E':>8}")
+            for label, target, measured, error in zip(labels, targetDKL, measuredDKL, deltaE):
+                pglMessages.print(f"  {label:<12}{np.array2string(target, precision=3, suppress_small=True):<28}{np.array2string(measured, precision=3, suppress_small=True):<28}{error:8.2f}")
+            isoluminant = np.isclose(targetDKL[:, 0], 0) & np.any(targetDKL[:, 1:] != 0, axis=1)
+            summary = f"  delta E mean {np.nanmean(deltaE):.2f}, max {np.nanmax(deltaE):.2f}"
+            if isoluminant.any(): summary += f"; largest luminance contrast of isoluminant colors {np.nanmax(np.abs(measuredDKL[isoluminant, 0])) * 100:.1f}%"
+            pglMessages.print(summary)
+
+        # categorical colors for the gamma settings (fixed order), gray ink for targets and text
+        seriesColors = ["#257de0", "#f47230", "#00b894", "#f2a600"]
+        ink, faint, grid = "#444444", "#888888", "#e6e6e6"
+        if fig is None: fig = plt.figure(figsize=(12, 10))
+        axes = fig.subplots(2, 2)
+        for ax in axes.flat:
+            ax.grid(color=grid, linewidth=0.6)
+            ax.set_axisbelow(True)
+            for side in ("top", "right"): ax.spines[side].set_visible(False)
+
+        # colors with a chromatic target: these are labeled on the two diagrams
+        chromatic = np.any(targetDKL[:, 1:] != 0, axis=1) | np.all(targetDKL == 0, axis=1)
+
+        # target and measured colors on a 2D diagram, with a line from each target to its measurement
+        def plotTargets(ax, target, measuredList):
+            for iResult, measured in enumerate(measuredList):
+                color = seriesColors[iResult % len(seriesColors)]
+                for t, m in zip(target, measured): ax.plot([t[0], m[0]], [t[1], m[1]], color=color, linewidth=1, alpha=0.7)
+                ax.scatter(measured[:, 0], measured[:, 1], s=40, color=color, edgecolors="white", linewidths=1, zorder=3)
+            ax.scatter(target[:, 0], target[:, 1], s=80, facecolors="none", edgecolors=ink, linewidths=1.2, zorder=4)
+            for label, t, show in zip(labels, target, chromatic):
+                if show: ax.annotate(label, t, xytext=(6, 6), textcoords="offset points", fontsize=8, color=ink)
+            # room for the labels
+            ax.margins(0.12)
+
+        # CIE x, y, zoomed to the colors, with the display gamut
+        ax = axes[0, 0]
+        targetxy = self.XYZ2xyY(targetXYZ)[:, :2]
+        plotTargets(ax, targetxy, [self.XYZ2xyY(np.array(r["measuredXYZ"], dtype=float))[:, :2] for r in results])
+        primaries = [self.getColorIndex(c) for c in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
+        if self.chromaticity is not None and all(i is not None for i in primaries):
+            gamut = self.chromaticity[primaries + primaries[:1]]
+            limits = ax.axis()
+            ax.plot(gamut[:, 0], gamut[:, 1], color=faint, linewidth=1, linestyle="--")
+            ax.axis(limits)
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.set_xlabel("CIE x")
+        ax.set_ylabel("CIE y")
+        ax.set_title("Chromaticity (dashed: display gamut)", fontsize=10)
+
+        # DKL isoluminant plane
+        ax = axes[0, 1]
+        ax.axhline(0, color=faint, linewidth=0.8)
+        ax.axvline(0, color=faint, linewidth=0.8)
+        plotTargets(ax, targetDKL[:, 1:], [np.array(r["measuredDKL"], dtype=float)[:, 1:] for r in results])
+        ax.set_xlabel("L-M cone contrast (red +, green -)")
+        ax.set_ylabel("S cone contrast (violet +, yellow -)")
+        ax.set_title("DKL isoluminant plane", fontsize=10)
+
+        # luminance contrast error and delta E of each color, grouped by gamma setting
+        x = np.arange(len(labels))
+        width = 0.8 / len(results)
+        for iResult, r in enumerate(results):
+            color = seriesColors[iResult % len(seriesColors)]
+            offset = (iResult - (len(results) - 1) / 2) * width
+            luminanceError = (np.array(r["measuredDKL"], dtype=float)[:, 0] - targetDKL[:, 0]) * 100
+            axes[1, 0].scatter(x + offset, luminanceError, s=40, color=color, edgecolors="white", linewidths=1, zorder=3)
+            axes[1, 1].bar(x + offset, r["deltaE"], width=width * 0.9, color=color)
+        axes[1, 0].axhline(0, color=faint, linewidth=0.8)
+        axes[1, 0].set_ylabel("Measured - target luminance contrast (%)")
+        axes[1, 0].set_title("Luminance contrast error (0: isoluminance held)", fontsize=10)
+        axes[1, 1].axhline(2.3, color=faint, linewidth=1, linestyle="--")
+        axes[1, 1].annotate("about 1 just noticeable difference", (len(labels) - 0.5, 2.3), xytext=(0, 4), textcoords="offset points", ha="right", fontsize=8, color=ink)
+        axes[1, 1].set_ylabel("Delta E*ab")
+        axes[1, 1].set_title("Color difference from target", fontsize=10)
+        for ax in axes[1]:
+            ax.set_xticks(x)
+            ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+
+        # one legend for the figure
+        from matplotlib.lines import Line2D
+        handles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="target")]
+        handles += [Line2D([], [], marker="o", linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=f"measured, calibrateForGamma {r['gamma']:.1f}") for i, r in enumerate(results)]
+        fig.suptitle(f"Color validation: {self.getDisplayName()}", y=0.995)
+        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.97), ncol=len(handles), frameon=False)
+        fig.tight_layout(rect=(0, 0, 1, 0.93))
+        plt.show()
+
+    # ================================================================
     @staticmethod
     def _spectralLocus():
         '''
@@ -4336,3 +4584,397 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         ax.set_ylim(0, 0.9)
         ax.set_aspect("equal")
         ax.grid(True, alpha=0.3)
+
+
+################################################################
+# Calibrations of a display as used by an experiment
+################################################################
+class pglDisplayCalibrations:
+    '''
+    The calibrations of the display an experiment uses, from
+    pglExperiment.getDisplayCalibrations().
+
+    Color conversions take and return the rgb values you draw with in pgl and
+    account for the gamma table in use, so they are correct whatever
+    calibrateForGamma is set to. A drawn value goes through the gamma table in
+    use, then the display's native response (the luminance calibration, measured
+    with a linear gamma table) gives the light from each primary, and the
+    spectral calibration converts that light to CIE XYZ.
+
+    Attributes:
+        luminance (pglDisplayLuminanceCalibrationData or None)
+        spectrum (pglDisplaySpectralCalibrationData or None)
+        temporal (pglDisplayTemporalCalibrationData or None): loaded on first use
+        gamma (float or None): the calibrateForGamma setting
+        gammaTable (tuple of 3 arrays or None): gamma table in use (red, green, blue),
+            None for a linear table
+    '''
+    # ================================================================
+    def __init__(self, luminance=None, spectrum=None, gammaTable=None, gamma=None, displayName=None, temporalLoader=None):
+        '''
+        Args:
+            luminance (pglDisplayLuminanceCalibrationData, optional): luminance calibration
+            spectrum (pglDisplaySpectralCalibrationData, optional): spectral calibration
+            gammaTable (tuple of 3 arrays, optional): gamma table in use, None for a linear table
+            gamma (float, optional): the calibrateForGamma setting, for information
+            displayName (str, optional): display name, for messages
+            temporalLoader (callable, optional): returns the temporal calibration when first asked for
+        '''
+        self.luminance = luminance
+        self.spectrum = spectrum
+        self.gamma = gamma
+        self.displayName = displayName
+        self.gammaTable = None if gammaTable is None or any(table is None for table in gammaTable) else tuple(np.asarray(table, dtype=float) for table in gammaTable)
+        self._temporalLoader = temporalLoader
+        self._temporal = None
+        self._nativeCurve = None
+
+        # without a luminance calibration, drawn values can't be turned into light
+        if spectrum is not None and luminance is None:
+            pglMessages.warning(f"Display {displayName} has a spectral (color) calibration but no luminance calibration, so color conversions assume drawn rgb values are proportional to light output. That is only true if the display is already linear; otherwise converted colors will be wrong in both luminance and chromaticity. To fix, run a luminance calibration (pglDisplayCalibration.calibrateLuminance) and select it for the display in pgl.displaySettings().", level=1)
+
+    # ================================================================
+    @property
+    def temporal(self):
+        '''
+        Temporal calibration (pglDisplayTemporalCalibrationData), loaded on first use, or None
+        '''
+        if self._temporal is None and self._temporalLoader is not None: self._temporal = self._temporalLoader()
+        return self._temporal
+
+    ##########################################################################
+    # Drawn rgb values and light from each primary
+    ##########################################################################
+    # ================================================================
+    def _getNativeCurve(self):
+        '''
+        The display's native luminance response (measured with a linear gamma table),
+        normalized from black (0) to white (1), with forward and inverse interpolators.
+        Built from the luminance calibration on first use; None if it can't be.
+        '''
+        if self._nativeCurve is not None: return self._nativeCurve
+
+        # median of each step, extended down to 0 if the lowest values could not be measured
+        values, measurements, _, _ = self.luminance.getMedianMeasurements()
+        valid = np.isfinite(measurements)
+        values, measurements = np.asarray(values)[valid], np.asarray(measurements)[valid]
+        if len(values) < 2:
+            pglMessages.warning("Not enough luminance measurements to convert drawn rgb values to light. Rerun the luminance calibration.")
+            return None
+        extrapolation = self.luminance.getLowLuminanceExtrapolation(values, measurements)
+        if extrapolation is not None:
+            values = np.concatenate([extrapolation["values"], values])
+            measurements = np.concatenate([extrapolation["luminance"], measurements])
+
+        # normalize, as calculateInverseGamma does
+        order = np.argsort(values)
+        values, measurements = values[order], measurements[order]
+        normalized = (measurements - np.min(measurements)) / (np.max(measurements) - np.min(measurements))
+
+        # keep points that increase in both, so the curve can be inverted (drops noise and flat ends)
+        keep = [0]
+        for i in range(1, len(values)):
+            if values[i] > values[keep[-1]] and normalized[i] > normalized[keep[-1]] + 1e-6: keep.append(i)
+        values, normalized = values[keep], normalized[keep]
+        if len(values) < 2:
+            pglMessages.warning("The luminance calibration does not increase with display value, so drawn rgb values can't be converted to light. Rerun the luminance calibration.")
+            return None
+
+        self._nativeCurve = {"values": values, "normalized": normalized, "forward": PchipInterpolator(values, normalized), "inverse": PchipInterpolator(normalized, values)}
+        return self._nativeCurve
+
+    # ================================================================
+    @staticmethod
+    def _invertTable(table):
+        '''
+        (table outputs, drawn values) for inverting a gamma table, keeping the first drawn
+        value of any flat run so the outputs strictly increase
+        '''
+        drawn = np.linspace(0, 1, len(table))
+        keep = np.concatenate(([True], table[1:] > np.maximum.accumulate(table)[:-1]))
+        return table[keep], drawn[keep]
+
+    # ================================================================
+    def rgb2linear(self, rgb):
+        '''
+        Convert drawn rgb values to linear rgb: the light from each primary as a fraction
+        (0-1) of its full output above black, through the gamma table in use and the
+        display's native response.
+
+        Args:
+            rgb (array): rgb values as drawn in pgl (0-1), as (3,) or (n, 3)
+        Returns:
+            np.ndarray: linear rgb with the same shape, or None if it can't be computed
+        '''
+        rgb = np.clip(np.asarray(rgb, dtype=float), 0, 1)
+        if self.luminance is None: return rgb
+        curve = self._getNativeCurve()
+        if curve is None: return None
+
+        # gamma table: drawn value -> value the display receives
+        received = rgb.copy()
+        if self.gammaTable is not None:
+            for channel, table in enumerate(self.gammaTable):
+                received[..., channel] = np.interp(rgb[..., channel], np.linspace(0, 1, len(table)), table)
+
+        # native response: received value -> light
+        received = np.clip(received, curve["values"][0], curve["values"][-1])
+        return np.clip(curve["forward"](received), 0, 1)
+
+    # ================================================================
+    def linear2rgb(self, linear):
+        '''
+        Convert linear rgb (the light from each primary as a fraction of its full output
+        above black) to the rgb values to draw in pgl, through the display's native
+        response and the gamma table in use. Values outside 0-1 can't be shown; they are
+        clipped with a warning.
+
+        Args:
+            linear (array): linear rgb as (3,) or (n, 3)
+        Returns:
+            np.ndarray: rgb values to draw with the same shape, or None if it can't be computed
+        '''
+        linear = np.asarray(linear, dtype=float)
+        if np.any(linear < -1e-6) or np.any(linear > 1 + 1e-6):
+            pglMessages.warning("Some colors are outside what the display can show (out of gamut, or dimmer than black or brighter than white). They were clipped to the nearest displayable rgb values.", level=1)
+        linear = np.clip(linear, 0, 1)
+        if self.luminance is None: return linear
+        curve = self._getNativeCurve()
+        if curve is None: return None
+
+        # native response: light -> value the display must receive
+        received = np.clip(curve["inverse"](np.clip(linear, curve["normalized"][0], curve["normalized"][-1])), 0, 1)
+
+        # gamma table: value the display receives -> drawn value
+        rgb = received.copy()
+        if self.gammaTable is not None:
+            for channel, table in enumerate(self.gammaTable):
+                outputs, drawn = self._invertTable(table)
+                rgb[..., channel] = np.interp(received[..., channel], outputs, drawn)
+        return rgb
+
+    ##########################################################################
+    # Color conversion
+    ##########################################################################
+    # ================================================================
+    def _requireSpectrum(self):
+        '''
+        True if there is a spectral calibration for color conversion, warns otherwise
+        '''
+        if self.spectrum is not None: return True
+        pglMessages.warning(f"Display {self.displayName} has no spectral (color) calibration, which color conversions need. To fix, run pglDisplayCalibration.calibrateSpectrum and select the calibration for the display in pgl.displaySettings().")
+        return False
+
+    # ================================================================
+    def rgb2XYZ(self, rgb):
+        '''
+        Convert drawn rgb values to CIE XYZ (Y is luminance in the calibration's units).
+
+        Args:
+            rgb (array): rgb values as drawn in pgl (0-1), as (3,) or (n, 3)
+        Returns:
+            np.ndarray: XYZ with the same shape, or None if it can't be computed
+        '''
+        if not self._requireSpectrum(): return None
+        linear = self.rgb2linear(rgb)
+        return None if linear is None else self.spectrum.rgb2XYZ(linear)
+
+    # ================================================================
+    def XYZ2rgb(self, XYZ):
+        '''
+        Convert CIE XYZ to the rgb values to draw in pgl. Colors the display can't show are clipped with a warning.
+
+        Args:
+            XYZ (array): XYZ (Y in the calibration's luminance units), as (3,) or (n, 3)
+        Returns:
+            np.ndarray: rgb values to draw with the same shape, or None if it can't be computed
+        '''
+        if not self._requireSpectrum(): return None
+        linear = self.spectrum.XYZ2rgb(XYZ)
+        return None if linear is None else self.linear2rgb(linear)
+
+    # ================================================================
+    def rgb2xyY(self, rgb):
+        '''
+        Convert drawn rgb values to CIE x, y and luminance Y.
+
+        Args:
+            rgb (array): rgb values as drawn in pgl (0-1), as (3,) or (n, 3)
+        Returns:
+            np.ndarray: x, y, Y with the same shape, or None if it can't be computed
+        '''
+        XYZ = self.rgb2XYZ(rgb)
+        return None if XYZ is None else self.spectrum.XYZ2xyY(XYZ)
+
+    # ================================================================
+    def xyY2rgb(self, xyY):
+        '''
+        Convert CIE x, y and luminance Y to the rgb values to draw in pgl.
+
+        Args:
+            xyY (array): x, y, Y as (3,) or (n, 3)
+        Returns:
+            np.ndarray: rgb values to draw with the same shape, or None if it can't be computed
+        '''
+        if not self._requireSpectrum(): return None
+        return self.XYZ2rgb(self.spectrum.xyY2XYZ(xyY))
+
+    # ================================================================
+    def rgb2lab(self, rgb, whiteXYZ=None):
+        '''
+        Convert drawn rgb values to CIE 1976 L*a*b*, with the display white as the reference white by default.
+
+        Args:
+            rgb (array): rgb values as drawn in pgl (0-1), as (3,) or (n, 3)
+            whiteXYZ (array, optional): reference white; defaults to the display white
+        Returns:
+            np.ndarray: L*, a*, b* with the same shape, or None if it can't be computed
+        '''
+        XYZ = self.rgb2XYZ(rgb)
+        return None if XYZ is None else self.spectrum.XYZ2lab(XYZ, whiteXYZ)
+
+    # ================================================================
+    def lab2rgb(self, lab, whiteXYZ=None):
+        '''
+        Convert CIE 1976 L*a*b* to the rgb values to draw in pgl.
+
+        Args:
+            lab (array): L*, a*, b* as (3,) or (n, 3)
+            whiteXYZ (array, optional): reference white; defaults to the display white
+        Returns:
+            np.ndarray: rgb values to draw with the same shape, or None if it can't be computed
+        '''
+        if not self._requireSpectrum(): return None
+        XYZ = self.spectrum.lab2XYZ(lab, whiteXYZ)
+        return None if XYZ is None else self.XYZ2rgb(XYZ)
+
+    # ================================================================
+    def getWhiteXYZ(self):
+        '''
+        CIE XYZ of the display white (drawn rgb [1, 1, 1]); the reference white for Lab
+        '''
+        if not self._requireSpectrum(): return None
+        return self.spectrum.getWhiteXYZ()
+
+    ##########################################################################
+    # DKL (cone contrast) color space
+    ##########################################################################
+    # Smith & Pokorny cone fundamentals as a transform of CIE XYZ: rows give L, M, S.
+    # Scaled so L + M = Y, so changes that keep L + M fixed keep luminance fixed.
+    # (Defined for Judd-Vos corrected XYZ; with CIE 1931 XYZ the S cone is slightly off.)
+    _XYZ2LMS = np.array([[0.15514, 0.54312, -0.03286], [-0.15514, 0.45684, 0.03286], [0.0, 0.0, 0.00801]])
+
+    # ================================================================
+    def _getBackgroundLMS(self, background, backgroundXYZ=None):
+        '''
+        L, M, S cone excitation of the DKL background (drawn rgb, or XYZ), by default the
+        display's mid gray: its white at half its maximum light output
+        '''
+        if backgroundXYZ is not None: XYZ = np.asarray(backgroundXYZ, dtype=float)
+        elif background is None: XYZ = self.spectrum.rgb2XYZ([0.5, 0.5, 0.5])
+        else: XYZ = self.rgb2XYZ(background)
+        return None if XYZ is None else self._XYZ2LMS @ XYZ
+
+    # ================================================================
+    def XYZ2dkl(self, XYZ, background=None, backgroundXYZ=None):
+        '''
+        Convert CIE XYZ to DKL coordinates (Derrington, Krauskopf & Lennie, 1984), the
+        cone contrast of a color relative to a gray background, along three axes:
+          luminance: luminance contrast, all three cones changing together (-1 is black)
+          L-M (red-green): opposite L and M cone changes that keep luminance and S fixed;
+              the value is the length of the L and M cone contrast vector, positive toward
+              more L (reddish)
+          S (blue-yellow): S cone contrast with L and M fixed, positive toward violet,
+              negative toward yellow-green
+        Colors with luminance 0 have the background's luminance (isoluminant).
+
+        Args:
+            XYZ (array): XYZ as (3,) or (n, 3)
+            background (array, optional): drawn rgb of the background; defaults to the
+                display's mid gray (half the white's light output)
+            backgroundXYZ (array, optional): XYZ of the background instead of its drawn
+                rgb, e.g. a measured gray
+        Returns:
+            np.ndarray: luminance, L-M, S with the same shape, or None if it can't be computed
+        '''
+        if not self._requireSpectrum(): return None
+        LMS0 = self._getBackgroundLMS(background, backgroundXYZ)
+        if LMS0 is None: return None
+        L0, M0, S0 = LMS0
+        delta = np.asarray(XYZ, dtype=float) @ self._XYZ2LMS.T - LMS0
+        # luminance axis: scales all cones together, so it carries the whole change in L + M
+        luminance = (delta[..., 0] + delta[..., 1]) / (L0 + M0)
+        residual = delta - luminance[..., None] * LMS0
+        # what is left changes L and M by equal and opposite amounts, plus S alone
+        return np.stack([luminance, residual[..., 0] * np.sqrt(1 / L0**2 + 1 / M0**2), residual[..., 2] / S0], axis=-1)
+
+    # ================================================================
+    def dkl2XYZ(self, dkl, background=None):
+        '''
+        Convert DKL coordinates (luminance, L-M, S cone contrast; see XYZ2dkl) to CIE XYZ.
+
+        Args:
+            dkl (array): luminance, L-M, S as (3,) or (n, 3)
+            background (array, optional): drawn rgb of the background; defaults to the display's mid gray
+        Returns:
+            np.ndarray: XYZ with the same shape, or None if it can't be computed
+        '''
+        if not self._requireSpectrum(): return None
+        LMS0 = self._getBackgroundLMS(background)
+        if LMS0 is None: return None
+        L0, M0, S0 = LMS0
+        dkl = np.asarray(dkl, dtype=float)
+        LMS = LMS0 * (1 + dkl[..., 0:1])
+        lm = dkl[..., 1] / np.sqrt(1 / L0**2 + 1 / M0**2)
+        LMS = LMS + np.stack([lm, -lm, dkl[..., 2] * S0], axis=-1)
+        return LMS @ np.linalg.inv(self._XYZ2LMS).T
+
+    # ================================================================
+    def rgb2dkl(self, rgb, background=None):
+        '''
+        Convert drawn rgb values to DKL coordinates (luminance, L-M, S cone contrast; see XYZ2dkl).
+
+        Args:
+            rgb (array): rgb values as drawn in pgl (0-1), as (3,) or (n, 3)
+            background (array, optional): drawn rgb of the background; defaults to the display's mid gray
+        Returns:
+            np.ndarray: luminance, L-M, S with the same shape, or None if it can't be computed
+        '''
+        XYZ = self.rgb2XYZ(rgb)
+        return None if XYZ is None else self.XYZ2dkl(XYZ, background)
+
+    # ================================================================
+    def dkl2rgb(self, dkl, background=None):
+        '''
+        Convert DKL coordinates (luminance, L-M, S cone contrast; see XYZ2dkl) to the rgb
+        values to draw in pgl. For example, with the default mid gray background:
+          [0, 0.12, 0] and [0, -0.12, 0]: isoluminant red and green
+          [0, 0, 0.7] and [0, 0, -0.7]: isoluminant violet and yellow-green
+          [0.5, 0, 0]: gray at 50% luminance contrast
+
+        Args:
+            dkl (array): luminance, L-M, S as (3,) or (n, 3)
+            background (array, optional): drawn rgb of the background; defaults to the display's mid gray
+        Returns:
+            np.ndarray: rgb values to draw with the same shape, or None if it can't be computed
+        '''
+        XYZ = self.dkl2XYZ(dkl, background)
+        return None if XYZ is None else self.XYZ2rgb(XYZ)
+
+    # ================================================================
+    def print(self):
+        '''
+        Print which calibrations are available and how drawn rgb values are converted
+        '''
+        pglMessages.printHeader(f"Calibrations for display {self.displayName}")
+        for label, calibration in (("Luminance", self.luminance), ("Spectrum", self.spectrum)):
+            pglMessages.print(f"{label}: {'none' if calibration is None else getattr(calibration, 'creationDateTime', 'loaded')}")
+        if self.gammaTable is None:
+            tableDescription = "linear"
+        else:
+            tableDescription = f"{len(self.gammaTable[0])} entries"
+        pglMessages.print(f"calibrateForGamma: {self.gamma}, gamma table in use: {tableDescription}")
+        if self.spectrum is not None and self.luminance is not None:
+            white, gray = self.getWhiteXYZ(), self.rgb2XYZ([0.5, 0.5, 0.5])
+            if white is not None and gray is not None:
+                pglMessages.print(f"White luminance: {white[1]:.2f}, drawn rgb [0.5, 0.5, 0.5] luminance: {gray[1]:.2f} (L* {self.rgb2lab([0.5, 0.5, 0.5])[0]:.1f})")

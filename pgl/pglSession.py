@@ -29,6 +29,7 @@ from .pglStorage import pglStorage
 from pathlib import Path
 from .pglData import pglEpochsDataMatrix
 import posixpath
+import shutil
 import matplotlib.pyplot as plt
 from traitlets import observe
 from .pglLazyLoad import pglLazyLoad, pglFsspecBacking
@@ -329,7 +330,30 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
         for task in tasks:
             task.saveBundleStrict(dataPath=destination, filesystem=filesystem)
 
+        # Carry the display calibrations saved with the run forward unchanged.
+        self._copyCalibrations(filesystem, destination)
+
         return destination
+
+    # ================================================================
+    def _copyCalibrations(self, filesystem, destination):
+        '''
+        Copy the run's saved calibrations folder (calibrations/<type>), if any, to destination
+        '''
+        if self.filesystem is None or not self.fullDataPath: return
+        source = posixpath.join(self.fullDataPath, "calibrations")
+        if not self.filesystem.isdir(source): return
+
+        walkRoot = None
+        for current, _, fileNames in self.filesystem.walk(source, detail=False, on_error="raise"):
+            # walk returns the root first, in the filesystem's own path form
+            if walkRoot is None: walkRoot = current
+            relative = posixpath.relpath(current, walkRoot)
+            target = posixpath.join(destination, "calibrations") if relative == "." else posixpath.join(destination, "calibrations", relative)
+            filesystem.makedirs(target, exist_ok=True)
+            for fileName in fileNames:
+                with self.filesystem.open(posixpath.join(current, fileName), "rb") as sourceFile, filesystem.open(posixpath.join(target, fileName), "wb") as targetFile:
+                    shutil.copyfileobj(sourceFile, targetFile)
     
 class pglMNEBundleBacking:
     """Deferred FIF bundle with a caller-owned fallback cache.

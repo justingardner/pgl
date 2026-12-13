@@ -18,6 +18,7 @@ _EXPORTS = {
  'pglImageDatabase': ('.pglImage', 'pglImageDatabase'),
  'pglMovieDatabase': ('.pglImage', 'pglMovieDatabase'),
  'pglStimuli': ('.pglStimuli', 'pglStimuli'),
+ 'pglStimulusGrating': ('.pglStimuli', 'pglStimulusGrating'),
  'pglTimestamp': ('.pglTimestamp', 'pglTimestamp'),
  'pglDevice': ('.pglDevice', 'pglDevice'),
  'pglDevices': ('.pglDevice', 'pglDevices'),

@@ -12148,10 +12148,14 @@ class pglDatabase:
             if sourceFS.info(posixpath.join(sourceRoot, "parameters"))["type"] != "directory":
                 raise ValueError("Pending task is missing its parameters directory.")
 
+            # Preserve ancillary files belonging to this unchanged task too.
+            reuseDirectory(sourceFS, sourceRoot, logicalRoot)
+
+        def reuseDirectory(sourceFS, sourceRoot, logicalRoot):
+            """Carry a checkpoint subtree forward by reference, without payload reads."""
             directories.add(logicalRoot)
 
             # Checkpoint walk/info are inventory operations, not payload reads.
-            # Preserve ancillary files belonging to this unchanged task too.
             for current, directoryNames, fileNames in sourceFS.walk(sourceRoot, detail=False, on_error="raise"):
                 relativeRoot = posixpath.relpath(current, sourceRoot)
                 targetRoot = logicalRoot if relativeRoot == "." else posixpath.join(logicalRoot, relativeRoot)
@@ -12334,6 +12338,16 @@ class pglDatabase:
                 path = posixpath.join(destination, logicalName)
                 components[name].saveStrict(filename=path, filesystem=filesystem)
                 addFile({"name": logicalName, **pglStorage.hashFile(filesystem, path)})
+
+        # Carry the display calibrations saved with the run (calibrations/<type>) forward unchanged.
+        calibrationsSource = posixpath.join(run.fullDataPath, "calibrations") if run.fullDataPath else None
+        if calibrationsSource and run.filesystem is not None and run.filesystem.isdir(calibrationsSource):
+            logicalCalibrations = posixpath.join(runPath, "calibrations")
+            if isinstance(run.filesystem, pglCheckpointFilesystem):
+                reuseDirectory(run.filesystem, run.filesystem._logicalPath(calibrationsSource), logicalCalibrations)
+            else:
+                run._copyCalibrations(filesystem, runDestination)
+                inventoryWrittenDirectory(logicalCalibrations)
 
         for index, (kind, value) in enumerate(taskPlans):
             logicalTask = posixpath.join(runPath, taskDirectories[index])

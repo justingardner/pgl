@@ -35,6 +35,8 @@ from .pglSettings import pglDisplaySettings, pglTraitSettings, pglStateDataSetti
 from .pglMessages import pglMessages
 import fsspec
 import posixpath
+import shutil
+import tempfile
 from .pglStorage import pglStorage
 from .pglDialog import pglDialogs
 from types import SimpleNamespace
@@ -947,8 +949,152 @@ class pglExperimentBase(pglStateDataSettings):
             omittedTrialNums=omittedTrialNums,
             **extra,
         )
-    
-##############################################s
+
+    ################################################################
+    # Calibrations
+    ################################################################
+    _calibrationTypes = ("luminance", "spectrum", "temporal")
+
+    # ================================================================
+    def getDisplayCalibrations(self):
+        """Calibration: Calibrations of the display used by this experiment (pglDisplayCalibrations).
+
+        Color conversions (rgb2lab, lab2rgb, rgb2XYZ, XYZ2rgb, rgb2xyY, xyY2rgb)
+        take and return the rgb values you draw with and account for the gamma
+        table in use, so they are correct whatever calibrateForGamma is set to.
+        They need both a spectral and a luminance calibration. The individual
+        calibrations are in .luminance, .spectrum and .temporal. A loaded run
+        uses the copies saved in its run folder and the gamma table it ran
+        with, so this works on any machine.
+
+        Example:
+            def configure(self, e):
+                calibrations = e.getDisplayCalibrations()
+                rgb = calibrations.lab2rgb([50, 20, 0])
+        """
+        cached = self.__dict__.get("_displayCalibrations")
+        if cached is not None: return cached
+
+        luminance, spectrum = self._getCalibration("luminance"), self._getCalibration("spectrum")
+        display = self._getCalibrationDisplay()
+        displayName = display.name if display is not None else None
+        if luminance is None and spectrum is None:
+            pglMessages.warning(f"Display {displayName} has no luminance or spectral calibration selected, so color conversions are not available. To fix, select calibrations for the display in pgl.displaySettings() before running the experiment.", level=1)
+
+        # the gamma table in use; final once the screen has been opened (or for a saved run)
+        gammaTable, final = self._getGammaTableInUse(luminance)
+        settings = getattr(self, "settings", None)
+        gammas = list(getattr(settings, "calibrateForGamma", None) or [])
+
+        from .pglCalibration import pglDisplayCalibrations
+        calibrations = pglDisplayCalibrations(luminance, spectrum, gammaTable=gammaTable, gamma=gammas[0] if gammas else None, displayName=displayName, temporalLoader=lambda: self._getCalibration("temporal"))
+        if final: self._displayCalibrations = calibrations
+        return calibrations
+
+    # ================================================================
+    def _getCalibrationDisplay(self):
+        '''
+        Display settings of the display this experiment uses, or None
+        '''
+        state = self._getSavedState()
+        display = getattr(state, "display", None)
+        if display is None:
+            settings = getattr(self, "settings", None)
+            displays = getattr(settings, "displays", None)
+            if displays: display = displays[0]
+        return display
+
+    # ================================================================
+    def _getSavedState(self):
+        '''
+        Experiment state, read from the run folder's state.json if it is not loaded
+        (e.g. for a run from a database session)
+        '''
+        state = getattr(self, "state", None)
+        if state is not None: return state
+        if "_savedState" in self.__dict__: return self._savedState
+        self._savedState = None
+        fullDataPath, filesystem = getattr(self, "fullDataPath", None), getattr(self, "filesystem", None)
+        if fullDataPath and filesystem is not None:
+            statePath = posixpath.join(str(fullDataPath), "state.json")
+            try:
+                if filesystem.exists(statePath): self._savedState = pglSerialize.load(statePath, filesystem=filesystem)
+            except Exception as error:
+                pglMessages.warning(f"Could not read the experiment state from {statePath}: {error}", level=1)
+        return self._savedState
+
+    # ================================================================
+    def _getGammaTableInUse(self, luminance):
+        '''
+        (gamma table the run used, True): the table saved in the experiment state, or None
+        '''
+        return getattr(self._getSavedState(), "gammaTable", None), True
+
+    # ================================================================
+    def _getCalibration(self, calibrationType):
+        '''
+        Load (once) and return the calibration of one type ("luminance", "spectrum" or "temporal"), or None
+        '''
+        # cached in a private attribute, which is never serialized
+        cache = self.__dict__.setdefault("_calibrationCache", {})
+        if calibrationType in cache: return cache[calibrationType]
+
+        # find the calibration directory
+        directory = self._findCalibrationDir(calibrationType)
+        if directory is None: return None
+
+        # load it
+        from .pglCalibration import pglDisplayLuminanceCalibrationData, pglDisplaySpectralCalibrationData, pglDisplayTemporalCalibrationData
+        calibrationClass = {"luminance": pglDisplayLuminanceCalibrationData, "spectrum": pglDisplaySpectralCalibrationData, "temporal": pglDisplayTemporalCalibrationData}[calibrationType]
+        try:
+            calibration = calibrationClass.load(None, filepath=Path(directory))
+        except Exception as error:
+            calibration = None
+            pglMessages.warning(f"Could not load the {calibrationType} calibration from {directory}: {error}")
+        if calibration is None: return None
+
+        cache[calibrationType] = calibration
+        return calibration
+
+    # ================================================================
+    def _findCalibrationDir(self, calibrationType):
+        '''
+        Local directory of the calibration copy saved in the run folder (calibrations/<type>),
+        or None. Runs on remote storage, such as database checkpoints, are first copied to
+        a local temporary directory.
+        '''
+        fullDataPath = getattr(self, "fullDataPath", None)
+        if not fullDataPath: return None
+        filesystem = getattr(self, "filesystem", None)
+
+        # local run folder
+        from fsspec.implementations.local import LocalFileSystem
+        if filesystem is None or isinstance(filesystem, LocalFileSystem):
+            directory = Path(str(fullDataPath)).expanduser() / "calibrations" / calibrationType
+            return directory if (directory / "calibration.json").is_file() else None
+
+        # remote run folder: copy it to a local temporary directory for loading
+        source = posixpath.join(str(fullDataPath), "calibrations", calibrationType)
+        try:
+            if not filesystem.exists(posixpath.join(source, "calibration.json")): return None
+            destination = Path(tempfile.mkdtemp(prefix=f"pglCalibration_{calibrationType}_"))
+            walkRoot = None
+            for current, _, fileNames in filesystem.walk(source, detail=False):
+                # walk returns the root first, in the filesystem's own path form
+                if walkRoot is None: walkRoot = current
+                relative = posixpath.relpath(current, walkRoot)
+                target = destination if relative == "." else destination / relative
+                target.mkdir(parents=True, exist_ok=True)
+                for fileName in fileNames:
+                    with filesystem.open(posixpath.join(current, fileName), "rb") as sourceFile, open(target / fileName, "wb") as targetFile:
+                        shutil.copyfileobj(sourceFile, targetFile)
+        except Exception as error:
+            pglMessages.warning(f"Could not copy the saved {calibrationType} calibration from {source}: {error}")
+            return None
+        return destination
+
+
+##############################################
 # Experiment class
 ##############################################
 class pglExperiment(pglExperimentBase):
@@ -1177,7 +1323,8 @@ class pglExperiment(pglExperimentBase):
             if self.state.display.flipLeftRight: self.pgl.flipLeftRight()
             if self.state.display.flipUpDown: self.pgl.flipUpDown()
 
-            # Set the gamma table.
+            # Record which calibrations the display uses, then set the gamma table.
+            self._resolveCalibrations()
             self.setGamma(self.settings, self.state.display)
 
             # Add a keyboard device if not already loaded.
@@ -1338,13 +1485,90 @@ class pglExperiment(pglExperimentBase):
         # save the original gamma table
         self.state.originalGammaTable = self.pgl.getGammaTable(display.currentDisplayNum)
 
-        # set the gamma to whatever is at the top of the calibrateForGamma list
+        # set the gamma to whatever is at the top of the calibrateForGamma list,
+        # using the same calibration that tasks get from getDisplayCalibrations()
         gamma = settings.calibrateForGamma[0]
-        display.setGamma(self.pgl, gamma=gamma)
-        
+        calibration = self._getCalibration("luminance")
+        if calibration is not None: calibration.setDisplayToGamma(self.pgl, display, gamma)
+
         # save the gamma table
         self.state.gammaTable = self.pgl.getGammaTable(display.currentDisplayNum)
-        
+
+    # ================================================================
+    def _resolveCalibrations(self):
+        '''
+        Record in state.calibrations which calibration of each type the display uses,
+        resolving "Latest" once, so the gamma table, the calibrations tasks get and
+        the copies saved with the run are all the same ones
+        '''
+        if self.__dict__.get("_calibrationsResolved"): return
+        display = self.state.display
+        if display is None and self.settings is not None and self.settings.displays: display = self.settings.displays[0]
+        if display is None: return
+
+        calibrations = {}
+        for calibrationType in self._calibrationTypes:
+            directory = display._getCalibrationDir(calibrationType)
+            if directory is not None and directory.is_dir(): calibrations[calibrationType] = directory.name
+        self.state.calibrations = calibrations
+        self._calibrationsResolved = True
+
+    # ================================================================
+    def _getGammaTableInUse(self, luminance):
+        '''
+        (gamma table, final): the table loaded by setGamma once the screen is open (final),
+        otherwise a prediction of the table it will load
+        '''
+        if self.state.gammaTable is not None or self.state.openScreen: return self.state.gammaTable, True
+        if luminance is None: return None, False
+
+        # calibrateForGamma > 0 loads the inverse table computed from the luminance calibration
+        display = self._getCalibrationDisplay()
+        gamma = self.settings.calibrateForGamma[0] if self.settings.calibrateForGamma else 0.0
+        if gamma != 0.0:
+            gammaTableSize = getattr(display, "gammaTableSize", None)
+            if not gammaTableSize or gammaTableSize < 2: gammaTableSize = 1024
+            return luminance.calculateInverseGamma(gamma, gammaTableSize), False
+
+        # calibrateForGamma 0 leaves the display's own table in place
+        if display is not None and display.currentDisplayNum >= 0:
+            table = self.pgl.getGammaTable(display.currentDisplayNum)
+            if table is not None and table[0] is not None: return table, False
+        return None, False
+
+    # ================================================================
+    def _getDisplayCalibrationDir(self, calibrationType):
+        '''
+        Directory of one of the display's calibrations recorded in state.calibrations, or None
+        '''
+        self._resolveCalibrations()
+        calibrationName = self.state.calibrations.get(calibrationType)
+        if not calibrationName: return None
+        display = self.state.display if self.state.display is not None else self.settings.displays[0]
+        from .pglSettings import pglSettingsManager
+        return pglSettingsManager.getDisplayDir(display) / calibrationType / calibrationName
+
+    # ================================================================
+    def _findCalibrationDir(self, calibrationType):
+        '''
+        A running experiment uses the display's calibration directory
+        '''
+        directory = self._getDisplayCalibrationDir(calibrationType)
+        if directory is not None and directory.is_dir(): return directory
+        return super()._findCalibrationDir(calibrationType)
+
+    # ================================================================
+    def _saveCalibrationsStrict(self, dataPath):
+        '''
+        Copy each calibration the display uses into the run folder as calibrations/<type>,
+        so it is archived with the run (and by pglDatabase.saveRawSession)
+        '''
+        for calibrationType in self._calibrationTypes:
+            source = self._getDisplayCalibrationDir(calibrationType)
+            if source is None: continue
+            if not source.is_dir(): raise FileNotFoundError(f"{calibrationType} calibration directory {source} no longer exists.")
+            shutil.copytree(source, Path(dataPath) / "calibrations" / calibrationType, dirs_exist_ok=True)
+
     ################################################################
     # Restore and close the screen with independent cleanup attempts
     ################################################################
@@ -2858,6 +3082,9 @@ class pglExperiment(pglExperimentBase):
                 lambda component=component, filename=filename: component.saveStrict(dataPath / filename),
                 errors,
             )
+
+        # Copies of the display calibrations, so analysis can use them anywhere.
+        self._attemptRunAction("save display calibrations", lambda: self._saveCalibrationsStrict(dataPath), errors)
 
         # Preserve the parent's optional traits.json convention.
         if set(self.traits()) != set(pglTraitSettings().traits()):
@@ -6932,6 +7159,7 @@ class pglExperimentState(pglTraitSettings):
     originalGammaTable = Tuple(List, List, List, default_value=None, allow_none=True, help="Original display gamma table: (red, green, blue).")
     gammaTable = Tuple(List, List, List, default_value=None, allow_none=True, help="Current display gamma table: (red, green, blue).")
     display = Instance(pglDisplaySettings, default_value=None, allow_none=True, help="Current display settings.")
+    calibrations = Dict(help="Calibration used for each type on the display, e.g. {'luminance': '20261211_143002'}; copies are saved in the run folder under calibrations/<type>.")
     originalScreenResolution = Tuple(Int(), Int(), Int(), Int(), default_value=None, allow_none=True, help="Original screen resolution.")
     screenResolution = Tuple(Int(), Int(), Int(), Int(), default_value=None, allow_none=True, help="Current screen resolution.")
 

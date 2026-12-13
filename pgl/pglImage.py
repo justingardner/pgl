@@ -134,7 +134,7 @@ class pglImage:
         # Create an instance of pglImageInstance.
         return pglImageInstance(imageNum, imageWidth, imageHeight, self)
     
-    def imageDisplay(self, imageInstance, x=None, y=None, width=None, height=None, xAlign=0, yAlign=0):
+    def imageDisplay(self, imageInstance, x=None, y=None, width=None, height=None, xAlign=0, yAlign=0, rotation=0):
         '''
         Displays an image. If you want to display an image multiple times and want
         to avoid the overhead of creating the image each time, you can use the
@@ -149,6 +149,7 @@ class pglImage:
                 is bigger then the window to fit within the window         
             xAlign: Horizontal alignment of the image relative to x. -1=left, 0=center, 1=right
             yAlign: Vertical alignment of the image relative to y. -1=top, 0=center, 1=bottom
+            rotation: Angle in degrees to rotate the image counterclockwise around x,y (default 0)
 
         Returns:
             None
@@ -226,6 +227,12 @@ class pglImage:
             [imageInstance.displayLeft, imageInstance.displayBottom, z, texLeft, texBottom],
             [imageInstance.displayRight, imageInstance.displayBottom, z, texRight, texBottom]
         ], dtype=np.float32) 
+
+        # rotate the corners counterclockwise around x,y
+        if rotation != 0:
+            c, s = np.cos(np.deg2rad(rotation)), np.sin(np.deg2rad(rotation))
+            dx, dy = vertices[:, 0] - x, vertices[:, 1] - y
+            vertices[:, 0], vertices[:, 1] = x + c * dx - s * dy, y + s * dx + c * dy
         nVertices = np.float32(vertices.shape[0])
 
         self.s.writeCommand("mglBltTexture")
@@ -377,12 +384,13 @@ class pglImageInstance:
     def __del__(self):
         # call the pgl function 
         self.pgl.imageDelete(self)
-    def display(self, x=None, y=None, width=None, height=None, xAlign=0, yAlign=0):
+    def display(self, x=None, y=None, width=None, height=None, xAlign=0, yAlign=0, rotation=0):
         '''
-          Display the image at the specified location and size.
+          Display the image at the specified location and size, rotated counterclockwise
+          by rotation degrees around x,y.
         '''
         # call the pgl function to display
-        self.pgl.imageDisplay(self, x, y, width, height, xAlign, yAlign)
+        self.pgl.imageDisplay(self, x, y, width, height, xAlign, yAlign, rotation)
     def print(self):
        if self.displayed is not None:
             print(f"Image {self.imageNum} ({self.width.pix}x{self.height.pix}) displayed: left={self.displayLeft} right={self.displayRight} bottom={self.displayBottom} top={self.displayTop} time={self.displayTime}")

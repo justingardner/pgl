@@ -173,9 +173,9 @@ class pglStimuli:
 
         return gaussian
     
-    def gabor(self, width=None, height=None, spatialFrequency=1.0, orientation=0.0, contrast=1.0, phase=0.0, stdX=None, stdY=None, returnAsMatrix = False):
+    def gabor(self, width=None, height=None, spatialFrequency=1.0, orientation=0.0, contrast=1.0, phase=0.0, stdX=None, stdY=None, returnAsMatrix = False, **kwargs):
         '''
-        Generate a Gabor patch.
+        Generate a Gabor patch: a pglStimulusGrating with a gaussian aperture.
 
         Parameters:
         - spatialFrequency: Frequency of the grating in cycles per degree.
@@ -186,52 +186,24 @@ class pglStimuli:
         - height: Height of the Gabor patch in degrees (default is screenHeight).
         - stdX: Standard deviation in the X direction (default is 1/8 width).
         - stdY: Standard deviation in the Y direction (default is 1/8 height).
-        - returnAsMatrix (False): If True, return as a numpy matrix. If False, 
-            return as a pglStimulusImage.
+        - returnAsMatrix (False): If True, return the gabor as a matrix of gray levels (0-1)
+            instead of the stimulus.
+        - Other keyword arguments (e.g. color, calibrations, temporalFrequency) are passed
+            to pglStimulusGrating; see its help.
 
         Returns:
-        - A pglStimulusImage representing the Gabor stimulus. Use the display() method to show it.
+        - A pglStimulusGrating. Use the display() method to show it.
 
         e.g.:
         gabor = pgl.gabor(width=5, height=5, spatialFrequency=1.0, orientation=0.0, contrast=1.0, phase=0.0, stdX=0.5, stdY=0.5)
         gabor.display()
         pgl.flush()
         '''
-        if self.coordinateFrame != "visualAngle":
-            print("(pgl:pglStimuli:gabor) Error: gabor can only be generated in visualAngle coordinates. run visualAngle() ")
-            return None
-
-        # Validate inputs
-        if not isinstance(spatialFrequency, (int, float)) or spatialFrequency <= 0:
-            print("(pgl:pglStimuli:gabor) spatialFrequency must be a positive number.")
-            return None
-        if not isinstance(phase, (int, float)):
-            print("(pgl:pglStimuli:gabor) phase must be a number.")
-            return None
-        if not isinstance(orientation, (int, float)):
-            print("(pgl:pglStimuli:gabor) orientation must be a number.")
-            return None
-        if not isinstance(contrast, (int, float)) or not (0 <= contrast <= 1):
-            print("(pgl:pglStimuli:gabor) contrast must be a number between 0 and 1.")
-            return None 
-
-        # create the gabor
-        grating = self.grating(width, height, spatialFrequency, orientation, contrast, phase)
-        gaussian = self.gaussian(width, height, stdX, stdY)
-        gabor = ((grating * gaussian)+1)/2
-        grating = self.grating(width, height, spatialFrequency, orientation+45, contrast, phase)
-        gaussian = self.gaussian(width, height, stdX, stdY)
-        gabor2 = ((grating * gaussian)+1)/2
-        if returnAsMatrix: return gabor
-        
-        # create a  pglStimulusImage
-        gaborStimulus = pglStimulusImage(self)
-        gaborStimulus.addImage(gabor)
-        gaborStimulus.addImage(gabor2)
-        gaborStimulus.addImage(gabor)
-        gaborStimulus.addImage(gabor2)
-        gaborStimulus.print()
-        return gaborStimulus
+        if width is None: width = self.screenWidth.deg
+        if height is None: height = self.screenHeight.deg
+        std = (width / 8 if stdX is None else stdX, height / 8 if stdY is None else stdY)
+        if returnAsMatrix: return (self.grating(width, height, spatialFrequency, orientation, contrast, phase) * self.gaussian(width, height, std[0], std[1]) + 1) / 2
+        return pglStimulusGrating(self, width=width, height=height, spatialFrequency=spatialFrequency, orientation=orientation, phase=phase, contrast=contrast, aperture="gaussian", std=std, **kwargs)
     
     def randomDots(self, width=10, height=10, color=[1,1,1], aperture='elliptical', density=10, dotSize=0.1, dotShape=1, dotAntialiasingBorder=0, noiseType='randomwalk'):
         '''
@@ -775,6 +747,286 @@ class pglStimulusImage(_pglStimulus):
         # print info on each image
         for iImage in range(self.nImages):
             self.imageList[iImage].print()
+
+################################################################
+# Grating stimulus class
+################################################################
+class pglStimulusGrating(_pglStimulus):
+    '''
+    Sinusoidal grating between two colors, in a gaussian (Gabor), circular or
+    rectangular aperture. With the defaults it is a 1 cycle/deg, 100% contrast
+    black and white Gabor:
+
+        gabor = pglStimulusGrating(pgl)
+        gabor.display()
+
+    Color:
+        color is a shortcut name, one color, or two colors (the endpoints of the
+        grating) in colorSpace. Shortcuts:
+          "luminance" (default): black and white, rgb [1, 1, 1] and [0, 0, 0]
+          "redGreen": isoluminant red and green, DKL [0, 0.12, 0] and [0, -0.12, 0]
+          "blueYellow": isoluminant violet and yellow-green, DKL [0, 0, 0.7] and [0, 0, -0.7]
+        One color means a grating from that color to gray (the display's mid gray,
+        half the white's light output). Contrast shrinks both endpoints toward their
+        midpoint; at contrast 1 the grating reaches the endpoints. The two colors are
+        mixed in light (not in drawn values or Lab), so the grating averages to the
+        midpoint color and two colors of equal luminance give an isoluminant grating.
+
+        colorSpace is one of:
+          "rgb" (default): drawn rgb values (0-1)
+          "dkl": cone contrast relative to the mid gray: [luminance, L-M, S] (see
+              pglDisplayCalibrations.XYZ2dkl). The redGreen and blueYellow shortcuts
+              use it, because its axes isolate the cone-opponent channels of early vision.
+          "lab": CIE L*a*b* relative to the display white, e.g. [70, 40, 0] and [70, -40, 0]
+          "xyz", "xyy": CIE XYZ, or x, y and luminance Y
+
+    Calibration:
+        Colors other than rgb need calibrations=e.getDisplayCalibrations() (luminance and
+        spectral calibrations of the display) to convert them to drawn rgb. With
+        calibrations, the grating is correct whatever calibrateForGamma is set to; but use
+        1.0 for gratings, so that pixels blended by display scaling still mix in light.
+        Without calibrations, rgb colors are mixed in drawn values, which is only right on
+        a display linearized with calibrateForGamma 1.0.
+
+    Background:
+        The aperture fades to the grating's mean color, so draw it on that color for no
+        visible edge: pgl.clearScreen(grating.background)
+
+    Drifting:
+        With temporalFrequency set, one cycle of frames is made ahead of time, and each
+        display() shows the frame for the current time (from the frame's target
+        presentation time), so the drift keeps the right speed even if frames are dropped
+        or display() is not called every frame. Call display() each frame the grating
+        is shown; reset() restarts the cycle at its first frame. Since the stripes only
+        change across the grating, each frame is a single row of colors (exact at any
+        gamma), and the aperture is a mask drawn on top. The display blends a soft
+        mask edge (gaussian, or circular with edgeWidth > 0) in drawn values, which is
+        exact only with calibrateForGamma 1.0; at other settings there is a warning.
+
+    Args:
+        pgl: pgl instance (screen open in visualAngle coordinates)
+        width, height (float): size in degrees (default 8); None for the screen size
+        spatialFrequency (float): cycles per degree
+        orientation (float): degrees clockwise, 0 for vertical stripes; the aperture turns with the stripes
+        phase (float): degrees
+        contrast (float): 0 to 1, fraction of the way from the midpoint to the endpoints
+        color (str or array): shortcut, one color, or two colors (see above)
+        colorSpace (str): space of color: "rgb", "dkl", "lab", "xyz" or "xyy"
+        calibrations (pglDisplayCalibrations): from e.getDisplayCalibrations(); needed
+            for colors other than rgb
+        aperture (str): "gaussian" (default), "circular" (elliptical if width and height
+            differ) or "rectangular"
+        std (float or (float, float)): gaussian standard deviation in degrees across and
+            along the stripes (x, y at orientation 0); defaults to width / 8, height / 8
+        edgeWidth (float): width in degrees of the soft (raised cosine) edge of the circular aperture
+        temporalFrequency (float): drift in Hz (0 for a static grating)
+        direction (int): 1 or -1 to drift either way, 0 for a contrast reversing grating
+
+    e.g., isoluminant red-green grating in a circular aperture:
+        calibrations = e.getDisplayCalibrations()
+        grating = pglStimulusGrating(pgl, color="redGreen", contrast=0.5, aperture="circular", calibrations=calibrations)
+        pgl.clearScreen(grating.background)
+        grating.display()
+    '''
+    # color shortcuts: (color space, first endpoint, second endpoint)
+    colorShortcuts = {"luminance": ("rgb", [1, 1, 1], [0, 0, 0]), "redGreen": ("dkl", [0, 0.12, 0], [0, -0.12, 0]), "blueYellow": ("dkl", [0, 0, 0.7], [0, 0, -0.7])}
+
+    # ================================================================
+    def __init__(self, pgl, width=8, height=8, spatialFrequency=1.0, orientation=0.0, phase=0.0, contrast=1.0, color="luminance", colorSpace="rgb", calibrations=None, aperture="gaussian", std=None, edgeWidth=0.5, temporalFrequency=0.0, direction=1):
+        super().__init__(pgl)
+        self.width = pgl.screenWidth.deg if width is None else width
+        self.height = pgl.screenHeight.deg if height is None else height
+        self.spatialFrequency, self.orientation, self.phase, self.contrast = spatialFrequency, orientation, phase, contrast
+        self.color, self.colorSpace, self.calibrations = color, colorSpace.lower(), calibrations
+        self.aperture, self.std, self.edgeWidth = aperture.lower(), std, edgeWidth
+        self.temporalFrequency, self.direction = temporalFrequency, direction
+        # drawn rgb of the grating's mean color, to draw it on
+        self.background = None
+        # one image for a static grating; for a drifting one, a one-row image per frame of a cycle and an aperture mask
+        self.images = []
+        self.mask = None
+        # drawn rgb of a static grating, in its own frame (before rotating to its orientation)
+        self.matrix = None
+        self.startTime = None
+
+        if pgl.coordinateFrame != "visualAngle":
+            pglMessages.warning("Gratings are sized in degrees. Run pgl.visualAngle() before making one.")
+            return
+        if not 0 <= contrast <= 1:
+            pglMessages.warning(f"Grating contrast must be between 0 and 1, not {contrast}.")
+            return
+        if direction not in (-1, 0, 1):
+            pglMessages.warning(f"Grating direction must be 1 or -1 to drift, or 0 to reverse contrast, not {direction}.")
+            return
+
+        # endpoints as linear rgb (light from each primary), and the light at the midpoint
+        endpoints = self._getEndpoints()
+        if endpoints is None: return
+        mean, halfDifference = (endpoints[0] + endpoints[1]) / 2, (endpoints[0] - endpoints[1]) / 2
+        if not self._checkGamut(mean, halfDifference): return
+        self.background = self._linear2drawn(mean)
+
+        # pixel positions in degrees in the grating's own frame, across the stripes (u) and along
+        # them (v); display() rotates the grating to its orientation
+        u = np.linspace(-self.width / 2, self.width / 2, int(self.width * pgl.xDeg2Pix))
+        v = np.linspace(-self.height / 2, self.height / 2, int(self.height * pgl.yDeg2Pix))
+        U, V = np.meshgrid(u, v)
+        weight = self._getAperture(U, V)
+        if weight is None: return
+        position = 2 * np.pi * spatialFrequency * u + np.deg2rad(phase)
+
+        # static: one image with the aperture built in, exact at any gamma
+        if temporalFrequency == 0:
+            carrier = np.sin(position)[None, :]
+            # mix the endpoints in light: -1 is the second endpoint, 1 the first
+            self.matrix = self._linear2drawn(mean + (contrast * weight * carrier)[..., None] * halfDifference)
+            self.images.append(self._createImage(self.matrix))
+            return
+
+        # drifting or contrast reversing: the stripes only change across the grating, so each frame
+        # is one row of colors (one frame per display refresh over a cycle)
+        nFrames = max(1, int(round(pgl.getFrameRate() / abs(temporalFrequency))))
+        for iFrame in range(nFrames):
+            cyclePhase = 2 * np.pi * iFrame / nFrames
+            if direction == 0: carrier = np.cos(cyclePhase) * np.sin(position)
+            else: carrier = np.sin(position + direction * cyclePhase)
+            self.images.append(self._createImage(self._linear2drawn(mean + (contrast * carrier)[:, None] * halfDifference)[None]))
+
+        # the aperture is a mask in the background color drawn on top, transparent where the grating shows
+        if self.aperture == "rectangular": return
+        self.mask = self._createImage(np.concatenate([np.broadcast_to(self.background, weight.shape + (3,)), (1 - weight)[..., None]], axis=-1))
+        # the display blends the mask in drawn values, which are proportional to light only at gamma 1.0
+        if self.calibrations is not None and self.calibrations.gamma != 1.0 and np.any((weight > 0.001) & (weight < 0.999)):
+            pglMessages.warning(f"The soft edge of this drifting grating's {self.aperture} aperture is blended into the background by the display in drawn rgb values, which are proportional to light only with calibrateForGamma 1.0 (it is {self.calibrations.gamma}). The stripes are exact, but the falloff to the background will be slightly off in color and luminance. To fix, use calibrateForGamma 1.0, or a hard edge (aperture='circular' with edgeWidth=0, or 'rectangular').", level=1)
+
+    # ================================================================
+    def _createImage(self, imageData):
+        '''
+        Make a pgl image that does not wrap at its edges when filtered
+        '''
+        image = self.pgl.imageCreate(imageData)
+        if image is not None: image.addressMode = 0
+        return image
+
+    # ================================================================
+    def _getEndpoints(self):
+        '''
+        The grating's two endpoint colors as linear rgb (2 x 3), or None with a warning
+        '''
+        if isinstance(self.color, str):
+            if self.color not in self.colorShortcuts:
+                pglMessages.warning(f"Unknown grating color '{self.color}'. Use one of {list(self.colorShortcuts)}, or give one or two colors.")
+                return None
+            colorSpace, first, second = self.colorShortcuts[self.color]
+            colors = np.array([first, second], dtype=float)
+        else:
+            colorSpace, colors = self.colorSpace, np.atleast_2d(np.asarray(self.color, dtype=float))
+            if colors.shape not in ((1, 3), (2, 3)):
+                pglMessages.warning(f"Grating color should be one color or two colors of 3 values each, not shape {np.asarray(self.color).shape}.")
+                return None
+        linear = self._color2linear(colors, colorSpace)
+        if linear is None: return None
+        # one color: a grating from that color to the mid gray
+        if len(linear) == 1: linear = np.vstack([linear, [0.5, 0.5, 0.5]])
+        return linear
+
+    # ================================================================
+    def _color2linear(self, colors, colorSpace):
+        '''
+        Convert colors in colorSpace to linear rgb (not clipped), or None with a warning
+        '''
+        if colorSpace not in ("rgb", "dkl", "lab", "xyz", "xyy"):
+            pglMessages.warning(f"Unknown grating colorSpace '{colorSpace}'. Use 'rgb', 'dkl', 'lab', 'xyz' or 'xyy'.")
+            return None
+        # drawn rgb: through the calibration if there is one, otherwise taken as already linear
+        if colorSpace == "rgb":
+            return colors if self.calibrations is None else self.calibrations.rgb2linear(colors)
+        if self.calibrations is None:
+            pglMessages.warning(f"A grating with {colorSpace} colors needs the display calibrations to convert them to rgb. Pass calibrations=e.getDisplayCalibrations().")
+            return None
+        if not self.calibrations._requireSpectrum(): return None
+        if colorSpace == "dkl": XYZ = self.calibrations.dkl2XYZ(colors)
+        elif colorSpace == "lab": XYZ = self.calibrations.spectrum.lab2XYZ(colors)
+        elif colorSpace == "xyy": XYZ = self.calibrations.spectrum.xyY2XYZ(colors)
+        else: XYZ = colors
+        return None if XYZ is None else self.calibrations.spectrum.XYZ2rgb(XYZ)
+
+    # ================================================================
+    def _checkGamut(self, mean, halfDifference):
+        '''
+        True if the grating at its contrast is within what the display can show,
+        otherwise warns with the largest contrast that is
+        '''
+        low, high = mean - self.contrast * np.abs(halfDifference), mean + self.contrast * np.abs(halfDifference)
+        if np.all(low >= -1e-6) and np.all(high <= 1 + 1e-6): return True
+        with np.errstate(divide="ignore", invalid="ignore"):
+            maxContrast = np.min(np.where(halfDifference != 0, np.minimum(mean, 1 - mean) / np.abs(halfDifference), np.inf))
+        name = f"{self.color} grating" if isinstance(self.color, str) else "grating"
+        if maxContrast < 0: pglMessages.warning(f"The mean color of the {name} is outside what the display can show. Choose colors closer to gray.")
+        else: pglMessages.warning(f"The {name} at contrast {self.contrast} is outside what the display can show. The largest contrast it can show is {maxContrast:.2f}; lower the contrast or choose colors closer to gray.")
+        return False
+
+    # ================================================================
+    def _linear2drawn(self, linear):
+        '''
+        Convert linear rgb to the rgb values to draw (unchanged without calibrations)
+        '''
+        linear = np.clip(linear, 0, 1)
+        return linear if self.calibrations is None else self.calibrations.linear2rgb(linear)
+
+    # ================================================================
+    def _getAperture(self, X, Y):
+        '''
+        Aperture weight (0-1) at each pixel, or None with a warning
+        '''
+        if self.aperture == "gaussian":
+            std = (self.width / 8, self.height / 8) if self.std is None else np.broadcast_to(self.std, 2)
+            return np.exp(-X**2 / (2 * std[0]**2) - Y**2 / (2 * std[1]**2))
+        if self.aperture == "circular":
+            # distance inside the edge in degrees, ramped with a raised cosine over edgeWidth
+            radiusX, radiusY = self.width / 2, self.height / 2
+            inside = (1 - np.sqrt((X / radiusX)**2 + (Y / radiusY)**2)) * min(radiusX, radiusY)
+            if self.edgeWidth <= 0: return (inside >= 0).astype(float)
+            return 0.5 - 0.5 * np.cos(np.pi * np.clip(inside / self.edgeWidth, 0, 1))
+        if self.aperture == "rectangular": return np.ones_like(X)
+        pglMessages.warning(f"Unknown grating aperture '{self.aperture}'. Use 'gaussian', 'circular' or 'rectangular'.")
+        return None
+
+    # ================================================================
+    def __repr__(self):
+        return f"<pglStimulusGrating: {self.color} {self.width}x{self.height} deg, {self.spatialFrequency} c/deg, contrast {self.contrast}, {self.aperture} aperture, {len(self.images)} frame(s)>"
+
+    # ================================================================
+    def display(self, x=0, y=0):
+        '''
+        Draw the grating centered at x, y (degrees). A drifting grating draws the frame for the current time.
+        '''
+        if len(self.images) == 0: return
+        # orientation is clockwise, image rotation counterclockwise
+        rotation = -self.orientation
+        iFrame = 0
+        if len(self.images) > 1:
+            currentTime = self.pgl.getTargetPresentationTimestamp()
+            if self.startTime is None: self.startTime = currentTime
+            # nearest frame to the current point in the cycle
+            iFrame = int(round(((currentTime - self.startTime) * abs(self.temporalFrequency) % 1) * len(self.images))) % len(self.images)
+        self.images[iFrame].display(x, y, self.width, self.height, rotation=rotation)
+        if self.mask is not None: self.mask.display(x, y, self.width, self.height, rotation=rotation)
+
+    # ================================================================
+    def reset(self):
+        '''
+        Restart a drifting grating at the first frame of its cycle on the next display()
+        '''
+        self.startTime = None
+
+    # ================================================================
+    def print(self):
+        '''
+        Print information about the grating
+        '''
+        pglMessages.print(self.__repr__())
+        if self.background is not None: pglMessages.print(f"Background (mean color) rgb: {np.round(self.background, 4)}")
 
 ################################################################
 # Checkerboard stimulus class
