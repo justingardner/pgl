@@ -4194,7 +4194,6 @@ class pglDialogs:
                 scriptPath = Path(__file__).parent / "pglTraitsDialogStandalone.py"
                 command = [sys.executable, str(scriptPath), str(inFile), str(outFile)]
                 if width is not None: command.append(str(width))
-                pglDialogs._announceDialog(None, "settings")
                 if pglRemoteDialog._isRemote():
                     errorPath = tmpDir / "stderr.log"
                     with errorPath.open("wb") as stderr:
