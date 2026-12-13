@@ -90,10 +90,21 @@ class _pglTraitFlowLayout(QLayout):
         super().setGeometry(rect)
         self._arrange(rect, measureOnly=False)
 
+    def _stretches(self, item):
+        widget = item.widget()
+        return widget is not None and bool(widget.property("pglStretch"))
+
     def _itemMetrics(self, item):
         """Return the allocated control size and font-aware separation."""
         widget = item.widget()
         size = item.sizeHint().expandedTo(item.minimumSize())
+        if widget is not None:
+            # Read widths from the widget itself; the item's cached hints can
+            # lag a later text or style change and let the line overflow.
+            minimumWidth = max(widget.minimumWidth(), widget.minimumSizeHint().width())
+            # Stretchable items wrap at their minimum width and grow in _arrange.
+            width = minimumWidth if self._stretches(item) else max(minimumWidth, widget.sizeHint().width())
+            size = QSize(width, size.height())
 
         characterGap = (
             max(1, widget.fontMetrics().horizontalAdvance("  "))
@@ -189,15 +200,35 @@ class _pglTraitFlowLayout(QLayout):
                 y += max(previousLineGap, lineGap)
 
             if not measureOnly:
-                for item, size, offsetX in line:
+                # Share the spare width on this line among stretchable items,
+                # up to each item's maximum width.
+                widths = [size.width() for _, size, _ in line]
+                gaps = [offsetX - (line[index - 1][2] + widths[index - 1]) if index else offsetX for index, (_, _, offsetX) in enumerate(line)]
+                spare = availableWidth - (line[-1][2] + widths[-1])
+                growing = [index for index, (item, _, _) in enumerate(line) if self._stretches(item)]
+                while spare > 0 and growing:
+                    share = max(1, spare // len(growing))
+                    stillGrowing = []
+                    for index in growing:
+                        add = min(share, spare, line[index][0].maximumSize().width() - widths[index])
+                        widths[index] += max(0, add)
+                        spare -= max(0, add)
+                        if add >= share: stillGrowing.append(index)
+                        if spare <= 0: break
+                    growing = stillGrowing
+
+                offsetX = 0
+                for index, (item, size, _) in enumerate(line):
+                    offsetX += gaps[index]
                     # Center short checkboxes beside the taller inline pair.
                     itemY = y + (lineHeight - size.height()) // 2
                     item.setGeometry(QRect(
                         rect.x() + margins.left() + offsetX,
                         itemY,
-                        size.width(),
+                        widths[index],
                         size.height(),
                     ))
+                    offsetX += widths[index]
 
             y += lineHeight
             previousLineGap = lineGap
@@ -239,11 +270,13 @@ class _pglToolTipFilter(QObject):
 class _pglCompactTraitGroup:
     """Manage individual controls without hiding their neighboring traits."""
 
-    def __init__(self, formLayout, container, entries, pair=None):
+    def __init__(self, formLayout, container, entries, units=None):
         self.formLayout = formLayout
         self.container = container
         self.entries = entries
-        self.pair = pair
+        # (unitWidget, entries) for controls wrapped with an inline label or
+        # their controlling Boolean; the unit shows while any entry is visible
+        self.units = units or []
         self.visibility = {
             id(entry["widget"]): bool(entry["trait"].metadata.get("visible", True))
             for entry in entries
@@ -258,11 +291,10 @@ class _pglCompactTraitGroup:
             widget = entry["widget"]
             widget.setVisible(self.visibility[id(widget)])
 
-        if self.pair is not None:
-            pairWidget, pairEntries = self.pair
-            pairWidget.setVisible(any(
+        for unitWidget, unitEntries in self.units:
+            unitWidget.setVisible(any(
                 self.visibility[id(entry["widget"])]
-                for entry in pairEntries
+                for entry in unitEntries
             ))
 
         self.formLayout.setRowVisible(
@@ -270,6 +302,24 @@ class _pglCompactTraitGroup:
         )
         self.container.layout().invalidate()
         self.container.updateGeometry()
+
+
+#####################################################################
+# Grey an inline label together with its control
+#####################################################################
+class _pglEnabledMirror(QObject):
+    """Keep a label's enabled state equal to its control's, e.g. under contingentOn."""
+    # ================================================================
+    def __init__(self, control, label):
+        super().__init__(control)
+        self.label = label
+        label.setEnabled(control.isEnabled())
+        control.installEventFilter(self)
+
+    # ================================================================
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.EnabledChange: self.label.setEnabled(watched.isEnabled())
+        return False
 
 
 class _pglCompactRowLayout:
@@ -2906,9 +2956,19 @@ class _pglTraitsDialog(QDialog):
                 Pair it with its immediately following controlling Boolean.
                 Subsequent consecutive Booleans may join the row.
 
+            sameRow=True on a text field, number, dropdown or Boolean:
+                Put the control on the previous control's row, which can be an
+                ordinary row, a Boolean row or an inline pair. Text fields,
+                numbers and dropdowns show their traitDisplayName (or name)
+                to their left. The first control is also labeled when the row
+                has its own rowLabel. An inlineContingent text field with
+                sameRow joins together with its controlling Boolean.
+
         Group boundaries:
-            A non-Boolean, a different settings scope, another explicit
-            rowLabel, rowBreakBefore, or rowBreakAfter.
+            A control that is not a Boolean and has no sameRow (Booleans
+            join only rows started by rowLabel or an inline pair), a
+            different settings scope, another explicit rowLabel,
+            rowBreakBefore, or rowBreakAfter.
 
         Reuses existing controls, setters, and contingency registrations.
         No consolidate metadata is used.
@@ -2947,83 +3007,124 @@ class _pglTraitsDialog(QDialog):
                 and left["settingsKey"] == right["settingsKey"]
             )
 
+        def sameRow(entry):
+            return visible(entry) and bool(metadata(entry).get("sameRow", False))
+
+        def inlineKind(entry):
+            """How a control appears in a shared row, or None if it cannot share one."""
+            trait, widget = entry.get("trait"), entry["widget"]
+            if isinstance(trait, Bool): return "checkbox" if isinstance(widget, QCheckBox) else None
+            # settings lists add dependent rows; paths and set buttons are composite editors
+            if isinstance(trait, List) and "settingsListKey" in trait.metadata: return None
+            if isinstance(trait, Unicode): return "labeled" if isinstance(widget, QLineEdit) else None
+            # Floats with finite bounds use a slider and need the full row width
+            if isinstance(trait, Float) and trait.min is not None and trait.max is not None and math.isfinite(trait.min) and math.isfinite(trait.max): return None
+            if isinstance(trait, (Int, Float)) or isinstance(widget, QComboBox): return "labeled"
+            return None
+
+        warned = set()
+        def warnOnce(entry, message):
+            if entry["traitName"] in warned: return
+            warned.add(entry["traitName"])
+            pglMessages.warning(f"{entry['traitName']}: {message} Keeping ordinary layout.", level=1)
+
+        # The unit (one control, or an inline text field and its controlling
+        # Boolean) that starts at each row, or None if it cannot share a row.
+        units = []
+        for index, entry in enumerate(rows):
+            unit = None
+            if visible(entry):
+                entryMetadata = metadata(entry)
+                inlineText = isinstance(entry.get("trait"), Unicode) and isinstance(entry["widget"], QLineEdit) and entryMetadata.get("inlineContingent") is True
+                if inlineText:
+                    following = rows[index + 1] if index + 1 < len(rows) else None
+                    if (
+                        boolean(following)
+                        and sameScope(entry, following)
+                        and following["traitName"] == entryMetadata.get("contingentOn")
+                        and not entryMetadata.get("rowBreakAfter", False)
+                        and not metadata(following).get("rowBreakBefore", False)
+                        and "rowLabel" not in metadata(following)
+                    ):
+                        unit = {"kind": "pair", "entries": [entry, following]}
+                    else:
+                        pglMessages.warning(
+                            f"{entry['traitName']}: inlineContingent requires an "
+                            "immediately following visible controlling Boolean "
+                            "without an intervening row break. Keeping ordinary layout."
+                        )
+                else:
+                    kind = inlineKind(entry)
+                    if kind is not None: unit = {"kind": kind, "entries": [entry]}
+            units.append(unit)
+
         plans = []
         index = 0
 
         while index < len(rows):
             first = rows[index]
-            if not visible(first):
+            unit = units[index]
+
+            # A sameRow control reaching here could not join the row before it.
+            if sameRow(first):
+                warnOnce(first, "sameRow needs a text field, number, dropdown or Boolean before it in the same section, without a row break, and the control itself must be one of these.")
+            if unit is None:
                 index += 1
                 continue
 
             firstMetadata = metadata(first)
-            pairCount = 0
-
-            # Only plain text editors participate in inline pairing.
-            # Composite path/action editors retain their existing layout.
-            inlineText = (
-                isinstance(first.get("trait"), Unicode)
-                and isinstance(first["widget"], QLineEdit)
-                and firstMetadata.get("inlineContingent") is True
-            )
-
-            if inlineText:
-                following = rows[index + 1] if index + 1 < len(rows) else None
-                controllerName = firstMetadata.get("contingentOn")
-
-                if (
-                    boolean(following)
-                    and sameScope(first, following)
-                    and following["traitName"] == controllerName
-                    and not firstMetadata.get("rowBreakAfter", False)
-                    and not metadata(following).get("rowBreakBefore", False)
-                    and "rowLabel" not in metadata(following)
-                ):
-                    members = [first, following]
-                    pairCount = 2
-                else:
-                    pglMessages.warning(
-                        f"{first['traitName']}: inlineContingent requires an "
-                        "immediately following visible controlling Boolean "
-                        "without an intervening row break. Keeping ordinary layout."
-                    )
-                    index += 1
-                    continue
-
-            elif boolean(first) and "rowLabel" in firstMetadata:
-                members = [first]
-
-            else:
-                # Neither existing opt-in mechanism starts a group here.
-                index += 1
-                continue
-
-            nextIndex = index + len(members)
+            # Existing behavior: Booleans join rows started by an inline pair or a rowLabel Boolean
+            joinBooleans = unit["kind"] == "pair" or (unit["kind"] == "checkbox" and "rowLabel" in firstMetadata)
+            members = [unit]
+            hasSameRow = False
+            nextIndex = index + len(unit["entries"])
 
             while nextIndex < len(rows):
                 candidate = rows[nextIndex]
 
-                if metadata(members[-1]).get("rowBreakAfter", False): break
-                if not boolean(candidate): break
+                if metadata(members[-1]["entries"][-1]).get("rowBreakAfter", False): break
                 if not sameScope(first, candidate): break
                 if metadata(candidate).get("rowBreakBefore", False): break
                 if "rowLabel" in metadata(candidate): break
 
-                members.append(candidate)
-                nextIndex += 1
+                if sameRow(candidate):
+                    if units[nextIndex] is None: break
+                    candidateUnit = units[nextIndex]
+                    hasSameRow = True
+                elif joinBooleans and boolean(candidate):
+                    candidateUnit = {"kind": "checkbox", "entries": [candidate]}
+                else:
+                    break
 
-            plans.append((members, pairCount))
+                members.append(candidateUnit)
+                nextIndex += len(candidateUnit["entries"])
+
+            # A lone control without an explicit starter keeps its ordinary row.
+            if len(members) == 1 and not joinBooleans:
+                index += 1
+                continue
+
+            plans.append((members, hasSameRow))
             index = nextIndex
 
-        for members, pairCount in plans:
-            self._makeCompactTraitRow(members, pairCount)
+        for members, hasSameRow in plans:
+            self._makeCompactTraitRow(members, hasSameRow)
 
     ################################################################
     # Build one grouped row from already-registered controls
     ################################################################
-    def _makeCompactTraitRow(self, entries, pairCount=0):
-        """Move controls without replacing their signals or backing objects."""
+    def _makeCompactTraitRow(self, units, hasSameRow=False):
+        """
+        Move controls without replacing their signals or backing objects.
+
+        units is a list of {"kind": "checkbox" | "pair" | "labeled", "entries": [...]}.
+        Rows with sameRow members use narrower text fields and label each
+        text field, number and dropdown after the first, to the left of the
+        control; the first is also labeled when the row has its own rowLabel.
+        Text fields, numbers and dropdowns stretch to fill each line.
+        """
         form = self.formLayout
+        entries = [entry for unit in units for entry in unit["entries"]]
         first = entries[0]
         trait = first["trait"]
 
@@ -3046,42 +3147,64 @@ class _pglTraitsDialog(QDialog):
         container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         flow = _pglTraitFlowLayout(container)
 
-        pair = None
-        if pairCount:
-            pairWidget = QWidget()
-            pairLayout = QHBoxLayout(pairWidget)
-            pairLayout.setContentsMargins(0, 0, 0, 0)
-            pairLayout.setSpacing(8)
+        def displayName(entry):
+            return str(entry["trait"].metadata.get("traitDisplayName", entry["traitName"]))
 
-            textEntry, controllerEntry = entries[:2]
-            textWidget = textEntry["widget"]
-            textWidget.setMinimumWidth(160)
-            textWidget.setMaximumWidth(240)
-            textWidget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-
-            controller = controllerEntry["widget"]
-            controller.setText(str(controllerEntry["trait"].metadata.get(
-                "traitDisplayName", controllerEntry["traitName"]
-            )))
-            controller.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
-
-            pairLayout.addWidget(textWidget)
-            pairLayout.addWidget(controller)
-            flow.addWidget(pairWidget)
-            pair = (pairWidget, entries[:2])
-
-        for entry in entries[pairCount:]:
+        def addCheckbox(entry, layout):
             checkbox = entry["widget"]
-            checkbox.setText(str(entry["trait"].metadata.get(
-                "traitDisplayName", entry["traitName"]
-            )))
+            checkbox.setText(displayName(entry))
             checkbox.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
-            flow.addWidget(checkbox)
+            layout.addWidget(checkbox)
+
+        unitWidgets = []
+        labelFirst = hasSameRow and "rowLabel" in trait.metadata
+        for unitIndex, unit in enumerate(units):
+            if unit["kind"] == "checkbox":
+                addCheckbox(unit["entries"][0], flow)
+                continue
+
+            # A text field, number or dropdown, with its inline label and/or
+            # its controlling Boolean, moves through the row as one item.
+            unitWidget = QWidget()
+            unitLayout = QHBoxLayout(unitWidget)
+            unitLayout.setContentsMargins(0, 0, 0, 0)
+            unitLayout.setSpacing(8)
+
+            entry = unit["entries"][0]
+            control = entry["widget"]
+            # inline label to the left of the control, kept at its natural width
+            if hasSameRow and (unitIndex > 0 or labelFirst):
+                label = QLabel(displayName(entry))
+                label.setToolTip(self._helpText(entry["traitName"], entry["trait"]))
+                # match the checkbox descriptions beside it
+                label.setStyleSheet("QLabel { color: #000000; } QLabel:disabled { color: #6b7078; }")
+                label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                unitLayout.addWidget(label)
+                _pglEnabledMirror(control, label)
+
+            # Minimum widths decide where the row wraps; the flow layout then
+            # stretches these units so each line fills the row.
+            if isinstance(control, QLineEdit):
+                control.setMinimumWidth(80 if hasSameRow else 160)
+            elif isinstance(control, QComboBox):
+                # drop the full-row minimum width; size to the choices
+                control.setMinimumWidth(0)
+            else:
+                # number editors: narrow the step buttons, which the dialog
+                # stylesheet otherwise widens for full rows
+                control.setStyleSheet("QPushButton { min-width: 28px; max-width: 28px; padding: 2px 4px; }")
+            control.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            unitLayout.addWidget(control, 1)
+            unitWidget.setProperty("pglStretch", True)
+
+            if unit["kind"] == "pair":
+                addCheckbox(unit["entries"][1], unitLayout)
+
+            flow.addWidget(unitWidget)
+            unitWidgets.append((unitWidget, unit["entries"]))
 
         # Existing naming remains the fallback when no row label is supplied.
-        rowLabelText = trait.metadata.get(
-            "rowLabel", trait.metadata.get("traitDisplayName", first["traitName"])
-        )
+        rowLabelText = trait.metadata.get("rowLabel", displayName(first))
         rowLabel = QLabel(str(rowLabelText))
         rowLabel.setObjectName("traitLabel")
         rowLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -3089,7 +3212,7 @@ class _pglTraitsDialog(QDialog):
 
         form.insertRow(firstRow, rowLabel, container)
 
-        group = _pglCompactTraitGroup(form, container, entries, pair=pair)
+        group = _pglCompactTraitGroup(form, container, entries, units=unitWidgets)
         adapter = _pglCompactRowLayout(form, group)
 
         for entry in entries:
