@@ -3680,6 +3680,21 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         plt.show()        
 
     # ================================================================
+    def getBitDepthValidation(self, bitDepth):
+        '''
+        The latest pglDisplayCalibration.validateBitDepth result for one frame buffer bit depth.
+
+        Args:
+            bitDepth (str): colorBitDepth setting, e.g. "10 bit"
+
+        Returns:
+            dict or None: the result (its "behavesLike" is "finer than 8 bit", "8 bit" or
+            "too noisy to tell"), or None if that bit depth has not been validated
+        '''
+        results = [r for r in self.bitDepthValidation if r.get("bitDepth") == bitDepth]
+        return results[-1] if results else None
+
+    # ================================================================
     def displayBitDepthValidation(self, validationID=None, fig=None):
         '''
         Plot the results of pglDisplayCalibration.validateBitDepth saved with this calibration.

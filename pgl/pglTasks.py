@@ -351,10 +351,72 @@ class pglBarTask(pglTask):
 class pglTestTask(pglTask):
     responseText = ""
     eventDescription = ""
+    # frame buffer bit depth text, worked out once the screen is open
+    _colorBitDepthText = None
+    # key and eat keys settings text, worked out once
+    _keySettingsText = None
+    _eatKeysText = None
+
+    ########################
+    def _getKeySettingsText(self):
+        '''
+        Text for the experiment's keys (start and end only when enabled) and for which
+        keys are suppressed from other applications.
+        '''
+        settings = self.e.settings
+        keys = []
+        if settings.enableStartKey and settings.startKey: keys.append(f"start: {settings.startKey}")
+        if settings.endKey: keys.append(f"end: {settings.endKey}")
+        keys.append(f"volume trigger: {settings.volumeTriggerKey or 'none'}")
+        keys.append(f"response: {settings.responseKeys or 'none'}")
+
+        # all keys covers the others; otherwise list experiment keys and special keys
+        if settings.eatAllKeys:
+            eaten = ["all keys (escape still ends the experiment)"]
+        else:
+            eaten = []
+            if settings.eatKeys: eaten.append("experiment keys")
+            if settings.eatSpecialKeys and settings.specialKeysToEat: eaten.append(f"special keys: {settings.specialKeysToEat}")
+        return "keys: " + ", ".join(keys), "eat keys: " + (", ".join(eaten) or "none")
+
+    ########################
+    def _getColorBitDepthText(self):
+        '''
+        The frame buffer bit depth, e.g. "10 bit (validated)". 8 bit is assumed to work; deeper
+        bit depths say whether pglDisplayCalibration.validateBitDepth measured them with the
+        display's luminance calibration.
+        '''
+        bitDepth = self.pgl.colorBitDepth
+        if bitDepth == "8 bit": return bitDepth
+        result = None
+        if self.e.state.display.luminanceCalibration[0] != "None":
+            luminance = self.e.getDisplayCalibrations().luminance
+            if luminance is not None: result = luminance.getBitDepthValidation(bitDepth)
+        if result is None: return f"{bitDepth} (unvalidated)"
+        status = {"finer than 8 bit": "validated", "8 bit": "validation failed: measured as 8 bit", "too noisy to tell": "validation inconclusive"}.get(result.get("behavesLike"), "unvalidated")
+        return f"{bitDepth} ({status})"
+
     def updateScreen(self):
         # put upt the bulls eye
         self.pgl.bullseye()
-        
+
+        # draw the text above the experiment's stencil so all of it shows, then
+        # turn the stencil back on (other tasks always draw inside the stencil)
+        stencil = self.pgl.currentStencil
+        if stencil: self.pgl.stencilSelect(0)
+        try:
+            self._displayText()
+        finally:
+            if stencil: self.pgl.stencilSelect(stencil)
+
+    ########################
+    def _displayText(self):
+        # screen dimensions, top right
+        self.pgl.text(f"[distance: {self.pgl.distanceToScreen.cm:.1f} cm]", line=1, xAlign=1, x=self.pgl.screenWidth.deg/2)
+        self.pgl.text(f"[{self.pgl.screenWidth.cm} x {self.pgl.screenHeight.cm}] cm", line=2, xAlign=1, x=self.pgl.screenWidth.deg/2)
+        self.pgl.text(f"[{self.pgl.screenWidth.deg:.1f} x {self.pgl.screenHeight.deg:.1f}] deg", line=3, xAlign=1, x=self.pgl.screenWidth.deg/2)
+        self.pgl.text(f"[{self.pgl.screenWidth.pix} x {self.pgl.screenHeight.pix}] pixels frameRate: {self.pgl.frameRate}", line=4, xAlign=1, x=self.pgl.screenWidth.deg/2)
+
         # display how to end
         self.pgl.text("Press 'ESC' to quit", line=1, xAlign=-1, x=-self.pgl.screenWidth.deg/2)
         
@@ -377,14 +439,27 @@ class pglTestTask(pglTask):
             if self.responseText != "":
                 self.pgl.text(self.responseText, line=6, xAlign=-1, x=-self.pgl.screenWidth.deg/2)
             
-            # add some more info about experiemnt
+            # add some more info about experiemnt, with the frame buffer bit depth on the same line
+            if self._colorBitDepthText is None: self._colorBitDepthText = self._getColorBitDepthText()
             if self.e.state.display.luminanceCalibration[0] == "None":
-                self.pgl.text(f"No luminance calibration", line=-1, xAlign=1, x=self.pgl.screenWidth.deg/2)
+                self.pgl.text(f"No luminance calibration, {self._colorBitDepthText}", line=-1, xAlign=1, x=self.pgl.screenWidth.deg/2)
             elif self.e.settings.calibrateForGamma[0] == 0:
-                self.pgl.text(f"Using default gamma table", line=-1, xAlign=1, x=self.pgl.screenWidth.deg/2)
+                self.pgl.text(f"Using default gamma table, {self._colorBitDepthText}", line=-1, xAlign=1, x=self.pgl.screenWidth.deg/2)
             else:
-                self.pgl.text(f"gamma: {self.e.settings.calibrateForGamma[0]} using calibration: {self.e.state.calibrations.get('luminance', self.e.state.display.luminanceCalibration[0])}", line=-1, xAlign=1, x=self.pgl.screenWidth.deg/2)
+                self.pgl.text(f"gamma: {self.e.settings.calibrateForGamma[0]} using calibration: {self.e.state.calibrations.get('luminance', self.e.state.display.luminanceCalibration[0])}, {self._colorBitDepthText}", line=-1, xAlign=1, x=self.pgl.screenWidth.deg/2)
             
+            # selected hardware above the display calibration info: digitalIO, devices, then eyetracker
+            settings = self.e.settings
+            eyetracker = settings.eyetracker[0] if settings.eyetracker else "None"
+            self.pgl.text(f"eyetracker: {eyetracker}", line=-4, xAlign=1, x=self.pgl.screenWidth.deg/2)
+            self.pgl.text(f"devices: {', '.join(settings.devices) or 'None'}", line=-3, xAlign=1, x=self.pgl.screenWidth.deg/2)
+            self.pgl.text(f"digitalIO: {', '.join(settings.digitalIO) or 'None'}", line=-2, xAlign=1, x=self.pgl.screenWidth.deg/2)
+
+            # key settings above the key press notices, and eat keys settings above those
+            if self._keySettingsText is None: self._keySettingsText, self._eatKeysText = self._getKeySettingsText()
+            self.pgl.text(self._eatKeysText, line=-3, xAlign=-1, x=-self.pgl.screenWidth.deg/2)
+            self.pgl.text(self._keySettingsText, line=-2, xAlign=-1, x=-self.pgl.screenWidth.deg/2)
+
             # display events
             if self.eventDescription != "":
                 self.pgl.text(self.eventDescription, line=-1, xAlign=-1, x=-self.pgl.screenWidth.deg/2)

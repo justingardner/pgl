@@ -21,6 +21,9 @@ class pglDraw:
     """
     pglDraw class for drawing operations.
     """
+    # stencil plane selected for drawing (0 = none), kept by stencilSelect()
+    currentStencil = 0
+
     def __init__(self):   
         # set current line starting at top of screen
         self.currentLine = 1
@@ -658,6 +661,8 @@ class pglDraw:
             Initialization includes a flush. Resizing the display invalidates
             existing masks when the renderer recreates its stencil texture.
         """
+        # drawing now writes the stencil plane; no stencil is selected for drawing
+        self.currentStencil = 0
         # Make sure that a screen is open.
         if not self.isOpen():
             pglMessages.warning("No screen is open.")
@@ -759,6 +764,7 @@ class pglDraw:
         if success is None or not np.all(np.asarray(success) != 0):
             pglMessages.warning("Could not finish stencil creation.")
             return None
+        self.currentStencil = 0
 
         return self.commandResults
 
@@ -800,6 +806,8 @@ class pglDraw:
             pglMessages.warning("Could not select stencil.")
             return None
 
+        # remembered so a caller can draw without the stencil and then restore it
+        self.currentStencil = int(stencilNumber)
         return self.commandResults        
     
     ################################################################
@@ -1119,11 +1127,7 @@ class pglDraw:
                 self.text(f"-{radius:.1f}", x=0, y=-radius, color=color, fontSize=fontSize, yAlign=0, xAlign=1)
                 self.text(f"{radius:.1f}", x=radius, y=0, color=color, fontSize=fontSize, yAlign=1, xAlign=0)
                 self.text(f"-{radius:.1f}", x=-radius, y=0, color=color, fontSize=fontSize, yAlign=1, xAlign=0)
-        
-        self.text(f"[distance: {self.distanceToScreen.cm:.1f} cm]", line=1, xAlign=1, x=self.screenWidth.deg/2)
-        self.text(f"[{self.screenWidth.cm} x {self.screenHeight.cm}] cm", line=2, xAlign=1, x=self.screenWidth.deg/2)
-        self.text(f"[{self.screenWidth.deg:.1f} x {self.screenHeight.deg:.1f}] deg", line=3, xAlign=1, x=self.screenWidth.deg/2)
-        self.text(f"[{self.screenWidth.pix} x {self.screenHeight.pix}] pixels frameRate: {self.frameRate}", line=4, xAlign=1, x=self.screenWidth.deg/2)
+
 
         # draw polar angle lines
         for angle in np.arange(0, 360, 15):

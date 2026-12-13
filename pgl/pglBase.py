@@ -235,6 +235,8 @@ class pglBase:
 
         # mglMetal starts with an 8 bit frame buffer
         self.colorBitDepth = "8 bit"
+        # a new screen has no stencil selected
+        self.currentStencil = 0
 
         # clear screen
         if backgroundColor is None:

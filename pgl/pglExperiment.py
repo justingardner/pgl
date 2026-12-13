@@ -2080,6 +2080,9 @@ class pglExperiment(pglExperimentBase):
             ################################################################
             if self.state.startKeyCode is not None or self.settings.startOnVolumeTrigger:
                 while not self.state.experimentStarted:
+                    # Background first on every start screen. With a stencil, frames
+                    # start black and clearScreen paints the background inside it.
+                    self.pgl.clearScreen(self.settings.backgroundColor)
                     if manualPreStart:
                         self.pgl.text(
                             f"Press {self.settings.startKey} key to make experiment start",
@@ -2087,11 +2090,14 @@ class pglExperiment(pglExperimentBase):
                         )
                     elif self.settings.startOnVolumeTrigger:
                         screen = self.settings.startScreen[0]
-                        if screen in ("blank", "fixation cross"):
-                            self.pgl.clearScreen(self.settings.backgroundColor)
-                            if screen == "fixation cross": self.pgl.fixationCross()
+                        if screen == "fixation cross":
+                            self.pgl.fixationCross()
                         elif screen == "waiting message":
-                            self.pgl.text("Waiting for volume trigger to start experiment", y=0)
+                            # name everything that starts the experiment; an enabled startKey also starts it
+                            if self.state.startKeyCode is not None:
+                                self.pgl.text(f"Waiting for volume trigger or {self.settings.startKey} key to start experiment", y=0)
+                            else:
+                                self.pgl.text("Waiting for volume trigger to start experiment", y=0)
                     else:
                         self.pgl.text(
                             f"Press {self.settings.startKey} key to start experiment",
