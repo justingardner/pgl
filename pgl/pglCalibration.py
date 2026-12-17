@@ -1505,7 +1505,7 @@ class pglDisplayCalibration():
 
         return data
             
-    def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True):
+    def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True, lowestMeasurableValue=None):
         '''
         User faceing function which runs the luminance calibration process. It will get a luminance calibration
         and then validate that you get a linear gamma (gamma=1.0) if runValidation is set and a 2.2 gamma
@@ -1529,6 +1529,9 @@ class pglDisplayCalibration():
                 starts at the lowest measured value. Saved with the calibration; can be changed later.
             runColorValidation (bool): If True (default) and the spectrum was measured, validate
                 color conversion with the new luminance and spectral calibrations (see validateColor).
+            lowestMeasurableValue (float): Gray level (0-1) of the lowest level the device can measure,
+                to skip the search for it (e.g. from the "Measurable range" printed by an earlier
+                calibration of the same display and device). None (default) searches.
             runBitDepthValidation (bool): If True (default), measure whether the display shows more
                 than 8 bits per color, comparing an 8 bit with a 10 bit frame buffer (see validateBitDepth).
                 None does so only when the settings' colorBitDepth is more than 8 bit.
@@ -1561,9 +1564,10 @@ class pglDisplayCalibration():
 
         # print the plan: each step's keyword is also the title of its progress bar
         device = self.luminanceCalibrationDevice
-        plan = [("Calibrating luminance", f"measure {nSteps} gray levels x {nRepeats} repeat{'s' if nRepeats != 1 else ''} with a linear gamma table, after finding the lowest and highest measurable levels")]
-        if runValidation: plan.append(("Validating gamma 1.0", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 1.0, which should be linear"))
-        if runGammaValidation: plan.append(("Validating gamma 2.2", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 2.2"))
+        startText = "after finding the lowest measurable gray level" if lowestMeasurableValue is None else f"from gray {lowestMeasurableValue:g} (lowestMeasurableValue) to 1"
+        plan = [("Calibrating luminance", f"measure {nSteps} gray levels x {nRepeats} repeat{'s' if nRepeats != 1 else ''} with a linear gamma table, {startText}")]
+        if runValidation: plan.append(("Validating gamma 1.0", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 1.0, which should be linear, starting at the lowest level the calibration could measure"))
+        if runGammaValidation: plan.append(("Validating gamma 2.2", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 2.2, starting at the lowest level the calibration could measure"))
         if runSpectrum: plan.append(("Measuring spectrum", f"measure the spectra of {len(self.defaultSpectrumTestColors)} colors (primaries, black, white and secondaries)"))
         if runColorValidation: plan.append(("Validating color", "measure DKL test colors converted with the new luminance and spectral calibrations, at gamma 1.0 and 2.2"))
         if runBitDepthValidation: plan.append(("Validating bit depth", f"measure small gray steps with {bitDepths[0]} and {bitDepths[1]} frame buffers (16 steps x 16 repeats each; set runBitDepthValidation=False to skip)"))
@@ -1587,7 +1591,7 @@ class pglDisplayCalibration():
         
         # run calibraiton
         startStep("Calibrating luminance")
-        self.luminanceCalibrationData = self._calibrateLuminance(e, settingsName, nRepeats, nSteps, validate=False, extrapolateLowLuminance=extrapolateLowLuminance)
+        self.luminanceCalibrationData = self._calibrateLuminance(e, settingsName, nRepeats, nSteps, validate=False, extrapolateLowLuminance=extrapolateLowLuminance, lowestMeasurableValue=lowestMeasurableValue, lowestMeasurableSource=None if lowestMeasurableValue is None else "given by lowestMeasurableValue")
         self.luminanceCalibrationData.display()
 
         # run validation
@@ -1678,6 +1682,10 @@ class pglDisplayCalibration():
         inverseGammaTable = self.luminanceCalibrationData.calculateInverseGamma(gamma=gamma)
         if inverseGammaTable is None: return None
         
+        # start at the lowest gray level the gamma table maps to a level the calibration could
+        # measure, so the search for the lowest measurable level is not repeated
+        lowestValue, lowestSource = self._lowestMeasurableValidationValue(inverseGammaTable)
+
         # Run calibration with the inverse gamma table
         luminanceValidationData = self._calibrateLuminance(
             e,
@@ -1686,7 +1694,9 @@ class pglDisplayCalibration():
             nSteps=nSteps,
             validate=True,
             inverseGammaTable=inverseGammaTable,
-            validationGamma=gamma
+            validationGamma=gamma,
+            lowestMeasurableValue=lowestValue,
+            lowestMeasurableSource=lowestSource
         )
         
         # save the gamma that we were trying to achieve
@@ -1699,6 +1709,26 @@ class pglDisplayCalibration():
             
         return luminanceValidationData
  
+    # ================================================================
+    def _lowestMeasurableValidationValue(self, inverseGammaTable):
+        '''
+        The lowest gray level to validate with inverseGammaTable: the first one the table maps to
+        a display output at or above the lowest level measured in the luminance calibration (made
+        with a linear table). Returns (value, description), or (None, None) to search instead.
+        '''
+        values, measurements, _, _ = self.luminanceCalibrationData.getMedianMeasurements()
+        values, measurements = np.asarray(values, dtype=float), np.asarray(measurements, dtype=float)
+        measured = values[np.isfinite(measurements)]
+        if len(measured) == 0: return (None, None)
+        lowestOutput = float(np.min(measured))
+        # gray levels whose output on every channel reaches that level
+        table = np.minimum.reduce([np.asarray(channel, dtype=float) for channel in inverseGammaTable])
+        reached = np.nonzero(table >= lowestOutput - 1e-9)[0]
+        if len(reached) == 0: return (None, None)
+        value = reached[0] / (len(table) - 1)
+        if lowestOutput <= 0: return (value, "black was measurable in the calibration")
+        return (value, f"calculated from the calibration: the gamma table maps it to gray {lowestOutput:.4f}, the lowest level measured")
+
     ################################################################
     # Spectral calibration
     ################################################################
@@ -2123,7 +2153,7 @@ class pglDisplayCalibration():
                 "staircase": np.asarray(staircase).tolist(), "rmsLine": rmsLine, "rmsStaircase": rmsStaircase, "step": step, "stepToNoise": stepToNoise, "behavesLike": behavesLike}
 
     # ================================================================
-    def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None, extrapolateLowLuminance=True, validationGamma=1.0):
+    def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None, extrapolateLowLuminance=True, validationGamma=1.0, lowestMeasurableValue=None, lowestMeasurableSource=None):
         '''
         Measure the display characteristics.
         
@@ -2135,6 +2165,9 @@ class pglDisplayCalibration():
             inverseGammaTable: Tuple of (R, G, B) gamma tables to apply for validation.
             extrapolateLowLuminance (bool): extrapolate below the lowest measurable value (see calibrateLuminance)
             validationGamma (float): gamma being validated, used for the progress bar title
+            lowestMeasurableValue (float): gray level (0-1) to start the full calibration at, skipping
+                the search for the lowest measurable level. None searches.
+            lowestMeasurableSource (str): where lowestMeasurableValue came from, for the range report
         '''
         
         # initialize calibration data
@@ -2151,8 +2184,15 @@ class pglDisplayCalibration():
         self.progressBar = None
         self.progressTitle = f"Validating gamma {validationGamma:g}" if validate else "Calibrating luminance"
         
-        # start with trying to measure min and max
-        self.calibrationMode = "minmax"
+        # start with trying to measure min and max, unless the lowest measurable level is known
+        self._searchLuminance = {}
+        self.lowestMeasurableSource = lowestMeasurableSource
+        if lowestMeasurableValue is None:
+            self.calibrationMode = "minmax"
+        else:
+            self.minCalibrationVal = float(lowestMeasurableValue)
+            self.maxCalibrationVal = 1.0
+            self.calibrationMode = "full"
         
         # get calibration date and time
         self.currentLuminanceCalibrationData.creationDateTime = datetime.now()
@@ -2195,24 +2235,23 @@ class pglDisplayCalibration():
         except Exception as ex:
             pglMessages.warning(f"Could not get display info: {ex}")
         
-        # set the current display
-        self.setDisplay()
-
         # now, tell operator to make sure everything is setup before continuing
         if validate:
             pglMessages.message("Starting validation measurement...")
             pglMessages.printHeader("Validating calibration with inverse gamma")
 
-        # find the measurable range first. Failures are expected there, so the device's
-        # warnings about them are suppressed until the full calibration starts
-        pglMessages.printHeader("Finding the measurable range")
-        pglMessages.print("Measuring white (gray 1.0), then black (gray 0.0). If black is too dim to measure, a bisection search finds the")
-        pglMessages.print("lowest gray level that can be measured. Failed measurements are expected here, so the device's warnings about")
-        pglMessages.print("them are not shown; each result is listed below. Warnings are shown again during the full calibration.")
-        self._searchLuminance = {}
+        # find the measurable range first (unless it is known). Failures are expected there, so
+        # the device's warnings about them are suppressed until the full calibration starts
         device = self.luminanceCalibrationDevice
-        device.quietErrors = True
+        if self.calibrationMode == "minmax":
+            pglMessages.printHeader("Finding the measurable range")
+            pglMessages.print("Measuring white (gray 1.0), then black (gray 0.0). If black is too dim to measure, a bisection search finds the")
+            pglMessages.print("lowest gray level that can be measured. Failed measurements are expected here, so the device's warnings about")
+            pglMessages.print("them are not shown; each result is listed below. Warnings are shown again during the full calibration.")
+            device.quietErrors = True
         try:
+            # set the current display (for a known range this prints the range report)
+            self.setDisplay()
             # loop to set display and make measurements
             while (self.setDisplay() != -1):
                 # make a measurement
@@ -2402,10 +2441,12 @@ class pglDisplayCalibration():
         searchLuminance = getattr(self, "_searchLuminance", {})
         def describe(value):
             measured = [m for m in searchLuminance.get(value, []) if np.isfinite(m)]
-            return f"gray {value:.4f} = {np.median(measured):.4g} {units}" if measured else f"gray {value:.4f} (not measured)"
+            return f"gray {value:.4f} = {np.median(measured):.4g} {units}" if measured else f"gray {value:.4f}"
         pglMessages.printHeader(f"Measurable range: gray {self.minCalibrationVal:.4f} to {self.maxCalibrationVal:.4f}")
         lowest = describe(self.minCalibrationVal)
-        if self.minCalibrationVal > 0:
+        source = getattr(self, "lowestMeasurableSource", None)
+        if source: lowest += f" ({source})"
+        elif self.minCalibrationVal > 0:
             lowest += " (black is too dim to measure" + ("; the calibration extrapolates below this)" if self.currentLuminanceCalibrationData.extrapolateLowLuminance else ")")
         pglMessages.print(f"Lowest:  {lowest}")
         pglMessages.print(f"Highest: {describe(self.maxCalibrationVal)}")
