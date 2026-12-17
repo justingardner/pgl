@@ -2642,6 +2642,36 @@ class pglDisplaySettings(pglTraitSettings):
                 
     def saveDir(self):
         return pglSettingsManager.getDisplayDir(self) / "display.json"
+
+    # ================================================================
+    def refreshDisplayNum(self):
+        '''
+        Update currentDisplayNum from the displays connected now, matched by UUID, and return it
+        (-1 if this display is not connected). Display numbers are positions in macOS's list of
+        active displays, so they change when displays are connected, disconnected or reconfigured.
+        The windowed display is always 0. If the displays cannot be listed, currentDisplayNum is kept.
+        '''
+        if self.uuid == "windowed":
+            self.currentDisplayNum = 0
+            return 0
+        try:
+            import Quartz
+            import CoreFoundation
+            try:
+                from ColorSync import CGDisplayCreateUUIDFromDisplayID
+            except ImportError:
+                from Quartz import CGDisplayCreateUUIDFromDisplayID
+            error, active, _ = Quartz.CGGetActiveDisplayList(16, None, None)
+            if error: return self.currentDisplayNum
+            displayNum = -1
+            for iDisplay, displayID in enumerate(active or ()):
+                if str(CoreFoundation.CFUUIDCreateString(None, CGDisplayCreateUUIDFromDisplayID(displayID))) == self.uuid:
+                    displayNum = iDisplay
+                    break
+            self.currentDisplayNum = displayNum
+        except Exception as error:
+            pglMessages.warning(f"Could not check which displays are connected: {error}", level=1)
+        return self.currentDisplayNum
     
     def getCalibrations(self):
         '''

@@ -1183,6 +1183,9 @@ class pglExperiment(pglExperimentBase):
     class _RequiredDeviceUnavailable(RuntimeError):
         """Expected device unavailability; screen initialization must abort."""
 
+    class _DisplayUnavailable(RuntimeError):
+        """The display is not connected (or was disconnected); screen initialization must abort."""
+
     def initScreen(self, backgroundColor=-1, recordFlush=True, recordCommands=False, estimatedDuration=600, startRecording=True):
         '''
         Initialize the screen, start recording, and configure tasks.
@@ -1275,9 +1278,10 @@ class pglExperiment(pglExperimentBase):
                     screenHeight=self.state.display.windowSize[1],
                 )
             else:
-                whichScreen = self.state.display.currentDisplayNum
+                # display numbers change when displays are connected or disconnected, so check now
+                whichScreen = self.state.display.refreshDisplayNum()
                 if whichScreen == -1:
-                    raise RuntimeError(f"Display {self.state.display.name} is not connected.")
+                    raise self._DisplayUnavailable(f"Display {self.state.display.name} is not connected.")
 
                 # Compare the current display mode with the desired mode.
                 if self.state.display.setDisplayMode and self.state.display.displayModes:
@@ -1454,6 +1458,14 @@ class pglExperiment(pglExperimentBase):
                 self.state.openScreen = False
 
             # Existing recovery above records failure and attempts cleanup first.
+            if isinstance(error, self._DisplayUnavailable):
+                pglMessages.warning(
+                    f"Screen initialization was not completed: {error} Check that the display is "
+                    "connected and awake (see pgl.displaySettings()), or choose another display in "
+                    "pgl.settings(), then create the experiment again. Cleanup was attempted.",
+                    level=2,
+                )
+                return None
             if isinstance(error, self._RequiredDeviceUnavailable):
                 pglMessages.warning(
                     "Screen initialization was not completed: a required configured "
@@ -1486,8 +1498,14 @@ class pglExperiment(pglExperimentBase):
                 pglMessages.warning(f"Gamma is set to {settings.calibrateForGamma[0]} but no calibration found for display {display.name}")
                 return
         
-        # save the original gamma table
-        self.state.originalGammaTable = self.pgl.getGammaTable(display.currentDisplayNum)
+        # save the original gamma table. The display can disappear or be renumbered after it
+        # was chosen (e.g. disconnected, or reconfigured by a resolution change), so check again
+        if display.refreshDisplayNum() == -1:
+            raise self._DisplayUnavailable(f"Display {display.name} is no longer connected, so its gamma table cannot be set.")
+        try:
+            self.state.originalGammaTable = self.pgl.getGammaTable(display.currentDisplayNum)
+        except ValueError as error:
+            raise self._DisplayUnavailable(f"Could not read the gamma table of display {display.name} (display number {display.currentDisplayNum}): {error}") from error
 
         # set the gamma to whatever is at the top of the calibrateForGamma list,
         # using the same calibration that tasks get from getDisplayCalibrations()
