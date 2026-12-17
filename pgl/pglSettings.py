@@ -1209,7 +1209,7 @@ class pglSettingsManager:
     def getCalibrationDeviceSettings(cls, settingsName=None, returnSettingsList=False):
         """
         Get calibration device settings, one per implemented device, with saved
-        choices (port, default, measurement options) applied.
+        choices (port, default, measurement options, remote mode delay) applied.
 
         Args:
             settingsName: device name (e.g. "PR650" or "Minolta CS-100A"). None returns the default device.
@@ -1232,7 +1232,7 @@ class pglSettingsManager:
                 continue
             if not isinstance(saved, pglCalibrationDeviceSettings): continue
             # keep the implemented identity, take the user's choices
-            for traitName in ("uuid", "isDefault", "port", "portIdentity", "integrationTimeMs", "averageCount"):
+            for traitName in ("uuid", "isDefault", "port", "portIdentity", "integrationTimeMs", "averageCount", "remoteModeDelay"):
                 setattr(settings, traitName, getattr(saved, traitName))
 
         # make sure exactly one device is the default
@@ -1788,6 +1788,8 @@ class pglCalibrationDeviceSettings(pglTraitSettings):
     hasMeasurementOptions = Bool(False, visible=False, enabled=False, help="Whether this device uses the integration time and average count settings")
     integrationTimeMs = Int(0, min=0, max=6000, traitDisplayName="Integration time (ms)", contingentOn="hasMeasurementOptions", help="Measurement integration time in milliseconds. 0 lets the device choose (adaptive); otherwise 10-6000 ms.")
     averageCount = Int(1, min=1, max=99, traitDisplayName="Average count", contingentOn="hasMeasurementOptions", help="Number of measurements the device averages for each reading (1-99).")
+    hasRemoteModeDelay = Bool(False, visible=False, enabled=False, help="Whether this device enters remote mode only if its first command arrives a set time after power on (PR650)")
+    remoteModeDelay = Float(2.75, min=0.25, max=10.0, traitDisplayName="Remote mode delay (s)", contingentOn="hasRemoteModeDelay", help="Seconds from clicking that the PR650 is being turned on to its first command. Too early puts it in XFER mode (it then answers NAK), too late leaves it in local mode (Press MEASURE). Adjusted by the connect dialog and saved when it changes.")
 
     # ================================================================
     def discoverPort(self):
@@ -2859,6 +2861,7 @@ class pglSettings(pglTraitSettings):
     
     name = Unicode("default", help="Display name for these settings")
     displays = List(Instance(pglDisplaySettings), settingsListKey="name", highlightSelector=False, traitDisplayName="choose display", hideAll=True, help="Display - to edit display settings run pgl.displaySettings")
+    stencil = List(Instance(pglStencilSettings),settingsListKey="name",highlightSelector=False,hideAll=True,traitDisplayName="stencil",help="Stencil to use to mask portions of the screen (used for example in the scanner bore where you may want to mask out regions of the projection beyond the projection screen).\n\nEdit stencils with pgl.stencilSettings().\n\nNone disables stenciling.")
     calibrateForGamma = List(Float, default_value=[0, 1.0, 2.2], rowLabel="display settings", help="What gamma to target calibration for:\n\n0.0 = No calibration\n\n1.0=linear\n\n2.2 typical for images/movies")
     colorBitDepth = Enum(["8 bit", "10 bit", "16 bit float"], sameRow=True, default_value="8 bit", help="Bits per color of the frame buffer.\n\n8 bit (bgra8Unorm) gives 256 levels per primary. \n\n10 bit (bgr10a2Unorm: 10 bits each for red, green and blue plus 2 bits of alpha) gives 1024 levels per primary, if the display chain (GPU, cable and display) supports it; check with pglDisplayCalibration.validateBitDepth. Particular useful for threshold contrast displays. The 2 bits of alpha likely does not matter in practice because alpha blending of a texture for instance happens before the quatization to 2bits. The 2 bits of alpha is not used by mglMetal at all, it would only affect if mglMetal rendered on a semi-transparent background so that you could see other apps and the desktop through, which it does not.\n\n16 bit float (rgba16Float, half float per channel, steps of about 1/2048 near 1) is experimental: macOS may color manage it, and the display connection and panel still limit what is shown. See pgl.setColorBitDepth")
     dataPath = Unicode("~/data",help="Path to data directory").tag(isPath=True)
@@ -2883,7 +2886,6 @@ class pglSettings(pglTraitSettings):
     closeScreenOnEnd = Bool(True, rowLabel='end experiment', help="Whether to close the screen when the experiment ends")
     saveAbortedRunsToTrash = Bool(True, help="When a run is detected as aborted, saves that run into trash of the session directory")
     backgroundColor = List(trait=Float(min=0.0, max=1.0), default_value=[0.5, 0.5, 0.5],minlen=3,maxlen=3,help="Background color as a list of RGB values").tag(isRGB=True)
-    stencil = List(Instance(pglStencilSettings),settingsListKey="name",highlightSelector=False,hideAll=True,traitDisplayName="stencil",help="Stencil preset to use. Edit presets with pgl.stencilSettings(). None disables masking.")
     _digitalIO = List(Instance(pglItem),settingsListKey="name",multiSelect=True,style="dropdown",traitDisplayName="digitalIO",help="Select digital output devices and scanner-trigger acquisition.",visible=True)
     labJack = List(Instance(pglLabJackSettings),settingsListKey="name",highlightSelector=False,hideAll=True,traitDisplayName="LabJack preset",help="LabJack trigger-acquisition preset. Edit presets with pgl.labJackSettings(). Selecting a preset does not enable acquisition; select LabJack digital trigger under digitalIO.")        
     _devices = List(Instance(pglItem), settingsListKey="name", multiSelect=True, style="dropdown", traitDisplayName="devices", help="Select input devices for responses and scanner triggers", visible=True)

@@ -514,10 +514,14 @@ class pglSerial:
         '''
         self.serial = None
         self.port = None
+        # the last error opening or using the port, and whether the port stopped working (e.g. unplugged)
+        self.lastError = None
+        self.lost = False
         try:
             import serial
         except ImportError:
-            pglMessages.warning(f"Error: pyserial library is not installed. Please install it to use serial communication.")
+            self.lastError = "The pyserial library is not installed. Install it with: python -m pip install pyserial"
+            pglMessages.warning(self.lastError)
             return
 
        # parse arguments
@@ -556,8 +560,25 @@ class pglSerial:
         
         except Exception as e:
             # check for error on opening port
+            self.lastError = str(e)
             pglMessages.warning(f"Error connecting to serial port {port}: {e}")
             self.serial = None
+
+    # ================================================================
+    def _lose(self, error):
+        '''
+        The port failed while in use (e.g. the adapter was unplugged, giving
+        "Device not configured"): warn once, record the error and close the port,
+        so that later reads and writes return quietly and isOpen() is False.
+        '''
+        self.lastError = str(error)
+        if not self.lost: pglMessages.warning(f"Serial port {self.port} stopped working: {error}. Unplug the USB-serial adapter, plug it back in and connect again.")
+        self.lost = True
+        try:
+            self.serial.close()
+        except Exception:
+            pass
+        self.serial = None
 
     ################################################################
     # Port discovery
@@ -686,7 +707,7 @@ class pglSerial:
             flushInput: discard any unread input before writing, so that a following read only gets the reply
         '''
         if self.serial is None:
-            pglMessages.warning("Serial port not initialized.",level=1)
+            if not self.lost: pglMessages.warning("Serial port not initialized.",level=1)
             return
         try:
             # discard stale input (but never unsent output)
@@ -699,7 +720,7 @@ class pglSerial:
             self.serial.flush()
             
         except Exception as e:
-            pglMessages.warning(f"Error writing to serial port: {e}")
+            self._lose(e)
     
     # ================================================================
     def readLine(self, timeout=10.0, terminator=b"\n"):
@@ -708,17 +729,17 @@ class pglSerial:
         Returns the line as a stripped string, or None if nothing arrived.
         '''
         if self.serial is None:
-            pglMessages.warning("Serial port not initialized.")
+            if not self.lost: pglMessages.warning("Serial port not initialized.")
             return None
-        oldTimeout = self.serial.timeout
         try:
+            # setting the timeout reconfigures the port, so it can fail too
+            oldTimeout = self.serial.timeout
             self.serial.timeout = timeout
             line = self.serial.read_until(terminator)
-        except Exception as e:
-            pglMessages.warning(f"Error reading from serial port: {e}")
-            return None
-        finally:
             self.serial.timeout = oldTimeout
+        except Exception as e:
+            self._lose(e)
+            return None
         if not line: return None
         return line.decode("ascii", errors="replace").strip()
 
@@ -729,7 +750,7 @@ class pglSerial:
         for a response.
         """
         if self.serial is None:
-            pglMessages.warning("Serial port not initialized.")
+            if not self.lost: pglMessages.warning("Serial port not initialized.")
             return None
 
         start_time = time.time()
@@ -762,7 +783,7 @@ class pglSerial:
                 return None
 
         except Exception as e:
-            pglMessages.warning(f"Error reading from serial port: {e}")
+            self._lose(e)
             return None
         
     def flush(self):

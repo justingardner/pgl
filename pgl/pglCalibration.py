@@ -40,7 +40,9 @@ class pglLuminanceCalibrationDevice():
 
         settingsName, description: name used to select the device and its description
         serialParameters: dict of pglSerial arguments (baudrate, dataLen, parity, stopBits, timeout)
-        connectInstructions: list of lines telling the user how to connect the device
+        connectInstructions: lines telling the user how to connect the device, shown in a
+            confirm dialog before the serial port opens (empty: no dialog, e.g. the PR650,
+            which shows its own dialog in _initDevice)
         _initDevice(): put the device into remote mode, returns True on success
         _measure(): returns (luminance, x, y) or None if the measurement failed
         _measureSpectrum(): returns (wavelength, radiance) arrays (only if supportsSpectrum)
@@ -57,6 +59,8 @@ class pglLuminanceCalibrationDevice():
     connectInstructions = []
     supportsSpectrum = False
     hasMeasurementOptions = False
+    # whether the device needs its first command a set time after power on (settings.remoteModeDelay)
+    hasRemoteModeDelay = False
     spectrumUnits = "W/(sr m2 nm)"
 
     # ================================================================
@@ -73,6 +77,8 @@ class pglLuminanceCalibrationDevice():
         self.serial = None
         self.isConnected = False
         self.lastMeasurement = None
+        # set by _initDevice when the user cancels one of its dialogs
+        self.cancelled = False
 
         # get settings for this device
         if settings is None and self.settingsName:
@@ -85,19 +91,29 @@ class pglLuminanceCalibrationDevice():
             return
 
         # tell user how to connect the device
-        pglMessages.printHeader(f"Connect {self.description}")
-        for line in self.connectInstructions: self._print(line)
-        self._print("Press Enter to continue...")
-        input()
+        if self.connectInstructions:
+            from .pglDialog import pglDialogs
+            if pglDialogs.confirm(f"Connect the {self.description}", title=f"Connect {self.description}", details="\n".join(self.connectInstructions), confirmButtonText="Connected") is not True:
+                pglMessages.printHeader("Cancelled")
+                return
 
-        # open the serial port
-        if not self._openSerial(port): return
-
-        # put the device into remote mode
-        if not self._initDevice():
-            pglMessages.warning(f"Could not initialize the {self.description}. Check that it is on and connected to {self.serial.port}, then create the device again.")
+        # open the serial port and put the device into remote mode. If the port
+        # stops working while connecting (e.g. unplugged), ask what to do and try again
+        portError = None
+        while True:
+            if not self._openSerial(port, portError): return
+            if self._initDevice(): break
+            # the user cancelled a dialog in _initDevice
+            if self.cancelled:
+                pglMessages.printHeader("Cancelled")
+                self.close()
+                return
+            if self.serial is None or not self.serial.lost:
+                pglMessages.warning(f"Could not initialize the {self.description}. Check that it is on and connected to {self.serial.port}, then create the device again.")
+                self.close()
+                return
+            port, portError = self.serial.port, self.serial.lastError
             self.close()
-            return
 
         self.isConnected = True
         pglMessages.printHeader(f"{self.description} Connected")
@@ -129,7 +145,7 @@ class pglLuminanceCalibrationDevice():
         Default pglCalibrationDeviceSettings for this device class.
         '''
         from .pglSettings import pglCalibrationDeviceSettings
-        return pglCalibrationDeviceSettings(name=cls.settingsName, description=cls.description, deviceClass=cls.__name__, hasMeasurementOptions=cls.hasMeasurementOptions)
+        return pglCalibrationDeviceSettings(name=cls.settingsName, description=cls.description, deviceClass=cls.__name__, hasMeasurementOptions=cls.hasMeasurementOptions, hasRemoteModeDelay=cls.hasRemoteModeDelay)
 
     # ================================================================
     @staticmethod
@@ -155,34 +171,59 @@ class pglLuminanceCalibrationDevice():
         return device if device.isConnected else None
 
     # ================================================================
-    def _openSerial(self, port=None):
+    def _openSerial(self, port=None, error=None):
         '''
         Open the serial port: the one passed in, else the saved one if it is still
-        on the same adapter, else ask the user (best guess first). A newly chosen
-        port is saved to the device settings. Returns True if the port opened.
+        on the same adapter, else ask the user (best guess first). If the port does
+        not open, a dialog offers to choose another port, try again or cancel. A newly
+        chosen port is saved to the device settings. Returns True if the port opened.
+
+        Args:
+            port: serial port to open. None uses the saved port or asks.
+            error: error from a port that just stopped working, to show the dialog before trying again
         '''
         from ._pglComm import pglSerial
         portIdentity = None
+        preferredPort = self.settings.port if self.settings is not None else None
+        preferredIdentity = self.settings.portIdentity if self.settings is not None else None
+        title = f"Choose serial port for {self.description}"
 
         if port is None and self.settings is not None:
             # use saved port if it is still there
             port = self.settings.findSavedPort()
             if port is not None:
                 self._print(f"Using saved serial port {port}. To change it use pgl.calibrationDeviceSettings()")
-            else:
-                # otherwise discover
-                portInfo = pglSerial.discoverPort(preferredPort=self.settings.port, preferredIdentity=self.settings.portIdentity, title=f"Choose serial port for {self.description}")
+        if port is None:
+            # otherwise discover
+            portInfo = pglSerial.discoverPort(preferredPort=preferredPort, preferredIdentity=preferredIdentity, title=title)
+            if portInfo is None:
+                pglMessages.printHeader("Cancelled")
+                return False
+            port = portInfo["device"]
+            portIdentity = pglSerial.portIdentity(portInfo)
+
+        # open the port, asking what to do if it does not open
+        while True:
+            if error is None:
+                self.serial = pglSerial(port=port, **self.serialParameters)
+                if self.serial.isOpen(): break
+                error = self.serial.lastError or "The port did not open"
+            answer = self._askAboutPort(port, error)
+            error = None
+            if answer is None:
+                pglMessages.printHeader("Cancelled")
+                return False
+            if answer == "choose":
+                # no ports: ask again, so the adapter can be plugged in first
+                if not pglSerial.listPorts():
+                    error = "No serial ports found. Check that the USB-serial adapter is plugged in"
+                    continue
+                portInfo = pglSerial.discoverPort(preferredPort=preferredPort, preferredIdentity=preferredIdentity, title=title)
                 if portInfo is None:
                     pglMessages.printHeader("Cancelled")
                     return False
                 port = portInfo["device"]
                 portIdentity = pglSerial.portIdentity(portInfo)
-
-        # open the port (pglSerial asks for one if port is still None)
-        self.serial = pglSerial(port=port, **self.serialParameters)
-        if not self.serial.isOpen():
-            pglMessages.printHeader("Cancelled")
-            return False
 
         # remember a newly chosen port
         if self.settings is not None and (self.serial.port != self.settings.port or portIdentity):
@@ -196,6 +237,27 @@ class pglLuminanceCalibrationDevice():
             except Exception as error:
                 pglMessages.warning(f"Could not save serial port to calibration device settings: {error}", level=1)
         return True
+
+    # ================================================================
+    def _askAboutPort(self, port, error):
+        '''
+        Ask the user what to do when the serial port did not open or stopped working.
+        Returns "choose" (pick another port), "retry" (same port) or None (cancel).
+        '''
+        from .pglDialog import pglDialogs
+        chooseButton, retryButton = "Choose another port", "Try again"
+        details = "\n".join([
+            f"Error: {error}",
+            "",
+            "If the USB-serial adapter was unplugged or the computer slept, unplug it, plug it back in",
+            "and click Try again. If its port name changed, click Choose another port.",
+            "If no port appears, check that the adapter's driver is installed (for a Prolific PL2303",
+            "adapter, the PL2303 Serial app from the App Store).",
+        ])
+        answer = pglDialogs.confirm(f"Could not use serial port {port} for the {self.description}", title=f"{self.description} serial port", details=details, confirmButtonText=None, additionalButtons=[chooseButton, retryButton])
+        if answer == chooseButton: return "choose"
+        if answer == retryButton: return "retry"
+        return None
 
     # ================================================================
     def close(self):
@@ -352,9 +414,9 @@ class pglLuminanceCalibrationDeviceMinolta(pglLuminanceCalibrationDevice):
     description = "Minolta CS-100A"
     serialParameters = {"dataLen": 7, "parity": "e", "stopBits": 2, "baudrate": 4800, "timeout": 5.0}
     connectInstructions = [
-        "Connect the Minolta CS-100A to the serial port,",
-        "hold down F key and turn it on.",
-        "You should see the letter C on the Minolta display.",
+        "Connect the Minolta CS-100A to the serial port.",
+        "Hold down the F key and turn it on.",
+        "The Minolta display should show the letter C. Click Connected when it does.",
     ]
     errorCodes = {
         '00': 'Offending command',
@@ -415,16 +477,25 @@ class pglLuminanceCalibrationDevicePR650(pglLuminanceCalibrationDevice):
     serialParameters = {"baudrate": 9600, "dataLen": 8, "parity": "n", "stopBits": 1, "timeout": 1.0}
     supportsSpectrum = True
     hasMeasurementOptions = True
-    connectInstructions = [
-        "Connect the PR650 to the serial port and leave it turned OFF.",
-        "The PR650 only enters remote mode if it receives a command within",
-        "5 seconds of being turned on, so you will be asked to turn it on",
-        "after the serial port has been opened.",
-    ]
+    hasRemoteModeDelay = True
+    # no dialog before the port opens: _initDevice shows the connect dialog, whose click times power on
+    connectInstructions = []
     # character(s) ending each command
     commandTerminator = "\n"
-    # seconds between commands sent while waiting for the PR650 to be turned on
-    wakeInterval = 0.5
+    # seconds from clicking (as the PR650 is turned on) to sending the first command, when there are no settings
+    remoteModeDelay = 2.75
+    # seconds to wait for a reply to the first command
+    remoteModeReplyTime = 1.0
+    # NAK (negative acknowledge) character: the PR650 answers every command with it in XFER mode
+    nak = "\x15"
+    # pause before the test measurement, so the PR650 has finished with the previous command
+    testMeasurementPause = 0.3
+    # seconds to wait for the first reply to the test measurement before sending it again, and number of tries
+    testMeasurementRetryTime = 8.0
+    testMeasurementTries = 3
+    # how much to change remoteModeDelay after a try that was too early or too late (until both have
+    # been seen, after which each try is halfway between them)
+    remoteModeDelayStep = 0.75
     errorCodes = {
         0: 'Measurement okay', 1: 'No EOS signal at start of measurement', 3: 'No start signal',
         4: 'No EOS signal to start integration time', 5: 'DMA failure', 6: 'No EOS signal after changed to SYNC mode',
@@ -455,47 +526,181 @@ class pglLuminanceCalibrationDevicePR650(pglLuminanceCalibrationDevice):
     # ================================================================
     def _initDevice(self):
         '''
-        Put the PR650 into remote mode. It must get a command within 5 seconds
-        of power on, so commands are sent repeatedly while the user turns it on.
+        Put the PR650 into remote control mode. A few seconds after power on it shows
+        "REMOTE MODE (CTRL)" and waits briefly for a command; with none it calibrates
+        and goes to local mode, and a command before that (in its first seconds) puts it
+        in XFER (data transfer) mode instead, where it answers every command with NAK.
+        The user clicks a dialog button as they turn it on, and remoteModeDelay seconds
+        later one command (backlight on) is sent. Only the first command decides the mode,
+        so it is not repeated. A test measurement follows straight away, since without one
+        the PR650 drops back to local mode; it is resent if nothing comes back. Backlight off
+        and the measurement settings follow, each waiting for its reply (the PR650 gets upset
+        if hurried). Every step is printed with the time since power on.
+
+        A NAK reply means XFER mode (too early), so the delay is increased for the next try.
+        If nothing comes back, the user says what the display shows (XFER: too early,
+        Press MEASURE: too late) and the delay is adjusted. Once there has been a too early
+        and a too late try, each try is halfway between them. A delay that was adjusted is
+        saved in the device settings.
         '''
-        import threading
+        from .pglDialog import pglDialogs
+        delay = self.settings.remoteModeDelay if self.settings is not None else self.remoteModeDelay
+        startDelay = delay
+        # longest delay that was too early (XFER) and shortest that was too late (local mode)
+        tooEarly, tooLate = None, None
+        # what happened on the last try, shown in the next connect dialog
+        lastResult = None
+        while True:
+            # the click on the confirm button is the moment of power on
+            details = "\n".join(([lastResult, ""] if lastResult else []) + [
+                f"1. The PR650 should be connected to {self.serial.port} and turned OFF.",
+                "2. Click \"Turning it on now\" at the same moment you switch it on.",
+                f"3. {delay:.2f} s later pgl sends one command, which puts it in remote mode, then takes a",
+                "   test measurement straight away (without one it drops back to local mode).",
+                "4. If that does not work, the delay is adjusted for the next try (you may be asked",
+                "   what the display shows).",
+                "",
+                "The PR650 enters remote mode only if a command arrives while it shows REMOTE MODE (CTRL)",
+                "a few seconds after power on: earlier puts it in XFER (data transfer) mode, later leaves it",
+                "in local mode (Press MEASURE). The delay is saved in pgl.calibrationDeviceSettings().",
+            ])
+            if pglDialogs.confirm("Turn on the PR650", title="Connect the PR650", details=details, confirmButtonText="Turning it on now") is not True:
+                self.cancelled = True
+                return False
+            clickTime = time.time()
+            self._connectStartTime = clickTime
 
-        # send the backlight on command (any command will do) until the user presses Enter
-        stopWaking = threading.Event()
-        def wake():
-            while not stopWaking.is_set():
-                self._command("B3")
-                stopWaking.wait(self.wakeInterval)
-        wakeThread = threading.Thread(target=wake, daemon=True)
-        wakeThread.start()
+            # wait out the PR650's start up, then send one command (backlight on)
+            self._print(f"Sending the first command {delay:.2f} s after power on...")
+            time.sleep(delay)
+            reply = self._exchange("B3", timeout=self.remoteModeReplyTime)
+            if self.serial.lost: return False
+            result = "xfer" if self._isNak(reply) else None
+            if result is None:
+                self._print(f"{self._elapsed()}" + ("PR650 answered" if reply else "No answer to B3 (it may not reply to it)") + ", taking a test measurement")
+                # measure straight away (the PR650 drops back to local mode without one), which
+                # confirms remote mode. Settings follow the test measurement.
+                time.sleep(self.testMeasurementPause)
+                parsed = self._testMeasurement()
+                if self.serial.lost: return False
+                if parsed == "xfer": result = "xfer"
+                elif parsed is not None:
+                    quality, luminance, x, y = parsed
+                    status = "ok" if quality == 0 else f"{self.errorCodes.get(quality, 'unknown error')} (code {quality})"
+                    self._print(f"{self._elapsed()}Test measurement: Y={luminance}, x={x}, y={y} [{status}]")
+                    # backlight off (so it does not add light) and measurement parameters: integration time
+                    # (0 = adaptive, else 10-6000 ms), number of averages (1-99) and units (1 = cd/m2 / lux, 0 = footLamberts)
+                    self._exchange("B0")
+                    integrationTime = self.settings.integrationTimeMs if self.settings is not None else 0
+                    averageCount = self.settings.averageCount if self.settings is not None else 1
+                    self._exchange(f"S,,,,,{integrationTime},{averageCount},1")
+                    self._connectStartTime = None
+                    if delay != startDelay: self._saveRemoteModeDelay(delay)
+                    self._print("PR650 is in remote mode")
+                    return True
+            self._connectStartTime = None
 
-        pglMessages.printHeader("Turn on the PR650")
-        self._print("Turn on the PR650 now. Once its display reads:")
-        self._print("")
-        self._print("    PR-650 REMOTE MODE")
-        self._print("    (CTRL) s/w V1.19")
-        self._print("    CMD B")
-        self._print("")
-        self._print("and the back panel backlight is on, press Enter. Type q and Enter to cancel.")
-        self._print("If it does not show REMOTE MODE, turn it off and on again while this is waiting.")
-        response = input()
-        stopWaking.set()
-        wakeThread.join(timeout=2.0)
-        if response.strip().lower().startswith("q"): return False
+            # NAK: XFER mode, so the command came too early
+            if result == "xfer":
+                self._print(f"PR650 answered NAK: it is in XFER mode, so the command at {delay:.2f} s came too early")
+            else:
+                # no answer: ask what the display shows
+                xferButton, localButton, otherButton = "REMOTE MODE (XFER)", "Press MEASURE", "Something else"
+                answer = pglDialogs.confirm(
+                    "The PR650 did not answer. What does its display show?",
+                    title="PR650 did not answer",
+                    details="\n".join([
+                        f"{xferButton}: the first command came too early.",
+                        f"{localButton} (or F for next screen): it is in local mode, the command came too late.",
+                        f"{otherButton}: try again with the same delay. If it keeps failing, check the cable and",
+                        f"the serial port ({self.serial.port}) in pgl.calibrationDeviceSettings().",
+                    ]),
+                    confirmButtonText=None, additionalButtons=[xferButton, localButton, otherButton],
+                )
+                if answer is False:
+                    self.cancelled = True
+                    return False
+                result = {xferButton: "xfer", localButton: "local"}.get(answer)
 
-        # turn off the backlight so it does not add light to measurements
-        self._command("B0")
+            # next delay: halfway between a too early and a too late try, else one step from the last
+            if result == "xfer": tooEarly = delay if tooEarly is None else max(tooEarly, delay)
+            elif result == "local": tooLate = delay if tooLate is None else min(tooLate, delay)
+            lastDelay = delay
+            if result is not None:
+                if tooEarly is not None and tooLate is not None: delay = (tooEarly + tooLate) / 2
+                elif tooEarly is not None: delay = tooEarly + self.remoteModeDelayStep
+                else: delay = max(0.25, tooLate - self.remoteModeDelayStep)
+            lastResult = {"xfer": f"Last try: {lastDelay:.2f} s was too early (XFER mode). Trying {delay:.2f} s.",
+                          "local": f"Last try: {lastDelay:.2f} s was too late (local mode). Trying {delay:.2f} s."}.get(result, f"Last try at {lastDelay:.2f} s did not work. Trying the same delay again.")
+            self._print(f"Turn the PR650 OFF for the next try: the command will be sent {delay:.2f} s after you click.")
 
-        # set measurement parameters: integration time (0 = adaptive, else 10-6000 ms),
-        # number of averages (1-99) and units (1 = cd/m2 / lux, 0 = footLamberts)
-        integrationTime = self.settings.integrationTimeMs if self.settings is not None else 0
-        averageCount = self.settings.averageCount if self.settings is not None else 1
-        self._command(f"S,,,,,{integrationTime},{averageCount},1")
+    # ================================================================
+    def _exchange(self, command, timeout=1.0):
+        '''
+        Send a command and return the reply lines: waits up to timeout seconds for the
+        first line, then for more until none arrive for 0.2 s. Replies are printed.
+        '''
+        self._command(command)
+        # the PR650 gets upset if hurried (PsychoPy's PR650 driver)
+        time.sleep(0.1)
+        lines = []
+        line = self.serial.readLine(timeout=timeout)
+        while line is not None:
+            lines.append(line)
+            line = self.serial.readLine(timeout=0.2)
+        if lines: self._print(f"{self._elapsed()}{command} -> {lines}")
+        return lines
 
-        # discard any replies to setup commands
-        time.sleep(0.5)
-        self.serial.flush()
-        return True
+    # ================================================================
+    def _isNak(self, lines):
+        '''
+        Whether any reply line contains NAK, which the PR650 sends for every command in XFER mode
+        '''
+        return any(self.nak in line for line in lines)
+
+    # ================================================================
+    def _elapsed(self):
+        '''
+        While connecting, a "t=1.23 s: " prefix giving the time since the PR650 was turned on
+        '''
+        startTime = getattr(self, "_connectStartTime", None)
+        return "" if startTime is None else f"t={time.time() - startTime:.2f} s: "
+
+    # ================================================================
+    def _testMeasurement(self):
+        '''
+        Take the test measurement after entering remote mode (command M1), sending it again if
+        nothing at all comes back within testMeasurementRetryTime seconds. Every reply is printed.
+        Returns (quality, luminance, x, y), "xfer" if it answered NAK (XFER mode), or None if no measurement came back.
+        '''
+        for iTry in range(self.testMeasurementTries):
+            self._print(f"{self._elapsed()}Sending M1 (test measurement, try {iTry + 1} of {self.testMeasurementTries})")
+            self._command("M1")
+            # wait for the reply to start, then read until a measurement line (the full measurement time)
+            line = self.serial.readLine(timeout=self.testMeasurementRetryTime)
+            if line is None:
+                if self.serial.lost: return None
+                self._print(f"{self._elapsed()}No reply to M1 within {self.testMeasurementRetryTime:g} s")
+                continue
+            self._print(f"{self._elapsed()}M1 -> {line!r}")
+            if self._isNak([line]): return "xfer"
+            parsed = self._parseMeasurement(line)
+            if parsed is None: parsed = self._readMeasurement(self._measurementTimeout(), printOther=True)
+            if parsed is not None: return parsed
+        return None
+
+    # ================================================================
+    def _saveRemoteModeDelay(self, delay):
+        '''
+        Save the delay that put the PR650 in remote mode, so the next connection starts from it
+        '''
+        if self.settings is None or abs(self.settings.remoteModeDelay - delay) < 1e-6: return
+        self.settings.remoteModeDelay = round(delay, 2)
+        try:
+            self.settings.save()
+            self._print(f"Saved remote mode delay of {self.settings.remoteModeDelay:.2f} s to the PR650 settings")
+        except Exception as error:
+            pglMessages.warning(f"Could not save remote mode delay to calibration device settings: {error}", level=1)
 
     # ================================================================
     @staticmethod
@@ -516,23 +721,36 @@ class pglLuminanceCalibrationDevicePR650(pglLuminanceCalibrationDevice):
         Measure luminance and x, y (command M1). Returns (luminance, x, y) or None.
         '''
         self._command("M1")
-
-        # wait for the measurement line, skipping anything else
         timeout = self._measurementTimeout()
-        startTime = time.time()
-        while (time.time() - startTime) < timeout:
-            line = self.serial.readLine(timeout=timeout - (time.time() - startTime))
-            if line is None: break
-            parsed = self._parseMeasurement(line)
-            if parsed is None: continue
-            quality, luminance, x, y = parsed
-            if quality != 0:
-                self._reportError(quality, self.errorCodes)
-                return None
-            return (luminance, x, y)
+        parsed = self._readMeasurement(timeout)
+        if parsed is None:
+            pglMessages.warning(f"No measurement received from the PR650 within {timeout:.0f} s. Check that it is in remote mode.", level=1)
+            self._discardLateReply()
+            return None
+        if parsed == "xfer":
+            pglMessages.warning("The PR650 answered NAK, so it is in XFER mode rather than remote control mode. Turn it off and create the device again to reconnect.")
+            return None
+        quality, luminance, x, y = parsed
+        if quality != 0:
+            self._reportError(quality, self.errorCodes)
+            return None
+        return (luminance, x, y)
 
-        pglMessages.warning(f"No measurement received from the PR650 within {timeout:.0f} s. Check that it is in remote mode.", level=1)
-        self._discardLateReply()
+    # ================================================================
+    def _readMeasurement(self, timeout, printOther=False):
+        '''
+        Wait up to timeout seconds for a measurement line, skipping anything else
+        (printed if printOther). Returns (quality, luminance, x, y), "xfer" if the PR650
+        answered NAK (XFER mode), or None if none arrived.
+        '''
+        startTime = time.time()
+        while (remaining := timeout - (time.time() - startTime)) > 0:
+            line = self.serial.readLine(timeout=remaining)
+            if line is None: break
+            if self.nak in line: return "xfer"
+            parsed = self._parseMeasurement(line)
+            if parsed is not None: return parsed
+            if printOther: self._print(f"Skipped reply from PR650: {line!r}")
         return None
 
     # ================================================================
@@ -637,11 +855,6 @@ class pglDisplayCalibration():
             digitalIODevice: pglDigitalIODevice for temporal calibration
             analogInputDevice: pglAnalogInputDevice for temporal calibration
         '''
-        # set the devices
-        if not self.addLuminanceCalibrationDevice(luminanceCalibrationDevice): return
-        if not self.addDigitalIODevice(digitalIODevice): return
-        if not self.addAnalogInputDevice(analogInputDevice): return
-
         # keep pgl reference
         self.pgl = pgl
 
@@ -659,6 +872,15 @@ class pglDisplayCalibration():
         self.epsilon = 0.001
         # number of times to try a measurement before recording it as failed (NaN)
         self.nMeasurementTries = 3
+
+        # set the devices. A device that did not connect (or was cancelled) leaves the object usable:
+        # calibrations then stop with a warning instead of failing on a half made object
+        self.digitalIODevice = None
+        self.analogInputDevice = None
+        if not self.addLuminanceCalibrationDevice(luminanceCalibrationDevice):
+            pglMessages.warning("No luminance calibration device is connected, so calibrations will stop until one is. Create pglDisplayCalibration again to retry the connection.")
+        if not self.addDigitalIODevice(digitalIODevice): return
+        if not self.addAnalogInputDevice(analogInputDevice): return
     
     def addLuminanceCalibrationDevice(self, luminanceCalibrationDevice = None):
         ''''
@@ -669,10 +891,14 @@ class pglDisplayCalibration():
                 name of a device in pgl.calibrationDeviceSettings() (e.g. "PR650") to connect it
         '''
         self.luminanceCalibrationDevice = None
+        # a requested device that did not connect is not replaced by the default one later
+        self.luminanceCalibrationDeviceFailed = False
         # connect a device by name
         if isinstance(luminanceCalibrationDevice, str):
             luminanceCalibrationDevice = pglLuminanceCalibrationDevice.fromSettings(luminanceCalibrationDevice)
-            if luminanceCalibrationDevice is None: return False
+            if luminanceCalibrationDevice is None:
+                self.luminanceCalibrationDeviceFailed = True
+                return False
         if luminanceCalibrationDevice is not None:
             # check luminance calibration device
             if not isinstance(luminanceCalibrationDevice, pglLuminanceCalibrationDevice):
@@ -723,9 +949,13 @@ class pglDisplayCalibration():
         Return the attached luminance calibration device, connecting the default
         device from pgl.calibrationDeviceSettings() if none is attached.
         '''
+        # a device that failed or was cancelled when this object was made is not retried here
+        if getattr(self, "luminanceCalibrationDeviceFailed", False): return None
         if getattr(self, "luminanceCalibrationDevice", None) is None:
             pglMessages.message("No luminance calibration device attached, connecting the default device (see pgl.calibrationDeviceSettings())")
-            self.addLuminanceCalibrationDevice(pglLuminanceCalibrationDevice.fromSettings())
+            device = pglLuminanceCalibrationDevice.fromSettings()
+            if device is None: return None
+            self.addLuminanceCalibrationDevice(device)
         return self.luminanceCalibrationDevice
 
     @property
@@ -1264,7 +1494,7 @@ class pglDisplayCalibration():
 
         return data
             
-    def calibrateLuminance(self, settingsName, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=None):
+    def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True):
         '''
         User faceing function which runs the luminance calibration process. It will get a luminance calibration
         and then validate that you get a linear gamma (gamma=1.0) if runValidation is set and a 2.2 gamma
@@ -1273,7 +1503,7 @@ class pglDisplayCalibration():
         You need to make sure that you have initialized with a luminnaceCalibrationDevice or run addLuminanceCalibrationDevice
         
         Args:
-            settingsName (str): Name of the screen settings to calibrate.
+            settingsName (str): Name of the screen settings to calibrate. None (default) uses the default settings.
             nRepeats (int): Number of times to repeat each measurement.
             nSteps (int): Number of steps in the calibration.
             runValidation (bool): If True, run validation after calibration.
@@ -1288,9 +1518,9 @@ class pglDisplayCalibration():
                 starts at the lowest measured value. Saved with the calibration; can be changed later.
             runColorValidation (bool): If True (default) and the spectrum was measured, validate
                 color conversion with the new luminance and spectral calibrations (see validateColor).
-            runBitDepthValidation (bool): If True, measure whether the display shows more than 8
-                bits per color (see validateBitDepth). None (default) does so when the settings'
-                colorBitDepth is more than 8 bit.
+            runBitDepthValidation (bool): If True (default), measure whether the display shows more
+                than 8 bits per color, comparing an 8 bit with a 10 bit frame buffer (see validateBitDepth).
+                None does so only when the settings' colorBitDepth is more than 8 bit.
         '''
         if self._getLuminanceCalibrationDevice() is None:
             pglMessages.warning("No luminance calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
@@ -1307,27 +1537,53 @@ class pglDisplayCalibration():
             pglMessages.warning(f"(pglDisplayLuminanceCalibrationData:attachSettings) Could not initialize experiment with settings: {settingsName}")
             return None
 
+        # work out which steps will run
+        if nStepsValidation is None:
+            nStepsValidation = min(8, nSteps)
+        if nRepeatsValidation is None:
+            nRepeatsValidation = min(1, nRepeats)
+        if runSpectrum is None: runSpectrum = self.luminanceCalibrationDevice.supportsSpectrum
+        runColorValidation = runColorValidation and runSpectrum
+        colorBitDepth = e.settings.colorBitDepth
+        if runBitDepthValidation is None: runBitDepthValidation = colorBitDepth != "8 bit"
+        bitDepths = ("8 bit", "10 bit" if colorBitDepth == "8 bit" else colorBitDepth)
+
+        # print the plan: each step's keyword is also the title of its progress bar
+        device = self.luminanceCalibrationDevice
+        plan = [("Calibrating luminance", f"measure {nSteps} gray levels x {nRepeats} repeat{'s' if nRepeats != 1 else ''} with a linear gamma table, after finding the lowest and highest measurable levels")]
+        if runValidation: plan.append(("Validating gamma 1.0", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 1.0, which should be linear"))
+        if runGammaValidation: plan.append(("Validating gamma 2.2", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 2.2"))
+        if runSpectrum: plan.append(("Measuring spectrum", f"measure the spectra of {len(self.defaultSpectrumTestColors)} colors (primaries, black, white and secondaries)"))
+        if runColorValidation: plan.append(("Validating color", "measure DKL test colors converted with the new luminance and spectral calibrations, at gamma 1.0 and 2.2"))
+        if runBitDepthValidation: plan.append(("Validating bit depth", f"measure small gray steps with {bitDepths[0]} and {bitDepths[1]} frame buffers (16 steps x 16 repeats each; set runBitDepthValidation=False to skip)"))
+        pglMessages.printHeader(f"Calibrating {e.settings.name} with the {device.description}")
+        for iStep, (keyword, description) in enumerate(plan):
+            pglMessages.print(f"{iStep + 1}. {keyword}: {description}")
+        pglMessages.print("Calibrations are saved after the luminance validations and after the spectrum.")
+        pglMessages.printHeader()
+        def startStep(keyword):
+            iStep = next(i for i, (k, d) in enumerate(plan) if k == keyword)
+            pglMessages.printHeader(f"Step {iStep + 1} of {len(plan)}: {keyword}")
+
         e.settings.closeScreenOnEnd = True
-        e.initScreen()
+        e.initScreen(startRecording=False)  # calibration screens are not recorded
         if self.pgl.isOpen() is False:
             pglMessages.warning(f"Display {settingsName} did not open, cannot calibrate.")
             return None
         
         # run calibraiton
+        startStep("Calibrating luminance")
         self.luminanceCalibrationData = self._calibrateLuminance(e, settingsName, nRepeats, nSteps, validate=False, extrapolateLowLuminance=extrapolateLowLuminance)
         self.luminanceCalibrationData.display()
 
-        if nStepsValidation is None:
-            nStepsValidation = min(8, nSteps)
-        if nRepeatsValidation is None:
-            nRepeatsValidation = min(1, nRepeats)
-
         # run validation
         if runValidation:
+            startStep("Validating gamma 1.0")
             self.luminanceValidationData = self.validateLuminance(e, nRepeats=nRepeatsValidation, nSteps=nStepsValidation, gamma=1.0)
             self.luminanceValidationData.display(gamma=1.0)
     
         if runGammaValidation:
+            startStep("Validating gamma 2.2")
             self.luminanceGammaValidationData = self.validateLuminance(e, nRepeats=nRepeatsValidation, nSteps=nStepsValidation, gamma=2.2)
             self.luminanceGammaValidationData.display(gamma=2.2)
 
@@ -1337,8 +1593,8 @@ class pglDisplayCalibration():
         # measure spectra of primaries if the device can
         self.spectralCalibrationData = None
         spectrumDir = None
-        if runSpectrum is None: runSpectrum = self.luminanceCalibrationDevice.supportsSpectrum
         if runSpectrum:
+            startStep("Measuring spectrum")
             self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName)
             if self.spectralCalibrationData is not None:
                 spectrumDir = self.spectralCalibrationData.save()
@@ -1348,14 +1604,19 @@ class pglDisplayCalibration():
         e.endScreen()
 
         # validate color conversion with the calibrations just made (whichever are selected in the display settings)
-        if runColorValidation and luminanceDir is not None and spectrumDir is not None:
-            self.validateColor(settingsName, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
+        if runColorValidation:
+            startStep("Validating color")
+            if luminanceDir is not None and spectrumDir is not None:
+                self.validateColor(settingsName, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
+            else: pglMessages.warning("Skipping color validation: the luminance or spectral calibration was not saved.", level=1)
 
         # check the frame buffer bit depth with the photometer, by default when the settings use more than 8 bits
-        colorBitDepth = e.settings.colorBitDepth
-        if runBitDepthValidation is None: runBitDepthValidation = colorBitDepth != "8 bit"
-        if runBitDepthValidation and luminanceDir is not None:
-            self.validateBitDepth(settingsName, bitDepths=("8 bit", "10 bit" if colorBitDepth == "8 bit" else colorBitDepth), luminanceCalibration=luminanceDir.name)
+        if runBitDepthValidation:
+            startStep("Validating bit depth")
+            if luminanceDir is not None:
+                self.validateBitDepth(settingsName, bitDepths=bitDepths, luminanceCalibration=luminanceDir.name)
+            else: pglMessages.warning("Skipping bit depth validation: the luminance calibration was not saved.", level=1)
+        pglMessages.printHeader("Calibration complete")
 
     def validateLuminance(self, e=None, nRepeats=None, nSteps=None, gamma=1.0):
         '''
@@ -1384,7 +1645,7 @@ class pglDisplayCalibration():
                 pglMessages.warning(f"(pglDisplayCalibration:validateLuminance) Could not initialize experiment with settings: {self.luminanceCalibrationData.settingsName}")
                 return None
 
-            e.initScreen()
+            e.initScreen(startRecording=False)  # calibration screens are not recorded
             closeScreenOnEnd = True
             if self.pgl.isOpen() is False:
                 pglMessages.message(f"Display {self.luminanceCalibrationData.settingsName} did not open, cannot validate.")
@@ -1407,7 +1668,8 @@ class pglDisplayCalibration():
             nRepeats=nRepeats, 
             nSteps=nSteps,
             validate=True,
-            inverseGammaTable=inverseGammaTable
+            inverseGammaTable=inverseGammaTable,
+            validationGamma=gamma
         )
         
         # save the gamma that we were trying to achieve
@@ -1427,7 +1689,7 @@ class pglDisplayCalibration():
     defaultSpectrumTestColors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1, 1, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]]
 
     # ================================================================
-    def calibrateSpectrum(self, settingsName, testColors=None, runColorValidation=True):
+    def calibrateSpectrum(self, settingsName=None, testColors=None, runColorValidation=True):
         '''
         Measure the spectral radiance, luminance and CIE x,y of the display for a set
         of test colors (by default the R, G, B primaries, black, white and the
@@ -1435,7 +1697,7 @@ class pglDisplayCalibration():
         spectra, such as the PR650. Saves to the display's spectrum calibration directory.
 
         Args:
-            settingsName (str): Name of the screen settings to calibrate.
+            settingsName (str): Name of the screen settings to calibrate. None (default) uses the default settings.
             testColors: list of [r, g, b] colors in 0-1 to measure. None uses defaultSpectrumTestColors.
             runColorValidation (bool): If True (default), validate color conversion with the new
                 spectral calibration and the luminance calibration selected for the display (see validateColor).
@@ -1457,7 +1719,7 @@ class pglDisplayCalibration():
             pglMessages.warning(f"(pglDisplayCalibration:calibrateSpectrum) Could not initialize experiment with settings: {settingsName}")
             return None
         e.settings.closeScreenOnEnd = True
-        e.initScreen()
+        e.initScreen(startRecording=False)  # calibration screens are not recorded
         if self.pgl.isOpen() is False:
             pglMessages.warning(f"Display {settingsName} did not open, cannot calibrate.")
             return None
@@ -1488,6 +1750,8 @@ class pglDisplayCalibration():
         # record what was measured
         data = pglDisplaySpectralCalibrationData()
         data.creationDateTime = datetime.now()
+        # None means the default settings: record the name of the settings the display opened with
+        if settingsName is None: settingsName = e.settings.name
         data.settingsName = settingsName
         data.settings = pglSettingsManager.getSettings(settingsName)
         data.deviceDescription = device.description
@@ -1576,7 +1840,7 @@ class pglDisplayCalibration():
         return np.array(targets, dtype=float), labels
 
     # ================================================================
-    def validateColor(self, settingsName, gammas=(1.0, 2.2), targets=None, save=True, luminanceCalibration=None, spectrumCalibration=None):
+    def validateColor(self, settingsName=None, gammas=(1.0, 2.2), targets=None, save=True, luminanceCalibration=None, spectrumCalibration=None):
         '''
         Validate color conversion: show colors computed from the display's calibrations
         and measure them. For each gamma setting, opens the display through
@@ -1591,7 +1855,7 @@ class pglDisplayCalibration():
         spectral calibration selected for the display in pgl.displaySettings().
 
         Args:
-            settingsName (str): PGL settings that open the display
+            settingsName (str): PGL settings that open the display. None (default) uses the default settings.
             gammas (list of float): calibrateForGamma settings to test
             targets (array, optional): colors to measure as DKL coordinates (n x 3,
                 relative to the mid gray). Defaults to getColorValidationTargets().
@@ -1628,7 +1892,7 @@ class pglDisplayCalibration():
             if luminanceCalibration: e.settings.displays[0].luminanceCalibration = [luminanceCalibration]
             if spectrumCalibration: e.settings.displays[0].spectrumCalibration = [spectrumCalibration]
             e.settings.closeScreenOnEnd = True
-            e.initScreen()
+            e.initScreen(startRecording=False)  # calibration screens are not recorded
             if self.pgl.isOpen() is False:
                 pglMessages.warning(f"Display {settingsName} did not open, cannot validate.")
                 return None
@@ -1642,7 +1906,7 @@ class pglDisplayCalibration():
             finally:
                 e.endScreen()
             if result is None: return None
-            result.update({"validationID": validationID, "gamma": float(gamma), "labels": labels, "settingsName": settingsName, "device": device.description, "units": device.units(), "calibrations": dict(e.state.calibrations)})
+            result.update({"validationID": validationID, "gamma": float(gamma), "labels": labels, "settingsName": e.settings.name, "device": device.description, "units": device.units(), "calibrations": dict(e.state.calibrations)})
             # results go with the spectral calibration that was used
             if spectrum is None: spectrum, spectrumDir = calibrations.spectrum, e._getDisplayCalibrationDir("spectrum")
             spectrum.colorValidation = list(spectrum.colorValidation) + [result]
@@ -1666,7 +1930,7 @@ class pglDisplayCalibration():
 
         pglMessages.printHeader(f"Measuring {len(targets)} colors (calibrateForGamma {calibrations.gamma})")
         measuredXYZ = []
-        for color in tqdm(drawn, desc="Measuring colors", unit="colors"):
+        for color in tqdm(drawn, desc=f"Validating color (gamma {calibrations.gamma})", unit="colors"):
             for iFlush in range(2):
                 self.pgl.clearScreen(list(color))
                 self.pgl.flush()
@@ -1694,7 +1958,7 @@ class pglDisplayCalibration():
     # Bit depth validation
     ################################################################
     # ================================================================
-    def validateBitDepth(self, settingsName, base=0.5, nSteps=16, nRepeats=16, bitDepths=("8 bit", "10 bit"), save=True, luminanceCalibration=None):
+    def validateBitDepth(self, settingsName=None, base=0.5, nSteps=16, nRepeats=16, bitDepths=("8 bit", "10 bit"), save=True, luminanceCalibration=None):
         '''
         Measure whether the display shows more than 8 bits per color. For each frame
         buffer bit depth (the colorBitDepth setting), opens the display, sets a linear
@@ -1712,7 +1976,7 @@ class pglDisplayCalibration():
         (displayBitDepthValidation shows them again).
 
         Args:
-            settingsName (str): PGL settings that open the display
+            settingsName (str): PGL settings that open the display. None (default) uses the default settings.
             base (float): first gray level (0-1)
             nSteps (int): number of 10-bit levels to step through (16 spans four 8-bit levels)
             nRepeats (int): measurements of each level
@@ -1746,7 +2010,7 @@ class pglDisplayCalibration():
             if luminanceCalibration: e.settings.displays[0].luminanceCalibration = [luminanceCalibration]
             e.settings.closeScreenOnEnd = True
             try:
-                e.initScreen()
+                e.initScreen(startRecording=False)  # calibration screens are not recorded
             except Exception as error:
                 pglMessages.warning(f"Could not open {settingsName} with colorBitDepth {bitDepth}: {error}")
                 return None
@@ -1765,7 +2029,7 @@ class pglDisplayCalibration():
                 e.endScreen()
             if luminance is None: return None
             result = self._analyzeBitDepthSteps(values, luminance)
-            result.update({"validationID": validationID, "bitDepth": bitDepth, "settingsName": settingsName, "device": device.description, "units": device.units()})
+            result.update({"validationID": validationID, "bitDepth": bitDepth, "settingsName": e.settings.name, "device": device.description, "units": device.units()})
             results.append(result)
 
         # results go with the luminance calibration
@@ -1786,7 +2050,7 @@ class pglDisplayCalibration():
         device = self.luminanceCalibrationDevice
         luminance = np.full((nRepeats, len(values)), np.nan)
         pglMessages.printHeader(f"Measuring {len(values)} gray levels {nRepeats} times ({bitDepth})")
-        with tqdm(total=nRepeats * len(values), desc=f"Measuring {bitDepth}", unit="measurements") as progress:
+        with tqdm(total=nRepeats * len(values), desc=f"Validating bit depth ({bitDepth})", unit="measurements") as progress:
             for iRepeat in range(nRepeats):
                 order = range(len(values)) if iRepeat % 2 == 0 else reversed(range(len(values)))
                 for iValue in order:
@@ -1833,17 +2097,18 @@ class pglDisplayCalibration():
                 "staircase": np.asarray(staircase).tolist(), "rmsLine": rmsLine, "rmsStaircase": rmsStaircase, "step": step, "stepToNoise": stepToNoise, "behavesLike": behavesLike}
 
     # ================================================================
-    def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None, extrapolateLowLuminance=True):
+    def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None, extrapolateLowLuminance=True, validationGamma=1.0):
         '''
         Measure the display characteristics.
         
         Args:
-            settingsName (str): Name of the screen settings to calibrate.
+            settingsName (str): Name of the screen settings to calibrate. None (default) uses the default settings.
             nRepeats (int): Number of times to repeat each measurement.
             nSteps (int): Number of steps in the calibration.
             validate (bool): If True, use inverseGammaTable instead of linear gamma.
             inverseGammaTable: Tuple of (R, G, B) gamma tables to apply for validation.
             extrapolateLowLuminance (bool): extrapolate below the lowest measurable value (see calibrateLuminance)
+            validationGamma (float): gamma being validated, used for the progress bar title
         '''
         
         # initialize calibration data
@@ -1856,8 +2121,9 @@ class pglDisplayCalibration():
         self.fullCalibrationIndex = None
         self.findMinIndex = None
         
-        # no progress bar at start
+        # no progress bar at start; its title matches the step in calibrateLuminance's plan
         self.progressBar = None
+        self.progressTitle = f"Validating gamma {validationGamma:g}" if validate else "Calibrating luminance"
         
         # start with trying to measure min and max
         self.calibrationMode = "minmax"
@@ -1866,6 +2132,8 @@ class pglDisplayCalibration():
         self.currentLuminanceCalibrationData.creationDateTime = datetime.now()
 
         # save settings name
+        # None means the default settings: record the name of the settings the display opened with
+        if settingsName is None: settingsName = e.settings.name
         self.currentLuminanceCalibrationData.settingsName = settingsName
         self.currentLuminanceCalibrationData.settings = pglSettingsManager.getSettings(settingsName)
         
@@ -1984,7 +2252,7 @@ class pglDisplayCalibration():
         Display the progress of the calibration.
         '''
         if startProgress:
-            self.progressBar = tqdm(total=self.currentLuminanceCalibrationData.nSteps*self.currentLuminanceCalibrationData.nRepeats, desc="Calibrating", unit="measurements")
+            self.progressBar = tqdm(total=self.currentLuminanceCalibrationData.nSteps*self.currentLuminanceCalibrationData.nRepeats, desc=self.progressTitle, unit="measurements")
         else:
             measurement = self.calibrationMeasurementGet(-1)
             measurementString = "failed" if not np.isfinite(measurement) else f"{measurement}"

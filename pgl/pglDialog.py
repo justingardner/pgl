@@ -4837,6 +4837,8 @@ if screen is not None:
 
 cancelButton.setFocus()
 # Started from a kernel, the dialog is a background app; bring it forward.
+# Stay on top like the settings dialog, which may have opened it from a button.
+dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 dialog.show()
 dialog.raise_()
 dialog.activateWindow()
@@ -4953,6 +4955,7 @@ import os
 import sys
 from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
 
 if __name__ == "__main__":
@@ -4971,6 +4974,8 @@ if bridgeDirectory and __name__ == "__main__":
     from pgl.pglTraitsDialogStandalone import _TraitsDisplayBridge
     bridge = _TraitsDisplayBridge(app, dialog, Path(bridgeDirectory))
 # Started from a kernel, the dialog is a background app; bring it forward.
+# Stay on top like the settings dialog, which may have opened it from a button.
+dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 dialog.show()
 dialog.raise_()
 dialog.activateWindow()
@@ -5208,6 +5213,8 @@ if screen is not None:
     dialog.move(available.center() - dialog.rect().center())
 
 # Started from a kernel, the dialog is a background app; bring it forward.
+# Stay on top like the settings dialog, which may have opened it from a button.
+dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 dialog.show()
 dialog.raise_()
 dialog.activateWindow()
