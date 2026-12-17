@@ -880,6 +880,8 @@ class pglDisplayCalibration():
         self.epsilon = 0.001
         # number of times to try a measurement before recording it as failed (NaN)
         self.nMeasurementTries = 3
+        # set when the end key (escape) is pressed during a calibration
+        self.aborted = False
 
         # set the devices. A device that did not connect (or was cancelled) leaves the object usable:
         # calibrations then stop with a warning instead of failing on a half made object
@@ -950,6 +952,50 @@ class pglDisplayCalibration():
             self.analogInputDevice = analogInputDevice
 
         return True
+
+    # ================================================================
+    def _calibrationScreenOpened(self, e):
+        '''
+        Call after a calibration screen opens. Shows pgl messages, which experiments hide while
+        the screen is open unless settings.verbose (endScreen restores the setting), and starts
+        watching for the experiment's end key (escape) to abort the calibration.
+        '''
+        pglMessages.setEnabledTypes(None)
+        self._calibrationExperiment = e
+        self.aborted = False
+        if getattr(e.state, "endKeyCode", None) is not None:
+            pglMessages.print(f"Press {e.settings.endKey} to abort the calibration (it stops after the current measurement).")
+
+    # ================================================================
+    def _checkAbort(self):
+        '''
+        Whether the calibration should stop: True once the end key (escape) has been pressed on the
+        open calibration screen. Measurement loops call this before each measurement.
+        '''
+        if getattr(self, "aborted", False): return True
+        e = getattr(self, "_calibrationExperiment", None)
+        keyCode = getattr(getattr(e, "state", None), "endKeyCode", None)
+        if keyCode is None: return False
+        try:
+            events = list(self.pgl.poll())
+        except Exception:
+            return False
+        if any(getattr(event, "type", None) == "keyboard" and getattr(event, "keyCode", None) == keyCode for event in events):
+            self.aborted = True
+            pglMessages.print("")
+            pglMessages.printHeader(f"{e.settings.endKey} pressed: stopping the calibration")
+        return self.aborted
+
+    # ================================================================
+    def _abortCalibration(self, e=None):
+        '''
+        End an aborted calibrateLuminance: close the screen if it is still open and say so.
+        Results of the step that was stopped are not saved. Returns None.
+        '''
+        if e is not None and self.pgl.isOpen(): e.endScreen()
+        pglMessages.printHeader("Calibration aborted")
+        pglMessages.print("The step that was running was stopped and its results were not saved. Steps that finished and were saved are kept.")
+        return None
 
     # ================================================================
     def _getLuminanceCalibrationDevice(self):
@@ -1575,6 +1621,7 @@ class pglDisplayCalibration():
         for iStep, (keyword, description) in enumerate(plan):
             pglMessages.print(f"{iStep + 1}. {keyword}: {description}")
         pglMessages.print("Calibrations are saved after the luminance validations and after the spectrum.")
+        if e.settings.endKey: pglMessages.print(f"Press {e.settings.endKey} on the calibration screen to abort (it stops after the current measurement).")
         pglMessages.printHeader()
         def startStep(keyword):
             iStep = next(i for i, (k, d) in enumerate(plan) if k == keyword)
@@ -1582,9 +1629,7 @@ class pglDisplayCalibration():
 
         e.settings.closeScreenOnEnd = True
         e.initScreen(startRecording=False)  # calibration screens are not recorded
-        # experiments hide pgl messages while the screen is open (unless settings.verbose);
-        # calibrations report their progress, so show them (endScreen restores the setting)
-        pglMessages.setEnabledTypes(None)
+        self._calibrationScreenOpened(e)
         if self.pgl.isOpen() is False:
             pglMessages.warning(f"Display {settingsName} did not open, cannot calibrate.")
             return None
@@ -1592,18 +1637,21 @@ class pglDisplayCalibration():
         # run calibraiton
         startStep("Calibrating luminance")
         self.luminanceCalibrationData = self._calibrateLuminance(e, settingsName, nRepeats, nSteps, validate=False, extrapolateLowLuminance=extrapolateLowLuminance, lowestMeasurableValue=lowestMeasurableValue, lowestMeasurableSource=None if lowestMeasurableValue is None else "given by lowestMeasurableValue")
+        if self.luminanceCalibrationData is None: return self._abortCalibration(e)
         self.luminanceCalibrationData.display()
 
         # run validation
         if runValidation:
             startStep("Validating gamma 1.0")
             self.luminanceValidationData = self.validateLuminance(e, nRepeats=nRepeatsValidation, nSteps=nStepsValidation, gamma=1.0)
-            self.luminanceValidationData.display(gamma=1.0)
+            if self.aborted: return self._abortCalibration(e)
+            if self.luminanceValidationData is not None: self.luminanceValidationData.display(gamma=1.0)
     
         if runGammaValidation:
             startStep("Validating gamma 2.2")
             self.luminanceGammaValidationData = self.validateLuminance(e, nRepeats=nRepeatsValidation, nSteps=nStepsValidation, gamma=2.2)
-            self.luminanceGammaValidationData.display(gamma=2.2)
+            if self.aborted: return self._abortCalibration(e)
+            if self.luminanceGammaValidationData is not None: self.luminanceGammaValidationData.display(gamma=2.2)
 
         # and save
         luminanceDir = self.saveLuminanceCalibration()
@@ -1614,6 +1662,7 @@ class pglDisplayCalibration():
         if runSpectrum:
             startStep("Measuring spectrum")
             self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName)
+            if self.aborted: return self._abortCalibration(e)
             if self.spectralCalibrationData is not None:
                 spectrumDir = self.spectralCalibrationData.save()
                 self.spectralCalibrationData.display()
@@ -1626,6 +1675,7 @@ class pglDisplayCalibration():
             startStep("Validating color")
             if luminanceDir is not None and spectrumDir is not None:
                 self.validateColor(settingsName, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
+                if self.aborted: return self._abortCalibration()
             else: pglMessages.warning("Skipping color validation: the luminance or spectral calibration was not saved.", level=1)
 
         # check the frame buffer bit depth with the photometer, by default when the settings use more than 8 bits
@@ -1633,6 +1683,7 @@ class pglDisplayCalibration():
             startStep("Validating bit depth")
             if luminanceDir is not None:
                 self.validateBitDepth(settingsName, bitDepths=bitDepths, luminanceCalibration=luminanceDir.name)
+                if self.aborted: return self._abortCalibration()
             else: pglMessages.warning("Skipping bit depth validation: the luminance calibration was not saved.", level=1)
         pglMessages.printHeader("Calibration complete")
 
@@ -1664,9 +1715,7 @@ class pglDisplayCalibration():
                 return None
 
             e.initScreen(startRecording=False)  # calibration screens are not recorded
-            # experiments hide pgl messages while the screen is open (unless settings.verbose);
-            # calibrations report their progress, so show them (endScreen restores the setting)
-            pglMessages.setEnabledTypes(None)
+            self._calibrationScreenOpened(e)
             closeScreenOnEnd = True
             if self.pgl.isOpen() is False:
                 pglMessages.message(f"Display {self.luminanceCalibrationData.settingsName} did not open, cannot validate.")
@@ -1699,6 +1748,11 @@ class pglDisplayCalibration():
             lowestMeasurableSource=lowestSource
         )
         
+        # aborted (end key)
+        if luminanceValidationData is None:
+            if closeScreenOnEnd: e.endScreen()
+            return None
+
         # save the gamma that we were trying to achieve
         luminanceValidationData.gamma = gamma
         
@@ -1710,17 +1764,28 @@ class pglDisplayCalibration():
         return luminanceValidationData
  
     # ================================================================
+    def _lowestMeasuredGray(self):
+        '''
+        The lowest gray level (0-1, linear gamma table) measured in the current luminance
+        calibration, or None if there is no luminance calibration with measurements.
+        '''
+        data = getattr(self, "luminanceCalibrationData", None)
+        if data is None or not self.checkLuminanceCalibrationData(data): return None
+        medians = data.getMedianMeasurements()
+        if medians is None: return None
+        values, measurements = np.asarray(medians[0], dtype=float), np.asarray(medians[1], dtype=float)
+        measured = values[np.isfinite(measurements)]
+        return float(np.min(measured)) if len(measured) else None
+
+    # ================================================================
     def _lowestMeasurableValidationValue(self, inverseGammaTable):
         '''
         The lowest gray level to validate with inverseGammaTable: the first one the table maps to
         a display output at or above the lowest level measured in the luminance calibration (made
         with a linear table). Returns (value, description), or (None, None) to search instead.
         '''
-        values, measurements, _, _ = self.luminanceCalibrationData.getMedianMeasurements()
-        values, measurements = np.asarray(values, dtype=float), np.asarray(measurements, dtype=float)
-        measured = values[np.isfinite(measurements)]
-        if len(measured) == 0: return (None, None)
-        lowestOutput = float(np.min(measured))
+        lowestOutput = self._lowestMeasuredGray()
+        if lowestOutput is None: return (None, None)
         # gray levels whose output on every channel reaches that level
         table = np.minimum.reduce([np.asarray(channel, dtype=float) for channel in inverseGammaTable])
         reached = np.nonzero(table >= lowestOutput - 1e-9)[0]
@@ -1767,9 +1832,7 @@ class pglDisplayCalibration():
             return None
         e.settings.closeScreenOnEnd = True
         e.initScreen(startRecording=False)  # calibration screens are not recorded
-        # experiments hide pgl messages while the screen is open (unless settings.verbose);
-        # calibrations report their progress, so show them (endScreen restores the setting)
-        pglMessages.setEnabledTypes(None)
+        self._calibrationScreenOpened(e)
         if self.pgl.isOpen() is False:
             pglMessages.warning(f"Display {settingsName} did not open, cannot calibrate.")
             return None
@@ -1820,17 +1883,45 @@ class pglDisplayCalibration():
         originalGammaTable = self.pgl.getGammaTable(displayNumber)
         self.pgl.setGammaTableLinear(displayNumber)
         pglMessages.printHeader(f"Measuring spectrum of {len(testColors)} colors")
+        # black is often too dim for the device. Skip it if the luminance calibration could not
+        # measure it; otherwise try it once without device warnings, since it may fail
+        # (only a luminance calibration made with the same settings counts)
+        sameSettings = getattr(getattr(self, "luminanceCalibrationData", None), "settingsName", None) == data.settingsName
+        lowestMeasurable = self._lowestMeasuredGray() if sameSettings else None
+        skipBlack = lowestMeasurable is not None and lowestMeasurable > 0
+        if skipBlack: pglMessages.print(f"Black will not be measured: the luminance calibration could not measure below gray {lowestMeasurable:.4f}.")
         radiance, luminance, chromaticity, failedColors = [], [], [], []
+        blackNotMeasured = False
         try:
             for color in tqdm(testColors, desc="Measuring spectrum", unit="colors"):
+                # stop if the end key (escape) was pressed
+                if self._checkAbort(): return None
+                isBlack = not np.any(color)
+                if isBlack and skipBlack:
+                    blackNotMeasured = True
+                    radiance.append(None)
+                    luminance.append(np.nan)
+                    chromaticity.append([np.nan, np.nan])
+                    continue
                 # show the color
                 for iFlush in range(2):
                     self.pgl.clearScreen(list(color))
                     self.pgl.flush()
-                # spectrum then luminance and x,y, trying a few times since dim colors (black) can fail
-                for iTry in range(self.nMeasurementTries):
-                    spectrum = device.measureSpectrum()
-                    if spectrum is not None: break
+                # spectrum then luminance and x,y, trying a few times since dim colors can fail
+                # (black once and quietly, since it is expected to fail on many displays)
+                device.quietErrors = isBlack
+                try:
+                    for iTry in range(1 if isBlack else self.nMeasurementTries):
+                        spectrum = device.measureSpectrum()
+                        if spectrum is not None: break
+                finally:
+                    device.quietErrors = False
+                if spectrum is None and isBlack:
+                    blackNotMeasured = True
+                    radiance.append(None)
+                    luminance.append(np.nan)
+                    chromaticity.append([np.nan, np.nan])
+                    continue
                 if spectrum is None:
                     # record as not measured (NaN) and carry on with the other colors
                     failedColors.append(color.tolist())
@@ -1856,8 +1947,10 @@ class pglDisplayCalibration():
         if data.wavelength is None:
             pglMessages.warning("No spectrum measurements succeeded. Check that the device is pointed at the display and working.")
             return None
+        if blackNotMeasured:
+            pglMessages.print("Black was too dim to measure, so it is saved as not measured (NaN). Color conversions and the predictions from the primaries assume black emits no light.")
         if failedColors:
-            pglMessages.warning(f"Could not measure the spectrum of {failedColors} after {self.nMeasurementTries} tries, probably because the light level is too low for the device. These colors are saved as not measured (NaN); where black is missing, the predictions from the primaries assume black emits no light.", level=1)
+            pglMessages.warning(f"Could not measure the spectrum of {failedColors} after {self.nMeasurementTries} tries, probably because the light level is too low for the device. These colors are saved as not measured (NaN).", level=1)
 
         # failed colors get NaN spectra
         data.radiance = np.array([np.full(len(data.wavelength), np.nan) if r is None else r for r in radiance])
@@ -1943,9 +2036,7 @@ class pglDisplayCalibration():
             if spectrumCalibration: e.settings.displays[0].spectrumCalibration = [spectrumCalibration]
             e.settings.closeScreenOnEnd = True
             e.initScreen(startRecording=False)  # calibration screens are not recorded
-            # experiments hide pgl messages while the screen is open (unless settings.verbose);
-            # calibrations report their progress, so show them (endScreen restores the setting)
-            pglMessages.setEnabledTypes(None)
+            self._calibrationScreenOpened(e)
             if self.pgl.isOpen() is False:
                 pglMessages.warning(f"Display {settingsName} did not open, cannot validate.")
                 return None
@@ -1984,6 +2075,8 @@ class pglDisplayCalibration():
         pglMessages.printHeader(f"Measuring {len(targets)} colors (calibrateForGamma {calibrations.gamma})")
         measuredXYZ = []
         for color in tqdm(drawn, desc=f"Validating color (gamma {calibrations.gamma})", unit="colors"):
+            # stop if the end key (escape) was pressed
+            if self._checkAbort(): return None
             for iFlush in range(2):
                 self.pgl.clearScreen(list(color))
                 self.pgl.flush()
@@ -2064,9 +2157,7 @@ class pglDisplayCalibration():
             e.settings.closeScreenOnEnd = True
             try:
                 e.initScreen(startRecording=False)  # calibration screens are not recorded
-                # experiments hide pgl messages while the screen is open (unless settings.verbose);
-                # calibrations report their progress, so show them (endScreen restores the setting)
-                pglMessages.setEnabledTypes(None)
+                self._calibrationScreenOpened(e)
             except Exception as error:
                 pglMessages.warning(f"Could not open {settingsName} with colorBitDepth {bitDepth}: {error}")
                 return None
@@ -2110,6 +2201,8 @@ class pglDisplayCalibration():
             for iRepeat in range(nRepeats):
                 order = range(len(values)) if iRepeat % 2 == 0 else reversed(range(len(values)))
                 for iValue in order:
+                    # stop if the end key (escape) was pressed
+                    if self._checkAbort(): return None
                     for iFlush in range(2):
                         self.pgl.clearScreen([values[iValue]] * 3)
                         self.pgl.flush()
@@ -2254,6 +2347,8 @@ class pglDisplayCalibration():
             self.setDisplay()
             # loop to set display and make measurements
             while (self.setDisplay() != -1):
+                # stop if the end key (escape) was pressed
+                if self._checkAbort(): break
                 # make a measurement
                 self.measure()
                 # and display
@@ -2263,6 +2358,12 @@ class pglDisplayCalibration():
 
         # restore the original gamma table
         self.pgl.setGammaTable(displayNumber, self.currentGammaTable[0], self.currentGammaTable[1], self.currentGammaTable[2])
+
+        # aborted (end key): discard the unfinished calibration
+        if getattr(self, "aborted", False):
+            if self.progressBar is not None: self.progressBar.close()
+            self.currentLuminanceCalibrationData = None
+            return None
         
         # collect min and max measurements (lowest and highest steps that could be measured)
         _, measurements, _, _ = self.currentLuminanceCalibrationData.getMedianMeasurements()
