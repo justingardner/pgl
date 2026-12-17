@@ -77,6 +77,10 @@ class pglLuminanceCalibrationDevice():
         self.serial = None
         self.isConnected = False
         self.lastMeasurement = None
+        # when True, device error codes (e.g. low light) are recorded in lastError but not warned
+        # about, for measurements that are expected to fail (searching for the lowest measurable level)
+        self.quietErrors = False
+        self.lastError = None
         # set by _initDevice when the user cancels one of its dialogs
         self.cancelled = False
 
@@ -279,9 +283,12 @@ class pglLuminanceCalibrationDevice():
     # ================================================================
     def _reportError(self, code, errorTable):
         '''
-        Warn about a device error code using the device's table of error messages
+        Warn about a device error code using the device's table of error messages. The
+        error is kept in lastError, and not warned about when quietErrors is set.
         '''
         message = errorTable.get(code, "Unknown error")
+        self.lastError = f"{message} (code {code})"
+        if getattr(self, "quietErrors", False): return
         pglMessages.warning(f"({self.__class__.__name__}) Device error: {message} (code {code})", level=1)
 
     ################################################################
@@ -305,6 +312,7 @@ class pglLuminanceCalibrationDevice():
             x and y are None if the device does not measure chromaticity.
         '''
         if not self._checkConnected(): return (None, None, None)
+        self.lastError = None
         result = self._measure()
         if result is None: return (None, None, None)
         luminance, x, y = result
@@ -2176,18 +2184,25 @@ class pglDisplayCalibration():
         if validate:
             pglMessages.message("Starting validation measurement...")
             pglMessages.printHeader("Validating calibration with inverse gamma")
-        else:
-            pglMessages.message("Please ensure the calibration device is properly positioned and ready.")
-            pglMessages.message("Press Enter to continue...")
-            #input("")
-            pglMessages.printHeader("Establishing min and max values")
-        
-        # loop to set display and make measurements
-        while (self.setDisplay() != -1):
-            # make a measurement
-            self.measure()
-            # and display
-            self.displayProgress()
+
+        # find the measurable range first. Failures are expected there, so the device's
+        # warnings about them are suppressed until the full calibration starts
+        pglMessages.printHeader("Finding the measurable range")
+        pglMessages.print("Measuring white (gray 1.0), then black (gray 0.0). If black is too dim to measure, a bisection search finds the")
+        pglMessages.print("lowest gray level that can be measured. Failed measurements are expected here, so the device's warnings about")
+        pglMessages.print("them are not shown; each result is listed below. Warnings are shown again during the full calibration.")
+        self._searchLuminance = {}
+        device = self.luminanceCalibrationDevice
+        device.quietErrors = True
+        try:
+            # loop to set display and make measurements
+            while (self.setDisplay() != -1):
+                # make a measurement
+                self.measure()
+                # and display
+                self.displayProgress()
+        finally:
+            device.quietErrors = False
 
         # restore the original gamma table
         self.pgl.setGammaTable(displayNumber, self.currentGammaTable[0], self.currentGammaTable[1], self.currentGammaTable[2])
@@ -2257,7 +2272,14 @@ class pglDisplayCalibration():
             measurement = self.calibrationMeasurementGet(-1)
             measurementString = "failed" if not np.isfinite(measurement) else f"{measurement}"
             if self.calibrationMode in ("minmax", "minsearch"):
-                pglMessages.print(f"{self.calibrationValueGet(-1)}: {measurementString}")
+                # searching for the measurable range: list each result
+                device = self.luminanceCalibrationDevice
+                value = self.calibrationValueGet(-1)
+                self._searchLuminance.setdefault(value, []).append(measurement)
+                label = "white" if value == 1.0 else "black" if value == 0.0 else "search"
+                if np.isfinite(measurement): result = f"{measurement:.4g} {device.units()}"
+                else: result = "not measurable" + (f" ({device.lastError})" if device.lastError else "")
+                pglMessages.print(f"  gray {value:.4f} ({label}): {result}")
             elif self.calibrationMode == "full":
                 pglMessages.print(f"{measurementString:<6} ", end="")
                 if self.progressBar is not None:
@@ -2314,7 +2336,7 @@ class pglDisplayCalibration():
             else:
                 # this calibration mode is to try to find the min value
                 self.calibrationMode = "minsearch"
-                pglMessages.message("Minimum value was not measurable, trying to find a measureable minimum")
+                pglMessages.print(f"Black is too dim to measure: searching for the lowest measurable gray level (to within {self.epsilon:g})")
                 return self.getFindMinCalibrationValue()
                 
         # return the value that was set
@@ -2344,7 +2366,6 @@ class pglDisplayCalibration():
                     self.findMinUnmeasurableVal = self.calibrationValueGet(-1)
             # if we are within epsilon of the unmeasurable value, then accept
             if (self.findMinMeasurableVal-self.findMinUnmeasurableVal) < self.epsilon:
-                pglMessages.message(f"Minimum measurable value found: {self.findMinMeasurableVal}")
                 self.minCalibrationVal = self.findMinMeasurableVal
                 self.calibrationMode = "full"
                 return self.getFullCalibrationValue()
@@ -2354,6 +2375,26 @@ class pglDisplayCalibration():
         
         return self.calibrationValueGet(-1)
     
+    def _printMeasurableRange(self):
+        '''
+        Print the range of gray levels (and their luminance) found by the search,
+        which the full calibration measures between
+        '''
+        units = self.luminanceCalibrationDevice.units()
+        searchLuminance = getattr(self, "_searchLuminance", {})
+        def describe(value):
+            measured = [m for m in searchLuminance.get(value, []) if np.isfinite(m)]
+            return f"gray {value:.4f} = {np.median(measured):.4g} {units}" if measured else f"gray {value:.4f} (not measured)"
+        pglMessages.printHeader(f"Measurable range: gray {self.minCalibrationVal:.4f} to {self.maxCalibrationVal:.4f}")
+        lowest = describe(self.minCalibrationVal)
+        if self.minCalibrationVal > 0:
+            lowest += " (black is too dim to measure" + ("; the calibration extrapolates below this)" if self.currentLuminanceCalibrationData.extrapolateLowLuminance else ")")
+        pglMessages.print(f"Lowest:  {lowest}")
+        pglMessages.print(f"Highest: {describe(self.maxCalibrationVal)}")
+        nSteps, nRepeats = self.currentLuminanceCalibrationData.nSteps, self.currentLuminanceCalibrationData.nRepeats
+        pglMessages.print(f"Measuring {nSteps} gray levels x {nRepeats} repeat{'s' if nRepeats != 1 else ''} in this range. Device warnings are shown again.")
+        pglMessages.printHeader()
+
     def getFullCalibrationValue(self):
         '''
         Get the next calibration value for a full calibration
@@ -2362,8 +2403,9 @@ class pglDisplayCalibration():
         # starting fullcalibration
         if self.fullCalibrationIndex is None:
             self.fullCalibrationIndex = self.calibrationIndex
-            # display the min and max value
-            pglMessages.printHeader(f"Starting Full Calibration between {self.minCalibrationVal} and {self.maxCalibrationVal}")
+            # report the range that the full calibration covers, and warn about failures again
+            self.luminanceCalibrationDevice.quietErrors = False
+            self._printMeasurableRange()
             self.displayProgress(startProgress=True)
 
         if ((self.calibrationIndex-self.fullCalibrationIndex) % self.currentLuminanceCalibrationData.nRepeats) == 0:
