@@ -1158,6 +1158,9 @@ class pglDisplayCalibration():
             if not experiment.isInitialized:
                 raise RuntimeError("Calibration display experiment did not initialize.")
             experiment.initScreen(startRecording=False)
+            # experiments hide pgl messages while the screen is open (unless settings.verbose);
+            # calibrations report their progress, so show them (endScreen restores the setting)
+            pglMessages.setEnabledTypes(None)
             if not self.pgl.isOpen():
                 raise RuntimeError("Calibration display did not open.")
             data.displaySettings = experiment.settings.displays[0]
@@ -1575,6 +1578,9 @@ class pglDisplayCalibration():
 
         e.settings.closeScreenOnEnd = True
         e.initScreen(startRecording=False)  # calibration screens are not recorded
+        # experiments hide pgl messages while the screen is open (unless settings.verbose);
+        # calibrations report their progress, so show them (endScreen restores the setting)
+        pglMessages.setEnabledTypes(None)
         if self.pgl.isOpen() is False:
             pglMessages.warning(f"Display {settingsName} did not open, cannot calibrate.")
             return None
@@ -1654,6 +1660,9 @@ class pglDisplayCalibration():
                 return None
 
             e.initScreen(startRecording=False)  # calibration screens are not recorded
+            # experiments hide pgl messages while the screen is open (unless settings.verbose);
+            # calibrations report their progress, so show them (endScreen restores the setting)
+            pglMessages.setEnabledTypes(None)
             closeScreenOnEnd = True
             if self.pgl.isOpen() is False:
                 pglMessages.message(f"Display {self.luminanceCalibrationData.settingsName} did not open, cannot validate.")
@@ -1728,6 +1737,9 @@ class pglDisplayCalibration():
             return None
         e.settings.closeScreenOnEnd = True
         e.initScreen(startRecording=False)  # calibration screens are not recorded
+        # experiments hide pgl messages while the screen is open (unless settings.verbose);
+        # calibrations report their progress, so show them (endScreen restores the setting)
+        pglMessages.setEnabledTypes(None)
         if self.pgl.isOpen() is False:
             pglMessages.warning(f"Display {settingsName} did not open, cannot calibrate.")
             return None
@@ -1901,6 +1913,9 @@ class pglDisplayCalibration():
             if spectrumCalibration: e.settings.displays[0].spectrumCalibration = [spectrumCalibration]
             e.settings.closeScreenOnEnd = True
             e.initScreen(startRecording=False)  # calibration screens are not recorded
+            # experiments hide pgl messages while the screen is open (unless settings.verbose);
+            # calibrations report their progress, so show them (endScreen restores the setting)
+            pglMessages.setEnabledTypes(None)
             if self.pgl.isOpen() is False:
                 pglMessages.warning(f"Display {settingsName} did not open, cannot validate.")
                 return None
@@ -2019,6 +2034,9 @@ class pglDisplayCalibration():
             e.settings.closeScreenOnEnd = True
             try:
                 e.initScreen(startRecording=False)  # calibration screens are not recorded
+                # experiments hide pgl messages while the screen is open (unless settings.verbose);
+                # calibrations report their progress, so show them (endScreen restores the setting)
+                pglMessages.setEnabledTypes(None)
             except Exception as error:
                 pglMessages.warning(f"Could not open {settingsName} with colorBitDepth {bitDepth}: {error}")
                 return None
