@@ -1421,15 +1421,23 @@ class _pglTraitsDialog(QDialog):
         #------------------------------
         def showSelection(index):
 
+            # height of the form before, to refit the dialog if the new selection shows different rows
+            heightBefore = self.formLayout.totalSizeHint().height()
+
             # first commit selection order
             state["object"] = state["list"][index]
             commitSelection()
             obj = state["list"][0]
             state["object"] = obj
-            
+
             # retarget and update all the fields
             proxy.retarget(obj)
             updateFields(obj)
+
+            # refit the dialog height when the visible rows changed (e.g. the windowed display
+            # shows window position and size, other displays show their display modes)
+            self.formLayout.invalidate()
+            if self.formLayout.totalSizeHint().height() != heightBefore: QTimer.singleShot(0, self._fitDialogToContents)
             # refresh plot if it's currently shown 
             if hasPlotButton and self.settingsListPlotButtonState:
                 try:
