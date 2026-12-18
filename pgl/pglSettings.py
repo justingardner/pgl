@@ -2601,9 +2601,9 @@ class pglDisplaySettings(pglTraitSettings):
     windowSize = Tuple(Int(), Int(), labels=("width","height"), default_value=(800, 600), help="Size of window in pixels", visible=False)
     setDisplayMode = Bool(True, help="Apply the selected resolution and refresh rate at experiment startup. Leave unchecked to keep the current display mode.")
     displayModes = List(Instance(pglDisplayModeSettings), settingsListKey="modeName", hideKey=True, highlightSelector=False, traitDisplayName="pixelDims", contingentOn="setDisplayMode", help="All supported display modes")
-    luminanceCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotLuminanceCalibration", default_value=['None'], help="Which luminance calibration to use")
+    luminanceCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotLuminanceCalibration", viewsFunction="getLuminanceCalibrationViews", default_value=['None'], help="Which luminance calibration to use")
     temporalCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotTemporalCalibration", default_value=['None'], help="Which temporal calibration to use")
-    spectrumCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotSpectrumCalibration", default_value=['None'], help="Which spectral (color) calibration to use")
+    spectrumCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotSpectrumCalibration", viewsFunction="getSpectrumCalibrationViews", default_value=['None'], help="Which spectral (color) calibration to use")
     
     @classmethod
     def load(cls, filename, filesystem=None, filesystemPrefix=None):
@@ -2719,9 +2719,12 @@ class pglDisplaySettings(pglTraitSettings):
         return calibrationDir / calibrationName
 
 
-    def plotLuminanceCalibration(self, fig, selected):
+    def plotLuminanceCalibration(self, fig, selected, view="calibration"):
         '''
         load and plot the luminance calibration on the passed in axis
+
+        Args:
+            view (str, optional): what to show, one of getLuminanceCalibrationViews(), e.g. "gamma 2.2 validation"
         '''
         if selected == "None":
             return False
@@ -2731,9 +2734,20 @@ class pglDisplaySettings(pglTraitSettings):
             return False
         else:
             calibration = self.getLuminanceCalibration()
-            calibration.display(fig=fig)
+            if calibration is None: return False
+            calibration.display(fig=fig, view=view)
         
         return True
+
+    # ================================================================
+    def getLuminanceCalibrationViews(self, selected):
+        '''
+        The views the selected luminance calibration can display (e.g. "calibration", "gamma 1.0 validation",
+        "gamma 2.2 validation", "bit depth"), used by the settings dialog for its plot view buttons
+        '''
+        if selected == "None": return []
+        calibration = self.getLuminanceCalibration()
+        return calibration.getDisplayViews() if calibration is not None else []
     
     def getLuminanceCalibration(self, calibrationName=None):
         '''
@@ -2800,9 +2814,12 @@ class pglDisplaySettings(pglTraitSettings):
         return calibration
 
     # ================================================================
-    def plotSpectrumCalibration(self, fig, selected):
+    def plotSpectrumCalibration(self, fig, selected, view="calibration"):
         '''
         load and plot the spectral calibration into the passed in figure
+
+        Args:
+            view (str, optional): what to show, one of getSpectrumCalibrationViews(), e.g. "color validation"
         '''
         if selected == "None":
             return False
@@ -2810,8 +2827,18 @@ class pglDisplaySettings(pglTraitSettings):
         if calibration is None:
             pglMessages.warning(f"Could not load spectral calibration for {self.name}")
             return False
-        calibration.display(fig=fig)
+        calibration.display(fig=fig, view=view)
         return True
+
+    # ================================================================
+    def getSpectrumCalibrationViews(self, selected):
+        '''
+        The views the selected spectral calibration can display ("calibration" and, if run, "color validation"),
+        used by the settings dialog for its plot view buttons
+        '''
+        if selected == "None": return []
+        calibration = self.getSpectrumCalibration()
+        return calibration.getDisplayViews() if calibration is not None else []
 
     # ================================================================
     def getSpectrumCalibration(self, calibrationName=None):

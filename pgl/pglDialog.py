@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox,
     QSlider, QPushButton, QWidget, QScrollArea, QDialogButtonBox, QAbstractSpinBox,
     QStylePainter, QStyleOptionComboBox, QStyle, QMessageBox, QSizePolicy, QListView,
-    QGraphicsDropShadowEffect, QToolTip
+    QGraphicsDropShadowEffect, QToolTip, QButtonGroup
 )
 from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal, QObject, QEvent
 import html
@@ -514,6 +514,14 @@ class _pglTraitsDialog(QDialog):
 
         plotLayout = QVBoxLayout(self.plotWindow)
         plotLayout.setContentsMargins(0, 0, 0, 0)
+
+        # buttons above the plot to switch what it shows, e.g. a calibration or its validations (see _setPlotViews)
+        self.plotViewBar = QWidget()
+        self.plotViewLayout = QHBoxLayout(self.plotViewBar)
+        self.plotViewLayout.setContentsMargins(12, 8, 12, 4)
+        self.plotViewButtons = QButtonGroup(self.plotViewBar)
+        self.plotViewBar.setVisible(False)
+        plotLayout.addWidget(self.plotViewBar)
         plotLayout.addWidget(self.plotCanvas)
 
         self.plotCanvas.setVisible(False)
@@ -1031,6 +1039,7 @@ class _pglTraitsDialog(QDialog):
                     return
 
                 self.figure.clear()
+                self._setPlotViews()
                 buttonFunction(self.figure)
                 self.plotCanvas.setVisible(True)
                 self.plotCanvas.draw_idle()
@@ -1444,6 +1453,7 @@ class _pglTraitsDialog(QDialog):
                     buttonFunction = getattr(obj, plotButtonFunction, None)
                     if buttonFunction is not None:
                         self.figure.clear()
+                        self._setPlotViews()
                         buttonFunction(self.figure)
                         self.plotCanvas.draw()
                 except Exception as e:
@@ -1509,6 +1519,7 @@ class _pglTraitsDialog(QDialog):
                     if not self.settingsListPlotButtonState:
                         self.plotCanvas.setVisible(True)
                         self.figure.clear()
+                        self._setPlotViews()
                         buttonFunction(self.figure)
                         self.plotCanvas.draw()
                         self.settingsListPlotButtonState = True
@@ -2225,6 +2236,9 @@ class _pglTraitsDialog(QDialog):
     _activePlotButton = None
     def _addListWithPlotButton(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
         plotFunc = trait.metadata.get("buttonFunction", None)
+        # optional function listing the views the selection can show (e.g. a calibration and its validations)
+        viewsFunc = trait.metadata.get("viewsFunction", None)
+        plotView = {"view": None}
 
         combo = CenteredComboBox()
         combo.addItems([str(item) for item in current])
@@ -2242,14 +2256,32 @@ class _pglTraitsDialog(QDialog):
                 return
 
             selected = combo.currentText()
+
+            # view buttons above the plot, keeping the current view if this selection has it
+            views = []
+            viewsMethod = getattr(settingsObject, viewsFunc, None) if viewsFunc else None
+            if viewsMethod is not None:
+                try:
+                    views = list(viewsMethod(selected) or [])
+                except Exception as e:
+                    pglMessages.warning(f"Could not get the plot views for {selected}: {e}", level=1)
+            if plotView["view"] not in views: plotView["view"] = views[0] if views else None
+            self._setPlotViews(views, plotView["view"], showView)
+
             self.figure.clear()
-            if method(self.figure, selected):
+            shown = method(self.figure, selected, view=plotView["view"]) if plotView["view"] else method(self.figure, selected)
+            if shown:
                 self.plotCanvas.setVisible(True)
                 self.plotButtonState = True
             else:
                 self.plotCanvas.setVisible(False)
                 self.plotButtonState = False
             self.plotCanvas.draw()
+
+        def showView(view):
+            plotView["view"] = view
+            # redraw after the click is handled, since redrawing replaces the clicked button
+            QTimer.singleShot(0, updatePlot)
 
         def onButtonToggled(checked):
             if checked:
@@ -2267,6 +2299,7 @@ class _pglTraitsDialog(QDialog):
                 if self._activePlotButton is button:
                     self._activePlotButton = None
                     self.plotButtonState = False
+                    self._setPlotViews()
                     self.figure.clear()
                     self.plotCanvas.setVisible(False)
                     self.plotCanvas.draw()
@@ -2766,6 +2799,14 @@ class _pglTraitsDialog(QDialog):
         }
         QPushButton:default:hover { background-color: #5a97ff; }
 
+        /* Plot view buttons: the view shown is highlighted */
+        QPushButton#plotViewButton { min-width: 0px; padding: 5px 14px; }
+        QPushButton#plotViewButton:checked {
+            background-color: #4a8cff;
+            border: 1px solid #4a8cff;
+            color: #ffffff;
+        }
+
         /* Spin box adjustment buttons */
         QPushButton#halfSizeButton {
             min-width: 36px;
@@ -3234,6 +3275,39 @@ class _pglTraitsDialog(QDialog):
         self._compactGroups.append(group)
         group.refresh()
         
+    ################################################################
+    # Buttons above the plot to switch between views
+    ################################################################
+    def _setPlotViews(self, views=(), current=None, onChange=None):
+        """
+        Show a row of buttons above the plot, one per view (e.g. "calibration",
+        "gamma 2.2 validation"), with current highlighted. onChange(view) is called
+        when one is clicked. The row is hidden with fewer than two views.
+        """
+        # remove the previous buttons
+        while self.plotViewLayout.count():
+            widget = self.plotViewLayout.takeAt(0).widget()
+            if widget is not None:
+                self.plotViewButtons.removeButton(widget)
+                widget.hide()
+                widget.deleteLater()
+
+        views = list(views)
+        self.plotViewBar.setVisible(len(views) > 1)
+        if len(views) < 2: return
+
+        # centered row of exclusive, checkable buttons
+        self.plotViewLayout.addStretch(1)
+        for view in views:
+            button = QPushButton(view[:1].upper() + view[1:])
+            button.setObjectName("plotViewButton")
+            button.setCheckable(True)
+            button.setChecked(view == current)
+            if onChange is not None: button.clicked.connect(lambda checked=False, view=view: onChange(view))
+            self.plotViewButtons.addButton(button)
+            self.plotViewLayout.addWidget(button)
+        self.plotViewLayout.addStretch(1)
+
     ################################################################
     # Show all form rows unless limited by the available screen height
     ################################################################

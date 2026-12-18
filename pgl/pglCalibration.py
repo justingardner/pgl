@@ -12,10 +12,13 @@ import numpy as np
 import matplotlib.pyplot as plt
 from ._pglComm import pglSerial
 from .pglSettings import pglSettings, pglDisplaySettings, pglSettingsManager, pglTraitSettings
-from traitlets import Unicode, Int, Instance, Dict, Tuple, Float, List, Bool, observe
+from traitlets import Unicode, Int, Instance, Dict, Tuple, Float, List, Bool, Enum, observe
 from datetime import datetime
 import time
+import re
+from pathlib import Path
 from .pglExperiment import pglExperiment
+from .pglBase import pglBase
 from tqdm.notebook import tqdm
 from traitlets import HasTraits
 from .pglSerialize import pglSerialize
@@ -880,6 +883,8 @@ class pglDisplayCalibration():
         self.epsilon = 0.001
         # number of times to try a measurement before recording it as failed (NaN)
         self.nMeasurementTries = 3
+        # seconds to let the display settle after showing a color before measuring it (color validation)
+        self.colorSettleTime = 0.5
         # set when the end key (escape) is pressed during a calibration
         self.aborted = False
 
@@ -1564,8 +1569,8 @@ class pglDisplayCalibration():
             nRepeats (int): Number of times to repeat each measurement.
             nSteps (int): Number of steps in the calibration.
             runValidation (bool): If True, run validation after calibration.
-            nStepsValidation (int): Number of steps in the validation. If None, will use 1
-            nRepeatsValidation (int): Number of times to repeat each measurement in the validation. If None, will use 32
+            nStepsValidation (int): Number of steps in the validation. If None, will use 32 (or nSteps if fewer)
+            nRepeatsValidation (int): Number of times to repeat each measurement in the validation. If None, will use 1
             runGammaValidation (bool): If True, run gamma validation after calibration. This can validate
                 for making a gamma of 2.2 for videos
             runSpectrum (bool): If True, also measure the spectrum of the primaries and other test colors
@@ -1599,7 +1604,7 @@ class pglDisplayCalibration():
 
         # work out which steps will run
         if nStepsValidation is None:
-            nStepsValidation = min(8, nSteps)
+            nStepsValidation = min(32, nSteps)
         if nRepeatsValidation is None:
             nRepeatsValidation = min(1, nRepeats)
         if runSpectrum is None: runSpectrum = self.luminanceCalibrationDevice.supportsSpectrum
@@ -1614,8 +1619,8 @@ class pglDisplayCalibration():
         plan = [("Calibrating luminance", f"measure {nSteps} gray levels x {nRepeats} repeat{'s' if nRepeats != 1 else ''} with a linear gamma table, {startText}")]
         if runValidation: plan.append(("Validating gamma 1.0", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 1.0, which should be linear, starting at the lowest level the calibration could measure"))
         if runGammaValidation: plan.append(("Validating gamma 2.2", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 2.2, starting at the lowest level the calibration could measure"))
-        if runSpectrum: plan.append(("Measuring spectrum", f"measure the spectra of {len(self.defaultSpectrumTestColors)} colors (primaries, black, white and secondaries)"))
-        if runColorValidation: plan.append(("Validating color", "measure DKL test colors converted with the new luminance and spectral calibrations, at gamma 1.0 and 2.2"))
+        if runSpectrum: plan.append(("Measuring spectrum", f"measure the spectra of {len(self.defaultSpectrumTestColors)} colors (primaries, black, white and secondaries), then the red, green and blue channels alone at 32 levels x 2 repeats"))
+        if runColorValidation: plan.append(("Validating color", f"measure DKL test colors x {nRepeats} repeat{'s' if nRepeats != 1 else ''} converted with the new luminance and spectral calibrations, at gamma 1.0 and 2.2"))
         if runBitDepthValidation: plan.append(("Validating bit depth", f"measure small gray steps with {bitDepths[0]} and {bitDepths[1]} frame buffers (16 steps x 16 repeats each; set runBitDepthValidation=False to skip)"))
         pglMessages.printHeader(f"Calibrating {e.settings.name} with the {device.description}")
         for iStep, (keyword, description) in enumerate(plan):
@@ -1645,13 +1650,13 @@ class pglDisplayCalibration():
             startStep("Validating gamma 1.0")
             self.luminanceValidationData = self.validateLuminance(e, nRepeats=nRepeatsValidation, nSteps=nStepsValidation, gamma=1.0)
             if self.aborted: return self._abortCalibration(e)
-            if self.luminanceValidationData is not None: self.luminanceValidationData.display(gamma=1.0)
+            if self.luminanceValidationData is not None: self.luminanceValidationData.display(gamma=1.0, black=self.luminanceCalibrationData.getBlackLuminance())
     
         if runGammaValidation:
             startStep("Validating gamma 2.2")
             self.luminanceGammaValidationData = self.validateLuminance(e, nRepeats=nRepeatsValidation, nSteps=nStepsValidation, gamma=2.2)
             if self.aborted: return self._abortCalibration(e)
-            if self.luminanceGammaValidationData is not None: self.luminanceGammaValidationData.display(gamma=2.2)
+            if self.luminanceGammaValidationData is not None: self.luminanceGammaValidationData.display(gamma=2.2, black=self.luminanceCalibrationData.getBlackLuminance())
 
         # and save
         luminanceDir = self.saveLuminanceCalibration()
@@ -1674,7 +1679,7 @@ class pglDisplayCalibration():
         if runColorValidation:
             startStep("Validating color")
             if luminanceDir is not None and spectrumDir is not None:
-                self.validateColor(settingsName, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
+                self.validateColor(settingsName, nRepeats=nRepeats, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
                 if self.aborted: return self._abortCalibration()
             else: pglMessages.warning("Skipping color validation: the luminance or spectral calibration was not saved.", level=1)
 
@@ -1801,7 +1806,7 @@ class pglDisplayCalibration():
     defaultSpectrumTestColors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1, 1, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]]
 
     # ================================================================
-    def calibrateSpectrum(self, settingsName=None, testColors=None, runColorValidation=True):
+    def calibrateSpectrum(self, settingsName=None, testColors=None, runColorValidation=True, nChannelSteps=32, nChannelRepeats=2):
         '''
         Measure the spectral radiance, luminance and CIE x,y of the display for a set
         of test colors (by default the R, G, B primaries, black, white and the
@@ -1813,6 +1818,10 @@ class pglDisplayCalibration():
             testColors: list of [r, g, b] colors in 0-1 to measure. None uses defaultSpectrumTestColors.
             runColorValidation (bool): If True (default), validate color conversion with the new
                 spectral calibration and the luminance calibration selected for the display (see validateColor).
+            nChannelSteps (int): also measure the red, green and blue channels alone at this many display
+                values (default 32; 0 to skip). Color conversions then use each channel's own response, so
+                gray keeps its color at every level even when the channels' curves differ.
+            nChannelRepeats (int): measurements at each display value of the channel ramps (default 2)
 
         Returns:
             pglDisplaySpectralCalibrationData, or None if the calibration could not run.
@@ -1838,7 +1847,7 @@ class pglDisplayCalibration():
             return None
 
         # measure, save and show
-        self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName, testColors)
+        self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName, testColors, nChannelSteps=nChannelSteps, nChannelRepeats=nChannelRepeats)
         e.endScreen()
         if self.spectralCalibrationData is None: return None
         spectrumDir = self.spectralCalibrationData.save()
@@ -1848,10 +1857,11 @@ class pglDisplayCalibration():
         return spectrum
 
     # ================================================================
-    def _calibrateSpectrum(self, e, settingsName, testColors=None):
+    def _calibrateSpectrum(self, e, settingsName, testColors=None, nChannelSteps=32, nChannelRepeats=2):
         '''
-        Measure spectra for each test color on an open display. Returns
-        pglDisplaySpectralCalibrationData (not saved), or None on failure.
+        Measure spectra for each test color on an open display, then (if nChannelSteps > 0)
+        each channel alone (see _measureChannelRamps). Returns pglDisplaySpectralCalibrationData
+        (not saved), or None on failure.
         '''
         device = self.luminanceCalibrationDevice
         if testColors is None: testColors = self.defaultSpectrumTestColors
@@ -1871,6 +1881,8 @@ class pglDisplayCalibration():
         data.units = device.units()
         data.spectrumUnits = device.spectrumUnits
         data.testColors = testColors
+        # fit the conversion to all the measured colors (see colorModel)
+        data.colorModel = "fit"
         displayNumber = data.settings.displays[0].currentDisplayNum
         try:
             gpu = next(iter(self.pgl.gpuInfo.values()))
@@ -1940,6 +1952,13 @@ class pglDisplayCalibration():
                     if thisLuminance is not None: break
                 luminance.append(np.nan if thisLuminance is None else thisLuminance)
                 chromaticity.append([np.nan if x is None else x, np.nan if y is None else y])
+
+            # each channel alone, still with the linear gamma table, for its own response curve
+            if nChannelSteps > 0:
+                ramps = self._measureChannelRamps(nChannelSteps, nChannelRepeats)
+                if ramps is None: return None
+                data.channelValues, data.channelLuminance, data.channelChromaticity = ramps
+                data.nChannelSteps, data.nChannelRepeats = int(nChannelSteps), int(nChannelRepeats)
         finally:
             # restore the original gamma table
             self.pgl.setGammaTable(displayNumber, originalGammaTable[0], originalGammaTable[1], originalGammaTable[2])
@@ -1957,6 +1976,67 @@ class pglDisplayCalibration():
         data.luminance = np.array(luminance)
         data.chromaticity = np.array(chromaticity)
         return data
+
+    # ================================================================
+    def _measureChannelRamps(self, nSteps=32, nRepeats=2):
+        '''
+        Measure the luminance and x,y of the red, green and blue channels, each alone, at nSteps
+        display values from 1/nSteps to 1 (rounded to 8-bit levels), on an open display that has a
+        linear gamma table. Each channel is measured from full intensity down and stops at the first
+        value that can't be measured (lower values are dimmer still); the dim end is later
+        extrapolated as for the luminance calibration.
+
+        Returns:
+            (values, luminance, chromaticity) sorted by value: values (nSteps * nRepeats), luminance
+            (3 x n) and chromaticity (3 x n x 2), NaN where not measured; or None if aborted
+        '''
+        device = self.luminanceCalibrationDevice
+        nSteps, nRepeats = int(nSteps), max(1, int(nRepeats))
+        levels = np.round(np.arange(1, nSteps + 1) / nSteps * 255) / 255
+        values = np.repeat(levels, nRepeats)
+        luminance = np.full((3, len(values)), np.nan)
+        chromaticity = np.full((3, len(values), 2), np.nan)
+        pglMessages.printHeader(f"Measuring the red, green and blue channels alone: {nSteps} levels x {nRepeats} repeat{'s' if nRepeats != 1 else ''}")
+        progress = tqdm(total=3 * nSteps, desc="Measuring channels", unit="levels")
+        try:
+            for channel, name in enumerate(pglDisplaySpectralCalibrationData.channelNames):
+                lowest = None
+                for iLevel in reversed(range(nSteps)):
+                    # stop if the end key (escape) was pressed
+                    if self._checkAbort(): return None
+                    color = [0.0, 0.0, 0.0]
+                    color[channel] = float(levels[iLevel])
+                    for iFlush in range(2):
+                        self.pgl.clearScreen(color)
+                        self.pgl.flush()
+                    self.pgl.waitSecs(self.colorSettleTime)
+                    # the dimmest levels are expected to fail, so device warnings are quiet
+                    device.quietErrors = True
+                    try:
+                        for iRepeat in range(nRepeats):
+                            for iTry in range(self.nMeasurementTries):
+                                thisLuminance, x, y = device.measureColor()
+                                if thisLuminance is not None: break
+                            if thisLuminance is None:
+                                # too dim: don't spend more tries on this level
+                                if iRepeat == 0: break
+                                continue
+                            index = iLevel * nRepeats + iRepeat
+                            luminance[channel, index] = thisLuminance
+                            chromaticity[channel, index] = [np.nan if x is None else x, np.nan if y is None else y]
+                    finally:
+                        device.quietErrors = False
+                    progress.update(1)
+                    if not np.any(np.isfinite(luminance[channel, iLevel * nRepeats:(iLevel + 1) * nRepeats])):
+                        # lower levels are dimmer, so skip them
+                        progress.update(iLevel)
+                        break
+                    lowest = levels[iLevel]
+                if lowest is None: pglMessages.warning(f"The {name} channel could not be measured at all. Check that the device is pointed at the display.", level=1)
+                else: pglMessages.print(f"{name} channel: measured from display value 1 down to {lowest:.3f}{'' if lowest <= levels[0] else '; below that it is extrapolated'}")
+        finally:
+            progress.close()
+        return values, luminance, chromaticity
 
     ################################################################
     # Color validation
@@ -1983,7 +2063,7 @@ class pglDisplayCalibration():
         return np.array(targets, dtype=float), labels
 
     # ================================================================
-    def validateColor(self, settingsName=None, gammas=(1.0, 2.2), targets=None, save=True, luminanceCalibration=None, spectrumCalibration=None):
+    def validateColor(self, settingsName=None, gammas=(1.0, 2.2), targets=None, nRepeats=4, save=True, luminanceCalibration=None, spectrumCalibration=None):
         '''
         Validate color conversion: show colors computed from the display's calibrations
         and measure them. For each gamma setting, opens the display through
@@ -2003,6 +2083,8 @@ class pglDisplayCalibration():
             targets (array, optional): colors to measure as DKL coordinates (n x 3,
                 relative to the mid gray). Defaults to getColorValidationTargets().
                 Include [0, 0, 0] (gray) so measured contrasts are relative to the measured gray.
+            nRepeats (int): measurements of each color (default 4); the median luminance and x, y are used.
+                Each color is shown for colorSettleTime seconds (default 0.5) before it is measured.
             save (bool): save the results in the spectral calibration (default True)
             luminanceCalibration, spectrumCalibration (str, optional): which calibrations to
                 validate, by directory name (e.g. "20261212_143002"); default to the ones
@@ -2046,7 +2128,7 @@ class pglDisplayCalibration():
                     if luminanceCalibration or spectrumCalibration: pglMessages.warning(f"Could not load the calibrations to validate (luminance {luminanceCalibration or 'selected'}, spectrum {spectrumCalibration or 'selected'}) for display {calibrations.displayName}. Check that they exist in pgl.displaySettings().")
                     else: pglMessages.warning(f"Color validation needs a luminance and a spectral calibration for display {calibrations.displayName}. Select both in pgl.displaySettings() and rerun.")
                     return None
-                result = self._measureColorTargets(calibrations, targets)
+                result = self._measureColorTargets(calibrations, targets, nRepeats)
             finally:
                 e.endScreen()
             if result is None: return None
@@ -2061,10 +2143,11 @@ class pglDisplayCalibration():
         return spectrum
 
     # ================================================================
-    def _measureColorTargets(self, calibrations, targets):
+    def _measureColorTargets(self, calibrations, targets, nRepeats=4):
         '''
-        Show and measure each DKL target on an open display. Returns a dict of lists
-        (JSON serializable) with target and measured colors, or None on failure.
+        Show and measure each DKL target on an open display: wait colorSettleTime, then measure
+        nRepeats times and use the median luminance and x, y. Returns a dict of lists (JSON
+        serializable) with target and measured colors (and every measurement), or None on failure.
         '''
         device = self.luminanceCalibrationDevice
         # what to draw and the color it should produce
@@ -2072,21 +2155,32 @@ class pglDisplayCalibration():
         targetXYZ = calibrations.dkl2XYZ(targets)
         if drawn is None or targetXYZ is None: return None
 
-        pglMessages.printHeader(f"Measuring {len(targets)} colors (calibrateForGamma {calibrations.gamma})")
-        measuredXYZ = []
+        nRepeats = max(1, int(nRepeats))
+        pglMessages.printHeader(f"Measuring {len(targets)} colors x {nRepeats} repeat{'s' if nRepeats != 1 else ''} (calibrateForGamma {calibrations.gamma})")
+        measuredXYZ, repeatXYZ = [], []
         for color in tqdm(drawn, desc=f"Validating color (gamma {calibrations.gamma})", unit="colors"):
             # stop if the end key (escape) was pressed
             if self._checkAbort(): return None
             for iFlush in range(2):
                 self.pgl.clearScreen(list(color))
                 self.pgl.flush()
-            for iTry in range(self.nMeasurementTries):
-                luminance, x, y = device.measureColor()
-                if luminance is not None: break
-            if luminance is not None and x is None:
-                pglMessages.warning(f"{device.description} does not measure CIE x,y, which color validation needs. Use a device such as the PR650.")
-                return None
-            measuredXYZ.append([np.nan] * 3 if luminance is None else calibrations.spectrum.xyY2XYZ([x, y, luminance]))
+            # let the display settle on the new color before measuring
+            self.pgl.waitSecs(self.colorSettleTime)
+            # measure nRepeats times (x, y, luminance), NaN for a measurement that failed every try
+            xyY = np.full((nRepeats, 3), np.nan)
+            for iRepeat in range(nRepeats):
+                if self._checkAbort(): return None
+                for iTry in range(self.nMeasurementTries):
+                    luminance, x, y = device.measureColor()
+                    if luminance is not None: break
+                if luminance is not None and x is None:
+                    pglMessages.warning(f"{device.description} does not measure CIE x,y, which color validation needs. Use a device such as the PR650.")
+                    return None
+                if luminance is not None: xyY[iRepeat] = [x, y, luminance]
+            repeatXYZ.append(calibrations.spectrum.xyY2XYZ(xyY).tolist())
+            # the median of the measurements that worked
+            valid = np.all(np.isfinite(xyY), axis=1)
+            measuredXYZ.append(calibrations.spectrum.xyY2XYZ(np.median(xyY[valid], axis=0)) if np.any(valid) else [np.nan] * 3)
         measuredXYZ = np.array(measuredXYZ, dtype=float)
         if np.isnan(measuredXYZ).any():
             pglMessages.warning("Some colors could not be measured; they are saved as not measured (NaN).", level=1)
@@ -2097,6 +2191,7 @@ class pglDisplayCalibration():
         measuredDKL = calibrations.XYZ2dkl(measuredXYZ, backgroundXYZ=grayXYZ)
         targetLab, measuredLab = calibrations.spectrum.XYZ2lab(targetXYZ), calibrations.spectrum.XYZ2lab(measuredXYZ)
         return {"targetDKL": targets.tolist(), "drawnRGB": np.asarray(drawn).tolist(), "targetXYZ": targetXYZ.tolist(), "measuredXYZ": measuredXYZ.tolist(),
+                "nRepeats": nRepeats, "settleTime": self.colorSettleTime, "measuredXYZRepeats": repeatXYZ,
                 "measuredDKL": measuredDKL.tolist(), "relativeToMeasuredGray": grayXYZ is not None, "targetLab": targetLab.tolist(), "measuredLab": measuredLab.tolist(),
                 "deltaE": np.linalg.norm(measuredLab - targetLab, axis=-1).tolist()}
 
@@ -2413,12 +2508,14 @@ class pglDisplayCalibration():
         '''
         Display results of calibration and validation
         '''
+        black = None
         if self.checkLuminanceCalibrationData(self.luminanceCalibrationData):
             self.luminanceCalibrationData.display()
+            black = self.luminanceCalibrationData.getBlackLuminance()
         if self.checkLuminanceCalibrationData(self.luminanceValidationData):
-            self.luminanceValidationData.display(gamma=1.0)
+            self.luminanceValidationData.display(gamma=1.0, black=black)
         if self.checkLuminanceCalibrationData(self.luminanceGammaValidationData):
-            self.luminanceGammaValidationData.display(gamma=2.2)
+            self.luminanceGammaValidationData.display(gamma=2.2, black=black)
 
     def displayProgress(self, startProgress=False):
         '''
@@ -3948,9 +4045,72 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             filename = "calibration.json"
         
         pglMessages.print(f"Loading {filepath / filename}")
-        
-        # call super load to instantiate the object and load it                
-        return super(pglDisplayLuminanceCalibrationData, cls).load(filepath / filename)
+
+        # call super load to instantiate the object and load it
+        calibration = super(pglDisplayLuminanceCalibrationData, cls).load(filepath / filename)
+
+        # remember the directory, where the gamma validations saved with it are (see getValidation)
+        if calibration is not None: calibration._filepath = Path(filepath)
+        return calibration
+
+    # ================================================================
+    # Validations saved with the calibration
+    # ================================================================
+    # files the gamma validations are saved in (by pglDisplayCalibration.saveLuminanceCalibration)
+    validationFilenames = ("validation.json", "gammaValidation.json")
+
+    # ================================================================
+    def getValidation(self, gamma):
+        '''
+        The gamma validation saved with this calibration: a luminance calibration measured
+        with the inverse gamma table for that gamma (see pglDisplayCalibration.validateLuminance).
+
+        Args:
+            gamma (float): the gamma validated, e.g. 1.0 or 2.2
+
+        Returns:
+            pglDisplayLuminanceCalibrationData or None if that gamma was not validated
+            (or the calibration was not loaded from a directory)
+        '''
+        return self._getValidations().get(float(gamma))
+
+    # ================================================================
+    def getValidationGammas(self):
+        '''
+        The gammas validated for this calibration (list of float, e.g. [1.0, 2.2])
+        '''
+        return sorted(self._getValidations())
+
+    # ================================================================
+    def _getValidations(self):
+        '''
+        Load (once) the gamma validations saved in this calibration's directory, by gamma
+        '''
+        validations = self.__dict__.get("_validations")
+        if validations is not None: return validations
+        validations = {}
+        filepath = self.__dict__.get("_filepath")
+        for filename in self.validationFilenames if filepath is not None else ():
+            if not (filepath / filename).is_file(): continue
+            try:
+                validation = super(pglDisplayLuminanceCalibrationData, type(self)).load(filepath / filename)
+            except Exception as error:
+                pglMessages.warning(f"Could not load the gamma validation {filepath / filename}: {error}", level=1)
+                continue
+            if validation is not None and validation.gamma: validations[float(validation.gamma)] = validation
+        self._validations = validations
+        return validations
+
+    # ================================================================
+    def getDisplayViews(self):
+        '''
+        The views display(view=...) can show for this calibration: "calibration" and, if they
+        were run, "gamma 1.0 validation" (etc. for each validated gamma) and "bit depth"
+        '''
+        # gamma shown as 1.0, 2.2 (or 1.25)
+        views = ["calibration"] + [f"gamma {gamma:g}{'.0' if gamma == int(gamma) else ''} validation" for gamma in self.getValidationGammas()]
+        if self.bitDepthValidation: views.append("bit depth")
+        return views
     
     @classmethod
     def loadMatlab(cls, filename):
@@ -4079,14 +4239,37 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
 
         plt.show()        
         
-    def display(self, gamma=None, fig=None,):
+    def display(self, gamma=None, fig=None, view="calibration", black=None):
         '''
         display graph of calibration data
         Args:
             gamma (float, optional): If provided, display the ideal gamma curve (1.0 or 2.2 or whatever) for comparison.
+            black (float, optional): for a validation, the luminance the inverse gamma table targets at display
+                value 0 (getBlackLuminance() of the calibration it was made from), where the ideal curve starts.
+                Defaults to this data's lowest measured luminance, which is too high when the lowest values
+                could not be measured.
             fig (matplotlib.fig, optional): If provided, plot into this figure instead of creating a new figure.
-            inverseGamma (float): If not None, will plot the inverse table to achieve the input value
+            view (str, optional): what to show, one of getDisplayViews(): "calibration" (default),
+                "gamma 1.0 validation" (etc. for each validated gamma) or "bit depth"
+
+        Example:
+            calibration = displaySettings.getLuminanceCalibration()
+            calibration.getDisplayViews()
+            calibration.display(view="gamma 2.2 validation")
         '''
+        # the validations saved with the calibration
+        if view == "bit depth":
+            self.displayBitDepthValidation(fig=fig)
+            return
+        if view != "calibration":
+            match = re.fullmatch(r"gamma (\S+) validation", str(view))
+            validation = self.getValidation(float(match.group(1))) if match else None
+            if validation is None:
+                pglMessages.warning(f"No {view} to display for this calibration. Views available: {', '.join(self.getDisplayViews())}")
+                return
+            validation.display(gamma=validation.gamma, fig=fig, black=self.getBlackLuminance())
+            return
+
         if self.calibrationValues is None or self.calibrationMeasurements is None:
             pglMessages.message("No calibration data to display.")
             return
@@ -4095,14 +4278,19 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         if gamma is None and self.gamma != 0:
             gamma = self.gamma
 
-        # with chromaticity, add the CIE diagram and x,y by display value on the right
-        hasChromaticity = self.hasChromaticity()
+        # a validation shows the inverse gamma table it was measured with on the right; a
+        # calibration with chromaticity shows the CIE diagram and x,y by display value there
+        showTable = self.gamma != 0 and self.gammaTable is not None
+        hasChromaticity = self.hasChromaticity() and not showTable
 
         # use the passed-in figure, or create a new one if none given
-        if fig is None: fig = plt.figure(figsize=(14, 7) if hasChromaticity else (10, 6))
+        if fig is None: fig = plt.figure(figsize=(14, 7) if (hasChromaticity or showTable) else (10, 6))
         if hasChromaticity:
             grid = fig.add_gridspec(3, 2, width_ratios=[1.3, 1], height_ratios=[1.2, 1.2, 1])
             ax = fig.add_subplot(grid[:, 0])
+        elif showTable:
+            grid = fig.add_gridspec(1, 2, width_ratios=[1.3, 1])
+            ax = fig.add_subplot(grid[0, 0])
         else:
             ax = fig.add_subplot(111)
         # plot raw data points
@@ -4113,10 +4301,11 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         if gamma is not None:
             # plot points without line
             ax.plot(values, measurements, 'o', label='Median', color='black', markeredgecolor='white', markersize=8)
-            # plot ideal gamma curve
-            idealMeasurements = np.power(values, gamma)
-            idealMeasurements = idealMeasurements * (self.maxLuminance - self.minLuminance) + self.minLuminance
-            ax.plot(values, idealMeasurements, 'r--', label=f'Ideal Gamma {gamma}')
+            # plot ideal gamma curve, from black at display value 0 to white at 1
+            if black is None: black = self.minLuminance
+            idealValues = np.linspace(0, 1, 101)
+            idealMeasurements = np.power(idealValues, gamma) * (self.maxLuminance - black) + black
+            ax.plot(idealValues, idealMeasurements, 'r--', label=f'Ideal Gamma {gamma}')
         else:
             ax.plot(values, measurements, 'o-', label='Median', color='black', markeredgecolor='white', markersize=8)
             
@@ -4133,7 +4322,8 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             
             
         ax.legend()
-        ax.set_xlabel("Display Value (normalized 0-1)")
+        # a validation's values go through its gamma table, so they are gray levels, not display values
+        ax.set_xlabel("Gray level (normalized 0-1)" if self.gamma != 0 else "Display Value (normalized 0-1)")
         ax.set_ylabel(f"Measured Luminance ({self.units})")
 
         if gamma is None:
@@ -4145,9 +4335,45 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
 
         if hasChromaticity:
             self.displayChromaticity(fig.add_subplot(grid[0, 1]), fig.add_subplot(grid[1, 1]), fig.add_subplot(grid[2, 1]))
-            if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
+        if showTable:
+            self.displayGammaTable(fig.add_subplot(grid[0, 1]))
+        if (hasChromaticity or showTable) and fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
 
-        plt.show()        
+        plt.show()
+
+    # ================================================================
+    def displayGammaTable(self, ax=None):
+        '''
+        Plot the gamma table this data was measured with: for a validation, the inverse
+        gamma table that should make the display follow its gamma. Each gray level
+        measured is marked, at the display value the table sent to the display for it.
+
+        Args:
+            ax (matplotlib axis, optional): axis to draw into; a new figure if None
+        '''
+        if self.gammaTable is None:
+            pglMessages.message("No gamma table to display.")
+            return
+        if ax is None: ax = plt.figure(figsize=(6, 6)).add_subplot(111)
+        table = np.asarray(self.gammaTable[0], dtype=float)
+        entries = np.linspace(0, 1, len(table))
+        ax.plot([0, 1], [0, 1], ":", color="gray", linewidth=1, label="identity (no correction)")
+        ax.plot(entries, table, "-", color="black", linewidth=1.5, label="gamma table")
+        # gray levels measured, where they went through the table (open if they could not be measured)
+        if self.calibrationValues is not None:
+            values, measurements, _, _ = self.getMedianMeasurements()
+            sent, measured = np.interp(values, entries, table), np.isfinite(measurements)
+            ax.plot(values[measured], sent[measured], "o", color="black", markeredgecolor="white", markersize=7, label="gray levels measured")
+            if not np.all(measured): ax.plot(values[~measured], sent[~measured], "o", markerfacecolor="none", markeredgecolor="black", markersize=7, label="not measurable")
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.set_aspect("equal")
+        ax.set_xlabel("Gray level (normalized 0-1)")
+        ax.set_ylabel("Display value sent (normalized 0-1)")
+        title = f"Inverse gamma table for gamma {self.gamma:g}{'.0' if self.gamma == int(self.gamma) else ''}" if self.gamma else "Gamma table"
+        ax.set_title(f"{title} ({len(table)} entries)", fontsize=10)
+        ax.legend(loc="upper left", fontsize=8)
+        ax.grid(True)        
 
     # ================================================================
     def getBitDepthValidation(self, bitDepth):
@@ -4187,7 +4413,8 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         Print and plot bit depth results (from pglDisplayCalibration.validateBitDepth): one
         panel per frame buffer bit depth, with luminance against gray level in 10-bit steps,
         each measurement (gray), the median and its standard error, a straight line (every
-        10-bit level shown) and an 8-bit staircase (levels rounded to 8 bits).
+        10-bit level shown) and an 8-bit staircase (levels rounded to 8 bits). The fit that
+        matches better (smaller rms error) is solid, the other dashed.
 
         Args:
             results (list of dict): results from validateBitDepth
@@ -4198,11 +4425,11 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         # table
         pglMessages.printHeader(f"{title} ({results[0].get('validationID', '')})")
         for r in results:
-            pglMessages.print(f"{r['bitDepth']}: {r['behavesLike']}. One 10-bit step is {r['step']:.4g} {r.get('units', '')} ({r['stepToNoise']:.1f}x the measurement noise); rms from a straight line {r['rmsLine']:.4g}, from an 8-bit staircase {r['rmsStaircase']:.4g}")
+            pglMessages.print(f"{r['bitDepth']}: {r['behavesLike']}. rms from a straight line {r['rmsLine']:.4g}, from an 8-bit staircase {r['rmsStaircase']:.4g}")
 
-        # categorical colors in fixed order, gray ink for single measurements and fits
+        # categorical colors in fixed order, gray for single measurements
         seriesColors = ["#257de0", "#f47230", "#00b894", "#f2a600"]
-        ink, faint, grid = "#444444", "#888888", "#e6e6e6"
+        faint, grid = "#888888", "#e6e6e6"
         if fig is None: fig = plt.figure(figsize=(6 * len(results), 4.8))
         axes = np.atleast_1d(fig.subplots(1, len(results), sharey=True))
         for iResult, (ax, r) in enumerate(zip(axes, results)):
@@ -4213,23 +4440,25 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             ax.set_axisbelow(True)
             for side in ("top", "right"): ax.spines[side].set_visible(False)
             # each measurement, then median and standard error, then the two fits
-            for row in luminance: ax.scatter(level, row, s=8, color=faint, alpha=0.5, linewidths=0)
-            ax.errorbar(level, r["median"], yerr=r["se"], fmt="o", color=color, markersize=6, capsize=0, linewidth=1.2, zorder=3)
-            ax.plot(level, np.polyval(r["line"], values), color=color, linewidth=1.5)
-            ax.step(level, np.polyval(r["staircase"], np.round(values * 255) / 255), where="mid", color=ink, linewidth=1, linestyle="--")
-            ax.set_title(f"{r['bitDepth']} frame buffer: {r['behavesLike']}\none step = {r['stepToNoise']:.1f}x noise", fontsize=10)
-            ax.set_xlabel("Gray level (10-bit level, out of 1023)")
+            for row in luminance: measurements = ax.scatter(level, row, s=8, color=faint, alpha=0.5, linewidths=0, label="measurement")
+            median = ax.errorbar(level, r["median"], yerr=r["se"], fmt="o", color=color, markersize=6, capsize=0, linewidth=1.2, zorder=3, label="median and standard error")
+            # the better fit (smaller rms error; the line if the staircase could not be fit) solid, the other dashed
+            lineIsBetter = not (r["rmsStaircase"] < r["rmsLine"])
+            lineStyle, stairStyle = ("-", "--") if lineIsBetter else ("--", "-")
+            line, = ax.plot(level, np.polyval(r["line"], values), color=color, linewidth=1.5 if lineIsBetter else 1, linestyle=lineStyle, label="straight line" + (" (better fit)" if lineIsBetter else ""))
+            staircase, = ax.step(level, np.polyval(r["staircase"], np.round(values * 255) / 255), where="mid", color=color, linewidth=1 if lineIsBetter else 1.5, linestyle=stairStyle, label="8-bit staircase" + ("" if lineIsBetter else " (better fit)"))
+            # one legend: the fits, then the points
+            ax.legend(handles=[line, staircase, measurements, median], loc="upper left", frameon=False, fontsize=8)
+            # bit depth setting with its frame buffer pixel format, e.g. 10 bit (bgr10a2Unorm)
+            pixelFormat = pglBase.colorBitDepths.get(r["bitDepth"], (None, None))[1]
+            ax.set_title(f"{r['bitDepth']} ({pixelFormat})" if pixelFormat else r["bitDepth"], fontsize=10)
+            ax.set_xlabel("Gray level")
+            # ticks every 4 levels (one 8-bit level), starting from the first level
+            ax.set_xticks(np.arange(level.min(), level.max() + 1, 4))
         axes[0].set_ylabel(f"Luminance ({results[0].get('units', '')})")
 
-        # one legend for the figure
-        from matplotlib.lines import Line2D
-        handles = [Line2D([], [], marker="o", linestyle="none", color=faint, markersize=4, label="measurement"),
-                   Line2D([], [], marker="o", color=ink, linestyle="none", markersize=6, label="median and standard error"),
-                   Line2D([], [], color=ink, linewidth=1.5, label="straight line (every 10-bit level)"),
-                   Line2D([], [], color=ink, linewidth=1, linestyle="--", label="8-bit staircase")]
-        fig.suptitle(title, y=0.995)
-        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.95), ncol=len(handles), frameon=False, fontsize=9)
-        fig.tight_layout(rect=(0, 0, 1, 0.88))
+        fig.suptitle(title)
+        fig.tight_layout()
         plt.show()
 
     # ================================================================
@@ -4588,6 +4817,24 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         return (inverseGamma, inverseGamma.copy(), inverseGamma.copy())
     
     # ================================================================
+    def getBlackLuminance(self):
+        '''
+        The luminance the inverse gamma tables (calculateInverseGamma) target at display value 0:
+        the bottom of every gamma curve. This is the lowest measurement, or, when the lowest values
+        could not be measured and extrapolateLowLuminance is set, the extrapolated black.
+
+        Returns:
+            float or None without measurements
+        '''
+        values, measurements, _, _ = self.getMedianMeasurements()
+        valid = np.isfinite(measurements)
+        if not np.any(valid): return None
+        black = float(np.min(measurements[valid]))
+        extrapolation = self.getLowLuminanceExtrapolation(values[valid], measurements[valid])
+        if extrapolation is not None: black = min(black, float(np.min(extrapolation["luminance"])))
+        return black
+
+    # ================================================================
     def getLowLuminanceExtrapolation(self, values=None, measurements=None, nPoints=16):
         '''
         Extrapolate the luminance curve below the lowest display value that could be
@@ -4745,6 +4992,12 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
     luminance = Instance(np.ndarray, allow_none=True, help="Luminance of each test color")
     chromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y of each test color (n x 2)")
     colorValidation = List(help="Results of pglDisplayCalibration.validateColor, one entry per gamma setting tested: target and measured colors and their errors")
+    channelValues = Instance(np.ndarray, allow_none=True, help="Display values of the red, green and blue channel ramps (nChannelSteps x nChannelRepeats, ascending), each channel measured alone with a linear gamma table")
+    channelLuminance = Instance(np.ndarray, allow_none=True, help="Luminance of each channel ramp measurement (3 x len(channelValues)), NaN where it could not be measured")
+    channelChromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y of each channel ramp measurement (3 x len(channelValues) x 2), NaN where it could not be measured")
+    nChannelSteps = Int(0, help="Number of display values in each channel ramp (0: no channel ramps were measured)")
+    nChannelRepeats = Int(0, help="Number of measurements at each display value of the channel ramps")
+    colorModel = Enum(["primaries", "fit"], default_value="primaries", help="How linear RGB is converted to XYZ. primaries: the XYZ of the red, green and blue primaries measured alone. fit: a least squares fit to all measured test colors (primaries, secondaries and white) with white exact, which accounts for light the channels add when on together (crosstalk) and is better near gray")
 
     # ================================================================
     def getDisplayName(self):
@@ -4829,9 +5082,122 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         iBlack = self.getColorIndex([0, 0, 0])
         black = xyz[iBlack] if iBlack is not None and np.all(np.isfinite(xyz[iBlack])) else np.zeros(3)
         M = np.column_stack([xyz[i] - black for i in iRGB])
-        # white predicted from the primaries, so that white is exactly rgb [1, 1, 1] in Lab
+        if self.colorModel == "fit":
+            fitted = self._fitRGB2XYZMatrix(xyz, black)
+            if fitted is not None: M = fitted
+        # white from the matrix, so that white is exactly rgb [1, 1, 1] in Lab
         self._conversion = {"M": M, "inverse": np.linalg.inv(M), "black": black, "white": M.sum(axis=1) + black}
         return self._conversion
+
+    # ================================================================
+    def _fitRGB2XYZMatrix(self, xyz, black):
+        '''
+        Least squares fit of the RGB to XYZ matrix to all measured test colors (other than
+        black), with white (rgb [1, 1, 1]) exact. None if white or a secondary was not measured.
+        '''
+        colors = np.asarray(self.testColors, dtype=float)
+        use = np.all(np.isfinite(xyz), axis=1) & np.any(colors > 0, axis=1)
+        iWhite = self.getColorIndex([1, 1, 1])
+        if iWhite is None or not use[iWhite] or np.sum(use & (np.sum(colors > 0, axis=1) == 2)) == 0: return None
+        white = xyz[iWhite] - black
+        # each row of M (X, Y or Z) independently: m3 = white - m1 - m2, so only m1 and m2 are fit
+        rgb, target = colors[use], xyz[use] - black
+        A = np.column_stack([rgb[:, 0] - rgb[:, 2], rgb[:, 1] - rgb[:, 2]])
+        M = np.zeros((3, 3))
+        for row in range(3):
+            m12 = np.linalg.lstsq(A, target[:, row] - white[row] * rgb[:, 2], rcond=None)[0]
+            M[row] = [m12[0], m12[1], white[row] - m12.sum()]
+        return M
+
+    # ================================================================
+    @observe("colorModel", "testColors", "luminance", "chromaticity")
+    def _clearConversion(self, change):
+        '''
+        Recompute the conversion when the color model or the measurements change
+        '''
+        self._conversion = None
+
+    ################################################################
+    # Channel ramps: the response of each channel alone
+    ################################################################
+    channelNames = ("red", "green", "blue")
+
+    # ================================================================
+    def hasChannelCurves(self):
+        '''
+        True if the red, green and blue channel ramps were measured, so color conversions
+        use each channel's own response instead of the gray luminance calibration
+        '''
+        return self.nChannelSteps > 0 and self.channelLuminance is not None and self.channelValues is not None and all(np.any(np.isfinite(self.channelLuminance[c])) for c in range(3))
+
+    # ================================================================
+    def getChannelCalibration(self, channel):
+        '''
+        The ramp of one channel as a luminance calibration (pglDisplayLuminanceCalibrationData),
+        e.g. to plot it with display() or get its medians, with the dim end extrapolated as for
+        the gray luminance calibration.
+
+        Args:
+            channel (int or str): 0, 1, 2 or "red", "green", "blue"
+        Returns:
+            pglDisplayLuminanceCalibrationData, or None if the ramps were not measured
+        '''
+        if not self.hasChannelCurves(): return None
+        if isinstance(channel, str): channel = self.channelNames.index(channel.lower())
+        calibration = pglDisplayLuminanceCalibrationData()
+        calibration.settingsName, calibration.displayInfo, calibration.metalInfo = self.settingsName, dict(self.displayInfo), dict(self.metalInfo)
+        if self.creationDateTime is not None: calibration.creationDateTime = self.creationDateTime
+        calibration.deviceDescription, calibration.units = f"{self.deviceDescription} ({self.channelNames[channel]} channel)", self.units
+        calibration.nSteps, calibration.nRepeats = self.nChannelSteps, self.nChannelRepeats
+        calibration.calibrationValues = np.asarray(self.channelValues, dtype=float)
+        calibration.calibrationMeasurements = np.asarray(self.channelLuminance[channel], dtype=float)
+        if self.channelChromaticity is not None: calibration.calibrationChromaticity = np.asarray(self.channelChromaticity[channel], dtype=float)
+        measured = calibration.calibrationMeasurements[np.isfinite(calibration.calibrationMeasurements)]
+        calibration.minLuminance, calibration.maxLuminance = float(np.min(measured)), float(np.max(measured))
+        return calibration
+
+    # ================================================================
+    def displayChannelCurves(self, fig=None):
+        '''
+        Plot the luminance of each channel alone against display value (left), and each
+        normalized from black to its maximum (right): channels whose normalized curves differ
+        would change the color of gray with level if one gamma table were used for all three.
+
+        Args:
+            fig (matplotlib.figure, optional): figure to plot into
+        '''
+        if not self.hasChannelCurves():
+            pglMessages.warning("No channel ramps to display. Run pglDisplayCalibration.calibrateSpectrum to measure them.")
+            return
+        if fig is None: fig = plt.figure(figsize=(13, 5.5))
+        axAbsolute, axNormalized = fig.subplots(1, 2)
+        colors = ("#d62728", "#2ca02c", "#1f77b4")
+        for channel, (name, color) in enumerate(zip(self.channelNames, colors)):
+            calibration = self.getChannelCalibration(channel)
+            values, measurements, _, _ = calibration.getMedianMeasurements()
+            valid = np.isfinite(measurements)
+            values, measurements = values[valid], measurements[valid]
+            extrapolation = calibration.getLowLuminanceExtrapolation(values, measurements)
+            black = extrapolation["black"] if extrapolation is not None else 0.0
+            axAbsolute.plot(calibration.calibrationValues, calibration.calibrationMeasurements, ".", color=color, alpha=0.4, markersize=4)
+            axAbsolute.plot(values, measurements, "o-", color=color, markersize=4, linewidth=1.2, label=name)
+            normalized = (measurements - black) / (measurements[-1] - black)
+            axNormalized.plot(values, normalized, "o-", color=color, markersize=4, linewidth=1.2, label=name)
+            if extrapolation is not None:
+                xs = np.append(extrapolation["values"], extrapolation["minValue"]); ys = np.append(extrapolation["luminance"], extrapolation["minLuminance"])
+                axAbsolute.plot(xs, ys, "--", color=color, linewidth=1)
+                axNormalized.plot(xs, (ys - black) / (measurements[-1] - black), "--", color=color, linewidth=1)
+        axAbsolute.set_title(f"Each channel alone ({self.nChannelSteps} levels x {self.nChannelRepeats}; dashed: extrapolated)", fontsize=10)
+        axAbsolute.set_ylabel(f"Luminance ({self.units})")
+        axNormalized.set_title("Normalized from black to the channel's maximum", fontsize=10)
+        axNormalized.set_ylabel("Fraction of maximum")
+        for ax in (axAbsolute, axNormalized):
+            ax.set_xlabel("Display value (normalized 0-1)")
+            ax.grid(True)
+            ax.legend(loc="upper left", fontsize=8)
+        fig.suptitle(f"{self.getDisplayName()} channel ramps {self.creationDateTime:%Y-%m-%d %H:%M} ({self.deviceDescription})" if self.creationDateTime else "Channel ramps")
+        if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
+        plt.show()
 
     # ================================================================
     @staticmethod
@@ -5048,7 +5414,15 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
                 pglMessages.print(f"RGB {np.array2string(np.array(result['color']), precision=2)}: luminance {result['luminanceError']:+.2f}%, x,y off by {result['chromaticityError']:.4f}")
 
     # ================================================================
-    def display(self, fig=None):
+    def getDisplayViews(self):
+        '''
+        The views display(view=...) can show for this calibration: "calibration" and, if they
+        were measured, "channel curves" and, if validateColor was run, "color validation"
+        '''
+        return ["calibration"] + (["channel curves"] if self.hasChannelCurves() else []) + (["color validation"] if self.colorValidation else [])
+
+    # ================================================================
+    def display(self, fig=None, view="calibration"):
         '''
         Plot the measured spectra as filled, transparent curves: the primaries (R, G, B)
         on top of each other, the secondaries (C, M, Y) below them and then white and
@@ -5058,7 +5432,20 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
 
         Args:
             fig (matplotlib.figure, optional): figure to plot into
+            view (str, optional): what to show, one of getDisplayViews(): "calibration"
+                (default), "channel curves" (see displayChannelCurves) or "color validation"
+                (see displayColorValidation)
         '''
+        if view == "color validation":
+            self.displayColorValidation(fig=fig)
+            return
+        if view == "channel curves":
+            self.displayChannelCurves(fig=fig)
+            return
+        if view != "calibration":
+            pglMessages.warning(f"No {view} to display for this calibration. Views available: {', '.join(self.getDisplayViews())}")
+            return
+
         if self.radiance is None or self.wavelength is None or self.testColors is None:
             pglMessages.warning("No spectral data to display.")
             return
@@ -5324,9 +5711,11 @@ class pglDisplayCalibrations:
     Color conversions take and return the rgb values you draw with in pgl and
     account for the gamma table in use, so they are correct whatever
     calibrateForGamma is set to. A drawn value goes through the gamma table in
-    use, then the display's native response (the luminance calibration, measured
-    with a linear gamma table) gives the light from each primary, and the
-    spectral calibration converts that light to CIE XYZ.
+    use, then the display's native response (measured with a linear gamma table)
+    gives the light from each primary, and the spectral calibration converts that
+    light to CIE XYZ. The native response of each channel is its own ramp if the
+    spectral calibration measured them (see calibrateSpectrum), otherwise the gray
+    luminance calibration for all three.
 
     Attributes:
         luminance (pglDisplayLuminanceCalibrationData or None)
@@ -5354,10 +5743,10 @@ class pglDisplayCalibrations:
         self.gammaTable = None if gammaTable is None or any(table is None for table in gammaTable) else tuple(np.asarray(table, dtype=float) for table in gammaTable)
         self._temporalLoader = temporalLoader
         self._temporal = None
-        self._nativeCurve = None
+        self._nativeCurves = None
 
-        # without a luminance calibration, drawn values can't be turned into light
-        if spectrum is not None and luminance is None:
+        # without a luminance calibration (or channel ramps), drawn values can't be turned into light
+        if spectrum is not None and luminance is None and not spectrum.hasChannelCurves():
             pglMessages.warning(f"Display {displayName} has a spectral (color) calibration but no luminance calibration, so color conversions assume drawn rgb values are proportional to light output. That is only true if the display is already linear; otherwise converted colors will be wrong in both luminance and chromaticity. To fix, run a luminance calibration (pglDisplayCalibration.calibrateLuminance) and select it for the display in pgl.displaySettings().", level=1)
 
     # ================================================================
@@ -5373,22 +5762,47 @@ class pglDisplayCalibrations:
     # Drawn rgb values and light from each primary
     ##########################################################################
     # ================================================================
-    def _getNativeCurve(self):
+    def _usesChannelCurves(self):
         '''
-        The display's native luminance response (measured with a linear gamma table),
-        normalized from black (0) to white (1), with forward and inverse interpolators.
-        Built from the luminance calibration on first use; None if it can't be.
+        True if conversions use each channel's own ramp from the spectral calibration
         '''
-        if self._nativeCurve is not None: return self._nativeCurve
+        return self.spectrum is not None and self.spectrum.hasChannelCurves()
 
+    # ================================================================
+    def _getNativeCurves(self):
+        '''
+        The native response of the red, green and blue channels (list of 3, see _buildNativeCurve):
+        each channel's own ramp from the spectral calibration if it measured them, otherwise the
+        gray luminance calibration for all three. Built on first use; None if it can't be.
+        '''
+        if self._nativeCurves is not None: return self._nativeCurves
+        if self._usesChannelCurves():
+            curves = [self._buildNativeCurve(self.spectrum.getChannelCalibration(channel)) for channel in range(3)]
+        else:
+            curve = self._buildNativeCurve(self.luminance)
+            curves = [curve] * 3
+        if any(curve is None for curve in curves): return None
+        self._nativeCurves = curves
+        return curves
+
+    # ================================================================
+    @staticmethod
+    def _buildNativeCurve(calibration):
+        '''
+        A native luminance response (measured with a linear gamma table), normalized from
+        black (0) to its maximum (1), with forward and inverse interpolators; None if it can't be.
+
+        Args:
+            calibration (pglDisplayLuminanceCalibrationData): gray calibration or one channel's ramp
+        '''
         # median of each step, extended down to 0 if the lowest values could not be measured
-        values, measurements, _, _ = self.luminance.getMedianMeasurements()
+        values, measurements, _, _ = calibration.getMedianMeasurements()
         valid = np.isfinite(measurements)
         values, measurements = np.asarray(values)[valid], np.asarray(measurements)[valid]
         if len(values) < 2:
             pglMessages.warning("Not enough luminance measurements to convert drawn rgb values to light. Rerun the luminance calibration.")
             return None
-        extrapolation = self.luminance.getLowLuminanceExtrapolation(values, measurements)
+        extrapolation = calibration.getLowLuminanceExtrapolation(values, measurements)
         if extrapolation is not None:
             values = np.concatenate([extrapolation["values"], values])
             measurements = np.concatenate([extrapolation["luminance"], measurements])
@@ -5407,8 +5821,7 @@ class pglDisplayCalibrations:
             pglMessages.warning("The luminance calibration does not increase with display value, so drawn rgb values can't be converted to light. Rerun the luminance calibration.")
             return None
 
-        self._nativeCurve = {"values": values, "normalized": normalized, "forward": PchipInterpolator(values, normalized), "inverse": PchipInterpolator(normalized, values)}
-        return self._nativeCurve
+        return {"values": values, "normalized": normalized, "forward": PchipInterpolator(values, normalized), "inverse": PchipInterpolator(normalized, values)}
 
     # ================================================================
     @staticmethod
@@ -5434,9 +5847,9 @@ class pglDisplayCalibrations:
             np.ndarray: linear rgb with the same shape, or None if it can't be computed
         '''
         rgb = np.clip(np.asarray(rgb, dtype=float), 0, 1)
-        if self.luminance is None: return rgb
-        curve = self._getNativeCurve()
-        if curve is None: return None
+        if self.luminance is None and not self._usesChannelCurves(): return rgb
+        curves = self._getNativeCurves()
+        if curves is None: return None
 
         # gamma table: drawn value -> value the display receives
         received = rgb.copy()
@@ -5444,9 +5857,11 @@ class pglDisplayCalibrations:
             for channel, table in enumerate(self.gammaTable):
                 received[..., channel] = np.interp(rgb[..., channel], np.linspace(0, 1, len(table)), table)
 
-        # native response: received value -> light
-        received = np.clip(received, curve["values"][0], curve["values"][-1])
-        return np.clip(curve["forward"](received), 0, 1)
+        # native response of each channel: received value -> light
+        linear = np.empty_like(received)
+        for channel, curve in enumerate(curves):
+            linear[..., channel] = curve["forward"](np.clip(received[..., channel], curve["values"][0], curve["values"][-1]))
+        return np.clip(linear, 0, 1)
 
     # ================================================================
     def linear2rgb(self, linear):
@@ -5465,12 +5880,15 @@ class pglDisplayCalibrations:
         if np.any(linear < -1e-6) or np.any(linear > 1 + 1e-6):
             pglMessages.warning("Some colors are outside what the display can show (out of gamut, or dimmer than black or brighter than white). They were clipped to the nearest displayable rgb values.", level=1)
         linear = np.clip(linear, 0, 1)
-        if self.luminance is None: return linear
-        curve = self._getNativeCurve()
-        if curve is None: return None
+        if self.luminance is None and not self._usesChannelCurves(): return linear
+        curves = self._getNativeCurves()
+        if curves is None: return None
 
-        # native response: light -> value the display must receive
-        received = np.clip(curve["inverse"](np.clip(linear, curve["normalized"][0], curve["normalized"][-1])), 0, 1)
+        # native response of each channel: light -> value the display must receive
+        received = np.empty_like(linear)
+        for channel, curve in enumerate(curves):
+            received[..., channel] = curve["inverse"](np.clip(linear[..., channel], curve["normalized"][0], curve["normalized"][-1]))
+        received = np.clip(received, 0, 1)
 
         # gamma table: value the display receives -> drawn value
         rgb = received.copy()
