@@ -885,6 +885,8 @@ class pglDisplayCalibration():
         self.nMeasurementTries = 3
         # seconds to let the display settle after showing a color before measuring it (color validation)
         self.colorSettleTime = 0.5
+        # seconds a validation movie plays before it is measured (it holds its last frame while measured)
+        self.movieSettleTime = 1.0
         # set when the end key (escape) is pressed during a calibration
         self.aborted = False
 
@@ -1556,7 +1558,7 @@ class pglDisplayCalibration():
 
         return data
             
-    def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True, lowestMeasurableValue=None):
+    def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True, lowestMeasurableValue=None, runImageValidation=True):
         '''
         User faceing function which runs the luminance calibration process. It will get a luminance calibration
         and then validate that you get a linear gamma (gamma=1.0) if runValidation is set and a 2.2 gamma
@@ -1580,6 +1582,8 @@ class pglDisplayCalibration():
                 starts at the lowest measured value. Saved with the calibration; can be changed later.
             runColorValidation (bool): If True (default) and the spectrum was measured, validate
                 color conversion with the new luminance and spectral calibrations (see validateColor).
+            runImageValidation (bool): If True (default) and the spectrum was measured, validate the
+                color of sRGB images and Rec.709 movies shown with the new calibrations (see validateImageColor).
             lowestMeasurableValue (float): Gray level (0-1) of the lowest level the device can measure,
                 to skip the search for it (e.g. from the "Measurable range" printed by an earlier
                 calibration of the same display and device). None (default) searches.
@@ -1609,6 +1613,7 @@ class pglDisplayCalibration():
             nRepeatsValidation = min(1, nRepeats)
         if runSpectrum is None: runSpectrum = self.luminanceCalibrationDevice.supportsSpectrum
         runColorValidation = runColorValidation and runSpectrum
+        runImageValidation = runImageValidation and runSpectrum
         colorBitDepth = e.settings.colorBitDepth
         if runBitDepthValidation is None: runBitDepthValidation = colorBitDepth != "8 bit"
         bitDepths = ("8 bit", "10 bit" if colorBitDepth == "8 bit" else colorBitDepth)
@@ -1621,6 +1626,7 @@ class pglDisplayCalibration():
         if runGammaValidation: plan.append(("Validating gamma 2.2", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 2.2, starting at the lowest level the calibration could measure"))
         if runSpectrum: plan.append(("Measuring spectrum", f"measure the spectra of {len(self.defaultSpectrumTestColors)} colors (primaries, black, white and secondaries), then the red, green and blue channels alone at 32 levels x 2 repeats"))
         if runColorValidation: plan.append(("Validating color", f"measure DKL test colors x {nRepeats} repeat{'s' if nRepeats != 1 else ''} converted with the new luminance and spectral calibrations, at gamma 1.0 and 2.2"))
+        if runImageValidation: plan.append(("Validating image and movie color", f"measure {len(self.getImageValidationPatches()[1])} sRGB patches x {nRepeats} repeat{'s' if nRepeats != 1 else ''} shown as images and as H.264 and ProRes movies, against the colors they should produce"))
         if runBitDepthValidation: plan.append(("Validating bit depth", f"measure small gray steps with {bitDepths[0]} and {bitDepths[1]} frame buffers (16 steps x 16 repeats each; set runBitDepthValidation=False to skip)"))
         pglMessages.printHeader(f"Calibrating {e.settings.name} with the {device.description}")
         for iStep, (keyword, description) in enumerate(plan):
@@ -1682,6 +1688,14 @@ class pglDisplayCalibration():
                 self.validateColor(settingsName, nRepeats=nRepeats, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
                 if self.aborted: return self._abortCalibration()
             else: pglMessages.warning("Skipping color validation: the luminance or spectral calibration was not saved.", level=1)
+
+        # validate the color of images and movies shown with the new calibrations
+        if runImageValidation:
+            startStep("Validating image and movie color")
+            if luminanceDir is not None and spectrumDir is not None:
+                self.validateImageColor(settingsName, nRepeats=nRepeats, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
+                if self.aborted: return self._abortCalibration()
+            else: pglMessages.warning("Skipping image validation: the luminance or spectral calibration was not saved.", level=1)
 
         # check the frame buffer bit depth with the photometer, by default when the settings use more than 8 bits
         if runBitDepthValidation:
@@ -1806,7 +1820,7 @@ class pglDisplayCalibration():
     defaultSpectrumTestColors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1, 1, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]]
 
     # ================================================================
-    def calibrateSpectrum(self, settingsName=None, testColors=None, runColorValidation=True, nChannelSteps=32, nChannelRepeats=2):
+    def calibrateSpectrum(self, settingsName=None, testColors=None, runColorValidation=True, nChannelSteps=32, nChannelRepeats=2, runImageValidation=True, nRepeats=4):
         '''
         Measure the spectral radiance, luminance and CIE x,y of the display for a set
         of test colors (by default the R, G, B primaries, black, white and the
@@ -1822,6 +1836,9 @@ class pglDisplayCalibration():
                 values (default 32; 0 to skip). Color conversions then use each channel's own response, so
                 gray keeps its color at every level even when the channels' curves differ.
             nChannelRepeats (int): measurements at each display value of the channel ramps (default 2)
+            runImageValidation (bool): If True (default), validate the color of sRGB images and
+                Rec.709 movies with the new spectral calibration (see validateImageColor).
+            nRepeats (int): measurements of each color in the validations (default 4)
 
         Returns:
             pglDisplaySpectralCalibrationData, or None if the calibration could not run.
@@ -1853,7 +1870,11 @@ class pglDisplayCalibration():
         spectrumDir = self.spectralCalibrationData.save()
         self.spectralCalibrationData.display()
         spectrum = self.spectralCalibrationData
-        if runColorValidation and spectrumDir is not None: self.validateColor(settingsName, spectrumCalibration=spectrumDir.name)
+        if runColorValidation and spectrumDir is not None:
+            self.validateColor(settingsName, nRepeats=nRepeats, spectrumCalibration=spectrumDir.name)
+            if self.aborted: return spectrum
+        if runImageValidation and spectrumDir is not None:
+            self.validateImageColor(settingsName, nRepeats=nRepeats, spectrumCalibration=spectrumDir.name)
         return spectrum
 
     # ================================================================
@@ -2164,23 +2185,11 @@ class pglDisplayCalibration():
             for iFlush in range(2):
                 self.pgl.clearScreen(list(color))
                 self.pgl.flush()
-            # let the display settle on the new color before measuring
-            self.pgl.waitSecs(self.colorSettleTime)
-            # measure nRepeats times (x, y, luminance), NaN for a measurement that failed every try
-            xyY = np.full((nRepeats, 3), np.nan)
-            for iRepeat in range(nRepeats):
-                if self._checkAbort(): return None
-                for iTry in range(self.nMeasurementTries):
-                    luminance, x, y = device.measureColor()
-                    if luminance is not None: break
-                if luminance is not None and x is None:
-                    pglMessages.warning(f"{device.description} does not measure CIE x,y, which color validation needs. Use a device such as the PR650.")
-                    return None
-                if luminance is not None: xyY[iRepeat] = [x, y, luminance]
+            # let the display settle, then measure
+            xyY = self._measureShownColor(nRepeats)
+            if xyY is None: return None
             repeatXYZ.append(calibrations.spectrum.xyY2XYZ(xyY).tolist())
-            # the median of the measurements that worked
-            valid = np.all(np.isfinite(xyY), axis=1)
-            measuredXYZ.append(calibrations.spectrum.xyY2XYZ(np.median(xyY[valid], axis=0)) if np.any(valid) else [np.nan] * 3)
+            measuredXYZ.append(self._medianXYZ(xyY))
         measuredXYZ = np.array(measuredXYZ, dtype=float)
         if np.isnan(measuredXYZ).any():
             pglMessages.warning("Some colors could not be measured; they are saved as not measured (NaN).", level=1)
@@ -2194,6 +2203,290 @@ class pglDisplayCalibration():
                 "nRepeats": nRepeats, "settleTime": self.colorSettleTime, "measuredXYZRepeats": repeatXYZ,
                 "measuredDKL": measuredDKL.tolist(), "relativeToMeasuredGray": grayXYZ is not None, "targetLab": targetLab.tolist(), "measuredLab": measuredLab.tolist(),
                 "deltaE": np.linalg.norm(measuredLab - targetLab, axis=-1).tolist()}
+
+    # ================================================================
+    def _measureShownColor(self, nRepeats):
+        '''
+        Measure the color on the screen: wait colorSettleTime for the display to settle, then
+        measure luminance and CIE x, y nRepeats times (trying each up to nMeasurementTries times).
+
+        Returns:
+            np.ndarray (nRepeats x 3) of x, y, luminance, NaN for a measurement that failed every
+            try, or None if the calibration was aborted or the device does not measure x, y
+        '''
+        device = self.luminanceCalibrationDevice
+        self.pgl.waitSecs(self.colorSettleTime)
+        xyY = np.full((max(1, int(nRepeats)), 3), np.nan)
+        for iRepeat in range(len(xyY)):
+            if self._checkAbort(): return None
+            for iTry in range(self.nMeasurementTries):
+                luminance, x, y = device.measureColor()
+                if luminance is not None: break
+            if luminance is not None and x is None:
+                pglMessages.warning(f"{device.description} does not measure CIE x,y, which color validation needs. Use a device such as the PR650.")
+                return None
+            if luminance is not None: xyY[iRepeat] = [x, y, luminance]
+        return xyY
+
+    # ================================================================
+    @staticmethod
+    def _medianXYZ(xyY):
+        '''XYZ of the median of the measurements (x, y, luminance rows) that worked, NaN if none did'''
+        valid = np.all(np.isfinite(xyY), axis=1)
+        if not np.any(valid): return np.full(3, np.nan)
+        return pglDisplaySpectralCalibrationData.xyY2XYZ(np.median(xyY[valid], axis=0))
+
+    ################################################################
+    # Image and movie color validation
+    ################################################################
+    # ================================================================
+    @staticmethod
+    def getImageValidationPatches():
+        '''
+        The sRGB values validateImageColor shows: red, green and blue at 0.25, 0.5,
+        0.75 and 1, grays from black to white, and cyan, magenta and yellow. Values
+        are rounded to 8 bits, as they are stored in the images and movies.
+
+        Returns:
+            (np.ndarray n x 3, list of str)
+        '''
+        values, labels = [], []
+        for name, channel in (("red", 0), ("green", 1), ("blue", 2)):
+            for level in (0.25, 0.5, 0.75, 1.0):
+                value = np.zeros(3)
+                value[channel] = level
+                values.append(value)
+                labels.append(f"{name} {level:g}")
+        for level in (0.0, 0.25, 0.5, 0.75, 1.0):
+            values.append(np.full(3, level))
+            labels.append("black" if level == 0 else "white" if level == 1 else f"gray {level:g}")
+        for name, value in (("cyan", [0, 1, 1]), ("magenta", [1, 0, 1]), ("yellow", [1, 1, 0])):
+            values.append(np.array(value, dtype=float))
+            labels.append(name)
+        return np.round(np.array(values) * 255) / 255, labels
+
+    # ================================================================
+    def validateImageColor(self, settingsName=None, nRepeats=4, movies=True, save=True, luminanceCalibration=None, spectrumCalibration=None):
+        '''
+        Validate the color of images and movies: show patches as sRGB-tagged PNG
+        images through pglImage (imageCreate and imageDisplay, as an experiment
+        would) and, if movies is True, as Rec.709-tagged movies (H.264 and ProRes
+        422 HQ, made with ffmpeg) through pgl.movie, full screen, and measure each
+        with the photometer. Measured colors are compared with the colors the
+        images and movies should produce on a correctly color managed display:
+
+            XYZ = display black + whiteLuminance * (XYZ of the value in its color space)
+
+        where whiteLuminance is the luminance pgl shows image white at (the
+        brightest D65 white the display can produce). Images are decoded with the
+        sRGB curve, movies with BT.1886 (a 2.4 power, as pgl decodes Rec.709).
+
+        Runs with the colorManagement of the settings. With "pgl", this checks the
+        GPU conversion of images and movies to the display. With "macOS", the
+        expected colors are scaled to the measured white, and differences show
+        what macOS color management does.
+
+        Needs a device that measures x,y (e.g. the PR650), and for colorManagement
+        "pgl" a spectral calibration or a color profile for the display. Results
+        are added to the spectral calibration's imageValidation and plotted with its
+        displayImageValidation().
+
+        Args:
+            settingsName (str): PGL settings that open the display. None (default) uses the default settings.
+            nRepeats (int): measurements of each patch (default 4); the median is used
+            movies (bool): also validate movies (default True). Needs ffmpeg to make them.
+            save (bool): save the results in the spectral calibration (default True)
+            luminanceCalibration, spectrumCalibration (str, optional): which calibrations to
+                use, by directory name; default to the ones selected for the display
+
+        Returns:
+            list of dict: results for each source (image, and each movie format), or None if the validation could not run
+        '''
+        import io, shutil
+        from PIL import Image, ImageCms
+        device = self._getLuminanceCalibrationDevice()
+        if device is None:
+            pglMessages.warning("No calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
+            return None
+        values, labels = self.getImageValidationPatches()
+        nRepeats = max(1, int(nRepeats))
+        validationID = datetime.now().isoformat(timespec="seconds")
+
+        # the movies, made before the display opens (in ~/Movies, which mglMetal can read)
+        movieDir, moviePaths = None, {}
+        if movies:
+            movieDir = Path.home() / "Movies" / "pglValidation" / datetime.now().strftime("%Y%m%d_%H%M%S")
+            try:
+                movieDir.mkdir(parents=True, exist_ok=True)
+                moviePaths = self._makeValidationMovies(values, movieDir) or {}
+            except OSError as error:
+                pglMessages.warning(f"Skipping the movie validation: could not make the movies in {movieDir} ({error}).", level=1)
+
+        # open the display as an experiment would
+        e = pglExperiment(self.pgl, settingsName)
+        if e.isInitialized is False:
+            pglMessages.warning(f"Could not initialize experiment with settings: {settingsName}")
+            if movieDir is not None: shutil.rmtree(movieDir, ignore_errors=True)
+            return None
+        if luminanceCalibration: e.settings.displays[0].luminanceCalibration = [luminanceCalibration]
+        if spectrumCalibration: e.settings.displays[0].spectrumCalibration = [spectrumCalibration]
+        e.settings.closeScreenOnEnd = True
+        results, spectrum, spectrumDir = [], None, None
+        try:
+            e.initScreen(startRecording=False)  # calibration screens are not recorded
+            self._calibrationScreenOpened(e)
+            if self.pgl.isOpen() is False:
+                pglMessages.warning(f"Display {settingsName} did not open, cannot validate.")
+                return None
+            mode = (e.state.colorManagement or {}).get("colorManagement", "macOS")
+            conversion = self.pgl.sourceColorConversion
+            if mode == "pgl" and conversion is None:
+                pglMessages.warning("Cannot validate image color: there is no conversion of images to this display (it needs a spectral calibration or a color profile for the display). Select a spectral calibration in pgl.displaySettings() and rerun.")
+                return None
+            if mode != "pgl": pglMessages.warning("colorManagement is macOS, so macOS converts the images and movies (as sRGB) to the display's profile. Expected colors are scaled to the measured white; differences show what macOS color management does. Set colorManagement to pgl in pgl.settings() to validate pgl's conversion.", level=1)
+            calibrations = e.getDisplayCalibrations()
+            spectrum, spectrumDir = calibrations.spectrum, e._getDisplayCalibrationDir("spectrum")
+            width, height = self.pgl.screenWidth.deg, self.pgl.screenHeight.deg
+            srgbProfile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+            sources = [("image (sRGB PNG)", None)] + [(f"movie ({name})", paths) for name, paths in moviePaths.items()]
+            pglMessages.printHeader(f"Measuring {len(values)} patches x {nRepeats} repeat{'s' if nRepeats != 1 else ''} as {', '.join(name for name, paths in sources)} (colorManagement {mode})")
+
+            for sourceName, paths in sources:
+                measuredXYZ, repeatXYZ, colorSpace = [], [], None
+                for iValue, value in enumerate(tqdm(values, desc=f"Validating {sourceName}", unit="patches")):
+                    if self._checkAbort(): return None
+                    if paths is None:
+                        # an sRGB-tagged PNG, read back so its profile is read as for an image file
+                        buffer = io.BytesIO()
+                        Image.new("RGB", (64, 64), tuple(int(round(v * 255)) for v in value)).save(buffer, format="PNG", icc_profile=srgbProfile)
+                        buffer.seek(0)
+                        imageInstance = self.pgl.imageCreate(Image.open(buffer), colorSpace="automatic", gamma="automatic")
+                        if imageInstance is None:
+                            pglMessages.warning("Could not create the validation image.")
+                            return None
+                        colorSpace = imageInstance.colorSpace
+                        for iFlush in range(2):
+                            self.pgl.clearScreen([0, 0, 0])
+                            self.pgl.imageDisplay(imageInstance, x=0, y=0, width=width, height=height)
+                            self.pgl.flush()
+                        xyY = self._measureShownColor(nRepeats)
+                        self.pgl.imageDelete(imageInstance)
+                    else:
+                        # play the movie for movieSettleTime; it holds its last frame while measured
+                        movie = self.pgl.movie(str(paths[iValue]), colorSpace="automatic", gamma="automatic")
+                        if movie.setDisplayPosition(x=0, y=0, displayWidth=width, displayHeight=height) is False:
+                            pglMessages.warning(f"Could not open the validation movie {paths[iValue]}.")
+                            return None
+                        colorSpace = movie.colorSpace
+                        startTime = self.pgl.getSecs()
+                        while self.pgl.getSecs() - startTime < self.movieSettleTime:
+                            self.pgl.clearScreen([0, 0, 0])
+                            movie.drawFrame()
+                            self.pgl.flush()
+                        xyY = self._measureShownColor(nRepeats)
+                        movie.delete()
+                    if xyY is None: return None
+                    repeatXYZ.append(pglDisplaySpectralCalibrationData.xyY2XYZ(xyY).tolist())
+                    measuredXYZ.append(self._medianXYZ(xyY))
+                result = self._compareImageValidation(values, np.array(measuredXYZ, dtype=float), colorSpace, mode, conversion, spectrum)
+                result.update({"validationID": validationID, "source": sourceName, "labels": labels, "values": values.tolist(), "measuredXYZRepeats": repeatXYZ,
+                               "nRepeats": nRepeats, "settleTime": self.colorSettleTime, "movieSettleTime": self.movieSettleTime if paths is not None else None,
+                               "gamma": float(e.settings.calibrateForGamma[0]) if e.settings.calibrateForGamma else None,
+                               "settingsName": e.settings.name, "device": device.description, "units": device.units(), "calibrations": dict(e.state.calibrations)})
+                results.append(result)
+        finally:
+            e.endScreen()
+            if movieDir is not None: shutil.rmtree(movieDir, ignore_errors=True)
+
+        # results go with the spectral calibration that was used
+        if spectrum is not None:
+            spectrum.imageValidation = list(spectrum.imageValidation) + results
+            if save and spectrumDir is not None: spectrum.save(filepath=spectrumDir)
+            self.spectralCalibrationData = spectrum
+            spectrum.displayImageValidation(validationID)
+        else:
+            if save: pglMessages.warning("The image validation results are not saved, since the display has no spectral calibration to save them with.", level=1)
+            pglDisplaySpectralCalibrationData.plotImageValidation(results)
+        return results
+
+    # ================================================================
+    @staticmethod
+    def _compareImageValidation(values, measuredXYZ, colorSpace, mode, conversion, spectrum):
+        '''
+        Expected colors of image validation patches and their difference from the measured ones.
+        With colorManagement "pgl", image white is shown at the conversion's whiteLuminance above
+        the display black; with "macOS", it is scaled to the measured white. Returns a JSON
+        serializable dict.
+        '''
+        if colorSpace is None:
+            # shown as raw values; compare with sRGB
+            colorSpace = pglColorSpace("sRGB")
+        sourceXYZ = colorSpace.rgb2XYZ(values)
+        if mode == "pgl":
+            black, whiteLuminance = np.asarray(conversion["black"], dtype=float), float(conversion["whiteLuminance"])
+            linear = sourceXYZ @ np.asarray(conversion["fromXYZ"], dtype=float).T
+            inGamut = np.all((linear >= -1e-3) & (linear <= 1 + 1e-3), axis=1).tolist()
+        else:
+            black = spectrum.rgb2XYZ([0, 0, 0]) if spectrum is not None else np.zeros(3)
+            black = np.nan_to_num(np.asarray(black, dtype=float))
+            iWhite = np.where(np.all(values == 1, axis=1))[0]
+            whiteLuminance = float(measuredXYZ[iWhite[0], 1] - black[1]) if len(iWhite) else np.nan
+            inGamut = None
+        targetXYZ = black + whiteLuminance * sourceXYZ
+        whiteXYZ = black + whiteLuminance * colorSpace.toXYZ.sum(axis=1)
+        lab = spectrum if spectrum is not None else pglDisplaySpectralCalibrationData()
+        targetLab, measuredLab = lab.XYZ2lab(targetXYZ, whiteXYZ=whiteXYZ), lab.XYZ2lab(measuredXYZ, whiteXYZ=whiteXYZ)
+        return {"colorManagement": mode, "colorSpace": colorSpace.description, "whiteLuminance": whiteLuminance, "blackXYZ": black.tolist(),
+                "targetXYZ": targetXYZ.tolist(), "measuredXYZ": measuredXYZ.tolist(), "inGamut": inGamut,
+                "targetLab": targetLab.tolist(), "measuredLab": measuredLab.tolist(), "deltaE": np.linalg.norm(measuredLab - targetLab, axis=-1).tolist()}
+
+    # ================================================================
+    @staticmethod
+    def _findFFmpeg():
+        '''Path of an ffmpeg that runs (from the python environment, the PATH or Homebrew), or None'''
+        import shutil, sys, os, subprocess
+        candidates = [os.path.join(sys.prefix, "bin", "ffmpeg"), shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        for path in dict.fromkeys(path for path in candidates if path and os.path.isfile(path) and os.access(path, os.X_OK)):
+            # skip a broken install (e.g. missing libraries)
+            try:
+                if subprocess.run([path, "-version"], capture_output=True, timeout=10).returncode == 0: return path
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return None
+
+    # ================================================================
+    def _makeValidationMovies(self, values, directory, duration=3):
+        '''
+        Make a short movie of each value (8 bit sRGB values) in each format, tagged Rec.709
+        (primaries, transfer function and YCbCr matrix, video range), with ffmpeg.
+
+        Returns:
+            dict of format name to the list of movie paths (one per value); formats that could not be made are left out
+        '''
+        import subprocess
+        ffmpeg = self._findFFmpeg()
+        if ffmpeg is None:
+            pglMessages.warning("Skipping the movie validation: ffmpeg, which makes the movies, was not found. Install it (brew install ffmpeg, or conda install ffmpeg in the pgl environment) and rerun.", level=1)
+            return {}
+        tags = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        formats = {"H.264": ("mp4", "rgb24", "yuv420p", ["-c:v", "libx264", "-profile:v", "high", "-crf", "10"]),
+                   "ProRes 422 HQ": ("mov", "rgb48le", "yuv422p10le", ["-c:v", "prores_ks", "-profile:v", "3"])}
+        movies = {}
+        for name, (extension, inputFormat, pixelFormat, codec) in formats.items():
+            paths = []
+            for iValue, value in enumerate(values):
+                color = "0x" + "".join(f"{int(round(v * 255)):02x}" for v in value)
+                path = directory / f"{name.split()[0].replace('.', '')}_{iValue:02d}.{extension}"
+                command = [ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c={color}:s=128x128:r=30:d={duration},format={inputFormat}",
+                           "-vf", f"scale=out_color_matrix=bt709:out_range=tv,format={pixelFormat},{tags}"] + codec + [str(path)]
+                result = subprocess.run(command, capture_output=True, text=True)
+                if result.returncode != 0:
+                    pglMessages.warning(f"Skipping the {name} movie validation: ffmpeg could not make the movies ({result.stderr.strip()[:300]}).", level=1)
+                    paths = None
+                    break
+                paths.append(path)
+            if paths: movies[name] = paths
+        return movies
 
     ################################################################
     # Bit depth validation
@@ -5004,6 +5297,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
     luminance = Instance(np.ndarray, allow_none=True, help="Luminance of each test color")
     chromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y of each test color (n x 2)")
     colorValidation = List(help="Results of pglDisplayCalibration.validateColor, one entry per gamma setting tested: target and measured colors and their errors")
+    imageValidation = List(help="Results of pglDisplayCalibration.validateImageColor, one entry per source (sRGB image, and each movie format): expected and measured colors of sRGB/Rec.709 patches and their errors")
     channelValues = Instance(np.ndarray, allow_none=True, help="Display values of the red, green and blue channel ramps (nChannelSteps x nChannelRepeats, ascending), each channel measured alone with a linear gamma table")
     channelLuminance = Instance(np.ndarray, allow_none=True, help="Luminance of each channel ramp measurement (3 x len(channelValues)), NaN where it could not be measured")
     channelChromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y of each channel ramp measurement (3 x len(channelValues) x 2), NaN where it could not be measured")
@@ -5441,9 +5735,10 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
     def getDisplayViews(self):
         '''
         The views display(view=...) can show for this calibration: "calibration" and, if they
-        were measured, "channel curves" and, if validateColor was run, "color validation"
+        were measured, "channel curves" and, if validateColor or validateImageColor were run,
+        "color validation" and "image validation"
         '''
-        return ["calibration"] + (["channel curves"] if self.hasChannelCurves() else []) + (["color validation"] if self.colorValidation else [])
+        return ["calibration"] + (["channel curves"] if self.hasChannelCurves() else []) + (["color validation"] if self.colorValidation else []) + (["image validation"] if self.imageValidation else [])
 
     # ================================================================
     def display(self, fig=None, view="calibration", displayProfile=None):
@@ -5457,13 +5752,16 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         Args:
             fig (matplotlib.figure, optional): figure to plot into
             view (str, optional): what to show, one of getDisplayViews(): "calibration"
-                (default), "channel curves" (see displayChannelCurves) or "color validation"
-                (see displayColorValidation)
+                (default), "channel curves" (see displayChannelCurves), "color validation"
+                (see displayColorValidation) or "image validation" (see displayImageValidation)
             displayProfile (pglColorSpace, optional): a color profile of the display (such as
                 the one macOS has for it) whose gamut is drawn dashed on the chromaticity diagram
         '''
         if view == "color validation":
             self.displayColorValidation(fig=fig)
+            return
+        if view == "image validation":
+            self.displayImageValidation(fig=fig)
             return
         if view == "channel curves":
             self.displayChannelCurves(fig=fig)
@@ -5659,6 +5957,138 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         handles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="target")]
         handles += [Line2D([], [], marker="o", linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=f"measured, calibrateForGamma {r['gamma']:.1f}") for i, r in enumerate(results)]
         fig.suptitle(f"Color validation: {self.getDisplayName()}", y=0.995)
+        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.97), ncol=len(handles), frameon=False)
+        fig.tight_layout(rect=(0, 0, 1, 0.93))
+        plt.show()
+
+    # ================================================================
+    def displayImageValidation(self, validationID=None, fig=None):
+        '''
+        Print and plot the results of pglDisplayCalibration.validateImageColor (see
+        plotImageValidation), with the display gamut of this calibration
+
+        Args:
+            validationID (str, optional): which validation to show; defaults to the latest
+            fig (matplotlib.figure, optional): figure to plot into
+        '''
+        if not self.imageValidation:
+            pglMessages.warning("No image validation to display. Run pglDisplayCalibration.validateImageColor first.")
+            return
+        if validationID is None: validationID = self.imageValidation[-1].get("validationID")
+        results = [r for r in self.imageValidation if r.get("validationID") == validationID]
+        if not results:
+            pglMessages.warning(f"No image validation with validationID {validationID}.")
+            return
+        gamut = None
+        primaries = [self.getColorIndex(c) for c in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
+        if self.chromaticity is not None and all(i is not None for i in primaries): gamut = self.chromaticity[primaries]
+        self.plotImageValidation(results, fig=fig, title=f"Image and movie color validation: {self.getDisplayName()}", displayGamut=gamut)
+
+    # ================================================================
+    @classmethod
+    def plotImageValidation(cls, results, fig=None, title="Image and movie color validation", displayGamut=None):
+        '''
+        Print and plot image validation results: the expected (open circles) and
+        measured (filled, one marker per source) chromaticity of each patch, measured
+        against expected luminance, and the color difference delta E*ab of each patch
+        (about 2.3 is just noticeable). Patches outside the display gamut can't be
+        shown exactly, and are marked.
+
+        Args:
+            results (list of dict): results of validateImageColor, one per source
+            fig (matplotlib.figure, optional): figure to plot into
+            title (str): figure title
+            displayGamut (array, optional): CIE x,y of the display primaries (3 x 2), drawn dashed
+        '''
+        labels, values = results[0]["labels"], np.array(results[0]["values"], dtype=float)
+        targetXYZ = np.array(results[0]["targetXYZ"], dtype=float)
+        inGamut = results[0].get("inGamut")
+        outOfGamut = np.zeros(len(labels), dtype=bool) if inGamut is None else ~np.array(inGamut, dtype=bool)
+
+        # table of results
+        first = results[0]
+        pglMessages.printHeader(f"Image and movie color validation {first.get('validationID', '')} ({first.get('device', '')}, colorManagement {first.get('colorManagement')})")
+        pglMessages.print(f"Image white is shown at {first['whiteLuminance']:.4g} {first.get('units', 'cd/m2')} above black" + (" (scaled to the measured white)" if first.get("colorManagement") != "pgl" else ""))
+        for r in results:
+            measuredXYZ, expectedXYZ, deltaE = np.array(r["measuredXYZ"], dtype=float), np.array(r["targetXYZ"], dtype=float), np.array(r["deltaE"], dtype=float)
+            pglMessages.print(f"\n{r['source']}: decoded as {r['colorSpace']}")
+            pglMessages.print(f"  {'patch':<12}{'value':<20}{'expected Y':>11}{'measured Y':>11}{'x,y expected':>17}{'x,y measured':>17}{'delta E':>9}")
+            expectedxy, measuredxy = cls.XYZ2xyY(expectedXYZ)[:, :2], cls.XYZ2xyY(measuredXYZ)[:, :2]
+            for i, label in enumerate(labels):
+                flag = "  (outside display gamut)" if outOfGamut[i] else ""
+                pglMessages.print(f"  {label:<12}{np.array2string(values[i], precision=3):<20}{expectedXYZ[i, 1]:11.4g}{measuredXYZ[i, 1]:11.4g}{expectedxy[i, 0]:9.4f},{expectedxy[i, 1]:.4f}{measuredxy[i, 0]:9.4f},{measuredxy[i, 1]:.4f}{deltaE[i]:9.2f}{flag}")
+            shown = ~outOfGamut & np.isfinite(deltaE)
+            if shown.any(): pglMessages.print(f"  delta E (colors inside the display gamut): median {np.median(deltaE[shown]):.2f}, max {np.max(deltaE[shown]):.2f} ({labels[int(np.flatnonzero(shown)[np.argmax(deltaE[shown])])]})")
+
+        # one marker shape and color per source (fixed order), gray ink for targets and text
+        seriesColors, markers = ["#257de0", "#f47230", "#00b894", "#f2a600"], ["o", "s", "^", "D"]
+        ink, faint, grid = "#444444", "#888888", "#e6e6e6"
+        if fig is None: fig = plt.figure(figsize=(12, 10))
+        layout = fig.add_gridspec(2, 2)
+        axes = [fig.add_subplot(layout[0, 0]), fig.add_subplot(layout[0, 1]), fig.add_subplot(layout[1, :])]
+        for ax in axes:
+            ax.grid(color=grid, linewidth=0.6)
+            ax.set_axisbelow(True)
+            for side in ("top", "right"): ax.spines[side].set_visible(False)
+
+        # chromaticity: expected (open circles) and measured, with a line from each expected color to its measurement
+        ax = axes[0]
+        targetxy = cls.XYZ2xyY(targetXYZ)[:, :2]
+        chromatic = ~np.all(np.isclose(values, values[:, :1]), axis=1)
+        for iResult, r in enumerate(results):
+            color, marker = seriesColors[iResult % len(seriesColors)], markers[iResult % len(markers)]
+            measuredxy = cls.XYZ2xyY(np.array(r["measuredXYZ"], dtype=float))[:, :2]
+            for t, m in zip(targetxy, measuredxy): ax.plot([t[0], m[0]], [t[1], m[1]], color=color, linewidth=1, alpha=0.7)
+            ax.scatter(measuredxy[:, 0], measuredxy[:, 1], s=40, marker=marker, color=color, edgecolors="white", linewidths=1, zorder=3)
+        ax.scatter(targetxy[:, 0], targetxy[:, 1], s=80, facecolors="none", edgecolors=ink, linewidths=1.2, zorder=4)
+        for label, t, show in zip(labels, targetxy, chromatic):
+            # name each chromaticity once: the full level of red, green and blue, and the secondaries
+            if show and (label.endswith(" 1") or not label[-1].isdigit()): ax.annotate(label.removesuffix(" 1"), t, xytext=(6, 6), textcoords="offset points", fontsize=8, color=ink)
+        ax.margins(0.12)
+        if displayGamut is not None:
+            gamut = np.vstack([displayGamut, displayGamut[:1]])
+            cls.plotReferenceLine(ax, gamut[:, 0], gamut[:, 1], color=faint, linewidth=1, linestyle="--")
+        cls.plotSRGBGamut(ax, color=faint)
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.set_xlabel("CIE x")
+        ax.set_ylabel("CIE y")
+        ax.set_title("Chromaticity (dashed: display gamut, dotted: sRGB)", fontsize=10)
+
+        # luminance, measured against expected
+        ax = axes[1]
+        units = first.get("units", "cd/m2")
+        for iResult, r in enumerate(results):
+            ax.scatter(np.array(r["targetXYZ"], dtype=float)[:, 1], np.array(r["measuredXYZ"], dtype=float)[:, 1], s=40, marker=markers[iResult % len(markers)], color=seriesColors[iResult % len(seriesColors)], edgecolors="white", linewidths=1, zorder=3)
+        expectedY = np.concatenate([np.array(r["targetXYZ"], dtype=float)[:, 1] for r in results])
+        positive = expectedY[expectedY > 0]
+        if positive.size:
+            limits = [positive.min() / 1.5, positive.max() * 1.5]
+            ax.plot(limits, limits, color=faint, linewidth=1, linestyle="--")
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+        ax.set_xlabel(f"Expected luminance ({units})")
+        ax.set_ylabel(f"Measured luminance ({units})")
+        ax.set_title("Luminance (dashed: measured = expected)", fontsize=10)
+
+        # delta E of each patch, grouped by source; patches outside the display gamut are marked
+        ax = axes[2]
+        x = np.arange(len(labels))
+        width = 0.8 / len(results)
+        for iResult, r in enumerate(results):
+            offset = (iResult - (len(results) - 1) / 2) * width
+            ax.bar(x + offset, np.array(r["deltaE"], dtype=float), width=width * 0.9, color=seriesColors[iResult % len(seriesColors)])
+        ax.axhline(2.3, color=faint, linewidth=1, linestyle="--")
+        ax.annotate("about 1 just noticeable difference", (len(labels) - 0.5, 2.3), xytext=(0, 4), textcoords="offset points", ha="right", fontsize=8, color=ink)
+        ax.set_xticks(x)
+        ax.set_xticklabels([label + (" *" if out else "") for label, out in zip(labels, outOfGamut)], rotation=45, ha="right", fontsize=8)
+        ax.set_ylabel("Delta E*ab")
+        ax.set_title("Color difference from expected" + (" (* outside the display gamut, can't be shown exactly)" if outOfGamut.any() else ""), fontsize=10)
+
+        # one legend for the figure
+        from matplotlib.lines import Line2D
+        handles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="expected")]
+        handles += [Line2D([], [], marker=markers[i % len(markers)], linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=r["source"]) for i, r in enumerate(results)]
+        fig.suptitle(f"{title} (colorManagement {first.get('colorManagement')})", y=0.995)
         fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.97), ncol=len(handles), frameon=False)
         fig.tight_layout(rect=(0, 0, 1, 0.93))
         plt.show()
