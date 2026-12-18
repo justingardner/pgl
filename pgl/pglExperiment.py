@@ -1335,6 +1335,11 @@ class pglExperiment(pglExperimentBase):
             self._resolveCalibrations()
             self.setGamma(self.settings, self.state.display)
 
+            # Color management, and the conversion of images and movies (needs the gamma table).
+            # (unrecorded screens are calibration screens, which measure a new calibration, so skip
+            # the check that the existing calibrations match the color management)
+            self._setColorManagement(checkCalibrations=startRecording)
+
             # Add a keyboard device if not already loaded.
             keyboardDevices = self.pgl.devicesGet(pglKeyboardMouse)
             if not keyboardDevices:
@@ -1515,6 +1520,56 @@ class pglExperiment(pglExperimentBase):
 
         # save the gamma table
         self.state.gammaTable = self.pgl.getGammaTable(display.currentDisplayNum)
+
+    # ================================================================
+    def _setColorManagement(self, checkCalibrations=True):
+        '''
+        Set color management from the colorManagement setting and, for "pgl", give mglMetal
+        the conversion of images and movies to the display, from its spectral calibration or
+        else the color profile macOS has for it. Records what was used in state.colorManagement.
+        Call after setGamma, since the conversion depends on the gamma table in use.
+
+        Args:
+            checkCalibrations (bool): warn if the display's calibrations were measured with other color management
+        '''
+        import hashlib
+        from .pglCalibration import pglColorSpace
+        settings, display = self.settings, self.state.display
+        mode = getattr(settings, "colorManagement", "macOS")
+        self.pgl.imageColorProfile = getattr(settings, "imageColorProfile", "automatic")
+        self.pgl.imageGamma = getattr(settings, "imageGamma", "automatic")
+        record = {"colorManagement": mode, "imageColorProfile": self.pgl.imageColorProfile, "imageGamma": self.pgl.imageGamma}
+        if not self.pgl.setColorManagement(mode):
+            raise RuntimeError(f"Could not set colorManagement to {mode}. Update mglMetal, or choose another colorManagement in pgl.settings().")
+
+        # calibrations only describe the display under the color management they were measured with
+        calibrationModes = {}
+        for calibrationType in ("luminance", "spectrum"):
+            calibration = self._getCalibration(calibrationType)
+            if calibration is not None and hasattr(calibration, "getColorManagement"): calibrationModes[calibrationType] = calibration.getColorManagement()
+        record["calibrations"] = calibrationModes
+        mismatched = [calibrationType for calibrationType, calibrationMode in calibrationModes.items() if calibrationMode != mode]
+        if mismatched and checkCalibrations:
+            consequence = "Colors computed from the spectral calibration (rgb2lab, lab2rgb, image and movie conversion) will be wrong, and the gamma table may not give the requested luminances." if "spectrum" in mismatched else "The gamma table may not give the requested luminances."
+            pglMessages.warning(f"The {' and '.join(mismatched)} calibration of this display was measured with colorManagement \"{calibrationModes[mismatched[0]]}\" but the experiment runs with \"{mode}\". {consequence} To fix, rerun the calibration with colorManagement \"{mode}\", or set colorManagement to \"{calibrationModes[mismatched[0]]}\" in pgl.settings().", level=1)
+
+        if mode == "pgl":
+            # the display's profile, for displays without a spectral calibration and for the record
+            profile = display.getColorProfile() if display is not None else None
+            displayProfile = pglColorSpace.fromICC(profile, warn=False) if profile else None
+            if profile: record["displayProfile"] = {"sha256": hashlib.sha256(profile).hexdigest(), "description": displayProfile.description if displayProfile is not None else "unreadable"}
+            if calibrationModes: calibrations = self.getDisplayCalibrations()
+            else:
+                # no calibrations: convert with the profile and the gamma table in use (without
+                # the warning getDisplayCalibrations gives, since images and movies don't need them)
+                from .pglCalibration import pglDisplayCalibrations
+                calibrations = pglDisplayCalibrations(gammaTable=self.state.gammaTable, displayName=getattr(display, "name", None))
+            conversion = calibrations.getSourceConversion(displayProfile=displayProfile)
+            if conversion is None:
+                pglMessages.warning("Images and movies will be shown with their values unchanged (not converted from sRGB or their color profile), since there is no way to convert them to this display.", level=1)
+            elif self.pgl.setSourceColorConversion(conversion):
+                record["sourceConversion"] = {"source": conversion["source"], "whiteLuminance": conversion["whiteLuminance"], "fromXYZ": np.asarray(conversion["fromXYZ"]).round(6).tolist()}
+        self.state.colorManagement = record
 
     # ================================================================
     def _resolveCalibrations(self):
@@ -7188,6 +7243,7 @@ class pglExperimentState(pglTraitSettings):
     gammaTable = Tuple(List, List, List, default_value=None, allow_none=True, help="Current display gamma table: (red, green, blue).")
     display = Instance(pglDisplaySettings, default_value=None, allow_none=True, help="Current display settings.")
     calibrations = Dict(help="Calibration used for each type on the display, e.g. {'luminance': '20261211_143002'}; copies are saved in the run folder under calibrations/<type>.")
+    colorManagement = Dict(help="How colors were managed: the colorManagement mode, the image/movie color settings and, for 'pgl', where the conversion of images and movies to the display came from (see pglExperiment._setColorManagement).")
     originalScreenResolution = Tuple(Int(), Int(), Int(), Int(), default_value=None, allow_none=True, help="Original screen resolution.")
     screenResolution = Tuple(Int(), Int(), Int(), Int(), default_value=None, allow_none=True, help="Current screen resolution.")
 

@@ -48,14 +48,88 @@ class pglImage:
     Class for displaying images.
 
     '''
+    # Defaults for the color space of images and movies loaded from files (PIL images
+    # and movie files), set by experiments from the imageColorProfile and imageGamma
+    # settings: "automatic", "sRGB" or "raw", and "automatic", "1.0", "2.2" or "2.4"
+    imageColorProfile = "automatic"
+    imageGamma = "automatic"
 
-    def imageCreate(self, imageData):
+    # ================================================================
+    def imageColorSpace(self, imageData=None, colorSpace=None, gamma=None):
+        '''
+        The color space (pglColorSpace) that an image's values are encoded in, or None
+        for values to draw unchanged (raw). PIL images (as loaded from files) default to
+        the imageColorProfile setting, where "automatic" reads the profile embedded in
+        the image (sRGB if it has none); numpy arrays default to raw.
+
+        Args:
+            imageData: a PIL image or array
+            colorSpace (str or pglColorSpace, optional): "automatic", "raw", a preset
+                such as "sRGB" or "displayP3", or a pglColorSpace; overrides the default
+            gamma (str or float, optional): "automatic", or a power to decode values
+                with (such as 2.2); defaults to the imageGamma setting
+
+        Returns:
+            pglColorSpace or None
+        '''
+        from .pglCalibration import pglColorSpace
+        isFileImage = isinstance(imageData, Image.Image)
+        if colorSpace is None: colorSpace = self.imageColorProfile if isFileImage else "raw"
+        if isinstance(colorSpace, str) and colorSpace == "automatic":
+            resolved = pglColorSpace.fromImage(imageData) if isFileImage else pglColorSpace("sRGB")
+        else:
+            resolved = pglColorSpace.resolve(colorSpace)
+        if resolved is None: return None
+        return resolved.withGamma(self.imageGamma if gamma is None else gamma)
+
+    # ================================================================
+    def setSourceColorSpace(self, target, number, colorSpace):
+        '''
+        Tell mglMetal the color space of a texture's or movie's values, so that it converts
+        them to the display (with colorManagement "pgl" and a display conversion set, see
+        setSourceColorConversion). None draws the values unchanged.
+
+        Args:
+            target (str): "texture" or "movie"
+            number (int): texture or movie number
+            colorSpace (pglColorSpace or None)
+
+        Returns:
+            bool: True if it was set
+        '''
+        if self.s is None or self.isOpen() is False: return False
+        if self.s.getCommandValue("mglSetSourceColorSpace") is None:
+            pglMessages.warning(f"This version of mglMetal can't convert images and movies. Update {self.metalAppName} (and metal/mglCommandTypes.h).", level=1)
+            return False
+        enabled = colorSpace is not None
+        toXYZ = np.asarray(colorSpace.toXYZ if enabled else np.eye(3), dtype=np.float32)
+        curve = np.asarray(colorSpace.curve if enabled else (1, 1, 0, 0, 0, 0, 0), dtype=np.float32)
+        self.s.writeCommand("mglSetSourceColorSpace")
+        self.s.write(np.uint32({"texture": 0, "movie": 1}[target]))
+        self.s.write(np.uint32(number))
+        self.s.write(np.uint32(enabled))
+        self.s.write(np.ascontiguousarray(toXYZ).flatten())
+        self.s.write(curve)
+        results = self.s.readCommandResults()
+        return results is not None and bool(np.all(results.get("success", 0)))
+
+    # ================================================================
+    def imageCreate(self, imageData, colorSpace=None, gamma=None):
         '''
         Creates a new image from the provided image data.
 
         Args:
             imageData: The image data to create the image from. Can be HxW
-                grayscale, HxWx3 RGB, or HxWx4 RGBA data.
+                grayscale, HxWx3 RGB, or HxWx4 RGBA data, or a PIL image (as
+                loaded from a file, keeping its color profile).
+            colorSpace (str or pglColorSpace, optional): color space the values are
+                encoded in, used with colorManagement "pgl" to convert the image to
+                the display on the GPU: "automatic" (the image's embedded profile,
+                sRGB if none), "raw" (draw values unchanged), a preset such as "sRGB",
+                or a pglColorSpace. Defaults to the imageColorProfile setting for PIL
+                images and to "raw" for arrays (see imageColorSpace).
+            gamma (str or float, optional): "automatic" or a power to decode the
+                values with; defaults to the imageGamma setting.
 
         Returns:
             An instance of pglImageInstance or None if the image could not
@@ -74,6 +148,9 @@ class pglImage:
             if imageInstance is not None:
                 pgl.imageDisplay(imageInstance)
         '''
+        # Color space of the values (None for raw), read before converting to an array.
+        imageColorSpace = self.imageColorSpace(imageData, colorSpace, gamma)
+
         # Check dimensions and convert to supported RGBA image data.
         tf, imageData = self.imageValidate(imageData)
         if not tf: return None
@@ -131,8 +208,15 @@ class pglImage:
             pglMessages.warning("Did not receive image texture ID.")
             return None
 
+        # With pgl color management, have mglMetal convert the image to the display.
+        # With macOS color management, macOS converts every frame (as sRGB) instead.
+        if imageColorSpace is not None and self.colorManagement == "pgl":
+            self.setSourceColorSpace("texture", imageNum, imageColorSpace)
+
         # Create an instance of pglImageInstance.
-        return pglImageInstance(imageNum, imageWidth, imageHeight, self)
+        imageInstance = pglImageInstance(imageNum, imageWidth, imageHeight, self)
+        imageInstance.colorSpace = imageColorSpace
+        return imageInstance
     
     def imageDisplay(self, imageInstance, x=None, y=None, width=None, height=None, xAlign=0, yAlign=0, rotation=0):
         '''
@@ -379,6 +463,8 @@ class pglImageInstance:
         self.height = SimpleNamespace(pix=imageHeight)
         self.imageNum = imageNum
         self.displayed = None
+        # color space of the image's values (pglColorSpace), None if drawn unchanged
+        self.colorSpace = None
         if pgl.verbose>1: 
             pglMessages.message(f"Created image instance with: {self.imageNum} ({self.width.pix}x{self.height.pix})")
     def __del__(self):

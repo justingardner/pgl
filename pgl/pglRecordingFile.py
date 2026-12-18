@@ -334,14 +334,18 @@ class pglRecordingFile:
         movieNames = {
             "mglMovieCreate", "mglMoviePlay", "mglMovieDrawFrame",
             "mglMovieSetDisplayPosition", "mglMovieStatus", "mglMovieDelete",
+            "mglMovieGetColorInfo",
         }
-        reviewed = basicNames | movieNames | {
+        # color management: none of these create or delete resources
+        colorNames = {"mglSetColorManagement", "mglSetDisplayColorConversion", "mglSetSourceColorSpace"}
+        reviewed = basicNames | movieNames | colorNames | {
             "mglSetTextRenderingParameters", "mglCreateTextTexture",
             "mglCreateTexture", "mglBltTexture", "mglDeleteTexture",
         }
         specialized = {
             "mglCreateTextTexture", "mglCreateTexture", "mglMovieCreate",
             "mglMoviePlay", "mglMovieDrawFrame", "mglMovieStatus", "mglMovieDelete",
+            "mglMovieGetColorInfo",
         }
         activeResources = {}
 
@@ -431,6 +435,17 @@ class pglRecordingFile:
                     sizes(payload, [4])
                     useType, resourceID = "movie", uint(payload[0])
                     delete = name == "mglMovieDelete"
+                elif name == "mglSetColorManagement":
+                    sizes(payload, [4])
+                elif name == "mglSetDisplayColorConversion":
+                    # enabled, 3x3 matrix, table length, then the table (if any)
+                    if len(payload) not in (3, 4): raise ValueError("Incomplete color conversion.")
+                    sizes(payload, [4, 36, 4] + ([uint(payload[2]) * 3 * 4] if uint(payload[2]) else []))
+                elif name == "mglSetSourceColorSpace":
+                    # target (0 texture, 1 movie), number, enabled, 3x3 matrix, 7 curve parameters
+                    sizes(payload, [4, 4, 4, 36, 28])
+                    useType, resourceID = {0: "texture", 1: "movie"}.get(uint(payload[0])), uint(payload[1])
+                    if useType is None: raise ValueError("Unknown color space target.")
 
             except (ValueError, UnicodeError, struct.error) as error:
                 add("commandPayloadIncomplete", "warning",

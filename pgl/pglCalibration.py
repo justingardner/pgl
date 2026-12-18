@@ -4004,6 +4004,15 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         Get the UUID associated with this data
         '''
         return self.metalInfo.get("display.uuid","Unknown")
+
+    # ================================================================
+    def getColorManagement(self):
+        '''
+        Color management the calibration was measured with: "pgl" (frames not converted by
+        macOS) or "macOS" (frames converted by ColorSync from sRGB to the display's profile,
+        which includes every calibration made before pgl could turn that off)
+        '''
+        return "pgl" if (self.metalInfo or {}).get("view.colorSpace") == "none" else "macOS"
         
         
     def save(self, filename=None, filepath=None):
@@ -4040,6 +4049,8 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         if filepath is None:
             filepath = pglDisplayCalibration.chooseCalibrationFilepath(displayName, date=date, calibrationType="luminance")
             if filepath is None: return
+        # accept a string path as well as a Path
+        filepath = Path(filepath).expanduser()
         # get the filename
         if filename is None:
             filename = "calibration.json"
@@ -4192,6 +4203,7 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         if self.gammaTableSize > 0:
             pglMessages.print (f"Gamma Table Size: {self.gammaTableSize}")
         pglMessages.print (f"Creation Date and Time: {self.creationDateTime}")
+        pglMessages.print (f"Color management: {self.getColorManagement()}")
         pglMessages.print (f"Number of Repeats: {self.nRepeats} number of Steps: {self.nSteps}")
         white = self.getWhiteChromaticity()
         if white: pglMessages.print (f"Gray chromaticity (median of top half of range): x={white[0]:.4f} y={white[1]:.4f}")
@@ -5007,6 +5019,15 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         return self.displayInfo.get("DisplayName", self.settingsName)
 
     # ================================================================
+    def getColorManagement(self):
+        '''
+        Color management the calibration was measured with: "pgl" (frames not converted by
+        macOS) or "macOS" (frames converted by ColorSync from sRGB to the display's profile,
+        which includes every calibration made before pgl could turn that off)
+        '''
+        return "pgl" if (self.metalInfo or {}).get("view.colorSpace") == "none" else "macOS"
+
+    # ================================================================
     def save(self, filename=None, filepath=None):
         '''
         save
@@ -5041,6 +5062,8 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         if filepath is None:
             filepath = pglDisplayCalibration.chooseCalibrationFilepath(displayName, date=date, calibrationType="spectrum")
             if filepath is None: return
+        # accept a string path as well as a Path
+        filepath = Path(filepath).expanduser()
         if filename is None: filename = "calibration.json"
         pglMessages.print(f"Loading {filepath / filename}")
         return super(pglDisplaySpectralCalibrationData, cls).load(filepath / filename)
@@ -5395,6 +5418,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         pglMessages.printHeader()
         pglMessages.print(f"Spectral calibration for settings: {self.settingsName} ({self.deviceDescription})")
         pglMessages.print(f"Creation Date and Time: {self.creationDateTime}")
+        pglMessages.print(f"Color management: {self.getColorManagement()}")
         if self.testColors is None: return
         for i, color in enumerate(self.testColors):
             if not np.isfinite(self.luminance[i]):
@@ -5422,7 +5446,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         return ["calibration"] + (["channel curves"] if self.hasChannelCurves() else []) + (["color validation"] if self.colorValidation else [])
 
     # ================================================================
-    def display(self, fig=None, view="calibration"):
+    def display(self, fig=None, view="calibration", displayProfile=None):
         '''
         Plot the measured spectra as filled, transparent curves: the primaries (R, G, B)
         on top of each other, the secondaries (C, M, Y) below them and then white and
@@ -5435,6 +5459,8 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             view (str, optional): what to show, one of getDisplayViews(): "calibration"
                 (default), "channel curves" (see displayChannelCurves) or "color validation"
                 (see displayColorValidation)
+            displayProfile (pglColorSpace, optional): a color profile of the display (such as
+                the one macOS has for it) whose gamut is drawn dashed on the chromaticity diagram
         '''
         if view == "color validation":
             self.displayColorValidation(fig=fig)
@@ -5514,11 +5540,12 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         if haveRGB:
             triangle = self.chromaticity[iRGB + [iRGB[0]]]
             ax.plot(triangle[:, 0], triangle[:, 1], "k-", linewidth=1.2, label="display gamut")
+        if displayProfile is not None: displayProfile.plotGamut(ax, label="macOS profile gamut")
         for i in range(len(self.testColors)):
             ax.plot(self.chromaticity[i, 0], self.chromaticity[i, 1], "o", markersize=8, markerfacecolor=np.clip(self.testColors[i], 0, 1), markeredgecolor="k")
         ax.legend(fontsize=7, loc="upper right")
         dateString = f"{self.creationDateTime:%Y-%m-%d %H:%M}" if self.creationDateTime else ""
-        fig.suptitle(f"{self.getDisplayName()} spectral calibration {dateString} ({self.deviceDescription})", fontsize=10)
+        fig.suptitle(f"{self.getDisplayName()} spectral calibration {dateString} ({self.deviceDescription}, color management: {self.getColorManagement()})", fontsize=10)
         if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
         plt.show()
 
@@ -5591,13 +5618,12 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         primaries = [self.getColorIndex(c) for c in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
         if self.chromaticity is not None and all(i is not None for i in primaries):
             gamut = self.chromaticity[primaries + primaries[:1]]
-            limits = ax.axis()
-            ax.plot(gamut[:, 0], gamut[:, 1], color=faint, linewidth=1, linestyle="--")
-            ax.axis(limits)
+            self.plotReferenceLine(ax, gamut[:, 0], gamut[:, 1], color=faint, linewidth=1, linestyle="--")
+        self.plotSRGBGamut(ax, color=faint)
         ax.set_aspect("equal", adjustable="datalim")
         ax.set_xlabel("CIE x")
         ax.set_ylabel("CIE y")
-        ax.set_title("Chromaticity (dashed: display gamut)", fontsize=10)
+        ax.set_title("Chromaticity (dashed: display gamut, dotted: sRGB)", fontsize=10)
 
         # DKL isoluminant plane
         ax = axes[0, 1]
@@ -5660,7 +5686,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
 
     # ================================================================
     @staticmethod
-    def plotChromaticityDiagram(ax, colored=True, whitePoint=True):
+    def plotChromaticityDiagram(ax, colored=True, whitePoint=True, srgbGamut=True):
         '''
         Draw the CIE 1931 xy chromaticity diagram (the spectral locus, filled with
         approximate colors) into ax, for plotting measured chromaticities on top.
@@ -5669,6 +5695,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             ax (matplotlib axis): axis to draw into
             colored (bool): fill the diagram with (approximate, sRGB) colors
             whitePoint (bool): mark the D65 white point
+            srgbGamut (bool): outline the sRGB gamut with a dotted line, for comparison with the display
         '''
         from matplotlib.path import Path as MplPath
         from matplotlib.patches import PathPatch
@@ -5691,6 +5718,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         for nm in (460, 480, 500, 520, 540, 560, 580, 600, 620):
             lx, ly = locus[nm - 380]
             ax.annotate(f"{nm}", (lx, ly), textcoords="offset points", xytext=(-14 if nm <= 500 else 4, 0 if nm != 520 else 4), fontsize=6, color=[0.4, 0.4, 0.4])
+        if srgbGamut: pglDisplaySpectralCalibrationData.plotSRGBGamut(ax)
         if whitePoint: ax.plot(0.3127, 0.3290, "+", color="k", markersize=10, markeredgewidth=1.5, zorder=5, label="D65")
         ax.set_xlabel("CIE 1931 x")
         ax.set_ylabel("CIE 1931 y")
@@ -5699,6 +5727,449 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         ax.set_aspect("equal")
         ax.grid(True, alpha=0.3)
 
+    # ================================================================
+    # CIE x,y of the sRGB (and Rec.709) red, green and blue primaries
+    srgbPrimaries = np.array([[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]])
+
+    # ================================================================
+    @staticmethod
+    def plotSRGBGamut(ax, color=(0.25, 0.25, 0.25), label="sRGB gamut"):
+        '''
+        Outline the sRGB gamut (the triangle of the sRGB primaries) on a CIE x,y
+        plot with a dotted line, without changing the axis limits.
+
+        Args:
+            ax (matplotlib axis): axis to draw into
+            color: line color
+            label (str): legend label
+        '''
+        triangle = np.vstack([pglDisplaySpectralCalibrationData.srgbPrimaries, pglDisplaySpectralCalibrationData.srgbPrimaries[:1]])
+        pglDisplaySpectralCalibrationData.plotReferenceLine(ax, triangle[:, 0], triangle[:, 1], ":", color=color, linewidth=1.3, zorder=2, label=label)
+
+    # ================================================================
+    @staticmethod
+    def plotReferenceLine(ax, x, y, *args, **kwargs):
+        '''
+        Plot a line for reference (such as a gamut outline) that does not count
+        toward the axis autoscaling, so a plot zoomed to its data stays zoomed.
+        Takes the same arguments as ax.plot.
+        '''
+        dataLim = ax.dataLim.frozen()
+        ignoreExisting = ax.ignore_existing_data_limits
+        lines = ax.plot(x, y, *args, scalex=False, scaley=False, **kwargs)
+        ax.dataLim.set(dataLim)
+        ax.ignore_existing_data_limits = ignoreExisting
+        return lines
+
+
+################################################################
+# Color spaces that image and movie values are encoded in
+################################################################
+class pglColorSpace:
+    '''
+    An RGB color space that image or movie values are encoded in, such as sRGB
+    or Rec.709: the matrix from linear rgb to CIE XYZ (white has Y = 1) and the
+    tone curve that decodes values to linear rgb. With colorManagement "pgl",
+    mglMetal converts textures and movies that have a color space to the
+    display on the GPU (see pglDisplayCalibrations.getSourceConversion).
+
+    The tone curve is the ICC parametric curve with parameters
+    (g, a, b, c, d, e, f): linear = (a*v+b)^g + e for v >= d, else c*v + f.
+
+    Create one from a preset name ("sRGB", "rec709", "displayP3", "adobeRGB",
+    "rec2020"), from the ICC profile embedded in an image (fromICC) or the one
+    of a display (fromDisplay).
+
+    Attributes:
+        name (str): preset name, or a description of the profile
+        toXYZ (np.ndarray): 3x3 matrix from linear rgb to XYZ (D65 white for the presets)
+        curve (tuple): the 7 tone curve parameters
+    '''
+    # ================================================================
+    # tone curves (g, a, b, c, d, e, f)
+    srgbCurve = (2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045, 0.0, 0.0)
+
+    # ================================================================
+    @staticmethod
+    def gammaCurve(gamma):
+        '''Tone curve parameters of a pure power function linear = v^gamma'''
+        return (float(gamma), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    # ================================================================
+    # CIE x,y of the primaries and white point of the presets. Rec.709 video is
+    # decoded with BT.1886 (a 2.4 power for a display with zero black).
+    d65 = (0.3127, 0.3290)
+    presets = {
+        "sRGB": {"primaries": ((0.64, 0.33), (0.30, 0.60), (0.15, 0.06)), "white": (0.3127, 0.3290), "curve": srgbCurve, "description": "sRGB (IEC 61966-2-1)"},
+        "rec709": {"primaries": ((0.64, 0.33), (0.30, 0.60), (0.15, 0.06)), "white": (0.3127, 0.3290), "curve": (2.4, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0), "description": "Rec.709 video, BT.1886 (2.4) decoding"},
+        "displayP3": {"primaries": ((0.680, 0.320), (0.265, 0.690), (0.150, 0.060)), "white": (0.3127, 0.3290), "curve": srgbCurve, "description": "Display P3"},
+        "adobeRGB": {"primaries": ((0.64, 0.33), (0.21, 0.71), (0.15, 0.06)), "white": (0.3127, 0.3290), "curve": (563 / 256, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0), "description": "Adobe RGB (1998)"},
+        "rec2020": {"primaries": ((0.708, 0.292), (0.170, 0.797), (0.131, 0.046)), "white": (0.3127, 0.3290), "curve": (2.4, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0), "description": "Rec.2020 video, BT.1886 (2.4) decoding"},
+    }
+
+    # Bradford cone response matrix, for chromatic adaptation
+    bradford = np.array([[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]])
+
+    # ================================================================
+    def __init__(self, name="sRGB", toXYZ=None, curve=None, description=None):
+        '''
+        Args:
+            name (str): a preset name, or a name for a custom color space
+            toXYZ (array, optional): 3x3 matrix from linear rgb to XYZ, for a custom color space
+            curve (tuple, optional): 7 tone curve parameters; defaults to the preset's
+            description (str, optional): longer description
+        '''
+        preset = self.presets.get(name)
+        if toXYZ is None:
+            if preset is None: raise ValueError(f"Unknown color space {name}. Use one of {list(self.presets)} or give toXYZ.")
+            toXYZ = self.primariesToXYZ(preset["primaries"], preset["white"])
+        if curve is None: curve = preset["curve"] if preset is not None else self.srgbCurve
+        self.name = name
+        self.toXYZ = np.asarray(toXYZ, dtype=float)
+        self.curve = tuple(float(value) for value in curve)
+        self.description = description or (preset["description"] if preset is not None else name)
+
+    # ================================================================
+    def __repr__(self):
+        return f"<pglColorSpace {self.name}: {self.description}, curve {self.describeCurve()}>"
+
+    # ================================================================
+    @staticmethod
+    def xy2XYZ(xy, Y=1.0):
+        '''XYZ of CIE x,y at luminance Y'''
+        x, y = xy
+        return np.array([x / y * Y, Y, (1 - x - y) / y * Y])
+
+    # ================================================================
+    @classmethod
+    def primariesToXYZ(cls, primaries, white):
+        '''
+        Matrix from linear rgb to XYZ for primaries and a white point given as CIE x,y,
+        scaled so that white (rgb 1,1,1) has Y = 1
+        '''
+        P = np.column_stack([cls.xy2XYZ(xy) for xy in primaries])
+        return P * np.linalg.solve(P, cls.xy2XYZ(white))
+
+    # ================================================================
+    @classmethod
+    def adaptation(cls, fromWhiteXYZ, toWhiteXYZ):
+        '''Bradford chromatic adaptation matrix from one white (XYZ) to another'''
+        coneFrom, coneTo = cls.bradford @ np.asarray(fromWhiteXYZ, dtype=float), cls.bradford @ np.asarray(toWhiteXYZ, dtype=float)
+        return np.linalg.inv(cls.bradford) @ np.diag(coneTo / coneFrom) @ cls.bradford
+
+    # ================================================================
+    def withGamma(self, gamma):
+        '''
+        A copy decoded with a different tone curve: "automatic" keeps this one,
+        a number (or "1.0", "2.2", "2.4") uses a pure power function
+        '''
+        if gamma is None or gamma == "automatic": return self
+        gamma = float(gamma)
+        return pglColorSpace(name=self.name, toXYZ=self.toXYZ, curve=self.gammaCurve(gamma), description=f"{self.description}, decoded with gamma {gamma:g}")
+
+    # ================================================================
+    def describeCurve(self):
+        '''Short description of the tone curve'''
+        g, a, b, c, d, e, f = self.curve
+        if np.allclose(self.curve, self.srgbCurve, atol=1e-6): return "sRGB"
+        if a == 1 and b == 0 and c == 0 and d == 0 and e == 0 and f == 0: return f"gamma {g:g}"
+        return "parametric " + ", ".join(f"{value:.4g}" for value in self.curve)
+
+    # ================================================================
+    def decode(self, values):
+        '''
+        Decode values encoded in this color space (0-1) to linear rgb
+
+        Args:
+            values (array): encoded values, any shape
+        Returns:
+            np.ndarray: linear values with the same shape
+        '''
+        g, a, b, c, d, e, f = self.curve
+        v = np.clip(np.asarray(values, dtype=float), 0, 1)
+        return np.where(v >= d, np.power(np.maximum(a * v + b, 0), g) + e, c * v + f)
+
+    # ================================================================
+    def encode(self, linear):
+        '''
+        Encode linear rgb (0-1) to values in this color space, inverting decode numerically
+
+        Args:
+            linear (array): linear values, any shape
+        Returns:
+            np.ndarray: encoded values with the same shape
+        '''
+        grid = np.linspace(0, 1, 4096)
+        decoded = self.decode(grid)
+        keep = np.concatenate(([True], decoded[1:] > np.maximum.accumulate(decoded)[:-1]))
+        return np.interp(np.clip(np.asarray(linear, dtype=float), 0, 1), decoded[keep], grid[keep])
+
+    # ================================================================
+    def rgb2XYZ(self, values):
+        '''
+        CIE XYZ (white has Y = 1) of encoded values in this color space
+
+        Args:
+            values (array): encoded rgb (0-1) as (3,) or (n, 3)
+        Returns:
+            np.ndarray: XYZ with the same shape
+        '''
+        return self.decode(values) @ self.toXYZ.T
+
+    # ================================================================
+    def toJSON(self):
+        '''A JSON-serializable description, for history'''
+        return {"name": self.name, "description": self.description, "toXYZ": self.toXYZ.round(6).tolist(), "curve": [round(value, 6) for value in self.curve]}
+
+    # ================================================================
+    @classmethod
+    def fromJSON(cls, data):
+        '''Inverse of toJSON'''
+        return cls(name=data["name"], toXYZ=data["toXYZ"], curve=data["curve"], description=data.get("description"))
+
+    # ================================================================
+    @classmethod
+    def resolve(cls, colorSpace):
+        '''
+        A pglColorSpace from a preset name or a pglColorSpace; None for "raw" or None
+        (values to draw unchanged)
+        '''
+        if colorSpace is None or (isinstance(colorSpace, str) and colorSpace.lower() in ("raw", "none", "device")): return None
+        if isinstance(colorSpace, pglColorSpace): return colorSpace
+        if isinstance(colorSpace, str):
+            for name in cls.presets:
+                if name.lower() == colorSpace.lower(): return cls(name)
+        raise ValueError(f"Unknown color space {colorSpace}. Use 'raw', one of {list(cls.presets)} or a pglColorSpace.")
+
+    ##########################################################################
+    # ICC profiles
+    ##########################################################################
+    # ================================================================
+    @classmethod
+    def fromICC(cls, profile, warn=True):
+        '''
+        The color space of a matrix/TRC ICC profile (as embedded in images, or a
+        display's profile). The colorants of an ICC profile are adapted to D50; they
+        are adapted back with the profile's chad tag, or assuming a D65 white if it
+        has none. Returns None (with a warning) for profiles that are not RGB
+        matrix/TRC profiles, such as lookup table or CMYK profiles.
+
+        Args:
+            profile (bytes): the ICC profile
+            warn (bool): warn about profiles that can't be used
+        Returns:
+            pglColorSpace or None
+        '''
+        import struct
+        try:
+            data = bytes(profile)
+            nTags = struct.unpack(">I", data[128:132])[0]
+            tags = {}
+            for i in range(nTags):
+                signature, offset, size = struct.unpack(">4sII", data[132 + 12 * i:144 + 12 * i])
+                tags[signature.decode("latin-1")] = (offset, size)
+
+            def readXYZ(tag):
+                offset, _ = tags[tag]
+                return np.array(struct.unpack(">iii", data[offset + 8:offset + 20])) / 65536
+
+            def readCurve(tag):
+                offset, _ = tags[tag]
+                kind = data[offset:offset + 4]
+                if kind == b"curv":
+                    count = struct.unpack(">I", data[offset + 8:offset + 12])[0]
+                    if count == 0: return cls.gammaCurve(1.0)
+                    if count == 1: return cls.gammaCurve(struct.unpack(">H", data[offset + 12:offset + 14])[0] / 256)
+                    table = np.array(struct.unpack(f">{count}H", data[offset + 12:offset + 12 + 2 * count])) / 65535
+                    return cls._fitCurve(table)
+                if kind == b"para":
+                    function = struct.unpack(">H", data[offset + 8:offset + 10])[0]
+                    p = [value / 65536 for value in struct.unpack(f">{[1, 3, 4, 5, 7][function]}i", data[offset + 12:offset + 12 + 4 * [1, 3, 4, 5, 7][function]])]
+                    if function == 0: return cls.gammaCurve(p[0])
+                    if function == 1: return (p[0], p[1], p[2], 0.0, -p[2] / p[1], 0.0, 0.0)
+                    if function == 2: return (p[0], p[1], p[2], 0.0, -p[2] / p[1], p[3], p[3])
+                    if function == 3: return (p[0], p[1], p[2], p[3], p[4], 0.0, 0.0)
+                    return tuple(p)
+                raise ValueError(f"unsupported tone curve type {kind}")
+
+            def readDescription():
+                if "desc" not in tags: return ""
+                offset, _ = tags["desc"]
+                kind = data[offset:offset + 4]
+                if kind == b"desc":
+                    count = struct.unpack(">I", data[offset + 8:offset + 12])[0]
+                    return data[offset + 12:offset + 12 + count].split(b"\0")[0].decode("latin-1")
+                if kind == b"mluc":
+                    length, recordOffset = struct.unpack(">II", data[offset + 20:offset + 28])
+                    return data[offset + recordOffset:offset + recordOffset + length].decode("utf-16-be")
+                return ""
+
+            description = readDescription() or "ICC profile"
+            d50 = np.array([0.9642, 1.0, 0.8249])
+            if all(tag in tags for tag in ("rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC")):
+                colorantsD50 = np.column_stack([readXYZ(tag) for tag in ("rXYZ", "gXYZ", "bXYZ")])
+                curves = [readCurve(tag) for tag in ("rTRC", "gTRC", "bTRC")]
+            elif "kTRC" in tags:
+                # gray profile: sRGB primaries with the gray tone curve
+                colorantsD50 = cls.adaptation(cls.xy2XYZ(cls.d65), d50) @ cls("sRGB").toXYZ
+                curves = [readCurve("kTRC")] * 3
+            else:
+                if warn: pglMessages.warning(f"The color profile '{description}' is not an RGB matrix profile (it may be a lookup table or CMYK profile), so it can't be used to convert the image. Treating the image as sRGB.", level=1)
+                return None
+
+            # adapt the colorants from D50 back to the profile's own white
+            if "chad" in tags:
+                offset, _ = tags["chad"]
+                chad = np.array(struct.unpack(">9i", data[offset + 8:offset + 44])).reshape(3, 3) / 65536
+                toXYZ = np.linalg.inv(chad) @ colorantsD50
+            else:
+                toXYZ = cls.adaptation(d50, cls.xy2XYZ(cls.d65)) @ colorantsD50
+            toXYZ = toXYZ / toXYZ[1].sum()
+
+            # one tone curve for all three channels
+            if warn and not all(np.allclose(curve, curves[1], atol=1e-3) for curve in curves):
+                pglMessages.warning(f"The color profile '{description}' has different tone curves for red, green and blue; using the green one for all three.", level=1)
+            colorSpace = cls(name=description, toXYZ=toXYZ, curve=curves[1], description=description)
+
+            # use the preset name if it matches one
+            for name in cls.presets:
+                preset = cls(name)
+                if np.allclose(preset.toXYZ, colorSpace.toXYZ, atol=2e-3) and np.allclose(preset.decode(np.linspace(0, 1, 64)), colorSpace.decode(np.linspace(0, 1, 64)), atol=5e-4):
+                    return cls(name, description=f"{preset.description} ({description})")
+            return colorSpace
+        except Exception as error:
+            if warn: pglMessages.warning(f"Could not read the color profile ({error}). Treating the image as sRGB.", level=1)
+            return None
+
+    # ================================================================
+    @classmethod
+    def _fitCurve(cls, table):
+        '''
+        Parametric curve for a tone curve table: the sRGB curve if it matches,
+        otherwise the best fitting pure power function
+        '''
+        values = np.linspace(0, 1, len(table))
+        srgb = cls(name="sRGB").decode(values)
+        if np.max(np.abs(srgb - table)) < 0.001: return cls.srgbCurve
+        valid = (values > 0.05) & (values < 0.95) & (table > 0)
+        gamma = float(np.sum(np.log(table[valid]) * np.log(values[valid])) / np.sum(np.log(values[valid]) ** 2)) if np.any(valid) else 2.2
+        error = np.max(np.abs(np.power(values, gamma) - table))
+        if error > 0.01: pglMessages.warning(f"A color profile tone curve is not a power function (fitting gamma {gamma:.3f} is off by up to {error:.3f}); using the power function.", level=1)
+        return cls.gammaCurve(gamma)
+
+    # ================================================================
+    @classmethod
+    def fromImage(cls, image, warn=True):
+        '''
+        The color space of a PIL image: its embedded ICC profile, a PNG gamma
+        chunk (with sRGB primaries), or sRGB if it has neither
+
+        Args:
+            image (PIL.Image.Image): the image
+        Returns:
+            pglColorSpace
+        '''
+        info = getattr(image, "info", {}) or {}
+        if info.get("icc_profile"):
+            colorSpace = cls.fromICC(info["icc_profile"], warn=warn)
+            if colorSpace is not None: return colorSpace
+        if info.get("gamma"):
+            # PNG gAMA stores the encoding exponent (e.g. 0.45455 for gamma 2.2)
+            gamma = 1 / float(info["gamma"])
+            return cls(name="sRGB", curve=cls.gammaCurve(gamma), description=f"sRGB primaries, gamma {gamma:.3g} (PNG gAMA)")
+        return cls("sRGB", description="sRGB (untagged image)")
+
+    # ================================================================
+    @staticmethod
+    def getDisplayProfile(displayID):
+        '''
+        The ICC profile (bytes) macOS uses for a display, or None
+
+        Args:
+            displayID (int): CGDirectDisplayID of the display
+        '''
+        try:
+            import Quartz
+            colorSpace = Quartz.CGDisplayCopyColorSpace(displayID)
+            data = Quartz.CGColorSpaceCopyICCData(colorSpace) if colorSpace is not None else None
+            return bytes(data) if data is not None else None
+        except Exception as error:
+            pglMessages.warning(f"Could not read the color profile of display {displayID}: {error}", level=1)
+            return None
+
+    ##########################################################################
+    # Display
+    ##########################################################################
+    # ================================================================
+    def getChromaticities(self):
+        '''
+        CIE 1931 x,y of the red, green and blue primaries (3 x 2) and of white (rgb = 1)
+        '''
+        XYZ = np.column_stack([self.toXYZ, self.toXYZ.sum(axis=1)])
+        xy = (XYZ[:2] / XYZ.sum(axis=0)).T
+        return xy[:3], xy[3]
+
+    # ================================================================
+    def plotGamut(self, ax, color=(0.1, 0.3, 0.8), label=None, linestyle="--"):
+        '''
+        Draw the triangle of the primaries and the white point on a chromaticity diagram,
+        without changing its zoom
+
+        Args:
+            ax (matplotlib.axes.Axes): chromaticity diagram axis
+            color: line color
+            label (str, optional): legend label; defaults to the description
+        '''
+        primaries, white = self.getChromaticities()
+        triangle = np.vstack([primaries, primaries[:1]])
+        pglDisplaySpectralCalibrationData.plotReferenceLine(ax, triangle[:, 0], triangle[:, 1], linestyle, color=color, linewidth=1.2, label=label or self.description)
+        pglDisplaySpectralCalibrationData.plotReferenceLine(ax, [white[0]], [white[1]], "x", color=color, markersize=7)
+
+    # ================================================================
+    def display(self, fig=None, title=None):
+        '''
+        Plot the color space: its primaries and white point on the CIE 1931 x,y
+        chromaticity diagram (with the sRGB gamut dotted) and its tone curve, with
+        the rgb to XYZ matrix. Used by pgl.displaySettings() to show the color
+        profile macOS has for a display.
+
+        Args:
+            fig (matplotlib.figure, optional): figure to plot into
+            title (str, optional): figure title; defaults to the description
+        '''
+        if fig is None: fig = plt.figure(figsize=(12, 6))
+        grid = fig.add_gridspec(1, 2, width_ratios=[1, 1])
+        primaries, white = self.getChromaticities()
+
+        # chromaticity diagram
+        ax = fig.add_subplot(grid[0, 0])
+        pglDisplaySpectralCalibrationData.plotChromaticityDiagram(ax)
+        self.plotGamut(ax, color="k", label="profile gamut", linestyle="-")
+        for xy, rgb, name in zip(primaries, np.eye(3), "RGB"):
+            ax.plot(xy[0], xy[1], "o", markersize=8, markerfacecolor=rgb, markeredgecolor="k", label=f"{name}: x={xy[0]:.3f} y={xy[1]:.3f}")
+        ax.plot([], [], "kx", label=f"white: x={white[0]:.4f} y={white[1]:.4f}")
+        ax.legend(fontsize=7, loc="upper right")
+        ax.set_title("Primaries (dotted: sRGB)", fontsize=9)
+
+        # tone curve, with the matrix
+        ax = fig.add_subplot(grid[0, 1])
+        values = np.linspace(0, 1, 256)
+        ax.plot(values, self.decode(values), "k-", linewidth=2, label=f"profile: {self.describeCurve()}")
+        for gamma, style in ((1.0, ":"), (2.2, "--")):
+            ax.plot(values, np.power(values, gamma), style, color=(0.5, 0.5, 0.5), linewidth=1, label=f"gamma {gamma}")
+        ax.set_xlabel("Value")
+        ax.set_ylabel("Linear (fraction of white)")
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.set_aspect("equal")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=7, loc="upper left")
+        ax.set_title("Tone curve", fontsize=9)
+        matrix = "\n".join("  ".join(f"{value:7.4f}" for value in row) for row in self.toXYZ)
+        ax.text(0.98, 0.03, f"rgb to XYZ (white Y = 1):\n{matrix}", transform=ax.transAxes, fontsize=7, family="monospace", ha="right", va="bottom", bbox=dict(facecolor="white", alpha=0.8, edgecolor=(0.8, 0.8, 0.8)))
+        fig.suptitle(title or self.description, fontsize=10)
+        if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
+        plt.show()
 
 ################################################################
 # Calibrations of a display as used by an experiment
@@ -6105,6 +6576,80 @@ class pglDisplayCalibrations:
         '''
         XYZ = self.dkl2XYZ(dkl, background)
         return None if XYZ is None else self.XYZ2rgb(XYZ)
+
+    ##########################################################################
+    # Conversion of images and movies on the GPU
+    ##########################################################################
+    # ================================================================
+    def getSourceConversion(self, whiteLuminance=None, displayProfile=None, lutLength=1024):
+        '''
+        The display side of the conversion that mglMetal applies on the GPU to
+        images and movies whose values are in a source color space (pglColorSpace,
+        such as sRGB). A source color with XYZ (white has Y = 1) is shown as
+
+            display black + whiteLuminance * XYZ
+
+        so source white is D65 at whiteLuminance. The display's primaries come
+        from the spectral calibration, or else from displayProfile (the profile
+        macOS has for the display, from pglDisplaySettings.getColorProfile),
+        with whiteLuminance then relative to the display's white.
+
+        Args:
+            whiteLuminance (float, optional): luminance of source white, in the
+                spectral calibration's units (cd/m2); defaults to the brightest D65
+                white the display can show. Brighter values clip bright colors.
+            displayProfile (pglColorSpace, optional): the display's profile, used
+                when there is no spectral calibration
+            lutLength (int): entries in the encode lookup table
+
+        Returns:
+            dict or None: "fromXYZ" (3x3 matrix from XYZ to linear display rgb),
+            "lut" (lutLength x 3 values to draw for linear rgb 0..1 of each primary,
+            through the native response and the gamma table in use), "whiteLuminance",
+            "maxWhiteLuminance", "black" (XYZ), "displayToXYZ" (3x3) and "source" (str)
+        '''
+        # matrix from linear display rgb to XYZ, and black
+        if self.spectrum is not None:
+            black = self.spectrum.rgb2XYZ(np.zeros(3))
+            primaries = self.spectrum.rgb2XYZ(np.eye(3))
+            if black is None or primaries is None: return None
+            displayToXYZ = (primaries - black).T
+            source = "spectral calibration"
+        elif displayProfile is not None:
+            black = np.zeros(3)
+            displayToXYZ = np.asarray(displayProfile.toXYZ, dtype=float)
+            source = f"display profile ({displayProfile.description})"
+        else:
+            pglMessages.warning(f"Display {self.displayName} has no spectral (color) calibration and no display profile, so images and movies can't be converted to it. To fix, run pglDisplayCalibration.calibrateSpectrum, or use colorManagement 'macOS'.")
+            return None
+
+        # brightest D65 white that the display can show
+        linearWhite = np.linalg.solve(displayToXYZ, pglColorSpace.xy2XYZ(pglColorSpace.d65))
+        if np.any(linearWhite <= 0):
+            pglMessages.warning(f"D65 white is outside the gamut of display {self.displayName} ({source}), so images and movies can't be converted to it. Check the calibration.")
+            return None
+        maxWhiteLuminance = 1 / np.max(linearWhite)
+        if whiteLuminance is None: whiteLuminance = maxWhiteLuminance
+        elif whiteLuminance > maxWhiteLuminance * (1 + 1e-6):
+            pglMessages.warning(f"Source white at {whiteLuminance:.4g} is brighter than the brightest D65 white display {self.displayName} can show ({maxWhiteLuminance:.4g}), so bright colors will be clipped.", level=1)
+        fromXYZ = np.linalg.inv(displayToXYZ) * whiteLuminance
+
+        # encode table: linear rgb of each primary -> value to draw
+        grid = np.repeat(np.linspace(0, 1, lutLength)[:, None], 3, axis=1)
+        if self.luminance is not None or self._usesChannelCurves():
+            lut = self.linear2rgb(grid)
+            if lut is None: return None
+        elif self.spectrum is None and displayProfile is not None:
+            # the profile's tone curve, then the gamma table in use
+            lut = displayProfile.encode(grid)
+            if self.gammaTable is not None:
+                for channel, table in enumerate(self.gammaTable):
+                    outputs, drawn = self._invertTable(table)
+                    lut[:, channel] = np.interp(lut[:, channel], outputs, drawn)
+        else:
+            # no luminance calibration: assume the display is linear (warned in __init__)
+            lut = grid
+        return {"fromXYZ": fromXYZ, "lut": lut, "whiteLuminance": float(whiteLuminance), "maxWhiteLuminance": float(maxWhiteLuminance), "black": np.asarray(black, dtype=float), "displayToXYZ": displayToXYZ, "source": source}
 
     # ================================================================
     def print(self):

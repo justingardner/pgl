@@ -233,8 +233,10 @@ class pglBase:
             return False
         self.frameRate = frameRate
 
-        # mglMetal starts with an 8 bit frame buffer
+        # mglMetal starts with an 8 bit frame buffer, color managed by macOS
         self.colorBitDepth = "8 bit"
+        self.colorManagement = "macOS"
+        self.sourceColorConversion = None
         # a new screen has no stencil selected
         self.currentStencil = 0
 
@@ -510,6 +512,106 @@ class pglBase:
         for colorBitDepth, (formatIndex, name) in self.colorBitDepths.items():
             if name == formatName: return colorBitDepth
         return formatName
+
+    ################################################################
+    # Color management
+    ################################################################
+    # colorManagement: mode value for mglSetColorManagement
+    colorManagementModes = {"macOS": 0, "pgl": 1}
+    # color management of the open screen, kept by open() and setColorManagement()
+    colorManagement = "macOS"
+    # display conversion of images and movies sent to mglMetal (see setSourceColorConversion)
+    sourceColorConversion = None
+
+    # ================================================================
+    def setColorManagement(self, colorManagement="pgl"):
+        """
+        Set who manages the colors of what pgl draws:
+
+            "pgl": macOS does not color manage the frames, so drawn values go to the
+                display unchanged (apart from the gamma table) and pgl's calibrations
+                describe what is shown. Images and movies with a color space are
+                converted to the display on the GPU once setSourceColorConversion
+                has been given the display's conversion.
+            "macOS": frames are tagged as sRGB and macOS (ColorSync) converts them to
+                the display's color profile, as other Mac apps are. This is what
+                mglMetal does when it starts.
+
+        Experiments set this from the colorManagement setting when they open the screen.
+
+        Args:
+            colorManagement (str): "pgl" or "macOS"
+
+        Returns:
+            bool: True if it was set
+        """
+        if colorManagement not in self.colorManagementModes:
+            pglMessages.warning(f"Unknown colorManagement '{colorManagement}'. Use one of {list(self.colorManagementModes)}.")
+            return False
+        if self.s is None or self.isOpen() is False:
+            pglMessages.warning("No screen is open. Open one before setting color management.")
+            return False
+        if self.s.getCommandValue("mglSetColorManagement") is None:
+            pglMessages.warning(f"This version of mglMetal can't set color management. Update {self.metalAppName} (and metal/mglCommandTypes.h) to a version with mglSetColorManagement.")
+            return False
+        try:
+            self.pauseInterrupts()
+            self.s.writeCommand("mglSetColorManagement")
+            self.s.write(np.uint32(self.colorManagementModes[colorManagement]))
+            self.commandResults = self.s.readCommandResults()
+        finally:
+            self.restoreInterrupts()
+
+        # check what the view's layer is tagged with now
+        colorSpace = self.info().get("view.colorSpace")
+        if colorSpace is None:
+            pglMessages.warning(f"Could not check color management: mglMetal did not report its colorspace. Update {self.metalAppName}.")
+            return False
+        if (colorSpace == "none") != (colorManagement == "pgl"):
+            pglMessages.warning(f"Could not set color management to {colorManagement}: the view's colorspace is {colorSpace}.")
+            return False
+        self.colorManagement = colorManagement
+        if colorManagement == "macOS" and self.sourceColorConversion is not None: self.setSourceColorConversion(None)
+        return True
+
+    # ================================================================
+    def setSourceColorConversion(self, conversion=None):
+        """
+        Give mglMetal the display side of the conversion of images and movies with a
+        color space (see pglDisplayCalibrations.getSourceConversion), or with None stop
+        converting them so their values are drawn unchanged. Only used with
+        colorManagement "pgl".
+
+        Args:
+            conversion (dict or None): from pglDisplayCalibrations.getSourceConversion
+
+        Returns:
+            bool: True if it was set
+        """
+        if self.s is None or self.isOpen() is False:
+            pglMessages.warning("No screen is open. Open one before setting the color conversion.")
+            return False
+        if self.s.getCommandValue("mglSetDisplayColorConversion") is None:
+            pglMessages.warning(f"This version of mglMetal can't convert images and movies. Update {self.metalAppName} (and metal/mglCommandTypes.h).")
+            return False
+        enabled = conversion is not None
+        fromXYZ = np.asarray(conversion["fromXYZ"], dtype=np.float32) if enabled else np.eye(3, dtype=np.float32)
+        lut = np.asarray(conversion["lut"], dtype=np.float32) if enabled else np.zeros((0, 3), dtype=np.float32)
+        try:
+            self.pauseInterrupts()
+            self.s.writeCommand("mglSetDisplayColorConversion")
+            self.s.write(np.uint32(enabled))
+            self.s.write(np.ascontiguousarray(fromXYZ).flatten())
+            self.s.write(np.uint32(len(lut)))
+            if len(lut): self.s.write(np.ascontiguousarray(lut).flatten())
+            self.commandResults = self.s.readCommandResults()
+        finally:
+            self.restoreInterrupts()
+        if self.commandResults is None or not np.all(self.commandResults.get("success", 0)):
+            pglMessages.warning("mglMetal could not set the color conversion of images and movies.")
+            return False
+        self.sourceColorConversion = conversion
+        return True
 
     ################################################################
     # setWindowFrameInDisplay

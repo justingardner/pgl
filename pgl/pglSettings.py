@@ -2673,6 +2673,68 @@ class pglDisplaySettings(pglTraitSettings):
             pglMessages.warning(f"Could not check which displays are connected: {error}", level=1)
         return self.currentDisplayNum
     
+    # ================================================================
+    def getDisplayID(self):
+        '''
+        CGDirectDisplayID of this display if it is connected (the main display for the
+        windowed display), else None
+        '''
+        try:
+            import Quartz
+            if self.uuid == "windowed": return Quartz.CGMainDisplayID()
+            displayNum = self.refreshDisplayNum()
+            if displayNum < 0: return None
+            error, active, _ = Quartz.CGGetActiveDisplayList(16, None, None)
+            if error or displayNum >= len(active or ()): return None
+            return active[displayNum]
+        except Exception as error:
+            pglMessages.warning(f"Could not find display {self.name}: {error}", level=1)
+            return None
+
+    # ================================================================
+    def getColorProfile(self):
+        '''
+        The ICC color profile macOS has for this display, as bytes. When the display is
+        connected it is read from macOS and a copy is kept in the display's folder
+        (displayProfile/<sha256>.icc), so that it can be shown and used on other
+        machines; otherwise the most recently kept copy is returned. Experiments use
+        it to convert images and movies to displays without a spectral calibration.
+
+        Returns:
+            bytes or None
+        '''
+        import hashlib
+        from .pglCalibration import pglColorSpace
+        profileDir = pglSettingsManager.getDisplayDir(self) / "displayProfile"
+        displayID = self.getDisplayID()
+        profile = pglColorSpace.getDisplayProfile(displayID) if displayID is not None else None
+        if profile is not None:
+            # keep a copy, named by its hash so each distinct profile is kept once
+            try:
+                profileFile = profileDir / f"{hashlib.sha256(profile).hexdigest()}.icc"
+                if not profileFile.exists():
+                    profileDir.mkdir(parents=True, exist_ok=True)
+                    profileFile.write_bytes(profile)
+                else:
+                    profileFile.touch()
+            except OSError as error:
+                pglMessages.warning(f"Could not keep a copy of the color profile of {self.name}: {error}", level=1)
+            return profile
+        # not connected: the most recently kept copy
+        copies = sorted(profileDir.glob("*.icc"), key=lambda path: path.stat().st_mtime) if profileDir.is_dir() else []
+        return copies[-1].read_bytes() if copies else None
+
+    # ================================================================
+    def getColorSpace(self):
+        '''
+        The color profile macOS has for this display (see getColorProfile) as a pglColorSpace
+        (primaries and tone curve), or None if there is none or it is not a matrix profile
+        '''
+        profile = self.getColorProfile()
+        if not profile: return None
+        from .pglCalibration import pglColorSpace
+        return pglColorSpace.fromICC(profile, warn=False)
+
     def getCalibrations(self):
         '''
         Looks into calibrations direcotry of display to find luminance, temporal and spectral calibrations
@@ -2821,24 +2883,30 @@ class pglDisplaySettings(pglTraitSettings):
         Args:
             view (str, optional): what to show, one of getSpectrumCalibrationViews(), e.g. "color validation"
         '''
-        if selected == "None":
-            return False
+        # the color profile macOS has for the display (shown when there is no spectral calibration)
+        if view == "macOS profile" or selected == "None":
+            colorSpace = self.getColorSpace()
+            if colorSpace is None: return False
+            colorSpace.display(fig=fig, title=f"{self.name}: macOS color profile '{colorSpace.description}' (from the manufacturer, not measured)")
+            return True
         calibration = self.getSpectrumCalibration()
         if calibration is None:
             pglMessages.warning(f"Could not load spectral calibration for {self.name}")
             return False
-        calibration.display(fig=fig, view=view)
+        calibration.display(fig=fig, view=view, displayProfile=self.getColorSpace() if view == "calibration" else None)
         return True
 
     # ================================================================
     def getSpectrumCalibrationViews(self, selected):
         '''
         The views the selected spectral calibration can display ("calibration" and, if run, "color validation"),
-        used by the settings dialog for its plot view buttons
+        plus "macOS profile" (the color profile macOS has for the display) if there is one, used by the
+        settings dialog for its plot view buttons
         '''
-        if selected == "None": return []
+        profileViews = ["macOS profile"] if self.getColorSpace() is not None else []
+        if selected == "None": return profileViews
         calibration = self.getSpectrumCalibration()
-        return calibration.getDisplayViews() if calibration is not None else []
+        return (calibration.getDisplayViews() if calibration is not None else []) + profileViews
 
     # ================================================================
     def getSpectrumCalibration(self, calibrationName=None):
@@ -2919,8 +2987,11 @@ class pglSettings(pglTraitSettings):
     name = Unicode("default", help="Display name for these settings")
     displays = List(Instance(pglDisplaySettings), settingsListKey="name", highlightSelector=False, traitDisplayName="choose display", hideAll=True, help="Display - to edit display settings run pgl.displaySettings")
     stencil = List(Instance(pglStencilSettings),settingsListKey="name",highlightSelector=False,hideAll=True,traitDisplayName="stencil",help="Stencil to use to mask portions of the screen (used for example in the scanner bore where you may want to mask out regions of the projection beyond the projection screen).\n\nEdit stencils with pgl.stencilSettings().\n\nNone disables stenciling.")
-    calibrateForGamma = List(Float, default_value=[0, 1.0, 2.2], rowLabel="display settings", help="What gamma to target calibration for:\n\n0.0 = No calibration\n\n1.0=linear\n\n2.2 typical for images/movies")
+    calibrateForGamma = List(Float, default_value=[0, 1.0, 2.2, 2.4], rowLabel="display settings", help="What gamma to target calibration for:\n\n0.0 = No calibration\n\n1.0=linear\n\n2.2 typical for images/movies\n\n2.4 the BT.1886 video standard\n\nWith colorManagement 'pgl', images and movies look the same whatever is chosen, because they are converted for the gamma table in use.")
     colorBitDepth = Enum(["8 bit", "10 bit", "16 bit float"], sameRow=True, default_value="8 bit", help="Bits per color of the frame buffer.\n\n8 bit (bgra8Unorm) gives 256 levels per primary. \n\n10 bit (bgr10a2Unorm: 10 bits each for red, green and blue plus 2 bits of alpha) gives 1024 levels per primary, if the display chain (GPU, cable and display) supports it; check with pglDisplayCalibration.validateBitDepth. Particular useful for threshold contrast displays. The 2 bits of alpha likely does not matter in practice because alpha blending of a texture for instance happens before the quatization to 2bits. The 2 bits of alpha is not used by mglMetal at all, it would only affect if mglMetal rendered on a semi-transparent background so that you could see other apps and the desktop through, which it does not.\n\n16 bit float (rgba16Float, half float per channel, steps of about 1/2048 near 1) is experimental: macOS may color manage it, and the display connection and panel still limit what is shown. See pgl.setColorBitDepth")
+    colorManagement = Enum(["pgl", "macOS"], sameRow=True, default_value="pgl", traitDisplayName="color management", help="Who manages colors on the display.\n\npgl (default): macOS does not color manage what pgl draws, so drawn values go to the display unchanged (apart from the gamma table) and pgl's calibrations fully describe what is shown. Images and movies in a color space such as sRGB are converted to the display on the GPU, using the display's spectral calibration (or its macOS color profile if it has none); see imageColorProfile.\n\nmacOS: frames are tagged as sRGB and macOS (ColorSync) converts them to the display's color profile, mixing the primaries. Luminance calibrations still work if measured in this mode, but color conversions (XYZ, Lab, DKL) are not accurate. Images and movies look as they do in other Mac apps.\n\nCalibrate in the mode you run in.")
+    imageColorProfile = Enum(["automatic", "sRGB", "raw"], rowLabel="image/movie color", default_value="automatic", traitDisplayName="color profile", help="Color space of images and movies loaded from files, used to convert them to the display when colorManagement is 'pgl' (ignored for 'macOS').\n\nautomatic: the color profile embedded in the image (or the color tags of the movie); untagged images are taken as sRGB and untagged movies as Rec.709.\n\nsRGB: take every image and movie as sRGB.\n\nraw: no conversion; values go to the display unchanged, like other pgl stimuli.\n\nImages made from numpy arrays are raw unless a colorSpace is given. Override for a single image or movie with the colorSpace argument of pgl.imageCreate or pgl.movie.")
+    imageGamma = Enum(["automatic", "1.0", "2.2", "2.4"], sameRow=True, default_value="automatic", traitDisplayName="gamma", help="Tone curve used to decode image and movie values to light (ignored for raw).\n\nautomatic: the curve of the color profile (the sRGB curve for sRGB images, a 2.4 power (BT.1886) for Rec.709 movies).\n\n1.0: values are linear in light.\n\n2.2 or 2.4: a power function.\n\nOverride for a single image or movie with the gamma argument of pgl.imageCreate or pgl.movie.")
     dataPath = Unicode("~/data",help="Path to data directory").tag(isPath=True)
     startKey = Unicode("space", allow_none=True, rowLabel="keys", traitDisplayName="start", contingentOn="enableStartKey", inlineContingent=True, help="Key to start experiment. Editable only when enable is checked. With startOnVolumeTrigger, the experiment starts on whichever comes first: a volume trigger or this key. With manualPreStart, this key ends the manual pre-start")
     enableStartKey = Bool(True, traitDisplayName="enable", help="Whether startKey starts the experiment. When checked, startKey starts it even with startOnVolumeTrigger set. When unchecked, startKey is ignored: without startOnVolumeTrigger the experiment starts immediately")

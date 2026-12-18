@@ -320,12 +320,18 @@ class pglStimuli:
     ####################################################
     # movie
     ####################################################
-    def movie(self, filename, **positionParams):
+    def movie(self, filename, colorSpace=None, gamma=None, **positionParams):
         '''
         Create a movie stimulus. 
 
         Args:
             filename (str): The file name of the movie file
+            colorSpace (str or pglColorSpace, optional): color space of the movie's values, used
+                with colorManagement "pgl" to convert it to the display: "automatic" (from the
+                movie's color tags, Rec.709 if untagged), "raw", "sRGB", "rec709" or a
+                pglColorSpace. Defaults to the imageColorProfile setting.
+            gamma (str or float, optional): "automatic" or a power to decode the values with;
+                defaults to the imageGamma setting
             Can also take positionParams such as (x,y,displayWidth,displayHeight,xAlign,yAlign - see pglMovie.setDisplayPosition)
         '''
         # Validate inputs
@@ -334,7 +340,7 @@ class pglStimuli:
             return None
 
         # Create the movie stimulus
-        movieStimulus = pglStimulusMovie(self, filename=filename, **positionParams)
+        movieStimulus = pglStimulusMovie(self, filename=filename, colorSpace=colorSpace, gamma=gamma, **positionParams)
         return movieStimulus
 
     ####################################################
@@ -1559,13 +1565,16 @@ class pglStimulusMovie(_pglStimulus):
     # whether dimensions have been read from movie
     hasDimensions = False
     
-    def __init__(self, pgl, filename="", **positionParams):
+    def __init__(self, pgl, filename="", colorSpace=None, gamma=None, **positionParams):
         '''
         Initialize the movie stimulus with a movie instance.
 
         Args:
             pgl: reference to pgl
             filename: name of movie file
+            colorSpace: color space of the movie's values (see pgl.movie), applied once the
+                movie's information has loaded (in setDisplayPosition)
+            gamma: "automatic" or a power to decode the values with (see pgl.movie)
             positionParams - you can set any parameter that setDisplayPosition takes
                 (x, y, displayWidth, displayHeight, xAlign, yAlign).
                 Be aware that this will block until dimensions are read from
@@ -1579,6 +1588,13 @@ class pglStimulusMovie(_pglStimulus):
         self.pgl = pgl
         self.filename = filename
         self.movieNum = None
+
+        # color space requested, and the one applied (pglColorSpace, None for raw)
+        self.requestedColorSpace = colorSpace
+        self.requestedGamma = gamma
+        self.colorSpace = None
+        self.colorTags = None
+        self.colorSpaceApplied = False
 
         # Make sure that a screen is open.
         if self.pgl.isOpen() is False:
@@ -1739,6 +1755,9 @@ class pglStimulusMovie(_pglStimulus):
                 print(f"(pglStimulusMovie:setDisplayPosition) ❌ Failed to read dimensions after {dimensionsReadMaxAttempts} attempts")
                 return False
             print(f"(pglStimulusMovie:setDisplayPosition) Time taken to read dimensions: {1000*(self.pgl.getSecs() - startTime):.3f} ms")
+
+        # the movie's information has loaded, so its color space can be set
+        if not self.colorSpaceApplied: self.setColorSpace(self.requestedColorSpace, self.requestedGamma)
            
         # handle default
         defaultPositionParams = {
@@ -2191,7 +2210,83 @@ class pglStimulusMovie(_pglStimulus):
         self.commandResults = self.pgl.s.readCommandResults(ackTime)
         if self.pgl.verbose>1: print(self.pgl.commandResults)
 
-        
+    # ================================================================
+    def getColorTags(self):
+        '''
+        Color tags of the movie's video track, once its information has loaded: a dict with
+        colorPrimaries (e.g. "ITU_R_709_2", "P3_D65"), transferFunction (e.g. "ITU_R_709_2",
+        "SMPTE_ST_2084_PQ", "UseGamma"), yCbCrMatrix and gammaLevel (empty or 0 if untagged).
+        None if the information has not loaded or mglMetal can't report it.
+        '''
+        if self.movieNum is None or self.pgl.s.getCommandValue("mglMovieGetColorInfo") is None: return None
+        self.pgl.s.writeCommand("mglMovieGetColorInfo")
+        ackTime = self.pgl.s.readAck()
+        self.pgl.s.write(np.uint32(self.movieNum))
+        status = self.pgl.s.read(np.float64)
+        tags = None
+        if status is not None and status > 0:
+            tags = {"colorPrimaries": self.pgl.s.readString(), "transferFunction": self.pgl.s.readString(), "yCbCrMatrix": self.pgl.s.readString(), "gammaLevel": float(self.pgl.s.read(np.float64))}
+        self.commandResults = self.pgl.s.readCommandResults(ackTime)
+        return tags
+
+    # ================================================================
+    def resolveColorSpace(self, colorSpace=None, gamma=None, tags=None):
+        '''
+        The color space (pglColorSpace) of the movie's frame values, or None for raw.
+        mglMetal receives frames from AVFoundation already converted to Rec.709
+        primaries, so "automatic" uses Rec.709 primaries with the tone curve the movie
+        is tagged with: BT.1886 (2.4) for Rec.709 or untagged movies, the sRGB curve,
+        a tagged gamma, or linear. HDR movies (PQ, HLG) are not supported.
+
+        Args:
+            colorSpace: "automatic", "raw", a preset or a pglColorSpace; defaults to the
+                imageColorProfile setting
+            gamma: "automatic" or a power; defaults to the imageGamma setting
+            tags (dict, optional): color tags from getColorTags
+        '''
+        from .pglCalibration import pglColorSpace
+        if colorSpace is None: colorSpace = self.pgl.imageColorProfile
+        if isinstance(colorSpace, str) and colorSpace == "automatic":
+            transfer = (tags or {}).get("transferFunction", "")
+            resolved = pglColorSpace("rec709")
+            if transfer in ("IEC_sRGB", "sRGB"):
+                resolved = pglColorSpace("rec709", curve=pglColorSpace.srgbCurve, description="Rec.709 primaries, sRGB curve")
+            elif transfer == "UseGamma" and (tags or {}).get("gammaLevel", 0) > 0:
+                resolved = pglColorSpace("rec709", curve=pglColorSpace.gammaCurve(tags["gammaLevel"]), description=f"Rec.709 primaries, gamma {tags['gammaLevel']:g}")
+            elif transfer == "Linear":
+                resolved = pglColorSpace("rec709", curve=pglColorSpace.gammaCurve(1.0), description="Rec.709 primaries, linear")
+            elif transfer in ("SMPTE_ST_2084_PQ", "ITU_R_2100_HLG"):
+                pglMessages.warning(f"Movie {self.filename} is HDR ({transfer}), which pgl can't convert accurately; showing it as Rec.709.", level=1)
+            elif transfer not in ("", "ITU_R_709_2", "ITU_R_2020", "SMPTE_240M_1995"):
+                pglMessages.warning(f"Movie {self.filename} has an unknown transfer function {transfer}; showing it as Rec.709.", level=1)
+        else:
+            resolved = pglColorSpace.resolve(colorSpace)
+        if resolved is None: return None
+        return resolved.withGamma(self.pgl.imageGamma if gamma is None else gamma)
+
+    # ================================================================
+    def setColorSpace(self, colorSpace=None, gamma=None):
+        '''
+        Set the color space of the movie's values, so that with colorManagement "pgl"
+        mglMetal converts the movie to the display (see resolveColorSpace). Called by
+        setDisplayPosition once the movie's information has loaded.
+
+        Args:
+            colorSpace: "automatic", "raw", a preset or a pglColorSpace; defaults to the
+                imageColorProfile setting
+            gamma: "automatic" or a power; defaults to the imageGamma setting
+
+        Returns:
+            bool: True if it was set
+        '''
+        if self.movieNum is None: return False
+        self.colorTags = self.getColorTags()
+        self.colorSpace = self.resolveColorSpace(colorSpace, gamma, self.colorTags)
+        self.colorSpaceApplied = True
+        # with macOS color management, macOS converts every frame (as sRGB) instead
+        if self.pgl.colorManagement != "pgl": return True
+        return self.pgl.setSourceColorSpace("movie", self.movieNum, self.colorSpace)
+
     def print(self):
         '''
         Print information about the stimulus.
