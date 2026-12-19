@@ -337,7 +337,7 @@ class pglRecordingFile:
             "mglMovieGetColorInfo",
         }
         # color management: none of these create or delete resources
-        colorNames = {"mglSetColorManagement", "mglSetDisplayColorConversion", "mglSetSourceColorSpace"}
+        colorNames = {"mglSetColorManagement", "mglSetDisplayColorConversion", "mglSetSourceColorSpace", "mglSetDisplayColorTable"}
         reviewed = basicNames | movieNames | colorNames | {
             "mglSetTextRenderingParameters", "mglCreateTextTexture",
             "mglCreateTexture", "mglBltTexture", "mglDeleteTexture",
@@ -441,6 +441,10 @@ class pglRecordingFile:
                     # enabled, 3x3 matrix, table length, then the table (if any)
                     if len(payload) not in (3, 4): raise ValueError("Incomplete color conversion.")
                     sizes(payload, [4, 36, 4] + ([uint(payload[2]) * 3 * 4] if uint(payload[2]) else []))
+                elif name == "mglSetDisplayColorTable":
+                    # table size n, then (if n > 0) its low and high linear r,g,b and n^3 r,g,b values
+                    if len(payload) not in (1, 3): raise ValueError("Incomplete color table.")
+                    sizes(payload, [4] + ([24, uint(payload[0]) ** 3 * 3 * 4] if uint(payload[0]) else []))
                 elif name == "mglSetSourceColorSpace":
                     # target (0 texture, 1 movie), number, enabled, 3x3 matrix, 7 curve parameters
                     sizes(payload, [4, 4, 4, 36, 28])

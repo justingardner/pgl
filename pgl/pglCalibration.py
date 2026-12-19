@@ -1996,6 +1996,8 @@ class pglDisplayCalibration():
         data.radiance = np.array([np.full(len(data.wavelength), np.nan) if r is None else r for r in radiance])
         data.luminance = np.array(luminance)
         data.chromaticity = np.array(chromaticity)
+        # with the channel ramps, each primary's color at each level (see colorModel)
+        if data.hasChannelCurves(): data.colorModel = "levels"
         return data
 
     # ================================================================
@@ -5309,7 +5311,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
     channelChromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y of each channel ramp measurement (3 x len(channelValues) x 2), NaN where it could not be measured")
     nChannelSteps = Int(0, help="Number of display values in each channel ramp (0: no channel ramps were measured)")
     nChannelRepeats = Int(0, help="Number of measurements at each display value of the channel ramps")
-    colorModel = Enum(["primaries", "fit"], default_value="primaries", help="How linear RGB is converted to XYZ. primaries: the XYZ of the red, green and blue primaries measured alone. fit: a least squares fit to all measured test colors (primaries, secondaries and white) with white exact, which accounts for light the channels add when on together (crosstalk) and is better near gray")
+    colorModel = Enum(["primaries", "fit", "levels"], default_value="primaries", help="How linear RGB is converted to XYZ. primaries: the XYZ of the red, green and blue primaries measured alone. fit: a least squares fit to all measured test colors (primaries, secondaries and white) with white exact, which accounts for light the channels add when on together (crosstalk). levels: each channel's XYZ at its own level, from the channel ramps, for displays whose primaries change color with level (needs the channel ramps; otherwise primaries is used)")
 
     # ================================================================
     def getDisplayName(self):
@@ -5405,12 +5407,64 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         iBlack = self.getColorIndex([0, 0, 0])
         black = xyz[iBlack] if iBlack is not None and np.all(np.isfinite(xyz[iBlack])) else np.zeros(3)
         M = np.column_stack([xyz[i] - black for i in iRGB])
+        levels = None
         if self.colorModel == "fit":
             fitted = self._fitRGB2XYZMatrix(xyz, black)
             if fitted is not None: M = fitted
+        elif self.colorModel == "levels":
+            levels = self._getChannelLevels(black)
+            # at full level, the primaries are the tops of the ramps
+            if levels is not None: M = self._levelMatrix(levels, np.ones((1, 3)))[0]
         # white from the matrix, so that white is exactly rgb [1, 1, 1] in Lab
-        self._conversion = {"M": M, "inverse": np.linalg.inv(M), "black": black, "white": M.sum(axis=1) + black}
+        self._conversion = {"M": M, "inverse": np.linalg.inv(M), "black": black, "white": M.sum(axis=1) + black, "levels": levels}
         return self._conversion
+
+    # ================================================================
+    def _getChannelLevels(self, black):
+        '''
+        For colorModel "levels": each channel's luminance at full level (minus black) and its
+        chromaticity as a function of its linear level (0-1, the fraction of its full light),
+        from the channel ramps. None (with a warning) if the ramps were not measured.
+        '''
+        if not self.hasChannelCurves():
+            pglMessages.warning("colorModel levels needs the channel ramps, which this calibration did not measure; using the primaries. Rerun calibrateSpectrum with nChannelSteps > 0.", level=1)
+            return None
+        values = np.asarray(self.channelValues, dtype=float)
+        levels = []
+        for channel in range(3):
+            curve = pglDisplayCalibrations._buildNativeCurve(self.getChannelCalibration(channel))
+            if curve is None: return None
+            luminance, chromaticity = np.asarray(self.channelLuminance[channel], dtype=float), np.asarray(self.channelChromaticity[channel], dtype=float)
+            # median of each display value that was measured, from dim to bright
+            points = []
+            for value in np.unique(values):
+                use = np.isclose(values, value) & np.isfinite(luminance) & np.all(np.isfinite(chromaticity), axis=1)
+                if np.any(use): points.append([value, np.median(luminance[use]), *np.median(chromaticity[use], axis=0)])
+            if len(points) < 2: return None
+            points = np.array(points)
+            # linear level of each point: the fraction of the channel's full light
+            linear = np.clip(curve["forward"](points[:, 0]), 0, 1)
+            order = np.argsort(linear)
+            linear, xy = linear[order], points[order, 2:4]
+            keep = np.concatenate(([True], np.diff(linear) > 1e-9))
+            levels.append({"linear": linear[keep], "x": xy[keep, 0], "y": xy[keep, 1], "fullY": float(points[-1, 1] - black[1])})
+        return levels
+
+    # ================================================================
+    @staticmethod
+    def _levelMatrix(levels, rgb):
+        '''
+        For colorModel "levels": the RGB to XYZ matrix of each color (n x 3 x 3), whose column
+        for each channel is that channel's XYZ at full light with the chromaticity it has at the
+        color's level of that channel (levels outside 0-1 use the chromaticity at 0 or 1)
+        '''
+        rgb = np.atleast_2d(rgb)
+        M = np.zeros((len(rgb), 3, 3))
+        for channel, level in enumerate(levels):
+            x = np.interp(rgb[:, channel], level["linear"], level["x"])
+            y = np.interp(rgb[:, channel], level["linear"], level["y"])
+            M[:, :, channel] = level["fullY"] * np.column_stack([x / y, np.ones_like(x), (1 - x - y) / y])
+        return M
 
     # ================================================================
     def _fitRGB2XYZMatrix(self, xyz, black):
@@ -5433,7 +5487,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         return M
 
     # ================================================================
-    @observe("colorModel", "testColors", "luminance", "chromaticity")
+    @observe("colorModel", "testColors", "luminance", "chromaticity", "channelValues", "channelLuminance", "channelChromaticity")
     def _clearConversion(self, change):
         '''
         Recompute the conversion when the color model or the measurements change
@@ -5571,7 +5625,9 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         Matrix that converts linear RGB (0-1, proportional to light output) to CIE XYZ:
         XYZ = M @ rgb + black. The columns of M are the XYZ of the red, green and blue
         primaries at full intensity, minus black. If black could not be measured (too
-        dim for the device), it is taken as 0.
+        dim for the device), it is taken as 0. With colorModel "levels", this is the
+        matrix at full level; rgb2XYZ and XYZ2rgb also account for the primaries'
+        color changing with level.
 
         Returns:
             tuple: (M (3 x 3), black XYZ (3,)), or None if a primary was not measured
@@ -5601,7 +5657,12 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         '''
         conversion = self._getConversion()
         if conversion is None: return None
-        return np.asarray(rgb, dtype=float) @ conversion["M"].T + conversion["black"]
+        rgb = np.asarray(rgb, dtype=float)
+        if conversion["levels"] is None: return rgb @ conversion["M"].T + conversion["black"]
+        # each channel's XYZ at its own level
+        flat = rgb.reshape(-1, 3)
+        XYZ = np.einsum("nij,nj->ni", self._levelMatrix(conversion["levels"], flat), flat) + conversion["black"]
+        return XYZ.reshape(rgb.shape)
 
     # ================================================================
     def XYZ2rgb(self, XYZ):
@@ -5617,7 +5678,18 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         '''
         conversion = self._getConversion()
         if conversion is None: return None
-        return (np.asarray(XYZ, dtype=float) - conversion["black"]) @ conversion["inverse"].T
+        XYZ = np.asarray(XYZ, dtype=float)
+        rgb = (XYZ - conversion["black"]) @ conversion["inverse"].T
+        if conversion["levels"] is None: return rgb
+        # each channel's color depends on its level, so solve for the levels: start from the full
+        # level primaries and refine with the matrix at the current levels until they stop changing
+        target, rgb = (XYZ - conversion["black"]).reshape(-1, 3), rgb.reshape(-1, 3)
+        for iteration in range(50):
+            updated = np.linalg.solve(self._levelMatrix(conversion["levels"], rgb), target[:, :, None])[:, :, 0]
+            change = np.nanmax(np.abs(updated - rgb)) if updated.size else 0
+            rgb = updated
+            if change < 1e-10: break
+        return rgb.reshape(XYZ.shape)
 
     # ================================================================
     def XYZ2lab(self, XYZ, whiteXYZ=None):
@@ -5719,6 +5791,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         pglMessages.print(f"Spectral calibration for settings: {self.settingsName} ({self.deviceDescription})")
         pglMessages.print(f"Creation Date and Time: {self.creationDateTime}")
         pglMessages.print(f"Color management: {self.getColorManagement()}")
+        pglMessages.print(f"Color model: {self.colorModel}")
         if self.testColors is None: return
         for i, color in enumerate(self.testColors):
             if not np.isfinite(self.luminance[i]):
@@ -7017,7 +7090,7 @@ class pglDisplayCalibrations:
     # Conversion of images and movies on the GPU
     ##########################################################################
     # ================================================================
-    def getSourceConversion(self, whiteLuminance=None, displayProfile=None, lutLength=1024):
+    def getSourceConversion(self, whiteLuminance=None, displayProfile=None, lutLength=1024, tableSize=65):
         '''
         The display side of the conversion that mglMetal applies on the GPU to
         images and movies whose values are in a source color space (pglColorSpace,
@@ -7037,12 +7110,21 @@ class pglDisplayCalibrations:
             displayProfile (pglColorSpace, optional): the display's profile, used
                 when there is no spectral calibration
             lutLength (int): entries in the encode lookup table
+            tableSize (int): size n of the n x n x n color table made when the spectral
+                calibration's colorModel is "levels" (see below)
 
         Returns:
-            dict or None: "fromXYZ" (3x3 matrix from XYZ to linear display rgb),
-            "lut" (lutLength x 3 values to draw for linear rgb 0..1 of each primary,
-            through the native response and the gamma table in use), "whiteLuminance",
-            "maxWhiteLuminance", "black" (XYZ), "displayToXYZ" (3x3) and "source" (str)
+            dict or None: "fromXYZ" (3x3 matrix from XYZ to linear display rgb, with
+            the primaries at full level), "lut" (lutLength x 3 values to draw for linear
+            rgb 0..1 of each primary, through the native response and the gamma table in
+            use), "table" (with colorModel "levels": tableSize^3 x 3 values to draw for
+            linear display rgb on a grid, red fastest, which mglMetal uses instead of lut,
+            accounting for primaries whose color changes with level; otherwise None),
+            "tableRange" (2 x 3: lowest and highest linear r, g, b of the table, which
+            extends past 0..1 to cover every color the display can show; grid point i of
+            a channel is at (cbrt(low) + i/(n-1) * (cbrt(high) - cbrt(low)))^3 with
+            signed cube roots), "whiteLuminance", "maxWhiteLuminance", "black" (XYZ),
+            "displayToXYZ" (3x3) and "source" (str)
         '''
         # matrix from linear display rgb to XYZ, and black
         if self.spectrum is not None:
@@ -7085,7 +7167,29 @@ class pglDisplayCalibrations:
         else:
             # no luminance calibration: assume the display is linear (warned in __init__)
             lut = grid
-        return {"fromXYZ": fromXYZ, "lut": lut, "whiteLuminance": float(whiteLuminance), "maxWhiteLuminance": float(maxWhiteLuminance), "black": np.asarray(black, dtype=float), "displayToXYZ": displayToXYZ, "source": source}
+
+        # color table, for primaries whose color changes with level: what the full level
+        # primaries call for at each grid point, solved with each primary's color at its level
+        table, tableRange = None, np.array([[0.0, 0, 0], [1, 1, 1]])
+        if self.spectrum is not None and self.spectrum.colorModel == "levels" and self._usesChannelCurves() and tableSize > 1:
+            # range of full level linear rgb that covers the colors the display can show:
+            # the image of the surface of the cube of levels (the primaries' colors differ
+            # with level, so it reaches a little outside 0..1)
+            edge = np.linspace(0, 1, 33)
+            a, b = [x.ravel() for x in np.meshgrid(edge, edge)]
+            surface = np.vstack([np.insert(np.column_stack([a, b]), face, value, axis=1) for face in range(3) for value in (0, 1)])
+            shown = self.spectrum.rgb2XYZ(surface)
+            if shown is not None:
+                nominal = np.linalg.solve(displayToXYZ, (shown - black).T).T
+                tableRange = np.array([np.minimum(nominal.min(axis=0), 0), np.maximum(nominal.max(axis=0), 1)])
+            # grid evenly spaced in the signed cube root of each channel
+            root = np.cbrt(tableRange)
+            grid = [np.linspace(root[0, c], root[1, c], int(tableSize)) ** 3 for c in range(3)]
+            blue, green, red = np.meshgrid(grid[2], grid[1], grid[0], indexing="ij")
+            nominal = np.column_stack([red.ravel(), green.ravel(), blue.ravel()])
+            linear = self.spectrum.XYZ2rgb(nominal @ displayToXYZ.T + black)
+            table = self.linear2rgb(np.clip(linear, 0, 1)) if linear is not None else None
+        return {"fromXYZ": fromXYZ, "lut": lut, "table": table, "tableRange": tableRange, "whiteLuminance": float(whiteLuminance), "maxWhiteLuminance": float(maxWhiteLuminance), "black": np.asarray(black, dtype=float), "displayToXYZ": displayToXYZ, "source": source}
 
     # ================================================================
     def print(self):

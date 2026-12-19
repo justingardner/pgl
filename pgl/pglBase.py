@@ -610,6 +610,29 @@ class pglBase:
         if self.commandResults is None or not np.all(self.commandResults.get("success", 0)):
             pglMessages.warning("mglMetal could not set the color conversion of images and movies.")
             return False
+
+        # the color table (for primaries whose color changes with level), or none
+        table = conversion.get("table") if enabled else None
+        if self.s.getCommandValue("mglSetDisplayColorTable") is None:
+            if table is not None: pglMessages.warning(f"This version of mglMetal can't use a color table, so images and movies are converted without accounting for the primaries changing color with level. Update {self.metalAppName} (and metal/mglCommandTypes.h).", level=1)
+        else:
+            table = None if table is None else np.ascontiguousarray(table, dtype=np.float32)
+            size = 0 if table is None else int(round(len(table) ** (1 / 3)))
+            # linear r,g,b range the table covers (low row, then high row)
+            tableRange = np.asarray(conversion.get("tableRange", [[0, 0, 0], [1, 1, 1]]), dtype=np.float32) if size else None
+            try:
+                self.pauseInterrupts()
+                self.s.writeCommand("mglSetDisplayColorTable")
+                self.s.write(np.uint32(size))
+                if size:
+                    self.s.write(np.ascontiguousarray(tableRange).flatten())
+                    self.s.write(table.flatten())
+                self.commandResults = self.s.readCommandResults()
+            finally:
+                self.restoreInterrupts()
+            if self.commandResults is None or not np.all(self.commandResults.get("success", 0)):
+                pglMessages.warning("mglMetal could not set the color table for images and movies.")
+                return False
         self.sourceColorConversion = conversion
         return True
 
