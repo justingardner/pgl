@@ -2209,6 +2209,8 @@ class pglDisplayCalibration():
         '''
         Measure the color on the screen: wait colorSettleTime for the display to settle, then
         measure luminance and CIE x, y nRepeats times (trying each up to nMeasurementTries times).
+        If the first measurement fails every try (usually a color too dim for the device), the
+        other repeats are skipped, since they would fail too.
 
         Returns:
             np.ndarray (nRepeats x 3) of x, y, luminance, NaN for a measurement that failed every
@@ -2226,6 +2228,10 @@ class pglDisplayCalibration():
                 pglMessages.warning(f"{device.description} does not measure CIE x,y, which color validation needs. Use a device such as the PR650.")
                 return None
             if luminance is not None: xyY[iRepeat] = [x, y, luminance]
+            elif iRepeat == 0:
+                # not measurable: the other repeats would fail too
+                if len(xyY) > 1: pglMessages.print(f"Could not measure this color in {self.nMeasurementTries} tries (too dim for the {device.description}?); skipping its other {len(xyY) - 1} repeats.")
+                break
         return xyY
 
     # ================================================================
