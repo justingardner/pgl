@@ -121,6 +121,8 @@ _EXPORTS = {
  'pglGLMsingle': ('.pglExternalTools', 'pglGLMsingle'),
  'pglLabJackSettings': ('.pglSettings', 'pglLabJackSettings'),
  'pglLabJackSettingsList': ('.pglSettings', 'pglLabJackSettingsList'),
+ 'pglLauncher': ('.pglSettings', 'pglLauncher'),
+ 'pglTaskParameters': ('.pglSettings', 'pglTaskParameters'),
  'pglCalibrationDeviceSettings': ('.pglSettings', 'pglCalibrationDeviceSettings'),
  'pglCalibrationDeviceSettingsList': ('.pglSettings', 'pglCalibrationDeviceSettingsList'),
 }

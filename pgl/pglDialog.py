@@ -532,10 +532,12 @@ class _pglTraitsDialog(QDialog):
         scroll.setFrameShape(QScrollArea.NoFrame)
         scroll.setWidget(formWidget)
 
-        # Standard OK/Cancel buttons (right side)
-        buttonBox = QDialogButtonBox(
-            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
-        )
+        # Standard OK/Cancel buttons (right side), or just Close for settings with
+        # dialogButtons = "close" (e.g. a launcher of action buttons, see _addActionButton)
+        if getattr(self.settings, "dialogButtons", None) == "close":
+            buttonBox = QDialogButtonBox(QDialogButtonBox.Close)
+        else:
+            buttonBox = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttonBox.accepted.connect(self._onOk)
         buttonBox.rejected.connect(self._onCancel)
 
@@ -648,6 +650,10 @@ class _pglTraitsDialog(QDialog):
                 traitName, trait, current, helpText,
                 settingsObject, layout, settingsKey,
             )
+
+        # a full width action button (isButton=True)
+        elif trait.metadata.get("isButton", False):
+            self._addActionButton(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
 
         # a tuple
         elif isinstance(trait, Tuple):
@@ -1968,6 +1974,35 @@ class _pglTraitsDialog(QDialog):
         self._register(traitName, trait, check, lambda v: check.setChecked(bool(v)), layout, settingsKey)
 
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
+    # ----- Action button -----
+    #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
+    def _addActionButton(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
+        """
+        Add a full width button labelled with the trait's traitDisplayName (or name),
+        for a Bool trait with isButton=True (buttonStyle="run" for a double height
+        green one). Clicking sets the trait True and closes
+        the dialog as if OK were pressed, so the caller (in its own process) can see
+        which button was pressed and act on it, e.g. open another dialog and then
+        reopen this one (see pglLauncher).
+        """
+        button = QPushButton(trait.metadata.get("traitDisplayName", traitName))
+        # buttonStyle "run": a double height green button for starting things
+        isRun = trait.metadata.get("buttonStyle") == "run"
+        button.setObjectName("runButton" if isRun else "actionButton")
+        button.setToolTip(helpText)
+        button.setCheckable(False)
+        button.setAutoDefault(False)
+        button.setDefault(False)
+
+        def onClick():
+            self._commit(settingsObject, traitName, True)
+            self._onOk()
+
+        button.clicked.connect(onClick)
+        self._register(traitName, trait, button, lambda value: None, layout, settingsKey, fullWidth=True)
+        button.setMinimumHeight(80 if isRun else 40)
+
+    #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- Text / Path -----
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     def _addText(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
@@ -2530,7 +2565,8 @@ class _pglTraitsDialog(QDialog):
     #########################################
     # Helpers
     #########################################
-    def _register(self, traitName, trait, widget, setter, layout=None, settingsKey=None):
+    def _register(self, traitName, trait, widget, setter, layout=None, settingsKey=None, fullWidth=False):
+        # fullWidth: no label; the widget spans the label and field columns
         if layout is None:
             layout = self.formLayout
 
@@ -2538,12 +2574,13 @@ class _pglTraitsDialog(QDialog):
         if trait is not None and "traitDisplayName" in trait.metadata:
             traitLabel = trait.metadata["traitDisplayName"]
 
-        label = QLabel(traitLabel)
-        label.setObjectName("traitLabel")
-        label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-
-        if trait is not None:
-            label.setToolTip(self._helpText(traitName, trait))
+        label = None
+        if not fullWidth:
+            label = QLabel(traitLabel)
+            label.setObjectName("traitLabel")
+            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if trait is not None:
+                label.setToolTip(self._helpText(traitName, trait))
 
         widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         widget.setMinimumHeight(30)
@@ -2563,7 +2600,8 @@ class _pglTraitsDialog(QDialog):
             "settingsKey": settingsKey,
         }
 
-        layout.addRow(label, widget)
+        if fullWidth: layout.addRow(widget)
+        else: layout.addRow(label, widget)
 
         # Keep hidden controls registered for later visibility changes.
         if trait is not None and not trait.metadata.get("visible", True):
@@ -2806,6 +2844,17 @@ class _pglTraitsDialog(QDialog):
             border: 1px solid #4a8cff;
             color: #ffffff;
         }
+
+        /* Full width action buttons (isButton=True traits) */
+        QPushButton#actionButton { font-size: 15px; padding: 9px 20px; }
+        QPushButton#runButton {
+            background-color: #2e9d4f;
+            border: 1px solid #2e9d4f;
+            color: #ffffff;
+            font-size: 20px;
+            font-weight: bold;
+        }
+        QPushButton#runButton:hover { background-color: #37b45c; }
 
         /* Spin box adjustment buttons */
         QPushButton#halfSizeButton {

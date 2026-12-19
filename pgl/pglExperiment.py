@@ -5696,6 +5696,83 @@ class pglTask(pglTaskBase):
         self._pendingTrialStart = None
         self._pendingPresentationEvents = []
 
+    # ================================================================
+    @classmethod
+    def getSubclasses(cls):
+        """
+        All task classes: subclasses of pglTask (at any depth) in pgl, and any
+        defined in this session, e.g. in a notebook. pgl modules that export a
+        name ending in "Task" are imported first so their tasks are found.
+
+        Returns:
+            dict: task class name -> class, sorted by name
+        """
+        import importlib
+        import pgl as pglPackage
+
+        # import the pgl modules that define tasks (pgl loads modules lazily)
+        modules = {module for name, (module, attribute) in getattr(pglPackage, "_EXPORTS", {}).items() if name.endswith("Task")}
+        for module in sorted(modules):
+            try:
+                importlib.import_module(module, package="pgl")
+            except Exception as error:
+                pglMessages.warning(f"Could not import {module} to look for tasks ({type(error).__name__}: {error}). Its tasks will not be listed.", level=1)
+
+        # walk the subclass tree
+        tasks, pending = {}, list(cls.__subclasses__())
+        while pending:
+            subclass = pending.pop()
+            tasks.setdefault(subclass.__name__, subclass)
+            pending.extend(subclass.__subclasses__())
+        return dict(sorted(tasks.items()))
+
+    # ================================================================
+    @classmethod
+    def getInitParameters(cls):
+        """
+        The arguments of the task's __init__ (other than pgl), so a task can be set
+        up from a dialog (pglTaskParameters, pgl.run()). The type comes from the
+        argument's annotation, else its default: bool, int, float or str, or else
+        "value", any Python literal entered as text (e.g. None, 3, [1, 2]). Arguments
+        whose default is not a Python literal are left out, so the task uses its
+        default. Help comes from the "name (type): description" lines of the
+        __init__ or class docstring.
+
+        Returns:
+            list of dict: "name", "type", "default" (for "value", its text), "required"
+            (no default) and "help"
+        """
+        import ast, inspect, re
+
+        # descriptions from the docstrings
+        docs = "\n".join(filter(None, (inspect.getdoc(cls.__init__) if cls.__init__ is not pglTask.__init__ else None, inspect.getdoc(cls))))
+        def helpFor(name):
+            match = re.search(rf"^\s*{re.escape(name)}\s*(\([^)]*\))?\s*:\s*(.+)$", docs, re.M)
+            return match.group(2).strip() if match else ""
+
+        kinds = {bool: "bool", int: "int", float: "float", str: "str", "bool": "bool", "int": "int", "float": "float", "str": "str"}
+        parameters = []
+        for name, parameter in inspect.signature(cls.__init__).parameters.items():
+            if name in ("self", "pgl") or parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD): continue
+            required = parameter.default is parameter.empty
+            default = None if required else parameter.default
+            annotated = kinds.get(parameter.annotation) if not isinstance(parameter.annotation, str) or parameter.annotation in kinds else None
+            # a typed control when the type is known and there is a value for it (a required str starts empty)
+            if required: kind = "str" if annotated == "str" else "value"
+            elif default is None: kind = "value"
+            else: kind = annotated or kinds.get(type(default), "value")
+            if kind == "value":
+                text = "" if default is None and required else repr(default)
+                try:
+                    if text: ast.literal_eval(text)
+                except (ValueError, SyntaxError):
+                    continue
+                default = text
+            elif kind == "str" and required: default = ""
+            parameters.append({"name": name, "type": kind, "default": default, "required": required, "help": helpFor(name)})
+        return parameters
+
+    # ================================================================
     def start(self, startTime):
         """Public task-start entry point; subclasses override startTask()."""
         return self._startTask(startTime)

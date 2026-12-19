@@ -13,7 +13,7 @@ from pathlib import Path
 from IPython.display import display, HTML, clear_output
 from fileinput import filename
 from ipywidgets.widgets import widget
-from traitlets import HasTraits, Float, Int, List, Tuple, TraitError, Unicode, Dict, default, link, Bool, TraitType, Instance, Enum
+from traitlets import HasTraits, Float, Int, List, Tuple, TraitError, Unicode, Dict, default, link, Bool, TraitType, Instance, Enum, observe
 from datetime import datetime   
 import numpy as np
 from .pglSerialize import pglSerialize
@@ -76,6 +76,112 @@ class pglSettingsManager:
         # and save
         cls._saveModifiedSettings(modified, original)
 
+    # ========================================================================
+    @classmethod
+    def run(cls, taskName=None, **taskParameters):
+        """
+        Open a dialog of buttons for the other pgl dialogs (settings, display
+        settings, eye tracker and LabJack settings), a task to run with its
+        parameters, and Run. Each dialog runs here, in this process, and this one
+        reopens after it closes, until Close is pressed.
+
+        Args:
+            taskName (str or class, optional): the task to start with, by class name
+                (e.g. "pglNSDMiniTask") or the class itself; it can still be changed
+                in the dialog. None starts with the first task.
+            **taskParameters: arguments for that task's __init__, which start its
+                Task parameters (e.g. experimentFilePath="~/nsdmini"). They must be
+                arguments of the task and of the right type.
+
+        Example:
+            pgl.run("pglNSDMiniTask", experimentFilePath="/Users/justin/proj/nsdmini", tr=1.51)
+        """
+        from .pglExperiment import pglTask
+        tasks = pglTask.getSubclasses()
+        # each task's parameters as last edited, by task name
+        edited = {}
+
+        # the task to start with, and its parameters
+        if taskName is not None:
+            if isinstance(taskName, type):
+                if not issubclass(taskName, pglTask):
+                    pglMessages.warning(f"{taskName.__name__} is not a pglTask, so it can't be run. Pass a subclass of pglTask or its name.")
+                    return
+                tasks.setdefault(taskName.__name__, taskName)
+                taskName = taskName.__name__
+            elif not isinstance(taskName, str) or taskName not in tasks:
+                # accept a name that differs only in case
+                matches = [name for name in tasks if isinstance(taskName, str) and name.lower() == taskName.lower()]
+                if len(matches) != 1:
+                    import difflib
+                    close = difflib.get_close_matches(str(taskName), list(tasks), n=3)
+                    hint = f" Did you mean {', '.join(close)}?" if close else ""
+                    pglMessages.warning(f"There is no task named {taskName}.{hint} Tasks: {', '.join(tasks)}. If it is defined in a notebook, run that cell first, or pass the class itself.")
+                    return
+                taskName = matches[0]
+            if taskParameters:
+                parameters = pglTaskParameters(tasks[taskName])
+                if not parameters.setValues(**taskParameters): return
+                edited[taskName] = parameters
+        elif taskParameters:
+            pglMessages.warning(f"Task parameters ({', '.join(taskParameters)}) need a task. Pass taskName, e.g. pgl.run(\"pglNSDMiniTask\", ...).")
+            return
+        taskNames = ([taskName] if taskName else []) + [name for name in tasks if name != taskName]
+
+        while True:
+            # a fresh launcher each time, so no button starts pressed, keeping the task chosen
+            launcher = pglLauncher()
+            launcher.task = taskNames
+            choice = pglDialogs.traitsDialog(launcher, width=420)
+            action = choice.getPressedButton() if isinstance(choice, pglLauncher) else None
+            if action is None: return
+            if choice.task: taskNames = list(choice.task)
+
+            # task parameters and run, for the task chosen
+            if action in ("taskParameters", "run"):
+                if not taskNames:
+                    pglMessages.warning("No tasks were found. Define a subclass of pglTask, then open pgl.run() again.")
+                    continue
+                taskClass = tasks[taskNames[0]]
+                parameters = edited.get(taskClass.__name__) or pglTaskParameters(taskClass)
+                if action == "taskParameters":
+                    result = pglDialogs.traitsDialog(parameters)
+                    if result is not None: edited[taskClass.__name__] = result
+                else:
+                    cls._runLauncherTask(taskClass, parameters)
+                continue
+            method = getattr(cls, action, None)
+            if not callable(method):
+                pglMessages.warning(f"pglLauncher button {action} has no matching pglSettingsManager method. Add a method named {action}.")
+                return
+            method()
+
+    # ========================================================================
+    @classmethod
+    def _runLauncherTask(cls, taskClass, parameters):
+        """
+        Run an experiment with one task, created with the arguments in parameters
+        (pglTaskParameters), and the default pgl settings (the Run button of
+        pgl.run())
+        """
+        kwargs = parameters.getKwargs()
+        if kwargs is None: return
+        from .pglExperiment import pglExperiment
+        from ._graphics import pgl
+
+        p = pgl()
+        try:
+            e = pglExperiment(p)
+            e.addTask(taskClass(p, **kwargs))
+            e.initScreen()
+            e.run()
+            # clean up windows in case the screen did not close properly
+            if e.state.runFinishedWithError: p.cleanUp()
+        except Exception as error:
+            pglMessages.warning(f"Could not run {taskClass.__name__}: {type(error).__name__}: {error}")
+            p.cleanUp()
+
+    # ========================================================================
     @classmethod
     def importSettings(cls):
         """
@@ -93,7 +199,8 @@ class pglSettingsManager:
         # and save
         cls._saveModifiedSettings(modified, original)
 
-    def eyeTrackerSettings(self, eyeTracker=None, settings=None, settingsName=None):
+    @classmethod
+    def eyeTrackerSettings(cls, eyeTracker=None, settings=None, settingsName=None):
         '''
         brings up dialog of settings for eye tracker
         
@@ -102,16 +209,17 @@ class pglSettingsManager:
             settings (pglSettings): If set, brings up eyetracker settings for the eyetracker in settings
             settingsName (string): Name of settings, if set, gets corresponding settings and brings up eyetracker settings based on that one
         '''
-        eyeTrackerSettings = self.getEyeTrackerSettings(eyeTracker=eyeTracker, settings=settings, settingsName=settingsName)
+        eyeTrackerSettings = cls.getEyeTrackerSettings(eyeTracker=eyeTracker, settings=settings, settingsName=settingsName)
         if eyeTrackerSettings is None: 
             pglMessages.message("No eye tracker for settings")
             return
         eyeTrackerSettings = pglDialogs.traitsDialog(eyeTrackerSettings)
         if eyeTrackerSettings is not None:
-            dataPath = self.getEyeTrackersDir()
+            dataPath = cls.getEyeTrackersDir()
             eyeTrackerSettings.save(filename=join(dataPath, 'eyelink.json'))
         
-    def getEyeTrackerSettings(self, eyeTracker=None, settings=None, settingsName=None):
+    @classmethod
+    def getEyeTrackerSettings(cls, eyeTracker=None, settings=None, settingsName=None):
         '''
         get settings for eye tracker
         
@@ -127,14 +235,14 @@ class pglSettingsManager:
 
         # get eye tracker 
         if eyeTracker is None:
-            settings = self.getSettings(settingsName=settingsName, settings=settings)
+            settings = cls.getSettings(settingsName=settingsName, settings=settings)
             if settings is not None:
                 eyeTracker = settings.eyetracker[0]
         
         if eyeTracker is None:
             pglMessages.message("No eye tracker to calibrte")
         elif eyeTracker.lower() == 'eyelink':            
-            dataPath = join(self.getEyeTrackersDir(), 'eyelink.json')
+            dataPath = join(cls.getEyeTrackersDir(), "eyelink.json")
             if exists(dataPath):
                 return pglEyelinkSettings.load(filename=dataPath)
             else:
@@ -3474,4 +3582,188 @@ class pglSettingsList(pglTraitSettings):
         if settingsList is not None:
             self.settingsList = settingsList
 
+
+################################################################
+# pglLauncher
+################################################################
+class pglLauncher(pglTraitSettings):
+    """
+    A dialog of full width buttons that open other pgl dialogs (pgl.run()).
+    Each button is a Bool trait with isButton=True whose name is the
+    pglSettingsManager method it runs. Clicking one closes the launcher; the
+    method then runs in the caller's process (so changes reach the pgl session)
+    and the launcher opens again, until it is closed. task is a dropdown of
+    task classes (pglTask.getSubclasses), filled in by pgl.run(); the Task
+    parameters and Run buttons are handled by pgl.run() itself.
+    """
+    dialogTitle = "pgl"
+    dialogButtons = "close"
+
+    settings = Bool(False, isButton=True, traitDisplayName="Settings", help="Edit pgl settings: the display, resolution, eye tracker and devices each experiment uses")
+    displaySettings = Bool(False, isButton=True, traitDisplayName="Display settings", help="Edit display settings: size, distance, calibrations and color management")
+    eyeTrackerSettings = Bool(False, isButton=True, traitDisplayName="Eye tracker settings", help="Edit settings for the eye tracker of the default pgl settings")
+    labJackSettings = Bool(False, isButton=True, traitDisplayName="LabJack settings", help="Edit the named LabJack presets")
+    task = List(Unicode(), default_value=[], traitDisplayName="Task", help="Task to run: every subclass of pglTask in pgl and in this session (the selected one is first)")
+    taskParameters = Bool(False, isButton=True, traitDisplayName="Task parameters", help="Set the arguments the task is created with (its __init__ parameters), starting from their defaults")
+    run = Bool(False, isButton=True, buttonStyle="run", traitDisplayName="Run", help="Run an experiment with the task and its parameters, using the default pgl settings")
+
+    # ================================================================
+    def getButtonNames(self):
+        """
+        Names of the button traits, in the order they are shown
+        """
+        # class definition order (traits() is alphabetical), subclass buttons after the base class's
+        names = [name for cls in reversed(type(self).__mro__) for name, trait in cls.__dict__.items() if isinstance(trait, TraitType) and trait.metadata.get("isButton", False)]
+        return list(dict.fromkeys(names))
+
+    # ================================================================
+    def getPressedButton(self):
+        """
+        Name of the button that closed the dialog, or None if none was pressed
+        """
+        return next((name for name in self.getButtonNames() if getattr(self, name)), None)
+
+
+################################################################
+# pglTaskParameters
+################################################################
+class pglTaskParameters(pglTraitSettings):
+    """
+    The arguments a task is created with (pglTask.getInitParameters) as traits, so
+    a dialog can show and edit them (Task parameters in pgl.run()). The traits
+    are added to each instance from fields, which is saved with it, so a saved or
+    copied pglTaskParameters gets them back.
+
+    Usage:
+        parameters = pglTaskParameters(pglBarTask)
+        parameters = pglDialogs.traitsDialog(parameters)
+        task = pglBarTask(pgl, **parameters.getKwargs())
+    """
+    taskName = Unicode("", visible=False, help="Name of the task class")
+    fields = List(Dict(), visible=False, help="The task's __init__ arguments, from pglTask.getInitParameters")
+
+    # ================================================================
+    def __init__(self, taskClass=None):
+        super().__init__()
+        if taskClass is not None:
+            self.taskName = taskClass.__name__
+            self.fields = taskClass.getInitParameters()
+
+    # ================================================================
+    @property
+    def dialogTitle(self):
+        """Window title of the dialog"""
+        return f"{self.taskName} parameters"
+
+    # ================================================================
+    @observe("fields")
+    def _addFieldTraits(self, change):
+        """
+        Add a trait for each field that does not have one yet
+        """
+        reserved = set(dir(pglTaskParameters))
+        traits = {}
+        for field in self.fields:
+            name, kind, default = field["name"], field["type"], field["default"]
+            if self.has_trait(name): continue
+            if name in reserved:
+                pglMessages.warning(f"{self.taskName} argument {name} has the same name as a pglTaskParameters attribute, so it can't be set here and the task uses its default.", level=1)
+                continue
+            label = name + (" (required)" if field["required"] else "")
+            help = field.get("help") or ""
+            if kind == "value": help = (help + " " if help else "") + "Any Python value, e.g. None, 3, 0.5, [1, 2] or 'text' (text without quotes is used as a string)."
+            metadata = {"traitDisplayName": label, "help": help}
+            if kind == "bool": traits[name] = Bool(bool(default), **metadata)
+            elif kind == "int": traits[name] = Int(int(default), **metadata)
+            elif kind == "float": traits[name] = Float(float(default), **metadata)
+            else: traits[name] = Unicode(str(default), **metadata)
+        if traits: self.add_traits(**traits)
+
+    # ================================================================
+    @classmethod
+    def fromJSONdict(cls, data, type="all", filename=None):
+        """
+        Restore from a saved dictionary: the field traits first, then their values
+        """
+        obj = cls()
+        if "taskName" in data: obj.taskName = data["taskName"]
+        if "fields" in data: obj.fields = data["fields"]
+        obj.updateTraitsFromDict(data, filename=filename)
+        return obj
+
+    # ================================================================
+    def setValues(self, **values):
+        """
+        Set arguments from Python values, checking that each is an argument of the
+        task and has the right type. Nothing is set, with a warning listing every
+        problem, if any value is wrong.
+
+        Returns:
+            bool: True if all were set
+        """
+        fields = {field["name"]: field for field in self.fields}
+        problems, converted = [], {}
+        for name, value in values.items():
+            field = fields.get(name)
+            if field is None:
+                problems.append(f"{name} is not an argument of {self.taskName} (its arguments: {', '.join(fields) or 'none'})")
+                continue
+            if not self.has_trait(name):
+                problems.append(f"{name} can't be set here (see the earlier warning), so {self.taskName} uses its default")
+                continue
+            # numpy scalars to Python values
+            if hasattr(value, "item") and getattr(value, "ndim", None) == 0: value = value.item()
+            kind = field["type"]
+            if kind == "value":
+                # kept as the text of a Python literal, which the dialog shows and edits
+                text = repr(value)
+                try:
+                    ast.literal_eval(text)
+                except (ValueError, SyntaxError):
+                    problems.append(f"{name}={text[:40]} is not a plain Python value (number, string, bool, None, or a list, tuple or dict of them); convert it, e.g. a numpy array with .tolist()")
+                    continue
+                converted[name] = text
+            else:
+                expected = {"bool": (bool,), "int": (int,), "float": (int, float), "str": (str,)}[kind]
+                if not isinstance(value, expected) or (kind in ("int", "float") and isinstance(value, bool)):
+                    problems.append(f"{name} should be {'a number' if kind == 'float' else 'an int' if kind == 'int' else 'True or False' if kind == 'bool' else 'a string'}, not {type(value).__name__} {value!r:.40}")
+                    continue
+                converted[name] = float(value) if kind == "float" else value
+        if problems:
+            pglMessages.warning(f"Could not set the parameters of {self.taskName}:\n  " + "\n  ".join(problems))
+            return False
+        for name, value in converted.items(): setattr(self, name, value)
+        return True
+
+    # ================================================================
+    def getKwargs(self):
+        """
+        Keyword arguments to create the task with: each field's value, with "value"
+        fields converted from their text. None (with a warning) if a required
+        argument was not set.
+
+        Returns:
+            dict or None
+        """
+        kwargs, missing = {}, []
+        for field in self.fields:
+            name = field["name"]
+            if not self.has_trait(name): continue
+            value = getattr(self, name)
+            if field["type"] in ("value", "str") and not str(value).strip():
+                if field["required"]:
+                    missing.append(name)
+                    continue
+                if field["type"] == "value": value = None
+            elif field["type"] == "value":
+                try:
+                    value = ast.literal_eval(value.strip())
+                except (ValueError, SyntaxError):
+                    # not a Python literal: use the text, e.g. a path entered without quotes
+                    value = value.strip()
+            kwargs[name] = value
+        if missing:
+            pglMessages.warning(f"{self.taskName} needs {', '.join(missing)}. Set {'it' if len(missing) == 1 else 'them'} with Task parameters.")
+            return None
+        return kwargs
 

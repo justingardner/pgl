@@ -167,7 +167,8 @@ def main():
         title = f"{document['label']} — installation settings"
     else:
         settings = pglSerialize.load(inFile)
-        title = "Settings"
+        # settings classes can name their dialog window (class attribute dialogTitle)
+        title = getattr(settings, "dialogTitle", None) or "Settings"
 
     app = QApplication.instance() or QApplication(sys.argv)
     dlg = _pglTraitsDialog(settings, title=title)
