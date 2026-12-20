@@ -10,6 +10,7 @@
 #############
 import inspect
 import re
+import sys
 from IPython.display import display, HTML
 import time
 import threading
@@ -58,7 +59,13 @@ class pglMessages:
         )
     
     @classmethod
-    def message(cls, msg, format=True, callerNameDepth=None, verbose=True, wrapText=True, emphasize=False, messageType='pgl'):
+    def message(cls, msg, format=True, callerNameDepth=None, verbose=True, wrapText=True, emphasize=False, messageType='pgl', highlight=False):
+        """
+        Print a message, prefixed with the caller's name. emphasize puts +=+= rules
+        around it. highlight prints it white on green where the output can show
+        colors (a notebook cell, a terminal, a pglLogWindow), and otherwise (e.g. a
+        pipeline's log file) like emphasize.
+        """
         
         # do not print if the messageType is disabled or verbose is false
         if not cls._shouldPrint(messageType, verbose): return
@@ -73,13 +80,70 @@ class pglMessages:
             callerNameDepth += 1
             
         # display message
-        if emphasize:print("+="*40)
         if wrapText: msg=cls.wrapText(msg)
-        if format:
-            print(f"({cls.getCallerName(callerNameDepth)}) {msg}")
-        else:
-            print(msg)
+        if format: msg = f"({cls.getCallerName(callerNameDepth)}) {msg}"
+        if highlight and cls._outputShowsColor():
+            # each line on its own, so the background does not run on past the text
+            print("\n".join(cls._highlightColor + f" {line} " + "\x1b[0m" for line in msg.split("\n")))
+            return
+        emphasize = emphasize or highlight
         if emphasize:print("+="*40)
+        print(msg)
+        if emphasize:print("+="*40)
+
+    # ANSI white bold text on green, for highlighted messages
+    _highlightColor = "\x1b[1;97;42m"
+
+    # ================================================================
+    @staticmethod
+    def _outputShowsColor():
+        """
+        Whether printed output can show ANSI colors: a notebook cell (ipykernel) or a
+        terminal, also when a pglLogWindow copies it, but not e.g. a log file
+        """
+        stream = sys.stdout
+        stream = getattr(stream, "_stream", stream)
+        if type(stream).__module__.startswith("ipykernel"): return True
+        try: return bool(stream.isatty())
+        except (AttributeError, ValueError): return False
+
+    # ================================================================
+    # Status messages: important messages for whoever is watching a run
+    # ================================================================
+    # callables taking (msg, level, key, emphasize), e.g. an open pglLogWindow, which shows them in its info bar
+    _statusListeners = []
+
+    @classmethod
+    def status(cls, msg, level=0, key=None, printMessage=True, emphasize=False, callerNameDepth=None, verbose=True, messageType='pgl'):
+        """
+        An important message for whoever is watching a run, e.g. "Waiting for scanner
+        trigger". It is printed like message() and, while a pglLogWindow is open (as
+        when pgl.run() runs an experiment), also shown in the window's info bar. With
+        no window it is just a printed message, so tasks can call it anywhere.
+        Showing it costs a queue handoff, so it can be called during a run.
+
+        Args:
+            msg (str or None): the message; None clears it (the messages with key,
+                or all those without a key)
+            level (int): 0 normal, 1 needs attention (yellow), 2 problem (red)
+            key (str, optional): messages with the same key replace each other in the
+                info bar (e.g. key="trigger"); messages without one roll (the last 3).
+                key "state" is the run state line (e.g. "Running", which runs the
+                window's elapsed clock) and key "progress" the progress (e.g. "trial
+                3 of 40")
+            printMessage (bool): False to only show it in the info bar, for frequent
+                updates such as trial progress
+            emphasize (bool): True to make it stand out: printed white on green (see
+                message(highlight=True)) and shown white on green in the info bar
+        """
+        if printMessage and msg is not None:
+            cls.message(msg, callerNameDepth=2 if callerNameDepth is None else callerNameDepth + 1, verbose=verbose, messageType=messageType, highlight=emphasize)
+        for listener in list(cls._statusListeners):
+            try:
+                listener(msg, level, key, emphasize)
+            except Exception:
+                # a display problem must never stop the caller (e.g. an experiment)
+                pass
 
     @classmethod
     def warning(cls, msg, level=2, callerNameDepth=None, verbose=True,wrapText=True, messageType='pgl'):

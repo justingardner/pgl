@@ -168,18 +168,32 @@ class pglSettingsManager:
         if kwargs is None: return
         from .pglExperiment import pglExperiment
         from ._graphics import pgl
+        from .pglDialog import pglLogWindow
 
         p = pgl()
+        log = None
         try:
             e = pglExperiment(p)
+            # a copy of the output in its own window, away from the experiment's screen
+            displays = getattr(e.settings, "displays", None) or []
+            log = pglLogWindow(f"pgl run: {taskClass.__name__}", avoidScreen=displays[0].name if displays else None)
+            runSettings = getattr(e, "experimentSettings", None)
+            log.setInfo(task=taskClass.__name__, subjectID=getattr(runSettings, "subjectID", None), experiment=getattr(runSettings, "experimentName", None), run=getattr(runSettings, "runName", None), settings=getattr(e.settings, "name", None))
+            log.start()
             e.addTask(taskClass(p, **kwargs))
             e.initScreen()
             e.run()
             # clean up windows in case the screen did not close properly
             if e.state.runFinishedWithError: p.cleanUp()
+            if log is not None: log.stop("Run finished with an error" if e.state.runFinishedWithError else "Run finished")
         except Exception as error:
             pglMessages.warning(f"Could not run {taskClass.__name__}: {type(error).__name__}: {error}")
             p.cleanUp()
+            if log is not None: log.stop(f"Could not run {taskClass.__name__}: {type(error).__name__}: {error}")
+        except BaseException:
+            # e.g. interrupting the kernel: put stdout back before passing it on
+            if log is not None: log.stop("Run interrupted")
+            raise
 
     # ========================================================================
     @classmethod
@@ -3598,6 +3612,8 @@ class pglLauncher(pglTraitSettings):
     """
     dialogTitle = "pgl"
     dialogButtons = "close"
+    # reopen where it was last moved to
+    dialogPositionKey = "pglLauncher"
 
     settings = Bool(False, isButton=True, traitDisplayName="Settings", help="Edit pgl settings: the display, resolution, eye tracker and devices each experiment uses")
     displaySettings = Bool(False, isButton=True, traitDisplayName="Display settings", help="Edit display settings: size, distance, calibrations and color management")
@@ -3641,6 +3657,8 @@ class pglTaskParameters(pglTraitSettings):
     """
     taskName = Unicode("", visible=False, help="Name of the task class")
     fields = List(Dict(), visible=False, help="The task's __init__ arguments, from pglTask.getInitParameters")
+    # reopen where it was last moved to
+    dialogPositionKey = "pglTaskParameters"
 
     # ================================================================
     def __init__(self, taskClass=None):

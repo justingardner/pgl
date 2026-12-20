@@ -1750,6 +1750,14 @@ class pglExperiment(pglExperimentBase):
     ################################################################
     # Run with protected saving and finalization
     ################################################################
+    def _postStatus(self, msg, level=0, key="state"):
+        """
+        Show the run state (or progress) in an open pglLogWindow's info bar, without
+        printing. Nothing is done when no window is listening.
+        """
+        if pglMessages._statusListeners: pglMessages.status(msg, level=level, key=key, printMessage=False)
+
+    # ================================================================
     def run(self):
         """Run the experiment; preserve partial saving on errors."""
         if not getattr(self, "isInitialized", False):
@@ -1805,6 +1813,7 @@ class pglExperiment(pglExperimentBase):
                 if isinstance(error, (KeyboardInterrupt, SystemExit))
                 else "error"
             )
+            self._postStatus("Interrupted, saving data" if self._recordingOutcome == "interrupted" else "Stopped by an error, saving data", level=2)
             self._recordRunError("acquisition", error)
 
             errors = []
@@ -1829,7 +1838,9 @@ class pglExperiment(pglExperimentBase):
         else:
             self.state.runFinishedWithError = False
             self._recordingOutcome = "completed"
+            self._postStatus("Saving data")
             self._finalizeRun()
+            self._postStatus("Finished with an error" if self.state.runFinishedWithError else "Finished", level=2 if self.state.runFinishedWithError else 0)
 
     ################################################################
     # Store errors as plain serializable metadata
@@ -2152,6 +2163,12 @@ class pglExperiment(pglExperimentBase):
             # Wait for manual/start-on-volume gates
             ################################################################
             if self.state.startKeyCode is not None or self.settings.startOnVolumeTrigger:
+                # what starts the experiment, for an open log window's info bar
+                def startGateStatus():
+                    if manualPreStart: return f"Manual pre-start: press {self.settings.startKey} to continue"
+                    if self.settings.startOnVolumeTrigger: return "Waiting for volume trigger" + (f" or {self.settings.startKey} key" if self.state.startKeyCode is not None else "")
+                    return f"Press {self.settings.startKey} to start"
+                self._postStatus(startGateStatus(), level=1)
                 while not self.state.experimentStarted:
                     # Background first on every start screen. With a stencil, frames
                     # start black and clearScreen paints the background inside it.
@@ -2206,6 +2223,7 @@ class pglExperiment(pglExperimentBase):
                                     f"Manual pre-start ended after {manualPreStartVolumes} volumes.",
                                     messageType="experiment",
                                 )
+                                self._postStatus(startGateStatus(), level=1)
                             else:
                                 # An enabled startKey starts the experiment,
                                 # even when it is also waiting for a volume trigger.
@@ -2242,6 +2260,7 @@ class pglExperiment(pglExperimentBase):
             # Start tasks without backdating transition timestamps
             ################################################################
             pglMessages.message("Experiment started.", messageType="experiment")
+            self._postStatus("Running")
             self.data.startTime = self.pgl.getSecs()
             self.data.startDateTime = datetime.now().astimezone().isoformat()
 
@@ -5697,6 +5716,25 @@ class pglTask(pglTaskBase):
         self._pendingPresentationEvents = []
 
     # ================================================================
+    def status(self, msg, level=0, key=None, printMessage=True, emphasize=False, messageType='pgl', verbose=True):
+        """
+        An important message for whoever is watching the run, e.g. "Waiting for the
+        eye tracker". It is printed and, while a pglLogWindow is open (as when
+        pgl.run() runs the experiment), shown in its info bar. See pglMessages.status.
+
+        Args:
+            msg (str or None): the message; None clears it
+            level (int): 0 normal, 1 needs attention (yellow), 2 problem (red)
+            key (str, optional): messages with the same key replace each other
+            printMessage (bool): False to only show it in the info bar
+            emphasize (bool): True to print it white on green, and show it so in the info bar
+            messageType (str): message type for printing (e.g. "experiment"), so
+                pglMessages.setVerbose can turn it off; the info bar shows it regardless
+            verbose (bool): False to not print it
+        """
+        pglMessages.status(msg, level=level, key=key, printMessage=printMessage, emphasize=emphasize, callerNameDepth=2, messageType=messageType, verbose=verbose)
+
+    # ================================================================
     @classmethod
     def getSubclasses(cls):
         """
@@ -5822,6 +5860,11 @@ class pglTask(pglTaskBase):
         self.state.currentSegment = -1
         self.state.trialStartTime = startTime
         self._trialActive = True
+
+        # progress for an open log window's info bar (nothing is done when none is open)
+        if pglMessages._statusListeners:
+            nTrials = self.settings.nTrials
+            pglMessages.status(f"{self.settings.taskName}: trial {self.state.currentTrial + 1}" + (f" of {int(nTrials)}" if math.isfinite(nTrials) else ""), key="progress", printMessage=False)
         self._trialResponded = False
 
         trialEvent = pglEventTrial(self.state.currentTrial, startTime)

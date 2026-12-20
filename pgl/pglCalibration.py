@@ -2404,6 +2404,10 @@ class pglDisplayCalibration():
                 results.append(result)
         finally:
             e.endScreen()
+            # calibration screens are not recorded: discard the movie playback bookkeeping, which
+            # would otherwise stop the next screen from opening (e.g. validateBitDepth)
+            self.pgl.movieRecordClear()
+            self.pgl.movieDrawRecordClear()
             if movieDir is not None: shutil.rmtree(movieDir, ignore_errors=True)
 
         # results go with the spectral calibration that was used

@@ -3469,13 +3469,17 @@ class _pglTraitsDialog(QDialog):
 
         # Keep the resized frame within the available desktop.
         # Center vertically so growing the window does not push its bottom
-        # offscreen from the earlier, shorter window position.
+        # offscreen from the earlier, shorter window position. A dialog put back
+        # where it was last moved to (keepPosition) stays there, within the screen.
         frame = self.frameGeometry()
         minX = available.left() + screenMargin
         maxX = available.right() - screenMargin - frame.width() + 1
 
         x = max(minX, min(frame.left(), maxX))
-        y = available.top() + max(0, (available.height() - frame.height()) // 2)
+        if getattr(self, "keepPosition", False):
+            y = max(available.top(), min(frame.top(), available.bottom() - frame.height() + 1))
+        else:
+            y = available.top() + max(0, (available.height() - frame.height()) // 2)
         self.move(x, y)
 #####################################################################
 # Helper class uses by settingsList which retargets fields
@@ -4244,6 +4248,439 @@ def _pglFilenameProblem(text):
         return f"{text.split('.')[0]!r} is a reserved device name on Windows."
     if len(text.encode("utf-8")) > 255: return "Shorten the name to at most 255 bytes."
     return None
+
+
+#####################################################################
+# pglLogWindow: a separate window with a copy of printed output
+#####################################################################
+class _pglTeeStream:
+    """
+    A text stream that writes to the stream it wraps (e.g. the notebook cell) and
+    puts a copy on a queue for pglLogWindow. Everything else (encoding, isatty,
+    fileno...) comes from the wrapped stream.
+    """
+    def __init__(self, stream, queue, kind):
+        self._stream, self._queue, self._kind = stream, queue, kind
+        self._copying = True
+
+    def write(self, text):
+        written = self._stream.write(text)
+        if self._copying and text: self._queue.put((self._kind, str(text)))
+        return written
+
+    def flush(self):
+        return self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+class pglLogWindow:
+    """
+    A window that shows a copy of what is printed (stdout, and stderr in red)
+    while it is running, e.g. while pgl.run() runs an experiment. Output still
+    goes to the notebook cell as usual. The window is a separate process, so it
+    stays responsive while the kernel is busy, and prints never wait for it: a
+    background thread forwards them, so a slow or closed window can't hold up
+    the experiment. It does not take the keyboard focus, stays on top of other
+    windows until stop(), and stays open after stop() so the output can be read
+    back; close it when done (its Close button). Closing it during a run only
+    closes the window: copying stops quietly and the run carries on. There is one
+    log window at a time: opening one closes an earlier one, even from another
+    kernel. It reopens where it was last moved and resized to (kept with
+    QSettings), unless that screen is gone or is avoidScreen, the experiment's;
+    otherwise it opens on a screen other than avoidScreen when there is one. Not
+    shown over VS Code Remote SSH, where pgl's dialogs are relayed through the editor.
+
+    An info bar at the top shows the run (setInfo, e.g. task and subject), its state
+    with an elapsed clock and progress, and important messages from
+    pglMessages.status (pglTask.status), which pglExperiment also posts (waiting for
+    the trigger, running, trial n of N, finished).
+
+    Usage:
+        with pglLogWindow("pgl run: pglBarTask", avoidScreen="VIEWPixx3D") as log:
+            log.setInfo(task="pglBarTask", subjectID="s0001")
+            ... # prints show in the notebook and in the window
+    """
+    # ================================================================
+    def __init__(self, title="pgl output", avoidScreen=None):
+        self.title, self.avoidScreen = title, avoidScreen
+        self._process, self._thread, self._streams = None, None, None
+        self._queue = None
+        self._info = {}
+
+    # ================================================================
+    def setInfo(self, **fields):
+        """
+        Set what the info bar's first line shows about the run, e.g.
+        setInfo(task="pglNSDMiniTask", subjectID="nsdmini0003", experiment="nsd-mini").
+        A field set to None or "" is removed. Can be called before or after start().
+        """
+        for name, value in fields.items():
+            if value is None or value == "": self._info.pop(name, None)
+            else: self._info[name] = str(value)
+        if self._queue is not None: self._queue.put(("info", dict(self._info)))
+
+    # ================================================================
+    def _onStatus(self, msg, level, key, emphasize=False):
+        """
+        pglMessages.status listener: pass the message on to the info bar
+        """
+        if self._queue is not None: self._queue.put(("status", {"text": msg, "level": int(level), "key": key, "emphasize": bool(emphasize)}))
+
+    # ================================================================
+    def start(self):
+        """
+        Open the window and start copying stdout and stderr to it
+
+        Returns:
+            bool: True if the window opened
+        """
+        import queue, threading
+        if self._process is not None: return True
+        if pglRemoteDialog._isRemote(): return False
+        try:
+            self._process = subprocess.Popen([sys.executable, "-c", self._windowScript(), self.title, self.avoidScreen or ""], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            pglMessages.warning(f"Could not open the log window ({error}). Output is shown only here.", level=1)
+            self._process = None
+            return False
+        self._queue = queue.Queue()
+        self._thread = threading.Thread(target=self._forward, name="pglLogWindow", daemon=True)
+        self._thread.start()
+        if self._info: self._queue.put(("info", dict(self._info)))
+        self._streams = (sys.stdout, sys.stderr)
+        sys.stdout = _pglTeeStream(sys.stdout, self._queue, "out")
+        sys.stderr = _pglTeeStream(sys.stderr, self._queue, "err")
+        pglMessages._statusListeners.append(self._onStatus)
+        return True
+
+    # ================================================================
+    def stop(self, message=None):
+        """
+        Stop copying (stdout and stderr go back to how they were) and show a last
+        message in the window, which stays open until it is closed
+        """
+        if self._process is None: return
+        if self._onStatus in pglMessages._statusListeners: pglMessages._statusListeners.remove(self._onStatus)
+        # put the streams back, unless something else replaced them in the meantime
+        for name, original in zip(("stdout", "stderr"), self._streams):
+            current = getattr(sys, name)
+            if isinstance(current, _pglTeeStream):
+                current._copying = False
+                if current._queue is self._queue: setattr(sys, name, original)
+        if message: self._queue.put(("note", message))
+        self._queue.put(None)
+        self._thread.join(timeout=2)
+        self._process, self._thread, self._streams = None, None, None
+
+    # ================================================================
+    def __enter__(self):
+        self.start()
+        return self
+
+    # ================================================================
+    def __exit__(self, excType, excValue, tb):
+        self.stop("Finished" if excType is None else f"Stopped by {excType.__name__}: {excValue}")
+        return False
+
+    # ================================================================
+    def _forward(self):
+        """
+        Background thread: send queued text to the window as JSON lines, a batch at
+        a time, until stop() (None) or the window goes away
+        """
+        import json, queue
+        process, pending, open_ = self._process, self._queue, True
+        while True:
+            item = pending.get()
+            batch, finished = [item], item is None
+            # gather whatever else is waiting, so a burst of prints is one write
+            while not finished:
+                try: item = pending.get_nowait()
+                except queue.Empty: break
+                batch.append(item)
+                finished = item is None
+            if open_:
+                try:
+                    # each entry is (kind, text) for output, or (kind, dict) for the info bar
+                    process.stdin.write("".join(json.dumps({"kind": kind, "text": text}) + "\n" for kind, text in (entry for entry in batch if entry is not None)).encode("utf-8"))
+                    process.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    # the window was closed: keep draining the queue without sending
+                    open_ = False
+            if finished: break
+        try: process.stdin.close()
+        except (BrokenPipeError, OSError, ValueError): pass
+
+    # ================================================================
+    @staticmethod
+    def _windowScript():
+        """
+        The log window's program, run with python -c (arguments: title, screen to avoid)
+        """
+        return r"""
+import getpass, html, itertools, json, os, re, sys, threading, time
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFontDatabase, QTextCharFormat, QTextCursor
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+
+title, avoidScreen = sys.argv[1], sys.argv[2]
+app = QApplication([sys.argv[0]])
+
+# one log window at a time: an earlier one (an earlier run, maybe from another kernel)
+# is asked to close, and saves where it was, before this one opens
+serverName = "pglLogWindow-" + getpass.getuser()
+previous = QLocalSocket()
+previous.connectToServer(serverName)
+if previous.waitForConnected(500):
+    previous.write(b"close\n"); previous.flush()
+    previous.waitForDisconnected(3000)
+QLocalServer.removeServer(serverName)
+server = QLocalServer()
+server.listen(serverName)
+def onCloseRequest():
+    connection = server.nextPendingConnection()
+    if connection is not None: connection.readyRead.connect(app.quit)
+server.newConnection.connect(onCloseRequest)
+
+# where the window was moved and resized to is remembered for next time
+# (macOS: ~/Library/Preferences/com.pgl.pglLogWindow.plist)
+settings = QSettings("pgl", "pglLogWindow")
+saveTimer = QTimer(); saveTimer.setSingleShot(True); saveTimer.setInterval(500)
+def saveGeometry():
+    if window.isVisible() and not window.isMinimized():
+        settings.setValue("geometry", window.saveGeometry()); settings.sync()
+saveTimer.timeout.connect(saveGeometry)
+app.aboutToQuit.connect(saveGeometry)
+
+class LogWindow(QWidget):
+    def moveEvent(self, event):
+        saveTimer.start(); super().moveEvent(event)
+    def resizeEvent(self, event):
+        saveTimer.start(); super().resizeEvent(event)
+
+window = LogWindow()
+window.setWindowTitle(title)
+window.setStyleSheet(
+    "QWidget#logWindow { background-color: #1e1f22; }"
+    "QPlainTextEdit { background-color: #1e1f22; color: #eaecef; border: none; padding: 6px; }"
+    "QWidget#buttonBar { background-color: #26282c; border-top: 1px solid #3a3d42; }"
+    "QWidget#infoBar { background-color: #26282c; border-bottom: 1px solid #3a3d42; }"
+    "QLabel#infoLine { color: #ffffff; font-size: 17px; font-weight: bold; }"
+    "QLabel#stateLine { color: #eaecef; font-size: 14px; }"
+    "QLabel#messages { font-size: 15px; }"
+    "QPushButton { background-color: #4a8cff; border: 1px solid #4a8cff; color: #ffffff; border-radius: 6px; padding: 7px 20px; font-size: 13px; min-width: 84px; }"
+    "QPushButton:hover { background-color: #5a97ff; }"
+)
+window.setObjectName("logWindow")
+layout = QVBoxLayout(window)
+layout.setContentsMargins(0, 0, 0, 0)
+layout.setSpacing(0)
+
+# info bar: the run, its state, and important messages (pglMessages.status)
+infoBar = QWidget()
+infoBar.setObjectName("infoBar")
+infoLayout = QVBoxLayout(infoBar)
+infoLayout.setContentsMargins(14, 10, 14, 10)
+infoLayout.setSpacing(4)
+infoLine, stateLine, messageLabel = QLabel(), QLabel(), QLabel()
+infoLine.setObjectName("infoLine"); stateLine.setObjectName("stateLine"); messageLabel.setObjectName("messages")
+messageLabel.setTextFormat(Qt.RichText); stateLine.setTextFormat(Qt.RichText)
+for label in (infoLine, stateLine, messageLabel):
+    label.setWordWrap(True)
+    infoLayout.addWidget(label)
+infoBar.setVisible(False)
+layout.addWidget(infoBar)
+
+view = QPlainTextEdit()
+view.setReadOnly(True)
+view.setMaximumBlockCount(200000)
+font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+font.setPointSize(12)
+view.setFont(font)
+layout.addWidget(view, 1)
+
+# Close only closes this window: the run carries on, with its output still in the notebook
+buttonBar = QWidget()
+buttonBar.setObjectName("buttonBar")
+buttons = QHBoxLayout(buttonBar)
+buttons.setContentsMargins(24, 8, 24, 8)
+buttons.addStretch(1)
+closeButton = QPushButton("Close")
+closeButton.setToolTip("Close this window. A run still going carries on, with its output in the notebook.")
+closeButton.clicked.connect(app.quit)
+buttons.addWidget(closeButton)
+layout.addWidget(buttonBar)
+
+# do not take the keyboard from the experiment (clicks still work), and stay on top of
+# other windows while the run is going (dropped when it finishes)
+window.setAttribute(Qt.WA_ShowWithoutActivating)
+window.setWindowFlag(Qt.WindowDoesNotAcceptFocus)
+window.setWindowFlag(Qt.WindowStaysOnTopHint)
+
+# where it was last time, unless that screen is gone or is now the experiment's;
+# otherwise the top right of a screen other than the experiment's, when there is one
+screens = app.screens()
+isAvoided = lambda screen: bool(avoidScreen) and avoidScreen.lower() in screen.name().lower()
+others = [screen for screen in screens if not isAvoided(screen)]
+saved = settings.value("geometry")
+restored = saved is not None and window.restoreGeometry(saved)
+if restored:
+    savedScreen = app.screenAt(window.geometry().center())
+    restored = savedScreen is not None and not (isAvoided(savedScreen) and others)
+if not restored:
+    area = (others or screens)[0].availableGeometry()
+    width, height = min(1000, area.width() - 40), min(700, area.height() - 40)
+    window.resize(width, height)
+    window.move(area.right() - width - 20, area.top() + 20)
+
+baseColors = {"out": "#eaecef", "err": "#ff7b72", "note": "#7ee787"}
+
+# ANSI colors in printed text (e.g. pglMessages highlight, white on green): SGR codes
+# set the color; other escape sequences (cursor movement...) are dropped
+ansiPattern = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])")
+ansiPalette = ["#1e1f22", "#ff7b72", "#2e9d4f", "#f2cc60", "#4a8cff", "#d2a8ff", "#56d4dd", "#eaecef"]
+ansiBright = ["#6e7681", "#ffa198", "#56d364", "#f8e3a1", "#79c0ff", "#e2c5ff", "#87e6ee", "#ffffff"]
+ansiState = {}
+
+def ansiFormat(kind):
+    state = ansiState.setdefault(kind, {"fg": None, "bg": None, "bold": False})
+    textFormat = QTextCharFormat()
+    textFormat.setForeground(QColor(state["fg"] or baseColors.get(kind, baseColors["out"])))
+    if state["bg"]: textFormat.setBackground(QColor(state["bg"]))
+    if state["bold"]: textFormat.setFontWeight(700)
+    return textFormat
+
+def applyAnsi(kind, codes):
+    state = ansiState.setdefault(kind, {"fg": None, "bg": None, "bold": False})
+    for code in [int(part) for part in codes.split(";") if part.isdigit()] or [0]:
+        if code == 0: state.update(fg=None, bg=None, bold=False)
+        elif code == 1: state["bold"] = True
+        elif code == 22: state["bold"] = False
+        elif 30 <= code <= 37: state["fg"] = ansiPalette[code - 30]
+        elif 90 <= code <= 97: state["fg"] = ansiBright[code - 90]
+        elif code == 39: state["fg"] = None
+        elif 40 <= code <= 47: state["bg"] = ansiPalette[code - 40]
+        elif 100 <= code <= 107: state["bg"] = ansiBright[code - 100]
+        elif code == 49: state["bg"] = None
+
+def append(kind, text):
+    bar = view.verticalScrollBar()
+    atBottom = bar.value() >= bar.maximum() - 4
+    cursor = QTextCursor(view.document())
+    cursor.movePosition(QTextCursor.End)
+    if kind == "note": text = ("" if view.document().isEmpty() else "\n") + "=== " + text + " ===\n"
+    position = 0
+    for match in ansiPattern.finditer(text):
+        if match.start() > position: cursor.insertText(text[position:match.start()], ansiFormat(kind))
+        if match.group(2) == "m": applyAnsi(kind, match.group(1))
+        position = match.end()
+    if position < len(text): cursor.insertText(text[position:], ansiFormat(kind))
+    if atBottom: bar.setValue(bar.maximum())
+
+# info bar state
+levelColors = {0: "#eaecef", 1: "#f2cc60", 2: "#ff7b72"}
+run = {"info": {}, "state": ("", 0), "progress": "", "start": None, "elapsed": None}
+rolling, keyed = [], {}
+# arrival counter so messages in the same second keep their order
+arrival = itertools.count()
+
+def colored(text, level, emphasize=False):
+    if emphasize: return f'<span style="background-color:#2e9d4f; color:#ffffff; font-weight:bold">&nbsp;{html.escape(text)}&nbsp;</span>'
+    return f'<span style="color:{levelColors.get(level, levelColors[0])}">{html.escape(text)}</span>'
+
+def formatElapsed(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+
+def refresh():
+    info = run["info"]
+    # task and subject first, then the rest in the order they were set
+    labels = {"task": "", "subjectID": "subject ", "experiment": "", "run": "", "settings": "settings "}
+    names = [name for name in labels if name in info] + [name for name in info if name not in labels]
+    infoLine.setText("     ".join(labels.get(name, f"{name} ") + info[name] for name in names))
+    parts = []
+    state, stateLevel = run["state"]
+    if state: parts.append(colored(state, stateLevel))
+    elapsed = run["elapsed"] if run["start"] is None else time.monotonic() - run["start"]
+    if elapsed is not None: parts.append(colored(formatElapsed(elapsed), 0))
+    if run["progress"]: parts.append(colored(run["progress"], 0))
+    stateLine.setText(" &nbsp;·&nbsp; ".join(parts))
+    # newest message on top
+    entries = sorted(rolling + list(keyed.values()), reverse=True)
+    messageLabel.setText("<br>".join(colored(f"{stamp}  {text}", level, emphasize) for _, stamp, text, level, emphasize in entries))
+    for label, show in ((infoLine, bool(info)), (stateLine, bool(parts)), (messageLabel, bool(entries))):
+        label.setVisible(show)
+    infoBar.setVisible(bool(info or parts or entries))
+
+def onInfo(fields):
+    run["info"] = fields
+    refresh()
+
+def onStatus(message):
+    text, level, key, emphasize = message.get("text"), message.get("level", 0), message.get("key"), bool(message.get("emphasize"))
+    if key == "state":
+        run["state"] = (text or "", level)
+        # the elapsed clock runs while the state is Running
+        if text == "Running" and run["start"] is None: run["start"] = time.monotonic()
+        elif text != "Running" and run["start"] is not None:
+            run["elapsed"], run["start"] = time.monotonic() - run["start"], None
+    elif key == "progress":
+        run["progress"] = text or ""
+    elif key:
+        if text is None: keyed.pop(key, None)
+        else: keyed[key] = (next(arrival), time.strftime("%H:%M:%S"), text, level, emphasize)
+    elif text is None:
+        rolling.clear()
+    else:
+        rolling.append((next(arrival), time.strftime("%H:%M:%S"), text, level, emphasize))
+        del rolling[:-3]
+    refresh()
+
+clock = QTimer()
+clock.timeout.connect(lambda: refresh() if run["start"] is not None else None)
+clock.start(1000)
+
+class Reader(QObject):
+    received = Signal(str, str)
+    info = Signal(dict)
+    status = Signal(dict)
+    closed = Signal()
+
+reader = Reader()
+reader.received.connect(append)
+reader.info.connect(onInfo)
+reader.status.connect(onStatus)
+def onClosed():
+    # the run is over: an ordinary window again, so others can go in front of it
+    window.setWindowTitle(title + " (finished)")
+    if window.windowHandle() is not None: window.windowHandle().setFlag(Qt.WindowStaysOnTopHint, False)
+reader.closed.connect(onClosed)
+
+def read():
+    for line in sys.stdin.buffer:
+        try:
+            message = json.loads(line)
+            if message["kind"] == "info": reader.info.emit(message["text"])
+            elif message["kind"] == "status": reader.status.emit(message["text"])
+            else: reader.received.emit(message["kind"], message["text"])
+        except (ValueError, KeyError):
+            pass
+    reader.closed.emit()
+
+threading.Thread(target=read, daemon=True).start()
+window.show()
+exitCode = app.exec()
+# Leave without Python's shutdown: closed during a run, the reader thread is still
+# blocked reading stdin, and finalizing would abort ("Python quit unexpectedly").
+# The geometry was already saved (aboutToQuit); close the server to remove its socket.
+server.close()
+sys.stdout.flush()
+os._exit(exitCode)
+"""
 
 
 #####################################################################

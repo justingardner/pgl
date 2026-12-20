@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QTimer, Qt
+from PySide6.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QSettings, QTimer, Qt
 from PySide6.QtGui import QKeyEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
@@ -193,8 +193,27 @@ def main():
     bridgeDirectory = os.environ.get("PGL_DIALOG_FRAME_DIRECTORY")
     bridge = _TraitsDisplayBridge(app, dlg, Path(bridgeDirectory)) if bridgeDirectory else None
 
+    # a settings class with dialogPositionKey reopens its dialog where it was last moved
+    # to (kept with QSettings), as long as that spot is still on a screen
+    positionKey = None if toolMode or bridge is not None else getattr(settings, "dialogPositionKey", None)
+    positions = QSettings("pgl", "pglDialogPositions") if positionKey else None
+    if positions is not None:
+        try:
+            x, y = (int(value) for value in str(positions.value(positionKey, "")).split(","))
+            frame = dlg.frameGeometry()
+            frame.moveTopLeft(QPoint(x, y))
+            # the title bar and the middle must both be on a screen, so it can be moved back
+            if app.screenAt(frame.center()) is not None and app.screenAt(frame.topLeft() + QPoint(40, 10)) is not None:
+                dlg.move(x, y)
+                dlg.keepPosition = True
+        except ValueError:
+            pass
+
     while True:
         result = dlg.exec()
+        if positions is not None:
+            positions.setValue(positionKey, f"{dlg.pos().x()},{dlg.pos().y()}")
+            positions.sync()
         if bridge is not None and bridge.failed:
             return 2
         if result != QDialog.Accepted:
