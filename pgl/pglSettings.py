@@ -43,12 +43,24 @@ class pglSettingsManager:
         pass
     
     @classmethod
-    def settings(cls):
+    def settings(cls, settings=None, settingsName=None):
         """
         Edit pgl settings without requiring an instance.
+
+        Args:
+            settings (pglSettings, optional): settings to show first (e.g. the ones
+                selected in pgl.run()); added to the list if they are not saved.
+            settingsName (str, optional): name of saved settings to show first, if
+                settings is not given. With neither, the default settings are first.
         """
         # get settings list
         settingsList = cls.getSettings(returnSettingsList=True)
+
+        # the settings asked for first (the others follow, default first)
+        if settings is not None:
+            if not cls._moveToTop(settingsList, settings): settingsList.insert(0, settings)
+        elif settingsName is not None:
+            if not cls._moveToTop(settingsList, name=settingsName): pglMessages.warning(f"There are no saved settings named {settingsName}, so the default settings are shown first.", level=1)
 
         # keep original
         original = pglSettingsList(settingsList)
@@ -61,13 +73,23 @@ class pglSettingsManager:
 
     # ========================================================================
     @classmethod
-    def displaySettings(cls):
+    def displaySettings(cls, settings=None, settingsName=None):
         """
         Edit display settings without requiring an instance.
+
+        Args:
+            settings (pglSettings, optional): settings whose display is shown first
+                (e.g. the ones selected in pgl.run())
+            settingsName (str, optional): name of saved settings whose display is
+                shown first, if settings is not given
         """
         # get the display infos
         displays = cls.getDisplaySettings()
         if displays is None: return
+
+        # the display of the settings asked for first
+        if settings is None and settingsName is not None: settings = cls.getSettings(settingsName=settingsName)
+        if settings is not None and settings.displays: cls._moveToTop(displays, settings.displays[0])
         original = pglDisplaySettingsList(displays)
 
         # display the settings
@@ -75,6 +97,22 @@ class pglSettingsManager:
 
         # and save
         cls._saveModifiedSettings(modified, original)
+
+    # ========================================================================
+    @staticmethod
+    def _moveToTop(items, item=None, name=None):
+        """
+        Move the entry of items (a list of settings) that matches item (by uuid, or
+        else name) or name to the front, so that a settings list dialog shows it
+        first. Returns True if one matched (items unchanged otherwise).
+        """
+        uuid = getattr(item, "uuid", None) if item is not None else None
+        if item is not None: name = getattr(item, "name", None)
+        index = next((i for i, entry in enumerate(items) if uuid and getattr(entry, "uuid", None) == uuid), None)
+        if index is None: index = next((i for i, entry in enumerate(items) if name is not None and getattr(entry, "name", None) == name), None)
+        if index is None: return False
+        items.insert(0, items.pop(index))
+        return True
 
     # ========================================================================
     @classmethod
@@ -1322,9 +1360,21 @@ class pglSettingsManager:
     # Edit named LabJack presets
     ################################################################
     @classmethod
-    def labJackSettings(cls):
-        """Edit named presets; Cancel leaves saved preset files unchanged."""
+    def labJackSettings(cls, settings=None, settingsName=None):
+        """
+        Edit named presets; Cancel leaves saved preset files unchanged.
+
+        Args:
+            settings (pglSettings, optional): settings whose LabJack preset is shown
+                first (e.g. the ones selected in pgl.run())
+            settingsName (str, optional): name of saved settings whose LabJack preset
+                is shown first, if settings is not given
+        """
         savedSettings = cls.getLabJackSettings(returnSettingsList=True)
+
+        # the preset of the settings asked for first
+        if settings is None and settingsName is not None: settings = cls.getSettings(settingsName=settingsName)
+        if settings is not None and getattr(settings, "labJack", None): cls._moveToTop(savedSettings, settings.labJack[0])
         original = pglLabJackSettingsList(savedSettings)
 
         modified = pglDialogs.traitsDialog(original)
@@ -3677,6 +3727,7 @@ class pglLauncher(pglTraitSettings):
     dialogPositionKey = "pglLauncher"
 
     task = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Task: {}", section="Experiment", traitDisplayName="Task", help="Task to run: every subclass of pglTask in pgl and in this session (the selected one is first)")
+    taskParameters = Bool(False, isButton=True, traitDisplayName="Task parameters", help="Set the arguments the task is created with (its __init__ parameters), starting from their defaults")
     settingsName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Settings: {}", traitDisplayName="Settings to use", help="Settings the task runs with (display, eye tracker, devices and keys): the saved pgl settings, starting with the default ones. Edit them with Settings")
     setSubjectID = Bool(False, isButton=True, valueTrait="subjectID", displayFormat="subjectID: {}", traitDisplayName="Set subjectID", help="Set the ID of the subject to run (sNNNN: the letter s and four digits, e.g. s0123). Run is enabled once it is set")
     subjectID = Unicode("", visible=False, help="ID of the subject to run, set with the subjectID button")
@@ -3684,7 +3735,6 @@ class pglLauncher(pglTraitSettings):
     displaySettings = Bool(False, isButton=True, traitDisplayName="Display settings", help="Edit display settings: size, distance, calibrations and color management")
     eyeTrackerSettings = Bool(False, isButton=True, traitDisplayName="Eye tracker settings", help="Edit settings for the eye tracker of the settings selected above")
     labJackSettings = Bool(False, isButton=True, traitDisplayName="LabJack settings", help="Edit the named LabJack presets")
-    taskParameters = Bool(False, isButton=True, traitDisplayName="Task parameters", help="Set the arguments the task is created with (its __init__ parameters), starting from their defaults")
     run = Bool(False, isButton=True, buttonStyle="run", contingentOn="subjectID", section="", traitDisplayName="Run", help="Run an experiment with the task and its parameters, for the subject and with the settings selected above (enabled once the subjectID is set)")
 
     # ================================================================
