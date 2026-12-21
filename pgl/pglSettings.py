@@ -78,23 +78,33 @@ class pglSettingsManager:
 
     # ========================================================================
     @classmethod
-    def run(cls, taskName=None, **taskParameters):
+    def run(cls, taskName=None, settingsName=None, settings=None, subjectID=None, **taskParameters):
         """
-        Open a dialog of buttons for the other pgl dialogs (settings, display
-        settings, eye tracker and LabJack settings), a task to run with its
-        parameters, and Run. Each dialog runs here, in this process, and this one
-        reopens after it closes, until Close is pressed.
+        Open a dialog to choose a task and the settings to run it with, with
+        buttons for the other pgl dialogs (settings, display settings, eye tracker
+        and LabJack settings), the task's parameters, and Run. Each dialog runs
+        here, in this process, and this one reopens after it closes, until Close
+        is pressed.
 
         Args:
             taskName (str or class, optional): the task to start with, by class name
                 (e.g. "pglNSDMiniTask") or the class itself; it can still be changed
                 in the dialog. None starts with the first task.
+            settingsName (str, optional): name of the saved settings to start with; it
+                can still be changed in the dialog. None starts with the default settings.
+            settings (pglSettings, optional): settings to start with, superseding
+                settingsName. They are used as they are (they need not be saved), until
+                the Settings dialog saves settings of the same name.
+            subjectID (str, optional): ID of the subject to run, sNNNN (the letter s and
+                four digits, e.g. s0123). None leaves it to be set with the subjectID
+                button, which Run waits for.
             **taskParameters: arguments for that task's __init__, which start its
                 Task parameters (e.g. experimentFilePath="~/nsdmini"). They must be
                 arguments of the task and of the right type.
 
         Example:
             pgl.run("pglNSDMiniTask", experimentFilePath="/Users/justin/proj/nsdmini", tr=1.51)
+            pgl.run("pglNSDMiniTask", settingsName="7t", subjectID="s0123")
         """
         from .pglExperiment import pglTask
         tasks = pglTask.getSubclasses()
@@ -128,14 +138,54 @@ class pglSettingsManager:
             return
         taskNames = ([taskName] if taskName else []) + [name for name in tasks if name != taskName]
 
+        # the settings to start with: the name of the settings chosen, or None to follow
+        # the default settings. Settings passed in are used as they are (passedSettings)
+        # the subject to run (Run waits until it is set)
+        if subjectID is not None and not pglSubjectID.isValid(subjectID):
+            pglMessages.warning(f"subjectID {subjectID!r} is not of the form sNNNN (the letter s and four digits, e.g. s0123). Pass one like that, or leave it out to set it in the dialog.")
+            return
+        subjectID = subjectID or ""
+
+        passedSettings, chosenSettings, dropPassedIfSaved = None, None, False
+        if settings is not None or settingsName is not None:
+            startSettings = cls.getSettings(settingsName=settingsName, settings=settings)
+            if startSettings is None:
+                pglMessages.warning(f"Could not get settings {settingsName}. Saved settings: {', '.join(s.name for s in cls.getSettings(returnSettingsList=True) or [])}. Pass one of those names, or a pglSettings.")
+                return
+            if settings is not None: passedSettings = startSettings
+            chosenSettings = startSettings.name
+
         while True:
-            # a fresh launcher each time, so no button starts pressed, keeping the task chosen
+            # saved settings (default first), reloaded each time since the Settings dialog can change them
+            settingsByName = {s.name: s for s in cls.getSettings(returnSettingsList=True) or []}
+            if passedSettings is not None:
+                # settings passed in give way to saved settings of the same name once the Settings dialog has run
+                if dropPassedIfSaved and passedSettings.name in settingsByName: passedSettings = None
+                else: settingsByName[passedSettings.name] = passedSettings
+            dropPassedIfSaved = False
+            firstSettings = chosenSettings if chosenSettings in settingsByName else next(iter(settingsByName), None)
+            settingsNames = ([firstSettings] if firstSettings is not None else []) + [name for name in settingsByName if name != firstSettings]
+
+            # a fresh launcher each time, so no button starts pressed, keeping the task and settings chosen
             launcher = pglLauncher()
             launcher.task = taskNames
+            launcher.settingsName = settingsNames
+            launcher.subjectID = subjectID
             choice = pglDialogs.traitsDialog(launcher, width=420)
             action = choice.getPressedButton() if isinstance(choice, pglLauncher) else None
             if action is None: return
             if choice.task: taskNames = list(choice.task)
+            # a settings chosen in the dialog is kept; leaving the first one keeps following the default
+            if choice.settingsName and choice.settingsName[0] != firstSettings: chosenSettings = choice.settingsName[0]
+            selectedSettings = settingsByName.get(choice.settingsName[0] if choice.settingsName else firstSettings)
+
+            # the subjectID dialog: Cancel keeps the subjectID as it was
+            if action == "setSubjectID":
+                editor = pglSubjectID()
+                editor.subjectID = subjectID
+                result = pglDialogs.traitsDialog(editor, width=420)
+                if result is not None and pglSubjectID.isValid(result.subjectID): subjectID = result.subjectID
+                continue
 
             # task parameters and run, for the task chosen
             if action in ("taskParameters", "run"):
@@ -147,22 +197,29 @@ class pglSettingsManager:
                 if action == "taskParameters":
                     result = pglDialogs.traitsDialog(parameters)
                     if result is not None: edited[taskClass.__name__] = result
+                elif not subjectID:
+                    pglMessages.warning("Set the subjectID (the subjectID button) before running.")
                 else:
-                    cls._runLauncherTask(taskClass, parameters)
+                    cls._runLauncherTask(taskClass, parameters, selectedSettings, subjectID)
                 continue
             method = getattr(cls, action, None)
             if not callable(method):
                 pglMessages.warning(f"pglLauncher button {action} has no matching pglSettingsManager method. Add a method named {action}.")
                 return
-            method()
+            # a dialog that works on one settings (e.g. eyeTrackerSettings) gets the selected settings
+            import inspect
+            if "settings" in inspect.signature(method).parameters: method(settings=selectedSettings)
+            else: method()
+            if action == "settings": dropPassedIfSaved = True
 
     # ========================================================================
     @classmethod
-    def _runLauncherTask(cls, taskClass, parameters):
+    def _runLauncherTask(cls, taskClass, parameters, settings=None, subjectID=None):
         """
         Run an experiment with one task, created with the arguments in parameters
-        (pglTaskParameters), and the default pgl settings (the Run button of
-        pgl.run())
+        (pglTaskParameters), settings (pglSettings, the default settings if None)
+        and subjectID (pglExperiment's default if None), for the Run button of
+        pgl.run()
         """
         kwargs = parameters.getKwargs()
         if kwargs is None: return
@@ -173,7 +230,7 @@ class pglSettingsManager:
         p = pgl()
         log = None
         try:
-            e = pglExperiment(p)
+            e = pglExperiment(p, settings=settings) if subjectID is None else pglExperiment(p, settings=settings, subjectID=subjectID)
             # a copy of the output in its own window, away from the experiment's screen
             displays = getattr(e.settings, "displays", None) or []
             log = pglLogWindow(f"pgl run: {taskClass.__name__}", avoidScreen=displays[0].name if displays else None)
@@ -3607,22 +3664,28 @@ class pglLauncher(pglTraitSettings):
     Each button is a Bool trait with isButton=True whose name is the
     pglSettingsManager method it runs. Clicking one closes the launcher; the
     method then runs in the caller's process (so changes reach the pgl session)
-    and the launcher opens again, until it is closed. task is a dropdown of
-    task classes (pglTask.getSubclasses), filled in by pgl.run(); the Task
-    parameters and Run buttons are handled by pgl.run() itself.
+    and the launcher opens again, until it is closed. At the top, task is a
+    dropdown of task classes (pglTask.getSubclasses) and settingsName one of the
+    saved settings (default first), both filled in by pgl.run(). The subjectID
+    (set with its button, which shows it once set) enables Run. The subjectID,
+    Task parameters and Run buttons are handled by pgl.run() itself, and a button
+    whose method takes a settings argument gets the settings selected.
     """
     dialogTitle = "pgl"
     dialogButtons = "close"
     # reopen where it was last moved to
     dialogPositionKey = "pglLauncher"
 
-    settings = Bool(False, isButton=True, traitDisplayName="Settings", help="Edit pgl settings: the display, resolution, eye tracker and devices each experiment uses")
+    task = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Task: {}", section="Experiment", traitDisplayName="Task", help="Task to run: every subclass of pglTask in pgl and in this session (the selected one is first)")
+    settingsName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Settings: {}", traitDisplayName="Settings to use", help="Settings the task runs with (display, eye tracker, devices and keys): the saved pgl settings, starting with the default ones. Edit them with Settings")
+    setSubjectID = Bool(False, isButton=True, valueTrait="subjectID", displayFormat="subjectID: {}", traitDisplayName="Set subjectID", help="Set the ID of the subject to run (sNNNN: the letter s and four digits, e.g. s0123). Run is enabled once it is set")
+    subjectID = Unicode("", visible=False, help="ID of the subject to run, set with the subjectID button")
+    settings = Bool(False, isButton=True, section="Edit", traitDisplayName="Settings", help="Edit pgl settings: the display, resolution, eye tracker and devices each experiment uses")
     displaySettings = Bool(False, isButton=True, traitDisplayName="Display settings", help="Edit display settings: size, distance, calibrations and color management")
-    eyeTrackerSettings = Bool(False, isButton=True, traitDisplayName="Eye tracker settings", help="Edit settings for the eye tracker of the default pgl settings")
+    eyeTrackerSettings = Bool(False, isButton=True, traitDisplayName="Eye tracker settings", help="Edit settings for the eye tracker of the settings selected above")
     labJackSettings = Bool(False, isButton=True, traitDisplayName="LabJack settings", help="Edit the named LabJack presets")
-    task = List(Unicode(), default_value=[], traitDisplayName="Task", help="Task to run: every subclass of pglTask in pgl and in this session (the selected one is first)")
     taskParameters = Bool(False, isButton=True, traitDisplayName="Task parameters", help="Set the arguments the task is created with (its __init__ parameters), starting from their defaults")
-    run = Bool(False, isButton=True, buttonStyle="run", traitDisplayName="Run", help="Run an experiment with the task and its parameters, using the default pgl settings")
+    run = Bool(False, isButton=True, buttonStyle="run", contingentOn="subjectID", section="", traitDisplayName="Run", help="Run an experiment with the task and its parameters, for the subject and with the settings selected above (enabled once the subjectID is set)")
 
     # ================================================================
     def getButtonNames(self):
@@ -3639,6 +3702,27 @@ class pglLauncher(pglTraitSettings):
         Name of the button that closed the dialog, or None if none was pressed
         """
         return next((name for name in self.getButtonNames() if getattr(self, name)), None)
+
+
+################################################################
+# pglSubjectID
+################################################################
+class pglSubjectID(pglTraitSettings):
+    """
+    The ID of the subject pgl.run() runs, edited with its subjectID button:
+    sNNNN, the letter s followed by four digits (e.g. s0123)
+    """
+    dialogTitle = "Subject ID"
+    subjectID = Unicode("", pattern=r"s[0-9]{4}", patternHint="sNNNN, e.g. s0123", traitDisplayName="subjectID", help="ID of the subject: the letter s followed by four digits, e.g. s0123")
+
+    # ================================================================
+    @classmethod
+    def isValid(cls, subjectID):
+        """
+        Whether subjectID has the form the dialog accepts (the pattern of the subjectID trait)
+        """
+        import re
+        return isinstance(subjectID, str) and re.fullmatch(cls.class_traits()["subjectID"].metadata["pattern"], subjectID) is not None
 
 
 ################################################################

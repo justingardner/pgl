@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox,
     QSlider, QPushButton, QWidget, QScrollArea, QDialogButtonBox, QAbstractSpinBox,
     QStylePainter, QStyleOptionComboBox, QStyle, QMessageBox, QSizePolicy, QListView,
-    QGraphicsDropShadowEffect, QToolTip, QButtonGroup
+    QGraphicsDropShadowEffect, QToolTip, QButtonGroup, QFrame
 )
 from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal, QObject, QEvent
 import html
@@ -307,6 +307,14 @@ class _pglCompactTraitGroup:
 #####################################################################
 # Grey an inline label together with its control
 #####################################################################
+def _pglSetStyleProperty(widget, name, value):
+    """Set a dynamic property used by the stylesheet (e.g. QPushButton[needsValue="true"]) and restyle the widget"""
+    if widget.property(name) == value: return
+    widget.setProperty(name, value)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+
+
 class _pglEnabledMirror(QObject):
     """Keep a label's enabled state equal to its control's, e.g. under contingentOn."""
     # ================================================================
@@ -367,7 +375,24 @@ class _pglTraitsDialog(QDialog):
         _dialog.enable(traitName, isEnabled)
         _dialog.visible(traitName, isVisible)
         _dialog.set(traitName, value)
+
+    Trait metadata fullWidth=True shows a control without its label, spanning the
+    row at the height and font of the full width action buttons (isButton=True).
+    An action button with valueTrait="name" sets that trait (in the caller): it
+    shows the trait's value once it has one, and until then is highlighted
+    (green) as something still to do. A text trait with pattern=r"..." (a regular
+    expression the whole text must match, with patternHint shown when it is
+    empty) refuses characters that can't lead to a match and keeps the dialog
+    from closing with OK until it matches. contingentOn="name" enables a control
+    while that trait is True (Bool) or not empty (text or list). displayFormat
+    (e.g. "Task: {}") is how a dropdown shows its choice (the list of choices is
+    plain) and how a valueTrait button shows its value. section="Title" on a trait
+    starts a section: a header with the title and a thin line above it (an empty
+    title adds only space).
     """
+    # height of full width controls: action buttons (a run button is double) and fullWidth=True traits
+    fullWidthHeight = 40
+
     def __init__(self, settings, parent=None, title="Settings"):
         super().__init__(parent)
 
@@ -380,6 +405,9 @@ class _pglTraitsDialog(QDialog):
             self._contingentFields = []
             self._contingentWarnings = set()
             self._compactGroups = []
+            # text fields with a pattern (see _addText) and buttons showing a value (see _addActionButton)
+            self._patternFields = []
+            self._valueButtons = []
 
             self._updatingWidget = False
             self.accepted_ = False
@@ -453,6 +481,7 @@ class _pglTraitsDialog(QDialog):
         entry = self.traitWidgets.get(key, {}).get(traitName)
         if entry is None: return
         entry["layout"].setRowVisible(entry["widget"], bool(isVisible))
+        if entry.get("sectionHeader") is not None: entry["layout"].setRowVisible(entry["sectionHeader"], bool(isVisible))
 
     def set(self, traitName, value, settingsKey=None):
         """Update a displayed control without committing another model edit."""
@@ -2000,7 +2029,26 @@ class _pglTraitsDialog(QDialog):
 
         button.clicked.connect(onClick)
         self._register(traitName, trait, button, lambda value: None, layout, settingsKey, fullWidth=True)
-        button.setMinimumHeight(80 if isRun else 40)
+        button.setMinimumHeight(2 * self.fullWidthHeight if isRun else self.fullWidthHeight)
+
+        # valueTrait: a button that sets another trait shows that trait's value once it has
+        # one, and until then is highlighted as something still to do (see _refreshValueButtons)
+        valueTrait = trait.metadata.get("valueTrait")
+        if valueTrait:
+            self._valueButtons.append({"button": button, "owner": settingsObject, "valueTrait": valueTrait, "label": button.text(), "displayFormat": trait.metadata.get("displayFormat", "{}")})
+            self._refreshValueButtons()
+
+    # ================================================================
+    def _refreshValueButtons(self):
+        """
+        Update the buttons with valueTrait metadata: the value of the trait they set
+        once it has one (shown with displayFormat, e.g. "subjectID: {}"), else their
+        label, highlighted (needsValue) while it is empty
+        """
+        for entry in self._valueButtons:
+            value = getattr(entry["owner"], entry["valueTrait"], None)
+            entry["button"].setText(entry["displayFormat"].format(value) if value else entry["label"])
+            _pglSetStyleProperty(entry["button"], "needsValue", not value)
 
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- Text / Path -----
@@ -2022,6 +2070,25 @@ class _pglTraitsDialog(QDialog):
 
         edit.textChanged.connect(onChange)
 
+        # pattern: a regular expression the whole text must match (e.g. r"s[0-9]{4}").
+        # Characters that can't lead to a match are refused, text that does not match
+        # yet is marked, and OK waits until it matches (see _onOk)
+        pattern = trait.metadata.get("pattern")
+        if pattern:
+            import re
+            from PySide6.QtGui import QRegularExpressionValidator
+            from PySide6.QtCore import QRegularExpression
+            # the validator anchors the expression, so partial input that could still match is allowed
+            edit.setValidator(QRegularExpressionValidator(QRegularExpression(pattern), edit))
+            hint = trait.metadata.get("patternHint")
+            if hint: edit.setPlaceholderText(hint)
+            def markInvalid():
+                text = edit.text()
+                _pglSetStyleProperty(edit, "invalid", bool(text) and re.fullmatch(pattern, text) is None)
+            edit.textChanged.connect(lambda text: markInvalid())
+            markInvalid()
+            self._patternFields.append({"edit": edit, "pattern": pattern, "hint": hint, "traitName": traitName})
+
         def setter(value):
             # Retargeting a profile must not generate another edit/commit.
             wasBlocked = edit.blockSignals(True)
@@ -2029,6 +2096,7 @@ class _pglTraitsDialog(QDialog):
                 edit.setText(str(value) if value is not None else "")
             finally:
                 edit.blockSignals(wasBlocked)
+            if pattern: markInvalid()
 
         if not trait.metadata.get("isPath", False):
             self._register(traitName, trait, edit, setter, layout, settingsKey)
@@ -2173,6 +2241,7 @@ class _pglTraitsDialog(QDialog):
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     def _addEnum(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
         combo = CenteredComboBox()
+        combo.displayFormat = trait.metadata.get("displayFormat", "{}")
 
         enumValues = list(trait.values)   # fixed allowed values, preserve original types
 
@@ -2215,6 +2284,7 @@ class _pglTraitsDialog(QDialog):
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     def _addList(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
         combo = CenteredComboBox()
+        combo.displayFormat = trait.metadata.get("displayFormat", "{}")
 
         options = list(current) if current else []
         comboValues = options.copy()   # preserve original types
@@ -2566,9 +2636,11 @@ class _pglTraitsDialog(QDialog):
     # Helpers
     #########################################
     def _register(self, traitName, trait, widget, setter, layout=None, settingsKey=None, fullWidth=False):
-        # fullWidth: no label; the widget spans the label and field columns
+        # fullWidth: no label; the widget spans the label and field columns. A trait asks
+        # for it with fullWidth=True metadata (e.g. a dropdown shown like the action buttons)
         if layout is None:
             layout = self.formLayout
+        if trait is not None and trait.metadata.get("fullWidth", False): fullWidth = True
 
         traitLabel = traitName
         if trait is not None and "traitDisplayName" in trait.metadata:
@@ -2584,6 +2656,13 @@ class _pglTraitsDialog(QDialog):
 
         widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         widget.setMinimumHeight(30)
+        # full width controls match the action buttons: their height, and their font
+        # (fullWidth property in the stylesheet)
+        if fullWidth:
+            widget.setMinimumHeight(self.fullWidthHeight)
+            widget.setProperty("fullWidth", True)
+            # a combo box sized to its contents does not grow with the row
+            if isinstance(widget, QComboBox): widget.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
 
         if settingsKey is None:
             settingsKey = ("root",)
@@ -2600,15 +2679,50 @@ class _pglTraitsDialog(QDialog):
             "settingsKey": settingsKey,
         }
 
+        # section: a titled header above the first trait of a section (see _addSectionHeader)
+        sectionHeader = None
+        if trait is not None and trait.metadata.get("section") is not None:
+            sectionHeader = self._addSectionHeader(trait.metadata["section"], layout)
+            self.traitWidgets[settingsKey][traitName]["sectionHeader"] = sectionHeader
+
         if fullWidth: layout.addRow(widget)
         else: layout.addRow(label, widget)
 
         # Keep hidden controls registered for later visibility changes.
         if trait is not None and not trait.metadata.get("visible", True):
             layout.setRowVisible(widget, False)
+            if sectionHeader is not None: layout.setRowVisible(sectionHeader, False)
 
         if trait is not None:
             widget.setEnabled(bool(trait.metadata.get("enabled", True)))
+
+    # ================================================================
+    def _addSectionHeader(self, title, layout):
+        """
+        Add a section header row: the title, small and uppercase, and a thin line across
+        the rest of the row, with space above it (none at the top of the dialog). An
+        empty title adds only the space, e.g. to set a control apart from the section
+        above it. Returns the header widget.
+        """
+        header = QWidget()
+        header.setObjectName("sectionHeader")
+        headerLayout = QHBoxLayout(header)
+        # space above, unless this is the first row shown
+        isFirst = not any(layout.isRowVisible(row) for row in range(layout.rowCount()))
+        headerLayout.setContentsMargins(0, 0 if isFirst else 12, 0, 2)
+        headerLayout.setSpacing(8)
+        if title:
+            label = QLabel(str(title).upper())
+            label.setObjectName("sectionTitle")
+            headerLayout.addWidget(label)
+            line = QFrame()
+            line.setObjectName("sectionLine")
+            line.setFixedHeight(1)
+            line.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            headerLayout.addWidget(line, 1, Qt.AlignVCenter)
+        header.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        layout.addRow(header)
+        return header
 
     def addButtonRow(self, name, buttons, displayName=None, layout=None, settingsKey=None):
         row = QWidget()
@@ -2644,6 +2758,16 @@ class _pglTraitsDialog(QDialog):
             
     def _onOk(self):
         """Validate edits, reset invalid values to defaults, and accept."""
+        # text fields with a pattern must match it before the dialog closes
+        import re
+        for field in self._patternFields:
+            edit = field["edit"]
+            if not edit.isVisibleTo(self) or not edit.isEnabled(): continue
+            if re.fullmatch(field["pattern"], edit.text()) is None:
+                _pglSetStyleProperty(edit, "invalid", True)
+                edit.setFocus()
+                QToolTip.showText(edit.mapToGlobal(QPoint(0, edit.height())), f"Enter {field['hint'] or 'text matching ' + field['pattern']}", edit)
+                return
         validator = getattr(self.settings, "validateSettings", None)
         if callable(validator): validator()
 
@@ -2847,6 +2971,8 @@ class _pglTraitsDialog(QDialog):
 
         /* Full width action buttons (isButton=True traits) */
         QPushButton#actionButton { font-size: 15px; padding: 9px 20px; }
+        /* Other full width controls (fullWidth=True traits) match them */
+        QComboBox[fullWidth="true"] { font-size: 15px; }
         QPushButton#runButton {
             background-color: #2e9d4f;
             border: 1px solid #2e9d4f;
@@ -2855,6 +2981,30 @@ class _pglTraitsDialog(QDialog):
             font-weight: bold;
         }
         QPushButton#runButton:hover { background-color: #37b45c; }
+        /* a disabled run button is gray like other disabled buttons */
+        QPushButton#runButton:disabled {
+            background-color: #2a2c30;
+            border: 1px solid #2f3136;
+            color: #6b6e73;
+            font-weight: normal;
+        }
+        /* a button whose value is still to be set (valueTrait) is highlighted like run */
+        QPushButton[needsValue="true"] {
+            background-color: #2e9d4f;
+            border: 1px solid #2e9d4f;
+            color: #ffffff;
+        }
+        QPushButton[needsValue="true"]:hover { background-color: #37b45c; }
+        /* section headers (section metadata) */
+        QLabel#sectionTitle {
+            color: #6b7078;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 1px;
+        }
+        QFrame#sectionLine { background-color: #c8cacd; border: none; }
+        /* text that does not match its pattern yet */
+        QLineEdit[invalid="true"] { border: 1px solid #e5534b; }
 
         /* Spin box adjustment buttons */
         QPushButton#halfSizeButton {
@@ -2981,7 +3131,8 @@ class _pglTraitsDialog(QDialog):
         """
         Apply contingentOn metadata to registered fields.
 
-        The controlling trait must be a Boolean on the same settings object.
+        The controlling trait must be on the same settings object: a Boolean (enabled
+        while True), or text or a list (enabled while not empty).
         Missing or invalid dependencies warn once per object/field and are
         ignored. Explicit enabled=False metadata always takes precedence.
         A dependent settings list also gates the editors for its selected item.
@@ -3005,16 +3156,19 @@ class _pglTraitsDialog(QDialog):
 
             if controllerName:
                 if not isinstance(controllerName, str):
-                    problem = "contingentOn must name a Boolean trait."
+                    problem = "contingentOn must name a Boolean, text or list trait."
                 else:
                     controller = owner.traits().get(controllerName)
 
                     if controller is None:
                         problem = f"controlling trait '{controllerName}' does not exist."
-                    elif not isinstance(controller, Bool):
-                        problem = f"controlling trait '{controllerName}' is not Boolean."
-                    else:
+                    elif isinstance(controller, Bool):
                         enabled = enabled and bool(getattr(owner, controllerName))
+                    elif isinstance(controller, (Unicode, List)):
+                        # text or a list: enabled once it is not empty
+                        enabled = enabled and len(getattr(owner, controllerName) or "") > 0
+                    else:
+                        problem = f"controlling trait '{controllerName}' is not Boolean, text or a list."
 
             if problem is not None:
                 # Ignore the invalid dependency, preserving ordinary behavior.
@@ -3037,7 +3191,10 @@ class _pglTraitsDialog(QDialog):
 
         for widget, enabled in enabledByWidget.items():
             widget.setEnabled(enabled)
-            
+
+        # buttons that show the value they set follow edits too
+        self._refreshValueButtons()
+
     ################################################################
     # Compact rows explicitly started by existing layout metadata
     ################################################################
@@ -3111,6 +3268,8 @@ class _pglTraitsDialog(QDialog):
         def inlineKind(entry):
             """How a control appears in a shared row, or None if it cannot share one."""
             trait, widget = entry.get("trait"), entry["widget"]
+            # full width controls (action buttons, fullWidth=True) span the whole row
+            if metadata(entry).get("fullWidth", False) or metadata(entry).get("isButton", False): return None
             if isinstance(trait, Bool): return "checkbox" if isinstance(widget, QCheckBox) else None
             # settings lists add dependent rows; paths and set buttons are composite editors
             if isinstance(trait, List) and "settingsListKey" in trait.metadata: return None
@@ -3505,6 +3664,9 @@ class _RetargetableProxy:
 # subclassed UI elements for customization
 #####################################################################
 class CenteredComboBox(QComboBox):
+    # format of the choice shown when closed (e.g. "Task: {}"); the list of choices shows them plainly
+    displayFormat = "{}"
+
     def paintEvent(self, event):
         painter = QStylePainter(self)
         opt = QStyleOptionComboBox()
@@ -3512,7 +3674,7 @@ class CenteredComboBox(QComboBox):
         painter.drawComplexControl(QStyle.CC_ComboBox, opt)
         opt.currentText = ""  # suppress default left-aligned text
         painter.drawControl(QStyle.CE_ComboBoxLabel, opt)
-        painter.drawText(self.rect(), Qt.AlignCenter, self.currentText())
+        painter.drawText(self.rect(), Qt.AlignCenter, self.displayFormat.format(self.currentText()))
         
 class ScrollableFigureCanvas(FigureCanvasQTAgg):
     def wheelEvent(self, event):
