@@ -123,7 +123,7 @@ class pglBase:
     ################################################################
     # Open a screen
     ################################################################
-    def open(self, whichScreen=None, screenWidth=None, screenHeight=None, screenX=None, screenY=None, backgroundColor=None, stable=False, mglMetalPath=None):
+    def open(self, whichScreen=None, screenWidth=None, screenHeight=None, screenX=None, screenY=None, backgroundColor=None, shieldWindow=True, stable=False, mglMetalPath=None):
         """
         Open a screen on the specified display.
 
@@ -135,6 +135,9 @@ class pglBase:
             If screenWidth and screenHeight are not provided, the screen will open full screen
             screenX (int, optional): The x-coordinate of the screen in pixels.
             screenY (int, optional): The y-coordinate of the screen in pixels
+            shieldWindow (bool, optional): Keep the window above other apps' windows, dialogs and
+                                     notifications, so a pop-up can't cover the stimulus (default True).
+                                     See setWindowShield.
 
             Advanced arguments for debugging:
             stable (bool, optional): If True, forces the use of a stable version of the mglMetal application,
@@ -217,6 +220,11 @@ class pglBase:
 
         # set the window location and size
         self.setWindowFrameInDisplay(whichScreen, screenX, screenY, screenWidth, screenHeight)
+
+        # keep the window above pop-ups (set before going fullscreen, so
+        # mglMetal keeps the level through the fullscreen transition)
+        self.windowShielded = False
+        if shieldWindow: self.setWindowShield(True)
 
         # set full screen if requested
         if fullScreen: 
@@ -797,6 +805,120 @@ class pglBase:
             pglMessages.warning("Error setting fullscreen mode",level=1)
             return False
         return True
+
+    ################################################################
+    # setWindowShield
+    ################################################################
+    def setWindowShield(self, shield=True):
+        """
+        Keep the window above other apps' windows.
+
+        A shielded window is drawn at the shielding level that macOS uses for
+        captured displays: above other apps' windows, dialogs, notifications
+        and the Dock, so that a pop-up (an update or permission prompt, for
+        example) can't cover the stimulus or a calibration measurement.
+        open() shields the window unless called with shieldWindow=False
+        (experiments follow the shieldWindow setting in pgl.settings()).
+
+        A shielded window also covers pgl's own dialogs and other apps on its
+        display, which matters for a window on the display you work on.
+
+        Args:
+            shield (bool): True to shield the window, False for the normal window level.
+
+        Returns:
+            bool: True if the window level was set, False otherwise.
+        """
+        if self.s is None:
+            pglMessages.warning("No screen is open", level=1)
+            return False
+        if self.s.getCommandValue("mglSetWindowLevel") is None:
+            pglMessages.warning(f"metal/mglCommandTypes.h has no mglSetWindowLevel command, so pop-ups could cover the screen. Update metal/mglCommandTypes.h and {self.metalAppName}.", level=1)
+            return False
+        try:
+            self.pauseInterrupts()
+            if not self.s.writeCommandWithValue("mglSetWindowLevel", bool(shield)): return False
+            # an older mglMetal acknowledges a command it does not know, then discards it without results
+            ack = self.s.readAck()
+            if ack is None or not self.s.waitForData(3.0):
+                pglMessages.warning(f"This version of mglMetal can't keep its window above other apps, so pop-ups could cover the screen. Update {self.metalAppName}.", level=1)
+                return False
+            self.commandResults = self.s.readCommandResults(ack)
+        finally:
+            self.restoreInterrupts()
+        if self.commandResults is None or not np.all(self.commandResults.get("success", 0)):
+            pglMessages.warning("mglMetal could not set its window level, so pop-ups could cover the screen.", level=1)
+            return False
+        self.windowShielded = bool(shield)
+        return True
+
+    ################################################################
+    # getCoveringWindows
+    ################################################################
+    def getCoveringWindows(self):
+        """
+        List the windows that are on top of pgl's window and overlap it, such
+        as a dialog or notification from another app, or one of pgl's own
+        dialogs. A shielded window (see setWindowShield) should have none.
+        The cursor, the microphone/camera privacy indicator and the Dock's
+        transparent full screen window are always on top and not listed.
+
+        Returns:
+            list of dict, one per covering window, front to back, with
+            'owner' (app name), 'pid', 'layer' (window level) and 'bounds'
+            (x, y, width, height in points, origin at the top left of the
+            main display). Empty if nothing covers the window, no screen is
+            open, or the windows could not be listed.
+        """
+        if self.s is None: return []
+        try:
+            import Quartz
+        except Exception as error:
+            pglMessages.warning(f"Could not load Quartz to list windows ({error}). Install pyobjc-framework-Quartz in the PGL Python environment.", level=1)
+            return []
+
+        # pid of this screen's mglMetal (looked up once per connection, since it uses lsof)
+        if getattr(self.s, "rendererPID", None) is None: self.s.rendererPID = self.s.getPID()
+        pid = self.s.rendererPID
+        if pid is None: return []
+
+        # on screen windows, front to back
+        windows = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements, Quartz.kCGNullWindowID) or []
+        def bounds(window):
+            b = window.get("kCGWindowBounds", {})
+            return (float(b.get("X", 0)), float(b.get("Y", 0)), float(b.get("Width", 0)), float(b.get("Height", 0)))
+
+        # pgl's window is the largest one this mglMetal has on screen
+        ownIndex, ownArea = None, 0
+        for index, window in enumerate(windows):
+            if window.get("kCGWindowOwnerPID") != pid: continue
+            x, y, width, height = bounds(window)
+            if width * height > ownArea: ownIndex, ownArea = index, width * height
+        if ownIndex is None: return []
+        ownX, ownY, ownWidth, ownHeight = bounds(windows[ownIndex])
+
+        # whole display rectangles, to recognize the Dock's full screen window
+        error, displayIDs, numDisplays = Quartz.CGGetActiveDisplayList(32, None, None)
+        displayRects = set()
+        for displayID in (displayIDs or [])[:numDisplays]:
+            rect = Quartz.CGDisplayBounds(displayID)
+            displayRects.add((float(rect.origin.x), float(rect.origin.y), float(rect.size.width), float(rect.size.height)))
+
+        # visible windows of other processes in front of it that overlap it
+        covering = []
+        for window in windows[:ownIndex]:
+            if window.get("kCGWindowOwnerPID") == pid: continue
+            if float(window.get("kCGWindowAlpha", 1)) <= 0: continue
+            owner, name = window.get("kCGWindowOwnerName"), window.get("kCGWindowName")
+            x, y, width, height = bounds(window)
+            # macOS always has these above other windows: the cursor and the microphone/camera
+            # privacy indicator (above even the shielding level), and the Dock's transparent full
+            # screen window (Dock items and notifications are other windows, which are reported)
+            if owner == "Window Server" and name in ("Cursor", "StatusIndicator"): continue
+            if owner == "Dock" and (x, y, width, height) in displayRects: continue
+            if x >= ownX + ownWidth or ownX >= x + width or y >= ownY + ownHeight or ownY >= y + height: continue
+            covering.append({"owner": str(owner or "unknown"), "pid": int(window.get("kCGWindowOwnerPID", -1)), "layer": int(window.get("kCGWindowLayer", 0)), "bounds": (x, y, width, height)})
+        return covering
 
     ################################################################
     # getTimestamps

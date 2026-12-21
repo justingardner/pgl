@@ -3132,6 +3132,7 @@ class pglSettings(pglTraitSettings):
     manualPreStart = Bool(False, help="Whether to manually start the experiment before the volume trigger")
     verbose = Bool(False, help="Typically set to False so that only essential messages and warnings are printed during experiment run")
     hideCursor = Bool(False, help="Hide cursor when screen initializes")
+    shieldWindow = Bool(True, help="Keep the screen above other apps' windows, dialogs and notifications, so that a pop-up (an update or permission prompt, for example) can't cover the stimulus. A shielded screen also covers pgl's own dialogs and other apps on its display, so turn this off for a window on the display you work on. See pgl.setWindowShield")
     startScreen = List(Unicode(), default_value=["fixation cross", "blank", "waiting message"],help="What to show on the screen before the experiment starts.")
     closeScreenOnEnd = Bool(True, rowLabel='end experiment', help="Whether to close the screen when the experiment ends")
     saveAbortedRunsToTrash = Bool(True, help="When a run is detected as aborted, saves that run into trash of the session directory")

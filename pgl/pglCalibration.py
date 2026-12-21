@@ -65,6 +65,8 @@ class pglLuminanceCalibrationDevice():
     # whether the device needs its first command a set time after power on (settings.remoteModeDelay)
     hasRemoteModeDelay = False
     spectrumUnits = "W/(sr m2 nm)"
+    # check that nothing covers the screen being measured, set by pglDisplayCalibration (see _measureUncovered)
+    coveringCheck = None
 
     # ================================================================
     def __init__(self, settings=None, port=None, verbose=True):
@@ -316,7 +318,7 @@ class pglLuminanceCalibrationDevice():
         '''
         if not self._checkConnected(): return (None, None, None)
         self.lastError = None
-        result = self._measure()
+        result = self._measureUncovered(self._measure)
         if result is None: return (None, None, None)
         luminance, x, y = result
         self.lastMeasurement = {"luminance": luminance, "x": x, "y": y}
@@ -336,11 +338,28 @@ class pglLuminanceCalibrationDevice():
             pglMessages.warning(f"{self.description} cannot measure spectra. Use a spectroradiometer such as the PR650.")
             return None
         if not self._checkConnected(): return None
-        result = self._measureSpectrum()
+        result = self._measureUncovered(self._measureSpectrum)
         if result is None: return None
         wavelength, radiance = result
         if self.verbose: self._print(f"Spectrum: {len(wavelength)} wavelengths {wavelength[0]:g}-{wavelength[-1]:g} nm, peak {np.max(radiance):.4g} {self.spectrumUnits} at {wavelength[np.argmax(radiance)]:g} nm")
         return (wavelength, radiance)
+
+    # ================================================================
+    def _measureUncovered(self, measureFunction):
+        '''
+        Make a measurement with measureFunction while no other window covers the screen. With a
+        coveringCheck (set by pglDisplayCalibration), waits until nothing covers the screen before
+        measuring, and retakes a measurement if a window covered the screen when it finished.
+        Returns what measureFunction returns, or None if the calibration was aborted while waiting.
+        '''
+        check = self.coveringCheck
+        if check is None: return measureFunction()
+        while True:
+            # wait for the screen to be clear (False if the calibration was aborted meanwhile)
+            if not check(wait=True): return None
+            result = measureFunction()
+            if check(wait=False): return result
+            pglMessages.warning("A window covered the screen while it was being measured, so the measurement will be retaken.", level=1)
 
     # ================================================================
     def _checkConnected(self):
@@ -923,6 +942,8 @@ class pglDisplayCalibration():
                 return False
             self.luminanceCalibrationDevice = luminanceCalibrationDevice        
             self.luminanceCalibrationDevice.verbose = False
+            # measurements wait while another window covers the calibration screen
+            self.luminanceCalibrationDevice.coveringCheck = self._screenUncovered
         return True
 
     def addDigitalIODevice(self, digitalIODevice : pglDigitalIODevice = None):
@@ -992,6 +1013,29 @@ class pglDisplayCalibration():
             pglMessages.print("")
             pglMessages.printHeader(f"{e.settings.endKey} pressed: stopping the calibration")
         return self.aborted
+
+    # ================================================================
+    def _screenUncovered(self, wait=True):
+        '''
+        Whether no other window covers the calibration screen (see pgl.getCoveringWindows), so
+        that it can be measured. With wait, a covered screen is reported, then waited on until it
+        is clear and has had colorSettleTime to settle. Returns True when the screen is clear (or
+        no screen is open), False if it is covered (without wait) or if the end key (escape) was
+        pressed while waiting.
+        '''
+        if not self.pgl.isOpen(): return True
+        covering = self.pgl.getCoveringWindows()
+        if not covering: return True
+        if not wait: return False
+        owners = ", ".join(sorted({window["owner"] for window in covering}))
+        pglMessages.warning(f"A window from {owners} is covering the calibration screen. Measurements are paused until it is closed. Close it, or press the end key to abort. Shielding the screen (the shieldWindow setting in pgl.settings()) keeps pop-ups from covering it.", level=1)
+        while covering:
+            if self._checkAbort(): return False
+            self.pgl.waitSecs(0.5)
+            covering = self.pgl.getCoveringWindows()
+        pglMessages.print("Nothing covers the calibration screen now, resuming measurements.")
+        self.pgl.waitSecs(self.colorSettleTime)
+        return True
 
     # ================================================================
     def _abortCalibration(self, e=None):

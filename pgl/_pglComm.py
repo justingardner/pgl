@@ -148,6 +148,36 @@ class _pglComm:
         # write the command value to the socket
         self.write(commandValue)
         return True
+
+    def writeCommandWithValue(self, commandName, value):
+        """
+        Write a command and its one uint32 argument in a single send, so that they
+        arrive together. Use for a command that an older mglMetal may not know: it
+        acknowledges the command, then discards the data that has arrived, which
+        then includes the argument (sent separately, a late argument would be read
+        as further commands).
+
+        Returns:
+            bool: True if the command was sent, False otherwise.
+        """
+        if not self.s:
+            pglMessages.warning("Not connected to socket", level=1)
+            return False
+        commandValue = self.getCommandValue(commandName)
+        if commandValue is None:
+            pglMessages.warning(f"Command '{commandName}' not found", level=1)
+            return False
+        packedValue = struct.pack('@I', np.uint32(value))
+        # log the command and its argument for replay like writeCommand and write do
+        if self.pgl.commandRecording:
+            self.pgl.logCommandValue(commandValue)
+            self.pgl.logCommandData(packedValue)
+        try:
+            self.s.sendall(struct.pack('@H', commandValue) + packedValue)
+        except Exception as e:
+            pglMessages.warning(f"Error sending message: {e}")
+            return False
+        return True
     def replayCommand(self, commandData):
         """
         Replay a command to the socket.
@@ -328,6 +358,18 @@ class _pglComm:
             bytesReceived += len(chunk)  # Update the count of received bytes
 
         return packed
+
+    def waitForData(self, timeout):
+        '''
+        Wait up to timeout seconds for data from mglMetal. Returns True if data is
+        ready to read. Use before reading the reply to a command that an older
+        mglMetal may not know (it discards unknown commands without replying),
+        so that the read does not block forever.
+        '''
+        if not self.s: return False
+        import select
+        readable, _, _ = select.select([self.s], [], [], timeout)
+        return bool(readable)
 
     def readAck(self):
         """

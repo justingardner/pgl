@@ -1268,7 +1268,7 @@ class pglExperiment(pglExperimentBase):
 
             if self.state.display.uuid == "windowed":
                 # Open the screen.
-                self.pgl.open(0, screenWidth=self.state.display.windowSize[0], screenHeight=self.state.display.windowSize[1], backgroundColor=backgroundColor)
+                self.pgl.open(0, screenWidth=self.state.display.windowSize[0], screenHeight=self.state.display.windowSize[1], backgroundColor=backgroundColor, shieldWindow=getattr(self.settings, "shieldWindow", True))
                 if not self.pgl.isOpen(): raise RuntimeError("Failed to open windowed screen.")
                 self.pgl.setWindowFrameInDisplay(
                     0,
@@ -1310,7 +1310,7 @@ class pglExperiment(pglExperimentBase):
                         )
 
                 # Open the screen.
-                self.pgl.open(whichScreen=whichScreen, backgroundColor=backgroundColor)
+                self.pgl.open(whichScreen=whichScreen, backgroundColor=backgroundColor, shieldWindow=getattr(self.settings, "shieldWindow", True))
 
             if not self.pgl.isOpen(): raise RuntimeError("Failed to open screen.")
 
