@@ -4691,6 +4691,78 @@ class pglDatabase:
             "displayedIDs": displayedIDs, "matchedIDs": matchedIDs,
         }
 
+    # ++++++++++++++++++++++++++++ getSavedRawRuns ++++++++++++++++++++++++++++
+    # User-facing database API. Used by the Upload to database button of pgl.run().
+    @staticmethod
+    @_postgresReadAvailability
+    def getSavedRawRuns(runPaths, *, postgres=None, settings=None, settingsName=None, sslRootCert=None):
+        """Which behavioral runs are already saved in a raw database checkpoint.
+
+        Raw checkpoints hold each run's acquisition files unchanged, so a run
+        is saved when a complete, undeleted raw checkpoint holds a file with
+        the same contents as its experimentSettings.json (which names the run
+        and its start time). Files are matched by SHA-256, so this is one
+        quick query: nothing is read from database storage.
+
+        Args:
+            runPaths (list of str): run directories, e.g.
+                ~/data/barMappingTask/s0123/20261222/143005
+            settings, settingsName: database settings (the default ones if None)
+
+        Returns:
+            dict: {runPath: sessionID of the first raw checkpoint holding the run,
+            or None if it is not saved}. Runs without a readable
+            experimentSettings.json are left out. None if no database is
+            configured, False if it can't be reached.
+
+        Example:
+            saved = pglDatabase.getSavedRawRuns(runPaths)
+            notSaved = [runPath for runPath, sessionID in saved.items() if sessionID is None]
+        """
+        from psycopg.rows import tuple_row
+
+        # hash each run's experimentSettings.json
+        digests = {}
+        for runPath in runPaths:
+            try:
+                filesystem, path = url_to_fs(str(runPath))
+                with filesystem.open(posixpath.join(path, "experimentSettings.json"), "rb") as source:
+                    digests[runPath] = hashlib.sha256(source.read()).hexdigest()
+            except OSError:
+                continue
+        if not digests: return {}
+
+        postgres = pglDatabase._printPostgres(postgres, settings=settings, settingsName=settingsName)
+        if postgres is None: return None
+
+        statement = sql.SQL("""
+            SELECT content.sha256, MIN(checkpoint.session_id)
+            FROM {files} AS content
+            JOIN {links} AS link ON link.file_id = content.file_id
+            JOIN {sessions} AS checkpoint ON checkpoint.session_id = link.session_id
+            WHERE content.sha256 = ANY(%s::text[])
+              AND link.name ~ '^runs/[0-9]+/experimentSettings[.]json$'
+              AND checkpoint.parent_session_id IS NULL
+              AND checkpoint.status = 'complete'
+              AND checkpoint.deleted_at IS NULL
+              AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
+              AND link.deleted_at IS NULL
+              AND content.deleted_at IS NULL
+            GROUP BY content.sha256
+        """).format(
+            files=sql.Identifier(postgres.databaseSchema, "files"),
+            links=sql.Identifier(postgres.databaseSchema, "session_files"),
+            sessions=sql.Identifier(postgres.databaseSchema, "session"),
+        )
+
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            with connection.cursor(row_factory=tuple_row) as cursor:
+                cursor.execute(statement, (sorted(set(digests.values())),))
+                savedIn = dict(cursor.fetchall())
+
+        return {runPath: savedIn.get(digest) for runPath, digest in digests.items()}
+
     # +++++++++++++++++++++++++++++ printStorage ++++++++++++++++++++++++++++
     # User-facing database API. Also reached through print(storage=True).
     @staticmethod

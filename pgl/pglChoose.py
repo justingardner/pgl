@@ -471,7 +471,9 @@ class pglChoose():
         Choose experiment runs using import settings.
 
         Path precedence:
-            1. fullDataPath: direct path to a run, without a dialog.
+            1. fullDataPath: direct path to a run, without a dialog (with
+               allowMultipleRuns=True, also a list of run paths, e.g. all the
+               runs of a session).
             2. dataPath: explicit experiment hierarchy root.
             3. settings.experimentPath: supplied or saved import settings.
 
@@ -488,6 +490,18 @@ class pglChoose():
             a single path. On cancellation or failure, filesystem is None.
         """
         import posixpath
+
+        # A list of full paths selects those runs directly (all on the first one's filesystem)
+        if allowMultipleRuns and isinstance(fullDataPath, (list, tuple)):
+            if not fullDataPath:
+                pglMessages.warning("fullDataPath is an empty list. Pass the paths of the runs to load.")
+                return (None, None, None)
+            selectedPaths = []
+            for path in fullDataPath:
+                filesystem, runPaths, filesystemPrefix = cls.getExperimentPath(fullDataPath=path, filesystem=filesystem, filesystemPrefix=filesystemPrefix, allowMultipleRuns=True)
+                if filesystem is None: return (None, None, filesystemPrefix)
+                selectedPaths += runPaths
+            return (filesystem, selectedPaths, filesystemPrefix)
 
         # An explicit full path identifies a run directly.
         if fullDataPath:

@@ -9,6 +9,7 @@
 # Import modules
 #############
 from .pglExperiment import pglTask
+from traitlets import Unicode
 from .pglStaircase import pglStaircaseUpDown
 from .pglParameter import pglParameter
 from .pglMessages import pglMessages
@@ -19,7 +20,10 @@ import numpy as np
 #############
 # Fixation task: 2AFC on which arm of the fixation cross dims
 #############
-class pglFixationTaskLeftRight(pglTask):    
+class pglFixationTaskLeftRight(pglTask):
+    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    taskName = Unicode("Fixation Task Left Right")
+
     ########################
     def __init__(self, pgl, demo=False):
         super().__init__(pgl)
@@ -31,9 +35,6 @@ class pglFixationTaskLeftRight(pglTask):
         else:
             fixSize = 1.0
             slowDownFactor = 1
-        
-        # task name
-        self.settings.taskName = "Fixation Task Left Right"
         
         # keep fixed parameters in settings (so they get saved)
         self.settings.config.fixSize = fixSize
@@ -123,11 +124,12 @@ class pglFixationTaskLeftRight(pglTask):
 # Set up bar task
 class pglBarTask(pglTask):
     
+    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    taskName = Unicode("Bar Mapping Task")
+
     ########################
     def __init__(self, pgl, volumePeriod=1.0, barSweepPeriod=24.0, sweepWidth=None, sweepHeight=None, randomSeed=None):
         super().__init__(pgl)
-
-        self.settings.taskName = "Bar Mapping Task"
 
         # Validate timing independently of the screen, so runDuration is
         # available before initScreen() for recording-capacity estimates.
@@ -349,6 +351,9 @@ class pglBarTask(pglTask):
 # test task for testing settings
 ##############################################
 class pglTestTask(pglTask):
+    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    taskName = Unicode("Test Task")
+
     responseText = ""
     eventDescription = ""
     # frame buffer bit depth text, worked out once the screen is open
@@ -480,12 +485,12 @@ class pglTestTask(pglTask):
 ##############################################
 class pglEyeTrackingCalibrationTask(pglTask):
     
+    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    taskName = Unicode("Eye Tracking Calibration")
+
     ########################
     def __init__(self, pgl):
         super().__init__(pgl)
-
-        # task name
-        self.settings.taskName = "Eye Tracking Calibration"
 
     ########################
     def configure(self, e):
@@ -822,12 +827,12 @@ class pglEyeTrackingCalibrationTask(pglTask):
 ##############################################
 class pglMessageAckTask(pglTask):
     
+    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    taskName = Unicode("Acknowledge Message")
+
     ########################
     def __init__(self, pgl, message="Hit any button to continue", ackKey='space'):
         super().__init__(pgl)
-
-        # task name
-        self.settings.taskName = "Acknowledge Message"
 
         # set seglens
         self.settings.seglen = [np.inf]

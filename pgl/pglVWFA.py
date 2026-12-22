@@ -9,6 +9,7 @@
 # Import modules
 #############
 from .pglExperiment import pglTask
+from traitlets import Unicode
 from .pglStaircase import pglStaircaseUpDown
 import numpy as np
 from .pglParameter import pglParameter, pglParameterNestedBlock
@@ -62,6 +63,9 @@ def _gray_to_rgba_pil(img_uint8: np.ndarray) -> PILImage.Image:
 
 class pglVWFATask(pglTask):
 
+    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    taskName = Unicode("VWFA Task")
+
     # Condition index (stimType, fontType)
     CONDITION_NAMES = ["highFreqWords", "pseudowords", "consonants", "falseFonts"]
     FONT_NAMES = ["Sloan", "Courier"]
@@ -87,7 +91,6 @@ class pglVWFATask(pglTask):
         self._instStart = (runNum - 1) * self.NUM_INSTANCES + 1
         self._instEnd   = runNum * self.NUM_INSTANCES
 
-        self.settings.taskName = "VWFA Task"
         self.settings.fixedParameters = {
             "stimulusFolder": stimulusFolder,
             "numConditions": self.NUM_CONDITIONS,

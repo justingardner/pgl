@@ -1864,7 +1864,7 @@ class pglExperiment(pglExperimentBase):
             pass
 
         try:
-            pglMessages.warning(f"{operation}: {type(error).__name__}: {error}")
+            pglMessages.warning(f"{operation}: {pglMessages.formatError(error)}", wrapText=False)
         except Exception:
             pass
 
@@ -4997,15 +4997,11 @@ class pglTaskSettings(pglTraitSettings):
     # set taskSaveName to a camelCase version of taskName
     @observe("taskName")
     def toCamelCase(self, change) -> None:
-        if self.taskSaveName == "" or self.taskSaveName == "defaultTask":
-            # split taskName into words
-            words = change['new'].strip().split()
-            if not words:
-                return
-            # convert to camelCase and save as taskSaveName
-            firstWord = words[0][0].lower() + words[0][1:] if words[0] else ""
-            restWords = "".join(word[0].upper() + word[1:] if word else "" for word in words[1:])
-            self.taskSaveName = firstWord + restWords
+        # update taskSaveName unless it was set explicitly (i.e. it is still empty, the default, or derived from the old name)
+        if self.taskSaveName in ("", "defaultTask", pglStorage.makeCamelCaseName(change['old'])):
+            # file system friendly camelCase version of taskName (see pglStorage.makeCamelCaseName)
+            saveName = pglStorage.makeCamelCaseName(change['new'])
+            if saveName: self.taskSaveName = saveName
         
     # observe changes in seglen, segmin, segmax to keep them in sync
     @observe("seglen", "segmin", "segmax")
@@ -5682,10 +5678,18 @@ class pglTask(pglTaskBase):
     Class representing a task in the experiment. For example, a fixation task. Or
     a stimulus task which controls when and what stimuli are presented
     '''
-    
+
+    # Human readable name. Subclasses set it at the top of the class, e.g.
+    # taskName = Unicode("Bar Mapping Task"). It is copied to settings.taskName (which is saved),
+    # shown in the pgl.run() task chooser, and its camelCase form ("barMappingTask") names saved data.
+    taskName = Unicode("", serialize=False, help="Human readable name of the task, shown in pgl.run(); its camelCase form names saved data")
+
+    # ================================================================
     def __init__(self, pgl=None, phaseNum=0):
         self.pgl = pgl
         self.settings = pglTaskSettings()
+        # the class's human readable name, or the class name if it has none
+        self.settings.taskName = self.getTaskName()
         self.state = pglTaskState()
         self.data = pglTaskData()
         self.parameters: List[pglParameter] = []
@@ -5714,6 +5718,28 @@ class pglTask(pglTaskBase):
         self._segmentStartEvent = None
         self._pendingTrialStart = None
         self._pendingPresentationEvents = []
+
+    # ================================================================
+    @classmethod
+    def getTaskName(cls):
+        """
+        Human readable name of the task class: its taskName (set at the top of
+        the class), or the class name if it has none. Works on the class, so
+        the name is available without making the task.
+
+        Returns:
+            str: e.g. "Bar Mapping Task"
+        """
+        # on the class, a trait returns itself; a plain string also works
+        taskName = getattr(cls, "taskName", "")
+        taskName = getattr(taskName, "default_value", taskName)
+        return taskName.strip() if isinstance(taskName, str) and taskName.strip() else cls.__name__
+
+    # ================================================================
+    @observe("taskName")
+    def _taskNameChanged(self, change):
+        # keep the saved settings.taskName in sync when taskName is changed on the task
+        if self.settings is not None and change["new"]: self.settings.taskName = change["new"]
 
     # ================================================================
     def status(self, msg, level=0, key=None, printMessage=True, emphasize=False, messageType='pgl', verbose=True):
@@ -6377,6 +6403,11 @@ class pglTask(pglTaskBase):
         """Capture the defining module or notebook cell for each task class."""
         super().__init_subclass__(**kwargs)
 
+        # a subclass's taskName = Unicode("...") replaces pglTask's trait, so mark it
+        # again as not saved (it is saved as settings.taskName)
+        trait = cls.__dict__.get("taskName")
+        if hasattr(trait, "tag"): trait.tag(serialize=False)
+
         import inspect
 
         currentFrame = inspect.currentframe()
@@ -6635,13 +6666,11 @@ class pglExperimentSettings(pglTraitSettings):
     # set experimentSaveName to a camelCase version of experimentName
     @observe("experimentName")
     def toCamelCase(self, change) -> None:
-        if self.experimentSaveName == "" or self.experimentSaveName == "defaultExperiment":
-            # split experimentName into words
-            words = change['new'].strip().split()
-            if not words:
-                return
-            # convert to camelCase and save as experimentSaveName
-            self.experimentSaveName = words[0].lower() + "".join(word.capitalize() for word in words[1:])
+        # update experimentSaveName unless it was set explicitly (i.e. it is still empty, the default, or derived from the old name)
+        if self.experimentSaveName in ("", "defaultExperiment", pglStorage.makeCamelCaseName(change['old'])):
+            # file system friendly camelCase version of experimentName (see pglStorage.makeCamelCaseName)
+            saveName = pglStorage.makeCamelCaseName(change['new'])
+            if saveName: self.experimentSaveName = saveName
     
     @validate("subjectID")
     def _validateSubjectID(self, proposal):

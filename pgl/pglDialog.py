@@ -315,6 +315,11 @@ def _pglSetStyleProperty(widget, name, value):
     widget.style().polish(widget)
 
 
+class _pglButtonCheckSignal(QObject):
+    """Brings the result of a button check from its background thread to the dialog (see _runButtonCheck)"""
+    finished = Signal(object, int, object)
+
+
 class _pglEnabledMirror(QObject):
     """Keep a label's enabled state equal to its control's, e.g. under contingentOn."""
     # ================================================================
@@ -390,7 +395,17 @@ class _pglTraitsDialog(QDialog):
     starts a section: a header with the title and a thin line above it (an empty
     title adds only space). initialFocus=True gives a control the keyboard focus
     when the dialog opens. startText is what an empty text field starts with
-    (e.g. "s", with the cursor after it).
+    (e.g. "s", with the cursor after it). An action button with
+    checkFunction="method" starts disabled (gray) while that method of the settings
+    runs in a background thread, when the dialog opens and again whenever a trait
+    named in checkOn (a list of trait names) changes. The method returns
+    (isReady, label) or (isReady, label, details): the button is enabled and
+    highlighted (green) when isReady, the label is shown in the button with
+    displayFormat (e.g. "Upload to database ({})"), so a gray button says why
+    (e.g. "database unavailable"), and the details (or the label) are added to its
+    tooltip. While the check runs the button shows "checking...". The method must
+    not use Qt. disabledLabel is what a button shows while it is disabled (e.g. by
+    contingentOn), to say why, e.g. "Run (subjectID not set)".
     """
     # height of full width controls: action buttons (a run button is double) and fullWidth=True traits
     fullWidthHeight = 40
@@ -410,6 +425,12 @@ class _pglTraitsDialog(QDialog):
             # text fields with a pattern (see _addText) and buttons showing a value (see _addActionButton)
             self._patternFields = []
             self._valueButtons = []
+            # buttons enabled by a check run in a background thread (see _addActionButton, _runButtonCheck)
+            self._checkButtons = []
+            # buttons with disabledLabel metadata, shown while they are disabled (see _refreshContingencies)
+            self._disabledLabelButtons = []
+            self._checkSignal = _pglButtonCheckSignal()
+            self._checkSignal.finished.connect(self._onButtonCheck)
             # the control with initialFocus=True metadata, focused when the dialog opens (see showEvent)
             self._initialFocusWidget = None
 
@@ -425,6 +446,7 @@ class _pglTraitsDialog(QDialog):
             self._buildUI()
             self._compactTraitRows()
             self._refreshContingencies()
+            self._startButtonChecks()
 
             # Scope this change to consolidated checkbox descriptions.
             # Indicator styling continues to come from the dialog stylesheet.
@@ -2062,6 +2084,85 @@ class _pglTraitsDialog(QDialog):
             self._valueButtons.append({"button": button, "owner": settingsObject, "valueTrait": valueTrait, "label": button.text(), "displayFormat": trait.metadata.get("displayFormat", "{}")})
             self._refreshValueButtons()
 
+        # disabledLabel: shown while the button is disabled (e.g. by contingentOn), to say why
+        if trait.metadata.get("disabledLabel"):
+            self._disabledLabelButtons.append({"button": button, "label": button.text(), "disabledLabel": trait.metadata["disabledLabel"]})
+
+        # checkFunction: enabled only once a check run in a background thread finds
+        # something to do (see _startButtonChecks); until then it is gray
+        checkFunction = trait.metadata.get("checkFunction")
+        if checkFunction:
+            button.setEnabled(False)
+            self._checkButtons.append({"button": button, "owner": settingsObject, "checkFunction": checkFunction, "checkOn": list(trait.metadata.get("checkOn", [])), "label": button.text(), "help": helpText, "displayFormat": trait.metadata.get("displayFormat", "{}"), "generation": 0})
+
+    # ================================================================
+    def _startButtonChecks(self):
+        """
+        Run the checks of the buttons with checkFunction metadata, and run each
+        again whenever one of the traits in its checkOn changes
+        """
+        for entry in self._checkButtons:
+            names = [name for name in entry["checkOn"] if entry["owner"].has_trait(name)]
+            if names: entry["owner"].observe(lambda change, entry=entry: self._runButtonCheck(entry), names=names)
+            self._runButtonCheck(entry)
+
+    # ================================================================
+    def _runButtonCheck(self, entry):
+        """
+        Disable the button and run its check (a method of the settings returning
+        (isReady, label) or (isReady, label, details)) in a background thread; the result comes back to the
+        main thread through a signal (_onButtonCheck). A newer check supersedes
+        any still running.
+        """
+        import threading
+        try:
+            import shiboken6
+            isValid = shiboken6.isValid
+        except ImportError:
+            isValid = lambda obj: True
+
+        # the settings can outlive the dialog (they are returned), and still notify it
+        button = entry["button"]
+        if not isValid(button): return
+        entry["generation"] += 1
+        generation = entry["generation"]
+        button.setEnabled(False)
+        button.setText(entry["displayFormat"].format("checking..."))
+        _pglSetStyleProperty(button, "needsValue", False)
+        button.setToolTip(f"{entry['help']}\n\nChecking...")
+
+        method = getattr(entry["owner"], entry["checkFunction"], None)
+        if not callable(method):
+            pglMessages.warning(f"Button check {entry['checkFunction']} is not a method of {type(entry['owner']).__name__}, so the button stays disabled. Add that method, or remove checkFunction.", level=1)
+            return
+        signal = self._checkSignal
+
+        def check():
+            try: result = method()
+            except Exception as error: result = (False, f"Could not check: {type(error).__name__}: {error}")
+            # the dialog may have closed while the check ran
+            try:
+                if isValid(signal): signal.finished.emit(entry, generation, result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=check, name=f"pglButtonCheck:{entry['checkFunction']}", daemon=True).start()
+
+    # ================================================================
+    def _onButtonCheck(self, entry, generation, result):
+        """Show the result of a button check (in the main thread), unless a newer check has started"""
+        if generation != entry["generation"]: return
+        # (isReady, label) or (isReady, label, details)
+        result = tuple(result) if isinstance(result, (tuple, list)) else (bool(result), "")
+        isReady, label = (list(result) + [""])[:2]
+        details = result[2] if len(result) > 2 and result[2] else label
+        button = entry["button"]
+        button.setEnabled(bool(isReady))
+        _pglSetStyleProperty(button, "needsValue", bool(isReady))
+        # the label says what is ready, or why the button is gray
+        button.setText(entry["displayFormat"].format(label) if label else entry["label"])
+        button.setToolTip(f"{entry['help']}\n\n{details}" if details else entry["help"])
+
     # ================================================================
     def _refreshValueButtons(self):
         """
@@ -2366,7 +2467,9 @@ class _pglTraitsDialog(QDialog):
             if self._updatingWidget:
                 return
 
-            selected = comboValues[index]
+            # the value kept with the item (comboValues is reordered below, the items are not)
+            selected = combo.itemData(index) if 0 <= index < combo.count() else None
+            if selected is None or selected not in comboValues: return
 
             # move selected to top while preserving types
             newList = [selected] + [x for x in comboValues if x != selected]
@@ -3281,6 +3384,9 @@ class _pglTraitsDialog(QDialog):
 
         # buttons that show the value they set follow edits too
         self._refreshValueButtons()
+        # buttons that say why they are disabled
+        for entry in getattr(self, "_disabledLabelButtons", []):
+            entry["button"].setText(entry["label"] if entry["button"].isEnabled() else entry["disabledLabel"])
 
     ################################################################
     # Compact rows explicitly started by existing layout metadata

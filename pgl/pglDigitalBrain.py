@@ -88,15 +88,15 @@ def pglDigitalBrainConfigure(e, currentRun):
 ###########################################
 class pglDigitalBrainMemoryTask(pglTask):
     
+    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    taskName = Unicode("Memory description task")
+
     ########################
     def __init__(self, pgl, subjectNum, dayNum, blockNum, descriptionLength=12, displayWidth=30):
         super().__init__(pgl)
         
         # initialize the key buffer
         self.keyBuffer = pglKeyBuffer(maxLineLength=40)
-        
-        # set task parameters, these will automatically be saved in the settings file
-        self.settings.taskName = "Memory description task"
         
         # set seglens
         self.settings.seglen = [0.5, float('inf'), descriptionLength, 0.5]
@@ -276,14 +276,14 @@ class pglNSDMiniTask(pglTask):
     runNum=None continues from the last saved run.
     '''
 
+    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    taskName = Unicode("NSD-mini")
+
     ########################
     # init
     ########################
     def __init__(self, pgl, experimentFilePath, stimuliFile="nsdmini_stimuli.hdf5", expdesignFile="nsdmini_expdesign.mat", runNum=None, tr=1.5):
         super().__init__(pgl)
-
-        # set task parameters, these will automatically be saved in the settings file
-        self.settings.taskName = "NSD-mini"
 
         # is main task for analysis code
         self.settings.isMainTask = True

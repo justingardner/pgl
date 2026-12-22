@@ -160,6 +160,34 @@ class pglMessages:
         if verbose:
             print(cls._formatMessage(msg,level,callerNameDepth,wrapText))
     
+    # ================================================================
+    @staticmethod
+    def formatError(error):
+        """
+        "ErrorType: message" for an exception, with a hint added when it looks like
+        pgl modules were reloaded in a running Python (e.g. by %autoreload or
+        importlib.reload): a trait then rejects an object whose class is, by name,
+        the class it expects or a subclass of it, because the object and the trait
+        come from different versions of the code. Restarting Python fixes that.
+        Pass wrapText=False to warning so the message keeps its own lines.
+
+        Example:
+            pglMessages.warning(f"Could not run: {pglMessages.formatError(error)}", wrapText=False)
+        """
+        text = f"{type(error).__name__}: {error}"
+        match = re.search(r"expected an? (\w+)(?: or None)?, not the (\w+) at", str(error))
+        if match is None: return text
+        expected, actual = match.groups()
+        # the rejected object's class as pgl defines it now, if it is a pgl class
+        isStale = expected == actual
+        for module in list(sys.modules.values()):
+            if isStale: break
+            if not getattr(module, "__name__", "").startswith("pgl"): continue
+            candidate = getattr(module, actual, None)
+            if isinstance(candidate, type): isStale = expected in [base.__name__ for base in candidate.__mro__]
+        if not isStale: return text
+        return text + "\n\nTry restarting the kernel."
+
     @classmethod
     def _formatMessage(cls, msg, level=2, callerNameDepth=2,wrapText=True):
         # callerNameDepth counts back from the function that called _formatMessage

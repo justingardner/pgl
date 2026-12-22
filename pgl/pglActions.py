@@ -45,8 +45,11 @@ class pglActions(pglActionCollection):
         ################################
         # configure
         ################################
-        def configure(self, fullDataPath: str=None, settings: pglImportSettings=None, settingsName: str=None, experimentName: str=None, subjectID: str=None, sessionName: str=None, runName: str=None, filesystem: AbstractFileSystem=None, filesystemPrefix: str=None, dataPath: str=None, sortByAcquisitionTime: bool=True) -> None:
+        def configure(self, fullDataPath: str | list=None, settings: pglImportSettings=None, settingsName: str=None, experimentName: str=None, subjectID: str=None, sessionName: str=None, runName: str=None, filesystem: AbstractFileSystem=None, filesystemPrefix: str=None, dataPath: str=None, sortByAcquisitionTime: bool=True) -> None:
             """Choose valid runs and optionally sort oldest first.
+
+            fullDataPath is the path of a run, or a list of run paths (e.g. all
+            the runs of a session), to load without a dialog.
 
             Uses startDateTime when every selected run has a valid,
             timezone-aware timestamp. Otherwise uses startTime for the

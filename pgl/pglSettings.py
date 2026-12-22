@@ -116,13 +116,19 @@ class pglSettingsManager:
 
     # ========================================================================
     @classmethod
-    def run(cls, taskName=None, settingsName=None, settings=None, subjectID=None, **taskParameters):
+    def run(cls, taskName=None, settingsName=None, settings=None, subjectID=None, databaseName=None, **taskParameters):
         """
         Open a dialog to choose a task and the settings to run it with, with
         buttons for the other pgl dialogs (settings, display settings, eye tracker
         and LabJack settings), the task's parameters, and Run. Each dialog runs
         here, in this process, and this one reopens after it closes, until Close
-        is pressed.
+        is pressed. Tasks are listed by their readable taskName, and each run is
+        saved with the task as its experiment, under the camelCase taskName
+        (e.g. dataPath/barMappingTask/s0123/...). Under Database are a chooser
+        of the database to use, Database settings and Upload to database, which
+        turns green when that task (and
+        subject, if set) has runs that are not yet in the database (checked in
+        the background) and saves them as raw sessions.
 
         Args:
             taskName (str or class, optional): the task to start with, by class name
@@ -136,6 +142,9 @@ class pglSettingsManager:
             subjectID (str, optional): ID of the subject to run, sNNNN (the letter s and
                 four digits, e.g. s0123). None leaves it to be set with the subjectID
                 button, which Run waits for.
+            databaseName (str, optional): name of the saved database settings to upload
+                to, to start with; it can still be changed in the dialog. None starts
+                with the default database settings.
             **taskParameters: arguments for that task's __init__, which start its
                 Task parameters (e.g. experimentFilePath="~/nsdmini"). They must be
                 arguments of the task and of the right type.
@@ -174,7 +183,8 @@ class pglSettingsManager:
         elif taskParameters:
             pglMessages.warning(f"Task parameters ({', '.join(taskParameters)}) need a task. Pass taskName, e.g. pgl.run(\"pglNSDMiniTask\", ...).")
             return
-        taskNames = ([taskName] if taskName else []) + [name for name in tasks if name != taskName]
+        # tasks in order of their readable names (the one asked for first)
+        taskNames = ([taskName] if taskName else []) + sorted((name for name in tasks if name != taskName), key=lambda name: tasks[name].getTaskName().casefold())
 
         # the settings to start with: the name of the settings chosen, or None to follow
         # the default settings. Settings passed in are used as they are (passedSettings)
@@ -185,6 +195,16 @@ class pglSettingsManager:
         subjectID = subjectID or ""
 
         passedSettings, chosenSettings, dropPassedIfSaved = None, None, False
+
+        # the database to upload to: the name of the database settings chosen, or None to follow the default
+        from .pglDatabase import pglDatabase
+        chosenDatabase = None
+        if databaseName is not None:
+            databaseNames = [s.name for s in pglDatabase.getSettings(returnSettingsList=True) or []]
+            if databaseName not in databaseNames:
+                pglMessages.warning(f"There are no database settings named {databaseName}. Database settings: {', '.join(databaseNames) or '(none)'}. Pass one of those names, or set them up with pglDatabase.settings().")
+                return
+            chosenDatabase = databaseName
         if settings is not None or settingsName is not None:
             startSettings = cls.getSettings(settingsName=settingsName, settings=settings)
             if startSettings is None:
@@ -192,6 +212,11 @@ class pglSettingsManager:
                 return
             if settings is not None: passedSettings = startSettings
             chosenSettings = startSettings.name
+
+        # results of the upload check, kept from one launcher to the next (cleared after Run and Upload)
+        uploadChecks = {}
+        from .pglStorage import pglStorage
+        taskSaveNames = {name: pglStorage.makeCamelCaseName(taskClass.getTaskName()) for name, taskClass in tasks.items()}
 
         while True:
             # saved settings (default first), reloaded each time since the Settings dialog can change them
@@ -205,17 +230,32 @@ class pglSettingsManager:
             settingsNames = ([firstSettings] if firstSettings is not None else []) + [name for name in settingsByName if name != firstSettings]
 
             # a fresh launcher each time, so no button starts pressed, keeping the task and settings chosen
+            # saved database settings (default first), reloaded each time since Database settings can change them
+            databaseNames = [s.name for s in pglDatabase.getSettings(returnSettingsList=True) or []]
+            firstDatabase = chosenDatabase if chosenDatabase in databaseNames else next(iter(databaseNames), None)
+            databaseNames = ([firstDatabase] if firstDatabase is not None else []) + [name for name in databaseNames if name != firstDatabase]
+
             launcher = pglLauncher()
             launcher.task = taskNames
             launcher.settingsName = settingsNames
+            launcher.databaseName = databaseNames
             launcher.subjectID = subjectID
+            # where each settings saves runs, and the folder each task's runs are saved in, for the upload check
+            launcher.dataPaths = {name: getattr(s, "dataPath", "") or "" for name, s in settingsByName.items()}
+            launcher.taskSaveNames = taskSaveNames
+            launcher.uploadChecks = dict(uploadChecks)
             choice = pglDialogs.traitsDialog(launcher, width=420)
             action = choice.getPressedButton() if isinstance(choice, pglLauncher) else None
             if action is None: return
+            # keep the checks done in the dialog
+            uploadChecks.update(choice.uploadChecks)
             if choice.task: taskNames = list(choice.task)
             # a settings chosen in the dialog is kept; leaving the first one keeps following the default
             if choice.settingsName and choice.settingsName[0] != firstSettings: chosenSettings = choice.settingsName[0]
             selectedSettings = settingsByName.get(choice.settingsName[0] if choice.settingsName else firstSettings)
+            # likewise the database
+            if choice.databaseName and choice.databaseName[0] != firstDatabase: chosenDatabase = choice.databaseName[0]
+            selectedDatabase = choice.databaseName[0] if choice.databaseName else firstDatabase
 
             # the subjectID dialog: Cancel keeps the subjectID as it was
             if action == "setSubjectID":
@@ -239,6 +279,21 @@ class pglSettingsManager:
                     pglMessages.warning("Set the subjectID (the subjectID button) before running.")
                 else:
                     cls._runLauncherTask(taskClass, parameters, selectedSettings, subjectID)
+                    # the run may need uploading
+                    uploadChecks.clear()
+                continue
+
+            # database settings and upload
+            if action == "databaseSettings":
+                pglDatabase.settings()
+                uploadChecks.clear()
+                continue
+            if action == "uploadToDatabase":
+                folder = choice.getUploadFolder()
+                if folder is None: pglMessages.warning("Choose a task and settings before uploading.")
+                elif selectedDatabase is None: pglMessages.warning("There are no database settings to upload with. Set them up with Database settings.")
+                else: pglLauncher.uploadRuns(folder, subjectID or None, databaseName=selectedDatabase)
+                uploadChecks.clear()
                 continue
             method = getattr(cls, action, None)
             if not callable(method):
@@ -268,7 +323,9 @@ class pglSettingsManager:
         p = pgl()
         log = None
         try:
-            e = pglExperiment(p, settings=settings) if subjectID is None else pglExperiment(p, settings=settings, subjectID=subjectID)
+            # the experiment is named after the task, so its data is saved under the task's camelCase name (e.g. barMappingTask)
+            experimentName = taskClass.getTaskName()
+            e = pglExperiment(p, settings=settings, experimentName=experimentName) if subjectID is None else pglExperiment(p, settings=settings, subjectID=subjectID, experimentName=experimentName)
             # a copy of the output in its own window, away from the experiment's screen
             displays = getattr(e.settings, "displays", None) or []
             log = pglLogWindow(f"pgl run: {taskClass.__name__}", avoidScreen=displays[0].name if displays else None)
@@ -282,9 +339,9 @@ class pglSettingsManager:
             if e.state.runFinishedWithError: p.cleanUp()
             if log is not None: log.stop("Run finished with an error" if e.state.runFinishedWithError else "Run finished")
         except Exception as error:
-            pglMessages.warning(f"Could not run {taskClass.__name__}: {type(error).__name__}: {error}")
+            pglMessages.warning(f"Could not run {taskClass.__name__}: {pglMessages.formatError(error)}", wrapText=False)
             p.cleanUp()
-            if log is not None: log.stop(f"Could not run {taskClass.__name__}: {type(error).__name__}: {error}")
+            if log is not None: log.stop(f"Could not run {taskClass.__name__}: {pglMessages.formatError(error)}")
         except BaseException:
             # e.g. interrupting the kernel: put stdout back before passing it on
             if log is not None: log.stop("Run interrupted")
@@ -3897,23 +3954,32 @@ class pglLauncher(pglTraitSettings):
     saved settings (default first), both filled in by pgl.run(). The subjectID
     (set with its button, which shows it once set) enables Run. The subjectID,
     Task parameters and Run buttons are handled by pgl.run() itself, and a button
-    whose method takes a settings argument gets the settings selected.
+    whose method takes a settings argument gets the settings selected. Under
+    Database, Upload to database turns green when runs of the selected task (and
+    subject, if set) are not yet in the database (checked in a background thread).
     """
     dialogTitle = "pgl"
     dialogButtons = "close"
     # reopen where it was last moved to
     dialogPositionKey = "pglLauncher"
 
-    task = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Task: {}", section="Experiment", traitDisplayName="Task", help="Task to run: every subclass of pglTask in pgl and in this session (the selected one is first)")
+    task = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Task: {}", itemLabelsFunction="getTaskLabels", section="Experiment", traitDisplayName="Task", help="Task to run: every subclass of pglTask in pgl and in this session (the selected one is first)")
     taskParameters = Bool(False, isButton=True, traitDisplayName="Task parameters", help="Set the arguments the task is created with (its __init__ parameters), starting from their defaults")
     settingsName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Settings: {}", traitDisplayName="Settings to use", help="Settings the task runs with (display, eye tracker, devices and keys): the saved pgl settings, starting with the default ones. Edit them with Settings")
     setSubjectID = Bool(False, isButton=True, valueTrait="subjectID", displayFormat="subjectID: {}", traitDisplayName="Set subjectID", help="Set the ID of the subject to run (sNNNN: the letter s and four digits, e.g. s0123). Run is enabled once it is set")
     subjectID = Unicode("", visible=False, help="ID of the subject to run, set with the subjectID button")
-    settings = Bool(False, isButton=True, section="Edit", traitDisplayName="Settings", help="Edit pgl settings: the display, resolution, eye tracker and devices each experiment uses")
+    run = Bool(False, isButton=True, buttonStyle="run", contingentOn="subjectID", disabledLabel="Run (subjectID not set)", section="", traitDisplayName="Run", help="Run an experiment with the task and its parameters, for the subject and with the settings selected above (enabled once the subjectID is set)")
+    settings = Bool(False, isButton=True, section="Settings", traitDisplayName="Settings", help="Edit pgl settings: the display, resolution, eye tracker and devices each experiment uses")
     displaySettings = Bool(False, isButton=True, traitDisplayName="Display settings", help="Edit display settings: size, distance, calibrations and color management")
     eyeTrackerSettings = Bool(False, isButton=True, traitDisplayName="Eye tracker settings", help="Edit settings for the eye tracker of the settings selected above")
     labJackSettings = Bool(False, isButton=True, traitDisplayName="LabJack settings", help="Edit the named LabJack presets")
-    run = Bool(False, isButton=True, buttonStyle="run", contingentOn="subjectID", section="", traitDisplayName="Run", help="Run an experiment with the task and its parameters, for the subject and with the settings selected above (enabled once the subjectID is set)")
+    databaseName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Database: {}", section="Database", traitDisplayName="Database to use", help="Database runs are uploaded to: the saved database settings, starting with the default ones. Edit them with Database settings")
+    databaseSettings = Bool(False, isButton=True, traitDisplayName="Database settings", help="Edit database settings: where each database is, and which is the default")
+    uploadToDatabase = Bool(False, isButton=True, checkFunction="checkUpload", checkOn=["task", "settingsName", "databaseName"], displayFormat="Upload to database ({})", traitDisplayName="Upload to database", help="Save the runs of the task selected above (for the subjectID if it is set, otherwise for all subjects) that are not yet in the database, as raw sessions (a session with new runs is saved whole). Enabled (green) once the database has been checked and there are runs to upload")
+    # set by pgl.run(): the dialog runs in its own process, so these are traits (saved with the launcher)
+    dataPaths = Dict(visible=False, help="Where each settings saves runs (dataPath), by settings name")
+    taskSaveNames = Dict(visible=False, help="Folder each task's runs are saved in (its camelCase taskName), by task class name")
+    uploadChecks = Dict(visible=False, help="Results of checkUpload by folder, subjectID and database, passed by pgl.run() from one launcher to the next, and cleared after Run and Upload")
 
     # ================================================================
     def getButtonNames(self):
@@ -3930,6 +3996,129 @@ class pglLauncher(pglTraitSettings):
         Name of the button that closed the dialog, or None if none was pressed
         """
         return next((name for name in self.getButtonNames() if getattr(self, name)), None)
+
+    # ================================================================
+    def getUploadFolder(self):
+        """
+        Folder holding the selected task's runs, dataPath/experimentSaveName (the
+        experiment is named after the task, see pglSettingsManager._runLauncherTask),
+        or None if the task or settings is not set. Uses dataPaths and taskSaveNames,
+        set by pgl.run().
+        """
+        task = self.task[0] if self.task else None
+        settingsName = self.settingsName[0] if self.settingsName else None
+        if task not in self.taskSaveNames or not self.dataPaths.get(settingsName): return None
+        return Path(self.dataPaths[settingsName]).expanduser() / self.taskSaveNames[task]
+
+    # ================================================================
+    def checkUpload(self):
+        """
+        Check for the Upload to database button, run in a background thread:
+        whether runs of the selected task (for the subjectID, if set, otherwise
+        for all subjects) are not yet in the database. Results are kept in
+        uploadChecks, which pgl.run() passes from one launcher to the next.
+
+        Returns:
+            tuple: (isReady, label, details): label is shown in the button, e.g.
+            "3 new runs", or why it is gray, e.g. "database unavailable"; details
+            are added to its tooltip
+        """
+        folder = self.getUploadFolder()
+        if folder is None: return (False, "no new runs", "No task or settings is selected.")
+        databaseName = self.databaseName[0] if self.databaseName else None
+        if databaseName is None: return (False, "database not configured", "There are no database settings. Set them up with Database settings.")
+        key = f"{folder}|{self.subjectID}|{databaseName}"
+        if key not in self.uploadChecks:
+            try:
+                sessions, nNew, label, details = pglLauncher.findRunsToUpload(folder, self.subjectID or None, databaseName=databaseName)
+                result = [bool(sessions), label, details]
+            except Exception as error:
+                result = [False, "check failed", f"Could not check the database: {type(error).__name__}: {error}"]
+            # changed in place: the check runs in a background thread, and no notification is needed
+            self.uploadChecks[key] = result
+        return tuple(self.uploadChecks[key])
+
+    # ================================================================
+    @staticmethod
+    def findRunsToUpload(folder, subjectID=None, databaseName=None):
+        """
+        The runs saved under folder (dataPath/experiment, holding subjectID/session/run),
+        for subjectID or, if None, for every subject, that are not yet in a raw
+        checkpoint of the database with settings databaseName (the default database
+        if None), see pglDatabase.getSavedRawRuns. Only complete runs count
+        (those loadSession can load); aborted runs saved in trash do not.
+
+        Returns:
+            tuple: (sessions, nNew, label, details): sessions is {session folder: all
+            of its complete runs} for the sessions with runs not yet in the database
+            (empty if there are none or the database can't be checked), nNew the
+            number of those runs, label a short summary ("3 new runs", "no new runs",
+            "database unavailable" or "database not configured") and details a longer one
+        """
+        from .pglDatabase import pglDatabase
+        required = ("experimentSettings.json", "settings.json", "data.json", "state.json", "pgl.json")
+        folder = Path(folder).expanduser()
+        subjectPaths = [folder / subjectID] if subjectID else (sorted(path for path in folder.iterdir() if path.is_dir()) if folder.is_dir() else [])
+        where = f"{folder / subjectID}" if subjectID else f"{folder} (all subjects)"
+        runsBySession = {}
+        for subjectPath in subjectPaths:
+            if not subjectPath.is_dir(): continue
+            for sessionPath in sorted(path for path in subjectPath.iterdir() if path.is_dir()):
+                runs = [str(run) for run in sorted(sessionPath.iterdir()) if run.is_dir() and all((run / name).is_file() for name in required)]
+                if runs: runsBySession[str(sessionPath)] = runs
+        nRuns = sum(len(runs) for runs in runsBySession.values())
+        if not nRuns: return ({}, 0, "no new runs", f"No runs are saved in {where}.")
+
+        # the database is used only if it is configured
+        databaseSettings = pglDatabase.getSettings(settingsName=databaseName)
+        if databaseSettings is None or not databaseSettings.databasePath.strip(): return ({}, 0, "database not configured", f"No databasePath is set for database {databaseName or '(default)'}. Set it with Database settings.")
+        saved = pglDatabase.getSavedRawRuns([run for runs in runsBySession.values() for run in runs], settings=databaseSettings)
+        if not isinstance(saved, dict): return ({}, 0, "database unavailable", f"Could not reach the database ({databaseSettings.name}: {databaseSettings.databasePath}), so the {nRuns} run{'s' if nRuns != 1 else ''} in {where} could not be checked. Choose another database with Database settings, or start this one (for a local database, pglDatabase.postgresStart()).")
+
+        sessions = {session: runs for session, runs in runsBySession.items() if any(saved.get(run, None) is None for run in runs)}
+        nNew = sum(saved.get(run, None) is None for runs in sessions.values() for run in runs)
+        if not nNew: return ({}, 0, "no new runs", f"All {nRuns} run{'s' if nRuns != 1 else ''} in {where} {'are' if nRuns != 1 else 'is'} in the database ({databaseSettings.name}).")
+        label = f"{nNew} new run{'s' if nNew != 1 else ''}"
+        return (sessions, nNew, label, f"{label} in {len(sessions)} session{'s' if len(sessions) != 1 else ''} of {where} to upload to the database ({databaseSettings.name}).")
+
+    # ================================================================
+    @staticmethod
+    def uploadRuns(folder, subjectID=None, databaseName=None):
+        """
+        Save each session under folder (for subjectID, or every subject if None) that
+        has runs not yet in the database (with settings databaseName, the default
+        database if None) as a raw database checkpoint, with all of its runs (loaded
+        with pglActions.loadSession), and print what was saved
+        """
+        from .pglActions import pglActions
+        sessions, nNew, label, details = pglLauncher.findRunsToUpload(folder, subjectID, databaseName=databaseName)
+        if not sessions:
+            pglMessages.warning(f"Nothing uploaded: {details}", level=1)
+            return
+        pglMessages.printHeader("Upload to database")
+        pglMessages.print(details)
+        results = []
+        for sessionPath, runs in sessions.items():
+            sessionName = str(Path(sessionPath).relative_to(Path(folder).expanduser()))
+            pglMessages.print(f"Uploading {sessionName} ({len(runs)} run{'s' if len(runs) != 1 else ''})")
+            session = pglActions.loadSession.execute(fullDataPath=runs)
+            sessionID = session.saveRawSession(settingsName=databaseName) if session is not None else None
+            results.append((sessionName, len(runs), sessionID))
+        pglMessages.printHeader("Upload summary")
+        for sessionName, nRuns, sessionID in results:
+            pglMessages.print(f"  {sessionName}: {nRuns} run{'s' if nRuns != 1 else ''} " + (f"saved as session {sessionID}" if sessionID is not None else "NOT saved (see the messages above)"))
+        pglMessages.printHeader()
+
+    # ================================================================
+    def getTaskLabels(self, traitName, taskNames):
+        """
+        Readable names of the task choices (each task class's taskName, see
+        pglTask.getTaskName), with the class name added where two tasks share one
+        """
+        from .pglExperiment import pglTask
+        tasks = pglTask.getSubclasses()
+        labels = [tasks[name].getTaskName() if name in tasks else name for name in taskNames]
+        return [f"{label} ({name})" if labels.count(label) > 1 and label != name else label for name, label in zip(taskNames, labels)]
 
 
 ################################################################

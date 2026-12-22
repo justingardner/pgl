@@ -1238,6 +1238,24 @@ class pglStorage:
         # guard against an empty result
         return cleanStr.lower() or 'unnamed'
 
+    ################################################################
+    # makeCamelCaseName
+    ################################################################
+    @staticmethod
+    def makeCamelCaseName(name):
+        '''
+        File system friendly camelCase version of a human readable name, e.g. for the
+        folders experiments and tasks are saved in: "Bar Mapping Task" -> "barMappingTask",
+        "NSD-mini" -> "nsdMini". Words are split at anything that is not a letter or digit;
+        the first word is lowercased (all of it if it is an acronym, otherwise its first
+        letter, so a class name such as "pglBarTask" stays as it is) and the others are
+        capitalized. Returns "" if name has no letters or digits.
+        '''
+        words = re.findall(r"[A-Za-z0-9]+", str(name))
+        if not words: return ""
+        first = words[0].lower() if words[0].isupper() else words[0][0].lower() + words[0][1:]
+        return first + "".join(word[0].upper() + word[1:] for word in words[1:])
+
 
     ################################################################
     # validate filesystem: used for fsspec 
