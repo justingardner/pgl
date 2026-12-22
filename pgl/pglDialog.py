@@ -5361,7 +5361,27 @@ class pglDialogs:
 
     # ========================================================================
     @staticmethod
-    def confirm(summary, title="Confirm", *, details=None, confirmButtonText="Ok", copyText=None, additionalButtons=None):
+    def alert(summary, title="Warning", *, details=None, copyText="Copy"):
+        """Show a message in a dialog with only an OK button, e.g. why an operation failed.
+
+        summary: the message (a nonblank string)
+        title: the window title
+        details: optional longer text, shown in a scrollable box
+        copyText: label of a button that copies details (or summary); None for no button
+
+        Works like confirm() (a separate process; over VS Code Remote SSH the
+        desktop dialog, which also shows Cancel). Returns nothing; a dialog that
+        can't be shown warns and returns. The message should also be printed by
+        the caller, so it stays in the notebook.
+
+        Example:
+            pglDialogs.alert("Raw session was not saved", details=warningText)
+        """
+        pglDialogs.confirm(summary, title, details=details, confirmButtonText="Ok", copyText=copyText, _alert=True)
+
+    # ========================================================================
+    @staticmethod
+    def confirm(summary, title="Confirm", *, details=None, confirmButtonText="Ok", copyText=None, additionalButtons=None, _alert=False):
         """Request confirmation in PySide6 or on the VS Code Remote SSH desktop.
 
         summary is required nonblank string.
@@ -5469,6 +5489,8 @@ class pglDialogs:
         }
         # Only present when used, so existing requests are unchanged.
         if additionalButtons is not None: request["additionalButtons"] = additionalButtons
+        # The VS Code desktop dialog always shows Cancel, so it gets no alert key.
+        if _alert and not (not pglDialogs._insideMirroredWindow() and pglRemoteDialog._isRemote()): request["alert"] = True
         # Text fields parallel additionalButtons; the dialog checks filenames
         # live only when the default validator applies.
         if textSpecs is not None:
@@ -5646,8 +5668,10 @@ if hasDetails:
     detailsEditor = QPlainTextEdit()
     detailsEditor.setReadOnly(True)
     detailsEditor.setUndoRedoEnabled(False)
-    detailsEditor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-    detailsEditor.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+    # alerts hold messages (long lines), so they wrap; other details keep their layout
+    isAlertRequest = request.get("alert", False) is True
+    detailsEditor.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth if isAlertRequest else QPlainTextEdit.LineWrapMode.NoWrap)
+    if not isAlertRequest: detailsEditor.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
     detailsEditor.setPlainText(request["details"])
     layout.addWidget(detailsEditor, 1)
 
@@ -5662,7 +5686,10 @@ for button in (cancelButton, confirmButton):
     button.setAutoDefault(False)
     button.setDefault(False)
 
-cancelButton.setDefault(True)
+# An alert (pglDialogs.alert) has only the confirm button, which is the default.
+isAlert = request.get("alert", False) is True and confirmButton is not None
+if isAlert: confirmButton.setDefault(True)
+else: cancelButton.setDefault(True)
 
 # Only show a copy button when the caller explicitly supplies its label.
 if request["copyText"] is not None:
@@ -5677,7 +5704,7 @@ cancelButton.clicked.connect(dialog.reject)
 if confirmButton is not None: confirmButton.clicked.connect(dialog.accept)
 
 buttons.addStretch(1)
-buttons.addWidget(cancelButton)
+if not isAlert: buttons.addWidget(cancelButton)
 # Additional action buttons return result codes 2, 3, ... in list order.
 # A button with a text field gets its own row above the main buttons;
 # the text entered when it is clicked goes back with the response.
@@ -5759,7 +5786,7 @@ if confirmButton is not None: buttons.addWidget(confirmButton)
 layout.addLayout(buttons)
 
 # Without details, grow the height to fit the wrapped summary and fields.
-dialog.resize(900, 650) if hasDetails else dialog.resize(560, max(200, dialog.heightForWidth(560)))
+dialog.resize(*((640, 380) if isAlert else (900, 650))) if hasDetails else dialog.resize(560, max(200, dialog.heightForWidth(560)))
 
 # Keep the initial dialog within the available desktop area.
 screen = app.primaryScreen()
@@ -5771,7 +5798,7 @@ if screen is not None:
     )
     dialog.move(available.center() - dialog.rect().center())
 
-cancelButton.setFocus()
+(confirmButton if isAlert else cancelButton).setFocus()
 # Started from a kernel, the dialog is a background app; bring it forward.
 # Stay on top like the settings dialog, which may have opened it from a button.
 dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)

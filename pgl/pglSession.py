@@ -2601,7 +2601,7 @@ class pglSession(pglActionable, pglHelp):
         return None
 
     # +++++++++++++++++++++++++ saveRawSession ++++++++++++++++++++++++++++++
-    def saveRawSession(self, *, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10):
+    def saveRawSession(self, *, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10, showDialog=True):
         """Save #2: Publish this session as a parentless acquisition checkpoint.
 
         Supports behavioral-only, MNE-only, and mixed sessions.
@@ -2628,6 +2628,9 @@ class pglSession(pglActionable, pglHelp):
         Defaults are 30, 60, and 10 seconds respectively.
         Overrides are not saved to PostgreSQL configuration.
 
+        showDialog=True (default) also shows why a failed save failed in a
+        dialog with an OK button; use False in scripts.
+
         Returns a completed/reused checkpoint ID, or None for rejection,
         cancellation, unavailable configuration, or handled operational failure.
 
@@ -2649,11 +2652,34 @@ class pglSession(pglActionable, pglHelp):
         if type(allowMissingMetadata) is not bool:
             raise ValueError("allowMissingMetadata must be a boolean.")
 
-        sessionID = pglDatabase.saveRawSession(self, settings=settings, settingsName=settingsName, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds)
+        sessionID = pglDatabase.saveRawSession(self, settings=settings, settingsName=settingsName, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds, showDialog=showDialog)
 
         # Identity assignment belongs to the database coordinator, which
         # has the verified schema UUID and resolved source configuration.
         return sessionID
+
+    # +++++++++++++++++++++++++ updateRawSession ++++++++++++++++++++++++++++
+    def updateRawSession(self, *, replaces=None, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10, showDialog=True):
+        """Save #3: Save this session, which gained runs or scans, as a new version of its raw checkpoint.
+
+        The new raw checkpoint holds everything in the one it replaces plus
+        the additions. Listings show the session by its latest version;
+        earlier versions stay available for checkpoints derived from them.
+
+        replaces defaults to the checkpoint this session was loaded from or
+        saved to. Pass replaces=sessionID for a session loaded from disk.
+        Other options (including showDialog) are as in saveRawSession().
+
+        Returns the new checkpoint ID, the existing ID when nothing is new,
+        or None when refused or not saved.
+
+        Example:
+            session = pglActions.loadSession.execute(fullDataPath=runPaths)
+            session.updateRawSession(replaces=12)
+        """
+        from .pglDatabase import pglDatabase
+
+        return pglDatabase.updateRawSession(self, replaces=replaces, settings=settings, settingsName=settingsName, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds, showDialog=showDialog)
 
     def info(self):
         """Information #2: Return a dictionary describing the current working session.

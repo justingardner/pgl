@@ -235,6 +235,11 @@ class pglDatabase:
     # Session lifecycle columns added by migration 0018. Always empty on an
     # exported checkpoint; managed by each database, never copied.
     SESSION_LIFECYCLE_COLUMNS = ("deleted_by", "removed_at", "removed_by")
+    # Raw version link added by migration 0020 (updateRawSession). Managed by
+    # each database: export translates it through session_export_mappings
+    # (or drops it), so it is never copied and may be absent from snapshots
+    # taken before the migration.
+    SESSION_VERSION_COLUMNS = ("replaces_session_id",)
     EXPORT_DERIVED_CONTRACTS = frozenset({"pgl.derived.behavior.v3", "pgl.derived.session.v3", "pgl.derived.mri.v1", "pgl.derived.mri.v2"})
 
     # =========================================================================
@@ -833,6 +838,20 @@ class pglDatabase:
 
                     # Removed checkpoints keep a record but no payloads.
                     removedAt = None
+                    replacedBy = None
+                    if checkpoint is not None and checkpoint[0] == "raw":
+                        # a later raw version (updateRawSession) holds more of this session
+                        # (follow the chain; later versions have larger IDs)
+                        statement = sql.SQL("""
+                            WITH RECURSIVE chain AS (
+                                SELECT session_id FROM {table} WHERE replaces_session_id = %s AND deleted_at IS NULL AND status = 'complete'
+                                UNION
+                                SELECT later.session_id FROM {table} AS later JOIN chain ON later.replaces_session_id = chain.session_id
+                                WHERE later.deleted_at IS NULL AND later.status = 'complete'
+                            )
+                            SELECT max(session_id) FROM chain
+                        """).format(table=table)
+                        replacedBy = connection.execute(statement, (sessionID,)).fetchone()[0]
                     if checkpoint is None:
                         row = connection.execute(sql.SQL("SELECT removed_at FROM {} WHERE session_id = %s").format(table), (sessionID,)).fetchone()
                         removedAt = row[0] if row is not None else None
@@ -919,6 +938,8 @@ class pglDatabase:
 
             # Keep overview failures inside the cleanup boundary too.
             cls._printLoadedSessionHeader(session, checkpoint[4])
+            if replacedBy is not None:
+                pglMessages.message(f"Checkpoint {sessionID} is an earlier version of this session: the latest version is checkpoint {replacedBy}, which may hold more runs or scans.", wrapText=False)
 
         except psycopg.Error as error:
             closeFailedLoad()
@@ -1158,8 +1179,14 @@ class pglDatabase:
 
     # ++++++++++++++++++++++++++++ saveRawSession +++++++++++++++++++++++++++++
     @classmethod
-    def saveRawSession(cls, session, *, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10):
+    def saveRawSession(cls, session, *, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10, showDialog=True, _replacesSessionID=None):
         """Save or reuse a parentless acquisition checkpoint with progress.
+
+        showDialog: if the save fails, also show why in a dialog with an OK
+        button (the warnings, or the error raised). False for scripts.
+
+        To save a session that gained runs or scans as a new version of its
+        raw checkpoint, use updateRawSession() (which passes _replacesSessionID).
 
         Timeout overrides apply to a private runtime configuration copy:
             lockTimeoutSeconds: each advisory-lock contention wait.
@@ -1193,6 +1220,9 @@ class pglDatabase:
 
         from .pglPostgres import pglPostgres
 
+        if showDialog:
+            return cls._showSaveFailure("Raw session was not saved", lambda: cls.saveRawSession(session, settings=settings, settingsName=settingsName, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds, showDialog=False, _replacesSessionID=_replacesSessionID))
+
         # Reject invalid timeout arguments before source reads or connections.
         pglPostgres.validateTimeouts(lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds)
 
@@ -1215,7 +1245,7 @@ class pglDatabase:
                 return None
         
         if getattr(session, 'mri', None) is not None:
-            return cls._saveReservedRawMRISession(session, settings=settings, settingsName=settingsName, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds)
+            return cls._saveReservedRawMRISession(session, settings=settings, settingsName=settingsName, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds, replacesSessionID=_replacesSessionID)
 
         originalReference = cls._getBoundCheckpointReference(session)
         originalBinding = deepcopy(session._checkpointBinding)
@@ -1366,7 +1396,7 @@ class pglDatabase:
 
                         operation = "preparing, transferring, verifying, or registering checkpoint contents"
                         progress(0.05, "Preparing raw checkpoint")
-                        sessionID = cls._saveRawSession(connection, postgres, session, createdBy, backendID, storageOptions=storageOptions, progress=progress)
+                        sessionID = cls._saveRawSession(connection, postgres, session, createdBy, backendID, storageOptions=storageOptions, progress=progress, replacesSessionID=_replacesSessionID)
 
                         # Prepare binding before commit; installation on the
                         # working object waits for connection cleanup below.
@@ -1431,6 +1461,217 @@ class pglDatabase:
 
         cls._refreshSavedSessionReaders(session, postgres, resolvedSettings, backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, origin="raw")
         pglMessages.message(f"Raw checkpoint {sessionID} is complete. Database configuration: {databasePath} (database={postgres.databaseName}, schema={postgres.databaseSchema}; {perf_counter() - saveStarted:.1f} s total).", wrapText=False)
+        return sessionID
+
+    # ++++++++++++++++++++++++++++ _showSaveFailure ++++++++++++++++++++++++++++
+    @classmethod
+    def _showSaveFailure(cls, summary, save):
+        """Run save(); if it fails, show why in a dialog with an OK button.
+
+        A failed save returns None after printing warnings, or raises. The
+        dialog lists the warnings it printed and any error raised, which then
+        propagates as before. A save that returns None without warnings (e.g.
+        a cancelled password prompt) shows no dialog.
+        """
+        with pglMessages.collectWarnings() as warnings:
+            try:
+                result = save()
+            except Exception as error:
+                reason = pglMessages.formatError(error)
+                if "migration" in str(error).lower(): reason += "\n\nApply the database migrations with pglDatabase.applyMigrations()."
+                pglDialogs.alert(summary, title="Database save failed", details="\n\n".join(warnings + [reason]))
+                raise
+        if result is None and warnings: pglDialogs.alert(summary, title="Database save failed", details="\n\n".join(warnings))
+        return result
+
+    # ++++++++++++++++++++++++++++ updateRawSession ++++++++++++++++++++++++++++
+    @classmethod
+    def updateRawSession(cls, session, *, replaces=None, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10, showDialog=True):
+        """Save a session that gained runs or scans as a new version of its raw checkpoint.
+
+        The new raw checkpoint holds everything in the one it replaces plus
+        the additions (e.g. more behavioral runs, or the MRI scans). Files are
+        shared by content, so the earlier version costs only catalog rows.
+        Listings show the session by its latest version. Earlier versions stay
+        available, so checkpoints derived from them keep working.
+
+        Args:
+            session: the working session with all runs (and scans) to save
+            replaces (int): raw checkpoint to replace. Defaults to the
+                checkpoint the session was loaded from or saved to (for a
+                derived checkpoint, its raw checkpoint). If that checkpoint was
+                already replaced, its latest version is replaced instead.
+            showDialog: if the update fails, also show why in a dialog with an
+                OK button. False for scripts.
+            Other arguments are as in saveRawSession().
+
+        Refused when the session lacks runs or scans of the checkpoint it
+        replaces, or does not have its experiment and subject.
+
+        Returns:
+            sessionID of the new raw checkpoint, the existing checkpoint's ID
+            when nothing is new, or None when refused or not saved.
+
+        Example:
+            session = pglActions.loadSession.execute(fullDataPath=runPaths)
+            pglDatabase.updateRawSession(session, replaces=12)
+        """
+        from collections import Counter
+
+        from psycopg.rows import tuple_row
+
+        from .pglPostgres import pglPostgres
+
+        if showDialog:
+            return cls._showSaveFailure("Raw session was not updated", lambda: cls.updateRawSession(session, replaces=replaces, settings=settings, settingsName=settingsName, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds, showDialog=False))
+
+        # choose the checkpoint to replace
+        if replaces is None:
+            if cls._getBoundCheckpointReference(session) is None:
+                pglMessages.warning("Raw session was not updated: this session is not saved in the database, so it is not clear which raw checkpoint it updates. Pass replaces=sessionID, or use saveRawSession() to save it as a new session.")
+                return None
+            replaces = session.sessionID
+        if type(replaces) is not int or not 0 <= replaces <= 9223372036854775807:
+            pglMessages.warning(f"Raw session was not updated: replaces must be a sessionID (a nonnegative integer), not {replaces!r}.")
+            return None
+
+        resolvedSettings = cls.getSettings(settings=settings, settingsName=settingsName)
+        if resolvedSettings is None:
+            pglMessages.warning("Raw session was not updated: could not resolve PGL settings.")
+            return None
+        postgres = pglPostgres.fromSettings(settings=resolvedSettings)
+        if postgres is None: return None
+        postgres = postgres.withTimeouts(lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds)
+
+        sessionsTable = sql.Identifier(postgres.databaseSchema, "session")
+        targetStatement = sql.SQL("""
+            SELECT origin, status, deleted_at, root_session_id, meta -> 'pgl_session_labels'
+            FROM {} WHERE session_id = %s
+        """).format(sessionsTable)
+        replacerStatement = sql.SQL("""
+            SELECT session_id, status FROM {}
+            WHERE replaces_session_id = %s AND deleted_at IS NULL AND status <> 'failed'
+        """).format(sessionsTable)
+        filesStatement = sql.SQL("""
+            SELECT link.name, content.sha256
+            FROM {links} AS link JOIN {files} AS content ON content.file_id = link.file_id
+            WHERE link.session_id = %s AND link.deleted_at IS NULL
+              AND position('/' IN link.name) > 0
+              AND link.name NOT IN ('mri/mri.json', 'mne/mne.json')
+        """).format(links=sql.Identifier(postgres.databaseSchema, "session_files"), files=sql.Identifier(postgres.databaseSchema, "files"))
+
+        # read the checkpoint to replace (read only; publication re-checks
+        # everything in its own transaction)
+        notices = []
+        try:
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return None
+                with connection.transaction(), connection.cursor(row_factory=tuple_row) as cursor:
+                    cls._requireStableDatabaseIdentity(connection, postgres)
+                    cursor.execute(targetStatement, (replaces,))
+                    target = cursor.fetchone()
+                    if target is not None and target[0] == "derived":
+                        notices.append(f"Checkpoint {replaces} is derived; updating its raw checkpoint {target[3]}.")
+                        replaces = target[3]
+                        cursor.execute(targetStatement, (replaces,))
+                        target = cursor.fetchone()
+                    if target is None:
+                        pglMessages.warning(f"Raw session was not updated: checkpoint {replaces} does not exist. Check pglDatabase.print().")
+                        return None
+
+                    # follow later versions to the latest one
+                    requested = replaces
+                    while True:
+                        cursor.execute(replacerStatement, (replaces,))
+                        replacer = cursor.fetchone()
+                        if replacer is None: break
+                        if replacer[1] != "complete":
+                            pglMessages.warning(f"Raw session was not updated: checkpoint {replacer[0]}, which replaces checkpoint {replaces}, is still being saved. Wait for it to finish (or fail), then try again.")
+                            return None
+                        replaces = replacer[0]
+                        cursor.execute(targetStatement, (replaces,))
+                        target = cursor.fetchone()
+
+                    origin, status, deletedAt, _, labelMetadata = target
+                    if status != "complete" or deletedAt is not None:
+                        state = "deleted" if deletedAt is not None else status.replace("_", " ")
+                        pglMessages.warning(f"Raw session was not updated: checkpoint {replaces} is {state}. Use saveRawSession() to save this session as a new session.")
+                        return None
+                    cursor.execute(filesStatement, (replaces,))
+                    targetFiles = cursor.fetchall()
+        except RuntimeError as error:
+            # current migrations (including 0020) are required
+            pglMessages.warning(f"Raw session was not updated: {error}\nApply the database migrations with pglDatabase.applyMigrations().", wrapText=False)
+            return None
+        except (psycopg.OperationalError, psycopg.InterfaceError, TimeoutError, ConnectionError) as error:
+            pglMessages.warning(f"Raw session was not updated: could not read checkpoint {replaces} from the database ({type(error).__name__}: {error}). Check VPN/network and that the database is running.")
+            return None
+
+        if replaces != requested: notices.append(f"Checkpoint {requested} was replaced by later versions; updating the latest, checkpoint {replaces}.")
+        if notices: pglMessages.message(" ".join(notices), wrapText=False)
+
+        # the new version must have the experiment/subject of the one it replaces
+        targetLabels = {(record["experimentName"], record["subjectID"]) for record in (labelMetadata or {}).get("labels", [])}
+        try:
+            sessionLabels = {(record["experimentName"], record["subjectID"]) for record in session.getSessionLabels(acquisition=True)}
+        except (OSError, ValueError) as error:
+            pglMessages.warning(f"Raw session was not updated: could not read the session's experiment and subject ({error}).")
+            return None
+        missingLabels = sorted(targetLabels - sessionLabels, key=str)
+        if missingLabels:
+            describe = lambda labels: ", ".join(f"{experimentName or 'Unknown'} / {subjectID or 'Unknown'}" for experimentName, subjectID in sorted(labels, key=str))
+            pglMessages.warning(f"Raw session was not updated: checkpoint {replaces} is {describe(targetLabels)}, but this session is {describe(sessionLabels)}. A new version must be the same experiment and subject; use saveRawSession() to save a different session.")
+            return None
+
+        # the new version must keep every run, scan and MEG recording
+        targetNames = [name for name, _ in targetFiles]
+        for prefix, attribute, kind in (("mri/", "mri", "MRI scans"), ("mne/", "mne", "MEG/EEG data")):
+            if any(name.startswith(prefix) for name in targetNames) and getattr(session, attribute, None) is None:
+                pglMessages.warning(f"Raw session was not updated: checkpoint {replaces} has {kind}, but this session does not. Load them into the session, then update again.")
+                return None
+        targetRuns = Counter(digest for name, digest in targetFiles if name.startswith("runs/"))
+        sessionRuns, sessionRunSettings = Counter(), set()
+        try:
+            for run in session.runs or []:
+                relativePaths = cls.inventoryRawRun(run)["files"]
+                identities = pglStorage.hashFiles(run.filesystem, [posixpath.join(run.fullDataPath, relativePath) for relativePath in relativePaths])
+                sessionRuns.update(identity["sha256"] for identity in identities)
+                sessionRunSettings.update(identity["sha256"] for relativePath, identity in zip(relativePaths, identities) if relativePath == "experimentSettings.json")
+        except (OSError, ValueError) as error:
+            pglMessages.warning(f"Raw session was not updated: could not read the session's run files ({error}).")
+            return None
+        if targetRuns - sessionRuns:
+            # name the runs by their experimentSettings.json, which identifies each run
+            missingRuns = sorted(int(name.split("/")[1]) for name, digest in targetFiles if re.fullmatch(r"runs/[0-9]+/experimentSettings[.]json", name) and digest not in sessionRunSettings)
+            if missingRuns:
+                problem = f"it does not have run{'s' if len(missingRuns) > 1 else ''} {', '.join(map(str, missingRuns))} of checkpoint {replaces}"
+            else:
+                problem = f"files of runs saved in checkpoint {replaces} have changed since they were saved"
+            pglMessages.warning(f"Raw session was not updated: {problem}. Load every run of the session, including those already saved, then update again.")
+            return None
+
+        # nothing new: the same runs and no scans or MEG data
+        if sessionRuns == targetRuns and getattr(session, "mri", None) is None and session.mne is None:
+            pglMessages.message(f"Nothing new to save: checkpoint {replaces} already holds this session.", wrapText=False)
+            return replaces
+
+        try:
+            sessionID = cls.saveRawSession(session, settings=resolvedSettings, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds, showDialog=False, _replacesSessionID=replaces)
+        except psycopg.errors.UniqueViolation as error:
+            if error.diag.constraint_name != "session_one_live_replacement": raise
+            pglMessages.warning(f"Raw session was not updated: another save replaced checkpoint {replaces} at the same time. Check pglDatabase.print(), then update the latest version.")
+            return None
+        except psycopg.errors.RaiseException as error:
+            reason = error.diag.message_primary or str(error)
+            if "replace" not in reason: raise
+            pglMessages.warning(f"Raw session was not updated: {reason}.")
+            return None
+
+        if sessionID is None: return None
+        if sessionID == replaces:
+            pglMessages.message(f"Nothing new to save: checkpoint {replaces} already holds this session.", wrapText=False)
+        else:
+            pglMessages.message(f"Raw checkpoint {sessionID} replaces checkpoint {replaces}. Listings now show the session as {sessionID}; checkpoint {replaces} stays available for anything derived from it.", wrapText=False)
         return sessionID
 
     # +++++++++++++++++++++++++++++ exportSession +++++++++++++++++++++++++++++
@@ -3170,7 +3411,7 @@ class pglDatabase:
     # conventions.
     @staticmethod
     @_postgresReadAvailability
-    def print(details=None, postgres=None, *, settings=None, settingsName=None, sessionID=None, summary=False, datasets=False, storage=False, nRows=10, maxWidth=48, sslRootCert=None, includeDeleted=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None, includeRemoved=False):
+    def print(details=None, postgres=None, *, settings=None, settingsName=None, sessionID=None, summary=False, datasets=False, storage=False, nRows=10, maxWidth=48, sslRootCert=None, includeDeleted=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None, includeRemoved=False, includeReplaced=False):
         """Select a session listing, dataset listing, or database report.
 
         Default:
@@ -3220,6 +3461,9 @@ class pglDatabase:
         includeDeleted includes soft-deleted checkpoints.
         includeRemoved also includes checkpoints whose storage cleanUp()
         removed (session listing and sessionID only).
+        includeReplaced lists earlier raw versions that updateRawSession()
+        replaced (session listing only; by default each session is listed
+        by its latest version).
         storageOptionsByBackend applies to the session listing's verified
         acquisition-settings reads.
 
@@ -3268,7 +3512,7 @@ class pglDatabase:
         if details is not None or summary:
             return pglDatabase.printTables(details=details, postgres=postgres, settings=settings, settingsName=settingsName, nRows=nRows, maxWidth=maxWidth, sslRootCert=sslRootCert, includeDeleted=includeDeleted)
 
-        return pglDatabase.printSessions(postgres=postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted, includeRemoved=includeRemoved, storageOptionsByBackend=storageOptionsByBackend, experimentName=experimentName, subjectID=subjectID, dateRange=dateRange, checkpointDateRange=checkpointDateRange)
+        return pglDatabase.printSessions(postgres=postgres, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, includeDeleted=includeDeleted, includeRemoved=includeRemoved, includeReplaced=includeReplaced, storageOptionsByBackend=storageOptionsByBackend, experimentName=experimentName, subjectID=subjectID, dateRange=dateRange, checkpointDateRange=checkpointDateRange)
 
     # +++++++++++++++++++++++++ printSessionDatabase ++++++++++++++++++++++++++
     @classmethod
@@ -4115,6 +4359,12 @@ class pglDatabase:
                     if row is not None:
                         sessionRecord = dict(zip((column.name for column in cursor.description), row))
 
+                        # raw versions (migration 0020): name the live checkpoint replacing this one
+                        if "replaces_session_id" in sessionRecord:
+                            statement = sql.SQL("SELECT min(session_id) FROM {} WHERE replaces_session_id = %s AND deleted_at IS NULL AND status <> 'failed'").format(sessionsTable)
+                            replacedBy = cursor.execute(statement, (sessionID,)).fetchone()[0]
+                            sessionRecord = {key: value for name, item in sessionRecord.items() for key, value in ([(name, item), ("replaced_by_session_id", replacedBy)] if name == "replaces_session_id" else [(name, item)])}
+
                         statement = sql.SQL("""
                             SELECT link.name,
                                    link.role,
@@ -4281,10 +4531,17 @@ class pglDatabase:
     # +++++++++++++++++++++++++++++ printSessions +++++++++++++++++++++++++++
     @staticmethod
     @_postgresReadAvailability
-    def printSessions(postgres=None, *, settings=None, settingsName=None, sslRootCert=None, includeDeleted=False, includeRemoved=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
+    def printSessions(postgres=None, *, settings=None, settingsName=None, sslRootCert=None, includeDeleted=False, includeRemoved=False, includeReplaced=False, storageOptionsByBackend=None, experimentName=None, subjectID=None, dateRange=None, checkpointDateRange=None):
         """Print sessions grouped by root experiment and subject.
 
         Called directly or by print() with its default selection.
+
+        Raw versions (see updateRawSession()):
+            A session is listed once, by its latest raw version. Earlier
+            versions are hidden unless checkpoints were derived from them;
+            then they are listed like any other session.
+            includeReplaced=True lists every earlier version, marked
+            [replaces N] and [replaced by N].
 
         Parentless roots display acquisition sessionName values in brackets.
         Descendants display database checkpoint names in parentheses.
@@ -4359,6 +4616,24 @@ class pglDatabase:
             """Sort labels case-insensitively, with Unknown last."""
             return (value == "Unknown", value.casefold(), value)
 
+        # +++++++++++++++++++++++++++ showVersions ++++++++++++++++++++++++++
+        def showVersions(records):
+            """Hide replaced raw versions that nothing derives from; label versions only for includeReplaced."""
+            replacedBy, suffixes = {}, {}
+            for sessionID, record in records.items():
+                replacesID = record.get("replaces_session_id")
+                if replacesID is None or record["deleted_at"] is not None or record["status"] == "failed": continue
+                suffixes[sessionID] = f" [replaces {replacesID}]"
+                if record["status"] == "complete": replacedBy[replacesID] = sessionID
+            parents = {record["parent_session_id"] for record in records.values()}
+            shown = {}
+            for sessionID, record in records.items():
+                if sessionID in replacedBy:
+                    if not includeReplaced and sessionID not in parents: continue
+                    suffixes[sessionID] = suffixes.get(sessionID, "") + f" [replaced by {replacedBy[sessionID]}]"
+                shown[sessionID] = record
+            return shown, (suffixes if includeReplaced else None)
+
         output = []
 
         for experiment in sorted(grouped, key=groupOrder):
@@ -4366,7 +4641,8 @@ class pglDatabase:
 
             for subject in sorted(grouped[experiment], key=groupOrder):
                 output.append("  " + pglDatabase._printValue(subject))
-                output.extend(pglDatabase._sessionLineageLines(grouped[experiment][subject]))
+                shown, suffixes = showVersions(grouped[experiment][subject])
+                output.extend(pglDatabase._sessionLineageLines(shown, suffixes))
 
             output.append("")
 
@@ -4496,7 +4772,8 @@ class pglDatabase:
                                checkpoint.checkpoint_name,
                                checkpoint.created_at,
                                root.acquired_at,
-                               (to_jsonb(checkpoint) ->> 'removed_at')::timestamptz
+                               (to_jsonb(checkpoint) ->> 'removed_at')::timestamptz,
+                               (to_jsonb(checkpoint) ->> 'replaces_session_id')::bigint
                         FROM {sessions} AS checkpoint
                         LEFT JOIN {sessions} AS root
                           ON root.session_id = checkpoint.root_session_id
@@ -4506,7 +4783,7 @@ class pglDatabase:
                     """).format(sessions=sessionsTable)
                     cursor.execute(statement, (includeDeleted or includeRemoved, includeRemoved))
 
-                    for sessionID, parentID, rootID, origin, status, deletedAt, meta, checkpointName, createdAt, acquiredAt, removedAt in cursor.fetchall():
+                    for sessionID, parentID, rootID, origin, status, deletedAt, meta, checkpointName, createdAt, acquiredAt, removedAt, replacesID in cursor.fetchall():
                         record = {
                             "session_id": sessionID,
                             "parent_session_id": parentID,
@@ -4519,6 +4796,7 @@ class pglDatabase:
                             "checkpoint_name": checkpointName,
                             "created_at": createdAt,
                             "acquired_at": acquiredAt,
+                            "replaces_session_id": replacesID,
                             "session_names": [],
                         }
                         records[sessionID] = record
@@ -4710,8 +4988,9 @@ class pglDatabase:
             settings, settingsName: database settings (the default ones if None)
 
         Returns:
-            dict: {runPath: sessionID of the first raw checkpoint holding the run,
-            or None if it is not saved}. Runs without a readable
+            dict: {runPath: sessionID of the raw checkpoint holding the run
+            (the latest version of its session, see updateRawSession), or
+            None if it is not saved}. Runs without a readable
             experimentSettings.json are left out. None if no database is
             configured, False if it can't be reached.
 
@@ -4735,8 +5014,12 @@ class pglDatabase:
         postgres = pglDatabase._printPostgres(postgres, settings=settings, settingsName=settingsName)
         if postgres is None: return None
 
+        # Prefer the latest raw version of a session (updateRawSession): a
+        # checkpoint no complete version replaces, then the newest. The
+        # replacement link is read through to_jsonb so databases without
+        # migration 0020 still work.
         statement = sql.SQL("""
-            SELECT content.sha256, MIN(checkpoint.session_id)
+            SELECT DISTINCT ON (content.sha256) content.sha256, checkpoint.session_id
             FROM {files} AS content
             JOIN {links} AS link ON link.file_id = content.file_id
             JOIN {sessions} AS checkpoint ON checkpoint.session_id = link.session_id
@@ -4748,7 +5031,13 @@ class pglDatabase:
               AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
               AND link.deleted_at IS NULL
               AND content.deleted_at IS NULL
-            GROUP BY content.sha256
+            ORDER BY content.sha256,
+                     EXISTS (
+                         SELECT 1 FROM {sessions} AS later
+                         WHERE (to_jsonb(later) ->> 'replaces_session_id')::bigint = checkpoint.session_id
+                           AND later.status = 'complete' AND later.deleted_at IS NULL
+                     ),
+                     checkpoint.session_id DESC
         """).format(
             files=sql.Identifier(postgres.databaseSchema, "files"),
             links=sql.Identifier(postgres.databaseSchema, "session_files"),
@@ -6842,12 +7131,17 @@ class pglDatabase:
     # This is the single allocator for raw checkpoint rows. Raw behavior,
     # MNE, and MRI saves, reserved MRI publication, and export all use it.
     @staticmethod
-    def createRawCheckpoint(connection, postgres, createdBy, description=None, ingestMethod="manual", *, modalities=None, contractVersion="pgl.raw.behavior.v1", sessionID=None):
+    def createRawCheckpoint(connection, postgres, createdBy, description=None, ingestMethod="manual", *, modalities=None, contractVersion="pgl.raw.behavior.v1", sessionID=None, replacesSessionID=None):
         """Create an unpublished raw checkpoint row.
 
         Defaults create the raw behavioral contract. Other raw contracts pass
         their modalities and contract version, for example ["mri"] with
         "pgl.raw.session.v2".
+
+        replacesSessionID makes this a new version of that complete raw
+        checkpoint (updateRawSession). The database refuses it if that
+        checkpoint is already replaced, and refuses completion unless this
+        checkpoint holds all of its acquisition files.
 
         ingestMethod may be None only to preserve a source row that has none.
 
@@ -6879,33 +7173,40 @@ class pglDatabase:
         if sessionID is not None and (type(sessionID) is not int or not 0 < sessionID <= 9223372036854775807):
             raise ValueError("sessionID must be a positive PostgreSQL bigint, or None.")
 
+        if replacesSessionID is not None and (type(replacesSessionID) is not int or not 0 <= replacesSessionID <= 9223372036854775807):
+            raise ValueError("replacesSessionID must be a nonnegative PostgreSQL bigint, or None.")
+
         table = sql.Identifier(postgres.databaseSchema, "session")
         values = (ingestMethod, modalities, description, contractVersion, createdBy)
+        # the replaced checkpoint, only when there is one (the column exists from migration 0020)
+        replacesColumn = sql.SQL(", replaces_session_id") if replacesSessionID is not None else sql.SQL("")
+        replacesValue = sql.SQL(", %s") if replacesSessionID is not None else sql.SQL("")
+        replacesArgs = (replacesSessionID,) if replacesSessionID is not None else ()
 
         # A reserved identifier is inserted as-is and never read back.
         if sessionID is not None:
             statement = sql.SQL("""
                 INSERT INTO {} (
                     session_id, origin, kind, ingest_method, modalities, status,
-                    description, contract_version, created_by, started_at
+                    description, contract_version, created_by, started_at{}
                 )
                 OVERRIDING SYSTEM VALUE
-                VALUES (%s, 'raw', 'acquired', %s, %s::text[], 'in_progress', %s, %s, %s, now())
-            """).format(table)
+                VALUES (%s, 'raw', 'acquired', %s, %s::text[], 'in_progress', %s, %s, %s, now(){})
+            """).format(table, replacesColumn, replacesValue)
             with connection.cursor(row_factory=tuple_row) as cursor:
-                cursor.execute(statement, (sessionID, *values))
+                cursor.execute(statement, (sessionID, *values, *replacesArgs))
             return sessionID
 
         statement = sql.SQL("""
             INSERT INTO {} (
                 origin, kind, ingest_method, modalities, status,
-                description, contract_version, created_by, started_at
+                description, contract_version, created_by, started_at{}
             )
-            VALUES ('raw', 'acquired', %s, %s::text[], 'in_progress', %s, %s, %s, now())
+            VALUES ('raw', 'acquired', %s, %s::text[], 'in_progress', %s, %s, %s, now(){})
             RETURNING session_id
-        """).format(table)
+        """).format(table, replacesColumn, replacesValue)
         with connection.cursor(row_factory=tuple_row) as cursor:
-            row = cursor.execute(statement, values).fetchone()
+            row = cursor.execute(statement, (*values, *replacesArgs)).fetchone()
         if row is None:
             raise ValueError("Raw checkpoint allocation returned no checkpoint ID.")
         return row[0]
@@ -9403,7 +9704,7 @@ class pglDatabase:
 
     # ++++++++++++++++++++++++++++ _saveRawSession ++++++++++++++++++++++++++
     @classmethod
-    def _saveRawSession(cls, connection, postgres, session, createdBy, backendID, storageOptions=None, *, progress=None):
+    def _saveRawSession(cls, connection, postgres, session, createdBy, backendID, storageOptions=None, *, progress=None, replacesSessionID=None):
         """Publish or reuse a parentless raw checkpoint.
 
         The caller owns the outer SQL transaction and final commit.
@@ -9426,10 +9727,10 @@ class pglDatabase:
         # MRI publication streams original sources directly to destination
         # storage. Existing MNE and behavioral save paths remain unchanged.
         if getattr(session, "mri", None) is not None:
-            return cls._saveRawMRICheckpoint(connection, postgres, session, createdBy, backendID, storageOptions=storageOptions, progress=progress)
+            return cls._saveRawMRICheckpoint(connection, postgres, session, createdBy, backendID, storageOptions=storageOptions, progress=progress, replacesSessionID=replacesSessionID)
 
         if session.mne is not None:
-            return cls._saveRawMNECheckpoint(connection, postgres, session, createdBy, backendID, storageOptions=storageOptions, progress=progress)
+            return cls._saveRawMNECheckpoint(connection, postgres, session, createdBy, backendID, storageOptions=storageOptions, progress=progress, replacesSessionID=replacesSessionID)
         
         if progress is not None:
             progress(0.05, "Inventorying and hashing acquisition sources")
@@ -9519,7 +9820,7 @@ class pglDatabase:
                 progress(0.10, "Opening destination storage")
 
             filesystem, root = access.resolve(backendID, backend[0])
-            sessionID = cls.createRawCheckpoint(connection, postgres, createdBy)
+            sessionID = cls.createRawCheckpoint(connection, postgres, createdBy, replacesSessionID=replacesSessionID)
 
             staged = cls.stageRawSession(session, manifest, filesystem, root, sessionID=sessionID, connection=connection, postgres=postgres, backendID=backendID, progress=progress.section(0.10, 0.70) if progress is not None else None)
 
@@ -9542,7 +9843,7 @@ class pglDatabase:
 
     # +++++++++++++++++++++++++ _saveRawMNECheckpoint +++++++++++++++++++++++
     @classmethod
-    def _saveRawMNECheckpoint(cls, connection, postgres, session, createdBy, backendID, storageOptions=None, *, progress=None):
+    def _saveRawMNECheckpoint(cls, connection, postgres, session, createdBy, backendID, storageOptions=None, *, progress=None, replacesSessionID=None):
         """Publish or reuse a parentless raw checkpoint containing MNE.
 
         Called by _saveRawSession() using the caller's connection and outer
@@ -9696,7 +9997,7 @@ class pglDatabase:
                 if progress is not None:
                     progress(None, "Allocating raw MNE checkpoint")
 
-                sessionID = cls.createRawCheckpoint(connection, postgres, createdBy, modalities=modalities, contractVersion="pgl.raw.session.v1")
+                sessionID = cls.createRawCheckpoint(connection, postgres, createdBy, modalities=modalities, contractVersion="pgl.raw.session.v1", replacesSessionID=replacesSessionID)
 
                 objectPrefix = f"session{sessionID:06d}"
                 destination = posixpath.join(destinationRoot, objectPrefix)
@@ -15948,6 +16249,12 @@ class pglDatabase:
             return False
 
         except psycopg.Error as error:
+            # a raw version whose place a newer version took (updateRawSession)
+            constraint = error.diag.constraint_name if isinstance(error, psycopg.errors.UniqueViolation) else None
+            if constraint in ("session_one_live_replacement", "session_raw_manifest_unique"):
+                reason = "another raw checkpoint now replaces the checkpoint it replaced" if constraint == "session_one_live_replacement" else "another raw checkpoint holds exactly the same acquisition files"
+                pglMessages.warning(f"Could not {action} session {sessionID}: {reason}. Delete that checkpoint first if session {sessionID} should be the one kept (pglDatabase.print(includeReplaced=True) lists them).")
+                return False
             pglMessages.warning(f"Could not {action} session {sessionID}: {error}. If the connection failed during commit, the outcome may be uncertain; check the session state before retrying.", level=2)
             return None
 
@@ -17499,7 +17806,7 @@ class pglDatabase:
                 "pendingMigrations",
                 "Required migrations are pending: "
                 + ", ".join(record["name"] for record in pending)
-                + ". Update PGL on the installation machine and run initialization there "
+                + ".\n\nUpdate PGL on the installation machine and run initialization there "
                 "using that machine's local server settings. Do not blindly administer "
                 "a remote destination from the exporting client.",
             )
@@ -20071,7 +20378,8 @@ class pglDatabase:
         }
         # Lifecycle columns added by migration 0018; snapshots taken before it lack them.
         lifecycleFields = set(pglDatabase.SESSION_LIFECYCLE_COLUMNS)
-        if type(sourceRecord) is not dict or set(sourceRecord) not in (expectedFields, expectedFields | lifecycleFields):
+        versionFields = set(pglDatabase.SESSION_VERSION_COLUMNS)
+        if type(sourceRecord) is not dict or set(sourceRecord) - versionFields not in (expectedFields, expectedFields | lifecycleFields):
             raise ValueError("Source session metadata has missing or unsupported columns.")
         if any(sourceRecord.get(name) is not None for name in lifecycleFields):
             raise ValueError("Source checkpoint must be active (not deleted or removed).")
@@ -20209,7 +20517,7 @@ class pglDatabase:
             "origin", "kind", "contract_version", "manifest_hash",
             "status", "deleted_at", "created_by", "created_at",
             "started_at", "completed_at", "saved_timezone",
-        ) + tuple(name for name in pglDatabase.SESSION_LIFECYCLE_COLUMNS if name in sourceRecord)
+        ) + tuple(name for name in pglDatabase.SESSION_LIFECYCLE_COLUMNS + pglDatabase.SESSION_VERSION_COLUMNS if name in sourceRecord)
 
         return {
             "preservedFields": {
@@ -21109,8 +21417,8 @@ class pglDatabase:
 
         actual = actualSessions[destinationID]
         sourceMetadata = checked["sourceProvenance"]["sessionMetadata"]
-        # Lifecycle columns (migration 0018) may be absent from older evidence snapshots.
-        lifecycle = set(cls.SESSION_LIFECYCLE_COLUMNS)
+        # Lifecycle (migration 0018) and version (0020) columns may be absent from older evidence snapshots.
+        lifecycle = set(cls.SESSION_LIFECYCLE_COLUMNS + cls.SESSION_VERSION_COLUMNS)
         if set(actual) - lifecycle != set(sourceMetadata) - lifecycle:
             raise ValueError("Destination session schema differs from the supported metadata columns.")
 
@@ -21995,13 +22303,13 @@ class pglDatabase:
         def normalizeTimes(record):
             """Preserve all fields while comparing timestamps by instant.
 
-            Empty lifecycle columns (migration 0018) are dropped so snapshots
-            taken before that migration compare equal.
+            Empty lifecycle (migration 0018) and version (0020) columns are
+            dropped so snapshots taken before those migrations compare equal.
             """
             if type(record) is not dict:
                 raise ValueError("Source metadata must contain a catalog object.")
             result = deepcopy(record)
-            for name in pglDatabase.SESSION_LIFECYCLE_COLUMNS:
+            for name in pglDatabase.SESSION_LIFECYCLE_COLUMNS + pglDatabase.SESSION_VERSION_COLUMNS:
                 if name in result and result[name] is None: del result[name]
             for field in (
                 "created_at", "started_at", "completed_at", "acquired_at", "deleted_at",
@@ -22861,11 +23169,36 @@ class pglDatabase:
             )
             preserved = projection["preservedFields"]
 
+            # A raw version (updateRawSession) keeps its link when the version
+            # it replaces was exported here and is still the latest version;
+            # otherwise it arrives as a first version.
+            replacesSessionID = None
+            sourceReplaces = sourceRecord.get("replaces_session_id")
+            if sourceReplaces is not None:
+                validateID(sourceReplaces, "Source replaces_session_id")
+                with connection.cursor(row_factory=tuple_row) as cursor:
+                    cursor.execute(sql.SQL("""
+                        /* exportRawReplacedMapping */
+                        SELECT mapping.destination_session_id
+                        FROM {mappings} AS mapping
+                        JOIN {sessions} AS replaced ON replaced.session_id = mapping.destination_session_id
+                        WHERE mapping.source_database_id = %s::uuid AND mapping.source_session_id = %s
+                          AND replaced.origin = 'raw' AND replaced.status = 'complete' AND replaced.deleted_at IS NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM {sessions} AS later
+                              WHERE later.replaces_session_id = replaced.session_id
+                                AND later.deleted_at IS NULL AND later.status <> 'failed'
+                          )
+                    """).format(mappings=mappings, sessions=sessions), (sourceDatabaseID, sourceReplaces))
+                    row = cursor.fetchone()
+                    replacesSessionID = row[0] if row is not None else None
+
             if isBehavioral:
                 sessionID = cls.createRawCheckpoint(
                     connection, postgres, createdBy,
                     description=preserved["description"],
                     ingestMethod=preserved["ingest_method"],
+                    replacesSessionID=replacesSessionID,
                 )
             else:
                 # Use the shared raw allocator, preserving the actual contract
@@ -22877,6 +23210,7 @@ class pglDatabase:
                     ingestMethod=preserved["ingest_method"],
                     modalities=preserved["modalities"],
                     contractVersion=contract,
+                    replacesSessionID=replacesSessionID,
                 )
                 validateID(sessionID, "Allocated raw checkpoint ID")
 
@@ -22970,6 +23304,7 @@ class pglDatabase:
                 or actual["created_by"] != createdBy
                 or actual["saved_timezone"] != savedTimezone
                 or actual["completed_at"] is None
+                or actual.get("replaces_session_id") != replacesSessionID
             ):
                 raise ValueError("Completed raw export catalog binding is inconsistent.")
 
@@ -23625,7 +23960,7 @@ class pglDatabase:
                 "kind": "processed",
                 "status": "complete",
                 "deleted_at": None,
-                **{name: None for name in pglDatabase.SESSION_LIFECYCLE_COLUMNS if name in actual},
+                **{name: None for name in pglDatabase.SESSION_LIFECYCLE_COLUMNS + pglDatabase.SESSION_VERSION_COLUMNS if name in actual},
                 "manifest_hash": completedHash,
                 "contract_version": contract,
                 "created_by": createdBy,
@@ -25743,7 +26078,7 @@ class pglDatabase:
     
     # +++++++++++++++++++++++++ _saveRawMRICheckpoint +++++++++++++++++++++++++
     @classmethod
-    def _saveRawMRICheckpoint(cls, connection, postgres, session, createdBy, backendID, storageOptions=None, *, progress=None):
+    def _saveRawMRICheckpoint(cls, connection, postgres, session, createdBy, backendID, storageOptions=None, *, progress=None, replacesSessionID=None):
         """Publish or reuse a raw MRI checkpoint in the caller's transaction.
 
         Streams acquisition contents directly into registered destination
@@ -25841,7 +26176,7 @@ class pglDatabase:
 
                         try:
                             with connection.transaction():
-                                candidateID = cls.createRawCheckpoint(connection, postgres, createdBy, modalities=modalities, contractVersion="pgl.raw.session.v2")
+                                candidateID = cls.createRawCheckpoint(connection, postgres, createdBy, modalities=modalities, contractVersion="pgl.raw.session.v2", replacesSessionID=replacesSessionID)
 
                                 candidatePrefix = f"session{candidateID:06d}"
                                 candidateDestination = posixpath.join(
@@ -26518,7 +26853,7 @@ class pglDatabase:
         if not report["compatible"]:
             details = "\n".join(issue["message"] for issue in report["issues"])
             raise RuntimeError(
-                "Scientific database migration compatibility could not be established.\n"
+                "Scientific database migration compatibility could not be established.\n\n"
                 + details
             )
 
@@ -27036,7 +27371,7 @@ class pglDatabase:
 
     # ++++++++++++++++++++++ _saveReservedRawMRISession +++++++++++++++++++++++
     @classmethod
-    def _saveReservedRawMRISession(cls, session, *, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10):
+    def _saveReservedRawMRISession(cls, session, *, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10, replacesSessionID=None):
         from contextlib import contextmanager
         from copy import deepcopy
         from pathlib import PurePosixPath
@@ -27160,7 +27495,7 @@ class pglDatabase:
                         return pglDatabase._PublicationDecision('superseded', existing_id, digest)
                     session_id = record['session_id']
                     modalities = (['behavior'] if session.runs else []) + ['mri']
-                    cls.createRawCheckpoint(connection, postgres, creator, modalities=modalities, contractVersion='pgl.raw.session.v2', sessionID=session_id)
+                    cls.createRawCheckpoint(connection, postgres, creator, modalities=modalities, contractVersion='pgl.raw.session.v2', sessionID=session_id, replacesSessionID=replacesSessionID)
                     cls._registerSessionBundleFiles(connection, postgres, session_id, backendID, manifest, objectPrefix=record['object_prefix'], origin='raw', accessContext=access)
                     verified_digest = cls._completeSessionBundleCheckpoint(connection, postgres, session_id, manifest, origin='raw')
                     if verified_digest != digest:

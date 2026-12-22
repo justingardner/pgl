@@ -145,11 +145,47 @@ class pglMessages:
                 # a display problem must never stop the caller (e.g. an experiment)
                 pass
 
+    # ================================================================
+    # Collecting warnings, e.g. to show why an operation failed in a dialog
+    # ================================================================
+    # lists that warning() appends to, one per active collectWarnings() (thread local)
+    _warningCollectors = threading.local()
+
+    @classmethod
+    def collectWarnings(cls):
+        """
+        Context manager that records the warnings shown while it is active (in this
+        thread), e.g. to show why a save failed in a dialog. Warnings are still
+        printed as usual. Collectors can be nested; each gets every warning.
+
+        Returns:
+            list: filled with the text of each warning as it is shown
+
+        Example:
+            with pglMessages.collectWarnings() as warnings:
+                sessionID = session.saveRawSession()
+            if sessionID is None and warnings:
+                pglDialogs.alert("Raw session was not saved", details="\n\n".join(warnings))
+        """
+        from contextlib import contextmanager
+
+        @contextmanager
+        def collecting():
+            stack = getattr(cls._warningCollectors, "stack", None)
+            if stack is None: stack = cls._warningCollectors.stack = []
+            warnings = []
+            stack.append(warnings)
+            try: yield warnings
+            finally: stack.remove(warnings)
+        return collecting()
+
     @classmethod
     def warning(cls, msg, level=2, callerNameDepth=None, verbose=True,wrapText=True, messageType='pgl'):
         
         # do not print if the messageType is disabled or verbose is false
         if level < 1 and not cls._shouldPrint(messageType, verbose): return
+        # record it for any active collectWarnings()
+        for warnings in getattr(cls._warningCollectors, "stack", None) or []: warnings.append(str(msg))
         # get the callerNameDepth
         if callerNameDepth is None: callerNameDepth = 2
         else:

@@ -4049,9 +4049,11 @@ class pglLauncher(pglTraitSettings):
         (those loadSession can load); aborted runs saved in trash do not.
 
         Returns:
-            tuple: (sessions, nNew, label, details): sessions is {session folder: all
-            of its complete runs} for the sessions with runs not yet in the database
-            (empty if there are none or the database can't be checked), nNew the
+            tuple: (sessions, nNew, label, details): sessions is {session folder:
+            {"runs": all of its complete runs, "saved": {sessionID: number of its runs
+            in that raw checkpoint} for runs already saved}} for the sessions with runs
+            not yet in the database (empty if there are none or the database can't be
+            checked), nNew the
             number of those runs, label a short summary ("3 new runs", "no new runs",
             "database unavailable" or "database not configured") and details a longer one
         """
@@ -4075,8 +4077,12 @@ class pglLauncher(pglTraitSettings):
         saved = pglDatabase.getSavedRawRuns([run for runs in runsBySession.values() for run in runs], settings=databaseSettings)
         if not isinstance(saved, dict): return ({}, 0, "database unavailable", f"Could not reach the database ({databaseSettings.name}: {databaseSettings.databasePath}), so the {nRuns} run{'s' if nRuns != 1 else ''} in {where} could not be checked. Choose another database with Database settings, or start this one (for a local database, pglDatabase.postgresStart()).")
 
-        sessions = {session: runs for session, runs in runsBySession.items() if any(saved.get(run, None) is None for run in runs)}
-        nNew = sum(saved.get(run, None) is None for runs in sessions.values() for run in runs)
+        sessions = {}
+        for session, runs in runsBySession.items():
+            if all(saved.get(run, None) is not None for run in runs): continue
+            savedIn = [saved[run] for run in runs if saved.get(run, None) is not None]
+            sessions[session] = {"runs": runs, "saved": {sessionID: savedIn.count(sessionID) for sessionID in sorted(set(savedIn))}}
+        nNew = sum(saved.get(run, None) is None for session in sessions.values() for run in session["runs"])
         if not nNew: return ({}, 0, "no new runs", f"All {nRuns} run{'s' if nRuns != 1 else ''} in {where} {'are' if nRuns != 1 else 'is'} in the database ({databaseSettings.name}).")
         label = f"{nNew} new run{'s' if nNew != 1 else ''}"
         return (sessions, nNew, label, f"{label} in {len(sessions)} session{'s' if len(sessions) != 1 else ''} of {where} to upload to the database ({databaseSettings.name}).")
@@ -4088,7 +4094,9 @@ class pglLauncher(pglTraitSettings):
         Save each session under folder (for subjectID, or every subject if None) that
         has runs not yet in the database (with settings databaseName, the default
         database if None) as a raw database checkpoint, with all of its runs (loaded
-        with pglActions.loadSession), and print what was saved
+        with pglActions.loadSession), and print what was saved. A session some of
+        whose runs are already in a raw checkpoint is saved as a new version of that
+        checkpoint (pglDatabase.updateRawSession), so the database lists it once
         """
         from .pglActions import pglActions
         sessions, nNew, label, details = pglLauncher.findRunsToUpload(folder, subjectID, databaseName=databaseName)
@@ -4098,15 +4106,24 @@ class pglLauncher(pglTraitSettings):
         pglMessages.printHeader("Upload to database")
         pglMessages.print(details)
         results = []
-        for sessionPath, runs in sessions.items():
+        for sessionPath, entry in sessions.items():
+            runs, savedIn = entry["runs"], entry["saved"]
             sessionName = str(Path(sessionPath).relative_to(Path(folder).expanduser()))
-            pglMessages.print(f"Uploading {sessionName} ({len(runs)} run{'s' if len(runs) != 1 else ''})")
+            # update the raw checkpoint holding most of the session's runs (the latest if tied)
+            replaces = max(savedIn, key=lambda sessionID: (savedIn[sessionID], sessionID)) if savedIn else None
+            pglMessages.print(f"Uploading {sessionName} ({len(runs)} run{'s' if len(runs) != 1 else ''}" + (f", updating session {replaces})" if replaces is not None else ")"))
+            if len(savedIn) > 1: pglMessages.warning(f"Runs of {sessionName} are in more than one raw checkpoint ({', '.join(map(str, savedIn))}); updating session {replaces}.", level=1)
             session = pglActions.loadSession.execute(fullDataPath=runs)
-            sessionID = session.saveRawSession(settingsName=databaseName) if session is not None else None
-            results.append((sessionName, len(runs), sessionID))
+            if session is None: sessionID = None
+            elif replaces is None: sessionID = session.saveRawSession(settingsName=databaseName)
+            else: sessionID = session.updateRawSession(replaces=replaces, settingsName=databaseName)
+            results.append((sessionName, len(runs), replaces, sessionID))
         pglMessages.printHeader("Upload summary")
-        for sessionName, nRuns, sessionID in results:
-            pglMessages.print(f"  {sessionName}: {nRuns} run{'s' if nRuns != 1 else ''} " + (f"saved as session {sessionID}" if sessionID is not None else "NOT saved (see the messages above)"))
+        for sessionName, nRuns, replaces, sessionID in results:
+            if sessionID is None: outcome = "NOT saved (see the messages above)"
+            elif replaces is not None: outcome = f"saved as session {sessionID} (replaces session {replaces})"
+            else: outcome = f"saved as session {sessionID}"
+            pglMessages.print(f"  {sessionName}: {nRuns} run{'s' if nRuns != 1 else ''} {outcome}")
         pglMessages.printHeader()
 
     # ================================================================
