@@ -22,11 +22,9 @@ from .pglBase import pglBase
 from tqdm.notebook import tqdm
 from traitlets import HasTraits
 from .pglSerialize import pglSerialize
-from scipy.interpolate import interp1d
 from .pglDevice import pglDigitalIODevice, pglAnalogInputDevice, pglAnalogTraceData
-from scipy.io import loadmat
 from .pglMessages import pglMessages
-from scipy.interpolate import PchipInterpolator
+# scipy is imported where it is used, since importing it is slow (pglSettings imports this module for calibration names)
 from .pglSettings import pglSettingsManager
 from datetime import datetime, date as Date
 from .pglStorage import pglStorage
@@ -4399,7 +4397,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         )
         axes[0].set(
             title="Raw photodiode traces relative to recorded presentation",
-            xlabel="Time relative to white-frame presentation (ms)",
+            xlabel="Time relative to white-frame presentation\n(ms)",
             ylabel="Photodiode signal (V)",
         )
 
@@ -4441,7 +4439,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
                 f"Across-repeat SD: {stdText} | n={len(valid)}"
             ),
             xlabel="Repeat (number)",
-            ylabel="Photodiode onset minus recorded presentation (ms)",
+            ylabel="Photodiode onset minus recorded presentation\n(ms)",
         )
         for axis in axes:
             axis.grid(True, alpha=0.2)
@@ -4629,6 +4627,7 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             filename: The filename of the .mat calibration file
         '''
         try:
+            from scipy.io import loadmat
             matData = loadmat(filename, squeeze_me=True, struct_as_record=False)
         except Exception as loadError:
             pglMessages.warning(f"Failed to load {filename}: {loadError}")
@@ -4736,8 +4735,8 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         ax.plot(values, inverseTable[0], 'o--', label='Median', color='green', markeredgecolor='green', markersize=2)
 
         ax.legend()
-        ax.set_xlabel("Display Value (normalized 0-1)")
-        ax.set_ylabel(f"Table value (normalized 0-1)")
+        ax.set_xlabel("Display value\n(normalized 0-1)")
+        ax.set_ylabel(f"Table value\n(normalized 0-1)")
         
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)
@@ -4832,8 +4831,8 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             
         ax.legend()
         # a validation's values go through its gamma table, so they are gray levels, not display values
-        ax.set_xlabel("Gray level (normalized 0-1)" if self.gamma != 0 else "Display Value (normalized 0-1)")
-        ax.set_ylabel(f"Measured Luminance ({self.units})")
+        ax.set_xlabel("Gray level\n(normalized 0-1)" if self.gamma != 0 else "Display value\n(normalized 0-1)")
+        ax.set_ylabel(f"Measured luminance\n({self.units})")
 
         if gamma is None:
             ax.set_title(f"{self.getDisplayName()} UUID: {self.getUUID()}\n{self.deviceDescription}: {self.creationDateTime}\nnRepeats: {self.nRepeats} nSteps: {self.nSteps} min = {self.minLuminance:.2f}, max = {self.maxLuminance:.2f}\nCalibration data")
@@ -4877,8 +4876,8 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)
         ax.set_aspect("equal")
-        ax.set_xlabel("Gray level (normalized 0-1)")
-        ax.set_ylabel("Display value sent (normalized 0-1)")
+        ax.set_xlabel("Gray level\n(normalized 0-1)")
+        ax.set_ylabel("Display value sent\n(normalized 0-1)")
         title = f"Inverse gamma table for gamma {self.gamma:g}{'.0' if self.gamma == int(self.gamma) else ''}" if self.gamma else "Gamma table"
         ax.set_title(f"{title} ({len(table)} entries)", fontsize=10)
         ax.legend(loc="upper left", fontsize=8)
@@ -4961,7 +4960,7 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
             # bit depth setting with its frame buffer pixel format, e.g. 10 bit (bgr10a2Unorm)
             pixelFormat = pglBase.colorBitDepths.get(r["bitDepth"], (None, None))[1]
             ax.set_title(f"{r['bitDepth']} ({pixelFormat})" if pixelFormat else r["bitDepth"], fontsize=10)
-            ax.set_xlabel("Gray level")
+            ax.set_xlabel("Gray level\n(normalized 0-1)")
             # ticks every 4 levels (one 8-bit level), starting from the first level
             ax.set_xticks(np.arange(level.min(), level.max() + 1, 4))
         axes[0].set_ylabel(f"Luminance ({results[0].get('units', '')})")
@@ -5064,8 +5063,8 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
                 axProfile.plot(repeatValues, self.calibrationChromaticity[:, i], ".", color=color, alpha=0.3, markersize=3)
                 axProfile.plot(values[valid], chromaticity[valid, i], "o-", color=color, markersize=3, label=name)
                 if white: axProfile.axhline(white[i], color=color, linestyle="--", linewidth=0.8)
-            axProfile.set_xlabel("Display Value (normalized 0-1)")
-            axProfile.set_ylabel("CIE 1931 x, y")
+            axProfile.set_xlabel("Display value\n(normalized 0-1)")
+            axProfile.set_ylabel("CIE 1931 chromaticity x, y")
             axProfile.legend(fontsize=7)
             axProfile.grid(True, alpha=0.3)
             axProfile.set_title("x,y by gray level (dashed: top-half median)", fontsize=9)
@@ -5311,6 +5310,7 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
         normalizedMeasurements = normalizedMeasurements[mask]
         medianValues = medianValues[mask]
         
+        from scipy.interpolate import PchipInterpolator
         interpFunc = PchipInterpolator(normalizedMeasurements, medianValues, extrapolate=True)
         
         # Create inverse gamma table
@@ -5762,15 +5762,15 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
                 xs = np.append(extrapolation["values"], extrapolation["minValue"]); ys = np.append(extrapolation["luminance"], extrapolation["minLuminance"])
                 axAbsolute.plot(xs, ys, "--", color=color, linewidth=1)
                 axNormalized.plot(xs, (ys - black) / (measurements[-1] - black), "--", color=color, linewidth=1)
-        axAbsolute.set_title(f"Each channel alone ({self.nChannelSteps} levels x {self.nChannelRepeats}; dashed: extrapolated)", fontsize=10)
+        axAbsolute.set_title(f"Channel luminance\n({self.nChannelSteps} levels, n={self.nChannelRepeats}, dashed: extrapolated)", fontsize=10)
         axAbsolute.set_ylabel(f"Luminance ({self.units})")
-        axNormalized.set_title("Normalized from black to the channel's maximum", fontsize=10)
-        axNormalized.set_ylabel("Fraction of maximum")
+        axNormalized.set_title("Normalized channel luminance", fontsize=10)
+        axNormalized.set_ylabel("Luminance\n(fraction of maximum)")
         for ax in (axAbsolute, axNormalized):
-            ax.set_xlabel("Display value (normalized 0-1)")
+            ax.set_xlabel("Display value\n(normalized 0-1)")
             ax.grid(True)
             ax.legend(loc="upper left", fontsize=8)
-        fig.suptitle(f"{self.getDisplayName()} channel ramps {self.creationDateTime:%Y-%m-%d %H:%M} ({self.deviceDescription})" if self.creationDateTime else "Channel ramps")
+        fig.suptitle(f"{self.getDisplayName()} channel ramps {self.creationDateTime:%Y-%m-%d %H:%M}\n({self.deviceDescription})" if self.creationDateTime else "Channel ramps")
         if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
         plt.show()
 
@@ -6070,15 +6070,22 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         haveRGBSpectra = all(i is not None and measuredSpectrum[i] for i in iRGB)
         iBlack = self.getColorIndex([0, 0, 0])
 
-        # sort the test colors into panels
+        # sort the test colors into panels, leaving out colors that were not measured (e.g. a black
+        # too dim for the device): spectra if there are spectra, otherwise luminance and x,y
+        shown = measuredSpectrum if hasSpectra else measured
         groups = {"Primaries": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "Secondaries": [[0, 1, 1], [1, 0, 1], [1, 1, 0]], "White and black": [[1, 1, 1], [0, 0, 0]]}
         panels, used = [], set()
         for title, colors in groups.items():
             indices = [i for i in (self.getColorIndex(c) for c in colors) if i is not None]
             used.update(indices)
+            indices = [i for i in indices if shown[i]]
+            if title == "White and black" and indices and all(np.all(self.testColors[i] == 1) for i in indices): title = "White"
             if indices: panels.append((title, indices))
-        others = [i for i in range(len(self.testColors)) if i not in used]
+        others = [i for i in range(len(self.testColors)) if i not in used and shown[i]]
         if others: panels.append(("Other colors", others))
+        if not panels:
+            pglMessages.warning("None of the test colors were measured, so there is nothing to display.")
+            return
 
         # fill and outline colors for one test color
         def colors(i):
@@ -6110,12 +6117,15 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             for iPanel, (title, indices) in enumerate(panels):
                 ax = fig.add_subplot(grid[iPanel, 0], sharex=axes[0] if axes else None)
                 axes.append(ax)
+                hasPrediction = False
                 for i in indices:
                     fill, edge = colors(i)
-                    if measuredSpectrum[i]: ax.fill_between(w, 0, self.radiance[i], color=fill, alpha=0.35, linewidth=0)
+                    ax.fill_between(w, 0, self.radiance[i], color=fill, alpha=0.35, linewidth=0)
                     ax.plot(w, self.radiance[i], "-", color=edge, linewidth=1.5, label=label(i))
-                    if haveRGBSpectra and i not in iRGB and i != iBlack: ax.plot(w, predicted(i, self.radiance, measuredSpectrum), ":", color=edge, linewidth=1.5)
-                ax.set_title(title, fontsize=9, loc="left")
+                    if haveRGBSpectra and i not in iRGB and i != iBlack:
+                        ax.plot(w, predicted(i, self.radiance, measuredSpectrum), ":", color=edge, linewidth=1.5)
+                        hasPrediction = True
+                ax.set_title(title + (" (dotted: sum of primaries)" if hasPrediction else ""), fontsize=9, loc="left")
                 ax.set_ylabel(f"Radiance\n({self.spectrumUnits})", fontsize=8)
                 ax.set_ylim(bottom=0)
                 ax.legend(fontsize=7, loc="upper right")
@@ -6123,20 +6133,18 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
                 if iPanel < len(panels) - 1: ax.tick_params(labelbottom=False)
             axes[-1].set_xlabel("Wavelength (nm)")
             axes[-1].set_xlim(w[0], w[-1])
-            if haveRGBSpectra and len(panels) > 1: axes[-1].text(1.0, -0.35, "dotted: sum of primaries", transform=axes[-1].transAxes, fontsize=7, ha="right")
         else:
             # no spectra (device measures luminance and x,y only): luminance of each test color, log scale
             grid = fig.add_gridspec(1, 2, width_ratios=[1.5, 1])
             ax = fig.add_subplot(grid[0, 0])
             order = [i for title, indices in panels for i in indices]
-            values = []
+            values, hasPrediction = [], False
             for position, i in enumerate(order):
                 fill, edge = colors(i)
-                if measured[i]:
-                    ax.bar(position, self.luminance[i], width=0.7, color=fill, alpha=0.6, edgecolor=edge, linewidth=1.5, label=label(i))
-                    values.append(self.luminance[i])
-                else: ax.bar(position, np.nan, width=0.7, color=fill, label=label(i))
+                ax.bar(position, self.luminance[i], width=0.7, color=fill, alpha=0.6, edgecolor=edge, linewidth=1.5, label=label(i))
+                values.append(self.luminance[i])
                 if haveRGB and i not in iRGB and i != iBlack:
+                    hasPrediction = True
                     prediction = predicted(i, self.luminance, measured)
                     # a dotted line across the bar, a little wider so it shows when it matches the measurement
                     ax.hlines(prediction, position - 0.45, position + 0.45, colors=[edge], linestyles=":", linewidth=2)
@@ -6147,10 +6155,9 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
                 limits = (10 ** np.floor(np.log10(min(positive) / 1.5)), 10 ** np.ceil(np.log10(max(positive) * 1.5)))
                 self.setLogAxes(ax, limits, axes="y")
             ax.set_ylabel(f"Luminance ({self.units})")
-            ax.set_title(f"Luminance of each test color (no spectra: the {self.deviceDescription} does not measure them)", fontsize=9, loc="left")
+            self.setAxisTitle(ax, "Luminance of each test color (" + ("dotted: sum of primaries; " if hasPrediction else "") + f"no spectra: the {self.deviceDescription} does not measure them)", fontsize=9)
             ax.legend(fontsize=7, loc="upper right")
             ax.grid(True, axis="y", alpha=0.3)
-            if haveRGB: ax.text(1.0, -0.08, "dotted: sum of primaries", transform=ax.transAxes, fontsize=7, ha="right")
 
         # chromaticity diagram
         ax = fig.add_subplot(grid[:, 1])
@@ -6163,7 +6170,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             ax.plot(self.chromaticity[i, 0], self.chromaticity[i, 1], "o", markersize=8, markerfacecolor=np.clip(self.testColors[i], 0, 1), markeredgecolor="k")
         ax.legend(fontsize=7, loc="upper right")
         dateString = f"{self.creationDateTime:%Y-%m-%d %H:%M}" if self.creationDateTime else ""
-        fig.suptitle(f"{self.getDisplayName()} {'spectral' if hasSpectra else 'color'} calibration {dateString} ({self.deviceDescription}, color management: {self.getColorManagement()})", fontsize=10)
+        fig.suptitle(f"{self.getDisplayName()} {'spectral' if hasSpectra else 'color'} calibration {dateString}\n({self.deviceDescription}, color management: {self.getColorManagement()})", fontsize=10)
         if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
         plt.show()
 
@@ -6420,8 +6427,8 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         else:
             ax.set_xlim(limits[0], limits[1])
             ax.set_ylim(limits[2], limits[3])
-        ax.set_xlabel("L-M cone contrast (red +, green -)")
-        ax.set_ylabel("S cone contrast (violet +, yellow -)")
+        ax.set_xlabel("L-M cone contrast\n(fraction of gray)")
+        ax.set_ylabel("S cone contrast\n(fraction of gray)")
         self.setAxisTitle(ax, "DKL isoluminant plane (dotted: isoluminant gamut)")
 
         # luminance, measured against expected (solid), and against the target (faint) for out of gamut targets
@@ -6439,9 +6446,9 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             limits = (positive.min() / 1.3, positive.max() * 1.3)
             ax.plot(limits, limits, color=faint, linewidth=1, linestyle="--")
             self.setLogAxes(ax, limits)
-        ax.set_xlabel(f"Expected luminance ({units})")
-        ax.set_ylabel(f"Measured luminance ({units})")
-        self.setAxisTitle(ax, "Luminance (dashed: measured = expected" + ("; faint: against the out of gamut target)" if outOfGamut.any() else ")"))
+        ax.set_xlabel(f"Expected luminance\n({units})")
+        ax.set_ylabel(f"Measured luminance\n({units})")
+        self.setAxisTitle(ax, "Luminance" + (" (faint: against the out of gamut target)" if outOfGamut.any() else ""))
 
         # delta E of each color, grouped by gamma setting: solid from the expected color, faint from the out of gamut target
         ax = axes[2]
@@ -6456,17 +6463,18 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         ax.annotate("about 1 just noticeable difference", (len(labels) - 0.5, 2.3), xytext=(0, 4), textcoords="offset points", ha="right", fontsize=8, color=ink)
         ax.set_xticks(x)
         ax.set_xticklabels([label + (" *" if out else "") for label, out in zip(labels, outOfGamut)], rotation=45, ha="right", fontsize=8)
-        ax.set_ylabel("Delta E*ab")
-        self.setAxisTitle(ax, "Color difference" + (" (solid: from expected; faint: from target; * outside the display gamut, can't be shown exactly)" if outOfGamut.any() else ""))
+        ax.set_ylabel("Perceptual color error\n(ΔE*ab)")
+        self.setAxisTitle(ax, "Color difference" + (" (solid: from expected, faint: from target; * outside the display gamut, can't be shown exactly)" if outOfGamut.any() else ""))
 
         # one legend for the figure
         from matplotlib.lines import Line2D
-        handles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="target")]
-        if outOfGamut.any(): handles.append(Line2D([], [], marker="D", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=7, label="expected (out of gamut target, clipped)"))
-        handles += [Line2D([], [], marker=markers[i % len(markers)], linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=f"measured, calibrateForGamma {r['gamma']:.1f}") for i, r in enumerate(results)]
+        # measured on the first line, target and expected on the second
+        measuredHandles = [Line2D([], [], marker=markers[i % len(markers)], linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=f"measured, calibrateForGamma {r['gamma']:.1f}") for i, r in enumerate(results)]
+        referenceHandles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="target")]
+        if outOfGamut.any(): referenceHandles.append(Line2D([], [], marker="D", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=7, label="expected (out of gamut target, clipped)"))
         fig.suptitle(f"Color validation: {self.getDisplayName()}", y=0.995)
-        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.97), ncol=len(handles), frameon=False)
-        fig.tight_layout(rect=(0, 0, 1, 0.93))
+        legendBottom = self.setFigureLegend(fig, [measuredHandles, referenceHandles])
+        fig.tight_layout(rect=(0, 0, 1, legendBottom))
         for r in results: r.pop("_deltaEExpected", None)
         plt.show()
 
@@ -6566,7 +6574,8 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         markerSize = lambda iResult: 30 + 25 * iResult
         markerOrder = lambda iResult: 3 + 0.1 * (len(results) - iResult)
         if fig is None: fig = plt.figure(figsize=(12, 10))
-        layout = fig.add_gridspec(2, 2)
+        # the chromaticity panel is drawn to equal scale, so the top row gets more of the height
+        layout = fig.add_gridspec(2, 2, height_ratios=[2.0, 1])
         axes = [fig.add_subplot(layout[0, 0]), fig.add_subplot(layout[0, 1]), fig.add_subplot(layout[1, :])]
         for ax in axes:
             ax.grid(color=grid, linewidth=0.6)
@@ -6585,7 +6594,8 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         gamutrg = None if displayGamut is None else chromaticity(np.array([[x / y, 1, (1 - x - y) / y] for x, y in displayGamut]))
         # framed on the sRGB triangle and the colors (a wide display gamut runs off the edges)
         fit = [targetrg, np.array([[0, 0], [1, 0], [0, 1]])] + [chromaticity(np.array(r["measuredXYZ"], dtype=float)) for r in results] + [chromaticity(e["XYZ"]) for e in expected]
-        cls.plotSRGBChromaticityDiagram(ax, cls.fitLimits(fit, margin=0.08), displayGamut=gamutrg)
+        # a small margin: the panel's height limits its size, since it is drawn to equal scale
+        cls.plotSRGBChromaticityDiagram(ax, cls.fitLimits(fit, margin=0.05), displayGamut=gamutrg)
         for iResult, (r, e) in enumerate(zip(results, expected)):
             color, marker = seriesColors[iResult % len(seriesColors)], markers[iResult % len(markers)]
             measuredrg, expectedrg, out = chromaticity(np.array(r["measuredXYZ"], dtype=float)), chromaticity(e["XYZ"]), ~np.asarray(e["inGamut"], dtype=bool)
@@ -6598,7 +6608,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         for label, t, show in zip(labels, targetrg, chromatic):
             # name each chromaticity once: the full level of red, green and blue, and the secondaries
             if show and (label.endswith(" 1") or not label[-1].isdigit()): ax.annotate(label.removesuffix(" 1"), t, xytext=(6, 6), textcoords="offset points", fontsize=8, color=ink)
-        cls.setAxisTitle(ax, "sRGB chromaticity (colored: what the display can show; dotted: sRGB gamut)")
+        cls.setAxisTitle(ax, "sRGB chromaticity (colored: display gamut, dotted: sRGB gamut)")
 
         # luminance, measured against expected (solid), and against the target (faint) for out of gamut targets
         ax = axes[1]
@@ -6615,9 +6625,9 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             limits = (positive.min() / 1.5, positive.max() * 1.5)
             ax.plot(limits, limits, color=faint, linewidth=1, linestyle="--")
             cls.setLogAxes(ax, limits)
-        ax.set_xlabel(f"Expected luminance ({units})")
-        ax.set_ylabel(f"Measured luminance ({units})")
-        cls.setAxisTitle(ax, "Luminance (dashed: measured = expected" + ("; faint: against the out of gamut target)" if outOfGamut.any() else ")"))
+        ax.set_xlabel(f"Expected luminance\n({units})")
+        ax.set_ylabel(f"Measured luminance\n({units})")
+        cls.setAxisTitle(ax, "Luminance" + (" (faint: against the out of gamut target)" if outOfGamut.any() else ""))
 
         # delta E of each patch, grouped by source: solid from the expected color, faint from the out of gamut target
         ax = axes[2]
@@ -6632,19 +6642,20 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         ax.annotate("about 1 just noticeable difference", (len(labels) - 0.5, 2.3), xytext=(0, 4), textcoords="offset points", ha="right", fontsize=8, color=ink)
         ax.set_xticks(x)
         ax.set_xticklabels([label + (" *" if out else "") for label, out in zip(labels, outOfGamut)], rotation=45, ha="right", fontsize=8)
-        ax.set_ylabel("Delta E*ab")
-        cls.setAxisTitle(ax, "Color difference" + (" (solid: from expected; faint: from target; * outside the display gamut, can't be shown exactly)" if outOfGamut.any() else ""))
+        ax.set_ylabel("Perceptual color error\n(ΔE*ab)")
+        cls.setAxisTitle(ax, "Color difference" + (" (solid: from expected, faint: from target; * outside the display gamut, can't be shown exactly)" if outOfGamut.any() else ""))
 
         # one legend for the figure
         from matplotlib.lines import Line2D
-        handles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="target")]
-        if outOfGamut.any(): handles.append(Line2D([], [], marker="D", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=7, label="expected (out of gamut target, clipped)"))
-        handles += [Line2D([], [], marker=markers[i % len(markers)], linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=r["source"]) for i, r in enumerate(results)]
+        # the image and movies on the first line, target and expected on the second
+        measuredHandles = [Line2D([], [], marker=markers[i % len(markers)], linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=r["source"]) for i, r in enumerate(results)]
+        referenceHandles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="target")]
+        if outOfGamut.any(): referenceHandles.append(Line2D([], [], marker="D", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=7, label="expected (out of gamut target, clipped)"))
         profile = first.get("displayProfile") or {}
         profileText = "" if not profile else (", profile from pgl calibrations" if profile.get("source") == "pgl" else f", macOS profile \"{profile.get('description')}\"")
         fig.suptitle(f"{title} (colorManagement {first.get('colorManagement')}{profileText})", y=0.995)
-        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.97), ncol=len(handles), frameon=False)
-        fig.tight_layout(rect=(0, 0, 1, 0.93))
+        legendBottom = cls.setFigureLegend(fig, [measuredHandles, referenceHandles])
+        fig.tight_layout(rect=(0, 0, 1, legendBottom))
         plt.show()
 
     # ================================================================
@@ -6666,6 +6677,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             [670, 0.7320, 0.2680], [680, 0.7334, 0.2666], [690, 0.7344, 0.2656], [700, 0.7347, 0.2653],
         ])
         wavelength = np.arange(380, 701)
+        from scipy.interpolate import PchipInterpolator
         return np.stack([PchipInterpolator(table[:, 0], table[:, i])(wavelength) for i in (1, 2)], axis=1)
 
     # ================================================================
@@ -6729,6 +6741,26 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             else:
                 title = "\n".join(textwrap.wrap(title, nChars))
         ax.set_title(title, fontsize=fontsize)
+
+    # ================================================================
+    @staticmethod
+    def setFigureLegend(fig, rows, top=0.97, fontsize=10):
+        '''
+        Figure legend below the figure title, one centered line per row of handles
+
+        Args:
+            fig (matplotlib figure): figure to add the legend to
+            rows (list of lists): legend handles for each line (empty rows are skipped)
+            top (float): top of the first line, as a fraction of the figure height
+            fontsize (float): font size in points
+        Returns:
+            float: the bottom of the legend, as a fraction of the figure height (for the layout of the axes)
+        '''
+        lineHeight = 1.9 * fontsize / (fig.get_figheight() * 72)
+        for handles in [row for row in rows if row]:
+            fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, top), ncol=len(handles), frameon=False, fontsize=fontsize)
+            top -= lineHeight
+        return top - 0.01
 
     # ================================================================
     @staticmethod
@@ -6811,8 +6843,8 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         triangle = np.array([[0, 0], [1, 0], [0, 1], [0, 0]])
         cls.plotReferenceLine(ax, triangle[:, 0], triangle[:, 1], ":", color="#444444", linewidth=1.3, zorder=2)
         ax.plot(1 / 3, 1 / 3, "+", color="k", markersize=10, markeredgewidth=1.5, zorder=5)
-        ax.set_xlabel("sRGB r = R / (R + G + B), linear")
-        ax.set_ylabel("sRGB g = G / (R + G + B), linear")
+        ax.set_xlabel("sRGB red\n(fraction of RGB)")
+        ax.set_ylabel("sRGB green\n(fraction of RGB)")
         ax.set_xlim(limits[0], limits[1])
         ax.set_ylim(limits[2], limits[3])
         ax.set_aspect("equal", adjustable="box")
@@ -6851,8 +6883,8 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             ax.annotate(f"{nm}", (lx, ly), textcoords="offset points", xytext=(-14 if nm <= 500 else 4, 0 if nm != 520 else 4), fontsize=6, color=[0.4, 0.4, 0.4])
         if srgbGamut: pglDisplaySpectralCalibrationData.plotSRGBGamut(ax)
         if whitePoint: ax.plot(0.3127, 0.3290, "+", color="k", markersize=10, markeredgewidth=1.5, zorder=5, label="D65")
-        ax.set_xlabel("CIE 1931 x")
-        ax.set_ylabel("CIE 1931 y")
+        ax.set_xlabel("CIE 1931 chromaticity x")
+        ax.set_ylabel("CIE 1931 chromaticity y")
         if limits is None: limits = (0, 0.8, 0, 0.9)
         ax.set_xlim(limits[0], limits[1])
         ax.set_ylim(limits[2], limits[3])
@@ -7332,20 +7364,20 @@ class pglColorSpace:
         ax.legend(fontsize=7, loc="upper right")
         ax.set_title("Primaries (dotted: sRGB)", fontsize=9)
 
-        # tone curve, with the matrix
+        # gamma curve (the profile's tone response curve), with the matrix
         ax = fig.add_subplot(grid[0, 1])
         values = np.linspace(0, 1, 256)
         ax.plot(values, self.decode(values), "k-", linewidth=2, label=f"profile: {self.describeCurve()}")
         for gamma, style in ((1.0, ":"), (2.2, "--")):
             ax.plot(values, np.power(values, gamma), style, color=(0.5, 0.5, 0.5), linewidth=1, label=f"gamma {gamma}")
-        ax.set_xlabel("Value")
-        ax.set_ylabel("Linear (fraction of white)")
+        ax.set_xlabel("Display value\n(normalized 0-1)")
+        ax.set_ylabel("Light output\n(fraction of white)")
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)
         ax.set_aspect("equal")
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=7, loc="upper left")
-        ax.set_title("Tone curve", fontsize=9)
+        ax.set_title("Gamma curve", fontsize=9)
         matrix = "\n".join("  ".join(f"{value:7.4f}" for value in row) for row in self.toXYZ)
         ax.text(0.98, 0.03, f"rgb to XYZ (white Y = 1):\n{matrix}", transform=ax.transAxes, fontsize=7, family="monospace", ha="right", va="bottom", bbox=dict(facecolor="white", alpha=0.8, edgecolor=(0.8, 0.8, 0.8)))
         fig.suptitle(title or self.description, fontsize=10)
@@ -7473,6 +7505,7 @@ class pglDisplayCalibrations:
             pglMessages.warning("The luminance calibration does not increase with display value, so drawn rgb values can't be converted to light. Rerun the luminance calibration.")
             return None
 
+        from scipy.interpolate import PchipInterpolator
         return {"values": values, "normalized": normalized, "forward": PchipInterpolator(values, normalized), "inverse": PchipInterpolator(normalized, values)}
 
     # ================================================================

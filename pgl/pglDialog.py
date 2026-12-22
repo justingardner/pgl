@@ -519,6 +519,15 @@ class _pglTraitsDialog(QDialog):
             button.blockSignals(wasBlocked)
 
         self._activePlotButton = None
+
+    # ================================================================
+    def _closePlot(self):
+        """Close the plot window as if its Display button were clicked again."""
+        button = self._activePlotButton
+        if button is not None and button.isCheckable() and button.isChecked(): button.setChecked(False)
+        # plots without a checked button (or whose button did not close them) close the window directly
+        if self.plotWindow.isVisible(): self.plotWindow.close()
+
     #########################################
     # UI construction
     #########################################
@@ -556,6 +565,17 @@ class _pglTraitsDialog(QDialog):
         self.plotViewBar.setVisible(False)
         plotLayout.addWidget(self.plotViewBar)
         plotLayout.addWidget(self.plotCanvas)
+
+        # Close button below the plot: the same as clicking the plot's Display button again
+        plotButtonBar = QWidget()
+        plotButtonLayout = QHBoxLayout(plotButtonBar)
+        plotButtonLayout.setContentsMargins(12, 4, 12, 8)
+        plotButtonLayout.addStretch(1)
+        plotCloseButton = QPushButton("Close")
+        plotCloseButton.setAutoDefault(False)
+        plotCloseButton.clicked.connect(self._closePlot)
+        plotButtonLayout.addWidget(plotCloseButton)
+        plotLayout.addWidget(plotButtonBar)
 
         self.plotCanvas.setVisible(False)
         self.finished.connect(lambda result: self._onPlotWindowClosed())
@@ -2292,6 +2312,37 @@ class _pglTraitsDialog(QDialog):
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- List -> dropdown -----
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
+    def _itemLabels(self, settingsObject, traitName, trait, items):
+        """
+        Labels shown for the choices of a List trait. By default each item as text. A trait with
+        itemLabelsFunction metadata names a method of the settings object, called as
+        method(traitName, items), that returns one label per item (e.g. readable names for
+        calibrations saved under date-stamped directories). The trait's values are unchanged.
+        """
+        labels = [str(item) for item in items]
+        functionName = trait.metadata.get("itemLabelsFunction")
+        method = getattr(settingsObject, functionName, None) if functionName else None
+        if not callable(method): return labels
+        try:
+            result = [str(label) for label in method(traitName, list(items))]
+        except Exception as error:
+            pglMessages.warning(f"Could not make labels for the {traitName} choices: {error}", level=1)
+            return labels
+        if len(result) != len(labels):
+            pglMessages.warning(f"{functionName} returned {len(result)} labels for {len(labels)} {traitName} choices; showing the choices as they are.", level=1)
+            return labels
+        return result
+
+    # ================================================================
+    @staticmethod
+    def _fillCombo(combo, items, labels):
+        """Fill a combo box with labels, keeping each item as its data (and as a tooltip when the label differs)."""
+        combo.clear()
+        for index, (item, label) in enumerate(zip(items, labels)):
+            combo.addItem(label, item)
+            if label != str(item): combo.setItemData(index, str(item), Qt.ToolTipRole)
+
+    # ================================================================
     def _addList(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
         combo = CenteredComboBox()
         combo.displayFormat = trait.metadata.get("displayFormat", "{}")
@@ -2299,7 +2350,7 @@ class _pglTraitsDialog(QDialog):
         options = list(current) if current else []
         comboValues = options.copy()   # preserve original types
 
-        combo.addItems([str(o) for o in comboValues])
+        self._fillCombo(combo, comboValues, self._itemLabels(settingsObject, traitName, trait, comboValues))
 
         if comboValues:
             combo.setCurrentIndex(0)
@@ -2334,8 +2385,7 @@ class _pglTraitsDialog(QDialog):
 
             comboValues = list(value) if value else []
 
-            combo.clear()
-            combo.addItems([str(o) for o in comboValues])
+            self._fillCombo(combo, comboValues, self._itemLabels(settingsObject, traitName, trait, comboValues))
 
             if comboValues:
                 combo.setCurrentIndex(0)
@@ -2356,7 +2406,8 @@ class _pglTraitsDialog(QDialog):
         plotView = {"view": None}
 
         combo = CenteredComboBox()
-        combo.addItems([str(item) for item in current])
+        # each choice is shown by its label (see _itemLabels) and keeps its value as item data
+        self._fillCombo(combo, list(current), self._itemLabels(settingsObject, traitName, trait, list(current)))
         combo.setToolTip(helpText)
 
         button = QPushButton(trait.metadata.get("buttonLabel", "Display"))
@@ -2370,7 +2421,7 @@ class _pglTraitsDialog(QDialog):
             if method is None:
                 return
 
-            selected = combo.currentText()
+            selected = combo.currentData()
 
             # view buttons above the plot, keeping the current view if this selection has it
             views = []
@@ -2427,8 +2478,8 @@ class _pglTraitsDialog(QDialog):
             refreshPlot = self._activePlotButton is button and button.isChecked() and self.plotWindow.isVisible()
 
             # Preserve the existing selected-first settings convention.
-            selected = combo.itemText(index)
-            opts = [combo.itemText(i) for i in range(combo.count())]
+            selected = combo.itemData(index)
+            opts = [combo.itemData(i) for i in range(combo.count())]
             newList = [selected] + [x for x in opts if x != selected]
 
             wasBlocked = combo.blockSignals(True)
@@ -2451,8 +2502,7 @@ class _pglTraitsDialog(QDialog):
 
         def setter(value):
             combo.blockSignals(True)
-            combo.clear()
-            combo.addItems([str(item) for item in value])
+            self._fillCombo(combo, list(value), self._itemLabels(settingsObject, traitName, trait, list(value)))
             combo.blockSignals(False)
 
         self._register(traitName, trait, row, setter, layout, settingsKey)
@@ -3949,7 +3999,8 @@ class CheckableComboBox(QComboBox):
         self.selectionChanged.emit(self.checkedItems())
 
 class _PlotWindow(QDialog):
-    """Move the main dialog first, then reveal the plot beside it."""
+    """Move the main dialog aside first, then reveal the plot beside it. When the plot
+    closes, the main dialog moves back to the middle of the screen."""
 
     def __init__(self, owner):
         super().__init__(owner)
@@ -3960,62 +4011,74 @@ class _PlotWindow(QDialog):
         self.setWindowTitle("Plot")
         self.setWindowModality(Qt.NonModal)
 
-    def setVisible(self, visible):
-        if not visible:
-            # Cancel a pending first opening.
-            self._opening = False
-            if self._moveAnimation is not None:
-                self._moveAnimation.stop()
-
-            if self.isVisible():
-                self._savedGeometry = self.saveGeometry()
-
-            super().setVisible(False)
-            return
-
-        if self.isVisible() or self._opening:
-            return
-
-        # Subsequent openings reuse the saved geometry without animation.
-        if self._savedGeometry is not None:
-            super().setVisible(True)
-            self.restoreGeometry(self._savedGeometry)
-            return
-
-        self._opening = True
-
+    # ================================================================
+    def _moveOwner(self, targetX, onFinished=None):
+        """
+        Slide the main dialog horizontally so its left edge is at targetX (kept on screen).
+        Returns False if it is already there (onFinished is then not called).
+        """
+        if self._moveAnimation is not None: self._moveAnimation.stop()
         screenRect = self.owner.screen().availableGeometry()
         ownerRect = self.owner.frameGeometry()
-
-        targetX = screenRect.left() + screenRect.width() // 2
         targetX = max(screenRect.left(), min(targetX, screenRect.right() - ownerRect.width() + 1))
         shiftX = targetX - ownerRect.left()
-
-        if not shiftX:
-            self._showInitially()
-            return
-
+        if not shiftX: return False
         startPos = self.owner.pos()
         self._moveAnimation = QPropertyAnimation(self.owner, b"pos", self)
         self._moveAnimation.setDuration(250)
         self._moveAnimation.setStartValue(startPos)
         self._moveAnimation.setEndValue(startPos + QPoint(shiftX, 0))
         self._moveAnimation.setEasingCurve(QEasingCurve.InOutCubic)
-        self._moveAnimation.finished.connect(self._showInitially)
+        if onFinished is not None: self._moveAnimation.finished.connect(onFinished)
         self._moveAnimation.start()
+        return True
 
+    # ================================================================
+    def setVisible(self, visible):
+        if not visible:
+            # Cancel a pending opening.
+            self._opening = False
+            wasVisible = self.isVisible()
+            if self._moveAnimation is not None:
+                self._moveAnimation.stop()
+
+            if wasVisible:
+                self._savedGeometry = self.saveGeometry()
+
+            super().setVisible(False)
+
+            # the plot closed: move the main dialog back to the middle of the screen
+            # (not while the main dialog itself is closing)
+            if wasVisible and self.owner.isVisible():
+                screenRect = self.owner.screen().availableGeometry()
+                self._moveOwner(screenRect.left() + (screenRect.width() - self.owner.frameGeometry().width()) // 2)
+            return
+
+        if self.isVisible() or self._opening:
+            return
+
+        # move the main dialog to the right half of the screen, then show the plot to its left
+        self._opening = True
+        screenRect = self.owner.screen().availableGeometry()
+        if not self._moveOwner(screenRect.left() + screenRect.width() // 2, self._showInitially):
+            self._showInitially()
+
+    # ================================================================
     def _showInitially(self):
         if not self._opening:
             return
 
         self._opening = False
 
-        # The movement has finished. Show and position before the next paint.
+        # The movement has finished. Show and position before the next paint:
+        # where it was last time (the main dialog is back where it was then), or beside the main dialog
         super().setVisible(True)
-        self._placeInitially()
+        if self._savedGeometry is not None: self.restoreGeometry(self._savedGeometry)
+        else: self._placeInitially()
         self.raise_()
         self.activateWindow()
 
+    # ================================================================
     def _placeInitially(self):
         gap = 8
         ownerRect = self.owner.frameGeometry()

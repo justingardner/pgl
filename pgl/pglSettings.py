@@ -857,17 +857,9 @@ class pglSettingsManager:
             oldCalibrtions: List of old calibrations - if not None, will make sure the selected one
                 is on top of the returned list
         '''
-        # find all YYMMDD* directories underneath the calibrationDir
-        pattern = re.compile(r'^\d{8}(_.*)?$')
-        matches = [p for p in calibrationDir.rglob('*') if p.is_dir() and pattern.match(p.name)]
-
-        # check for valid calibrations in the directory
-        validCalibrations= ['None']
+        # the calibrations saved in the directory, oldest first
+        validCalibrations = ['None'] + [p.name for p in cls._listCalibrationDirs(calibrationDir)]
         hasLatest = False
-        for m in sorted(matches):
-            calibrationFile = m / "calibration.json"
-            if calibrationFile.is_file():
-                validCalibrations.append(m.name)
         if len(validCalibrations) > 1:
             validCalibrations.append('Latest')
             hasLatest = True
@@ -889,8 +881,118 @@ class pglSettingsManager:
                 validCalibrations.insert(0,swapWith)
         
         return(validCalibrations)
-    
-    
+
+    # ================================================================
+    @staticmethod
+    def _listCalibrationDirs(calibrationDir):
+        '''
+        Calibration directories (named YYYYMMDD or YYYYMMDD_HHMMSS) under calibrationDir that hold a
+        saved calibration (calibration.json), sorted by name, i.e. oldest first
+        '''
+        if calibrationDir is None or not Path(calibrationDir).is_dir(): return []
+        pattern = re.compile(r'^\d{8}(_.*)?$')
+        matches = [p for p in Path(calibrationDir).rglob('*') if p.is_dir() and pattern.match(p.name) and (p / "calibration.json").is_file()]
+        return sorted(matches, key=lambda p: p.name)
+
+    # ================================================================
+    @classmethod
+    def getLatestCalibration(cls, calibrationDir):
+        '''
+        Directory of the newest saved calibration under calibrationDir, or None if there is none.
+        A calibration set to "Latest" uses this each time it is loaded, so it always gets the newest one.
+        '''
+        calibrations = cls._listCalibrationDirs(calibrationDir)
+        return calibrations[-1] if calibrations else None
+
+    # ================================================================
+    @classmethod
+    def getCalibrationLabel(cls, calibrationPath):
+        '''
+        Readable name of a saved calibration from its directory name and the device that measured
+        it, e.g. "Dec 20, 2026 19:28 (PR650)" for 20261220_192804 measured with the PR650
+
+        Args:
+            calibrationPath: directory of the calibration (named YYYYMMDD or YYYYMMDD_HHMMSS)
+        '''
+        calibrationPath = Path(calibrationPath)
+        name = calibrationPath.name
+        # date and time from the directory name
+        label = name
+        for format, hasTime in (("%Y%m%d_%H%M%S", True), ("%Y%m%d", False)):
+            try:
+                date = datetime.strptime(name, format)
+            except ValueError:
+                continue
+            label = f"{date:%b} {date.day}, {date:%Y}" + (f" {date:%H:%M}" if hasTime else "")
+            break
+        else:
+            # YYYYMMDD with another suffix: the date and the suffix
+            try:
+                date = datetime.strptime(name[:8], "%Y%m%d")
+                label = f"{date:%b} {date.day}, {date:%Y} {name[9:]}".strip()
+            except ValueError:
+                pass
+        device = cls._getCalibrationDevice(calibrationPath / "calibration.json")
+        return f"{label} ({device})" if device else label
+
+    # cache of calibration file devices: path -> (modification time, device)
+    _calibrationDevices = {}
+
+    # ================================================================
+    @classmethod
+    def _getCalibrationDevice(cls, calibrationFile):
+        '''
+        Short name of the device that measured a saved calibration ("PR650", "Minolta CS-100A",
+        or the input device of a temporal calibration), or None. Read from the top-level fields of
+        calibration.json without parsing the whole file (temporal calibrations hold long traces),
+        and cached until the file changes.
+        '''
+        try:
+            modified = calibrationFile.stat().st_mtime_ns
+        except OSError:
+            return None
+        cached = cls._calibrationDevices.get(str(calibrationFile))
+        if cached is not None and cached[0] == modified: return cached[1]
+        device = None
+        # calibrations are saved indented by 4 spaces, so top-level fields start their line with 4 spaces.
+        # Fields are saved alphabetically, so the first device field found is the one wanted (the
+        # photometer, or a temporal calibration's analog input), and the rest of the file is not read
+        field = re.compile(r'^ {4}"(?:deviceDescription|analogInputDescription|digitalIOdeviceDescription)": "((?:[^"\\]|\\.)*)"')
+        try:
+            with open(calibrationFile, errors="replace") as file:
+                for line in file:
+                    match = field.match(line)
+                    if match:
+                        device = match.group(1)
+                        break
+        except OSError:
+            pass
+        if device:
+            # photometers by the name they are chosen by (e.g. PR650 for "PhotoResearch PR650")
+            from .pglCalibration import pglLuminanceCalibrationDevice
+            names = {deviceClass.description: deviceClass.settingsName for deviceClass in pglLuminanceCalibrationDevice.implementedDevices()}
+            device = names.get(device, device)
+        cls._calibrationDevices[str(calibrationFile)] = (modified, device)
+        return device
+
+    # ================================================================
+    @classmethod
+    def getCalibrationLabels(cls, calibrationDir, calibrations):
+        '''
+        Readable names for a list of calibration choices (directory names, "None" and "Latest"),
+        e.g. for the settings dialog. "Latest" shows the calibration it currently means, e.g.
+        "Latest: Dec 20, 2026 19:28 (PR650)", but stays "Latest" in the settings so that it
+        always uses the newest calibration.
+        '''
+        labels = []
+        for calibration in calibrations:
+            if calibration == "None": labels.append("None")
+            elif calibration == "Latest":
+                latest = cls.getLatestCalibration(calibrationDir)
+                labels.append(f"Latest: {cls.getCalibrationLabel(latest)}" if latest is not None else "Latest (none saved)")
+            else: labels.append(cls.getCalibrationLabel(Path(calibrationDir) / calibration))
+        return labels
+
     @classmethod
     def getDisplayTemporalCalibrationDir(cls, displaySettings=None, newCalibration=False):
         '''
@@ -2830,9 +2932,9 @@ class pglDisplaySettings(pglTraitSettings):
     windowSize = Tuple(Int(), Int(), labels=("width","height"), default_value=(800, 600), help="Size of window in pixels", visible=False)
     setDisplayMode = Bool(True, help="Apply the selected resolution and refresh rate at experiment startup. Leave unchecked to keep the current display mode.")
     displayModes = List(Instance(pglDisplayModeSettings), settingsListKey="modeName", hideKey=True, highlightSelector=False, traitDisplayName="pixelDims", contingentOn="setDisplayMode", help="All supported display modes")
-    luminanceCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotLuminanceCalibration", viewsFunction="getLuminanceCalibrationViews", default_value=['None'], help="Which luminance calibration to use")
-    temporalCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotTemporalCalibration", default_value=['None'], help="Which temporal calibration to use")
-    spectrumCalibration = List(Unicode(), hasPlotButton=True, buttonFunction="plotSpectrumCalibration", viewsFunction="getSpectrumCalibrationViews", default_value=['None'], help="Which spectral (color) calibration to use")
+    luminanceCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotLuminanceCalibration", viewsFunction="getLuminanceCalibrationViews", default_value=['None'], help="Which luminance calibration to use")
+    temporalCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotTemporalCalibration", default_value=['None'], help="Which temporal calibration to use")
+    spectrumCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotSpectrumCalibration", viewsFunction="getSpectrumCalibrationViews", default_value=['None'], help="Which spectral (color) calibration to use")
     
     @classmethod
     def load(cls, filename, filesystem=None, filesystemPrefix=None):
@@ -3068,15 +3170,23 @@ class pglDisplaySettings(pglTraitSettings):
                 return None
             calibrationName = selection[0]
             if calibrationName == 'Latest':
-                pattern = re.compile(r'^\d{8}(_.*)?$')
-                matches = [p for p in calibrationDir.rglob('*') if p.is_dir() and pattern.match(p.name)]
-                if not matches:
+                latest = pglSettingsManager.getLatestCalibration(calibrationDir)
+                if latest is None:
                     pglMessages.warning(f"{calibrationType.capitalize()} calibration set to Latest: No {calibrationType} calibrations found for {self.name}")
                     return None
-                calibrationName = max(matches, key=lambda p: p.name).name
+                calibrationName = latest.name
                 pglMessages.message(f"{calibrationType.capitalize()} calibration set to Latest: Using {calibrationName} for {self.name}")
         return calibrationDir / calibrationName
 
+    # ================================================================
+    def getCalibrationLabels(self, traitName, calibrations):
+        '''
+        Readable names of the calibration choices of luminanceCalibration, temporalCalibration or
+        spectrumCalibration for the settings dialog, e.g. "Dec 20, 2026 19:28 (PR650)" and
+        "Latest: Dec 20, 2026 19:28 (PR650)" (see pglSettingsManager.getCalibrationLabels)
+        '''
+        calibrationType = traitName.replace("Calibration", "")
+        return pglSettingsManager.getCalibrationLabels(pglSettingsManager.getDisplayDir(self) / calibrationType, calibrations)
 
     def plotLuminanceCalibration(self, fig, selected, view="calibration"):
         '''

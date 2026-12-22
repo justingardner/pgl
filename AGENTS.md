@@ -9,6 +9,15 @@
 - Group related methods in the appropriate class. Mark the start of each
   function or method with a clear comment divider, such as a row of `=`
   characters. Use more prominent dividers for sections of related functions.
+- Label every plot axis with a human-readable phrase for the quantity it
+  plots, followed by its units in parentheses, e.g. "Luminance (cd/m2)",
+  "Perceptual color error (ΔE*ab)" or "Gray level (normalized 0-1)". Do not
+  label an axis with a bare symbol or abbreviation such as "Delta E*ab".
+  When a label is longer than about 25 characters, put the units on a
+  second line, e.g. "Perceptual color error\n(ΔE*ab)".
+  Chromaticity coordinates (e.g. "CIE 1931 chromaticity x") may omit units.
+  On log axes, write tick labels as plain numbers (0.1, 1, 10), never as
+  powers of ten.
 - Keep the public API simple. Choose sensible defaults so callers can use
   the common path with minimal configuration.
 - Use the public PGL API to read data in PGL actions, notebooks, and other
