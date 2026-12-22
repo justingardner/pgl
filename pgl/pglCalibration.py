@@ -1602,7 +1602,7 @@ class pglDisplayCalibration():
 
         return data
             
-    def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=256, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True, lowestMeasurableValue=None, runImageValidation=True):
+    def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=128, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True, lowestMeasurableValue=None, runImageValidation=True):
         '''
         User faceing function which runs the luminance calibration process. It will get a luminance calibration
         and then validate that you get a linear gamma (gamma=1.0) if runValidation is set and a 2.2 gamma
@@ -1613,7 +1613,8 @@ class pglDisplayCalibration():
         Args:
             settingsName (str): Name of the screen settings to calibrate. None (default) uses the default settings.
             nRepeats (int): Number of times to repeat each measurement.
-            nSteps (int): Number of steps in the calibration.
+            nSteps (int): Number of gray levels measured (default 128; the curve is smooth, so more add
+                time more than accuracy).
             runValidation (bool): If True, run validation after calibration.
             nStepsValidation (int): Number of steps in the validation. If None, will use 32 (or nSteps if fewer)
             nRepeatsValidation (int): Number of times to repeat each measurement in the validation. If None, will use 1
@@ -1670,7 +1671,7 @@ class pglDisplayCalibration():
         if runGammaValidation: plan.append(("Validating gamma 2.2", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 2.2, starting at the lowest level the calibration could measure"))
         if runSpectrum: plan.append(("Measuring spectrum", f"measure the spectra of {len(self.defaultSpectrumTestColors)} colors (primaries, black, white and secondaries), then the red, green and blue channels alone at 32 levels x 2 repeats"))
         if runColorValidation: plan.append(("Validating color", f"measure DKL test colors x {nRepeats} repeat{'s' if nRepeats != 1 else ''} converted with the new luminance and spectral calibrations, at gamma 1.0 and 2.2"))
-        if runImageValidation: plan.append(("Validating image and movie color", f"measure {len(self.getImageValidationPatches()[1])} sRGB patches x {nRepeats} repeat{'s' if nRepeats != 1 else ''} shown as images and as H.264 and ProRes movies, against the colors they should produce"))
+        if runImageValidation: plan.append(("Validating image and movie color", f"measure {len(self.getImageValidationPatches()[1])} sRGB patches x {nRepeats} repeat{'s' if nRepeats != 1 else ''} shown as images and as H.264 and ProRes movies at calibrateForGamma 2.2, against the colors they should produce"))
         if runBitDepthValidation: plan.append(("Validating bit depth", f"measure small gray steps with {bitDepths[0]} and {bitDepths[1]} frame buffers (16 steps x 16 repeats each; set runBitDepthValidation=False to skip)"))
         pglMessages.printHeader(f"Calibrating {e.settings.name} with the {device.description}")
         for iStep, (keyword, description) in enumerate(plan):
@@ -1864,7 +1865,7 @@ class pglDisplayCalibration():
     defaultSpectrumTestColors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1, 1, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]]
 
     # ================================================================
-    def calibrateSpectrum(self, settingsName=None, testColors=None, runColorValidation=True, nChannelSteps=32, nChannelRepeats=2, runImageValidation=True, nRepeats=4):
+    def calibrateSpectrum(self, settingsName=None, testColors=None, runColorValidation=True, nChannelSteps=64, nChannelRepeats=2, runImageValidation=True, nRepeats=4):
         '''
         Measure the spectral radiance, luminance and CIE x,y of the display for a set
         of test colors (by default the R, G, B primaries, black, white and the
@@ -1877,7 +1878,7 @@ class pglDisplayCalibration():
             runColorValidation (bool): If True (default), validate color conversion with the new
                 spectral calibration and the luminance calibration selected for the display (see validateColor).
             nChannelSteps (int): also measure the red, green and blue channels alone at this many display
-                values (default 32; 0 to skip). Color conversions then use each channel's own response, so
+                values (default 64; 0 to skip). Color conversions then use each channel's own response, so
                 gray keeps its color at every level even when the channels' curves differ.
             nChannelRepeats (int): measurements at each display value of the channel ramps (default 2)
             runImageValidation (bool): If True (default), validate the color of sRGB images and
@@ -1922,7 +1923,7 @@ class pglDisplayCalibration():
         return spectrum
 
     # ================================================================
-    def _calibrateSpectrum(self, e, settingsName, testColors=None, nChannelSteps=32, nChannelRepeats=2):
+    def _calibrateSpectrum(self, e, settingsName, testColors=None, nChannelSteps=64, nChannelRepeats=2):
         '''
         Measure spectra for each test color on an open display, then (if nChannelSteps > 0)
         each channel alone (see _measureChannelRamps). Returns pglDisplaySpectralCalibrationData
@@ -2045,7 +2046,7 @@ class pglDisplayCalibration():
         return data
 
     # ================================================================
-    def _measureChannelRamps(self, nSteps=32, nRepeats=2):
+    def _measureChannelRamps(self, nSteps=64, nRepeats=2):
         '''
         Measure the luminance and x,y of the red, green and blue channels, each alone, at nSteps
         display values from 1/nSteps to 1 (rounded to 8-bit levels), on an open display that has a
@@ -2318,7 +2319,7 @@ class pglDisplayCalibration():
         return np.round(np.array(values) * 255) / 255, labels
 
     # ================================================================
-    def validateImageColor(self, settingsName=None, nRepeats=4, movies=True, save=True, luminanceCalibration=None, spectrumCalibration=None):
+    def validateImageColor(self, settingsName=None, nRepeats=4, movies=True, save=True, luminanceCalibration=None, spectrumCalibration=None, gamma=2.2, colorManagement=None, displayProfile=None):
         '''
         Validate the color of images and movies: show patches as sRGB-tagged PNG
         images through pglImage (imageCreate and imageDisplay, as an experiment
@@ -2333,10 +2334,15 @@ class pglDisplayCalibration():
         brightest D65 white the display can produce). Images are decoded with the
         sRGB curve, movies with BT.1886 (a 2.4 power, as pgl decodes Rec.709).
 
-        Runs with the colorManagement of the settings. With "pgl", this checks the
-        GPU conversion of images and movies to the display. With "macOS", the
-        expected colors are scaled to the measured white, and differences show
-        what macOS color management does.
+        Runs with the colorManagement of the settings, or the one given. With "pgl",
+        this checks the GPU conversion of images and movies to the display. With
+        "macOS", ColorSync converts them to the display's color profile, and image
+        white is shown as the display's own white at full luminance (ColorSync's
+        relative colorimetric conversion), so the expected colors are adapted (Bradford)
+        to the display white. The profile can be the one macOS has for the display
+        (displayProfile "macOS"), or one pgl makes from the display's calibrations
+        (displayProfile "pgl", see pglDisplayCalibrations.makeColorProfile), which tests
+        how well ColorSync does when it is given the measured primaries.
 
         Needs a device that measures x,y (e.g. the PR650), and for colorManagement
         "pgl" a spectral calibration or a color profile for the display. Results
@@ -2350,11 +2356,23 @@ class pglDisplayCalibration():
             save (bool): save the results in the spectral calibration (default True)
             luminanceCalibration, spectrumCalibration (str, optional): which calibrations to
                 use, by directory name; default to the ones selected for the display
+            gamma (float): calibrateForGamma to show the images and movies with (default 2.2, as
+                they are normally shown; the display is set to it only for the validation, settings
+                are not changed). With 1.0 the gamma table is very steep for dark values, which the
+                display does not reproduce exactly, so colors that need a dark level of a primary
+                are off.
+            colorManagement (str, optional): "pgl" or "macOS" for this validation; defaults to the
+                settings' colorManagement (settings are not changed)
+            displayProfile (str, optional): with colorManagement "macOS", the display profile
+                ColorSync converts to: "macOS" (default) for the one macOS has for the display, or
+                "pgl" for one made from the display's calibrations (saved in the spectral calibration's
+                folder). The pgl profile is assigned to the display for the validation only (macOS
+                uses it for all apps meanwhile), and the display's own profile is restored after.
 
         Returns:
             list of dict: results for each source (image, and each movie format), or None if the validation could not run
         '''
-        import io, shutil
+        import io, shutil, hashlib, time
         from PIL import Image, ImageCms
         device = self._getLuminanceCalibrationDevice()
         if device is None:
@@ -2380,9 +2398,31 @@ class pglDisplayCalibration():
             pglMessages.warning(f"Could not initialize experiment with settings: {settingsName}")
             if movieDir is not None: shutil.rmtree(movieDir, ignore_errors=True)
             return None
+        # this gamma setting only for this experiment, settings are not changed
+        e.settings.calibrateForGamma = [gamma] + [g for g in e.settings.calibrateForGamma if g != gamma]
         if luminanceCalibration: e.settings.displays[0].luminanceCalibration = [luminanceCalibration]
         if spectrumCalibration: e.settings.displays[0].spectrumCalibration = [spectrumCalibration]
+        if colorManagement is not None: e.settings.colorManagement = colorManagement
         e.settings.closeScreenOnEnd = True
+
+        # the display profile ColorSync converts to with colorManagement macOS: assigned before the
+        # screen opens, since macOS reloads the display's gamma table when its profile changes
+        display, previousProfile, profileAssigned = e.settings.displays[0], None, False
+        if displayProfile not in (None, "macOS", "pgl") or (displayProfile == "pgl" and getattr(e.settings, "colorManagement", "macOS") != "macOS"):
+            pglMessages.warning(f"displayProfile {displayProfile!r} can't be used: it is \"macOS\" or \"pgl\", for colorManagement \"macOS\". Pass colorManagement=\"macOS\" to validate with a display profile.")
+            if movieDir is not None: shutil.rmtree(movieDir, ignore_errors=True)
+            return None
+        if displayProfile == "pgl":
+            profileFile = self._makeValidationColorProfile(e)
+            previousProfile = display.getCustomColorProfile() if profileFile is not None else None
+            if profileFile is None or not display.setColorProfile(profileFile):
+                if movieDir is not None: shutil.rmtree(movieDir, ignore_errors=True)
+                return None
+            profileAssigned = True
+            pglMessages.print(f"Assigned the color profile {profileFile} to display {display.name} for the validation")
+            # let macOS apply it
+            time.sleep(1)
+
         results, spectrum, spectrumDir = [], None, None
         try:
             e.initScreen(startRecording=False)  # calibration screens are not recorded
@@ -2395,7 +2435,14 @@ class pglDisplayCalibration():
             if mode == "pgl" and conversion is None:
                 pglMessages.warning("Cannot validate image color: there is no conversion of images to this display (it needs a spectral calibration or a color profile for the display). Select a spectral calibration in pgl.displaySettings() and rerun.")
                 return None
-            if mode != "pgl": pglMessages.warning("colorManagement is macOS, so macOS converts the images and movies (as sRGB) to the display's profile. Expected colors are scaled to the measured white; differences show what macOS color management does. Set colorManagement to pgl in pgl.settings() to validate pgl's conversion.", level=1)
+            # the display profile ColorSync converts to, recorded with the results
+            profileSpace, profileInfo = None, None
+            if mode == "macOS":
+                profileBytes = display.getColorProfile()
+                profileSpace = pglColorSpace.fromICC(profileBytes, warn=False) if profileBytes else None
+                profileInfo = {"source": displayProfile or "macOS", "description": profileSpace.description if profileSpace is not None else None,
+                               "toXYZ": profileSpace.toXYZ.tolist() if profileSpace is not None else None, "sha256": hashlib.sha256(profileBytes).hexdigest() if profileBytes else None}
+                pglMessages.print(f"colorManagement macOS: ColorSync converts images and movies to the display profile \"{profileInfo['description']}\" ({'made from pgl calibrations' if displayProfile == 'pgl' else 'the one macOS has for the display'}); image white is shown as the display's own white.")
             calibrations = e.getDisplayCalibrations()
             spectrum, spectrumDir = calibrations.spectrum, e._getDisplayCalibrationDir("spectrum")
             width, height = self.pgl.screenWidth.deg, self.pgl.screenHeight.deg
@@ -2440,14 +2487,17 @@ class pglDisplayCalibration():
                     if xyY is None: return None
                     repeatXYZ.append(pglDisplaySpectralCalibrationData.xyY2XYZ(xyY).tolist())
                     measuredXYZ.append(self._medianXYZ(xyY))
-                result = self._compareImageValidation(values, np.array(measuredXYZ, dtype=float), colorSpace, mode, conversion, spectrum)
+                result = self._compareImageValidation(values, np.array(measuredXYZ, dtype=float), colorSpace, mode, conversion, spectrum, displayProfile=profileSpace)
                 result.update({"validationID": validationID, "source": sourceName, "labels": labels, "values": values.tolist(), "measuredXYZRepeats": repeatXYZ,
                                "nRepeats": nRepeats, "settleTime": self.colorSettleTime, "movieSettleTime": self.movieSettleTime if paths is not None else None,
                                "gamma": float(e.settings.calibrateForGamma[0]) if e.settings.calibrateForGamma else None,
-                               "settingsName": e.settings.name, "device": device.description, "units": device.units(), "calibrations": dict(e.state.calibrations)})
+                               "settingsName": e.settings.name, "device": device.description, "units": device.units(), "calibrations": dict(e.state.calibrations),
+                               "displayProfile": profileInfo})
                 results.append(result)
         finally:
             e.endScreen()
+            # give the display back its own profile
+            if profileAssigned and display.setColorProfile(previousProfile): pglMessages.print(f"Restored the color profile of display {display.name}")
             # calibration screens are not recorded: discard the movie playback bookkeeping, which
             # would otherwise stop the next screen from opening (e.g. validateBitDepth)
             self.pgl.movieRecordClear()
@@ -2466,34 +2516,76 @@ class pglDisplayCalibration():
         return results
 
     # ================================================================
+    def _makeValidationColorProfile(self, e):
+        '''
+        Make an ICC profile of the experiment's display from its calibrations, with the gamma
+        table the experiment will load (see pglDisplayCalibrations.makeColorProfile), and save it
+        in the spectral calibration's folder. Returns its path, or None (with a warning).
+        '''
+        calibrations = e.getDisplayCalibrations()
+        spectrumDir = e._getDisplayCalibrationDir("spectrum")
+        if calibrations.luminance is None or calibrations.spectrum is None or spectrumDir is None:
+            pglMessages.warning(f"A display profile from pgl calibrations needs a luminance and a spectral calibration for display {calibrations.displayName}. Select both in pgl.displaySettings() and rerun.")
+            return None
+        gamma = calibrations.gamma if calibrations.gamma is not None else 0.0
+        profile = calibrations.makeColorProfile(description=f"pgl {calibrations.displayName} {spectrumDir.name}, calibrateForGamma {gamma:g}")
+        if profile is None: return None
+        profileFile = Path(spectrumDir) / f"displayProfile_gamma{gamma:g}.icc"
+        try:
+            profileFile.write_bytes(profile)
+        except OSError as error:
+            pglMessages.warning(f"Could not save the display profile {profileFile}: {error}")
+            return None
+        return profileFile
+
+    # ================================================================
     @staticmethod
-    def _compareImageValidation(values, measuredXYZ, colorSpace, mode, conversion, spectrum):
+    def _compareImageValidation(values, measuredXYZ, colorSpace, mode, conversion, spectrum, displayProfile=None):
         '''
         Expected colors of image validation patches and their difference from the measured ones.
         With colorManagement "pgl", image white is shown at the conversion's whiteLuminance above
-        the display black; with "macOS", it is scaled to the measured white. Returns a JSON
-        serializable dict.
+        the display black. With "macOS", ColorSync shows image white as the display's own white
+        at full luminance, so targets are adapted (Bradford) to it; with the display profile
+        (pglColorSpace) ColorSync converted to, colors outside the profile's gamut are marked
+        and their expected (clipped) colors given. Returns a JSON serializable dict.
         '''
         if colorSpace is None:
             # shown as raw values; compare with sRGB
             colorSpace = pglColorSpace("sRGB")
-        sourceXYZ = colorSpace.rgb2XYZ(values)
+        sourceXYZ, sourceWhite = colorSpace.rgb2XYZ(values), colorSpace.toXYZ.sum(axis=1)
+        displayWhiteXYZ = spectrum.rgb2XYZ(np.ones(3)) if spectrum is not None else None
+        inGamut, expectedXYZ = None, None
         if mode == "pgl":
             black, whiteLuminance = np.asarray(conversion["black"], dtype=float), float(conversion["whiteLuminance"])
             linear = sourceXYZ @ np.asarray(conversion["fromXYZ"], dtype=float).T
             inGamut = np.all((linear >= -1e-3) & (linear <= 1 + 1e-3), axis=1).tolist()
+            targetXYZ, whiteXYZ = black + whiteLuminance * sourceXYZ, black + whiteLuminance * sourceWhite
+        elif displayWhiteXYZ is not None:
+            # ColorSync (relative colorimetric) shows image white as the display's own white
+            black = np.nan_to_num(np.asarray(spectrum.rgb2XYZ(np.zeros(3)), dtype=float))
+            whiteXYZ = np.asarray(displayWhiteXYZ, dtype=float)
+            whiteLuminance = float(whiteXYZ[1] - black[1])
+            targetXYZ = black + whiteLuminance * sourceXYZ @ pglColorSpace.adaptation(sourceWhite, (whiteXYZ - black) / whiteLuminance).T
+            if displayProfile is not None:
+                # the linear rgb ColorSync draws for each color, from the profile (white has Y = 1)
+                profileToXYZ = np.asarray(displayProfile.toXYZ, dtype=float)
+                profileToXYZ = profileToXYZ / profileToXYZ.sum(axis=1)[1]
+                linear = (sourceXYZ @ pglColorSpace.adaptation(sourceWhite, profileToXYZ.sum(axis=1)).T) @ np.linalg.inv(profileToXYZ).T
+                # ColorSync clips them; expected is what the display shows for the clipped values
+                clippedXYZ = spectrum.rgb2XYZ(np.clip(linear, 0, 1))
+                shown = ~spectrum.isVisiblyClipped(spectrum.rgb2XYZ(linear), clippedXYZ, whiteXYZ=whiteXYZ)
+                inGamut = shown.tolist()
+                expectedXYZ = np.where(shown[:, None], targetXYZ, clippedXYZ)
         else:
-            black = spectrum.rgb2XYZ([0, 0, 0]) if spectrum is not None else np.zeros(3)
-            black = np.nan_to_num(np.asarray(black, dtype=float))
+            # no spectral calibration: D65 white scaled to the measured white
+            black = np.zeros(3)
             iWhite = np.where(np.all(values == 1, axis=1))[0]
-            whiteLuminance = float(measuredXYZ[iWhite[0], 1] - black[1]) if len(iWhite) else np.nan
-            inGamut = None
-        targetXYZ = black + whiteLuminance * sourceXYZ
-        whiteXYZ = black + whiteLuminance * colorSpace.toXYZ.sum(axis=1)
+            whiteLuminance = float(measuredXYZ[iWhite[0], 1]) if len(iWhite) else np.nan
+            targetXYZ, whiteXYZ = whiteLuminance * sourceXYZ, whiteLuminance * sourceWhite
         lab = spectrum if spectrum is not None else pglDisplaySpectralCalibrationData()
         targetLab, measuredLab = lab.XYZ2lab(targetXYZ, whiteXYZ=whiteXYZ), lab.XYZ2lab(measuredXYZ, whiteXYZ=whiteXYZ)
-        return {"colorManagement": mode, "colorSpace": colorSpace.description, "whiteLuminance": whiteLuminance, "blackXYZ": black.tolist(),
-                "targetXYZ": targetXYZ.tolist(), "measuredXYZ": measuredXYZ.tolist(), "inGamut": inGamut,
+        return {"colorManagement": mode, "colorSpace": colorSpace.description, "whiteLuminance": whiteLuminance, "blackXYZ": black.tolist(), "whiteXYZ": np.asarray(whiteXYZ).tolist(),
+                "targetXYZ": targetXYZ.tolist(), "measuredXYZ": measuredXYZ.tolist(), "inGamut": inGamut, "expectedXYZ": None if expectedXYZ is None else expectedXYZ.tolist(),
                 "targetLab": targetLab.tolist(), "measuredLab": measuredLab.tolist(), "deltaE": np.linalg.norm(measuredLab - targetLab, axis=-1).tolist()}
 
     # ================================================================
@@ -2690,7 +2782,7 @@ class pglDisplayCalibration():
                 "staircase": np.asarray(staircase).tolist(), "rmsLine": rmsLine, "rmsStaircase": rmsStaircase, "step": step, "stepToNoise": stepToNoise, "behavesLike": behavesLike}
 
     # ================================================================
-    def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=256, validate=False, inverseGammaTable=None, extrapolateLowLuminance=True, validationGamma=1.0, lowestMeasurableValue=None, lowestMeasurableSource=None):
+    def _calibrateLuminance(self, e, settingsName, nRepeats=4, nSteps=128, validate=False, inverseGammaTable=None, extrapolateLowLuminance=True, validationGamma=1.0, lowestMeasurableValue=None, lowestMeasurableSource=None):
         '''
         Measure the display characteristics.
         
@@ -4327,7 +4419,7 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
     gammaTable = Tuple(Instance(np.ndarray), Instance(np.ndarray), Instance(np.ndarray), allow_none=True, help="Gamma table at time of calibration")
     creationDateTime = Instance(datetime, default_value=datetime.now(), help="Date and time of calibration creation")
     nRepeats = Int(4, help="Number of repeats per calibration value")
-    nSteps = Int(256, help="Number of steps in the calibration")
+    nSteps = Int(128, help="Number of steps in the calibration")
     initValues = Instance(np.ndarray, allow_none=True, help="Initial display values used in calibration, if any, used for finding min and max values")
     initMeasurements = Instance(np.ndarray, allow_none=True, help="Measured luminance values corresponding to initValues calibration")
     calibrationValues = Instance(np.ndarray, allow_none=True, help="Display values used in calibration")
@@ -5975,13 +6067,173 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         plt.show()
 
     # ================================================================
+    def getIsoluminantGamut(self, nPoints=360):
+        '''
+        The colors this display can show at the luminance of its mid gray (half the white's
+        light output, the default DKL background): the edge of the gamut in the DKL
+        isoluminant plane, found along nPoints directions around gray.
+
+        Args:
+            nPoints (int): number of points on the edge
+        Returns:
+            dict or None: "dkl" (nPoints x 3: luminance 0, L-M, S cone contrast), "XYZ"
+            (nPoints x 3) and "backgroundXYZ" (the gray), or None without a conversion
+        '''
+        backgroundXYZ = self.rgb2XYZ(np.full(3, 0.5))
+        if backgroundXYZ is None: return None
+        LMS0 = pglDisplayCalibrations._XYZ2LMS @ backgroundXYZ
+        # directions around gray, with L-M scaled down since the display reaches much less L-M than S contrast
+        angles = np.linspace(0, 2 * np.pi, nPoints, endpoint=False)
+        directions = np.column_stack([np.zeros(nPoints), 0.15 * np.cos(angles), np.sin(angles)])
+
+        # a color is shown if the linear rgb that makes it is within 0-1
+        def inGamut(dkl):
+            rgb = self.XYZ2rgb(pglDisplayCalibrations.dkl2XYZFromBackground(dkl, LMS0))
+            return np.all(np.isfinite(rgb), axis=1) & np.all((rgb >= -1e-9) & (rgb <= 1 + 1e-9), axis=1)
+
+        # bisect the distance from gray to the edge along each direction
+        low, high = np.zeros(nPoints), np.full(nPoints, 4.0)
+        for iteration in range(40):
+            middle = (low + high) / 2
+            shown = inGamut(directions * middle[:, None])
+            low, high = np.where(shown, middle, low), np.where(shown, high, middle)
+        dkl = directions * low[:, None]
+        return {"dkl": dkl, "XYZ": pglDisplayCalibrations.dkl2XYZFromBackground(dkl, LMS0), "backgroundXYZ": backgroundXYZ}
+
+    # ================================================================
+    def isVisiblyClipped(self, targetXYZ, clippedXYZ, whiteXYZ=None, threshold=0.5):
+        '''
+        Whether clipping a color to what the display can show changes it noticeably: by more
+        than threshold delta E*ab (relative to whiteXYZ, by default the display white). Colors
+        that are just outside the gamut (by less than this) are treated as inside it.
+
+        Args:
+            targetXYZ, clippedXYZ (array): XYZ of the colors and of their clipped versions, as (n, 3)
+            whiteXYZ (array, optional): reference white for Lab
+            threshold (float): delta E*ab above which a color counts as outside the gamut
+        Returns:
+            np.ndarray: n bools
+        '''
+        return np.linalg.norm(self.XYZ2lab(targetXYZ, whiteXYZ=whiteXYZ) - self.XYZ2lab(clippedXYZ, whiteXYZ=whiteXYZ), axis=-1) > threshold
+
+    # ================================================================
+    def getColorTableRange(self, displayToXYZ, black):
+        '''
+        Range of full level linear rgb covered by the color table mglMetal uses for images and
+        movies with colorModel "levels" (see pglDisplayCalibrations.getSourceConversion): the
+        image of the surface of the cube of levels, which reaches a little outside 0..1 since
+        the primaries' colors differ with level.
+
+        Args:
+            displayToXYZ (array): 3x3 matrix from full level linear rgb to XYZ
+            black (array): XYZ of black
+        Returns:
+            np.ndarray: 2 x 3, lowest and highest linear r, g, b
+        '''
+        edge = np.linspace(0, 1, 33)
+        a, b = [x.ravel() for x in np.meshgrid(edge, edge)]
+        surface = np.vstack([np.insert(np.column_stack([a, b]), face, value, axis=1) for face in range(3) for value in (0, 1)])
+        shown = self.rgb2XYZ(surface)
+        if shown is None: return np.array([[0.0, 0, 0], [1, 1, 1]])
+        nominal = np.linalg.solve(displayToXYZ, (shown - black).T).T
+        return np.array([np.minimum(nominal.min(axis=0), 0), np.maximum(nominal.max(axis=0), 1)])
+
+    # ================================================================
+    def getExpectedImageColor(self, targetXYZ):
+        '''
+        The colors this display is expected to show for image and movie colors converted by
+        pgl (colorManagement "pgl"), as mglMetal converts them: the target itself if it is
+        inside the display gamut, otherwise clipped. Each channel of full level linear rgb is
+        clamped to the color table's range and the levels that make it are clipped to 0-1
+        (colorModel "levels"), or linear rgb is clipped to 0-1 (other color models).
+
+        Args:
+            targetXYZ (array): target XYZ as (n, 3), with the display black included
+        Returns:
+            dict or None: "inGamut" (n bools: False if clipping changes the color noticeably, see
+            isVisiblyClipped) and "XYZ" of the expected colors, or None without a conversion
+        '''
+        targetXYZ = np.atleast_2d(np.asarray(targetXYZ, dtype=float))
+        black, primaries = self.rgb2XYZ(np.zeros(3)), self.rgb2XYZ(np.eye(3))
+        if black is None or primaries is None: return None
+        displayToXYZ = (primaries - black).T
+        nominal = np.linalg.solve(displayToXYZ, (targetXYZ - black).T).T
+        if self.colorModel == "levels" and self.hasChannelCurves():
+            low, high = self.getColorTableRange(displayToXYZ, black)
+            XYZ = self.rgb2XYZ(np.clip(self.XYZ2rgb(np.clip(nominal, low, high) @ displayToXYZ.T + black), 0, 1))
+        else:
+            XYZ = np.clip(nominal, 0, 1) @ displayToXYZ.T + black
+        inGamut = ~self.isVisiblyClipped(targetXYZ, XYZ)
+        return {"inGamut": inGamut, "XYZ": np.where(inGamut[:, None], targetXYZ, XYZ)}
+
+    # ================================================================
+    def getExpectedColor(self, targetXYZ):
+        '''
+        The colors this display is expected to show for target colors: the target itself if
+        it is inside the display gamut, otherwise the target with its linear rgb clipped to
+        0-1, as pgl clips colors it draws. Measured colors should match these, so a
+        difference from an out of gamut target that matches the expected color is not an
+        error of the calibration.
+
+        Args:
+            targetXYZ (array): target XYZ as (n, 3)
+        Returns:
+            dict or None: "inGamut" (n bools: False if clipping changes the color noticeably, see
+            isVisiblyClipped), "XYZ", "DKL" (relative to the display's mid
+            gray, as DKL targets are) and "Lab" of the expected colors, or None without a conversion
+        '''
+        targetXYZ = np.atleast_2d(np.asarray(targetXYZ, dtype=float))
+        linear, grayXYZ = self.XYZ2rgb(targetXYZ), self.rgb2XYZ(np.full(3, 0.5))
+        if linear is None or grayXYZ is None: return None
+        clippedXYZ = self.rgb2XYZ(np.clip(linear, 0, 1))
+        inGamut = ~self.isVisiblyClipped(targetXYZ, clippedXYZ)
+        XYZ = np.where(inGamut[:, None], targetXYZ, clippedXYZ)
+        DKL = pglDisplayCalibrations.XYZ2dklFromBackground(XYZ, pglDisplayCalibrations._XYZ2LMS @ grayXYZ)
+        return {"inGamut": inGamut, "XYZ": XYZ, "DKL": DKL, "Lab": self.XYZ2lab(XYZ)}
+
+    # ================================================================
+    def plotIsoluminantPlane(self, ax, gamut, limits, color="#444444"):
+        '''
+        Fill the DKL isoluminant plane (L-M, S cone contrast) in ax with the approximate
+        colors the display shows there, within its isoluminant gamut, and outline the gamut
+        with a dotted line.
+
+        Args:
+            ax (matplotlib axis): axis to draw into
+            gamut (dict): from getIsoluminantGamut
+            limits (tuple): (xmin, xmax, ymin, ymax) of the plane to fill
+            color: color of the gamut outline
+        '''
+        from matplotlib.path import Path as MplPath
+        from matplotlib.patches import PathPatch
+        LMS0 = pglDisplayCalibrations._XYZ2LMS @ gamut["backgroundXYZ"]
+        lm, sCone = np.meshgrid(np.linspace(limits[0], limits[1], 300), np.linspace(limits[2], limits[3], 300))
+        XYZ = pglDisplayCalibrations.dkl2XYZFromBackground(np.stack([np.zeros_like(lm), lm, sCone], axis=-1), LMS0)
+        # gray is shown as a light gray, keeping the colors' relative lightness
+        rgb = self.approximateColor(XYZ, whiteY=gamut["backgroundXYZ"][1] / 0.5)
+        image = ax.imshow(rgb, origin="lower", extent=limits, aspect="auto", interpolation="bilinear", zorder=0)
+        edge = np.vstack([gamut["dkl"][:, 1:], gamut["dkl"][:1, 1:]])
+        patch = PathPatch(MplPath(edge), facecolor="none", edgecolor="none")
+        ax.add_patch(patch)
+        image.set_clip_path(patch)
+        ax.plot(edge[:, 0], edge[:, 1], ":", color=color, linewidth=1.3, zorder=2)
+        ax.set_xlim(limits[0], limits[1])
+        ax.set_ylim(limits[2], limits[3])
+
+    # ================================================================
     def displayColorValidation(self, validationID=None, fig=None):
         '''
         Print and plot the results of pglDisplayCalibration.validateColor: target
         colors (open circles) and measured colors (filled, one color per gamma setting)
-        on the CIE x,y diagram and the DKL isoluminant plane, the luminance contrast
-        error of each color (isoluminant colors should have none) and the color
-        difference delta E*ab of each color (about 2.3 is just noticeable).
+        on the DKL isoluminant plane, measured against expected luminance, and the color
+        difference delta E*ab of each color (about 2.3 is just noticeable). The printed
+        table also gives the luminance contrast of isoluminant colors (ideally none).
+
+        Targets outside the display gamut can't be shown: pgl clips them, so the display is
+        expected to show the clipped color (open diamond; see getExpectedColor). Errors are
+        shown from that expected color (solid), and also from the target (faint) for those
+        colors, so that a measurement which matches the clipped color is not mistaken for
+        an error of the calibration.
 
         Args:
             validationID (str, optional): which validation to show; defaults to the latest
@@ -5998,94 +6250,123 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         labels = results[0]["labels"]
         targetDKL, targetXYZ = np.array(results[0]["targetDKL"]), np.array(results[0]["targetXYZ"])
 
+        # what the display is expected to show: the target, clipped if it is out of gamut
+        expected = self.getExpectedColor(targetXYZ)
+        if expected is None: expected = {"inGamut": np.ones(len(labels), dtype=bool), "XYZ": targetXYZ, "DKL": targetDKL, "Lab": np.array(results[0]["targetLab"], dtype=float)}
+        outOfGamut = ~expected["inGamut"]
+        for r in results:
+            measuredLab = np.array(r["measuredLab"], dtype=float)
+            r["_deltaEExpected"] = np.linalg.norm(measuredLab - expected["Lab"], axis=-1)
+
         # table of results
         pglMessages.printHeader(f"Color validation {validationID} ({results[0].get('device', '')})")
         for r in results:
-            measuredDKL, deltaE = np.array(r["measuredDKL"], dtype=float), np.array(r["deltaE"], dtype=float)
+            measuredDKL, deltaE, deltaEExpected = np.array(r["measuredDKL"], dtype=float), np.array(r["deltaE"], dtype=float), r["_deltaEExpected"]
             pglMessages.print(f"calibrateForGamma {r['gamma']:.1f}: contrasts relative to the {'measured' if r.get('relativeToMeasuredGray') else 'predicted'} gray")
-            pglMessages.print(f"  {'color':<12}{'target DKL (lum, L-M, S)':<28}{'measured DKL':<28}{'delta E':>8}")
-            for label, target, measured, error in zip(labels, targetDKL, measuredDKL, deltaE):
-                pglMessages.print(f"  {label:<12}{np.array2string(target, precision=3, suppress_small=True):<28}{np.array2string(measured, precision=3, suppress_small=True):<28}{error:8.2f}")
-            isoluminant = np.isclose(targetDKL[:, 0], 0) & np.any(targetDKL[:, 1:] != 0, axis=1)
-            summary = f"  delta E mean {np.nanmean(deltaE):.2f}, max {np.nanmax(deltaE):.2f}"
-            if isoluminant.any(): summary += f"; largest luminance contrast of isoluminant colors {np.nanmax(np.abs(measuredDKL[isoluminant, 0])) * 100:.1f}%"
+            pglMessages.print(f"  {'color':<12}{'target DKL (lum, L-M, S)':<28}{'measured DKL':<28}{'delta E':>8}{'from expected':>15}")
+            for i, (label, target, measured) in enumerate(zip(labels, targetDKL, measuredDKL)):
+                flag = "  (outside display gamut)" if outOfGamut[i] else ""
+                pglMessages.print(f"  {label:<12}{np.array2string(target, precision=3, suppress_small=True):<28}{np.array2string(measured, precision=3, suppress_small=True):<28}{deltaE[i]:8.2f}{deltaEExpected[i]:15.2f}{flag}")
+            # isoluminant targets that can be shown (clipping changes the luminance of the others)
+            isoluminant = np.isclose(targetDKL[:, 0], 0) & np.any(targetDKL[:, 1:] != 0, axis=1) & ~outOfGamut
+            inside = ~outOfGamut & np.isfinite(deltaE)
+            summary = f"  delta E inside the display gamut: mean {np.mean(deltaE[inside]):.2f}, max {np.max(deltaE[inside]):.2f}" if inside.any() else "  no colors inside the display gamut"
+            if outOfGamut.any(): summary += f"; from expected, all colors: mean {np.nanmean(deltaEExpected):.2f}, max {np.nanmax(deltaEExpected):.2f}"
+            if isoluminant.any(): summary += f"; largest luminance contrast of isoluminant colors inside the gamut {np.nanmax(np.abs(measuredDKL[isoluminant, 0])) * 100:.1f}%"
             pglMessages.print(summary)
 
-        # categorical colors for the gamma settings (fixed order), gray ink for targets and text
-        seriesColors = ["#257de0", "#f47230", "#00b894", "#f2a600"]
+        # categorical colors and marker shapes for the gamma settings (fixed order), gray ink for targets and text
+        seriesColors, markers = ["#257de0", "#f47230", "#00b894", "#f2a600"], ["o", "s", "^", "v"]
         ink, faint, grid = "#444444", "#888888", "#e6e6e6"
+        # opacity of errors from out of gamut targets, which are not expected to match
+        outOfGamutAlpha = 0.25
+        # later series are drawn larger and below earlier ones, so measurements that coincide all show
+        markerSize = lambda iResult: 30 + 25 * iResult
+        markerOrder = lambda iResult: 3 + 0.1 * (len(results) - iResult)
         if fig is None: fig = plt.figure(figsize=(12, 10))
-        axes = fig.subplots(2, 2)
-        for ax in axes.flat:
+        layout = fig.add_gridspec(2, 2)
+        axes = [fig.add_subplot(layout[0, 0]), fig.add_subplot(layout[0, 1]), fig.add_subplot(layout[1, :])]
+        for ax in axes:
             ax.grid(color=grid, linewidth=0.6)
             ax.set_axisbelow(True)
             for side in ("top", "right"): ax.spines[side].set_visible(False)
 
-        # colors with a chromatic target: these are labeled on the two diagrams
+        # colors with a chromatic target: these are labeled on the DKL plane
         chromatic = np.any(targetDKL[:, 1:] != 0, axis=1) | np.all(targetDKL == 0, axis=1)
 
-        # target and measured colors on a 2D diagram, with a line from each target to its measurement
-        def plotTargets(ax, target, measuredList):
-            for iResult, measured in enumerate(measuredList):
-                color = seriesColors[iResult % len(seriesColors)]
-                for t, m in zip(target, measured): ax.plot([t[0], m[0]], [t[1], m[1]], color=color, linewidth=1, alpha=0.7)
-                ax.scatter(measured[:, 0], measured[:, 1], s=40, color=color, edgecolors="white", linewidths=1, zorder=3)
-            ax.scatter(target[:, 0], target[:, 1], s=80, facecolors="none", edgecolors=ink, linewidths=1.2, zorder=4)
-            for label, t, show in zip(labels, target, chromatic):
-                if show: ax.annotate(label, t, xytext=(6, 6), textcoords="offset points", fontsize=8, color=ink)
-            # room for the labels
-            ax.margins(0.12)
-
-        # CIE x, y, zoomed to the colors, with the display gamut
-        ax = axes[0, 0]
-        targetxy = self.XYZ2xyY(targetXYZ)[:, :2]
-        plotTargets(ax, targetxy, [self.XYZ2xyY(np.array(r["measuredXYZ"], dtype=float))[:, :2] for r in results])
-        primaries = [self.getColorIndex(c) for c in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
-        if self.chromaticity is not None and all(i is not None for i in primaries):
-            gamut = self.chromaticity[primaries + primaries[:1]]
-            self.plotReferenceLine(ax, gamut[:, 0], gamut[:, 1], color=faint, linewidth=1, linestyle="--")
-        self.plotSRGBGamut(ax, color=faint)
-        ax.set_aspect("equal", adjustable="datalim")
-        ax.set_xlabel("CIE x")
-        ax.set_ylabel("CIE y")
-        ax.set_title("Chromaticity (dashed: display gamut, dotted: sRGB)", fontsize=10)
-
-        # DKL isoluminant plane
-        ax = axes[0, 1]
-        ax.axhline(0, color=faint, linewidth=0.8)
-        ax.axvline(0, color=faint, linewidth=0.8)
-        plotTargets(ax, targetDKL[:, 1:], [np.array(r["measuredDKL"], dtype=float)[:, 1:] for r in results])
+        # DKL isoluminant plane, filled with its approximate colors within the isoluminant gamut: target,
+        # expected and measured colors, with a line from each expected color to its measurement, and for
+        # out of gamut targets a dotted line from the target to the expected (clipped) color
+        ax = axes[0]
+        ax.axhline(0, color=faint, linewidth=0.8, zorder=1)
+        ax.axvline(0, color=faint, linewidth=0.8, zorder=1)
+        target, expectedPlane = targetDKL[:, 1:], expected["DKL"][:, 1:]
+        measuredPlane = [np.array(r["measuredDKL"], dtype=float)[:, 1:] for r in results]
+        for t, e in zip(target[outOfGamut], expectedPlane[outOfGamut]): ax.plot([t[0], e[0]], [t[1], e[1]], ":", color=ink, linewidth=1, zorder=3)
+        for iResult, measured in enumerate(measuredPlane):
+            color = seriesColors[iResult % len(seriesColors)]
+            for e, m in zip(expectedPlane, measured): ax.plot([e[0], m[0]], [e[1], m[1]], color=color, linewidth=1, alpha=0.7)
+            ax.scatter(measured[:, 0], measured[:, 1], s=markerSize(iResult), marker=markers[iResult % len(markers)], color=color, edgecolors="white", linewidths=1, zorder=markerOrder(iResult))
+        ax.scatter(target[~outOfGamut, 0], target[~outOfGamut, 1], s=80, facecolors="none", edgecolors=ink, linewidths=1.2, zorder=4)
+        ax.scatter(target[outOfGamut, 0], target[outOfGamut, 1], s=80, facecolors="none", edgecolors=ink, linewidths=1.2, alpha=0.4, zorder=4)
+        ax.scatter(expectedPlane[outOfGamut, 0], expectedPlane[outOfGamut, 1], s=55, marker="D", facecolors="none", edgecolors=ink, linewidths=1.2, zorder=4)
+        # name only the full level colors (such as "red 1"), which are less crowded
+        for label, t, show in zip(labels, target, chromatic):
+            if show and label.endswith(" 1"): ax.annotate(label, t, xytext=(6, 6), textcoords="offset points", fontsize=8, color=ink)
+        isoluminantGamut = self.getIsoluminantGamut()
+        limits = self.fitLimits([target] + measuredPlane + ([isoluminantGamut["dkl"][:, 1:]] if isoluminantGamut is not None else []), margin=0.08, equal=False)
+        if isoluminantGamut is not None: self.plotIsoluminantPlane(ax, isoluminantGamut, limits, color=ink)
+        else:
+            ax.set_xlim(limits[0], limits[1])
+            ax.set_ylim(limits[2], limits[3])
         ax.set_xlabel("L-M cone contrast (red +, green -)")
         ax.set_ylabel("S cone contrast (violet +, yellow -)")
-        ax.set_title("DKL isoluminant plane", fontsize=10)
+        self.setAxisTitle(ax, "DKL isoluminant plane (dotted: isoluminant gamut)")
 
-        # luminance contrast error and delta E of each color, grouped by gamma setting
+        # luminance, measured against expected (solid), and against the target (faint) for out of gamut targets
+        ax = axes[1]
+        units = results[0].get("units", "cd/m2")
+        targetY, expectedY = targetXYZ[:, 1], expected["XYZ"][:, 1]
+        for iResult, r in enumerate(results):
+            color, marker, measuredY = seriesColors[iResult % len(seriesColors)], markers[iResult % len(markers)], np.array(r["measuredXYZ"], dtype=float)[:, 1]
+            for i in np.flatnonzero(outOfGamut): ax.plot([targetY[i], expectedY[i]], [measuredY[i]] * 2, color=color, linewidth=1, alpha=outOfGamutAlpha)
+            ax.scatter(targetY[outOfGamut], measuredY[outOfGamut], s=markerSize(iResult), marker=marker, color=color, alpha=outOfGamutAlpha, edgecolors="white", linewidths=1, zorder=markerOrder(iResult))
+            ax.scatter(expectedY, measuredY, s=markerSize(iResult), marker=marker, color=color, edgecolors="white", linewidths=1, zorder=markerOrder(iResult))
+        allY = np.concatenate([targetY, expectedY] + [np.array(r["measuredXYZ"], dtype=float)[:, 1] for r in results])
+        positive = allY[np.isfinite(allY) & (allY > 0)]
+        if positive.size:
+            limits = (positive.min() / 1.3, positive.max() * 1.3)
+            ax.plot(limits, limits, color=faint, linewidth=1, linestyle="--")
+            self.setLogAxes(ax, limits)
+        ax.set_xlabel(f"Expected luminance ({units})")
+        ax.set_ylabel(f"Measured luminance ({units})")
+        self.setAxisTitle(ax, "Luminance (dashed: measured = expected" + ("; faint: against the out of gamut target)" if outOfGamut.any() else ")"))
+
+        # delta E of each color, grouped by gamma setting: solid from the expected color, faint from the out of gamut target
+        ax = axes[2]
         x = np.arange(len(labels))
         width = 0.8 / len(results)
         for iResult, r in enumerate(results):
             color = seriesColors[iResult % len(seriesColors)]
             offset = (iResult - (len(results) - 1) / 2) * width
-            luminanceError = (np.array(r["measuredDKL"], dtype=float)[:, 0] - targetDKL[:, 0]) * 100
-            axes[1, 0].scatter(x + offset, luminanceError, s=40, color=color, edgecolors="white", linewidths=1, zorder=3)
-            axes[1, 1].bar(x + offset, r["deltaE"], width=width * 0.9, color=color)
-        axes[1, 0].axhline(0, color=faint, linewidth=0.8)
-        axes[1, 0].set_ylabel("Measured - target luminance contrast (%)")
-        axes[1, 0].set_title("Luminance contrast error (0: isoluminance held)", fontsize=10)
-        axes[1, 1].axhline(2.3, color=faint, linewidth=1, linestyle="--")
-        axes[1, 1].annotate("about 1 just noticeable difference", (len(labels) - 0.5, 2.3), xytext=(0, 4), textcoords="offset points", ha="right", fontsize=8, color=ink)
-        axes[1, 1].set_ylabel("Delta E*ab")
-        axes[1, 1].set_title("Color difference from target", fontsize=10)
-        for ax in axes[1]:
-            ax.set_xticks(x)
-            ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+            ax.bar(x[outOfGamut] + offset, np.array(r["deltaE"], dtype=float)[outOfGamut], width=width * 0.9, color=color, alpha=outOfGamutAlpha)
+            ax.bar(x + offset, r["_deltaEExpected"], width=width * 0.9, color=color)
+        ax.axhline(2.3, color=faint, linewidth=1, linestyle="--")
+        ax.annotate("about 1 just noticeable difference", (len(labels) - 0.5, 2.3), xytext=(0, 4), textcoords="offset points", ha="right", fontsize=8, color=ink)
+        ax.set_xticks(x)
+        ax.set_xticklabels([label + (" *" if out else "") for label, out in zip(labels, outOfGamut)], rotation=45, ha="right", fontsize=8)
+        ax.set_ylabel("Delta E*ab")
+        self.setAxisTitle(ax, "Color difference" + (" (solid: from expected; faint: from target; * outside the display gamut, can't be shown exactly)" if outOfGamut.any() else ""))
 
         # one legend for the figure
         from matplotlib.lines import Line2D
         handles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="target")]
-        handles += [Line2D([], [], marker="o", linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=f"measured, calibrateForGamma {r['gamma']:.1f}") for i, r in enumerate(results)]
+        if outOfGamut.any(): handles.append(Line2D([], [], marker="D", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=7, label="expected (out of gamut target, clipped)"))
+        handles += [Line2D([], [], marker=markers[i % len(markers)], linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=f"measured, calibrateForGamma {r['gamma']:.1f}") for i, r in enumerate(results)]
         fig.suptitle(f"Color validation: {self.getDisplayName()}", y=0.995)
         fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.97), ncol=len(handles), frameon=False)
         fig.tight_layout(rect=(0, 0, 1, 0.93))
+        for r in results: r.pop("_deltaEExpected", None)
         plt.show()
 
     # ================================================================
@@ -6109,47 +6390,80 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         gamut = None
         primaries = [self.getColorIndex(c) for c in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
         if self.chromaticity is not None and all(i is not None for i in primaries): gamut = self.chromaticity[primaries]
-        self.plotImageValidation(results, fig=fig, title=f"Image and movie color validation: {self.getDisplayName()}", displayGamut=gamut)
+        # what the display is expected to show: with pgl conversion, the target clipped as mglMetal clips it
+        # (macOS: as recorded with the validation, from the display profile ColorSync converted to)
+        expected = []
+        for r in results:
+            targetXYZ, deltaE = np.array(r["targetXYZ"], dtype=float), np.array(r["deltaE"], dtype=float)
+            inGamut = np.ones(len(targetXYZ), dtype=bool) if r.get("inGamut") is None else np.array(r["inGamut"], dtype=bool)
+            if r.get("expectedXYZ") is not None: expectedXYZ = np.array(r["expectedXYZ"], dtype=float)
+            elif r.get("colorManagement") == "pgl" and (clipped := self.getExpectedImageColor(targetXYZ)) is not None: expectedXYZ, inGamut = clipped["XYZ"], clipped["inGamut"]
+            else:
+                expected.append({"XYZ": targetXYZ, "inGamut": inGamut, "deltaE": deltaE})
+                continue
+            # Lab relative to the image white, as the targets are (older results: D65 at whiteLuminance above black)
+            whiteXYZ = np.array(r["whiteXYZ"], dtype=float) if r.get("whiteXYZ") is not None else np.asarray(r["blackXYZ"], dtype=float) + r["whiteLuminance"] * pglColorSpace.xy2XYZ(pglColorSpace.d65)
+            expectedLab = self.XYZ2lab(expectedXYZ, whiteXYZ=whiteXYZ)
+            expected.append({"XYZ": expectedXYZ, "inGamut": inGamut, "deltaE": np.linalg.norm(np.array(r["measuredLab"], dtype=float) - expectedLab, axis=-1)})
+        self.plotImageValidation(results, fig=fig, title=f"Image and movie color validation: {self.getDisplayName()}", displayGamut=gamut, expected=expected)
 
     # ================================================================
     @classmethod
-    def plotImageValidation(cls, results, fig=None, title="Image and movie color validation", displayGamut=None):
+    def plotImageValidation(cls, results, fig=None, title="Image and movie color validation", displayGamut=None, expected=None):
         '''
-        Print and plot image validation results: the expected (open circles) and
-        measured (filled, one marker per source) chromaticity of each patch, measured
-        against expected luminance, and the color difference delta E*ab of each patch
-        (about 2.3 is just noticeable). Patches outside the display gamut can't be
-        shown exactly, and are marked.
+        Print and plot image validation results: the target (open circles) and measured
+        (filled, one marker per source) chromaticity of each patch, measured against
+        expected luminance, and the color difference delta E*ab of each patch (about 2.3
+        is just noticeable).
+
+        Patches outside the display gamut can't be shown exactly: they are clipped, so the
+        display is expected to show the clipped color (open diamond). Errors are shown from
+        that expected color (solid), and also from the target (faint) for those patches,
+        so that a measurement which matches the clipped color is not mistaken for an error.
 
         Args:
             results (list of dict): results of validateImageColor, one per source
             fig (matplotlib.figure, optional): figure to plot into
             title (str): figure title
             displayGamut (array, optional): CIE x,y of the display primaries (3 x 2), drawn dashed
+            expected (list of dict, optional): for each result, "XYZ" and "inGamut" of the
+                colors the display is expected to show and "deltaE" of the measurement from
+                them (see pglDisplaySpectralCalibrationData.getExpectedImageColor); defaults to the targets
         '''
         labels, values = results[0]["labels"], np.array(results[0]["values"], dtype=float)
-        targetXYZ = np.array(results[0]["targetXYZ"], dtype=float)
-        inGamut = results[0].get("inGamut")
-        outOfGamut = np.zeros(len(labels), dtype=bool) if inGamut is None else ~np.array(inGamut, dtype=bool)
+        if expected is None:
+            expected = [{"XYZ": np.array(r["targetXYZ"], dtype=float), "deltaE": np.array(r["deltaE"], dtype=float),
+                         "inGamut": np.ones(len(labels), dtype=bool) if r.get("inGamut") is None else np.array(r["inGamut"], dtype=bool)} for r in results]
+        # patches outside the gamut for any source, marked on the bar plot
+        outOfGamut = np.any([~np.asarray(e["inGamut"], dtype=bool) for e in expected], axis=0)
 
         # table of results
         first = results[0]
         pglMessages.printHeader(f"Image and movie color validation {first.get('validationID', '')} ({first.get('device', '')}, colorManagement {first.get('colorManagement')})")
-        pglMessages.print(f"Image white is shown at {first['whiteLuminance']:.4g} {first.get('units', 'cd/m2')} above black" + (" (scaled to the measured white)" if first.get("colorManagement") != "pgl" else ""))
-        for r in results:
-            measuredXYZ, expectedXYZ, deltaE = np.array(r["measuredXYZ"], dtype=float), np.array(r["targetXYZ"], dtype=float), np.array(r["deltaE"], dtype=float)
+        if first.get("displayProfile"): pglMessages.print(f"ColorSync converted to the display profile \"{first['displayProfile'].get('description')}\" ({'made from pgl calibrations' if first['displayProfile'].get('source') == 'pgl' else 'the one macOS has for the display'})")
+        pglMessages.print(f"Image white is shown at {first['whiteLuminance']:.4g} {first.get('units', 'cd/m2')} above black" + (" (the display's own white)" if first.get("colorManagement") != "pgl" else ""))
+        for r, e in zip(results, expected):
+            measuredXYZ, targetXYZ, deltaE, out = np.array(r["measuredXYZ"], dtype=float), np.array(r["targetXYZ"], dtype=float), np.array(r["deltaE"], dtype=float), ~np.asarray(e["inGamut"], dtype=bool)
             pglMessages.print(f"\n{r['source']}: decoded as {r['colorSpace']}")
-            pglMessages.print(f"  {'patch':<12}{'value':<20}{'expected Y':>11}{'measured Y':>11}{'x,y expected':>17}{'x,y measured':>17}{'delta E':>9}")
-            expectedxy, measuredxy = cls.XYZ2xyY(expectedXYZ)[:, :2], cls.XYZ2xyY(measuredXYZ)[:, :2]
+            pglMessages.print(f"  {'patch':<12}{'value':<20}{'target Y':>10}{'expected Y':>11}{'measured Y':>11}{'x,y target':>17}{'x,y measured':>17}{'delta E':>9}{'from expected':>15}")
+            targetxy, measuredxy = cls.XYZ2xyY(targetXYZ)[:, :2], cls.XYZ2xyY(measuredXYZ)[:, :2]
             for i, label in enumerate(labels):
-                flag = "  (outside display gamut)" if outOfGamut[i] else ""
-                pglMessages.print(f"  {label:<12}{np.array2string(values[i], precision=3):<20}{expectedXYZ[i, 1]:11.4g}{measuredXYZ[i, 1]:11.4g}{expectedxy[i, 0]:9.4f},{expectedxy[i, 1]:.4f}{measuredxy[i, 0]:9.4f},{measuredxy[i, 1]:.4f}{deltaE[i]:9.2f}{flag}")
-            shown = ~outOfGamut & np.isfinite(deltaE)
-            if shown.any(): pglMessages.print(f"  delta E (colors inside the display gamut): median {np.median(deltaE[shown]):.2f}, max {np.max(deltaE[shown]):.2f} ({labels[int(np.flatnonzero(shown)[np.argmax(deltaE[shown])])]})")
+                flag = "  (outside display gamut)" if out[i] else ""
+                pglMessages.print(f"  {label:<12}{np.array2string(values[i], precision=3):<20}{targetXYZ[i, 1]:10.4g}{e['XYZ'][i, 1]:11.4g}{measuredXYZ[i, 1]:11.4g}{targetxy[i, 0]:9.4f},{targetxy[i, 1]:.4f}{measuredxy[i, 0]:9.4f},{measuredxy[i, 1]:.4f}{deltaE[i]:9.2f}{e['deltaE'][i]:15.2f}{flag}")
+            shown = ~out & np.isfinite(deltaE)
+            summary = f"  delta E inside the display gamut: median {np.median(deltaE[shown]):.2f}, max {np.max(deltaE[shown]):.2f} ({labels[int(np.flatnonzero(shown)[np.argmax(deltaE[shown])])]})" if shown.any() else "  no patches inside the display gamut were measured"
+            measured = np.isfinite(e["deltaE"])
+            if out.any() and measured.any(): summary += f"; from expected, all patches: median {np.median(e['deltaE'][measured]):.2f}, max {np.max(e['deltaE'][measured]):.2f}"
+            pglMessages.print(summary)
 
         # one marker shape and color per source (fixed order), gray ink for targets and text
-        seriesColors, markers = ["#257de0", "#f47230", "#00b894", "#f2a600"], ["o", "s", "^", "D"]
+        seriesColors, markers = ["#257de0", "#f47230", "#00b894", "#f2a600"], ["o", "s", "^", "v"]
         ink, faint, grid = "#444444", "#888888", "#e6e6e6"
+        # opacity of errors from out of gamut targets, which are not expected to match
+        outOfGamutAlpha = 0.25
+        # later series are drawn larger and below earlier ones, so measurements that coincide all show
+        markerSize = lambda iResult: 30 + 25 * iResult
+        markerOrder = lambda iResult: 3 + 0.1 * (len(results) - iResult)
         if fig is None: fig = plt.figure(figsize=(12, 10))
         layout = fig.add_gridspec(2, 2)
         axes = [fig.add_subplot(layout[0, 0]), fig.add_subplot(layout[0, 1]), fig.add_subplot(layout[1, :])]
@@ -6158,64 +6472,76 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             ax.set_axisbelow(True)
             for side in ("top", "right"): ax.spines[side].set_visible(False)
 
-        # chromaticity: expected (open circles) and measured, with a line from each expected color to its measurement
+        # sRGB chromaticity (the space the patches are defined in): target (open circles) and measured, with a
+        # line from each expected color to its measurement, and for out of gamut targets a dotted line to the
+        # expected (clipped) color
         ax = axes[0]
-        targetxy = cls.XYZ2xyY(targetXYZ)[:, :2]
+        chromaticity = cls.XYZ2srgbChromaticity
+        targetrg = chromaticity(np.array(first["targetXYZ"], dtype=float))
+        firstOut = ~np.asarray(expected[0]["inGamut"], dtype=bool)
         chromatic = ~np.all(np.isclose(values, values[:, :1]), axis=1)
-        for iResult, r in enumerate(results):
+        # display gamut from its primaries' CIE x, y
+        gamutrg = None if displayGamut is None else chromaticity(np.array([[x / y, 1, (1 - x - y) / y] for x, y in displayGamut]))
+        # framed on the sRGB triangle and the colors (a wide display gamut runs off the edges)
+        fit = [targetrg, np.array([[0, 0], [1, 0], [0, 1]])] + [chromaticity(np.array(r["measuredXYZ"], dtype=float)) for r in results] + [chromaticity(e["XYZ"]) for e in expected]
+        cls.plotSRGBChromaticityDiagram(ax, cls.fitLimits(fit, margin=0.08), displayGamut=gamutrg)
+        for iResult, (r, e) in enumerate(zip(results, expected)):
             color, marker = seriesColors[iResult % len(seriesColors)], markers[iResult % len(markers)]
-            measuredxy = cls.XYZ2xyY(np.array(r["measuredXYZ"], dtype=float))[:, :2]
-            for t, m in zip(targetxy, measuredxy): ax.plot([t[0], m[0]], [t[1], m[1]], color=color, linewidth=1, alpha=0.7)
-            ax.scatter(measuredxy[:, 0], measuredxy[:, 1], s=40, marker=marker, color=color, edgecolors="white", linewidths=1, zorder=3)
-        ax.scatter(targetxy[:, 0], targetxy[:, 1], s=80, facecolors="none", edgecolors=ink, linewidths=1.2, zorder=4)
-        for label, t, show in zip(labels, targetxy, chromatic):
+            measuredrg, expectedrg, out = chromaticity(np.array(r["measuredXYZ"], dtype=float)), chromaticity(e["XYZ"]), ~np.asarray(e["inGamut"], dtype=bool)
+            for t, x in zip(targetrg[out], expectedrg[out]): ax.plot([t[0], x[0]], [t[1], x[1]], ":", color=ink, linewidth=1, zorder=3)
+            for x, m in zip(expectedrg, measuredrg): ax.plot([x[0], m[0]], [x[1], m[1]], color=color, linewidth=1, alpha=0.7)
+            ax.scatter(measuredrg[:, 0], measuredrg[:, 1], s=markerSize(iResult), marker=marker, color=color, edgecolors="white", linewidths=1, zorder=markerOrder(iResult))
+            ax.scatter(expectedrg[out, 0], expectedrg[out, 1], s=55, marker="D", facecolors="none", edgecolors=ink, linewidths=1.2, zorder=4)
+        ax.scatter(targetrg[~firstOut, 0], targetrg[~firstOut, 1], s=80, facecolors="none", edgecolors=ink, linewidths=1.2, zorder=4)
+        ax.scatter(targetrg[firstOut, 0], targetrg[firstOut, 1], s=80, facecolors="none", edgecolors=ink, linewidths=1.2, alpha=0.4, zorder=4)
+        for label, t, show in zip(labels, targetrg, chromatic):
             # name each chromaticity once: the full level of red, green and blue, and the secondaries
             if show and (label.endswith(" 1") or not label[-1].isdigit()): ax.annotate(label.removesuffix(" 1"), t, xytext=(6, 6), textcoords="offset points", fontsize=8, color=ink)
-        ax.margins(0.12)
-        if displayGamut is not None:
-            gamut = np.vstack([displayGamut, displayGamut[:1]])
-            cls.plotReferenceLine(ax, gamut[:, 0], gamut[:, 1], color=faint, linewidth=1, linestyle="--")
-        cls.plotSRGBGamut(ax, color=faint)
-        ax.set_aspect("equal", adjustable="datalim")
-        ax.set_xlabel("CIE x")
-        ax.set_ylabel("CIE y")
-        ax.set_title("Chromaticity (dashed: display gamut, dotted: sRGB)", fontsize=10)
+        cls.setAxisTitle(ax, "sRGB chromaticity (colored: what the display can show; dotted: sRGB gamut)")
 
-        # luminance, measured against expected
+        # luminance, measured against expected (solid), and against the target (faint) for out of gamut targets
         ax = axes[1]
         units = first.get("units", "cd/m2")
-        for iResult, r in enumerate(results):
-            ax.scatter(np.array(r["targetXYZ"], dtype=float)[:, 1], np.array(r["measuredXYZ"], dtype=float)[:, 1], s=40, marker=markers[iResult % len(markers)], color=seriesColors[iResult % len(seriesColors)], edgecolors="white", linewidths=1, zorder=3)
-        expectedY = np.concatenate([np.array(r["targetXYZ"], dtype=float)[:, 1] for r in results])
-        positive = expectedY[expectedY > 0]
+        for iResult, (r, e) in enumerate(zip(results, expected)):
+            color, marker = seriesColors[iResult % len(seriesColors)], markers[iResult % len(markers)]
+            targetY, expectedY, measuredY, out = np.array(r["targetXYZ"], dtype=float)[:, 1], e["XYZ"][:, 1], np.array(r["measuredXYZ"], dtype=float)[:, 1], ~np.asarray(e["inGamut"], dtype=bool)
+            for i in np.flatnonzero(out): ax.plot([targetY[i], expectedY[i]], [measuredY[i]] * 2, color=color, linewidth=1, alpha=outOfGamutAlpha)
+            ax.scatter(targetY[out], measuredY[out], s=markerSize(iResult), marker=marker, color=color, alpha=outOfGamutAlpha, edgecolors="white", linewidths=1, zorder=markerOrder(iResult))
+            ax.scatter(expectedY, measuredY, s=markerSize(iResult), marker=marker, color=color, edgecolors="white", linewidths=1, zorder=markerOrder(iResult))
+        allY = np.concatenate([np.array(r["targetXYZ"], dtype=float)[:, 1] for r in results] + [e["XYZ"][:, 1] for e in expected] + [np.array(r["measuredXYZ"], dtype=float)[:, 1] for r in results])
+        positive = allY[np.isfinite(allY) & (allY > 0)]
         if positive.size:
-            limits = [positive.min() / 1.5, positive.max() * 1.5]
+            limits = (positive.min() / 1.5, positive.max() * 1.5)
             ax.plot(limits, limits, color=faint, linewidth=1, linestyle="--")
-            ax.set_xscale("log")
-            ax.set_yscale("log")
+            cls.setLogAxes(ax, limits)
         ax.set_xlabel(f"Expected luminance ({units})")
         ax.set_ylabel(f"Measured luminance ({units})")
-        ax.set_title("Luminance (dashed: measured = expected)", fontsize=10)
+        cls.setAxisTitle(ax, "Luminance (dashed: measured = expected" + ("; faint: against the out of gamut target)" if outOfGamut.any() else ")"))
 
-        # delta E of each patch, grouped by source; patches outside the display gamut are marked
+        # delta E of each patch, grouped by source: solid from the expected color, faint from the out of gamut target
         ax = axes[2]
         x = np.arange(len(labels))
         width = 0.8 / len(results)
-        for iResult, r in enumerate(results):
+        for iResult, (r, e) in enumerate(zip(results, expected)):
+            color, out = seriesColors[iResult % len(seriesColors)], ~np.asarray(e["inGamut"], dtype=bool)
             offset = (iResult - (len(results) - 1) / 2) * width
-            ax.bar(x + offset, np.array(r["deltaE"], dtype=float), width=width * 0.9, color=seriesColors[iResult % len(seriesColors)])
+            ax.bar(x[out] + offset, np.array(r["deltaE"], dtype=float)[out], width=width * 0.9, color=color, alpha=outOfGamutAlpha)
+            ax.bar(x + offset, e["deltaE"], width=width * 0.9, color=color)
         ax.axhline(2.3, color=faint, linewidth=1, linestyle="--")
         ax.annotate("about 1 just noticeable difference", (len(labels) - 0.5, 2.3), xytext=(0, 4), textcoords="offset points", ha="right", fontsize=8, color=ink)
         ax.set_xticks(x)
         ax.set_xticklabels([label + (" *" if out else "") for label, out in zip(labels, outOfGamut)], rotation=45, ha="right", fontsize=8)
         ax.set_ylabel("Delta E*ab")
-        ax.set_title("Color difference from expected" + (" (* outside the display gamut, can't be shown exactly)" if outOfGamut.any() else ""), fontsize=10)
+        cls.setAxisTitle(ax, "Color difference" + (" (solid: from expected; faint: from target; * outside the display gamut, can't be shown exactly)" if outOfGamut.any() else ""))
 
         # one legend for the figure
         from matplotlib.lines import Line2D
-        handles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="expected")]
+        handles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=9, label="target")]
+        if outOfGamut.any(): handles.append(Line2D([], [], marker="D", linestyle="none", markerfacecolor="none", markeredgecolor=ink, markersize=7, label="expected (out of gamut target, clipped)"))
         handles += [Line2D([], [], marker=markers[i % len(markers)], linestyle="none", color=seriesColors[i % len(seriesColors)], markersize=7, label=r["source"]) for i, r in enumerate(results)]
-        fig.suptitle(f"{title} (colorManagement {first.get('colorManagement')})", y=0.995)
+        profile = first.get("displayProfile") or {}
+        profileText = "" if not profile else (", profile from pgl calibrations" if profile.get("source") == "pgl" else f", macOS profile \"{profile.get('description')}\"")
+        fig.suptitle(f"{title} (colorManagement {first.get('colorManagement')}{profileText})", y=0.995)
         fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.97), ncol=len(handles), frameon=False)
         fig.tight_layout(rect=(0, 0, 1, 0.93))
         plt.show()
@@ -6243,7 +6569,153 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
 
     # ================================================================
     @staticmethod
-    def plotChromaticityDiagram(ax, colored=True, whitePoint=True, srgbGamut=True):
+    def approximateColor(XYZ, whiteY=None):
+        '''
+        Approximate sRGB colors (encoded, 0-1) for showing XYZ colors on a plot. Colors
+        outside sRGB are clipped, so they are only approximate.
+
+        Args:
+            XYZ (array): XYZ as (..., 3)
+            whiteY (float, optional): Y shown as sRGB white, which keeps the colors' relative
+                lightness; None (default) scales each color to its brightest channel
+        Returns:
+            np.ndarray: sRGB values with the same shape
+        '''
+        toSRGB = np.array([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]])
+        rgb = np.clip(np.asarray(XYZ, dtype=float) @ toSRGB.T, 0, None)
+        if whiteY is None: rgb = rgb / np.maximum(rgb.max(axis=-1, keepdims=True), 1e-9)
+        else: rgb = np.clip(rgb / whiteY, 0, 1)
+        return np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(rgb, 1 / 2.4) - 0.055)
+
+    # ================================================================
+    @staticmethod
+    def fitLimits(points, margin=0.03, equal=True):
+        '''
+        Axis limits (xmin, xmax, ymin, ymax) that fit the given x,y points with a margin
+
+        Args:
+            points (list of arrays): x,y points (n x 2) to fit; non-finite points are ignored
+            margin (float): fraction of the range added on each side
+            equal (bool): if True (default), pad both axes by the larger range (for axes
+                drawn to the same scale); otherwise pad each axis by its own range
+        '''
+        points = np.vstack([np.asarray(p, dtype=float).reshape(-1, 2) for p in points])
+        points = points[np.all(np.isfinite(points), axis=1)]
+        low, high = points.min(axis=0), points.max(axis=0)
+        pad = margin * (np.full(2, max(high - low)) if equal else (high - low))
+        return (low[0] - pad[0], high[0] + pad[0], low[1] - pad[1], high[1] + pad[1])
+
+    # ================================================================
+    @staticmethod
+    def setAxisTitle(ax, title, fontsize=10):
+        '''
+        Set an axis title. If it is too long for the axis, a parenthesized explanation goes
+        below it, one line for each part separated by "; "; other long titles are wrapped
+        between words.
+
+        Args:
+            ax (matplotlib axis): axis to title
+            title (str): the title, such as "Luminance (dashed: measured = expected; faint: target)"
+            fontsize (float): font size in points
+        '''
+        import textwrap
+        # characters that fit across the axis, at about 0.55 em per character
+        nChars = max(20, int(ax.get_position().width * ax.figure.get_figwidth() * 72 / (0.55 * fontsize)))
+        if len(title) > nChars:
+            if " (" in title and title.endswith(")"):
+                main, explanation = title[:-1].split(" (", 1)
+                title = "\n".join([main] + explanation.split("; "))
+            else:
+                title = "\n".join(textwrap.wrap(title, nChars))
+        ax.set_title(title, fontsize=fontsize)
+
+    # ================================================================
+    @staticmethod
+    def setLogAxes(ax, limits):
+        '''
+        Make both axes logarithmic over the same limits, with tick labels written as plain
+        numbers (0.1, 1, 10, not powers of ten). Ranges under about two decades also get
+        ticks at 2 and 5 times each power of ten, and ranges under a decade at each multiple.
+
+        Args:
+            ax (matplotlib axis): axis to set
+            limits (tuple): (low, high), both positive
+        '''
+        from matplotlib.ticker import LogLocator, FuncFormatter, NullFormatter
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlim(limits)
+        ax.set_ylim(limits)
+        decades = np.log10(limits[1] / limits[0])
+        subs = (1.0,) if decades > 2.5 else (1.0, 2.0, 5.0) if decades > 1 else tuple(np.arange(1.0, 10.0))
+        for axis in (ax.xaxis, ax.yaxis):
+            axis.set_major_locator(LogLocator(base=10, subs=subs))
+            axis.set_major_formatter(FuncFormatter(lambda value, position: np.format_float_positional(value, precision=6, trim="-")))
+            axis.set_minor_formatter(NullFormatter())
+
+    # ================================================================
+    @staticmethod
+    def XYZ2srgbChromaticity(XYZ):
+        '''
+        sRGB chromaticity r, g of XYZ colors: linear sRGB R, G, B divided by R + G + B, as CIE
+        x, y divides X, Y, Z by their sum. The sRGB gamut is the triangle (0, 0) blue, (1, 0)
+        red and (0, 1) green, with D65 white at (1/3, 1/3); colors outside sRGB have
+        negative r, g or b = 1 - r - g.
+
+        Args:
+            XYZ (array): XYZ as (3,) or (n, 3)
+        Returns:
+            np.ndarray: r, g as (2,) or (n, 2)
+        '''
+        rgb = np.asarray(XYZ, dtype=float) @ np.linalg.inv(pglColorSpace("sRGB").toXYZ).T
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return rgb[..., :2] / rgb.sum(axis=-1, keepdims=True)
+
+    # ================================================================
+    @staticmethod
+    def plotSRGBChromaticityDiagram(ax, limits, displayGamut=None, colored=True):
+        '''
+        Draw the sRGB chromaticity diagram (see XYZ2srgbChromaticity) into ax, for plotting
+        chromaticities on top: what the display can show (its gamut) filled with approximate
+        colors, the sRGB gamut (dotted triangle) and D65 white. Without a display gamut, all
+        visible colors (inside the spectral locus) are filled.
+
+        Args:
+            ax (matplotlib axis): axis to draw into
+            limits (tuple): (rmin, rmax, gmin, gmax) to show (see fitLimits)
+            displayGamut (array, optional): sRGB r, g of the display primaries (3 x 2)
+            colored (bool): fill the diagram with (approximate, sRGB) colors
+        '''
+        from matplotlib.path import Path as MplPath
+        from matplotlib.patches import PathPatch
+        cls = pglDisplaySpectralCalibrationData
+        if displayGamut is not None:
+            outline = np.vstack([displayGamut, displayGamut[:1]])
+        else:
+            locusxy = cls._spectralLocus()
+            locus = cls.XYZ2srgbChromaticity(np.column_stack([locusxy[:, 0] / locusxy[:, 1], np.ones(len(locusxy)), (1 - locusxy.sum(axis=1)) / locusxy[:, 1]]))
+            outline = np.vstack([locus, locus[:1]])
+        if colored:
+            # color each r, g (with b = 1 - r - g), scaled to the brightest channel
+            r, g = np.meshgrid(np.linspace(limits[0], limits[1], 300), np.linspace(limits[2], limits[3], 300))
+            rgb = np.stack([r, g, 1 - r - g], axis=-1)
+            image = ax.imshow(cls.approximateColor(rgb @ pglColorSpace("sRGB").toXYZ.T), origin="lower", extent=limits, alpha=0.55, interpolation="bilinear", zorder=0)
+            patch = PathPatch(MplPath(outline), facecolor="none", edgecolor="none")
+            ax.add_patch(patch)
+            image.set_clip_path(patch)
+        ax.plot(outline[:, 0], outline[:, 1], "-", color=[0.4, 0.4, 0.4], linewidth=1, zorder=1)
+        triangle = np.array([[0, 0], [1, 0], [0, 1], [0, 0]])
+        cls.plotReferenceLine(ax, triangle[:, 0], triangle[:, 1], ":", color="#444444", linewidth=1.3, zorder=2)
+        ax.plot(1 / 3, 1 / 3, "+", color="k", markersize=10, markeredgewidth=1.5, zorder=5)
+        ax.set_xlabel("sRGB r = R / (R + G + B), linear")
+        ax.set_ylabel("sRGB g = G / (R + G + B), linear")
+        ax.set_xlim(limits[0], limits[1])
+        ax.set_ylim(limits[2], limits[3])
+        ax.set_aspect("equal", adjustable="box")
+
+    # ================================================================
+    @staticmethod
+    def plotChromaticityDiagram(ax, colored=True, whitePoint=True, srgbGamut=True, limits=None):
         '''
         Draw the CIE 1931 xy chromaticity diagram (the spectral locus, filled with
         approximate colors) into ax, for plotting measured chromaticities on top.
@@ -6253,20 +6725,18 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             colored (bool): fill the diagram with (approximate, sRGB) colors
             whitePoint (bool): mark the D65 white point
             srgbGamut (bool): outline the sRGB gamut with a dotted line, for comparison with the display
+            limits (tuple, optional): (xmin, xmax, ymin, ymax) to zoom to (see fitLimits);
+                defaults to the whole diagram
         '''
         from matplotlib.path import Path as MplPath
         from matplotlib.patches import PathPatch
         locus = pglDisplaySpectralCalibrationData._spectralLocus()
         outline = np.vstack([locus, locus[:1]])
         if colored:
-            # color each x,y at Y=1 by converting XYZ to sRGB and scaling to the brightest channel
+            # color each x,y at Y=1, scaled to the brightest channel
             x, y = np.meshgrid(np.linspace(0, 0.8, 320), np.linspace(0, 0.9, 360))
             y = np.maximum(y, 1e-3)
-            xyz = np.stack([x / y, np.ones_like(x), (1 - x - y) / y], axis=-1)
-            toSRGB = np.array([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]])
-            rgb = np.clip(xyz @ toSRGB.T, 0, None)
-            rgb = rgb / np.maximum(rgb.max(axis=-1, keepdims=True), 1e-9)
-            rgb = np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(rgb, 1 / 2.4) - 0.055)
+            rgb = pglDisplaySpectralCalibrationData.approximateColor(np.stack([x / y, np.ones_like(x), (1 - x - y) / y], axis=-1))
             image = ax.imshow(rgb, origin="lower", extent=(0, 0.8, 0, 0.9), alpha=0.55, interpolation="bilinear", zorder=0)
             patch = PathPatch(MplPath(outline), facecolor="none", edgecolor="none")
             ax.add_patch(patch)
@@ -6279,9 +6749,10 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         if whitePoint: ax.plot(0.3127, 0.3290, "+", color="k", markersize=10, markeredgewidth=1.5, zorder=5, label="D65")
         ax.set_xlabel("CIE 1931 x")
         ax.set_ylabel("CIE 1931 y")
-        ax.set_xlim(0, 0.8)
-        ax.set_ylim(0, 0.9)
-        ax.set_aspect("equal")
+        if limits is None: limits = (0, 0.8, 0, 0.9)
+        ax.set_xlim(limits[0], limits[1])
+        ax.set_ylim(limits[2], limits[3])
+        ax.set_aspect("equal", adjustable="box")
         ax.grid(True, alpha=0.3)
 
     # ================================================================
@@ -6635,6 +7106,55 @@ class pglColorSpace:
             gamma = 1 / float(info["gamma"])
             return cls(name="sRGB", curve=cls.gammaCurve(gamma), description=f"sRGB primaries, gamma {gamma:.3g} (PNG gAMA)")
         return cls("sRGB", description="sRGB (untagged image)")
+
+    # ================================================================
+    @classmethod
+    def makeICCProfile(cls, toXYZ, curves, description="pgl display profile"):
+        '''
+        An ICC (version 4.3) matrix/TRC display profile, as macOS ColorSync uses to convert
+        colors to a display: the XYZ of its red, green and blue primaries and a tone curve
+        for each (the light, 0-1, each channel gives for evenly spaced drawn values).
+
+        Args:
+            toXYZ (array): 3x3 matrix from linear rgb to XYZ (columns are the primaries),
+                relative to the display's own white; it is scaled so white has Y = 1
+            curves (list of 3 arrays): tone curve of each channel, light (0-1) for drawn
+                values evenly spaced from 0 to 1
+            description (str): profile name, as macOS shows it
+        Returns:
+            bytes: the profile
+        '''
+        import struct
+        from datetime import datetime as _datetime
+        toXYZ = np.asarray(toXYZ, dtype=float)
+        toXYZ = toXYZ / toXYZ.sum(axis=1)[1]
+        d50 = np.array([0.9642, 1.0, 0.8249])
+        # colorants adapted from the display white to D50 (the profile connection space), and that adaptation (chad)
+        chad = cls.adaptation(toXYZ.sum(axis=1), d50)
+        colorants = chad @ toXYZ
+
+        fixed = lambda values: b"".join(struct.pack(">i", int(round(v * 65536))) for v in values)
+        def text(string):
+            encoded = string.encode("utf-16-be")
+            return b"mluc" + bytes(4) + struct.pack(">II", 1, 12) + b"enUS" + struct.pack(">II", len(encoded), 28) + encoded
+        def curve(values):
+            values = np.clip(np.asarray(values, dtype=float), 0, 1)
+            return b"curv" + bytes(4) + struct.pack(">I", len(values)) + struct.pack(f">{len(values)}H", *np.round(values * 65535).astype(int))
+        tags = [(b"desc", text(description)), (b"cprt", text("No copyright, use freely")), (b"wtpt", b"XYZ " + bytes(4) + fixed(d50)), (b"chad", b"sf32" + bytes(4) + fixed(chad.ravel())),
+                (b"rXYZ", b"XYZ " + bytes(4) + fixed(colorants[:, 0])), (b"gXYZ", b"XYZ " + bytes(4) + fixed(colorants[:, 1])), (b"bXYZ", b"XYZ " + bytes(4) + fixed(colorants[:, 2])),
+                (b"rTRC", curve(curves[0])), (b"gTRC", curve(curves[1])), (b"bTRC", curve(curves[2]))]
+
+        # tag data after the header and tag table, each starting on a 4 byte boundary
+        offset = 128 + 4 + 12 * len(tags)
+        table, data = struct.pack(">I", len(tags)), b""
+        for signature, content in tags:
+            table += signature + struct.pack(">II", offset + len(data), len(content))
+            data += content + bytes(-len(content) % 4)
+        size = offset + len(data)
+        now = _datetime.now()
+        header = (struct.pack(">I", size) + bytes(4) + struct.pack(">I", 0x04300000) + b"mntrRGB XYZ " + struct.pack(">6H", now.year, now.month, now.day, now.hour, now.minute, now.second)
+                  + b"acspAPPL" + bytes(4) + bytes(8) + bytes(8) + struct.pack(">I", 0) + fixed(d50) + b"pgl " + bytes(16) + bytes(28))
+        return header + table + data
 
     # ================================================================
     @staticmethod
@@ -7072,9 +7592,17 @@ class pglDisplayCalibrations:
         '''
         if not self._requireSpectrum(): return None
         LMS0 = self._getBackgroundLMS(background, backgroundXYZ)
-        if LMS0 is None: return None
+        return None if LMS0 is None else self.XYZ2dklFromBackground(XYZ, LMS0)
+
+    # ================================================================
+    @classmethod
+    def XYZ2dklFromBackground(cls, XYZ, LMS0):
+        '''
+        Convert CIE XYZ to DKL coordinates (see XYZ2dkl) relative to a background given by
+        its L, M, S cone excitation (_XYZ2LMS @ the background's XYZ)
+        '''
         L0, M0, S0 = LMS0
-        delta = np.asarray(XYZ, dtype=float) @ self._XYZ2LMS.T - LMS0
+        delta = np.asarray(XYZ, dtype=float) @ cls._XYZ2LMS.T - LMS0
         # luminance axis: scales all cones together, so it carries the whole change in L + M
         luminance = (delta[..., 0] + delta[..., 1]) / (L0 + M0)
         residual = delta - luminance[..., None] * LMS0
@@ -7094,13 +7622,21 @@ class pglDisplayCalibrations:
         '''
         if not self._requireSpectrum(): return None
         LMS0 = self._getBackgroundLMS(background)
-        if LMS0 is None: return None
+        return None if LMS0 is None else self.dkl2XYZFromBackground(dkl, LMS0)
+
+    # ================================================================
+    @classmethod
+    def dkl2XYZFromBackground(cls, dkl, LMS0):
+        '''
+        Convert DKL coordinates (see XYZ2dkl) to CIE XYZ, relative to a background given by
+        its L, M, S cone excitation (_XYZ2LMS @ the background's XYZ)
+        '''
         L0, M0, S0 = LMS0
         dkl = np.asarray(dkl, dtype=float)
         LMS = LMS0 * (1 + dkl[..., 0:1])
         lm = dkl[..., 1] / np.sqrt(1 / L0**2 + 1 / M0**2)
         LMS = LMS + np.stack([lm, -lm, dkl[..., 2] * S0], axis=-1)
-        return LMS @ np.linalg.inv(self._XYZ2LMS).T
+        return LMS @ np.linalg.inv(cls._XYZ2LMS).T
 
     # ================================================================
     def rgb2dkl(self, rgb, background=None):
@@ -7137,6 +7673,33 @@ class pglDisplayCalibrations:
     ##########################################################################
     # Conversion of images and movies on the GPU
     ##########################################################################
+    # ================================================================
+    def makeColorProfile(self, description=None, curveLength=1024):
+        '''
+        An ICC display profile (bytes) describing the display as it is driven with these
+        calibrations, for macOS ColorSync to convert colors to it (colorManagement
+        "macOS"): the primaries from the spectral calibration and, as tone curves, the
+        light each channel gives for each drawn value through the gamma table in use.
+        A profile can only describe primaries whose color does not change with level and
+        channels that add, so it is less accurate than pgl's own conversion for displays
+        that do not.
+
+        Args:
+            description (str, optional): profile name; defaults to one naming the display
+            curveLength (int): entries in each tone curve
+        Returns:
+            bytes or None: the profile, or None (with a warning) without the calibrations it needs
+        '''
+        if not self._requireSpectrum(): return None
+        if self.luminance is None and not self._usesChannelCurves():
+            pglMessages.warning(f"A color profile for display {self.displayName} needs a luminance calibration (or channel ramps in the spectral calibration) for its tone curves. Run pglDisplayCalibration.calibrateLuminance and select it in pgl.displaySettings().")
+            return None
+        black, primaries = self.spectrum.rgb2XYZ(np.zeros(3)), self.spectrum.rgb2XYZ(np.eye(3))
+        linear = self.rgb2linear(np.repeat(np.linspace(0, 1, curveLength)[:, None], 3, axis=1))
+        if black is None or primaries is None or linear is None: return None
+        if description is None: description = f"pgl {self.displayName or 'display'}" + (f", calibrateForGamma {self.gamma:g}" if self.gamma is not None else "")
+        return pglColorSpace.makeICCProfile((primaries - black).T, [linear[:, channel] for channel in range(3)], description=description)
+
     # ================================================================
     def getSourceConversion(self, whiteLuminance=None, displayProfile=None, lutLength=1024, tableSize=65):
         '''
@@ -7220,16 +7783,7 @@ class pglDisplayCalibrations:
         # primaries call for at each grid point, solved with each primary's color at its level
         table, tableRange = None, np.array([[0.0, 0, 0], [1, 1, 1]])
         if self.spectrum is not None and self.spectrum.colorModel == "levels" and self._usesChannelCurves() and tableSize > 1:
-            # range of full level linear rgb that covers the colors the display can show:
-            # the image of the surface of the cube of levels (the primaries' colors differ
-            # with level, so it reaches a little outside 0..1)
-            edge = np.linspace(0, 1, 33)
-            a, b = [x.ravel() for x in np.meshgrid(edge, edge)]
-            surface = np.vstack([np.insert(np.column_stack([a, b]), face, value, axis=1) for face in range(3) for value in (0, 1)])
-            shown = self.spectrum.rgb2XYZ(surface)
-            if shown is not None:
-                nominal = np.linalg.solve(displayToXYZ, (shown - black).T).T
-                tableRange = np.array([np.minimum(nominal.min(axis=0), 0), np.maximum(nominal.max(axis=0), 1)])
+            tableRange = self.spectrum.getColorTableRange(displayToXYZ, black)
             # grid evenly spaced in the signed cube root of each channel
             root = np.cbrt(tableRange)
             grid = [np.linspace(root[0, c], root[1, c], int(tableSize)) ** 3 for c in range(3)]

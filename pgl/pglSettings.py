@@ -2954,6 +2954,74 @@ class pglDisplaySettings(pglTraitSettings):
         return copies[-1].read_bytes() if copies else None
 
     # ================================================================
+    def _getColorSyncDevice(self):
+        '''
+        (ColorSync module, device UUID, profile ID) for assigning color profiles to this display,
+        or None (with a warning) if it is not connected or ColorSync is not available
+        '''
+        try:
+            import ColorSync
+        except ImportError:
+            pglMessages.warning("Changing display color profiles needs pyobjc's ColorSync module. To fix: python -m pip install pyobjc-framework-ColorSync")
+            return None
+        displayID = self.getDisplayID()
+        if displayID is None or self.uuid == "windowed":
+            pglMessages.warning(f"Display {self.name} is not connected, so its color profile can't be changed.")
+            return None
+        uuid = ColorSync.CGDisplayCreateUUIDFromDisplayID(displayID)
+        info = ColorSync.ColorSyncDeviceCopyDeviceInfo(ColorSync.kColorSyncDisplayDeviceClass, uuid) or {}
+        factory = info.get(ColorSync.kColorSyncFactoryProfiles) or {}
+        profileID = info.get(ColorSync.kColorSyncDeviceDefaultProfileID) or factory.get(ColorSync.kColorSyncDeviceDefaultProfileID) or "1"
+        return ColorSync, uuid, profileID
+
+    # ================================================================
+    def getCustomColorProfile(self):
+        '''
+        Path of the color profile assigned to this display in place of the one macOS made for
+        it (as in System Settings > Displays > Color profile), or None if there is none (or the
+        display is not connected)
+        '''
+        device = self._getColorSyncDevice()
+        if device is None: return None
+        ColorSync, uuid, profileID = device
+        info = ColorSync.ColorSyncDeviceCopyDeviceInfo(ColorSync.kColorSyncDisplayDeviceClass, uuid) or {}
+        url = (info.get(ColorSync.kColorSyncCustomProfiles) or {}).get(profileID)
+        if url is None: return None
+        path = url.path() if hasattr(url, "path") else str(url)
+        return str(path) if path else None
+
+    # ================================================================
+    def setColorProfile(self, profileFile=None):
+        '''
+        Assign a color profile to this display, which macOS (ColorSync) then converts colors
+        to, as choosing it in System Settings > Displays would. None removes an assigned
+        profile, so the display goes back to the one macOS made for it. This changes the
+        display for all apps until it is changed back, and macOS reloads the display's gamma
+        table, so set it before opening a screen.
+
+        Args:
+            profileFile (str or Path, optional): ICC profile file to assign; None to remove the assigned one
+        Returns:
+            bool: True if it was set
+        '''
+        device = self._getColorSyncDevice()
+        if device is None: return False
+        ColorSync, uuid, profileID = device
+        import CoreFoundation
+        from Foundation import NSURL, NSNull
+        if profileFile is not None:
+            profileFile = Path(profileFile).expanduser().resolve()
+            if not profileFile.is_file():
+                pglMessages.warning(f"Color profile {profileFile} does not exist, so it was not assigned to display {self.name}.")
+                return False
+        value = NSURL.fileURLWithPath_(str(profileFile)) if profileFile is not None else NSNull.null()
+        ok = ColorSync.ColorSyncDeviceSetCustomProfiles(ColorSync.kColorSyncDisplayDeviceClass, uuid, {profileID: value, ColorSync.kColorSyncProfileUserScope: CoreFoundation.kCFPreferencesCurrentUser})
+        if not ok:
+            pglMessages.warning(f"macOS did not accept the color profile {profileFile} for display {self.name}. Check that it is a valid display profile.")
+            return False
+        return True
+
+    # ================================================================
     def getColorSpace(self):
         '''
         The color profile macOS has for this display (see getColorProfile) as a pglColorSpace
