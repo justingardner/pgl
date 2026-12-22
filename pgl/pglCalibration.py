@@ -46,9 +46,22 @@ class pglLuminanceCalibrationDevice():
         connectInstructions: lines telling the user how to connect the device, shown in a
             confirm dialog before the serial port opens (empty: no dialog, e.g. the PR650,
             which shows its own dialog in _initDevice)
+        supportsChromaticity: True if _measure returns CIE 1931 x,y with the luminance.
+            That is all the color calibration needs (calibrateSpectrum, validateColor,
+            validateImageColor): the RGB to XYZ conversion is made from the measured
+            luminance and x,y of the primaries and the channel ramps.
+        supportsSpectrum: True if the device also measures spectral radiance
+            (_measureSpectrum). Spectra are saved and plotted with the color calibration,
+            but are not used for color conversion.
         _initDevice(): put the device into remote mode, returns True on success
         _measure(): returns (luminance, x, y) or None if the measurement failed
+            (x and y None if the device does not measure chromaticity)
         _measureSpectrum(): returns (wavelength, radiance) arrays (only if supportsSpectrum)
+
+    For example, the Minolta CS-100A measures luminance and x,y (supportsChromaticity),
+    and the PR650 also measures spectra (supportsChromaticity and supportsSpectrum). Add a
+    device by subclassing, setting these attributes, implementing the functions and adding
+    the class to implementedDevices().
 
     Create the default device (see pgl.calibrationDeviceSettings()) or a named one with:
 
@@ -60,6 +73,8 @@ class pglLuminanceCalibrationDevice():
     description = "Unknown device"
     serialParameters = None
     connectInstructions = []
+    # what the device measures besides luminance (see above)
+    supportsChromaticity = False
     supportsSpectrum = False
     hasMeasurementOptions = False
     # whether the device needs its first command a set time after power on (settings.remoteModeDelay)
@@ -335,7 +350,7 @@ class pglLuminanceCalibrationDevice():
             or None if the device cannot measure spectra or the measurement failed.
         '''
         if not self.supportsSpectrum:
-            pglMessages.warning(f"{self.description} cannot measure spectra. Use a spectroradiometer such as the PR650.")
+            pglMessages.warning(f"{self.description} cannot measure spectra. Use a spectroradiometer, i.e. a device with supportsSpectrum, such as the PR650.")
             return None
         if not self._checkConnected(): return None
         result = self._measureUncovered(self._measureSpectrum)
@@ -413,6 +428,7 @@ class pglLuminanceCalibrationDeviceDebug(pglLuminanceCalibrationDevice):
     Calibration device that returns random measurements, for testing without hardware
     '''
     description = "Debug device"
+    supportsChromaticity = True
     supportsSpectrum = True
 
     # ================================================================
@@ -443,6 +459,8 @@ class pglLuminanceCalibrationDeviceMinolta(pglLuminanceCalibrationDevice):
     settingsName = "Minolta CS-100A"
     description = "Minolta CS-100A"
     serialParameters = {"dataLen": 7, "parity": "e", "stopBits": 2, "baudrate": 4800, "timeout": 5.0}
+    # measures luminance and x,y, but not spectra
+    supportsChromaticity = True
     connectInstructions = [
         "Connect the Minolta CS-100A to the serial port.",
         "Hold down the F key and turn it on.",
@@ -505,6 +523,7 @@ class pglLuminanceCalibrationDevicePR650(pglLuminanceCalibrationDevice):
     settingsName = "PR650"
     description = "PhotoResearch PR650"
     serialParameters = {"baudrate": 9600, "dataLen": 8, "parity": "n", "stopBits": 1, "timeout": 1.0}
+    supportsChromaticity = True
     supportsSpectrum = True
     hasMeasurementOptions = True
     hasRemoteModeDelay = True
@@ -1063,6 +1082,23 @@ class pglDisplayCalibration():
             self.addLuminanceCalibrationDevice(device)
         return self.luminanceCalibrationDevice
 
+    # ================================================================
+    def _getColorCalibrationDevice(self, purpose="Color calibration"):
+        '''
+        Return the calibration device (see _getLuminanceCalibrationDevice) if it measures CIE
+        x,y, which the color calibration and validations need; otherwise warn and return None.
+        Spectra are not needed (any device with supportsChromaticity, e.g. the Minolta
+        CS-100A or the PR650).
+        '''
+        device = self._getLuminanceCalibrationDevice()
+        if device is None:
+            pglMessages.warning("No calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
+            return None
+        if not device.supportsChromaticity:
+            pglMessages.warning(f"{purpose} needs a device that measures CIE x,y as well as luminance, which the {device.description} does not. Use one such as the Minolta CS-100A or the PR650, e.g. pglDisplayCalibration(pgl, 'PR650').")
+            return None
+        return device
+
     @property
     def calibrationMode(self):
         '''
@@ -1620,14 +1656,16 @@ class pglDisplayCalibration():
             nRepeatsValidation (int): Number of times to repeat each measurement in the validation. If None, will use 1
             runGammaValidation (bool): If True, run gamma validation after calibration. This can validate
                 for making a gamma of 2.2 for videos
-            runSpectrum (bool): If True, also measure the spectrum of the primaries and other test colors
-                (see calibrateSpectrum). None (default) does so when the device can measure spectra.
+            runSpectrum (bool): If True, also make the color calibration: measure the luminance and x,y
+                of the primaries, other test colors and channel ramps, and their spectra if the device
+                measures spectra (see calibrateSpectrum). None (default) does so when the device measures
+                x,y (supportsChromaticity, e.g. the Minolta CS-100A or the PR650).
             extrapolateLowLuminance (bool): If the device cannot measure the lowest display values,
                 extrapolate the luminance curve down to black (default). If False, the inverse table
                 starts at the lowest measured value. Saved with the calibration; can be changed later.
-            runColorValidation (bool): If True (default) and the spectrum was measured, validate
+            runColorValidation (bool): If True (default) and the color calibration was made, validate
                 color conversion with the new luminance and spectral calibrations (see validateColor).
-            runImageValidation (bool): If True (default) and the spectrum was measured, validate the
+            runImageValidation (bool): If True (default) and the color calibration was made, validate the
                 color of sRGB images and Rec.709 movies shown with the new calibrations (see validateImageColor).
             lowestMeasurableValue (float): Gray level (0-1) of the lowest level the device can measure,
                 to skip the search for it (e.g. from the "Measurable range" printed by an earlier
@@ -1656,7 +1694,11 @@ class pglDisplayCalibration():
             nStepsValidation = min(32, nSteps)
         if nRepeatsValidation is None:
             nRepeatsValidation = min(1, nRepeats)
-        if runSpectrum is None: runSpectrum = self.luminanceCalibrationDevice.supportsSpectrum
+        device = self.luminanceCalibrationDevice
+        if runSpectrum is None: runSpectrum = device.supportsChromaticity
+        elif runSpectrum and not device.supportsChromaticity:
+            pglMessages.warning(f"Skipping the color calibration and validations: the {device.description} does not measure CIE x,y.", level=1)
+            runSpectrum = False
         runColorValidation = runColorValidation and runSpectrum
         runImageValidation = runImageValidation and runSpectrum
         colorBitDepth = e.settings.colorBitDepth
@@ -1664,19 +1706,20 @@ class pglDisplayCalibration():
         bitDepths = ("8 bit", "10 bit" if colorBitDepth == "8 bit" else colorBitDepth)
 
         # print the plan: each step's keyword is also the title of its progress bar
-        device = self.luminanceCalibrationDevice
+        colorStep = self._colorMeasurementStepName(device)
+        spectraText = "the spectrum, luminance and x,y" if device.supportsSpectrum else "the luminance and x,y"
         startText = "after finding the lowest measurable gray level" if lowestMeasurableValue is None else f"from gray {lowestMeasurableValue:g} (lowestMeasurableValue) to 1"
         plan = [("Calibrating luminance", f"measure {nSteps} gray levels x {nRepeats} repeat{'s' if nRepeats != 1 else ''} with a linear gamma table, {startText}")]
         if runValidation: plan.append(("Validating gamma 1.0", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 1.0, which should be linear, starting at the lowest level the calibration could measure"))
         if runGammaValidation: plan.append(("Validating gamma 2.2", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 2.2, starting at the lowest level the calibration could measure"))
-        if runSpectrum: plan.append(("Measuring spectrum", f"measure the spectra of {len(self.defaultSpectrumTestColors)} colors (primaries, black, white and secondaries), then the red, green and blue channels alone at 32 levels x 2 repeats"))
+        if runSpectrum: plan.append((colorStep, f"measure {spectraText} of {len(self.defaultSpectrumTestColors)} colors (primaries, black, white and secondaries), then the luminance and x,y of the red, green and blue channels alone at {self.defaultChannelSteps} levels x {self.defaultChannelRepeats} repeats"))
         if runColorValidation: plan.append(("Validating color", f"measure DKL test colors x {nRepeats} repeat{'s' if nRepeats != 1 else ''} converted with the new luminance and spectral calibrations, at gamma 1.0 and 2.2"))
         if runImageValidation: plan.append(("Validating image and movie color", f"measure {len(self.getImageValidationPatches()[1])} sRGB patches x {nRepeats} repeat{'s' if nRepeats != 1 else ''} shown as images and as H.264 and ProRes movies at calibrateForGamma 2.2, against the colors they should produce"))
         if runBitDepthValidation: plan.append(("Validating bit depth", f"measure small gray steps with {bitDepths[0]} and {bitDepths[1]} frame buffers (16 steps x 16 repeats each; set runBitDepthValidation=False to skip)"))
         pglMessages.printHeader(f"Calibrating {e.settings.name} with the {device.description}")
         for iStep, (keyword, description) in enumerate(plan):
             pglMessages.print(f"{iStep + 1}. {keyword}: {description}")
-        pglMessages.print("Calibrations are saved after the luminance validations and after the spectrum.")
+        pglMessages.print(f"Calibrations are saved after the luminance validations{' and after the color calibration' if runSpectrum else ''}.")
         if e.settings.endKey: pglMessages.print(f"Press {e.settings.endKey} on the calibration screen to abort (it stops after the current measurement).")
         pglMessages.printHeader()
         def startStep(keyword):
@@ -1712,11 +1755,11 @@ class pglDisplayCalibration():
         # and save
         luminanceDir = self.saveLuminanceCalibration()
 
-        # measure spectra of primaries if the device can
+        # color calibration: the primaries, other test colors and channel ramps (and their spectra if the device can)
         self.spectralCalibrationData = None
         spectrumDir = None
         if runSpectrum:
-            startStep("Measuring spectrum")
+            startStep(colorStep)
             self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName)
             if self.aborted: return self._abortCalibration(e)
             if self.spectralCalibrationData is not None:
@@ -1859,18 +1902,25 @@ class pglDisplayCalibration():
         return (value, f"calculated from the calibration: the gamma table maps it to gray {lowestOutput:.4f}, the lowest level measured")
 
     ################################################################
-    # Spectral calibration
+    # Color (spectral) calibration
     ################################################################
     # colors measured by default: primaries, black, white and secondaries
     defaultSpectrumTestColors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1, 1, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]]
+    # display values and measurements at each value of the red, green and blue channel ramps
+    defaultChannelSteps = 64
+    defaultChannelRepeats = 2
 
     # ================================================================
-    def calibrateSpectrum(self, settingsName=None, testColors=None, runColorValidation=True, nChannelSteps=64, nChannelRepeats=2, runImageValidation=True, nRepeats=4):
+    def calibrateSpectrum(self, settingsName=None, testColors=None, runColorValidation=True, nChannelSteps=None, nChannelRepeats=None, runImageValidation=True, nRepeats=4):
         '''
-        Measure the spectral radiance, luminance and CIE x,y of the display for a set
-        of test colors (by default the R, G, B primaries, black, white and the
-        secondaries), with a linear gamma table. Needs a device that can measure
-        spectra, such as the PR650. Saves to the display's spectrum calibration directory.
+        Measure the luminance and CIE x,y of the display for a set of test colors (by
+        default the R, G, B primaries, black, white and the secondaries) and of each
+        channel alone, with a linear gamma table. Color conversions (RGB to XYZ, DKL, Lab)
+        are made from these. Needs a device that measures x,y (supportsChromaticity, e.g.
+        the Minolta CS-100A or the PR650). A device that also measures spectra
+        (supportsSpectrum, e.g. the PR650) records the spectrum of each test color too,
+        which display() plots but which is not needed for color conversion. Saves to the
+        display's spectrum calibration directory.
 
         Args:
             settingsName (str): Name of the screen settings to calibrate. None (default) uses the default settings.
@@ -1878,9 +1928,9 @@ class pglDisplayCalibration():
             runColorValidation (bool): If True (default), validate color conversion with the new
                 spectral calibration and the luminance calibration selected for the display (see validateColor).
             nChannelSteps (int): also measure the red, green and blue channels alone at this many display
-                values (default 64; 0 to skip). Color conversions then use each channel's own response, so
+                values (None: defaultChannelSteps, 64; 0 to skip). Color conversions then use each channel's own response, so
                 gray keeps its color at every level even when the channels' curves differ.
-            nChannelRepeats (int): measurements at each display value of the channel ramps (default 2)
+            nChannelRepeats (int): measurements at each display value of the channel ramps (None: defaultChannelRepeats, 2)
             runImageValidation (bool): If True (default), validate the color of sRGB images and
                 Rec.709 movies with the new spectral calibration (see validateImageColor).
             nRepeats (int): measurements of each color in the validations (default 4)
@@ -1888,13 +1938,7 @@ class pglDisplayCalibration():
         Returns:
             pglDisplaySpectralCalibrationData, or None if the calibration could not run.
         '''
-        device = self._getLuminanceCalibrationDevice()
-        if device is None:
-            pglMessages.warning("No calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
-            return None
-        if not device.supportsSpectrum:
-            pglMessages.warning(f"{device.description} cannot measure spectra. Use a spectroradiometer such as the PR650, e.g. pglDisplayCalibration(pgl, 'PR650').")
-            return None
+        if self._getColorCalibrationDevice("The color calibration") is None: return None
 
         # open the display with specified settings
         e = pglExperiment(self.pgl, settingsName)
@@ -1923,14 +1967,17 @@ class pglDisplayCalibration():
         return spectrum
 
     # ================================================================
-    def _calibrateSpectrum(self, e, settingsName, testColors=None, nChannelSteps=64, nChannelRepeats=2):
+    def _calibrateSpectrum(self, e, settingsName, testColors=None, nChannelSteps=None, nChannelRepeats=None):
         '''
-        Measure spectra for each test color on an open display, then (if nChannelSteps > 0)
-        each channel alone (see _measureChannelRamps). Returns pglDisplaySpectralCalibrationData
-        (not saved), or None on failure.
+        Measure the luminance and x,y (and the spectrum, if the device measures spectra) of
+        each test color on an open display, then (if nChannelSteps > 0) each channel alone
+        (see _measureChannelRamps). Returns pglDisplaySpectralCalibrationData (not saved),
+        or None on failure.
         '''
         device = self.luminanceCalibrationDevice
         if testColors is None: testColors = self.defaultSpectrumTestColors
+        if nChannelSteps is None: nChannelSteps = self.defaultChannelSteps
+        if nChannelRepeats is None: nChannelRepeats = self.defaultChannelRepeats
         testColors = np.array(testColors, dtype=float)
         if testColors.ndim != 2 or testColors.shape[1] != 3:
             pglMessages.warning("testColors must be a list of [r, g, b] colors.")
@@ -1960,7 +2007,8 @@ class pglDisplayCalibration():
         # measure with a linear gamma table
         originalGammaTable = self.pgl.getGammaTable(displayNumber)
         self.pgl.setGammaTableLinear(displayNumber)
-        pglMessages.printHeader(f"Measuring spectrum of {len(testColors)} colors")
+        stepName = self._colorMeasurementStepName(device)
+        pglMessages.printHeader(f"{stepName}: {len(testColors)} colors")
         # black is often too dim for the device. Skip it if the luminance calibration could not
         # measure it; otherwise try it once without device warnings, since it may fail
         # (only a luminance calibration made with the same settings counts)
@@ -1971,7 +2019,7 @@ class pglDisplayCalibration():
         radiance, luminance, chromaticity, failedColors = [], [], [], []
         blackNotMeasured = False
         try:
-            for color in tqdm(testColors, desc="Measuring spectrum", unit="colors"):
+            for color in tqdm(testColors, desc=stepName, unit="colors"):
                 # stop if the end key (escape) was pressed
                 if self._checkAbort(): return None
                 isBlack = not np.any(color)
@@ -1981,42 +2029,45 @@ class pglDisplayCalibration():
                     luminance.append(np.nan)
                     chromaticity.append([np.nan, np.nan])
                     continue
-                # show the color
+                # show the color and let the display settle
                 for iFlush in range(2):
                     self.pgl.clearScreen(list(color))
                     self.pgl.flush()
-                # spectrum then luminance and x,y, trying a few times since dim colors can fail
-                # (black once and quietly, since it is expected to fail on many displays)
+                self.pgl.waitSecs(self.colorSettleTime)
+                # spectrum (if the device measures spectra), then luminance and x,y, trying a few
+                # times since dim colors can fail (black once and quietly, since it is expected
+                # to fail on many displays)
+                nTries = 1 if isBlack else self.nMeasurementTries
+                spectrum, thisLuminance, x, y = None, None, None, None
                 device.quietErrors = isBlack
                 try:
-                    for iTry in range(1 if isBlack else self.nMeasurementTries):
-                        spectrum = device.measureSpectrum()
-                        if spectrum is not None: break
+                    if device.supportsSpectrum:
+                        for iTry in range(nTries):
+                            spectrum = device.measureSpectrum()
+                            if spectrum is not None: break
+                    # a color too dim for a spectrum is too dim for luminance and x,y as well
+                    if spectrum is not None or not device.supportsSpectrum:
+                        for iTry in range(nTries):
+                            thisLuminance, x, y = device.measureColor()
+                            if thisLuminance is not None: break
                 finally:
                     device.quietErrors = False
-                if spectrum is None and isBlack:
-                    blackNotMeasured = True
-                    radiance.append(None)
-                    luminance.append(np.nan)
-                    chromaticity.append([np.nan, np.nan])
-                    continue
-                if spectrum is None:
+                # the spectrum, kept even if luminance and x,y then failed
+                if spectrum is not None:
+                    wavelength, thisRadiance = spectrum
+                    if data.wavelength is None: data.wavelength = wavelength
+                    if len(thisRadiance) != len(data.wavelength):
+                        pglMessages.warning(f"Spectrum for color {list(color)} has {len(thisRadiance)} wavelengths, expected {len(data.wavelength)}. Stopping the color calibration.")
+                        return None
+                radiance.append(None if spectrum is None else thisRadiance)
+                if thisLuminance is None:
                     # record as not measured (NaN) and carry on with the other colors
-                    failedColors.append(color.tolist())
-                    radiance.append(None)
+                    if isBlack: blackNotMeasured = True
+                    else: failedColors.append(color.tolist())
                     luminance.append(np.nan)
                     chromaticity.append([np.nan, np.nan])
                     continue
-                wavelength, thisRadiance = spectrum
-                if data.wavelength is None: data.wavelength = wavelength
-                if len(thisRadiance) != len(data.wavelength):
-                    pglMessages.warning(f"Spectrum for color {list(color)} has {len(thisRadiance)} wavelengths, expected {len(data.wavelength)}. Stopping spectral calibration.")
-                    return None
-                radiance.append(thisRadiance)
-                for iTry in range(self.nMeasurementTries):
-                    thisLuminance, x, y = device.measureColor()
-                    if thisLuminance is not None: break
-                luminance.append(np.nan if thisLuminance is None else thisLuminance)
+                luminance.append(thisLuminance)
                 chromaticity.append([np.nan if x is None else x, np.nan if y is None else y])
 
             # each channel alone, still with the linear gamma table, for its own response curve
@@ -2029,21 +2080,30 @@ class pglDisplayCalibration():
             # restore the original gamma table
             self.pgl.setGammaTable(displayNumber, originalGammaTable[0], originalGammaTable[1], originalGammaTable[2])
 
-        if data.wavelength is None:
-            pglMessages.warning("No spectrum measurements succeeded. Check that the device is pointed at the display and working.")
+        if not np.any(np.isfinite(luminance)):
+            pglMessages.warning("None of the test colors could be measured. Check that the device is pointed at the display and working.")
             return None
         if blackNotMeasured:
             pglMessages.print("Black was too dim to measure, so it is saved as not measured (NaN). Color conversions and the predictions from the primaries assume black emits no light.")
         if failedColors:
-            pglMessages.warning(f"Could not measure the spectrum of {failedColors} after {self.nMeasurementTries} tries, probably because the light level is too low for the device. These colors are saved as not measured (NaN).", level=1)
+            pglMessages.warning(f"Could not measure {failedColors} after {self.nMeasurementTries} tries, probably because the light level is too low for the device. These colors are saved as not measured (NaN).", level=1)
 
-        # failed colors get NaN spectra
-        data.radiance = np.array([np.full(len(data.wavelength), np.nan) if r is None else r for r in radiance])
+        # failed colors get NaN spectra (no spectra at all if the device does not measure them)
+        if data.wavelength is not None: data.radiance = np.array([np.full(len(data.wavelength), np.nan) if r is None else r for r in radiance])
         data.luminance = np.array(luminance)
         data.chromaticity = np.array(chromaticity)
         # with the channel ramps, each primary's color at each level (see colorModel)
         if data.hasChannelCurves(): data.colorModel = "levels"
         return data
+
+    # ================================================================
+    @staticmethod
+    def _colorMeasurementStepName(device):
+        '''
+        Title of the step that measures the test colors: "Measuring spectrum" for a device that
+        measures spectra, otherwise "Measuring color"
+        '''
+        return "Measuring spectrum" if device.supportsSpectrum else "Measuring color"
 
     # ================================================================
     def _measureChannelRamps(self, nSteps=64, nRepeats=2):
@@ -2142,7 +2202,7 @@ class pglDisplayCalibration():
         with its displayColorValidation(). Matching results across gamma settings show
         that the conversion accounts for the gamma table.
 
-        Needs a device that measures x,y (e.g. the PR650), and a luminance and a
+        Needs a device that measures x,y (supportsChromaticity, e.g. the Minolta CS-100A or the PR650), and a luminance and a
         spectral calibration selected for the display in pgl.displaySettings().
 
         Args:
@@ -2161,10 +2221,8 @@ class pglDisplayCalibration():
         Returns:
             pglDisplaySpectralCalibrationData with the results, or None if the validation could not run
         '''
-        device = self._getLuminanceCalibrationDevice()
-        if device is None:
-            pglMessages.warning("No calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
-            return None
+        device = self._getColorCalibrationDevice("Color validation")
+        if device is None: return None
         if targets is None: targets, labels = self.getColorValidationTargets()
         else:
             targets = np.atleast_2d(np.asarray(targets, dtype=float))
@@ -2272,7 +2330,7 @@ class pglDisplayCalibration():
                 luminance, x, y = device.measureColor()
                 if luminance is not None: break
             if luminance is not None and x is None:
-                pglMessages.warning(f"{device.description} does not measure CIE x,y, which color validation needs. Use a device such as the PR650.")
+                pglMessages.warning(f"{device.description} did not return CIE x,y, which color validation needs. Use a device that measures x,y, such as the Minolta CS-100A or the PR650.")
                 return None
             if luminance is not None: xyY[iRepeat] = [x, y, luminance]
             elif iRepeat == 0:
@@ -2344,7 +2402,7 @@ class pglDisplayCalibration():
         (displayProfile "pgl", see pglDisplayCalibrations.makeColorProfile), which tests
         how well ColorSync does when it is given the measured primaries.
 
-        Needs a device that measures x,y (e.g. the PR650), and for colorManagement
+        Needs a device that measures x,y (supportsChromaticity, e.g. the Minolta CS-100A or the PR650), and for colorManagement
         "pgl" a spectral calibration or a color profile for the display. Results
         are added to the spectral calibration's imageValidation and plotted with its
         displayImageValidation().
@@ -2374,10 +2432,8 @@ class pglDisplayCalibration():
         '''
         import io, shutil, hashlib, time
         from PIL import Image, ImageCms
-        device = self._getLuminanceCalibrationDevice()
-        if device is None:
-            pglMessages.warning("No calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
-            return None
+        device = self._getColorCalibrationDevice("Image color validation")
+        if device is None: return None
         values, labels = self.getImageValidationPatches()
         nRepeats = max(1, int(nRepeats))
         validationID = datetime.now().isoformat(timespec="seconds")
@@ -5425,11 +5481,13 @@ class pglDisplayLuminanceCalibrationData(pglTraitSettings):
 ################################################################
 class pglDisplaySpectralCalibrationData(pglTraitSettings):
     '''
-    Spectral radiance, luminance and CIE 1931 x,y of a display for a set of test
-    colors (by default primaries, black, white and secondaries) measured with a
-    linear gamma table. Made by pglDisplayCalibration.calibrateSpectrum and saved in
-    the display's spectrum calibration directory. Used later to compute the
-    RGB to XYZ transformation for the display.
+    Luminance and CIE 1931 x,y of a display for a set of test colors (by default
+    primaries, black, white and secondaries) and for each channel alone, measured
+    with a linear gamma table, and the spectral radiance of the test colors if the
+    device measures spectra. Made by pglDisplayCalibration.calibrateSpectrum and saved
+    in the display's spectrum calibration directory. The RGB to XYZ transformation for
+    the display is computed from the luminance and x,y (spectra are only plotted), so
+    any device that measures x,y can make it (e.g. the Minolta CS-100A or the PR650).
     '''
     settingsName = Unicode("Default", help="Settings name used to open display")
     displayInfo = Dict(help="Display information at time of calibration")
@@ -5441,7 +5499,7 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
     spectrumUnits = Unicode("W/(sr m2 nm)", help="Units of spectral radiance")
     testColors = Instance(np.ndarray, allow_none=True, help="RGB test colors (n x 3, 0-1) that were measured")
     wavelength = Instance(np.ndarray, allow_none=True, help="Wavelengths (nm) of the spectral measurements")
-    radiance = Instance(np.ndarray, allow_none=True, help="Spectral radiance (n colors x n wavelengths)")
+    radiance = Instance(np.ndarray, allow_none=True, help="Spectral radiance (n colors x n wavelengths); None if the device does not measure spectra")
     luminance = Instance(np.ndarray, allow_none=True, help="Luminance of each test color")
     chromaticity = Instance(np.ndarray, allow_none=True, help="CIE 1931 x,y of each test color (n x 2)")
     colorValidation = List(help="Results of pglDisplayCalibration.validateColor, one entry per gamma setting tested: target and measured colors and their errors")
@@ -5951,6 +6009,14 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
                 pglMessages.print(f"RGB {np.array2string(np.array(result['color']), precision=2)}: luminance {result['luminanceError']:+.2f}%, x,y off by {result['chromaticityError']:.4f}")
 
     # ================================================================
+    def hasSpectra(self):
+        '''
+        True if spectra were measured (devices with supportsSpectrum, e.g. the PR650). Spectra
+        are only plotted: color conversions use the measured luminance and x,y.
+        '''
+        return self.radiance is not None and self.wavelength is not None and bool(np.any(np.all(np.isfinite(self.radiance), axis=1)))
+
+    # ================================================================
     def getDisplayViews(self):
         '''
         The views display(view=...) can show for this calibration: "calibration" and, if they
@@ -5966,7 +6032,9 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
         on top of each other, the secondaries (C, M, Y) below them and then white and
         black. Secondaries and white also show (dotted) the sum of the primaries that
         make them up. The measured colors and the display gamut are shown on the CIE
-        1931 xy chromaticity diagram on the right.
+        1931 xy chromaticity diagram on the right. A calibration made with a device that
+        does not measure spectra (e.g. the Minolta CS-100A) shows the luminance of each
+        test color instead of its spectrum, with the sum of the primaries dotted.
 
         Args:
             fig (matplotlib.figure, optional): figure to plot into
@@ -5989,17 +6057,18 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             pglMessages.warning(f"No {view} to display for this calibration. Views available: {', '.join(self.getDisplayViews())}")
             return
 
-        if self.radiance is None or self.wavelength is None or self.testColors is None:
-            pglMessages.warning("No spectral data to display.")
+        if self.testColors is None or self.luminance is None or self.chromaticity is None:
+            pglMessages.warning("No color calibration data to display.")
             return
         if fig is None: fig = plt.figure(figsize=(13, 8))
-        w = self.wavelength
+        hasSpectra = self.hasSpectra()
         # colors that could not be measured (too dim for the device) are NaN
-        measured = np.all(np.isfinite(self.radiance), axis=1)
+        measured = np.isfinite(self.luminance) & np.all(np.isfinite(self.chromaticity), axis=1)
+        measuredSpectrum = np.all(np.isfinite(self.radiance), axis=1) if hasSpectra else np.zeros(len(self.testColors), dtype=bool)
         iRGB = [self.getColorIndex(c) for c in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
         haveRGB = all(i is not None and measured[i] for i in iRGB)
+        haveRGBSpectra = all(i is not None and measuredSpectrum[i] for i in iRGB)
         iBlack = self.getColorIndex([0, 0, 0])
-        if iBlack is not None and not measured[iBlack]: iBlack = None
 
         # sort the test colors into panels
         groups = {"Primaries": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "Secondaries": [[0, 1, 1], [1, 0, 1], [1, 1, 0]], "White and black": [[1, 1, 1], [0, 0, 0]]}
@@ -6020,36 +6089,68 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             fill = color * 0.85 if (color[0] > 0.5 and color[1] > 0.5) else color
             return fill, color * 0.55
 
-        # prediction from the primaries, removing black so it is not counted more than once
-        def predicted(i):
-            black = self.radiance[iBlack] if iBlack is not None else 0
-            return black + sum(c * (self.radiance[j] - black) for c, j in zip(self.testColors[i], iRGB))
+        # prediction of a measured quantity (spectra, or luminance) from the primaries,
+        # removing black so it is not counted more than once (black is 0 if not measured)
+        def predicted(i, values, valid):
+            black = values[iBlack] if iBlack is not None and valid[iBlack] else 0
+            return black + sum(c * (values[j] - black) for c, j in zip(self.testColors[i], iRGB))
+
+        def shortName(i):
+            return {(1, 0, 0): "R", (0, 1, 0): "G", (0, 0, 1): "B", (0, 1, 1): "C", (1, 0, 1): "M", (1, 1, 0): "Y", (1, 1, 1): "W", (0, 0, 0): "K"}.get(tuple(self.testColors[i]), np.array2string(self.testColors[i], precision=2))
 
         def label(i):
-            name = {(1, 0, 0): "R", (0, 1, 0): "G", (0, 0, 1): "B", (0, 1, 1): "C", (1, 0, 1): "M", (1, 1, 0): "Y", (1, 1, 1): "W", (0, 0, 0): "K"}.get(tuple(self.testColors[i]), np.array2string(self.testColors[i], precision=2))
-            if not measured[i]: return f"{name}: not measured (too dim)"
-            return f"{name}: {self.luminance[i]:.3g} {self.units}  x={self.chromaticity[i,0]:.3f} y={self.chromaticity[i,1]:.3f}"
+            if not measured[i]: return f"{shortName(i)}: not measured (too dim)"
+            return f"{shortName(i)}: {self.luminance[i]:.3g} {self.units}  x={self.chromaticity[i,0]:.3f} y={self.chromaticity[i,1]:.3f}"
 
-        # spectra
-        grid = fig.add_gridspec(len(panels), 2, width_ratios=[1.5, 1])
-        axes = []
-        for iPanel, (title, indices) in enumerate(panels):
-            ax = fig.add_subplot(grid[iPanel, 0], sharex=axes[0] if axes else None)
-            axes.append(ax)
-            for i in indices:
+        if hasSpectra:
+            # spectra
+            w = self.wavelength
+            grid = fig.add_gridspec(len(panels), 2, width_ratios=[1.5, 1])
+            axes = []
+            for iPanel, (title, indices) in enumerate(panels):
+                ax = fig.add_subplot(grid[iPanel, 0], sharex=axes[0] if axes else None)
+                axes.append(ax)
+                for i in indices:
+                    fill, edge = colors(i)
+                    if measuredSpectrum[i]: ax.fill_between(w, 0, self.radiance[i], color=fill, alpha=0.35, linewidth=0)
+                    ax.plot(w, self.radiance[i], "-", color=edge, linewidth=1.5, label=label(i))
+                    if haveRGBSpectra and i not in iRGB and i != iBlack: ax.plot(w, predicted(i, self.radiance, measuredSpectrum), ":", color=edge, linewidth=1.5)
+                ax.set_title(title, fontsize=9, loc="left")
+                ax.set_ylabel(f"Radiance\n({self.spectrumUnits})", fontsize=8)
+                ax.set_ylim(bottom=0)
+                ax.legend(fontsize=7, loc="upper right")
+                ax.grid(True, alpha=0.3)
+                if iPanel < len(panels) - 1: ax.tick_params(labelbottom=False)
+            axes[-1].set_xlabel("Wavelength (nm)")
+            axes[-1].set_xlim(w[0], w[-1])
+            if haveRGBSpectra and len(panels) > 1: axes[-1].text(1.0, -0.35, "dotted: sum of primaries", transform=axes[-1].transAxes, fontsize=7, ha="right")
+        else:
+            # no spectra (device measures luminance and x,y only): luminance of each test color, log scale
+            grid = fig.add_gridspec(1, 2, width_ratios=[1.5, 1])
+            ax = fig.add_subplot(grid[0, 0])
+            order = [i for title, indices in panels for i in indices]
+            values = []
+            for position, i in enumerate(order):
                 fill, edge = colors(i)
-                ax.fill_between(w, 0, self.radiance[i], color=fill, alpha=0.35, linewidth=0)
-                ax.plot(w, self.radiance[i], "-", color=edge, linewidth=1.5, label=label(i))
-                if haveRGB and i not in iRGB and i != iBlack: ax.plot(w, predicted(i), ":", color=edge, linewidth=1.5)
-            ax.set_title(title, fontsize=9, loc="left")
-            ax.set_ylabel(f"Radiance\n({self.spectrumUnits})", fontsize=8)
-            ax.set_ylim(bottom=0)
+                if measured[i]:
+                    ax.bar(position, self.luminance[i], width=0.7, color=fill, alpha=0.6, edgecolor=edge, linewidth=1.5, label=label(i))
+                    values.append(self.luminance[i])
+                else: ax.bar(position, np.nan, width=0.7, color=fill, label=label(i))
+                if haveRGB and i not in iRGB and i != iBlack:
+                    prediction = predicted(i, self.luminance, measured)
+                    # a dotted line across the bar, a little wider so it shows when it matches the measurement
+                    ax.hlines(prediction, position - 0.45, position + 0.45, colors=[edge], linestyles=":", linewidth=2)
+                    values.append(prediction)
+            ax.set_xticks(range(len(order)), [shortName(i) for i in order])
+            positive = [v for v in values if np.isfinite(v) and v > 0]
+            if positive:
+                limits = (10 ** np.floor(np.log10(min(positive) / 1.5)), 10 ** np.ceil(np.log10(max(positive) * 1.5)))
+                self.setLogAxes(ax, limits, axes="y")
+            ax.set_ylabel(f"Luminance ({self.units})")
+            ax.set_title(f"Luminance of each test color (no spectra: the {self.deviceDescription} does not measure them)", fontsize=9, loc="left")
             ax.legend(fontsize=7, loc="upper right")
-            ax.grid(True, alpha=0.3)
-            if iPanel < len(panels) - 1: ax.tick_params(labelbottom=False)
-        axes[-1].set_xlabel("Wavelength (nm)")
-        axes[-1].set_xlim(w[0], w[-1])
-        if haveRGB and len(panels) > 1: axes[-1].text(1.0, -0.35, "dotted: sum of primaries", transform=axes[-1].transAxes, fontsize=7, ha="right")
+            ax.grid(True, axis="y", alpha=0.3)
+            if haveRGB: ax.text(1.0, -0.08, "dotted: sum of primaries", transform=ax.transAxes, fontsize=7, ha="right")
 
         # chromaticity diagram
         ax = fig.add_subplot(grid[:, 1])
@@ -6058,11 +6159,11 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
             triangle = self.chromaticity[iRGB + [iRGB[0]]]
             ax.plot(triangle[:, 0], triangle[:, 1], "k-", linewidth=1.2, label="display gamut")
         if displayProfile is not None: displayProfile.plotGamut(ax, label="macOS profile gamut")
-        for i in range(len(self.testColors)):
+        for i in np.where(measured)[0]:
             ax.plot(self.chromaticity[i, 0], self.chromaticity[i, 1], "o", markersize=8, markerfacecolor=np.clip(self.testColors[i], 0, 1), markeredgecolor="k")
         ax.legend(fontsize=7, loc="upper right")
         dateString = f"{self.creationDateTime:%Y-%m-%d %H:%M}" if self.creationDateTime else ""
-        fig.suptitle(f"{self.getDisplayName()} spectral calibration {dateString} ({self.deviceDescription}, color management: {self.getColorManagement()})", fontsize=10)
+        fig.suptitle(f"{self.getDisplayName()} {'spectral' if hasSpectra else 'color'} calibration {dateString} ({self.deviceDescription}, color management: {self.getColorManagement()})", fontsize=10)
         if fig.get_layout_engine() is None: fig.set_layout_engine("constrained")
         plt.show()
 
@@ -6631,24 +6732,27 @@ class pglDisplaySpectralCalibrationData(pglTraitSettings):
 
     # ================================================================
     @staticmethod
-    def setLogAxes(ax, limits):
+    def setLogAxes(ax, limits, axes="xy"):
         '''
-        Make both axes logarithmic over the same limits, with tick labels written as plain
-        numbers (0.1, 1, 10, not powers of ten). Ranges under about two decades also get
-        ticks at 2 and 5 times each power of ten, and ranges under a decade at each multiple.
+        Make both axes (or only x or y) logarithmic over the same limits, with tick labels
+        written as plain numbers (0.1, 1, 10, not powers of ten). Ranges under about two decades
+        also get ticks at 2 and 5 times each power of ten, and ranges under a decade at each multiple.
 
         Args:
             ax (matplotlib axis): axis to set
             limits (tuple): (low, high), both positive
+            axes (str): which axes to make logarithmic: "xy" (default), "x" or "y"
         '''
         from matplotlib.ticker import LogLocator, FuncFormatter, NullFormatter
-        ax.set_xscale("log")
-        ax.set_yscale("log")
-        ax.set_xlim(limits)
-        ax.set_ylim(limits)
+        if "x" in axes:
+            ax.set_xscale("log")
+            ax.set_xlim(limits)
+        if "y" in axes:
+            ax.set_yscale("log")
+            ax.set_ylim(limits)
         decades = np.log10(limits[1] / limits[0])
         subs = (1.0,) if decades > 2.5 else (1.0, 2.0, 5.0) if decades > 1 else tuple(np.arange(1.0, 10.0))
-        for axis in (ax.xaxis, ax.yaxis):
+        for axis in [a for name, a in (("x", ax.xaxis), ("y", ax.yaxis)) if name in axes]:
             axis.set_major_locator(LogLocator(base=10, subs=subs))
             axis.set_major_formatter(FuncFormatter(lambda value, position: np.format_float_positional(value, precision=6, trim="-")))
             axis.set_minor_formatter(NullFormatter())
