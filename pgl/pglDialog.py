@@ -388,7 +388,9 @@ class _pglTraitsDialog(QDialog):
     (e.g. "Task: {}") is how a dropdown shows its choice (the list of choices is
     plain) and how a valueTrait button shows its value. section="Title" on a trait
     starts a section: a header with the title and a thin line above it (an empty
-    title adds only space).
+    title adds only space). initialFocus=True gives a control the keyboard focus
+    when the dialog opens. startText is what an empty text field starts with
+    (e.g. "s", with the cursor after it).
     """
     # height of full width controls: action buttons (a run button is double) and fullWidth=True traits
     fullWidthHeight = 40
@@ -408,6 +410,8 @@ class _pglTraitsDialog(QDialog):
             # text fields with a pattern (see _addText) and buttons showing a value (see _addActionButton)
             self._patternFields = []
             self._valueButtons = []
+            # the control with initialFocus=True metadata, focused when the dialog opens (see showEvent)
+            self._initialFocusWidget = None
 
             self._updatingWidget = False
             self.accepted_ = False
@@ -2063,6 +2067,12 @@ class _pglTraitsDialog(QDialog):
         edit = QLineEdit(str(current) if current is not None else "")
         edit.setAlignment(Qt.AlignCenter)
         edit.setToolTip(helpText)
+        # startText: text the field starts with when it is empty (e.g. "s" for an sNNNN ID),
+        # shown before edits are committed, so the setting stays empty until typed into
+        startText = trait.metadata.get("startText")
+        if startText and not edit.text():
+            edit.setText(str(startText))
+            edit.setProperty("startText", str(startText))
 
         def onChange(text):
             if not self._updatingWidget:
@@ -2688,6 +2698,9 @@ class _pglTraitsDialog(QDialog):
         if fullWidth: layout.addRow(widget)
         else: layout.addRow(label, widget)
 
+        # initialFocus: this control gets the keyboard focus when the dialog opens
+        if trait is not None and trait.metadata.get("initialFocus", False): self._initialFocusWidget = widget
+
         # Keep hidden controls registered for later visibility changes.
         if trait is not None and not trait.metadata.get("visible", True):
             layout.setRowVisible(widget, False)
@@ -3122,6 +3135,30 @@ class _pglTraitsDialog(QDialog):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    # ================================================================
+    def showEvent(self, event):
+        """
+        When the dialog opens, give the keyboard focus to the control with
+        initialFocus=True metadata (its text selected, so typing replaces it)
+        """
+        super().showEvent(event)
+        if self._initialFocusWidget is not None: QTimer.singleShot(0, self._focusInitialWidget)
+
+    # ================================================================
+    def _focusInitialWidget(self):
+        """Focus the initialFocus control, activating the window so it gets the keys"""
+        widget = self._initialFocusWidget
+        if widget is None or not widget.isVisible(): return
+        # a composite control (e.g. a path with a Browse button) focuses its text field
+        edit = widget if isinstance(widget, QLineEdit) else widget.findChild(QLineEdit)
+        self.raise_()
+        self.activateWindow()
+        (edit or widget).setFocus(Qt.OtherFocusReason)
+        if edit is None: return
+        # start text (startText metadata) is typed after; a value is selected, so typing replaces it
+        if edit.property("startText") and edit.text() == edit.property("startText"): edit.end(False)
+        else: edit.selectAll()
 
 
     ################################################################

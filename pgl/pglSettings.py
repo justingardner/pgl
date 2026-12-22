@@ -3763,7 +3763,7 @@ class pglSubjectID(pglTraitSettings):
     sNNNN, the letter s followed by four digits (e.g. s0123)
     """
     dialogTitle = "Subject ID"
-    subjectID = Unicode("", pattern=r"s[0-9]{4}", patternHint="sNNNN, e.g. s0123", traitDisplayName="subjectID", help="ID of the subject: the letter s followed by four digits, e.g. s0123")
+    subjectID = Unicode("", pattern=r"s[0-9]{4}", patternHint="sNNNN, e.g. s0123", initialFocus=True, startText="s", traitDisplayName="subjectID", help="ID of the subject: the letter s followed by four digits, e.g. s0123")
 
     # ================================================================
     @classmethod
