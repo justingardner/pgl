@@ -5779,11 +5779,23 @@ class pglDatabase:
             ("Slice spacing", number(acquisition.get("SpacingBetweenSlices"), " mm")),
             ("Pixel spacing", vector(acquisition.get("PixelSpacing"), " mm")),
         ]))
+        # In-plane parallel imaging (e.g. GRAPPA) and simultaneous multislice (SMS, multiband) are separate accelerations.
+        # DICOM names SMS as the technique, but Siemens records the multiband factor in none of its standard fields.
+        def factor(name):
+            value = acquisition.get(name)
+            return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+        technique = text(acquisition.get("ParallelAcquisitionTechnique"))
+        inPlane, outOfPlane, multiband = factor("ParallelReductionFactorInPlane"), factor("ParallelReductionFactorOutOfPlane"), factor("MultibandAccelerationFactor")
+        sms = (multiband is not None and multiband > 1) or bool(technique and re.search(r"SMS|multi.?band|\bMB\b", technique, re.IGNORECASE))
+        kinds = (["in-plane parallel imaging"] if inPlane is not None and inPlane > 1 else []) + (["SMS (multiband)"] if sms else [])
+        acceleration = " + ".join(kinds) if kinds else ("None" if inPlane is not None or technique else None)
+        if acceleration and technique: acceleration += f"  [DICOM technique: {technique}]"
         sections.append(("Acceleration and readout", [
-            ("Parallel imaging", text(acquisition.get("ParallelAcquisitionTechnique"))),
-            ("In-plane factor", number(acquisition.get("ParallelReductionFactorInPlane"), "×")),
-            ("Out-of-plane factor", number(acquisition.get("ParallelReductionFactorOutOfPlane"), "×")),
-            ("Multiband factor", number(acquisition.get("MultibandAccelerationFactor"), "×")),
+            ("Acceleration", acceleration),
+            ("In-plane factor", number(inPlane, "×")),
+            # the out-of-plane factor applies to 3D acquisitions; 1 says nothing about multiband
+            ("Out-of-plane factor", number(outOfPlane, "×") if outOfPlane is not None and outOfPlane > 1 else None),
+            ("Multiband factor", number(multiband, "×") if multiband is not None else ("not recorded in the DICOM header" if sms else None)),
             ("Partial Fourier", text(acquisition.get("PartialFourier"))),
             ("Phase encoding", text(acquisition.get("PhaseEncodingDirection") or acquisition.get("InPlanePhaseEncodingDirection"))),
             ("Echo spacing", number(acquisition.get("EffectiveEchoSpacing"), " ms", 1000)),
