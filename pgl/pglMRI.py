@@ -11,6 +11,7 @@
 from .pglActionProgress import actionProgress, operationProgress, currentProgress, progressCall, statusOutput, noProgressBar, daskProgress
 from copy import deepcopy
 from pathlib import Path
+import re
 from uuid import uuid4
 import numpy as np
 from traitlets import Any, Dict, Instance, List, Unicode, validate
@@ -2150,7 +2151,87 @@ class pglMRI(pglActionable, pglHelp):
                 for form in ("qform", "sform"):
                     print(f"   {form} (header spatial units: {summary['spatialUnits']}):")
                     printMatrix(summary[form])
-                    
+
+    ################################################################
+    # Print a scan's recorded DICOM header
+    ################################################################
+    # Fields kept although their names mention the patient: they describe the acquisition, not the person
+    DICOM_ACQUISITION_FIELDS = ("PatientPosition", "PatientOrientation", "PatientIdentityRemoved", "ImageOrientationPatient", "ImagePositionPatient")
+    # Fields that describe or name people (the participant, physicians, operators): never printed
+    DICOM_PERSONAL_FIELDS = re.compile(r"Patient|Physician|Operator|Accession|EthnicGroup|Occupation|MedicalAlerts|Allergies|SmokingStatus|PregnancyStatus"
+                                       r"|LastMenstrualDate|ResponsiblePerson|ResponsibleOrganization|CountryOfResidence|RegionOfResidence|MilitaryRank|BranchOfService|MedicalRecordLocator")
+
+    def printDicom(self, scanNum=0):
+        """Information: Print the DICOM header recorded for one scan, without patient information.
+
+        Prints the header fields recorded when the scan was imported from
+        DICOM (e.g. by Flywheel), as an indented tree of fields and
+        sequences. It reads only the stored metadata, not the scan's files.
+        Fields that describe or name people (the participant's name, ID,
+        birth date, age, sex, size and weight; physicians; operators) are
+        never printed; their names are listed at the end. Fields about the
+        acquisition that mention the patient, such as PatientPosition, are
+        kept.
+
+        scanNum is a zero-based session.mri.scans index, as in print().
+
+        Example:
+            session.mri.printDicom(4)
+        """
+        from numbers import Integral
+
+        scans = list(self.scans)
+        if isinstance(scanNum, bool) or not isinstance(scanNum, Integral) or not 0 <= scanNum < len(scans):
+            pglMessages.warning(f"Set scanNum to a zero-based scan number between 0 and {len(scans) - 1}." if scans else "There are no MRI scans.")
+            return
+        scan = scans[scanNum]
+        source = scan.sourceMetadata if isinstance(scan.sourceMetadata, dict) else {}
+        fileRecord = source.get("file") if isinstance(source.get("file"), dict) else {}
+        header = fileRecord.get("info") if isinstance(fileRecord.get("info"), dict) else {}
+        # the importer's own record (e.g. Flywheel's reaper), not part of the DICOM header
+        header = {name: value for name, value in header.items() if name != "reaper"}
+        acquisition = source.get("acquisition") if isinstance(source.get("acquisition"), dict) else {}
+        label = acquisition.get("label") or header.get("SeriesDescription") or scan.name
+        if not header:
+            pglMessages.warning(f"Scan {scanNum} ({label}) has no recorded DICOM header. Only scans imported from DICOM (e.g. through Flywheel) record one.", level=1)
+            return
+
+        withheld = set()
+        def personal(name): return name not in self.DICOM_ACQUISITION_FIELDS and self.DICOM_PERSONAL_FIELDS.search(name) is not None
+
+        # ====================================================================
+        def formatValue(value):
+            """One field's value on one line: numbers without trailing zeros, lists comma-separated."""
+            if isinstance(value, float): return f"{value:.6g}"
+            if isinstance(value, list): return ", ".join(formatValue(item) for item in value) or "(empty)"
+            if value is None: return "(none)"
+            text = " ".join(str(value).split())
+            return text if text else "(empty)"
+
+        # ====================================================================
+        def printFields(fields, indent):
+            """Print a dict of fields, aligned, with sequences (dicts, or lists of dicts) as indented blocks."""
+            shown = {name: value for name, value in fields.items() if not (personal(name) and not withheld.add(name))}
+            scalars = [name for name, value in shown.items() if not isinstance(value, dict) and not (isinstance(value, list) and value and all(isinstance(item, dict) for item in value))]
+            width = max((len(name) for name in scalars), default=0)
+            for name, value in shown.items():
+                if name in scalars:
+                    print(f"{' ' * indent}{name.ljust(width)} : {formatValue(value)}")
+                elif isinstance(value, dict):
+                    print(f"{' ' * indent}{name}")
+                    printFields(value, indent + 2)
+                else:
+                    for itemIndex, item in enumerate(value):
+                        print(f"{' ' * indent}{name}" + (f" [{itemIndex}]" if len(value) > 1 else ""))
+                        printFields(item, indent + 2)
+
+        pglMessages.printHeader(f"Scan {scanNum}: {label} · DICOM header")
+        printFields(dict(sorted(header.items())), 2)
+        if withheld:
+            print()
+            print(f"  Not shown (patient or personal information): {', '.join(sorted(withheld))}")
+        pglMessages.printHeader()
+
     ################################################################
     # Display an acquisition in an external viewer
     ################################################################

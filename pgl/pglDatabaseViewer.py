@@ -25,7 +25,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainte
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QSizePolicy, QSplitter, QSplitterHandle, QToolButton, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QSizePolicy, QSplitter, QSplitterHandle, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .pglDatabase import pglDatabase
@@ -150,10 +150,11 @@ class _pglPaneSplitter(QSplitter):
 
     # =====================================================================
     def showPane(self, minimumSize=0):
-        """Open the pane if it is collapsed, at least minimumSize wide (or tall)."""
+        """Open the pane if it is collapsed, at least minimumSize wide (or tall); an open pane keeps the size it has."""
         sizes = self.sizes()
+        if sizes[self.paneIndex] > 0: return
         total = sum(sizes)
-        size = sizes[self.paneIndex] or self.savedSize
+        size = self.savedSize
         size = min(max(size, minimumSize), max(total - 160, 0))
         if size == sizes[self.paneIndex]: return
         sizes[self.paneIndex] = size
@@ -491,6 +492,65 @@ class _pglBackBox(_pglBox):
         painter.drawText(QRectF(36, 0, self.WIDTH - 48, self.HEIGHT), Qt.AlignLeft | Qt.AlignVCenter, self.title)
 
 
+class _pglScanBox(_pglBox):
+    """One MRI scan of a loaded session.
+
+    record is one entry of pglDatabaseViewer.scanRecords (scanIndex, name,
+    fileName, series, acquiredAt, nVolumes, trSeconds, dims, runIndex: the
+    run it is matched to, or None). zone is the time zone to show its
+    acquisition time in (the runs'), else this computer's.
+    """
+    WIDTH = 330
+    COLORS = ("#332b45", "#7a64a8")
+
+    # =====================================================================
+    def __init__(self, record, zone=None):
+        record = dict(record)
+        if record["acquiredAt"] is not None: record["acquiredAt"] = record["acquiredAt"].astimezone(zone)
+        self.record = record
+        self.scanIndex = record["scanIndex"]
+        parts = []
+        if record["nVolumes"]: parts.append(f"{record['nVolumes']} volume{'s' if record['nVolumes'] != 1 else ''}")
+        elif record["dims"]: parts.append("×".join(str(size) for size in record["dims"]))
+        if record["trSeconds"]: parts.append(f"TR {record['trSeconds']:g} s")
+        if record["acquiredAt"] is not None: parts.insert(0, f"{record['acquiredAt']:%H:%M}")
+        detail = " · ".join(parts) or "MRI scan"
+        lines = [f"MRI scan {self.scanIndex}: {record['name']}", detail]
+        if record["series"] is not None: lines.append(f"Series {record['series']}")
+        if record["fileName"] != record["name"]: lines.append(f"File: {record['fileName']}")
+        if record["acquiredAt"] is not None: lines.append(f"Acquired: {self.formatTime(record['acquiredAt'])}")
+        lines.append(f"Matched to run {record['runIndex']}" if record["runIndex"] is not None else "Not matched to a run")
+        super().__init__(("scan", self.scanIndex), record["name"], detail, f"scan {self.scanIndex}", "\n".join(lines))
+
+
+class _pglMenuBox(_pglBox):
+    """A header button over a column that offers choices from a menu (e.g. All / Matched scans)."""
+    HEIGHT = 34
+    COLORS = ("#26282c", "#5a5f67")
+
+    # =====================================================================
+    def __init__(self, width, text, tooltip):
+        self.WIDTH = width
+        super().__init__(None, text, "", "", tooltip)
+        # a button, not something to select and operate on
+        self.setFlags(QGraphicsItem.ItemIsFocusable)
+
+    # =====================================================================
+    def paint(self, painter, option, widget=None):
+        fill, border = self.COLORS
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#8b9099") if self.hovered else QColor(border), 1.2))
+        painter.setBrush(QBrush(QColor(fill).lighter(140 if self.hovered else 100)))
+        painter.drawRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
+        font = QFont(painter.font()); font.setPixelSize(13); font.setBold(True)
+        painter.setFont(font); painter.setPen(QColor("#eaecef"))
+        painter.drawText(QRectF(14, 0, self.WIDTH - 40, self.HEIGHT), Qt.AlignLeft | Qt.AlignVCenter, self.title)
+        # a small down-pointing triangle at the right
+        middle, right = self.HEIGHT / 2, self.WIDTH - 16
+        painter.setPen(Qt.NoPen); painter.setBrush(QColor("#b4b9c0"))
+        painter.drawPolygon(QPolygonF([QPointF(right - 5, middle - 2.5), QPointF(right + 5, middle - 2.5), QPointF(right, middle + 3.5)]))
+
+
 class _pglSessionGraph(QGraphicsView):
     """Raw sessions and their checkpoints, like pglDatabase.print() but as boxes,
     or the runs of one session.
@@ -504,14 +564,21 @@ class _pglSessionGraph(QGraphicsView):
     sessionClicked, and double-clicking it sends sessionActivated, each with
     its sessionID. The run view starts with an
     "All sessions" box; clicking it sends backRequested. Clicking a run
-    sends runClicked with its index.
+    sends runClicked with its index. A session with MRI scans shows them in
+    a second column, headed by a menu choosing all scans or only those
+    matched to runs (scanMode); choosing sends scanModeChanged. Clicking a
+    scan sends scanClicked with its index.
     """
     selectionChanged = Signal(list)
     sessionClicked = Signal(object)
     sessionActivated = Signal(object)
     backRequested = Signal()
     runClicked = Signal(int)
+    scanClicked = Signal(int)
+    scanModeChanged = Signal(str)
     HGAP, VGAP, ROOTGAP, MARGIN = 44, 10, 12, 18
+    # the scans column: (mode, header text)
+    SCAN_MODES = (("all", "All scans"), ("matched", "Matched scans"))
 
     # =====================================================================
     def __init__(self):
@@ -523,6 +590,9 @@ class _pglSessionGraph(QGraphicsView):
         self.setFrameShape(QGraphicsView.NoFrame)
         self.setBackgroundBrush(QColor("#1e1f22"))
         self.boxes = {}
+        # which scans the run view shows ("all" or "matched"), and what it last drew, to redraw on a change
+        self.scanMode = "all"
+        self.shownRuns = None
         # quiets selectionChanged while setSessions rebuilds the boxes; blocking all
         # scene signals instead would keep the scrollbars from following the scene size
         self.redrawing = False
@@ -535,7 +605,7 @@ class _pglSessionGraph(QGraphicsView):
 
     # =====================================================================
     def selectedKeys(self):
-        return sorted(box.key for box in self.scene().selectedItems() if isinstance(box, _pglBox))
+        return sorted((box.key for box in self.scene().selectedItems() if isinstance(box, _pglBox)), key=str)
 
     # =====================================================================
     def selectedSessionIDs(self):
@@ -551,10 +621,14 @@ class _pglSessionGraph(QGraphicsView):
         if event.button() == Qt.LeftButton and isinstance(item, _pglBackBox):
             self.backRequested.emit()
             return
+        if event.button() == Qt.LeftButton and isinstance(item, _pglMenuBox):
+            self.chooseScanMode(item)
+            return
         super().mousePressEvent(event)
         box = self.itemAt(event.position().toPoint())
         if event.button() != Qt.LeftButton: return
         if isinstance(box, _pglRunBox): self.runClicked.emit(box.runIndex)
+        elif isinstance(box, _pglScanBox): self.scanClicked.emit(box.scanIndex)
         # a plain click selects a session and shows its details; Cmd-click adds to the selection
         elif isinstance(box, _pglCheckpointBox) and event.modifiers() == Qt.NoModifier: self.sessionClicked.emit(box.sessionID)
 
@@ -585,6 +659,7 @@ class _pglSessionGraph(QGraphicsView):
     # =====================================================================
     def setSessions(self, records):
         """Draw records (from pglDatabase._readExperimentSessions), keeping the selection where possible."""
+        self.shownRuns = None
         selected = set(self.selectedSessionIDs())
         self.redrawing = True
         try:
@@ -659,8 +734,62 @@ class _pglSessionGraph(QGraphicsView):
             self.redrawing = False
 
     # =====================================================================
-    def setRuns(self, records):
-        """Draw the runs of one session (from pglDatabaseViewer.runRecord), one per row."""
+    def chooseScanMode(self, header):
+        """Offer all or matched scans from a menu under the scans column header."""
+        menu = QMenu(self)
+        for mode, text in self.SCAN_MODES:
+            action = menu.addAction(text)
+            action.setCheckable(True); action.setChecked(mode == self.scanMode)
+            action.setData(mode)
+        corner = self.mapToGlobal(self.mapFromScene(header.mapToScene(QPointF(0, header.HEIGHT + 2))))
+        chosen = menu.exec(corner)
+        if chosen is None or chosen.data() == self.scanMode: return
+        self.scanMode = chosen.data()
+        if self.shownRuns is not None: self.setRuns(*self.shownRuns)
+        self.scanModeChanged.emit(self.scanMode)
+
+    # =====================================================================
+    @staticmethod
+    def scanRows(nRuns, scans, matches, mode):
+        """Lay out runs and scans in rows: a list of (runIndex or None, scanIndex or None, linked).
+
+        A matched run and scan share a row (linked). When matches keep both in
+        order, unmatched runs and scans fill rows between them in acquisition
+        order; otherwise each column simply lists its own (and the links are
+        drawn across rows). mode "matched" leaves out unmatched scans.
+        """
+        pairs = sorted(matches)
+        scanIndices = [scan["scanIndex"] for scan in scans]
+        if mode == "matched": scanIndices = [index for index in scanIndices if any(index == scan for scan, _ in pairs)]
+        runsInOrder = [run for _, run in pairs]
+        oneToOne = len(set(runsInOrder)) == len(runsInOrder) and len({scan for scan, _ in pairs}) == len(pairs)
+        if not pairs or not oneToOne or runsInOrder != sorted(runsInOrder):
+            count = max(nRuns, len(scanIndices))
+            return [(row if row < nRuns else None, scanIndices[row] if row < len(scanIndices) else None, False) for row in range(count)]
+
+        rows, nextRun, nextScan = [], 0, 0
+        def fill(runs, scansBefore):
+            for row in range(max(len(runs), len(scansBefore))):
+                rows.append((runs[row] if row < len(runs) else None, scansBefore[row] if row < len(scansBefore) else None, False))
+        for scanIndex, runIndex in pairs:
+            fill(list(range(nextRun, runIndex)), [index for index in scanIndices if nextScan <= index < scanIndex])
+            rows.append((runIndex, scanIndex, True))
+            nextRun, nextScan = runIndex + 1, scanIndex + 1
+        fill(list(range(nextRun, nRuns)), [index for index in scanIndices if index >= nextScan])
+        return rows
+
+    # =====================================================================
+    def setRuns(self, records, scans=None):
+        """Draw the runs of one session (from pglDatabaseViewer.runRecord), one per row.
+
+        scans (from pglDatabaseViewer.scanColumn) adds a column of the session's
+        MRI scans: None for a session without scans; {"state": "loading"} while
+        they are read; else {"state": "done", "scans": [...], "matches":
+        [(scanIndex, runIndex)], "note": text to show instead, or ""}.
+        Matched runs and scans share a row inside a frame, with a two-headed
+        arrow between them.
+        """
+        self.shownRuns = (records, scans)
         self.redrawing = True
         try:
             self.showMessage("")
@@ -668,20 +797,104 @@ class _pglSessionGraph(QGraphicsView):
             back.setPos(self.MARGIN, self.MARGIN)
             self.scene().addItem(back)
             top = self.MARGIN + back.HEIGHT + self.VGAP
+            runWidth, scanWidth, height = _pglRunBox.WIDTH, _pglScanBox.WIDTH, _pglRunBox.HEIGHT
+            scanLeft = self.MARGIN + runWidth + self.HGAP
+            # matched rows are framed, so leave room between rows for the frames
+            gap = self.VGAP + (6 if scans is not None else 0)
+
+            if scans is not None:
+                header = _pglMenuBox(scanWidth, dict(self.SCAN_MODES)[self.scanMode], "Show all of the session's MRI scans, or only those matched to runs")
+                header.setPos(scanLeft, self.MARGIN)
+                self.scene().addItem(header)
+
+            if scans is None or scans["state"] != "done" or scans["note"]:
+                rows = [(row, None, False) for row in range(len(records))]
+                if scans is not None:
+                    note = QGraphicsSimpleTextItem("Loading scans…" if scans["state"] != "done" else scans["note"])
+                    note.setBrush(QColor("#9aa0a6"))
+                    note.setPos(scanLeft + 4, top + 4)
+                    self.scene().addItem(note)
+            else:
+                rows = self.scanRows(len(records), scans["scans"], scans["matches"], self.scanMode)
+                if self.scanMode == "matched" and not scans["matches"]:
+                    note = QGraphicsSimpleTextItem("No scans are matched to runs")
+                    note.setBrush(QColor("#9aa0a6"))
+                    note.setPos(scanLeft + 4, top + 4)
+                    self.scene().addItem(note)
+
             if not records:
                 note = QGraphicsSimpleTextItem("This session has no behavioral runs")
                 note.setBrush(QColor("#9aa0a6"))
                 note.setPos(self.MARGIN, top + 4)
                 self.scene().addItem(note)
-            for row, record in enumerate(records):
-                box = _pglRunBox(record)
-                box.setPos(self.MARGIN, top + row * (box.HEIGHT + self.VGAP))
-                self.scene().addItem(box)
-                self.boxes[box.runIndex] = box
+
+            scanByIndex = {scan["scanIndex"]: scan for scan in (scans or {}).get("scans", [])}
+            # scan times show in the runs' time zone (the rig's), so they line up with the runs' start times
+            zone = next((record["startDateTime"].tzinfo for record in records if record["startDateTime"] is not None), None)
+            for row, (runIndex, scanIndex, linked) in enumerate(rows):
+                y = top + row * (height + gap)
+                if runIndex is not None and runIndex < len(records):
+                    box = _pglRunBox(records[runIndex])
+                    box.setPos(self.MARGIN, y)
+                    self.scene().addItem(box)
+                    self.boxes[box.runIndex] = box
+                if scanIndex is not None:
+                    box = _pglScanBox(scanByIndex[scanIndex], zone)
+                    box.setPos(scanLeft, y)
+                    self.scene().addItem(box)
+                    self.boxes[box.key] = box
+                if linked: self.drawLink(QRectF(self.MARGIN, y, scanLeft + scanWidth - self.MARGIN, height), self.MARGIN + runWidth, scanLeft)
+
+            # matches that could not share a row: a curved two-headed arrow between the boxes
+            if scans is not None and scans["state"] == "done" and not any(linked for _, _, linked in rows):
+                for scanIndex, runIndex in scans["matches"]:
+                    run, scan = self.boxes.get(runIndex), self.boxes.get(("scan", scanIndex))
+                    if run is not None and scan is not None: self.drawCurvedLink(run, scan)
             self.fitScene()
         finally:
             self.redrawing = False
         self.selectionChanged.emit(self.selectedKeys())
+
+    # =====================================================================
+    def drawLink(self, rect, runRight, scanLeft):
+        """A matched run and scan on one row: a soft frame around both, and a two-headed arrow between them."""
+        frame = QGraphicsPathItem()
+        path = QPainterPath()
+        path.addRoundedRect(rect.adjusted(-5, -5, 5, 5), 14, 14)
+        frame.setPath(path)
+        frame.setPen(QPen(QColor(122, 150, 214, 150), 1.2))
+        frame.setBrush(QColor(90, 120, 190, 38))
+        frame.setZValue(-2)
+        self.scene().addItem(frame)
+        middle = rect.center().y()
+        self.drawArrow(QPointF(runRight + 5, middle), QPointF(scanLeft - 5, middle))
+
+    # =====================================================================
+    def drawCurvedLink(self, run, scan):
+        """A matched run and scan on different rows: a curved two-headed arrow from one to the other."""
+        start = QPointF(run.pos().x() + run.WIDTH + 4, run.pos().y() + run.HEIGHT / 2)
+        end = QPointF(scan.pos().x() - 4, scan.pos().y() + scan.HEIGHT / 2)
+        self.drawArrow(start, end, curved=True)
+
+    # =====================================================================
+    def drawArrow(self, start, end, *, curved=False):
+        """A two-headed arrow from start to end (left to right), straight or as a gentle S curve."""
+        color = QColor("#8fb0f0")
+        path = QPainterPath(QPointF(start.x() + 6, start.y()))
+        if curved:
+            middle = (start.x() + end.x()) / 2
+            path.cubicTo(QPointF(middle, start.y()), QPointF(middle, end.y()), QPointF(end.x() - 6, end.y()))
+        else:
+            path.lineTo(end.x() - 6, end.y())
+        line = QGraphicsPathItem(path)
+        line.setPen(QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap))
+        line.setZValue(-1)
+        self.scene().addItem(line)
+        for tip, direction in ((start, -1), (end, 1)):
+            back = tip.x() - direction * 7
+            head = QGraphicsPolygonItem(QPolygonF([tip, QPointF(back, tip.y() - 4), QPointF(back, tip.y() + 4)]))
+            head.setPen(QPen(Qt.NoPen)); head.setBrush(color); head.setZValue(-1)
+            self.scene().addItem(head)
 
 
 ###########################################################################
@@ -693,9 +906,11 @@ class pglDatabaseViewer(QDialog):
     runsReady = Signal(int, object, object, str)
     runUpdated = Signal(int, object, object)
     runShown = Signal(int, object, object)
+    scansReady = Signal(int, object, object)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default
     SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"))
     RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"))
+    SCAN_VIEWS = (("Summary", "summary"), ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
 
@@ -821,7 +1036,7 @@ class pglDatabaseViewer(QDialog):
         titleRow = QHBoxLayout()
         titleRow.setContentsMargins(0, 0, 0, 0)
         titleRow.addWidget(self.paneTitle, stretch=1)
-        for attribute, name, views in (("sessionViewSelector", "Session view", self.SESSION_VIEWS), ("runViewSelector", "Run view", self.RUN_VIEWS)):
+        for attribute, name, views in (("sessionViewSelector", "Session view", self.SESSION_VIEWS), ("runViewSelector", "Run view", self.RUN_VIEWS), ("scanViewSelector", "Scan view", self.SCAN_VIEWS)):
             selector = CenteredComboBox()
             selector.setObjectName("viewSelector")
             selector.setAccessibleName(name)
@@ -857,6 +1072,8 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph.sessionClicked.connect(self.showSession)
         self.sessionGraph.backRequested.connect(lambda: self.showCheckpoint(None))
         self.sessionGraph.runClicked.connect(self.showRun)
+        self.sessionGraph.scanClicked.connect(self.showScan)
+        self.sessionGraph.scanModeChanged.connect(lambda mode: self.preferences.setValue("scanMode", mode))
         workspaceLayout.addWidget(self.sessionGraph)
         # sessions of each experiment of the connected database, read once (cleared on each status check)
         self.connectedPostgres = None
@@ -867,6 +1084,9 @@ class pglDatabaseViewer(QDialog):
         # session whose runs are shown: the worker reads runs only for that session
         self.runCache = {}
         self.runSession = None
+        # each MRI session's scans and their matches to runs, by sessionID (see scanColumn, scanState)
+        self.scanCache = {}
+        self.loadingScans = set()
         self.selectedRunIndices = []
         # sessions being loaded, each run's plot and printout once made, and the run the pane shows
         self.loadingSessions = set()
@@ -895,6 +1115,7 @@ class pglDatabaseViewer(QDialog):
         self.runsReady.connect(self.receiveRuns, Qt.QueuedConnection)
         self.runUpdated.connect(self.receiveRunUpdate, Qt.QueuedConnection)
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
+        self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
         self.sessionsReady.connect(self.receiveSessions, Qt.QueuedConnection)
         self.databaseSelector.currentIndexChanged.connect(self.refreshStatus)
         settingsButton = QPushButton("Settings")
@@ -919,11 +1140,13 @@ class pglDatabaseViewer(QDialog):
         if isinstance(geometry, QByteArray): self.restoreGeometry(geometry)
         self.topSplitter.restorePane(self.preferences)
         self.rightSplitter.restorePane(self.preferences)
-        # the session and run views chosen last time
-        for selector, preference, runView in ((self.sessionViewSelector, "sessionView", False), (self.runViewSelector, "runView", True)):
-            viewIndex = selector.findData(self.preferences.value(preference))
+        # the scans shown beside the runs (all, or only those matched to runs), and the session and run views, chosen last time
+        if self.preferences.value("scanMode") in dict(_pglSessionGraph.SCAN_MODES): self.sessionGraph.scanMode = self.preferences.value("scanMode")
+        for kind in ("session", "run", "scan"):
+            selector = self.viewSelector(kind)
+            viewIndex = selector.findData(self.preferences.value(f"{kind}View"))
             if viewIndex >= 0: selector.setCurrentIndex(viewIndex)
-            selector.currentIndexChanged.connect(partial(lambda runView, index: self.changeView(runView), runView))
+            selector.currentIndexChanged.connect(partial(lambda kind, index: self.changeView(kind), kind))
         self.finished.connect(self.saveLayout)
         self.refreshDatabases()
 
@@ -1078,6 +1301,8 @@ class pglDatabaseViewer(QDialog):
         self.sessionCache = {}
         self.runCache = {}
         self.loadingSessions = set()
+        self.scanCache = {}
+        self.loadingScans = set()
         self.runViews = {}
         self.shownRun = None
         self.sessionGeneration += 1
@@ -1243,7 +1468,8 @@ class pglDatabaseViewer(QDialog):
         the next time is fast.
         """
         if sessionID in self.runCache:
-            self.sessionGraph.setRuns(self.runCache[sessionID])
+            self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID))
+            self.loadScans(sessionID)
             return
         # the number of runs, from the catalog: their boxes show at once, and it says whether every run has a summary
         runCount = next((record["runs"] for record in self.sessionCache.get(self.experimentSelector.currentText(), []) if record["sessionID"] == sessionID), None)
@@ -1251,7 +1477,8 @@ class pglDatabaseViewer(QDialog):
             self.sessionGraph.showMessage("Loading session…")
         else:
             self.runCache[sessionID] = [self.runRecord(runIndex) for runIndex in range(runCount)]
-            self.sessionGraph.setRuns(self.runCache[sessionID])
+            self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID))
+        self.loadScans(sessionID)
         if sessionID in self.loadingSessions: return
         self.loadingSessions.add(sessionID)
         args = (self.sessionGeneration, sessionID, self.databaseSelector.currentText() or None, self.connectedPostgres, runCount)
@@ -1402,6 +1629,117 @@ class pglDatabaseViewer(QDialog):
             pglMessages.warning(f"Could not record the summary of run {runIndex} of session {sessionID}: {pglMessages.formatError(error)}", level=1)
 
     # =====================================================================
+    def hasScans(self, sessionID):
+        """Whether the catalog lists MRI for this session (so its runs show its scans beside them)."""
+        record = next((record for record in self.sessionCache.get(self.experimentSelector.currentText(), []) if record["sessionID"] == sessionID), None)
+        return record is not None and "mri" in record["modalities"]
+
+    # =====================================================================
+    def scanColumn(self, sessionID):
+        """The scans column of a session's run view (see _pglSessionGraph.setRuns): None without MRI."""
+        if sessionID in self.scanCache: return self.scanCache[sessionID]
+        return {"state": "loading"} if self.hasScans(sessionID) else None
+
+    # =====================================================================
+    def loadScans(self, sessionID):
+        """Read the session's scans and their matches to runs in the background, once.
+
+        Scans summarized in the database (session_scan_summary) show from one
+        query; otherwise the session loads (scanRecords), and their summaries
+        are then recorded so the next time is fast.
+        """
+        if not self.hasScans(sessionID) or sessionID in self.scanCache or sessionID in self.loadingScans: return
+        self.loadingScans.add(sessionID)
+        args = (self.sessionGeneration, sessionID, self.databaseSelector.currentText() or None, self.connectedPostgres)
+        Thread(target=self.readScanSummariesJob, args=args, name="pglDatabaseScanSummaries", daemon=True).start()
+
+    # =====================================================================
+    @staticmethod
+    def scanState(summaries, note=""):
+        """The scans column's state (see _pglSessionGraph.setRuns) from scan summaries {scanIndex: pglDatabase._scanSummary()}."""
+        scans = [{"scanIndex": scanIndex, "name": summary["name"], "fileName": summary["fileName"], "series": summary["seriesNumber"],
+                  "acquiredAt": summary["acquiredAt"], "nVolumes": summary["nVolumes"], "trSeconds": summary["trSeconds"],
+                  "dims": list(summary["dims"]), "runIndex": summary["runIndex"]} for scanIndex, summary in sorted(summaries.items())]
+        matches = [(scan["scanIndex"], scan["runIndex"]) for scan in scans if scan["runIndex"] is not None]
+        return {"state": "done", "scans": scans, "matches": matches, "summaries": summaries, "note": note or ("" if scans else "This session has no MRI scans")}
+
+    # =====================================================================
+    def readScanSummariesJob(self, generation, sessionID, settingsName, postgres):
+        """Thread: the scans from their summaries in the database; without them, load the session (readScansJob)."""
+        if generation != self.sessionGeneration: return
+        summaries = {}
+        try:
+            summaries = (pglDatabase._readScanSummaries(postgres, sessionID) or {}) if postgres is not None else {}
+        except Exception as error:
+            pglMessages.warning(f"Could not read the scan summaries of session {sessionID}: {pglMessages.formatError(error)}", level=1)
+        try:
+            # summaries are recorded for all of a checkpoint's scans at once, so any means all
+            if summaries: self.scansReady.emit(generation, sessionID, self.scanState(summaries))
+            else: self.sessionWorkers.submit(sessionID, _pglSessionWorker.LOAD, partial(self.readScansJob, generation, sessionID, settingsName, postgres))
+        except RuntimeError:
+            pass  # The viewer closed while the database was responding.
+
+    # =====================================================================
+    @staticmethod
+    def scanRecords(session):
+        """A loaded session's MRI scan summaries {scanIndex: pglDatabase._scanSummary()}, and whether to record them.
+
+        Uses the scans' stored metadata (not their image files) and
+        getScanRunMatches(). If the matches cannot be resolved, the scans show
+        unmatched and are not recorded (rows are write-once).
+        """
+        scans = list(session.mri.scans) if session.mri is not None else []
+        matches, resolved = [], True
+        if scans and session.scanRunCorrespondence is not None:
+            try:
+                matches = session.getScanRunMatches()
+            except Exception as error:
+                resolved = False
+                pglMessages.warning(f"Could not match the scans of session {session.sessionID} to its runs: {pglMessages.formatError(error)}", level=1)
+        runOf = {scanIndex: runIndex for scanIndex, runIndex in matches}
+        summaries = {}
+        for scanIndex, scan in enumerate(scans):
+            try:
+                summaries[scanIndex] = pglDatabase._scanSummary(scan, runOf.get(scanIndex))
+            except Exception as error:
+                resolved = False
+                pglMessages.warning(f"Could not summarize scan {scanIndex} of session {session.sessionID}: {pglMessages.formatError(error)}", level=1)
+                fileName = " ".join((scan.name or "").split()) or f"Scan {scanIndex}"
+                summaries[scanIndex] = {"name": fileName, "fileName": fileName, "seriesNumber": None, "acquiredAt": None, "dims": [], "nVolumes": None,
+                                        "trSeconds": None, "runIndex": runOf.get(scanIndex), "parameters": {}}
+        return summaries, resolved
+
+    # =====================================================================
+    def readScansJob(self, generation, sessionID, settingsName, postgres):
+        """Worker: the session's scans and matches (loading the session if needed), for receiveScans; then record their summaries."""
+        if generation != self.sessionGeneration: return
+        try:
+            session = self.workerSession(generation, sessionID, settingsName)
+            summaries, resolved = self.scanRecords(session)
+            self.scansReady.emit(generation, sessionID, self.scanState(summaries))
+            if summaries and resolved and postgres is not None: self.summaryWriter.submit(0, partial(self.recordScanSummariesJob, postgres, sessionID, summaries))
+        except _pglSessionLoadFailed as failure:
+            self.scansReady.emit(generation, sessionID, {"state": "done", "scans": [], "matches": [], "summaries": {}, "note": str(failure)})
+
+    # =====================================================================
+    @staticmethod
+    def recordScanSummariesJob(postgres, sessionID, summaries):
+        """Writer: remember a session's scan summaries in the database, so next time its scans show from one query."""
+        try:
+            pglDatabase._recordScanSummaries(postgres, sessionID, summaries)
+        except Exception as error:
+            pglMessages.warning(f"Could not record the scan summaries of session {sessionID}: {pglMessages.formatError(error)}", level=1)
+
+    # =====================================================================
+    @Slot(int, object, object)
+    def receiveScans(self, generation, sessionID, state):
+        """A session's scans are read: keep them and redraw its runs if shown."""
+        if generation != self.sessionGeneration: return
+        self.loadingScans.discard(sessionID)
+        self.scanCache[sessionID] = state
+        if self.runSession == sessionID and sessionID in self.runCache: self.sessionGraph.setRuns(self.runCache[sessionID], state)
+
+    # =====================================================================
     @Slot(int, object, object, str)
     def receiveRuns(self, generation, sessionID, records, error):
         # A slow load can finish after a database change or a new status check.
@@ -1423,7 +1761,7 @@ class pglDatabaseViewer(QDialog):
                 if current: self.sessionGraph.updateRun(record)
             return
         self.runCache[sessionID] = records
-        if current: self.sessionGraph.setRuns(records)
+        if current: self.sessionGraph.setRuns(records, self.scanColumn(sessionID))
 
     # =====================================================================
     @Slot(int, object, object)
@@ -1447,7 +1785,7 @@ class pglDatabaseViewer(QDialog):
         """Title the right pane, with a view dropdown (the session's or the run's) beside it, or none."""
         self.paneTitle.setText(title)
         self.paneTitle.setVisible(bool(title))
-        for dropdown in (self.sessionViewSelector, self.runViewSelector): dropdown.setVisible(dropdown is selector)
+        for dropdown in (self.sessionViewSelector, self.runViewSelector, self.scanViewSelector): dropdown.setVisible(dropdown is selector)
 
     # =====================================================================
     @staticmethod
@@ -1473,9 +1811,32 @@ class pglDatabaseViewer(QDialog):
         return '<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px; white-space: pre-wrap;">' + "".join(html) + "</pre>"
 
     # =====================================================================
+    @staticmethod
+    def viewKind(runIndex):
+        """What a view's runIndex shows: "session" (None), "scan" (("scan", scanIndex)) or "run" (its index)."""
+        return "session" if runIndex is None else "scan" if isinstance(runIndex, tuple) else "run"
+
+    # =====================================================================
+    @classmethod
+    def viewTitle(cls, sessionID, runIndex):
+        """The right pane's title for a session, run or scan (see viewKind)."""
+        kind = cls.viewKind(runIndex)
+        if kind == "session": return f"Session {sessionID}"
+        return f"Session {sessionID} · scan {runIndex[1]}" if kind == "scan" else f"Session {sessionID} · run {runIndex}"
+
+    # =====================================================================
+    @staticmethod
+    def withoutProgress(text):
+        """Printed text without progress bars (pglProgress, tqdm): the pane shows only the finished printout."""
+        bar = re.compile(r"^[\s█▏▎▍▌▋▊▉]*\d{1,3}% \[[^\]]*\]")
+        lines = (line.rstrip("\r").split("\r")[-1] for line in text.split("\n"))
+        return "\n".join(line for line in lines if not bar.match(line))
+
+    # =====================================================================
     def viewSelector(self, runIndex):
-        """The dropdown choosing how a session (runIndex None) or a run is shown."""
-        return self.sessionViewSelector if runIndex is None else self.runViewSelector
+        """The dropdown choosing how a session, run or scan is shown, for a view's runIndex or its kind (see viewKind)."""
+        kind = runIndex if runIndex in ("session", "run", "scan") else self.viewKind(runIndex)
+        return {"session": self.sessionViewSelector, "run": self.runViewSelector, "scan": self.scanViewSelector}[kind]
 
     # =====================================================================
     def showRun(self, runIndex):
@@ -1484,18 +1845,26 @@ class pglDatabaseViewer(QDialog):
         self.showView(self.runSession, runIndex)
 
     # =====================================================================
+    def showScan(self, scanIndex):
+        """Show the clicked MRI scan's parameters in the right pane, as the scan view dropdown selects."""
+        state = self.scanCache.get(self.runSession)
+        if state is None or not any(scan["scanIndex"] == scanIndex for scan in state.get("scans", [])): return
+        self.showView(self.runSession, ("scan", scanIndex))
+
+    # =====================================================================
     def showSession(self, sessionID):
         """Show the clicked session in the right pane, as the session view dropdown selects."""
         self.showView(sessionID, None)
 
     # =====================================================================
     def showView(self, sessionID, runIndex):
-        """Show a session (runIndex None) or one of its runs in the right pane, as its dropdown selects.
+        """Show a session (runIndex None), one of its runs, or one of its MRI scans (("scan", scanIndex)) in the right pane, as its dropdown selects.
 
         Summary reads only the database, on its own thread, so it is not held
         up by a session that is loading; the session then loads in the
         background, so print() or display() (or a double-click) is quicker.
-        print() and display() load the session.
+        print() and display() load the session. A scan's summary uses the
+        summary already read for the scans column.
         """
         self.rightSplitter.showPane(minimumSize=620)
         mode = self.viewSelector(runIndex).currentData()
@@ -1504,13 +1873,17 @@ class pglDatabaseViewer(QDialog):
         if view is not None:
             self.displayView(key, view)
             return
-        title = f"Session {sessionID}" if runIndex is None else f"Session {sessionID} · run {runIndex}"
         what = "summary" if mode == "summary" else f"{mode}()"
-        self.showPaneMessage(f"Loading {'session' if runIndex is None else 'run'} {what}…", title, selector=self.viewSelector(runIndex))
+        self.showPaneMessage(f"Loading {self.viewKind(runIndex)} {what}…", self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
         settingsName = self.databaseSelector.currentText() or None
         if mode == "summary":
-            Thread(target=self.makeSummaryViewJob, args=(self.sessionGeneration, key, self.connectedPostgres), name="pglDatabaseSummary", daemon=True).start()
+            scan = None
+            if self.viewKind(runIndex) == "scan":
+                # the summary read for the scans column, with times in the runs' time zone as the scan boxes show them
+                zone = next((record["startDateTime"].tzinfo for record in self.runCache.get(sessionID, []) if record["startDateTime"] is not None), None)
+                scan = ((self.scanCache.get(sessionID) or {}).get("summaries", {}).get(runIndex[1]), zone)
+            Thread(target=self.makeSummaryViewJob, args=(self.sessionGeneration, key, self.connectedPostgres, scan), name="pglDatabaseSummary", daemon=True).start()
             # load the session ahead only if it is still shown a moment later, not for each session clicked past
             QTimer.singleShot(self.PRELOAD_DELAY_MS, partial(self.preloadIfShown, self.sessionGeneration, sessionID, settingsName))
         else:
@@ -1523,21 +1896,31 @@ class pglDatabaseViewer(QDialog):
         self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.preloadSessionJob, generation, sessionID, settingsName))
 
     # =====================================================================
-    def changeView(self, runView):
-        """A view dropdown changed (the run one, or the session one): remember it and show the shown session or run that way."""
-        selector = self.runViewSelector if runView else self.sessionViewSelector
-        self.preferences.setValue("runView" if runView else "sessionView", selector.currentData())
-        if self.shownRun is not None and (self.shownRun[1] is not None) == runView: self.showView(*self.shownRun[:2])
+    def changeView(self, kind):
+        """A view dropdown changed (kind "session", "run" or "scan"): remember it and show the shown session, run or scan that way."""
+        self.preferences.setValue(f"{kind}View", self.viewSelector(kind).currentData())
+        if self.shownRun is not None and self.viewKind(self.shownRun[1]) == kind: self.showView(*self.shownRun[:2])
 
     # =====================================================================
-    def makeSummaryViewJob(self, generation, key, postgres):
-        """Thread: capture a session's or run's overview printed from the database (pglDatabase._printSessionOverview, _printRunOverview)."""
+    def makeSummaryViewJob(self, generation, key, postgres, scan=None):
+        """Thread: capture a session's, run's or scan's overview printed from the database.
+
+        Uses pglDatabase._printSessionOverview, _printRunOverview or
+        _printScanOverview; for a scan, scan is (its summary already at hand
+        or None, the time zone to show its time in).
+        """
         sessionID, runIndex, _ = key
+        kind = self.viewKind(runIndex)
         output, problem = StringIO(), ""
         try:
             with pglMessages.collectWarnings() as warnings, _pglThreadOutput.capture(output):
-                printed = postgres is not None and (pglDatabase._printSessionOverview(postgres, sessionID) if runIndex is None else pglDatabase._printRunOverview(postgres, sessionID, runIndex))
-                if not printed: problem = warnings[-1] if warnings else f"Could not read session {sessionID} from the database."
+                if kind == "scan":
+                    scanSummary, zone = scan
+                    printed = (postgres is not None or scanSummary is not None) and pglDatabase._printScanOverview(postgres, sessionID, runIndex[1], summary=scanSummary, zone=zone)
+                    if not printed and not warnings: problem = f"Scan {runIndex[1]} of session {sessionID} has no summary yet."
+                else:
+                    printed = postgres is not None and (pglDatabase._printSessionOverview(postgres, sessionID) if runIndex is None else pglDatabase._printRunOverview(postgres, sessionID, runIndex))
+                if not printed and not problem: problem = warnings[-1] if warnings else f"Could not read session {sessionID} from the database."
         except Exception as error:
             problem = f"Could not read session {sessionID}: {pglMessages.formatError(error)}"
         try:
@@ -1556,9 +1939,20 @@ class pglDatabaseViewer(QDialog):
         except _pglSessionLoadFailed as failure:
             self.runShown.emit(generation, key, {"figures": [], "problem": str(failure), "printed": ""})
             return
+        kind = self.viewKind(runIndex)
+        output, figures, problems = StringIO(), [], []
+        if kind == "scan":
+            # every parameter the scan's metadata records, or its recorded DICOM header, without reading its image file
+            try:
+                with _pglThreadOutput.capture(output):
+                    if mode == "dicom": session.mri.printDicom(runIndex[1])
+                    else: session.mri.print(scanNum=runIndex[1], verbose=True, readHeaders=False)
+            except Exception as error:
+                output.write(f"\n\x1b[31mCould not print scan {runIndex[1]}: {pglMessages.formatError(error)}\x1b[0m\n")
+            self.runShown.emit(generation, key, {"figures": [], "problem": "", "printed": output.getvalue()})
+            return
         target = session if runIndex is None else session.runs[runIndex]
         name = f"session {sessionID}" if runIndex is None else f"run {runIndex}"
-        output, figures, problems = StringIO(), [], []
         if mode == "print":
             try:
                 with _pglThreadOutput.capture(output):
@@ -1634,7 +2028,8 @@ class pglDatabaseViewer(QDialog):
         printed = QLabel()
         printed.setObjectName("runPrint")
         printed.setTextFormat(Qt.RichText)
-        if view["printed"].strip() or not (view["problem"] or view["figures"]): printed.setText(self.ansiToHtml(view["printed"].rstrip() or "(nothing printed)"))
+        text = self.withoutProgress(view["printed"]).strip("\n")
+        if text.strip() or not (view["problem"] or view["figures"]): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
         printed.setWordWrap(True)
         printed.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         printed.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -1643,7 +2038,7 @@ class pglDatabaseViewer(QDialog):
         layout.addStretch()
         self.runDisplay.setWidget(details)
         self.runDisplay.verticalScrollBar().setValue(0)
-        self.setPaneTitle(f"Session {sessionID}" if runIndex is None else f"Session {sessionID} · run {runIndex}", selector=self.viewSelector(runIndex))
+        self.setPaneTitle(self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         self.paneStack.setCurrentWidget(self.runDisplay)
 
     # =====================================================================

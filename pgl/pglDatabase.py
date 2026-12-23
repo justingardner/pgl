@@ -5482,6 +5482,333 @@ class pglDatabase:
         except Exception as error:
             pglMessages.warning(f"Checkpoint {session.sessionID}: could not record its run summaries ({pglMessages.formatError(error)}). Listings will read the run files instead.", level=1)
 
+    # +++++++++++++++++++++++++++++ _scanSummary +++++++++++++++++++++++++++++
+    # Direct callers in this module: _scanSummaries.
+    # Acquisition parameters kept in a scan summary, by BIDS name. Each is looked
+    # up in the scan's sidecar (BIDS units), then in its DICOM header fields as
+    # exported (e.g. Flywheel file info): top level, then the enhanced-DICOM
+    # shared and per-frame functional groups. scale converts DICOM milliseconds
+    # to seconds. Only these are kept, so patient information never is.
+    SCAN_PARAMETERS = (
+        ("RepetitionTime", 0.001, ("RepetitionTime", "Shared.MRTimingAndRelatedParametersSequence.RepetitionTime")),
+        ("EchoTime", 0.001, ("EchoTime", "PerFrame.MREchoSequence.EffectiveEchoTime")),
+        ("InversionTime", 0.001, ("InversionTime",)),
+        ("FlipAngle", 1, ("FlipAngle", "Shared.MRTimingAndRelatedParametersSequence.FlipAngle")),
+        ("MagneticFieldStrength", 1, ("MagneticFieldStrength",)),
+        ("Manufacturer", 1, ("Manufacturer",)),
+        ("ManufacturerModelName", 1, ("ManufacturerModelName",)),
+        ("SoftwareVersions", 1, ("SoftwareVersions",)),
+        ("ProtocolName", 1, ("ProtocolName",)),
+        ("SeriesDescription", 1, ("SeriesDescription",)),
+        ("SeriesNumber", 1, ("SeriesNumber",)),
+        ("ImageType", 1, ("ImageType",)),
+        ("PulseSequenceName", 1, ("PulseSequenceName", "SequenceName")),
+        ("MRAcquisitionType", 1, ("MRAcquisitionType",)),
+        ("AcquisitionDuration", 1, ("AcquisitionDuration",)),
+        ("SliceThickness", 1, ("SliceThickness", "PerFrame.PixelMeasuresSequence.SliceThickness")),
+        ("SpacingBetweenSlices", 1, ("SpacingBetweenSlices", "PerFrame.PixelMeasuresSequence.SpacingBetweenSlices")),
+        ("PixelSpacing", 1, ("PixelSpacing", "PerFrame.PixelMeasuresSequence.PixelSpacing")),
+        ("ParallelAcquisitionTechnique", 1, ("ParallelAcquisitionTechnique", "Shared.MRModifierSequence.ParallelAcquisitionTechnique")),
+        ("ParallelReductionFactorInPlane", 1, ("ParallelReductionFactorInPlane", "Shared.MRModifierSequence.ParallelReductionFactorInPlane")),
+        ("ParallelReductionFactorOutOfPlane", 1, ("ParallelReductionFactorOutOfPlane", "Shared.MRModifierSequence.ParallelReductionFactorOutOfPlane")),
+        ("MultibandAccelerationFactor", 1, ("MultibandAccelerationFactor",)),
+        ("PartialFourier", 1, ("PartialFourier", "Shared.MRModifierSequence.PartialFourier")),
+        ("PixelBandwidth", 1, ("PixelBandwidth", "Shared.MRImagingModifierSequence.PixelBandwidth")),
+        ("EchoTrainLength", 1, ("EchoTrainLength", "Shared.MRTimingAndRelatedParametersSequence.EchoTrainLength")),
+        ("InPlanePhaseEncodingDirection", 1, ("InPlanePhaseEncodingDirection", "Shared.MRFOVGeometrySequence.InPlanePhaseEncodingDirection")),
+        ("PhaseEncodingDirection", 1, ()),
+        ("EffectiveEchoSpacing", 1, ()),
+        ("TotalReadoutTime", 1, ()),
+        ("ReceiveCoilName", 1, ("ReceiveCoilName", "Shared.MRReceiveCoilSequence.ReceiveCoilName")),
+    )
+
+    @classmethod
+    def _scanSummary(cls, scan, runIndex=None):
+        """Summarize one MRI scan for session_scan_summary (migration 0022).
+
+        Reads only the scan's stored metadata (getScanSummary without reading
+        headers, its sidecar and its source record, e.g. from Flywheel), never
+        its image file. runIndex is the behavioral run matched to it, or None.
+
+        Returns:
+            dict: name (acquisition label, else the file name without .nii),
+            fileName, seriesNumber, acquiredAt (aware datetime or None), dims
+            (spatial), nVolumes (None for one volume), trSeconds, runIndex and
+            parameters ({"geometry": ..., "acquisition": ..., "classification": ...}).
+        """
+        import math
+        from datetime import datetime
+
+        def plain(value):
+            """A JSON-safe copy of a parameter value, or None."""
+            if isinstance(value, bool) or isinstance(value, (int, str)): return value
+            if isinstance(value, float): return value if math.isfinite(value) else None
+            if isinstance(value, (list, tuple)):
+                items = [plain(item) for item in value]
+                return items if items and all(item is not None for item in items) else None
+            return None
+
+        summary = scan.getScanSummary(readHeaders=False)
+        source = scan.sourceMetadata if isinstance(scan.sourceMetadata, dict) else {}
+        fileRecord = source.get("file") if isinstance(source.get("file"), dict) else {}
+        header = fileRecord.get("info") if isinstance(fileRecord.get("info"), dict) else {}
+        acquisition = source.get("acquisition") if isinstance(source.get("acquisition"), dict) else {}
+
+        # each functional group is a one-item sequence: a list of one dict, or (e.g. from Flywheel) the dict itself
+        def group(name):
+            value = header.get(name)
+            if isinstance(value, list) and value: value = value[0]
+            return value if isinstance(value, dict) else {}
+        groups = {"Shared": group("SharedFunctionalGroupsSequence"), "PerFrame": group("PerFrameFunctionalGroupsSequence")}
+
+        def lookup(path):
+            parts = path.split(".")
+            value = groups[parts[0]] if parts[0] in groups else header.get(parts[0])
+            for part in parts[1:]:
+                if isinstance(value, list) and value and isinstance(value[0], dict): value = value[0]
+                value = value.get(part) if isinstance(value, dict) else None
+            return value
+
+        parameters = {}
+        sidecar = scan.sidecar if isinstance(scan.sidecar, dict) else {}
+        for name, scale, paths in cls.SCAN_PARAMETERS:
+            value = plain(sidecar.get(name))
+            if value is None:
+                for path in paths:
+                    value = plain(lookup(path))
+                    if value is None: continue
+                    if scale != 1 and isinstance(value, (int, float)) and not isinstance(value, bool): value = value * scale
+                    break
+            if value is not None: parameters[name] = value
+
+        geometry = {key: plain(summary.get(key)) for key in ("scanDims", "voxelDims", "fov", "spatialUnits", "encodingAxes", "trSeconds", "qform_code", "sform_code")}
+        classification = fileRecord.get("classification") if isinstance(fileRecord.get("classification"), dict) else {}
+        classification = {key: plain(value) for key, value in classification.items() if isinstance(key, str) and plain(value) is not None}
+
+        dims = [int(size) for size in (summary.get("scanDims") or [])]
+        fileName = " ".join((scan.name or "").split())
+        name = acquisition.get("label") or header.get("SeriesDescription") or re.sub(r"\.nii(\.gz)?$", "", fileName)
+        acquiredAt = None
+        if acquisition.get("timestamp"):
+            try:
+                acquiredAt = datetime.fromisoformat(str(acquisition["timestamp"]).replace("Z", "+00:00"))
+                if acquiredAt.utcoffset() is None: acquiredAt = None
+            except ValueError:
+                acquiredAt = None
+        series = header.get("SeriesNumber")
+        trSeconds = summary.get("trSeconds")
+        return {
+            "name": " ".join(str(name).split()) or fileName or "Scan",
+            "fileName": fileName,
+            "seriesNumber": series if type(series) is int else None,
+            "acquiredAt": acquiredAt,
+            "dims": dims[:3],
+            "nVolumes": dims[3] if len(dims) > 3 and dims[3] > 1 else None,
+            "trSeconds": float(trSeconds) if isinstance(trSeconds, (int, float)) and math.isfinite(trSeconds) and trSeconds > 0 else None,
+            "runIndex": runIndex,
+            "parameters": {"geometry": geometry, "acquisition": parameters, "classification": classification},
+        }
+
+    # ++++++++++++++++++++++++++++ _scanSummaries +++++++++++++++++++++++++++++
+    # Direct callers: _recordSavedScanSummaries; pglDatabaseViewer.
+    @classmethod
+    def _scanSummaries(cls, session):
+        """Summaries {scanIndex: _scanSummary()} of a session's MRI scans, with their matched runs.
+
+        Uses getScanRunMatches(), which reads each run's data (data.json) to
+        check its identity; a correspondence that cannot be resolved raises.
+        {} for a session without scans.
+        """
+        scans = list(session.mri.scans) if session.mri is not None else []
+        matches = session.getScanRunMatches() if scans and session.scanRunCorrespondence is not None else []
+        runOf = {scanIndex: runIndex for scanIndex, runIndex in matches}
+        return {scanIndex: cls._scanSummary(scan, runOf.get(scanIndex)) for scanIndex, scan in enumerate(scans)}
+
+    # ++++++++++++++++++++++++++ _readScanSummaries +++++++++++++++++++++++++++
+    # Direct callers: _printScanOverview; pglDatabaseViewer.
+    @staticmethod
+    def _readScanSummaries(postgres, sessionID, *, sslRootCert=None):
+        """The recorded scan summaries of a checkpoint (session_scan_summary), from one query.
+
+        Returns:
+            dict {scanIndex: summary} with the keys _scanSummary() returns ({}
+            for none, or for a database without migration 0022). None if the
+            connection was cancelled.
+        """
+        table = sql.Identifier(postgres.databaseSchema, "session_scan_summary")
+        statement = sql.SQL("""
+            SELECT scan_index, name, file_name, series_number, acquired_at, dims, n_volumes, tr_seconds, run_index, parameters
+            FROM {} WHERE session_id = %s AND summary_version = 1
+        """).format(table)
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            try:
+                rows = connection.execute(statement, (sessionID,)).fetchall()
+            except psycopg.errors.UndefinedTable:
+                return {}
+        return {
+            scanIndex: {"name": name, "fileName": fileName, "seriesNumber": series, "acquiredAt": acquiredAt, "dims": list(dims or []),
+                        "nVolumes": nVolumes, "trSeconds": trSeconds, "runIndex": runIndex, "parameters": parameters or {}}
+            for scanIndex, name, fileName, series, acquiredAt, dims, nVolumes, trSeconds, runIndex, parameters in rows
+        }
+
+    # +++++++++++++++++++++++++ _recordScanSummaries ++++++++++++++++++++++++++
+    # Direct callers: _recordSavedScanSummaries; pglDatabaseViewer.
+    @staticmethod
+    def _recordScanSummaries(postgres, sessionID, summaries, *, sslRootCert=None):
+        """Record scan summaries {scanIndex: summary} of a completed checkpoint.
+
+        Summaries already recorded are kept (rows are write-once). Returns
+        False if the connection was cancelled or the database has no
+        session_scan_summary yet (migration 0022), else True.
+        """
+        from psycopg.types.json import Jsonb
+
+        rows = []
+        for scanIndex, summary in sorted(summaries.items()):
+            if type(scanIndex) is not int or scanIndex < 0: raise ValueError(f"Invalid scan index: {scanIndex!r}")
+            rows.append((sessionID, scanIndex, summary["name"], summary["fileName"], summary["seriesNumber"], summary["acquiredAt"], list(summary["dims"]),
+                         summary["nVolumes"], summary["trSeconds"], summary["runIndex"], Jsonb(summary["parameters"])))
+        if not rows: return True
+        table = sql.Identifier(postgres.databaseSchema, "session_scan_summary")
+        statement = sql.SQL("""
+            INSERT INTO {} (session_id, scan_index, name, file_name, series_number, acquired_at, dims, n_volumes, tr_seconds, run_index, parameters)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (session_id, scan_index) DO NOTHING
+        """).format(table)
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return False
+            try:
+                with connection.transaction(), connection.cursor() as cursor:
+                    cursor.executemany(statement, rows)
+            except psycopg.errors.UndefinedTable:
+                return False
+        return True
+
+    # +++++++++++++++++++++++ _recordSavedScanSummaries +++++++++++++++++++++++
+    # Direct callers in this module: _refreshSavedSessionReaders.
+    @classmethod
+    def _recordSavedScanSummaries(cls, session, postgres, *, sslRootCert=None):
+        """After a save, record a summary of each MRI scan for listings (best effort).
+
+        Scan summaries need only the scans' stored metadata, but their matched
+        runs need each run's data, so this waits for a later reader (e.g. the
+        database viewer) when a correspondence is set and some run's data is
+        neither loaded nor local. A failure is a minor warning; the
+        checkpoint itself is saved.
+        """
+        if session.mri is None or not session.mri.scans: return
+        if session.scanRunCorrespondence is not None:
+            for run in session.runs or []:
+                protocol = getattr(run.filesystem, "protocol", None)
+                local = any(name in ("file", "local") for name in (protocol if isinstance(protocol, (tuple, list)) else (protocol,)))
+                if run.lazyIsPending("data") and not local: return
+        try:
+            summaries = cls._scanSummaries(session)
+            cls._recordScanSummaries(postgres, session.sessionID, summaries, sslRootCert=sslRootCert)
+        except Exception as error:
+            pglMessages.warning(f"Checkpoint {session.sessionID}: could not record its scan summaries ({pglMessages.formatError(error)}). Listings will load the session instead.", level=1)
+
+    # ++++++++++++++++++++++++++ _printScanOverview +++++++++++++++++++++++++++
+    # Direct callers: pglDatabaseViewer.
+    @classmethod
+    def _printScanOverview(cls, postgres, sessionID, scanIndex, *, summary=None, zone=None, sslRootCert=None):
+        """Print one MRI scan's parameters from its recorded summary (session_scan_summary).
+
+        summary supplies one already at hand (e.g. computed from the loaded
+        session) instead of reading it. Prints the scan's label, series,
+        acquisition time (in zone, e.g. the runs', else this computer's),
+        matched run, geometry and acquisition parameters.
+
+        Returns False if the scan has no recorded summary or the connection
+        was cancelled, else True.
+        """
+        import math
+
+        if summary is None:
+            summaries = cls._readScanSummaries(postgres, sessionID, sslRootCert=sslRootCert)
+            summary = (summaries or {}).get(scanIndex)
+        if summary is None: return False
+        parameters = summary["parameters"] if isinstance(summary["parameters"], dict) else {}
+        geometry, acquisition = parameters.get("geometry") or {}, parameters.get("acquisition") or {}
+
+        def number(value, unit="", scale=1, digits=4):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value): return None
+            return f"{value * scale:.{digits}g}{unit}"
+        def vector(values, unit=""):
+            if not isinstance(values, list) or not values or any(number(value) is None for value in values): return None
+            return " × ".join(number(value) for value in values) + unit
+        def text(value):
+            if isinstance(value, list): return ", ".join(str(item) for item in value) or None
+            return None if value is None or str(value).strip() == "" else " ".join(str(value).split())
+
+        sections = []
+        dims = summary["dims"]
+        # a file named after its DICOM UID (e.g. from Flywheel) shows the UID and the rest of the name separately, each short enough for one line
+        uid = re.match(r"((?:\d+\.){3,}\d+)\.(.+)$", summary["fileName"])
+        files = [("DICOM UID", uid.group(1)), ("File", f"‹DICOM UID›.{uid.group(2)}")] if uid else [("File", summary["fileName"])]
+        sections.append(("", [
+            ("Name", summary["name"]),
+            ("Series", text(summary["seriesNumber"])),
+            *files,
+            ("Acquired", summary["acquiredAt"].astimezone(zone).strftime("%B %-d, %Y at %-I:%M %p %Z") if summary["acquiredAt"] is not None else "Unknown"),
+            ("Matched run", f"Run {summary['runIndex']}" if summary["runIndex"] is not None else "None"),
+            ("Type", text(" / ".join(", ".join(value) if isinstance(value, list) else str(value) for value in (parameters.get("classification") or {}).values()))),
+        ]))
+        units = geometry.get("spatialUnits") or "mm"
+        sections.append(("Geometry", [
+            ("Dimensions", (" × ".join(str(size) for size in dims) if dims else None)),
+            ("Volumes", text(summary["nVolumes"]) or "1"),
+            ("Voxel size", vector(geometry.get("voxelDims"), f" {units}")),
+            ("Field of view", vector(geometry.get("fov"), f" {units}")),
+            ("TR", number(summary["trSeconds"], " s")),
+            ("Duration", number(summary["nVolumes"] * summary["trSeconds"], " s (volumes × TR)") if summary["nVolumes"] and summary["trSeconds"] else None),
+            # the scanner's, which can include preparation (e.g. dummy scans)
+            ("Scanner duration", number(acquisition.get("AcquisitionDuration"), " s")),
+            ("qform / sform codes", f"{geometry.get('qform_code')} / {geometry.get('sform_code')}" if geometry.get("qform_code") is not None else None),
+        ]))
+        sections.append(("Acquisition", [
+            ("TE", number(acquisition.get("EchoTime"), " ms", 1000)),
+            ("Flip angle", number(acquisition.get("FlipAngle"), "°")),
+            ("TI", number(acquisition.get("InversionTime"), " ms", 1000)),
+            ("Field strength", number(acquisition.get("MagneticFieldStrength"), " T")),
+            ("Sequence", text(acquisition.get("PulseSequenceName"))),
+            ("Acquisition type", text(acquisition.get("MRAcquisitionType"))),
+            ("Protocol", text(acquisition.get("ProtocolName"))),
+            ("Image type", text(acquisition.get("ImageType"))),
+            ("Slice thickness", number(acquisition.get("SliceThickness"), " mm")),
+            ("Slice spacing", number(acquisition.get("SpacingBetweenSlices"), " mm")),
+            ("Pixel spacing", vector(acquisition.get("PixelSpacing"), " mm")),
+        ]))
+        sections.append(("Acceleration and readout", [
+            ("Parallel imaging", text(acquisition.get("ParallelAcquisitionTechnique"))),
+            ("In-plane factor", number(acquisition.get("ParallelReductionFactorInPlane"), "×")),
+            ("Out-of-plane factor", number(acquisition.get("ParallelReductionFactorOutOfPlane"), "×")),
+            ("Multiband factor", number(acquisition.get("MultibandAccelerationFactor"), "×")),
+            ("Partial Fourier", text(acquisition.get("PartialFourier"))),
+            ("Phase encoding", text(acquisition.get("PhaseEncodingDirection") or acquisition.get("InPlanePhaseEncodingDirection"))),
+            ("Echo spacing", number(acquisition.get("EffectiveEchoSpacing"), " ms", 1000)),
+            ("Total readout time", number(acquisition.get("TotalReadoutTime"), " ms", 1000)),
+            ("Echo train length", text(acquisition.get("EchoTrainLength"))),
+            ("Pixel bandwidth", number(acquisition.get("PixelBandwidth"), " Hz/pixel")),
+        ]))
+        sections.append(("Scanner", [
+            ("Manufacturer", text(" ".join(str(value) for value in (acquisition.get("Manufacturer"), acquisition.get("ManufacturerModelName")) if value))),
+            ("Software", text(acquisition.get("SoftwareVersions"))),
+            ("Receive coil", text(acquisition.get("ReceiveCoilName"))),
+        ]))
+
+        lines = [(title, [(name, value) for name, value in entries if value is not None]) for title, entries in sections]
+        width = max(len(name) for _, entries in lines for name, _ in entries)
+        pglMessages.printHeader(f"Session {sessionID} · Scan {scanIndex}")
+        for title, entries in lines:
+            if not entries: continue
+            if title:
+                pglMessages.print()
+                pglMessages.print(f"  {title}")
+            for name, value in entries: pglMessages.print(f"  {name:<{width}} : {value}")
+        pglMessages.printHeader()
+        return True
+
     # +++++++++++++++++++++++++++++ printStorage ++++++++++++++++++++++++++++
     # User-facing database API. Also reached through print(storage=True).
     @staticmethod
@@ -9802,6 +10129,7 @@ class pglDatabase:
         # before the session switches to the checkpoint's readers, while its
         # runs still read their original (e.g. local acquisition) files
         cls._recordSavedRunSummaries(session, postgres, sslRootCert=sslRootCert)
+        cls._recordSavedScanSummaries(session, postgres, sslRootCert=sslRootCert)
 
         sessionID = session.sessionID
         saved = None
@@ -18949,9 +19277,9 @@ class pglDatabase:
         pipelineTable = sql.Identifier(postgres.databaseSchema, "pipelines")
         connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE (description, recipe_json, recipe_hash, updated_by, updated_at) ON TABLE {} TO {}").format(pipelineTable, application))
 
-        # Published matrix records, export mappings, and run summaries are append-only.
+        # Published matrix records, export mappings, and run and scan summaries are append-only.
         # Triggers additionally reject row mutation by broader-permission callers.
-        for name in ("matrix_revisions", "session_export_mappings", "session_run_summary"):
+        for name in ("matrix_revisions", "session_export_mappings", "session_run_summary", "session_scan_summary"):
             table = sql.Identifier(postgres.databaseSchema, name)
             connection.execute(sql.SQL("REVOKE ALL PRIVILEGES ON TABLE {} FROM {}").format(table, application))
             connection.execute(sql.SQL("GRANT SELECT, INSERT ON TABLE {} TO {}").format(table, application))
