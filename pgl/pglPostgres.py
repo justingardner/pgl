@@ -21,9 +21,10 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import psycopg
 from psycopg import sql
@@ -82,6 +83,17 @@ class pglPostgresTransport:
             raise ValueError(f"Unsupported connection transport: {postgres.connectionTransport}")
             
     @staticmethod
+    def _tunnelOptions(options):
+        """Connection options inside an SSH tunnel: the tunnel already encrypts, so with the default
+        sslmode "prefer" skip asking the server for TLS and GSSAPI encryption (a round trip each).
+        Stricter modes (require, verify-ca, verify-full) are kept."""
+        options = dict(options)
+        if options.get("sslmode") == "prefer":
+            options["sslmode"] = "disable"
+            options.setdefault("gssencmode", "disable")
+        return options
+
+    @staticmethod
     @contextmanager
     def _direct(options):
         connection = psycopg.connect(**options)
@@ -120,6 +132,8 @@ class pglPostgresTransport:
     # distant server). Masters are per process: a forked child starts its own.
     _masters = {}
     _mastersLock = threading.Lock()
+    # a master that answered its control socket this recently is trusted without asking again (a subprocess each time)
+    MASTER_CHECK_SECONDS = 30
     _mastersCleanupRegistered = False
 
     # ++++++++++++++++++++++++++++ _sshArguments ++++++++++++++++++++++++++++++
@@ -179,7 +193,10 @@ class pglPostgresTransport:
         key = (os.getpid(), postgres.sshHost, postgres.sshPort, postgres.sshUser or "")
         with cls._mastersLock:
             master = cls._masters.get(key)
-            if master is not None and cls._masterAlive(ssh, master): return master
+            if master is not None and master["process"].poll() is None and time.monotonic() - master.get("checked", 0) < cls.MASTER_CHECK_SECONDS: return master
+            if master is not None and cls._masterAlive(ssh, master):
+                master["checked"] = time.monotonic()
+                return master
             if master is not None: cls._stopMaster(master)
             cls._masters.pop(key, None)
 
@@ -207,6 +224,7 @@ class pglPostgresTransport:
                 cls._stopMaster(master)
                 raise
 
+            master["checked"] = time.monotonic()
             cls._masters[key] = master
             if not cls._mastersCleanupRegistered:
                 atexit.register(cls._stopMasters)
@@ -243,7 +261,7 @@ class pglPostgresTransport:
         forwardHost = f"[{host}]" if ":" in host and not host.startswith("[") else host
 
         def connectThrough(localPort):
-            tunnelOptions = dict(options)
+            tunnelOptions = cls._tunnelOptions(options)
             # Preserve the logical database hostname for TLS hostname
             # verification, while connecting to the local tunnel.
             tunnelOptions["hostaddr"] = "127.0.0.1"
@@ -269,7 +287,13 @@ class pglPostgresTransport:
                 finally:
                     connection.close()
             finally:
-                subprocess.run([ssh, "-S", master["controlPath"], "-O", "cancel", "-L", forwarding, postgres.sshHost], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                # remove the port forward without making the caller wait for it
+                def cancel():
+                    try:
+                        subprocess.run([ssh, "-S", master["controlPath"], "-O", "cancel", "-L", forwarding, postgres.sshHost], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                threading.Thread(target=cancel, name="pglSSHForwardCancel", daemon=True).start()
             return
 
         # Windows: a tunnel of its own for this connection.
@@ -366,6 +390,9 @@ class pglPostgres(pglTraitSettings):
     _configurationCache = {}
     STARTUP_TIMEOUT_SECONDS = 60
     CONNECT_TIMEOUT_SECONDS = 10
+    # how long the SSH port may take to accept a TCP connection before the host is called unreachable:
+    # a reachable host answers within a few round trips, so an unreachable one need not hold things up for long
+    REACHABILITY_TIMEOUT_SECONDS = 4
 
     # ------------------------------------------------------------
     # Derived values: not serialized separately
@@ -556,9 +583,38 @@ class pglPostgres(pglTraitSettings):
         except (OSError, ValueError, subprocess.SubprocessError):
             port = port or 22
         try:
-            socket.create_connection((host, port), timeout=cls.CONNECT_TIMEOUT_SECONDS).close()
+            socket.create_connection((host, port), timeout=cls.REACHABILITY_TIMEOUT_SECONDS).close()
         except OSError as error:
             raise cls.HostUnreachable(f"Host {host} is not reachable.") from error
+
+    @classmethod
+    def _readThroughSSHMaster(cls, location, storageOptions):
+        """The JSON document at an ssh:// location, read with `cat` over the shared OpenSSH connection
+        (pglPostgresTransport._sshMaster); None if that is unavailable or fails for a reason other than
+        the file itself, so the caller can try SFTP. A missing or unreadable file raises
+        FileNotFoundError or PermissionError, as an SFTP read would."""
+
+        if not pglPostgresTransport._sshControlMasterSupported(): return None
+        ssh = shutil.which("ssh")
+        url = urlsplit(location)
+        if ssh is None or not url.hostname or not url.path: return None
+        # the same server identity (host, port, user) as the tunnel's, so the tunnel finds this connection
+        user = unquote(url.username) if url.username is not None else storageOptions.get("username", "")
+        server = types.SimpleNamespace(sshHost=url.hostname, sshPort=url.port if url.port is not None else storageOptions.get("port", 22),
+                                       sshUser=user or "", connectTimeoutSeconds=cls.CONNECT_TIMEOUT_SECONDS)
+        try:
+            master = pglPostgresTransport._sshMaster(ssh, server)
+            path = unquote(url.path)
+            result = subprocess.run([ssh, "-S", master["controlPath"], server.sshHost, "cat -- " + shlex.quote(path)],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=cls.CONNECT_TIMEOUT_SECONDS, check=False)
+        except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            detail = result.stderr.decode("utf-8", errors="replace")
+            if "No such file or directory" in detail: raise FileNotFoundError(path)
+            if "Permission denied" in detail and "publickey" not in detail: raise PermissionError(path)
+            return None
+        return json.loads(result.stdout.decode("utf-8"))
 
     @classmethod
     def _readConfigurationDocument(cls, location, *, filesystem=None, storageOptions=None):
@@ -655,6 +711,15 @@ class pglPostgres(pglTraitSettings):
         if urlsplit(location).scheme in ("ssh", "sftp"):
             cls._requireReachableHost(location)
             options.setdefault("timeout", cls.CONNECT_TIMEOUT_SECONDS)
+            # Read it through this process's shared OpenSSH connection to the server, which the
+            # database tunnel then reuses, rather than a separate SFTP connection: a whole SSH
+            # handshake (seconds on a distant server) fewer. Falls back to SFTP if that fails.
+            data = cls._readThroughSSHMaster(location, storageOptions or {})
+            if data is not None:
+                readFilesystem = types.SimpleNamespace(protocol=("sftp", "ssh"), storage_options=dict(storageOptions or {}))
+                path = unquote(urlsplit(location).path)
+                cls._configurationCache[cacheKey] = (time.monotonic(), (readFilesystem, path, False, copy.deepcopy(data)))
+                return readFilesystem, path, False, data
 
         for attempt in range(2):
             ownedFilesystem = None
@@ -1827,19 +1892,22 @@ class pglPostgres(pglTraitSettings):
 
                     break
 
-                identity = connection.execute("SELECT current_database(), current_user").fetchone()
+                # Check the connection's identity and schema, and set the search path, in
+                # one round trip (on a distant server each round trip is a noticeable wait)
+                cursor = connection.execute(sql.SQL(
+                    "SET search_path TO {schema}, pg_catalog; "
+                    "SELECT current_database(), current_user, EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = {name}), current_schema()"
+                ).format(schema=sql.Identifier(self.databaseSchema), name=sql.Literal(self.databaseSchema)))
+                cursor.nextset()
+                database, connectedUser, schemaExists, currentSchema = cursor.fetchone()
 
-                if identity != (self.databaseName, databaseUser):
-                    raise RuntimeError(f"Unexpected connection identity: {identity}")
+                if (database, connectedUser) != (self.databaseName, databaseUser):
+                    raise RuntimeError(f"Unexpected connection identity: {(database, connectedUser)}")
 
-                schemaExists = connection.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (self.databaseSchema,)).fetchone()
-
-                if schemaExists is None:
+                if not schemaExists:
                     raise RuntimeError(f"Database schema does not exist: {self.databaseSchema}")
 
-                connection.execute(sql.SQL("SET search_path TO {}, pg_catalog").format(sql.Identifier(self.databaseSchema)))
-
-                if connection.execute("SELECT current_schema()").fetchone()[0] != self.databaseSchema:
+                if currentSchema != self.databaseSchema:
                     raise RuntimeError(f"Cannot access configured schema: {self.databaseSchema}")
 
                 if rememberPassword and store is not None and not fromSavedPassword:
