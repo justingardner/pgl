@@ -10,7 +10,7 @@
 pglVolumeViewer combines the volume viewing of mrTools:
 
 - mlrVol: three linked orthogonal views (click one to move the others),
-  typed voxel and world coordinates, the header and its qform/sform, header
+  typed voxel and magnet coordinates, the header and its qform/sform, header
   transform adjustments, and a second volume overlaid to check alignment.
 - mrLoadRet: a 3D view of three crossing planes that can be rotated, single
   planes, and three slices with the 3D view.
@@ -18,13 +18,12 @@ pglVolumeViewer combines the volume viewing of mrTools:
   slices, frames or scans at once.
 
 Display convention (as mlrVol): sagittal with anterior to the right, coronal
-and axial with the subject's right on screen right (neurological; the
-Radiological option flips them), superior up in sagittal and coronal, and
+and axial with the subject's right on screen right (neurological), superior up in sagittal and coronal, and
 anterior up in axial. Each scan's voxel planes are shown as stored, without
 resampling, assigned to the anatomical axis nearest to each voxel axis by the
 scan's transform. Voxels are drawn at their true aspect ratio.
 
-Several scans can be loaded together. The cursor is kept in world (scanner)
+Several scans can be loaded together. The cursor is kept in magnet (scanner)
 coordinates, so moving between scans of different geometry keeps the same
 place in the head.
 
@@ -236,20 +235,19 @@ class _pglViewerVolume:
         return "".join(letters)
 
     # =====================================================================
-    def sliceGeometry(self, view, radiological=False):
+    def sliceGeometry(self, view):
         """How to cut and draw one view: the voxel axes it slices and shows across and up, the flips, and the edge letters."""
         sliceWorld, horizontalWorld, verticalWorld = VIEW_AXES[view]
         voxelAxis, direction, _ = self.orientation()
-        screenSign = -1 if radiological and view != "sagittal" else 1
         kS, kH, kV = voxelAxis[sliceWorld], voxelAxis[horizontalWorld], voxelAxis[verticalWorld]
         negative, positive = WORLD_LETTERS[horizontalWorld]
         return {
             "view": view, "kS": kS, "kH": kH, "kV": kV,
-            "flipH": direction[horizontalWorld] * screenSign < 0, "flipV": direction[verticalWorld] > 0,
+            "flipH": direction[horizontalWorld] < 0, "flipV": direction[verticalWorld] > 0,
             "nS": self.shape3[kS], "nH": self.shape3[kH], "nV": self.shape3[kV],
             "pixelSize": (self.zooms[kH], self.zooms[kV]),
             # left, right, top, bottom
-            "letters": ((positive, negative) if screenSign < 0 else (negative, positive)) + WORLD_LETTERS[verticalWorld][::-1],
+            "letters": (negative, positive) + WORLD_LETTERS[verticalWorld][::-1],
         }
 
     # =====================================================================
@@ -394,6 +392,18 @@ def _uncompressedCopy(path, cacheDirectory, *, limitBytes=10e9):
     return copy
 
 
+# =========================================================================
+def _steadyNumbers(widget):
+    """Draw a widget's digits all the same width (tabular figures), so its numbers stay in place as they change."""
+    font = QFont(widget.font())
+    try:
+        font.setFeature(QFont.Tag("tnum"), 1)
+    except (AttributeError, TypeError):
+        font.setStyleHint(QFont.Monospace)
+    widget.setFont(font)
+    return widget
+
+
 ###########################################################################
 # Display widgets
 ###########################################################################
@@ -423,7 +433,6 @@ class _pglSliceView(QWidget):
         self.letters = ("", "", "", "")
         self.title, self.detail = "", ""
         self.showCrosshair = True
-        self.smooth = False
         self.active = False
         self.dragButton = None
         self.lastPos = None
@@ -474,7 +483,6 @@ class _pglSliceView(QWidget):
         painter.drawText(QRectF(8, 2, self.width() - 16, self.TITLE), Qt.AlignRight | Qt.AlignVCenter, self.detail)
         rect = self.imageRect()
         if self.image is None or rect.isEmpty(): return
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, self.smooth)
         painter.drawImage(rect, self.image)
         if self.overlay is not None: painter.drawImage(rect, self.overlay)
         # crosshairs through the cursor voxel's center
@@ -559,7 +567,6 @@ class _pgl3DView(QWidget):
         self.cursorMM = (0.5, 0.5, 0.5)
         self.azimuth, self.elevation = self.DEFAULT_VIEW
         self.zoom = 1.0
-        self.smooth = False
         self.showCrosshair = True
         self.title = "3D"
         self.lastPos = None
@@ -599,7 +606,6 @@ class _pgl3DView(QWidget):
         painter.setPen(QColor("#9aa0a6"))
         painter.drawText(QRectF(8, 2, self.width() - 16, 20), Qt.AlignRight | Qt.AlignVCenter, f"rotate {self.azimuth:.0f}°  tilt {self.elevation:.0f}°")
         if not self.planes: return
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, self.smooth)
         painter.setRenderHint(QPainter.Antialiasing, True)
         pieces = []
         for view, (image, corners, split) in self.planes.items():
@@ -695,7 +701,6 @@ class _pglMontageView(QWidget):
         self.current = None
         self.cursor = None
         self.title = ""
-        self.smooth = False
         self.showCrosshair = True
         self.setMinimumSize(180, 180)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -754,7 +759,6 @@ class _pglMontageView(QWidget):
         painter.drawText(QRectF(8, 2, self.width() - 16, 20), Qt.AlignLeft | Qt.AlignVCenter, self.title)
         grid = self.layout()
         if grid is None: return
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, self.smooth)
         font.setPixelSize(10); painter.setFont(font)
         for index, image in enumerate(self.tiles):
             rect = self.tileRect(index, grid)
@@ -804,6 +808,10 @@ class _pglSliderRow(QWidget):
     valueChanged = Signal(int)
     playToggled = Signal(bool)
     LABEL_WIDTH = 150
+    # the "of …" label beside the spin box: fixed, so the slider does not resize as its text changes
+    OF_WIDTH = 190
+    # room at the right end for an extra control (e.g. the frame rate), kept in every row so the sliders line up
+    EXTRA_WIDTH = 84
 
     # =====================================================================
     def __init__(self, label, *, play=False, extra=None):
@@ -832,16 +840,21 @@ class _pglSliderRow(QWidget):
         self.slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.spin = QSpinBox()
         self.spin.setFixedWidth(84)
+        self.spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        _steadyNumbers(self.spin)
         self.spin.setKeyboardTracking(False)
         self.ofLabel = QLabel()
         self.ofLabel.setObjectName("ofLabel")
-        self.ofLabel.setMinimumWidth(70)
+        self.ofLabel.setFixedWidth(self.OF_WIDTH)
+        _steadyNumbers(self.ofLabel)
         layout.addWidget(self.leftEnd)
         layout.addWidget(self.slider, stretch=1)
         layout.addWidget(self.rightEnd)
         layout.addWidget(self.spin)
         layout.addWidget(self.ofLabel)
-        if extra is not None: layout.addWidget(extra)
+        slot = extra if extra is not None else QWidget()
+        slot.setFixedWidth(self.EXTRA_WIDTH)
+        layout.addWidget(slot)
         self.slider.valueChanged.connect(self.sliderChanged)
         self.spin.valueChanged.connect(self.spinChanged)
 
@@ -877,7 +890,10 @@ class _pglSliderRow(QWidget):
             self.slider.setValue(int(value))
             self.spin.setValue(int(value))
         if label is not None: self.label.setText(label)
-        self.ofLabel.setText(of if of is not None else f"of {count}")
+        text = of if of is not None else f"of {count}"
+        # a long scan name is shortened to fit, and shown whole in the tooltip
+        self.ofLabel.setText(self.ofLabel.fontMetrics().elidedText(text, Qt.ElideMiddle, self.OF_WIDTH))
+        self.ofLabel.setToolTip(text)
         self.leftEnd.setText(ends[0]); self.rightEnd.setText(ends[1])
 
 
@@ -896,7 +912,7 @@ class pglVolumeViewer(QDialog):
             3D, 3D, a single sagittal, coronal or axial plane, or all slices,
             frames or scans at once.
         Position: sliders and boxes for each slice (voxel indices, from 0)
-            and for world coordinates (mm); click or drag in a view, scroll
+            and for magnet coordinates (mm); click or drag in a view, scroll
             to step its slice. Arrow keys step the slice (up/down) and the
             frame (left/right); space plays frames.
         Frames and scans: sliders with play buttons to animate.
@@ -934,7 +950,7 @@ class pglVolumeViewer(QDialog):
         self.previousMultiMode = "three"
         self.montageOrientation = "axial"
         self.colormap, self.gamma = "gray", 1.0
-        self.radiological, self.crosshair, self.smooth = False, True, False
+        self.crosshair = True
         self.activeView = "axial"
         self.hoverVoxel = None
         self.overlayIndex, self.overlayAlpha = None, 0.5
@@ -1101,13 +1117,11 @@ class pglVolumeViewer(QDialog):
             button = QToolButton(); button.setText(text); button.setCheckable(True); button.setChecked(checked); button.setToolTip(tip)
             return button
         self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
-        self.smoothButton = toggle("Smooth", "Interpolate between voxels when drawing", False)
-        self.radiologicalButton = toggle("Radiological", "Show the subject's right on screen left in coronal and axial views", False)
         self.headerButton = toggle("Header", "Show the scan's header, qform and sform, and alignment tools", False)
         for widget in (self.scanSelector, self.viewSelector, self.orientationSelector): bar.addWidget(widget)
         bar.addStretch(1)
         for widget in (self.colormapSelector, barLabel("Contrast"), self.windowLow, barLabel("to"), self.windowHigh, self.autoButton,
-                       barLabel("γ"), self.gammaSpin, self.crosshairButton, self.smoothButton, self.radiologicalButton, self.headerButton):
+                       barLabel("γ"), self.gammaSpin, self.crosshairButton, self.headerButton):
             bar.addWidget(widget)
         root.addWidget(topBar)
 
@@ -1141,13 +1155,14 @@ class pglVolumeViewer(QDialog):
         worldLayout = QHBoxLayout(worldRow)
         worldLayout.setContentsMargins(0, 0, 0, 0)
         worldLayout.setSpacing(8)
-        worldTitle = QLabel("World (mm)"); worldTitle.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
+        worldTitle = QLabel("Magnet (mm)"); worldTitle.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
         worldLayout.addWidget(worldTitle)
         self.worldSpins = []
         for letter in ("R", "A", "S"):
             label = QLabel(letter); label.setObjectName("sliderEnd")
             spin = QDoubleSpinBox(); spin.setRange(-100000, 100000); spin.setDecimals(1); spin.setKeyboardTracking(False); spin.setFixedWidth(96)
-            spin.setToolTip(f"World coordinate toward {letter} (mm); type one to move there")
+            spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter); _steadyNumbers(spin)
+            spin.setToolTip(f"Magnet coordinate toward {letter} (mm), through the scan's transform; type one to move there")
             spin.valueChanged.connect(self.worldChanged)
             worldLayout.addWidget(label); worldLayout.addWidget(spin)
             self.worldSpins.append(spin)
@@ -1223,8 +1238,6 @@ class pglVolumeViewer(QDialog):
         self.autoButton.clicked.connect(self.autoWindow)
         self.gammaSpin.valueChanged.connect(self.gammaChanged)
         self.crosshairButton.toggled.connect(self.displayOptionsChanged)
-        self.smoothButton.toggled.connect(self.displayOptionsChanged)
-        self.radiologicalButton.toggled.connect(self.displayOptionsChanged)
         self.headerButton.toggled.connect(self.headerPanel.setVisible)
         for view in self.sliceViews.values():
             view.picked.connect(self.picked)
@@ -1263,11 +1276,10 @@ class pglVolumeViewer(QDialog):
         if colormap in COLORMAPS: self.colormap = colormap
         orientation = self.preferences.value("montageOrientation")
         if orientation in VIEW_NAMES: self.montageOrientation = orientation
-        for name, button in (("radiological", self.radiologicalButton), ("crosshair", self.crosshairButton), ("smooth", self.smoothButton)):
-            value = self.preferences.value(name)
-            if value is not None:
-                with QSignalBlocker(button): button.setChecked(value in (True, "true", "1", 1))
-        self.radiological, self.crosshair, self.smooth = self.radiologicalButton.isChecked(), self.crosshairButton.isChecked(), self.smoothButton.isChecked()
+        value = self.preferences.value("crosshair")
+        if value is not None:
+            with QSignalBlocker(self.crosshairButton): self.crosshairButton.setChecked(value in (True, "true", "1", 1))
+        self.crosshair = self.crosshairButton.isChecked()
         with QSignalBlocker(self.viewSelector): self.viewSelector.setCurrentIndex(self.viewSelector.findData(self.mode))
         with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
         with QSignalBlocker(self.orientationSelector): self.orientationSelector.setCurrentIndex(self.orientationSelector.findData(self.montageOrientation))
@@ -1278,9 +1290,7 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("viewMode", self.mode)
         self.preferences.setValue("colormap", self.colormap)
         self.preferences.setValue("montageOrientation", self.montageOrientation)
-        self.preferences.setValue("radiological", self.radiological)
         self.preferences.setValue("crosshair", self.crosshair)
-        self.preferences.setValue("smooth", self.smooth)
 
     # =====================================================================
     def closeEvent(self, event):
@@ -1438,8 +1448,9 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def displayOptionsChanged(self, *args):
-        self.crosshair, self.smooth, self.radiological = self.crosshairButton.isChecked(), self.smoothButton.isChecked(), self.radiologicalButton.isChecked()
-        self.updateControls()
+        self.crosshair = self.crosshairButton.isChecked()
+        self.updateInfo()
+        self.render()
         self.render()
 
     # =====================================================================
@@ -1456,15 +1467,15 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def picked(self, view, col, row):
         """A click or drag in a view: move the cursor there (the other views follow)."""
-        geometry = self.vol.sliceGeometry(view, self.radiological)
+        geometry = self.vol.sliceGeometry(view)
         self.setActiveView(view)
         self.setCursor(_pglViewerVolume.pixelToVoxel(geometry, col, row, self.cursor))
 
     # =====================================================================
     def hovered(self, view, pixel):
-        """The pointer over a view: show the voxel under it (as mlrVol), or the cursor again when it leaves."""
+        """The pointer over a view: with crosshairs off, show the voxel under it (as mlrVol), or the cursor again when it leaves."""
         if pixel is None: self.hoverVoxel = None
-        else: self.hoverVoxel = _pglViewerVolume.pixelToVoxel(self.vol.sliceGeometry(view, self.radiological), pixel[0], pixel[1], self.cursor)
+        else: self.hoverVoxel = _pglViewerVolume.pixelToVoxel(self.vol.sliceGeometry(view), pixel[0], pixel[1], self.cursor)
         self.updateInfo()
 
     # =====================================================================
@@ -1505,7 +1516,7 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def tileClicked(self, index, col, row):
         """A click on a montage tile: choose that slice, frame or scan, and the point in it."""
-        geometry = self.vol.sliceGeometry(self.montageOrientation, self.radiological)
+        geometry = self.vol.sliceGeometry(self.montageOrientation)
         if self.mode == "slices":
             voxel = _pglViewerVolume.pixelToVoxel(geometry, col, row, self.cursor)
             voxel[geometry["kS"]] = self.montageSlices()[index]
@@ -1560,14 +1571,20 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def updateInfo(self):
-        """The line under the controls: the voxel under the pointer (or the cursor), its world coordinates and value."""
+        """The line under the controls: the cursor's voxel, magnet coordinates and value (with crosshairs off, those under the pointer).
+
+        Each number has a fixed width (the line is monospaced), so the line stays in place as they change.
+        """
         vol = self.vol
-        voxel = self.hoverVoxel or self.cursor
-        world = vol.voxelToWorld(voxel)
-        value = vol.frame(self.frameIndex())[tuple(voxel)]
-        prefix = "Pointer" if self.hoverVoxel else "Cursor"
-        text = (f"{prefix}  voxel [{voxel[0]}, {voxel[1]}, {voxel[2]}]   world ({world[0]:.1f}, {world[1]:.1f}, {world[2]:.1f}) mm   "
-                f"value {value:.6g}   frame {self.frameIndex()}")
+        pointer = self.hoverVoxel is not None and not self.crosshair
+        voxel = self.hoverVoxel if pointer else self.cursor
+        magnet = vol.voxelToWorld(voxel)
+        value = float(vol.frame(self.frameIndex())[tuple(voxel)])
+        voxelText = ", ".join(f"{voxel[k]:>{len(str(vol.shape3[k] - 1))}d}" for k in range(3))
+        magnetText = ", ".join(f"{coordinate:6.1f}" for coordinate in magnet)
+        valueText = f"{value:>8.0f}" if value.is_integer() and abs(value) < 1e7 else f"{value:>8.4g}"
+        frameText = f"   frame {self.frameIndex():>{len(str(max(vol.nFrames - 1, 0)))}d}" if vol.nFrames > 1 else ""
+        text = f"{'Pointer' if pointer else 'Cursor ':7s}  voxel [{voxelText}]   magnet ({magnetText}) mm   value {valueText}{frameText}"
         if self.message: text += f"   ·   {self.message}"
         self.infoLine.setText(text)
 
@@ -1584,12 +1601,12 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def renderSlice(self, view):
         vol = self.vol
-        geometry = vol.sliceGeometry(view, self.radiological)
+        geometry = vol.sliceGeometry(view)
         plane = _pglViewerVolume.cutSlice(vol.frame(self.frameIndex()), geometry, self.cursor[geometry["kS"]])
         image = _toImage(plane, vol.displayWindow(), self.colormap, self.gamma)
         overlay = self.overlayImage(geometry) if self.overlayIndex is not None else None
         widget = self.sliceViews[view]
-        widget.showCrosshair, widget.smooth = self.crosshair, self.smooth
+        widget.showCrosshair = self.crosshair
         widget.setContent(image, geometry["pixelSize"], _pglViewerVolume.voxelToPixel(geometry, self.cursor), geometry["letters"],
                           view.capitalize(), f"slice {self.cursor[geometry['kS']]} of {geometry['nS']}", overlay)
 
@@ -1616,17 +1633,17 @@ class pglVolumeViewer(QDialog):
         frame = vol.frame(self.frameIndex())
         for view in VIEW_NAMES:
             if not self.planeChecks[view].isChecked(): continue
-            # always neurological here: the box itself shows which way is right
-            geometry = vol.sliceGeometry(view, False)
+            # the plane as the 2D views show it (the box itself shows which way is right)
+            geometry = vol.sliceGeometry(view)
             plane = _pglViewerVolume.cutSlice(frame, geometry, self.cursor[geometry["kS"]])
             col, row = _pglViewerVolume.voxelToPixel(geometry, self.cursor)
             planes[view] = (_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), corners[view], (col + 0.5, row + 0.5))
-        self.view3D.smooth, self.view3D.showCrosshair = self.smooth, self.crosshair
+        self.view3D.showCrosshair = self.crosshair
         self.view3D.setContent(planes, extent, (cx, cy, cz), "3D")
 
     # =====================================================================
     def montageSlices(self):
-        geometry = self.vol.sliceGeometry(self.montageOrientation, self.radiological)
+        geometry = self.vol.sliceGeometry(self.montageOrientation)
         return list(range(0, geometry["nS"], self.stepSpin.value()))
 
     # =====================================================================
@@ -1639,10 +1656,10 @@ class pglVolumeViewer(QDialog):
         """All slices of the chosen plane, the cursor's slice in every frame, or the cursor's slice in every scan."""
         vol = self.vol
         view = self.montageOrientation
-        geometry = vol.sliceGeometry(view, self.radiological)
+        geometry = vol.sliceGeometry(view)
         window = vol.displayWindow()
         cursorPixel = _pglViewerVolume.voxelToPixel(geometry, self.cursor)
-        self.montage.smooth, self.montage.showCrosshair = self.smooth, self.crosshair
+        self.montage.showCrosshair = self.crosshair
         if self.mode == "slices":
             frame = vol.frame(self.frameIndex())
             slices = self.montageSlices()
@@ -1672,7 +1689,7 @@ class pglVolumeViewer(QDialog):
         else:
             tiles, labels, sizes = [], [], []
             for index, other in enumerate(self.volumes):
-                otherGeometry = other.sliceGeometry(view, self.radiological)
+                otherGeometry = other.sliceGeometry(view)
                 voxel = self.cursor if index == self.scanIndex else other.worldToVoxel(self.world)
                 plane = _pglViewerVolume.cutSlice(other.frame(self.frameIndex(other)), otherGeometry, voxel[otherGeometry["kS"]])
                 tiles.append(_toImage(plane, other.displayWindow(), self.colormap, self.gamma))
@@ -1749,7 +1766,7 @@ class pglVolumeViewer(QDialog):
             table.setFixedHeight(4 * 22 + 4)
             table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             table.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            table.setToolTip(f"The {name}: voxel (column, from 0) to world (mm); edit a value to change it in this viewer")
+            table.setToolTip(f"The {name}: voxel (column, from 0) to magnet coordinates (mm); edit a value to change it in this viewer")
             table.itemChanged.connect(partial(self.matrixEdited, name))
             layout.addWidget(table)
             self.matrixTables[name] = table
@@ -1791,7 +1808,7 @@ class pglVolumeViewer(QDialog):
             button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         layout.addLayout(grid)
         self.shiftSpins, self.rotateSpins = [], []
-        for title, spins, suffix, tip in (("Shift (mm)", self.shiftSpins, " mm", "Move the scan in the world toward R, A, S"),
+        for title, spins, suffix, tip in (("Shift (mm)", self.shiftSpins, " mm", "Move the scan in magnet coordinates toward R, A, S"),
                                            ("Rotate (°)", self.rotateSpins, "°", "Rotate the scan about its center: about the R (tilt), A (roll) and S (turn) axes")):
             row = QHBoxLayout()
             label = QLabel(title); label.setFixedWidth(78); label.setToolTip(tip)
@@ -1806,7 +1823,7 @@ class pglVolumeViewer(QDialog):
             row.addWidget(apply, stretch=1)
             layout.addLayout(row)
         note("Swaps and flips change which way the voxel axes point (the image is redrawn in its new orientation). "
-             "Shifts and rotations move the scan in the world, which changes how it lines up with the other scans (see Overlay). "
+             "Shifts and rotations move the scan in magnet coordinates, which changes how it lines up with the other scans (see Overlay). "
              "Changes stay in this viewer; nothing is saved to the scan.")
 
         section("Overlay")
