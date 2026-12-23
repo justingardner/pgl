@@ -20,7 +20,7 @@ from threading import Lock, Thread, local
 
 from datetime import datetime
 
-from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot
+from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
@@ -696,6 +696,8 @@ class pglDatabaseViewer(QDialog):
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default
     SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"))
     RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"))
+    # how long a session's summary must stay shown before the session loads in the background
+    PRELOAD_DELAY_MS = 1000
 
     # =====================================================================
     def __init__(self):
@@ -875,6 +877,8 @@ class pglDatabaseViewer(QDialog):
         # display() draws with matplotlib, which is not safe on two threads at once
         self.displayLock = Lock()
         self.workerLock = Lock()
+        # sessions loaded ahead (preloadSessionJob) load one at a time
+        self.preloadLock = Lock()
         _pglThreadOutput.install()
         # loaded sessions and the run summaries read so far, used only on the worker
         # thread, for the status check (generation) they belong to
@@ -1334,14 +1338,18 @@ class pglDatabaseViewer(QDialog):
     def preloadSessionJob(self, generation, sessionID, settingsName):
         """Worker: load a session ahead of a click on one of its runs, or a double-click on it (which report any failure).
 
-        Skipped if the user has moved on to another session before it starts.
+        One at a time: over a slow link, several loads at once take all of its
+        bandwidth and the quick database reads (summaries) time out. Skipped
+        if the user has moved on to another session before its turn comes.
         """
-        wanted = sessionID == self.runSession or (self.shownRun is not None and self.shownRun[0] == sessionID)
-        if generation != self.sessionGeneration or not wanted: return
-        try:
-            self.workerSession(generation, sessionID, settingsName)
-        except _pglSessionLoadFailed:
-            pass
+        def wanted(): return generation == self.sessionGeneration and (sessionID == self.runSession or (self.shownRun is not None and self.shownRun[0] == sessionID))
+        if not wanted(): return
+        with self.preloadLock:
+            if not wanted(): return
+            try:
+                self.workerSession(generation, sessionID, settingsName)
+            except _pglSessionLoadFailed:
+                pass
 
     # =====================================================================
     def readRunTimesJob(self, generation, session, record):
@@ -1503,9 +1511,16 @@ class pglDatabaseViewer(QDialog):
         settingsName = self.databaseSelector.currentText() or None
         if mode == "summary":
             Thread(target=self.makeSummaryViewJob, args=(self.sessionGeneration, key, self.connectedPostgres), name="pglDatabaseSummary", daemon=True).start()
-            self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.preloadSessionJob, self.sessionGeneration, sessionID, settingsName))
+            # load the session ahead only if it is still shown a moment later, not for each session clicked past
+            QTimer.singleShot(self.PRELOAD_DELAY_MS, partial(self.preloadIfShown, self.sessionGeneration, sessionID, settingsName))
         else:
             self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeViewJob, self.sessionGeneration, key, settingsName, self.connectedPostgres))
+
+    # =====================================================================
+    def preloadIfShown(self, generation, sessionID, settingsName):
+        """Load a session ahead (preloadSessionJob) if it, or one of its runs, is still shown."""
+        if generation != self.sessionGeneration or self.shownRun is None or self.shownRun[0] != sessionID: return
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.preloadSessionJob, generation, sessionID, settingsName))
 
     # =====================================================================
     def changeView(self, runView):

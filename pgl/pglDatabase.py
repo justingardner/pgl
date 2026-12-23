@@ -28695,9 +28695,9 @@ class pglCheckpointFilesystem(AbstractFileSystem):
     protocol = "pglcheckpoint"
     cachable = False
 
-    # local copies of remote checkpoint files (see cachingTo). Files under
-    # mne/, mri/ and derived/ have caches of their own, and larger files are
-    # read when needed rather than copied.
+    # local copies of remote checkpoint files (see cachingTo). Payloads under
+    # mne/, mri/ and derived/ have caches of their own (their JSON descriptors
+    # are kept here), and larger files are read when needed rather than copied.
     _fileCacheDirectory = ContextVar("pglCheckpointFileCache", default=None)
     fileCacheBytes = 64 * 1024 * 1024
     fileCacheSkipped = ("mne/", "mri/", "derived/")
@@ -28937,7 +28937,7 @@ class pglCheckpointFilesystem(AbstractFileSystem):
     # +++++++++++++++++++++++++++++ _cachePath ++++++++++++++++++++++++++++++
     def _cachePath(self, name):
         """Where a checkpoint file's local copy belongs, or None if it is not cached."""
-        if self._fileCache is None or name.startswith(self.fileCacheSkipped): return None
+        if self._fileCache is None or (name.startswith(self.fileCacheSkipped) and not name.endswith(".json")): return None
         if self._payloads[name]["size_bytes"] > self.fileCacheBytes: return None
         return self._fileCache.joinpath(*name.split("/"))
 
@@ -29035,6 +29035,30 @@ class pglCheckpointFilesystem(AbstractFileSystem):
                         self._prefetched[candidate] = content
                         self._writeCachedFile(candidate, content)
 
+    # ++++++++++++++++++++++++++++ _readCompressed +++++++++++++++++++++++++++
+    # JSON compresses about six times, so over a slow link a large JSON file
+    # (e.g. history.json, mri/mri.json) is much quicker read compressed.
+    compressedReadBytes = 64 * 1024
+
+    def _readCompressed(self, name):
+        """A large JSON file's verified bytes, read compressed (pglSSHFilesystem.readMany), or None.
+
+        None for other files, other storage, or any failure, which are left to
+        an ordinary read.
+        """
+        record = self._payloads[name]
+        if self._accessContext is None or not name.endswith(".json") or record["size_bytes"] < self.compressedReadBytes: return None
+        location = record["locations"][0]
+        try:
+            filesystem, root = self._resolveLocation(location)
+            if not hasattr(filesystem, "readMany"): return None
+            contents = filesystem.readMany([posixpath.join(root, location["object_key"])], [record["size_bytes"]])
+        except Exception:
+            return None
+        content = contents[0] if contents else None
+        if content is None or len(content) != record["size_bytes"] or hashlib.sha256(content).hexdigest() != record["sha256"]: return None
+        return content
+
     # +++++++++++++++++++++++++++++++ _open +++++++++++++++++++++++++++++++++
     def _open(self, path, mode="rb", **kwargs):
         """Return fully verified bytes, trying eligible replicas in order.
@@ -29071,6 +29095,10 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         content = self._prefetched.get(entry["name"])
         if content is None: content = self._readCachedFile(entry["name"])
         if content is not None: return io.BytesIO(content)
+        content = self._readCompressed(entry["name"])
+        if content is not None:
+            self._writeCachedFile(entry["name"], content)
+            return io.BytesIO(content)
 
         for location in record["locations"]:
             backendID = location["backend_id"]
