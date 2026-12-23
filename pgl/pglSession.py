@@ -2969,6 +2969,34 @@ class pglSession(pglActionable, pglHelp):
 
         Used by print() and by loadSession, which supplies a summary built
         from checkpoint metadata so loading need not read behavioral runs.
+        Adds what only the session knows (its mrTools export and saved
+        notebooks) and prints with _printOverview.
+        """
+        # Latest mrTools export, found the way openMLR() finds it, without a picker.
+        mlrExport = None
+        if getattr(self, "mri", None) is not None:
+            try:
+                mlrExport = next(iter(self.mri._candidateMLRDirectories()), None)
+            except (TypeError, ValueError, OSError):
+                mlrExport = None
+        if mlrExport is not None:
+            mlrExport = Path(mlrExport).expanduser()
+            mlrExport = str(mlrExport) + ("" if (mlrExport / "mrSession.mat").is_file() else " (not found)")
+
+        # Saved notebook names in first-saved order; (n=) counts saves sharing a name.
+        notebookCounts = {}
+        for item in self._savedNotebooks(): notebookCounts[item["name"]] = notebookCounts.get(item["name"], 0) + 1
+
+        self._printOverview(sessionInfo, mlrExport="None" if mlrExport is None else mlrExport, notebookCounts=notebookCounts)
+
+    # +++++++++++++++++++++++++++++ _printOverview ++++++++++++++++++++++++++
+    @staticmethod
+    def _printOverview(sessionInfo, *, mlrExport=None, notebookCounts=None):
+        """Print the session overview block (the top of print()) from an info()-style dictionary.
+
+        Needs no session, so pglDatabase can print it from the catalog alone
+        (_printSessionOverview). mlrExport (text) and notebookCounts ({name:
+        count}) come from a loaded session; None leaves that line out.
         """
         from datetime import datetime
         from zoneinfo import ZoneInfo
@@ -3011,29 +3039,14 @@ class pglSession(pglActionable, pglHelp):
         checkpointName = sessionInfo["checkpointName"]
         information = {}
 
-        # Latest mrTools export, found the way openMLR() finds it, without a picker.
-        mlrExport = None
-        if getattr(self, "mri", None) is not None:
-            try:
-                mlrExport = next(iter(self.mri._candidateMLRDirectories()), None)
-            except (TypeError, ValueError, OSError):
-                mlrExport = None
-        if mlrExport is not None:
-            mlrExport = Path(mlrExport).expanduser()
-            mlrExport = str(mlrExport) + ("" if (mlrExport / "mrSession.mat").is_file() else " (not found)")
-
-        information["Acquired"] = self._formatAcquisitionDateTime(sessionInfo["acquisitionDateTime"])
+        information["Acquired"] = pglSession._formatAcquisitionDateTime(sessionInfo["acquisitionDateTime"])
         information["Experiment"] = displayLabels(sessionInfo["experimentNames"])
         information["Subject"] = displayLabels(sessionInfo["subjectIDs"])
         information["Runs"] = sessionInfo["nRuns"]
         information["MEG/EEG data"] = "Attached" if sessionInfo["hasMNE"] else "None"
-        information["MRI data"] = f"{sessionInfo['nScans']} scans" if sessionInfo["hasMRI"] else "None"
-        information["mlrExport"] = "None" if mlrExport is None else mlrExport
-
-        # Saved notebook names in first-saved order; (n=) counts saves sharing a name.
-        notebookCounts = {}
-        for item in self._savedNotebooks(): notebookCounts[item["name"]] = notebookCounts.get(item["name"], 0) + 1
-        information["Notebooks"] = displayText(", ".join(name + (f" (n={count})" if count > 1 else "") for name, count in notebookCounts.items())) if notebookCounts else "None"
+        information["MRI data"] = ("Attached" if sessionInfo["nScans"] is None else f"{sessionInfo['nScans']} scans") if sessionInfo["hasMRI"] else "None"
+        if mlrExport is not None: information["mlrExport"] = mlrExport
+        if notebookCounts is not None: information["Notebooks"] = displayText(", ".join(name + (f" (n={count})" if count > 1 else "") for name, count in notebookCounts.items())) if notebookCounts else "None"
 
         information["Checkpoint"] = displayText(checkpointName) if checkpointName is not None and checkpointName.strip() else "Not set"
 

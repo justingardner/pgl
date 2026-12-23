@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 import subprocess
 import sys
-from threading import Thread, local
+from threading import Lock, Thread, local
 
 from datetime import datetime
 
@@ -230,12 +230,13 @@ class _pglSessionLoadFailed(Exception):
 
 
 class _pglSessionWorker:
-    """One background thread for everything that reads a loaded session.
+    """One background thread that runs jobs reading sessions, one at a time.
 
     Sessions load their contents lazily, and two threads must not load the
-    same contents at once, so every session read (loading, run summaries,
-    display() and print()) runs here, one job at a time. Jobs run in priority
-    order, so a clicked run is shown before the remaining run summaries.
+    same contents at once, so every read of a session (loading, run
+    summaries, display() and print()) runs on one of these (see
+    _pglSessionWorkers). Jobs run in priority order, so a clicked run is
+    shown before the remaining run summaries.
     """
     SHOW, LOAD, TIMES, TASKS = range(4)
 
@@ -263,6 +264,46 @@ class _pglSessionWorker:
                 pass  # The viewer closed while a job was running.
             except Exception as error:
                 pglMessages.warning(f"Database viewer background job failed: {pglMessages.formatError(error)}", level=1)
+
+
+# =========================================================================
+class _pglSessionWorkers:
+    """A few _pglSessionWorker threads, so that different sessions load side by side.
+
+    A session load cannot be interrupted, and on a distant server takes
+    seconds; with one thread, clicking a second session would wait for the
+    first. All the jobs of one session run on one thread at a time (sessions
+    load lazily and are not safe to read from two threads): a session's jobs
+    go to the thread already running its jobs, otherwise to the least busy.
+    """
+
+    # =====================================================================
+    def __init__(self, count=3):
+        self.workers = [_pglSessionWorker() for _ in range(count)]
+        self.pending = [0] * count
+        self.assigned = {}      # sessionID: (worker index, jobs not yet finished)
+        self.lock = Lock()
+
+    # =====================================================================
+    def submit(self, sessionID, priority, job):
+        """Run job() (which reads only this session) after the session's earlier jobs of the same or higher priority."""
+        with self.lock:
+            index, outstanding = self.assigned.get(sessionID, (None, 0))
+            if index is None: index = min(range(len(self.workers)), key=lambda worker: self.pending[worker])
+            self.assigned[sessionID] = (index, outstanding + 1)
+            self.pending[index] += 1
+        self.workers[index].submit(priority, partial(self.run, sessionID, index, job))
+
+    # =====================================================================
+    def run(self, sessionID, index, job):
+        try:
+            job()
+        finally:
+            with self.lock:
+                self.pending[index] -= 1
+                _, outstanding = self.assigned[sessionID]
+                if outstanding > 1: self.assigned[sessionID] = (index, outstanding - 1)
+                else: del self.assigned[sessionID]
 
 
 # =========================================================================
@@ -373,20 +414,13 @@ class _pglCheckpointBox(_pglBox):
 
     # =====================================================================
     @classmethod
-    def menuText(cls, record):
-        """How the session is listed in the checkpoint selector."""
-        if record["origin"] == "raw": return f"{cls.formatTime(record['acquiredAt'])} (raw {record['sessionID']})"
-        return f"{record['checkpointName'] or 'Checkpoint'} ({record['sessionID']})"
-
-    # =====================================================================
-    @classmethod
     def tooltip(cls, record):
         kind = "Raw session" if record["origin"] == "raw" else f"Checkpoint derived from {record['parentID']}"
         lines = [f"{kind} {record['sessionID']}", "Subject: " + ", ".join(record["subjects"])]
         if record["origin"] == "derived" and record["checkpointName"]: lines.append(f"Name: {record['checkpointName']}")
         lines.append(f"Acquired: {cls.formatTime(record['acquiredAt'])}")
         if record["origin"] == "derived" and record["createdAt"] is not None: lines.append(f"Saved: {cls.formatTime(record['createdAt'].astimezone())}")
-        lines.append("Click to show its runs")
+        lines.append("Click for its details; double-click to show its runs")
         return "\n".join(lines)
 
 
@@ -464,14 +498,16 @@ class _pglSessionGraph(QGraphicsView):
     setSessions: each raw session starts a row; the checkpoints derived from
     it follow to the right, with arrows from each to the next. A checkpoint
     with several checkpoints derived from it branches to new rows below.
-    setRuns: one row per run. Boxes can be selected (Cmd-click or drag a
-    rectangle; a plain click also selects a run); selectionChanged sends the
-    selected boxes' keys (sessionIDs or run indices). A plain click on a
-    session sends sessionActivated with its sessionID. The run view starts with an
+    setRuns: one row per run. Boxes can be selected (click, Cmd-click, or
+    drag a rectangle); selectionChanged sends the selected boxes' keys
+    (sessionIDs or run indices). A plain click on a session also sends
+    sessionClicked, and double-clicking it sends sessionActivated, each with
+    its sessionID. The run view starts with an
     "All sessions" box; clicking it sends backRequested. Clicking a run
     sends runClicked with its index.
     """
     selectionChanged = Signal(list)
+    sessionClicked = Signal(object)
     sessionActivated = Signal(object)
     backRequested = Signal()
     runClicked = Signal(int)
@@ -515,13 +551,12 @@ class _pglSessionGraph(QGraphicsView):
         if event.button() == Qt.LeftButton and isinstance(item, _pglBackBox):
             self.backRequested.emit()
             return
-        # a plain click opens a session (modified clicks still select, for later operations)
-        if event.button() == Qt.LeftButton and isinstance(item, _pglCheckpointBox) and event.modifiers() == Qt.NoModifier:
-            self.sessionActivated.emit(item.sessionID)
-            return
         super().mousePressEvent(event)
         box = self.itemAt(event.position().toPoint())
-        if event.button() == Qt.LeftButton and isinstance(box, _pglRunBox): self.runClicked.emit(box.runIndex)
+        if event.button() != Qt.LeftButton: return
+        if isinstance(box, _pglRunBox): self.runClicked.emit(box.runIndex)
+        # a plain click selects a session and shows its details; Cmd-click adds to the selection
+        elif isinstance(box, _pglCheckpointBox) and event.modifiers() == Qt.NoModifier: self.sessionClicked.emit(box.sessionID)
 
     # =====================================================================
     def mouseDoubleClickEvent(self, event):
@@ -657,7 +692,10 @@ class pglDatabaseViewer(QDialog):
     sessionsReady = Signal(int, str, object, str)
     runsReady = Signal(int, object, object, str)
     runUpdated = Signal(int, object, object)
-    runShown = Signal(int, object, int, object)
+    runShown = Signal(int, object, object)
+    # the views of a session and of a run offered in the right pane (label, mode); the first is the default
+    SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"))
+    RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"))
 
     # =====================================================================
     def __init__(self):
@@ -680,13 +718,18 @@ class pglDatabaseViewer(QDialog):
             }
             QComboBox#databaseSelector:hover { background-color: #34373c; }
             QComboBox#databaseSelector:focus { border-color: #4a8cff; }
-            QComboBox#experimentSelector, QComboBox#subjectSelector, QComboBox#checkpointSelector {
+            QComboBox#experimentSelector, QComboBox#subjectSelector {
                 color: #ffffff; font-size: 15px; font-weight: bold;
                 background-color: transparent; border: 1px solid transparent; padding: 0px 4px;
                 max-height: 20px;
             }
-            QComboBox#experimentSelector:hover, QComboBox#subjectSelector:hover, QComboBox#checkpointSelector:hover { background-color: #34373c; }
-            QComboBox#experimentSelector:focus, QComboBox#subjectSelector:focus, QComboBox#checkpointSelector:focus { border-color: #4a8cff; }
+            QComboBox#experimentSelector:hover, QComboBox#subjectSelector:hover { background-color: #34373c; }
+            QComboBox#experimentSelector:focus, QComboBox#subjectSelector:focus { border-color: #4a8cff; }
+            QComboBox#viewSelector {
+                color: #eaecef; font-size: 13px; background-color: #34373c;
+                border: 1px solid #6b7078; border-radius: 4px; padding: 1px 6px;
+            }
+            QComboBox#viewSelector:focus { border-color: #4a8cff; }
             QLabel#stateLine { color: #eaecef; font-size: 14px; }
             QSplitter::handle { background-color: #3a3d42; }
             QSplitter::handle:hover { background-color: #4a4d53; }
@@ -757,21 +800,9 @@ class pglDatabaseViewer(QDialog):
         self.subjectSelector.displayFormat = "{}  ▾"
         self.subjectSelector.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.subjectSelector.currentIndexChanged.connect(self.showSubject)
-        # sessions of the selected experiment and subject: All, then each raw session and checkpoint
-        self.checkpointSelector = CenteredComboBox()
-        self.checkpointSelector.setObjectName("checkpointSelector")
-        self.checkpointSelector.setAccessibleName("Checkpoint")
-        self.checkpointSelector.displayFormat = "{}  ▾"
-        self.checkpointSelector.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        self.checkpointSelector.currentIndexChanged.connect(self.showCheckpoint)
-        self.checkpointSelector.hide()
-        self.experimentLabel = QLabel()
-        self.experimentLabel.setObjectName("stateLine")
-        self.experimentLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         experimentLayout.addWidget(self.experimentSelector)
         experimentLayout.addWidget(self.subjectSelector)
-        experimentLayout.addWidget(self.checkpointSelector)
-        experimentLayout.addWidget(self.experimentLabel, stretch=1)
+        experimentLayout.addStretch(1)
         topLayout.addWidget(self.experimentBar)
         self.experimentBar.hide()
         self.experiments = {}
@@ -784,6 +815,21 @@ class pglDatabaseViewer(QDialog):
         self.paneTitle = QLabel()
         self.paneTitle.setObjectName("paneTitle")
         self.paneTitle.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        # what a clicked session or run shows: an overview from the database (quick), or its print() or display()
+        titleRow = QHBoxLayout()
+        titleRow.setContentsMargins(0, 0, 0, 0)
+        titleRow.addWidget(self.paneTitle, stretch=1)
+        for attribute, name, views in (("sessionViewSelector", "Session view", self.SESSION_VIEWS), ("runViewSelector", "Run view", self.RUN_VIEWS)):
+            selector = CenteredComboBox()
+            selector.setObjectName("viewSelector")
+            selector.setAccessibleName(name)
+            selector.displayFormat = "{}  ▾"
+            selector.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            selector.setToolTip("Summary reads only the database, so it shows at once; print() and display() load the session")
+            for label, mode in views: selector.addItem(label, mode)
+            titleRow.addWidget(selector)
+            selector.hide()
+            setattr(self, attribute, selector)
         self.paneStack = QStackedWidget()
         self.paneMessage = QLabel()
         self.paneMessage.setObjectName("paneMessage")
@@ -795,7 +841,7 @@ class pglDatabaseViewer(QDialog):
         self.runDisplay.setWidgetResizable(True)
         self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         for widget in (self.paneMessage, self.runDisplay): self.paneStack.addWidget(widget)
-        paneLayout.addWidget(self.paneTitle)
+        paneLayout.addLayout(titleRow)
         paneLayout.addWidget(self.paneStack, stretch=1)
         self.showPaneMessage("")
         self.workspace = QWidget()
@@ -806,7 +852,8 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph = _pglSessionGraph()
         self.sessionGraph.selectionChanged.connect(self.selectSessions)
         self.sessionGraph.sessionActivated.connect(self.openSession)
-        self.sessionGraph.backRequested.connect(lambda: self.checkpointSelector.setCurrentIndex(0))
+        self.sessionGraph.sessionClicked.connect(self.showSession)
+        self.sessionGraph.backRequested.connect(lambda: self.showCheckpoint(None))
         self.sessionGraph.runClicked.connect(self.showRun)
         workspaceLayout.addWidget(self.sessionGraph)
         # sessions of each experiment of the connected database, read once (cleared on each status check)
@@ -824,7 +871,10 @@ class pglDatabaseViewer(QDialog):
         self.runViews = {}
         self.shownRun = None
         # session reads happen on one background thread; capture its printing per thread
-        self.sessionWorker = _pglSessionWorker()
+        self.sessionWorkers = _pglSessionWorkers()
+        # display() draws with matplotlib, which is not safe on two threads at once
+        self.displayLock = Lock()
+        self.workerLock = Lock()
         _pglThreadOutput.install()
         # loaded sessions and the run summaries read so far, used only on the worker
         # thread, for the status check (generation) they belong to
@@ -840,7 +890,7 @@ class pglDatabaseViewer(QDialog):
         self.statusReady.connect(self.showStatus, Qt.QueuedConnection)
         self.runsReady.connect(self.receiveRuns, Qt.QueuedConnection)
         self.runUpdated.connect(self.receiveRunUpdate, Qt.QueuedConnection)
-        self.runShown.connect(self.receiveRunView, Qt.QueuedConnection)
+        self.runShown.connect(self.receiveView, Qt.QueuedConnection)
         self.sessionsReady.connect(self.receiveSessions, Qt.QueuedConnection)
         self.databaseSelector.currentIndexChanged.connect(self.refreshStatus)
         settingsButton = QPushButton("Settings")
@@ -865,6 +915,11 @@ class pglDatabaseViewer(QDialog):
         if isinstance(geometry, QByteArray): self.restoreGeometry(geometry)
         self.topSplitter.restorePane(self.preferences)
         self.rightSplitter.restorePane(self.preferences)
+        # the session and run views chosen last time
+        for selector, preference, runView in ((self.sessionViewSelector, "sessionView", False), (self.runViewSelector, "runView", True)):
+            viewIndex = selector.findData(self.preferences.value(preference))
+            if viewIndex >= 0: selector.setCurrentIndex(viewIndex)
+            selector.currentIndexChanged.connect(partial(lambda runView, index: self.changeView(runView), runView))
         self.finished.connect(self.saveLayout)
         self.refreshDatabases()
 
@@ -1025,7 +1080,6 @@ class pglDatabaseViewer(QDialog):
         self.showPaneMessage("")
         if kind != "connected":
             self.sessionGraph.showMessage("")
-            self.checkpointSelector.hide()
         self.showExperiments(action[2] if kind == "connected" else None)
         self.updateSchemaButton.setVisible(kind == "migrate")
         self.retryButton.setVisible(failed and kind != "start")
@@ -1066,9 +1120,7 @@ class pglDatabaseViewer(QDialog):
         """List the subjects of the selected experiment, and remember the experiment for this database."""
         name = self.experimentSelector.currentText()
         if not name:
-            self.experimentLabel.setText("No experiments in this database")
-            self.sessionGraph.showMessage("No sessions")
-            self.checkpointSelector.hide()
+            self.sessionGraph.showMessage("No experiments in this database")
             return
         databaseID = self.databaseSelector.currentData()
         if remember: self.preferences.setValue(f"experiment/{databaseID}", name)
@@ -1087,21 +1139,11 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def showSubject(self, index=None, *, remember=True):
-        """Summarize the selected experiment and subject, and remember the subject for this database and experiment."""
+        """Draw the sessions of the selected experiment and subject, and remember the subject for this database and experiment."""
         name = self.experimentSelector.currentText()
         if not name: return
         subject = self.subjectSelector.currentData()
         if remember: self.preferences.setValue(f"subject/{self.databaseSelector.currentData()}/{name}", subject or "")
-        counts = self.experiments.get(name, {})
-        if subject is None:
-            subjects, rawSessions, checkpoints = (counts.get(key, 0) for key in ("subjects", "rawSessions", "checkpoints"))
-            who = name
-        else:
-            subjectCounts = counts.get("bySubject", {}).get(subject, {})
-            subjects, rawSessions, checkpoints = 1, subjectCounts.get("rawSessions", 0), subjectCounts.get("checkpoints", 0)
-            who = f"{name}, subject {subject}"
-        self.experimentLabel.setText(f"nRawSessions={rawSessions} · nCheckpoints={checkpoints}")
-        self.experimentLabel.setToolTip(f"{who}: {subjects} subject{'s' if subjects != 1 else ''}, {rawSessions} raw session{'s' if rawSessions != 1 else ''} (each counted once, at its latest version), {checkpoints} derived checkpoint{'s' if checkpoints != 1 else ''}")
         self.loadSessions()
 
     # =====================================================================
@@ -1110,12 +1152,10 @@ class pglDatabaseViewer(QDialog):
         experiment = self.experimentSelector.currentText()
         if self.connectedPostgres is None or not experiment:
             self.sessionGraph.showMessage("")
-            self.checkpointSelector.hide()
             return
         if experiment in self.sessionCache:
             self.drawSessions()
             return
-        self.checkpointSelector.hide()
         self.sessionGraph.showMessage("Loading sessions…")
         generation, postgres = self.sessionGeneration, self.connectedPostgres
 
@@ -1156,45 +1196,37 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def checkpointKey(self):
-        """Where the checkpoint choice is remembered: per database, experiment, and subject."""
+        """Where the open session is remembered: per database, experiment, and subject."""
         return f"checkpoint/{self.databaseSelector.currentData()}/{self.experimentSelector.currentText()}/{self.subjectSelector.currentData() or ''}"
 
     # =====================================================================
     def drawSessions(self):
-        """List the sessions in the checkpoint selector, restore the remembered one, and draw."""
-        records = self.subjectSessions()
+        """Draw the sessions, or reopen the session that was open last time."""
         remembered = self.preferences.value(self.checkpointKey())
-        with QSignalBlocker(self.checkpointSelector):
-            self.checkpointSelector.clear()
-            self.checkpointSelector.addItem(f"All (n={len(records)})", None)
-            for record in records:
-                self.checkpointSelector.addItem(_pglCheckpointBox.menuText(record), record["sessionID"])
-            index = next((row for row in range(1, self.checkpointSelector.count()) if str(self.checkpointSelector.itemData(row)) == remembered), 0)
-            self.checkpointSelector.setCurrentIndex(index)
-        self.checkpointSelector.show()
-        self.showCheckpoint(remember=False)
+        sessionID = next((record["sessionID"] for record in self.subjectSessions() if str(record["sessionID"]) == remembered), None)
+        self.showCheckpoint(sessionID, remember=False)
 
     # =====================================================================
-    def showCheckpoint(self, index=None, *, remember=True):
-        """Draw all the sessions, or the runs of the selected one; remember the choice."""
-        sessionID = self.checkpointSelector.currentData()
+    def showCheckpoint(self, sessionID, *, remember=True):
+        """Draw all the sessions (sessionID None), or the runs of one; remember which."""
         if remember: self.preferences.setValue(self.checkpointKey(), "" if sessionID is None else str(sessionID))
-        self.shownRun = None
+        # opening the session whose details are shown keeps them shown
+        keepDetails = sessionID is not None and self.shownRun is not None and self.shownRun[:2] == (sessionID, None)
+        if not keepDetails: self.shownRun = None
         # leaving a session whose runs are still being read: stop reading them (the worker
         # skips its jobs); coming back reads on from the summaries recorded so far
         previous, self.runSession = self.runSession, sessionID
         if previous is not None and previous != sessionID and any(record["stage"] != "done" for record in self.runCache.get(previous, [])):
             self.runCache.pop(previous, None)
             self.loadingSessions.discard(previous)
-        self.showPaneMessage("" if sessionID is None else "Click a run to show its display() and print().")
+        if not keepDetails: self.showPaneMessage("" if sessionID is None else "Click a run to show it.")
         if sessionID is None: self.sessionGraph.setSessions(self.subjectSessions())
         else: self.loadRuns(sessionID)
 
     # =====================================================================
     def openSession(self, sessionID):
-        """Show the runs of a clicked session."""
-        index = self.checkpointSelector.findData(sessionID)
-        if index >= 0: self.checkpointSelector.setCurrentIndex(index)
+        """Show the runs of a double-clicked session."""
+        self.showCheckpoint(sessionID)
 
     # =====================================================================
     def loadRuns(self, sessionID):
@@ -1218,8 +1250,8 @@ class pglDatabaseViewer(QDialog):
             self.sessionGraph.setRuns(self.runCache[sessionID])
         if sessionID in self.loadingSessions: return
         self.loadingSessions.add(sessionID)
-        job = partial(self.loadRunsJob, self.sessionGeneration, sessionID, self.databaseSelector.currentText() or None, self.connectedPostgres, runCount)
-        self.sessionWorker.submit(_pglSessionWorker.LOAD, job)
+        args = (self.sessionGeneration, sessionID, self.databaseSelector.currentText() or None, self.connectedPostgres, runCount)
+        Thread(target=self.readRunSummariesJob, args=args, name="pglDatabaseRunSummaries", daemon=True).start()
 
     # =====================================================================
     @staticmethod
@@ -1243,31 +1275,48 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     def workerSession(self, generation, sessionID, settingsName):
         """Worker: the session, loaded the first time it is needed. Raises _pglSessionLoadFailed with why it could not load."""
-        if generation != self.workerGeneration: self.workerSessions, self.workerSummaries, self.workerGeneration = {}, {}, generation
-        if sessionID not in self.workerSessions:
-            with pglMessages.collectWarnings() as warnings:
-                try:
-                    session = pglDatabase.loadSession(sessionID, settingsName=settingsName)
-                except Exception as error:
-                    raise _pglSessionLoadFailed(f"Could not load session {sessionID}: {pglMessages.formatError(error)}") from error
-            if session is None: raise _pglSessionLoadFailed(warnings[-1] if warnings else f"Could not load session {sessionID}.")
-            self.workerSessions[sessionID] = session
-        return self.workerSessions[sessionID]
+        with self.workerLock:
+            if generation != self.workerGeneration: self.workerSessions, self.workerSummaries, self.workerGeneration = {}, {}, generation
+            loaded = self.workerSessions.get(sessionID)
+        if loaded is not None: return loaded
+        with pglMessages.collectWarnings() as warnings:
+            try:
+                session = pglDatabase.loadSession(sessionID, settingsName=settingsName)
+            except Exception as error:
+                raise _pglSessionLoadFailed(f"Could not load session {sessionID}: {pglMessages.formatError(error)}") from error
+        if session is None: raise _pglSessionLoadFailed(warnings[-1] if warnings else f"Could not load session {sessionID}.")
+        with self.workerLock:
+            if generation == self.workerGeneration: self.workerSessions[sessionID] = session
+        return session
 
     # =====================================================================
-    def loadRunsJob(self, generation, sessionID, settingsName, postgres, runCount):
-        """Worker: the run details from their summaries, loading the session and queueing reads for runs without one."""
+    def readRunSummariesJob(self, generation, sessionID, settingsName, postgres, runCount):
+        """Thread: the run details from their summaries; runs without one need the session (loadRunsJob).
+
+        Reads only the database, on its own thread, so the run boxes fill in
+        even while the session is still loading on its worker (e.g. loaded
+        ahead after a single click, see showSession).
+        """
         if generation != self.sessionGeneration or sessionID != self.runSession: return
         summaries = {}
         try:
             summaries = pglDatabase._readRunSummaries(postgres, sessionID) or {}
         except Exception as error:
             pglMessages.warning(f"Could not read the run summaries of session {sessionID}: {pglMessages.formatError(error)}", level=1)
-        if runCount is not None and all(runIndex in summaries for runIndex in range(runCount)):
-            self.runsReady.emit(generation, sessionID, [self.summaryRecord(runIndex, summaries[runIndex]) for runIndex in range(runCount)], "")
-            # load the session anyway, while nothing else is waiting, so clicking a run is quick
-            self.sessionWorker.submit(_pglSessionWorker.TASKS, partial(self.preloadSessionJob, generation, sessionID, settingsName))
-            return
+        try:
+            if runCount is not None and all(runIndex in summaries for runIndex in range(runCount)):
+                self.runsReady.emit(generation, sessionID, [self.summaryRecord(runIndex, summaries[runIndex]) for runIndex in range(runCount)], "")
+                # load the session anyway, while nothing else is waiting, so clicking a run is quick
+                self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.preloadSessionJob, generation, sessionID, settingsName))
+            else:
+                self.sessionWorkers.submit(sessionID, _pglSessionWorker.LOAD, partial(self.loadRunsJob, generation, sessionID, settingsName, postgres, summaries))
+        except RuntimeError:
+            pass  # The viewer closed while the database was responding.
+
+    # =====================================================================
+    def loadRunsJob(self, generation, sessionID, settingsName, postgres, summaries):
+        """Worker: load the session for the runs without a summary, and queue reads of their details."""
+        if generation != self.sessionGeneration or sessionID != self.runSession: return
         try:
             session = self.workerSession(generation, sessionID, settingsName)
         except _pglSessionLoadFailed as failure:
@@ -1278,13 +1327,17 @@ class pglDatabaseViewer(QDialog):
         self.runsReady.emit(generation, sessionID, [dict(record) for record in records], "")
         # quick details for every run first, then each run's tasks (the slow part over SSH)
         missing = [record for record in records if record["stage"] != "done"]
-        for record in missing: self.sessionWorker.submit(_pglSessionWorker.TIMES, partial(self.readRunTimesJob, generation, session, record))
-        for record in missing: self.sessionWorker.submit(_pglSessionWorker.TASKS, partial(self.readRunTaskJob, generation, session, record, postgres))
+        for record in missing: self.sessionWorkers.submit(sessionID, _pglSessionWorker.TIMES, partial(self.readRunTimesJob, generation, session, record))
+        for record in missing: self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.readRunTaskJob, generation, session, record, postgres))
 
     # =====================================================================
     def preloadSessionJob(self, generation, sessionID, settingsName):
-        """Worker: load the shown session ahead of a click on one of its runs (which reports any failure)."""
-        if generation != self.sessionGeneration or sessionID != self.runSession: return
+        """Worker: load a session ahead of a click on one of its runs, or a double-click on it (which report any failure).
+
+        Skipped if the user has moved on to another session before it starts.
+        """
+        wanted = sessionID == self.runSession or (self.shownRun is not None and self.shownRun[0] == sessionID)
+        if generation != self.sessionGeneration or not wanted: return
         try:
             self.workerSession(generation, sessionID, settingsName)
         except _pglSessionLoadFailed:
@@ -1372,15 +1425,21 @@ class pglDatabaseViewer(QDialog):
         records = self.runCache.get(sessionID)
         if records is None: return
         records[record["runIndex"]] = record
-        if self.checkpointSelector.currentData() == sessionID: self.sessionGraph.updateRun(record)
+        if self.runSession == sessionID: self.sessionGraph.updateRun(record)
 
     # =====================================================================
-    def showPaneMessage(self, text, title=""):
-        """Show text (or nothing) in the right pane instead of a run."""
-        self.paneTitle.setText(title)
-        self.paneTitle.setVisible(bool(title))
+    def showPaneMessage(self, text, title="", *, selector=None):
+        """Show text (or nothing) in the right pane instead of a view, with a view dropdown (selector) beside the title."""
+        self.setPaneTitle(title, selector=selector)
         self.paneMessage.setText(text)
         self.paneStack.setCurrentWidget(self.paneMessage)
+
+    # =====================================================================
+    def setPaneTitle(self, title, *, selector=None):
+        """Title the right pane, with a view dropdown (the session's or the run's) beside it, or none."""
+        self.paneTitle.setText(title)
+        self.paneTitle.setVisible(bool(title))
+        for dropdown in (self.sessionViewSelector, self.runViewSelector): dropdown.setVisible(dropdown is selector)
 
     # =====================================================================
     @staticmethod
@@ -1406,81 +1465,153 @@ class pglDatabaseViewer(QDialog):
         return '<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px; white-space: pre-wrap;">' + "".join(html) + "</pre>"
 
     # =====================================================================
-    def showRun(self, runIndex):
-        """Show the clicked run: its display() plot, then (scrolling down) what its print() prints."""
-        sessionID = self.checkpointSelector.currentData()
-        if not 0 <= runIndex < len(self.runCache.get(sessionID) or []): return
-        self.rightSplitter.showPane(minimumSize=620)
-        self.shownRun = (sessionID, runIndex)
-        view = self.runViews.get(self.shownRun)
-        if view is not None:
-            self.displayRunView(sessionID, runIndex, view)
-            return
-        self.showPaneMessage(f"Loading run {runIndex}…", f"Session {sessionID} · run {runIndex}")
-        # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
-        job = partial(self.makeRunViewJob, self.sessionGeneration, sessionID, self.databaseSelector.currentText() or None, runIndex, self.connectedPostgres)
-        self.sessionWorker.submit(_pglSessionWorker.SHOW, job)
+    def viewSelector(self, runIndex):
+        """The dropdown choosing how a session (runIndex None) or a run is shown."""
+        return self.sessionViewSelector if runIndex is None else self.runViewSelector
 
     # =====================================================================
-    def makeRunViewJob(self, generation, sessionID, settingsName, runIndex, postgres):
-        """Worker: draw the run's display() into a figure and capture what its print() prints (loading the session if needed)."""
-        from matplotlib.figure import Figure
-        if generation != self.sessionGeneration: return
+    def showRun(self, runIndex):
+        """Show the clicked run in the right pane, as the run view dropdown selects."""
+        if not 0 <= runIndex < len(self.runCache.get(self.runSession) or []): return
+        self.showView(self.runSession, runIndex)
+
+    # =====================================================================
+    def showSession(self, sessionID):
+        """Show the clicked session in the right pane, as the session view dropdown selects."""
+        self.showView(sessionID, None)
+
+    # =====================================================================
+    def showView(self, sessionID, runIndex):
+        """Show a session (runIndex None) or one of its runs in the right pane, as its dropdown selects.
+
+        Summary reads only the database, on its own thread, so it is not held
+        up by a session that is loading; the session then loads in the
+        background, so print() or display() (or a double-click) is quicker.
+        print() and display() load the session.
+        """
+        self.rightSplitter.showPane(minimumSize=620)
+        mode = self.viewSelector(runIndex).currentData()
+        key = self.shownRun = (sessionID, runIndex, mode)
+        view = self.runViews.get(key)
+        if view is not None:
+            self.displayView(key, view)
+            return
+        title = f"Session {sessionID}" if runIndex is None else f"Session {sessionID} · run {runIndex}"
+        what = "summary" if mode == "summary" else f"{mode}()"
+        self.showPaneMessage(f"Loading {'session' if runIndex is None else 'run'} {what}…", title, selector=self.viewSelector(runIndex))
+        # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
+        settingsName = self.databaseSelector.currentText() or None
+        if mode == "summary":
+            Thread(target=self.makeSummaryViewJob, args=(self.sessionGeneration, key, self.connectedPostgres), name="pglDatabaseSummary", daemon=True).start()
+            self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.preloadSessionJob, self.sessionGeneration, sessionID, settingsName))
+        else:
+            self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeViewJob, self.sessionGeneration, key, settingsName, self.connectedPostgres))
+
+    # =====================================================================
+    def changeView(self, runView):
+        """A view dropdown changed (the run one, or the session one): remember it and show the shown session or run that way."""
+        selector = self.runViewSelector if runView else self.sessionViewSelector
+        self.preferences.setValue("runView" if runView else "sessionView", selector.currentData())
+        if self.shownRun is not None and (self.shownRun[1] is not None) == runView: self.showView(*self.shownRun[:2])
+
+    # =====================================================================
+    def makeSummaryViewJob(self, generation, key, postgres):
+        """Thread: capture a session's or run's overview printed from the database (pglDatabase._printSessionOverview, _printRunOverview)."""
+        sessionID, runIndex, _ = key
+        output, problem = StringIO(), ""
+        try:
+            with pglMessages.collectWarnings() as warnings, _pglThreadOutput.capture(output):
+                printed = postgres is not None and (pglDatabase._printSessionOverview(postgres, sessionID) if runIndex is None else pglDatabase._printRunOverview(postgres, sessionID, runIndex))
+                if not printed: problem = warnings[-1] if warnings else f"Could not read session {sessionID} from the database."
+        except Exception as error:
+            problem = f"Could not read session {sessionID}: {pglMessages.formatError(error)}"
+        try:
+            self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": output.getvalue()})
+        except RuntimeError:
+            pass  # The viewer closed while the database was responding.
+
+    # =====================================================================
+    def makeViewJob(self, generation, key, settingsName, postgres):
+        """Worker: capture what a session's or run's print() prints, or draw its display() (loading the session if needed)."""
+        sessionID, runIndex, mode = key
+        # skipped if another session, run or view was chosen meanwhile; choosing this one again resubmits it
+        if generation != self.sessionGeneration or self.shownRun != key: return
         try:
             session = self.workerSession(generation, sessionID, settingsName)
         except _pglSessionLoadFailed as failure:
-            self.runShown.emit(generation, sessionID, runIndex, {"figure": None, "nRows": 1, "problem": str(failure), "printed": ""})
+            self.runShown.emit(generation, key, {"figures": [], "problem": str(failure), "printed": ""})
             return
-        run = session.runs[runIndex]
+        target = session if runIndex is None else session.runs[runIndex]
+        name = f"session {sessionID}" if runIndex is None else f"run {runIndex}"
+        output, figures, problems = StringIO(), [], []
+        if mode == "print":
+            try:
+                with _pglThreadOutput.capture(output):
+                    target.print()
+            except Exception as error:
+                output.write(f"\n\x1b[31mCould not print {name}: {pglMessages.formatError(error)}\x1b[0m\n")
+        else:
+            # session.display() draws each run's display() in a window of its own; here they go in the pane, one below the other
+            runs = list(enumerate(session.runs or [])) if runIndex is None else [(runIndex, target)]
+            for index, run in runs:
+                if self.shownRun != key: return
+                figure, nRows, problem = self.drawRun(run, index)
+                if figure is not None:
+                    if runIndex is None: figure.suptitle(f"Run {index}")
+                    figures.append((figure, nRows))
+                if problem: problems.append(problem)
+            if not runs: problems.append("No runs have been loaded.")
+        self.runShown.emit(generation, key, {"figures": figures, "problem": "\n".join(problems), "printed": output.getvalue()})
 
-        # the plot: one panel for the experiment and one per task
+        # the run is loaded now, so its box can fill in at once (unless it already has)
+        if runIndex is not None and runIndex not in self.workerSummaries.get(sessionID, {}) and self.runCache.get(sessionID, [{}] * (runIndex + 1))[runIndex].get("stage") != "done":
+            try:
+                self.runSummarized(generation, sessionID, runIndex, pglDatabase._runSummary(target), postgres)
+            except Exception as error:
+                pglMessages.warning(f"Could not summarize run {runIndex} of session {sessionID}: {pglMessages.formatError(error)}", level=1)
+
+    # =====================================================================
+    def drawRun(self, run, runIndex):
+        """Worker: draw run.display() into a new figure (one panel for the experiment and one per task).
+
+        Returns (figure, nRows, problem): figure None, with why, if it could not be drawn.
+        """
+        from matplotlib.figure import Figure
         figure, problem, nRows = None, "", 1
         try:
             with pglMessages.collectWarnings() as warnings:
                 nRows = len(run.tasks or []) + 1
                 figure = Figure(figsize=(6, 2.6 * nRows))
-                if run.display(fig=figure) is None:
+                with self.displayLock: shown = run.display(fig=figure)
+                if shown is None:
                     figure, problem = None, warnings[-1] if warnings else f"Could not display run {runIndex}."
         except Exception as error:
             figure, problem = None, f"Could not display run {runIndex}: {pglMessages.formatError(error)}"
-
-        # the printed summary
-        output = StringIO()
-        try:
-            with _pglThreadOutput.capture(output):
-                run.print()
-        except Exception as error:
-            output.write(f"\n\x1b[31mCould not print run {runIndex}: {pglMessages.formatError(error)}\x1b[0m\n")
-        self.runShown.emit(generation, session.sessionID, runIndex, {"figure": figure, "nRows": nRows, "problem": problem, "printed": output.getvalue()})
-
-        # the run is loaded now, so its box can fill in at once (unless it already has)
-        if runIndex not in self.workerSummaries.get(sessionID, {}) and self.runCache.get(sessionID, [{}] * (runIndex + 1))[runIndex].get("stage") != "done":
-            try:
-                self.runSummarized(generation, sessionID, runIndex, pglDatabase._runSummary(run), postgres)
-            except Exception as error:
-                pglMessages.warning(f"Could not summarize run {runIndex} of session {sessionID}: {pglMessages.formatError(error)}", level=1)
+        return figure, nRows, problem
 
     # =====================================================================
-    @Slot(int, object, int, object)
-    def receiveRunView(self, generation, sessionID, runIndex, view):
+    @Slot(int, object, object)
+    def receiveView(self, generation, key, view):
+        """A session's or run's view (key: sessionID, runIndex or None, mode) is ready: keep it and show it if it is still wanted."""
         if generation != self.sessionGeneration: return
-        self.runViews[(sessionID, runIndex)] = view
-        if self.shownRun == (sessionID, runIndex): self.displayRunView(sessionID, runIndex, view)
+        self.runViews[key] = view
+        if self.shownRun == key: self.displayView(key, view)
 
     # =====================================================================
-    def displayRunView(self, sessionID, runIndex, view):
-        """Put a run's plot and printout in the right pane."""
-        # a new page for each run; the scroll area deletes the previous one
+    def displayView(self, key, view):
+        """Put a session's or run's view (its plots, then what it printed) in the right pane."""
+        sessionID, runIndex, _ = key
+        # a new page for each view; the scroll area deletes the previous one
         details = QWidget()
         details.setObjectName("runDetails")
         layout = QVBoxLayout(details)
         layout.setContentsMargins(0, 0, 0, 8)
         layout.setSpacing(6)
-        if view["figure"] is not None:
-            canvas = _pglScrollingCanvas(view["figure"])
-            canvas.setMinimumHeight(int(260 * view["nRows"]))
+        for figure, nRows in view["figures"]:
+            canvas = _pglScrollingCanvas(figure)
+            canvas.setMinimumHeight(int(260 * nRows))
             layout.addWidget(canvas)
-        else:
+        if view["problem"]:
             note = QLabel(view["problem"])
             note.setObjectName("runProblem")
             note.setWordWrap(True)
@@ -1488,7 +1619,7 @@ class pglDatabaseViewer(QDialog):
         printed = QLabel()
         printed.setObjectName("runPrint")
         printed.setTextFormat(Qt.RichText)
-        printed.setText(self.ansiToHtml(view["printed"].rstrip() or "(nothing printed)"))
+        if view["printed"].strip() or not (view["problem"] or view["figures"]): printed.setText(self.ansiToHtml(view["printed"].rstrip() or "(nothing printed)"))
         printed.setWordWrap(True)
         printed.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         printed.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -1497,8 +1628,7 @@ class pglDatabaseViewer(QDialog):
         layout.addStretch()
         self.runDisplay.setWidget(details)
         self.runDisplay.verticalScrollBar().setValue(0)
-        self.paneTitle.setText(f"Session {sessionID} · run {runIndex}")
-        self.paneTitle.setVisible(True)
+        self.setPaneTitle(f"Session {sessionID}" if runIndex is None else f"Session {sessionID} · run {runIndex}", selector=self.viewSelector(runIndex))
         self.paneStack.setCurrentWidget(self.runDisplay)
 
     # =====================================================================

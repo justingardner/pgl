@@ -9,10 +9,13 @@
 import hashlib
 import io
 import json
+import os
 import posixpath
 import re
 import tempfile
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 from threading import RLock
@@ -919,7 +922,9 @@ class pglDatabase:
                         # Read publication attribution in the same SQL snapshot.
                         # Validate it before constructing retained payload readers.
                         publicationInfo = cls._getCheckpointPublicationInfo(connection, postgres, sessionID)
-                        session = loader(connection, postgres, sessionID, **loadOptions)
+                        # checkpoint files read from remote storage are kept in settings.cacheDir
+                        with pglCheckpointFilesystem.cachingTo(cls._checkpointFileCache(postgres, sessionID, cacheDirectory, settings=resolvedSettings)):
+                            session = loader(connection, postgres, sessionID, **loadOptions)
                         pendingBinding = cls._prepareCheckpointBinding(sessionID, postgres, databaseID=databaseID, databaseName=resolvedSettings.name)
                         pendingPostgres = postgres.withTimeouts()
 
@@ -5269,6 +5274,161 @@ class pglDatabase:
             for runIndex, mainTask, nTrials, taskNames, startDateTime, durationSeconds in rows
         }
 
+    # +++++++++++++++++++++++++++ _readOverviewRecords ++++++++++++++++++++++++
+    # Direct callers in this module: _printSessionOverview, _printRunOverview.
+    @classmethod
+    def _readOverviewRecords(cls, postgres, sessionID, *, sslRootCert=None):
+        """The catalog records a checkpoint's overview is printed from, in one connection.
+
+        Reads the checkpoint, its raw session, who saved it, and its run
+        summaries (session_run_summary; none in databases without migration
+        0021). No payloads.
+
+        Returns:
+            dict with checkpointName, description, labels (getSessionLabels()
+            records, [] if not recorded), runCount, acquisitionDateTime (ISO
+            text or None), hasMNE, hasMRI, publication (the
+            _getCheckpointPublicationInfo fields) and summaries ({runIndex:
+            (mainTask, nTrials, taskNames, startDateTime, durationSeconds)}).
+            None if the checkpoint is not a complete one or the connection
+            was cancelled.
+        """
+        sessions = sql.Identifier(postgres.databaseSchema, "session")
+        statement = sql.SQL("""
+            SELECT checkpoint.checkpoint_name, checkpoint.description, checkpoint.meta, checkpoint.modalities, root.meta, root.acquired_at
+            FROM {sessions} AS checkpoint
+            JOIN {sessions} AS root ON root.session_id = checkpoint.root_session_id
+            WHERE checkpoint.session_id = %s AND checkpoint.status = 'complete'
+        """).format(sessions=sessions)
+        summaryTable = sql.Identifier(postgres.databaseSchema, "session_run_summary")
+        summaryStatement = sql.SQL("SELECT run_index, main_task, n_trials, task_names, start_date_time, duration_seconds FROM {} WHERE session_id = %s AND summary_version = 1").format(summaryTable)
+
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            row = connection.execute(statement, (sessionID,)).fetchone()
+            if row is None: return None
+            checkpointName, description, meta, modalities, rootMeta, rootAcquiredAt = row
+            publication = cls._getCheckpointPublicationInfo(connection, postgres, sessionID)
+            # databases without migration 0021 have no run summaries
+            try:
+                summaries = {runIndex: tuple(values) for runIndex, *values in connection.execute(summaryStatement, (sessionID,)).fetchall()}
+            except psycopg.errors.UndefinedTable:
+                summaries = {}
+
+        # labels and acquisition time recorded on the checkpoint, else on its raw session
+        labels, acquisitionDateTime = None, None
+        for metadata in (meta, rootMeta):
+            metadata = metadata if isinstance(metadata, dict) else {}
+            if labels is None:
+                try: labels = cls._validateSessionLabelMetadata(metadata["pgl_session_labels"])["labels"]
+                except (KeyError, TypeError, ValueError): pass
+            if acquisitionDateTime is None:
+                try: acquisitionDateTime = cls._validateAcquisitionMetadata(metadata["pgl_acquisition"])["acquisitionDateTime"]
+                except (KeyError, TypeError, ValueError): pass
+        if acquisitionDateTime is None and rootAcquiredAt is not None: acquisitionDateTime = rootAcquiredAt.isoformat()
+        labels = labels or []
+        modalities = list(modalities or [])
+        return {
+            "checkpointName": checkpointName, "description": description, "labels": labels,
+            "runCount": sum(1 for label in labels if label.get("runIndex") is not None),
+            "acquisitionDateTime": acquisitionDateTime, "hasMNE": "mne" in modalities, "hasMRI": "mri" in modalities,
+            "publication": publication, "summaries": summaries,
+        }
+
+    # ++++++++++++++++++++++++++ _printSessionOverview ++++++++++++++++++++++++
+    # Direct callers: pglDatabaseViewer.
+    @classmethod
+    def _printSessionOverview(cls, postgres, sessionID, *, sslRootCert=None):
+        """Print a checkpoint's overview like the top of session.print(), from the catalog alone.
+
+        Reads one connection's worth of catalog rows (_readOverviewRecords)
+        and no payloads, so it is quick even over a slow link. Lines that need
+        the loaded session (saved notebooks, mrTools export) are left out; an
+        MRI session shows its scans as "Attached". Each summarized run then
+        gets one line: its main task, trials, start time and duration.
+
+        Returns False if the checkpoint is not a complete one or the
+        connection was cancelled, else True.
+        """
+        from .pglSession import pglSession
+        from .pglTimestamp import pglTimestamp
+
+        records = cls._readOverviewRecords(postgres, sessionID, sslRootCert=sslRootCert)
+        if records is None: return False
+        labels = records["labels"]
+        pglSession._printOverview({
+            "sessionID": sessionID, "checkpointName": records["checkpointName"], "description": records["description"],
+            **records["publication"], "acquisitionDateTime": records["acquisitionDateTime"],
+            "experimentNames": list(dict.fromkeys(label.get("experimentName") for label in labels)),
+            "subjectIDs": list(dict.fromkeys(label.get("subjectID") for label in labels)),
+            "nRuns": records["runCount"], "hasMNE": records["hasMNE"], "hasMRI": records["hasMRI"], "nScans": None,
+        })
+
+        # one line per run, from its recorded summary
+        if records["runCount"]:
+            pglMessages.print()
+            for runIndex in range(records["runCount"]):
+                if runIndex not in records["summaries"]:
+                    pglMessages.print(f"  Run {runIndex} : not summarized yet")
+                    continue
+                mainTask, nTrials, _, startText, durationSeconds = records["summaries"][runIndex]
+                parts = [str(mainTask) if mainTask else "No task"]
+                if nTrials is not None: parts[0] += f" ({nTrials} trials)"
+                start = cls._overviewTime(startText)
+                if start: parts.append(start)
+                if durationSeconds: parts.append(pglTimestamp.formatDuration(durationSeconds))
+                pglMessages.print(f"  Run {runIndex} : {' · '.join(parts)}")
+            pglMessages.printHeader()
+        return True
+
+    # ++++++++++++++++++++++++++++ _printRunOverview ++++++++++++++++++++++++++
+    # Direct callers: pglDatabaseViewer.
+    @classmethod
+    def _printRunOverview(cls, postgres, sessionID, runIndex, *, sslRootCert=None):
+        """Print one run's overview from the catalog alone, without loading the run.
+
+        Uses the run's labels and its recorded summary (session_run_summary):
+        experiment, subject, start time, duration, main task and its trials,
+        and all the run's tasks. A run not summarized yet says so; its print()
+        then reads the run itself.
+
+        Returns False if the checkpoint is not a complete one or the
+        connection was cancelled, else True.
+        """
+        from .pglSession import pglSession
+        from .pglTimestamp import pglTimestamp
+
+        records = cls._readOverviewRecords(postgres, sessionID, sslRootCert=sslRootCert)
+        if records is None: return False
+        label = next((label for label in records["labels"] if label.get("runIndex") == runIndex), {})
+        information = {"Experiment": label.get("experimentName") or "Unknown", "Subject": label.get("subjectID") or "Unknown"}
+        summary = records["summaries"].get(runIndex)
+        if summary is None:
+            information["Summary"] = "Not summarized yet (run.print() reads the run)"
+        else:
+            mainTask, nTrials, taskNames, startText, durationSeconds = summary
+            try: started = pglSession._formatAcquisitionDateTime(startText) if startText else "Unknown"
+            except ValueError: started = str(startText)
+            information["Started"] = started
+            information["Duration"] = pglTimestamp.formatDuration(durationSeconds) if durationSeconds else "Unknown"
+            information["Main task"] = (str(mainTask) + (f" ({nTrials} trials)" if nTrials is not None else "")) if mainTask else "None"
+            information["Tasks"] = ", ".join(str(name) for name in taskNames or []) or "None"
+
+        pglMessages.printHeader(f"Session {sessionID} · Run {runIndex}")
+        width = max(len(name) for name in information)
+        for name, value in information.items(): pglMessages.print(f"  {name:<{width}} : {value}")
+        pglMessages.printHeader()
+        return True
+
+    # +++++++++++++++++++++++++++++ _overviewTime +++++++++++++++++++++++++++++
+    @staticmethod
+    def _overviewTime(startText):
+        """A run's recorded start (ISO text) as a clock time, e.g. "10:32 AM", or None."""
+        from datetime import datetime
+        if not startText: return None
+        try: return datetime.fromisoformat(startText).strftime("%I:%M %p").lstrip("0")
+        except ValueError: return None
+
     # ++++++++++++++++++++++++++ _recordRunSummaries ++++++++++++++++++++++++++
     # Direct callers: _recordSavedRunSummaries; pglDatabaseViewer.
     @staticmethod
@@ -9257,6 +9417,25 @@ class pglDatabase:
         label = re.sub(r"[^A-Za-z0-9_-]", "_", f"{postgres.databaseName}-{postgres.databaseSchema}")[:64]
 
         return {"namespace": f"{label}-{digest}", "sessionID": sessionID}
+
+    # +++++++++++++++++++++++++++ _checkpointFileCache ++++++++++++++++++++++++
+    # Direct callers in this module: loadSession.
+    @classmethod
+    def _checkpointFileCache(cls, postgres, sessionID, cacheDirectory=None, *, settings):
+        """Where loadSession keeps local copies of a checkpoint's remote files, or None.
+
+        Laid out like the checkpoint itself, beside the session's MNE cache:
+        <cacheDir>/<database namespace>/sessions/session000041/files/runs/000001/data.json.
+        Checkpoints never change and every copy is verified against its SHA-256
+        before use, so copies never need refreshing. None (no caching) if the
+        cache directory is not a usable local path. Creates nothing.
+        """
+        try:
+            root = Path(cls._resolveCacheDirectory(cacheDirectory, settings=settings))
+            context = cls._mneCacheContext(postgres, sessionID)
+        except (ValueError, TypeError, OSError):
+            return None
+        return root / context["namespace"] / "sessions" / f"session{sessionID:06d}" / "files"
 
     # -------------------------------------------------------------------------
     # Session loading: bundle coordination
@@ -28516,6 +28695,13 @@ class pglCheckpointFilesystem(AbstractFileSystem):
     protocol = "pglcheckpoint"
     cachable = False
 
+    # local copies of remote checkpoint files (see cachingTo). Files under
+    # mne/, mri/ and derived/ have caches of their own, and larger files are
+    # read when needed rather than copied.
+    _fileCacheDirectory = ContextVar("pglCheckpointFileCache", default=None)
+    fileCacheBytes = 64 * 1024 * 1024
+    fileCacheSkipped = ("mne/", "mri/", "derived/")
+
     ################################################################
     # Validate inventory and retain deferred payload access
     ################################################################
@@ -28580,6 +28766,9 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         self._prefetched = {}
         self._prefetchedRuns = set()
         self._prefetchLock = RLock()
+        # where verified copies of remote files are kept, set by the loader (see cachingTo)
+        self._fileCache = self._fileCacheDirectory.get()
+        self._fileCacheWarned = False
 
         for name, record in self._payloads.items():
             expected = expectedFiles[name]
@@ -28725,6 +28914,76 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         options = self._storageOptionsByBackend.get(backendID, {})
         return url_to_fs(registeredRoot, **options)
 
+    ################################################################
+    # Local copies of remote checkpoint files
+    ################################################################
+    # +++++++++++++++++++++++++++++++ cachingTo +++++++++++++++++++++++++++++
+    @classmethod
+    @contextmanager
+    def cachingTo(cls, directory):
+        """Checkpoint filesystems made inside this block keep local copies of remote files in directory.
+
+        Used by pglDatabase.loadSession (see _checkpointFileCache). Copies are
+        laid out by checkpoint path (directory/runs/000001/data.json) and are
+        verified against their SHA-256 before every use, so a damaged or
+        stale copy is read again from storage. None turns caching off.
+        """
+        token = cls._fileCacheDirectory.set(None if directory is None else Path(directory))
+        try:
+            yield
+        finally:
+            cls._fileCacheDirectory.reset(token)
+
+    # +++++++++++++++++++++++++++++ _cachePath ++++++++++++++++++++++++++++++
+    def _cachePath(self, name):
+        """Where a checkpoint file's local copy belongs, or None if it is not cached."""
+        if self._fileCache is None or name.startswith(self.fileCacheSkipped): return None
+        if self._payloads[name]["size_bytes"] > self.fileCacheBytes: return None
+        return self._fileCache.joinpath(*name.split("/"))
+
+    # +++++++++++++++++++++++++++ _readCachedFile +++++++++++++++++++++++++++
+    def _readCachedFile(self, name):
+        """A checkpoint file's verified local copy (bytes), or None."""
+        path = self._cachePath(name)
+        if path is None: return None
+        record = self._payloads[name]
+        try:
+            if path.stat().st_size != record["size_bytes"]: return None
+            content = path.read_bytes()
+        except OSError:
+            return None
+        if len(content) != record["size_bytes"] or hashlib.sha256(content).hexdigest() != record["sha256"]: return None
+        return content
+
+    # +++++++++++++++++++++++++++ _writeCachedFile ++++++++++++++++++++++++++
+    def _writeCachedFile(self, name, source):
+        """Keep a local copy of a verified checkpoint file (bytes or a seekable stream).
+
+        Written to a temporary file and renamed into place, so readers never
+        see a partial copy. A failure leaves the cache as it was and warns once.
+        """
+        path = self._cachePath(name)
+        if path is None: return
+        temporary = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle, temporary = tempfile.mkstemp(prefix=".partial-", dir=path.parent)
+            with os.fdopen(handle, "wb") as target:
+                if isinstance(source, bytes):
+                    target.write(source)
+                else:
+                    source.seek(0)
+                    while chunk := source.read(1024 * 1024): target.write(chunk)
+                    source.seek(0)
+            os.replace(temporary, path)
+        except OSError as error:
+            if temporary is not None:
+                try: os.unlink(temporary)
+                except OSError: pass
+            if not self._fileCacheWarned:
+                self._fileCacheWarned = True
+                pglMessages.warning(f"Could not keep a local copy of checkpoint files in {self._fileCache} ({error}); they will be read from storage each time. Check that the cacheDir in the database settings is writable.", level=1)
+
     # +++++++++++++++++++++++++++++ _prefetchRun ++++++++++++++++++++++++++++
     # A run's JSON files are each small and read one after another (data,
     # settings, then every task and parameter), which over SFTP costs several
@@ -28754,6 +29013,11 @@ class pglCheckpointFilesystem(AbstractFileSystem):
             for candidate, record in sorted(self._payloads.items(), key=lambda item: item[1]["size_bytes"]):
                 if not candidate.startswith(prefix) or not candidate.endswith(".json") or candidate in self._prefetched: continue
                 if record["size_bytes"] > self.prefetchFileBytes or total + record["size_bytes"] > self.prefetchRunBytes: continue
+                # already kept locally: no need to read it from storage
+                cached = self._readCachedFile(candidate)
+                if cached is not None:
+                    self._prefetched[candidate] = cached
+                    continue
                 location = record["locations"][0]
                 groups.setdefault((location["backend_id"], location["url_prefix"]), []).append((candidate, record, location))
                 total += record["size_bytes"]
@@ -28769,6 +29033,7 @@ class pglCheckpointFilesystem(AbstractFileSystem):
                 for (candidate, record, _), content in zip(group, contents or []):
                     if len(content) == record["size_bytes"] and hashlib.sha256(content).hexdigest() == record["sha256"]:
                         self._prefetched[candidate] = content
+                        self._writeCachedFile(candidate, content)
 
     # +++++++++++++++++++++++++++++++ _open +++++++++++++++++++++++++++++++++
     def _open(self, path, mode="rb", **kwargs):
@@ -28784,6 +29049,7 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         A lost owned SSH connection gets one retry from the start of the file.
         Authentication/security exceptions outside those categories propagate.
         """
+        from fsspec.implementations.local import LocalFileSystem
         from paramiko import SSHException
 
         if self._pglClosed:
@@ -28803,6 +29069,7 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         # verified when it was read ahead with its run
         self._prefetchRun(entry["name"])
         content = self._prefetched.get(entry["name"])
+        if content is None: content = self._readCachedFile(entry["name"])
         if content is not None: return io.BytesIO(content)
 
         for location in record["locations"]:
@@ -28866,6 +29133,8 @@ class pglCheckpointFilesystem(AbstractFileSystem):
                     raise
 
                 else:
+                    # files already on this computer are not copied
+                    if not isinstance(filesystem, LocalFileSystem): self._writeCachedFile(entry["name"], buffer)
                     return buffer
 
         raise OSError(f"No verified copy available for {entry['name']!r}: {'; '.join(failures)}")
