@@ -25,7 +25,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainte
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QMenu, QPushButton, QSizePolicy, QSplitter, QSplitterHandle, QToolButton, QVBoxLayout, QWidget,
+    QMenu, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QSplitterHandle, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .pglDatabase import pglDatabase
@@ -531,6 +531,7 @@ class _pglScanBox(_pglBox):
         if record["fileName"] != record["name"]: lines.append(f"File: {record['fileName']}")
         if record["acquiredAt"] is not None: lines.append(f"Acquired: {self.formatTime(record['acquiredAt'])}")
         lines.append(f"Matched to run {record['runIndex']}" if record["runIndex"] is not None else "Not matched to a run")
+        lines.append("Double-click to view the images (with any other selected scans)")
         super().__init__(("scan", self.scanIndex), record["name"], detail, f"scan {self.scanIndex}", "\n".join(lines))
 
 
@@ -578,7 +579,8 @@ class _pglSessionGraph(QGraphicsView):
     sends runClicked with its index. A session with MRI scans shows them in
     a second column, headed by a menu choosing all scans or only those
     matched to runs (scanMode); choosing sends scanModeChanged. Clicking a
-    scan sends scanClicked with its index.
+    scan sends scanClicked with its index; double-clicking one sends
+    scansActivated with it and any other selected scans.
     """
     selectionChanged = Signal(list)
     sessionClicked = Signal(object)
@@ -586,6 +588,7 @@ class _pglSessionGraph(QGraphicsView):
     backRequested = Signal()
     runClicked = Signal(int)
     scanClicked = Signal(int)
+    scansActivated = Signal(list)
     scanModeChanged = Signal(str)
     HGAP, VGAP, ROOTGAP, MARGIN = 44, 10, 12, 18
     # the scans column: (mode, header text)
@@ -607,6 +610,8 @@ class _pglSessionGraph(QGraphicsView):
         # quiets selectionChanged while setSessions rebuilds the boxes; blocking all
         # scene signals instead would keep the scrollbars from following the scene size
         self.redrawing = False
+        # the scans selected when the mouse was last pressed: the first click of a double-click may reduce the selection to one
+        self.scansAtPress, self.lastPress = [], 0.0
         # a method rather than a lambda, so Qt drops the connection when the view is deleted
         self.scene().selectionChanged.connect(self.sceneSelectionChanged)
 
@@ -627,6 +632,10 @@ class _pglSessionGraph(QGraphicsView):
         return sorted(box.runIndex for box in self.scene().selectedItems() if isinstance(box, _pglRunBox))
 
     # =====================================================================
+    def selectedScanIndices(self):
+        return sorted(box.scanIndex for box in self.scene().selectedItems() if isinstance(box, _pglScanBox))
+
+    # =====================================================================
     def mousePressEvent(self, event):
         item = self.itemAt(event.position().toPoint())
         if event.button() == Qt.LeftButton and isinstance(item, _pglBackBox):
@@ -635,6 +644,9 @@ class _pglSessionGraph(QGraphicsView):
         if event.button() == Qt.LeftButton and isinstance(item, _pglMenuBox):
             self.chooseScanMode(item)
             return
+        # not on the second press of a double-click, by which time the first click has left one scan selected
+        if event.timestamp() - self.lastPress > QApplication.doubleClickInterval(): self.scansAtPress = self.selectedScanIndices()
+        self.lastPress = event.timestamp()
         super().mousePressEvent(event)
         box = self.itemAt(event.position().toPoint())
         if event.button() != Qt.LeftButton: return
@@ -647,6 +659,10 @@ class _pglSessionGraph(QGraphicsView):
     def mouseDoubleClickEvent(self, event):
         box = self.itemAt(event.position().toPoint())
         if isinstance(box, _pglCheckpointBox): self.sessionActivated.emit(box.sessionID)
+        elif isinstance(box, _pglScanBox) and event.button() == Qt.LeftButton:
+            # the double-clicked scan, with the others that were selected with it
+            scans = self.scansAtPress if box.scanIndex in self.scansAtPress else [box.scanIndex]
+            self.scansActivated.emit(list(scans))
         else: super().mouseDoubleClickEvent(event)
 
     # =====================================================================
@@ -919,6 +935,7 @@ class pglDatabaseViewer(QDialog):
     runShown = Signal(int, object, object)
     scansReady = Signal(int, object, object)
     scanMatchesKnown = Signal(int, object, object)
+    volumesFetched = Signal(int, object, object)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default
     SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
@@ -1086,6 +1103,7 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph.backRequested.connect(lambda: self.showCheckpoint(None))
         self.sessionGraph.runClicked.connect(self.showRun)
         self.sessionGraph.scanClicked.connect(self.showScan)
+        self.sessionGraph.scansActivated.connect(self.openScans)
         self.sessionGraph.scanModeChanged.connect(lambda mode: self.preferences.setValue("scanMode", mode))
         workspaceLayout.addWidget(self.sessionGraph)
         # sessions of each experiment of the connected database, read once (cleared on each status check)
@@ -1133,6 +1151,10 @@ class pglDatabaseViewer(QDialog):
         self.runUpdated.connect(self.receiveRunUpdate, Qt.QueuedConnection)
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
         self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
+        self.volumesFetched.connect(self.showVolumes, Qt.QueuedConnection)
+        # scans being fetched for the volume viewer: request number: (progress dialog, sessionID); a canceled request is removed
+        self.volumeRequests = {}
+        self.volumeRequestNumbers = count()
         self.scanMatchesKnown.connect(self.receiveScanMatchState, Qt.QueuedConnection)
         self.sessionsReady.connect(self.receiveSessions, Qt.QueuedConnection)
         self.databaseSelector.currentIndexChanged.connect(self.refreshStatus)
@@ -1876,6 +1898,79 @@ class pglDatabaseViewer(QDialog):
         state = self.scanCache.get(self.runSession)
         if state is None or not any(scan["scanIndex"] == scanIndex for scan in state.get("scans", [])): return
         self.showView(self.runSession, ("scan", scanIndex))
+
+    # =====================================================================
+    def openScans(self, scanIndices):
+        """Open double-clicked MRI scans in the volume viewer, retrieving their files in the background."""
+        sessionID = self.runSession
+        state = self.scanCache.get(sessionID) or {}
+        records = {scan["scanIndex"]: scan for scan in state.get("scans", [])}
+        scanIndices = [scanIndex for scanIndex in scanIndices if scanIndex in records]
+        if not scanIndices: return
+        names = [f"Scan {scanIndex}: {records[scanIndex]['name']}" for scanIndex in scanIndices]
+        number = next(self.volumeRequestNumbers)
+        what = f"MRI scan {scanIndices[0]}" if len(scanIndices) == 1 else f"{len(scanIndices)} MRI scans"
+        progress = QProgressDialog(f"Opening {what} of session {sessionID} in the volume viewer…\nRetrieving and unpacking the images", "Cancel", 0, 0, self)
+        progress.setWindowTitle("Volume viewer")
+        progress.setWindowModality(Qt.NonModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False); progress.setAutoReset(False)
+        progress.canceled.connect(lambda: self.volumeRequests.pop(number, None))
+        self.volumeRequests[number] = (progress, sessionID)
+        progress.show()
+        settingsName = self.databaseSelector.currentText() or None
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.openScansJob, self.sessionGeneration, number, sessionID, scanIndices, names, settingsName))
+
+    # =====================================================================
+    def openScansJob(self, generation, number, sessionID, scanIndices, names, settingsName):
+        """Worker: the session's scans; their files are then retrieved on a thread of their own (fetchVolumesJob), so the session's other jobs need not wait."""
+        if number not in self.volumeRequests: return
+        try:
+            session = self.workerSession(generation, sessionID, settingsName)
+            mri = session.mri
+            if mri is None or not list(mri.scans): raise _pglSessionLoadFailed(f"Session {sessionID} has no MRI scans.")
+        except _pglSessionLoadFailed as failure:
+            self.volumesFetched.emit(number, None, str(failure))
+            return
+        Thread(target=self.fetchVolumesJob, args=(number, mri, scanIndices, names), name="pglVolumeFetch", daemon=True).start()
+
+    # =====================================================================
+    def fetchVolumesJob(self, number, mri, scanIndices, names):
+        """Thread: each scan's acquisition file (retrieved to the cache if needed), unpacked once so its frames read quickly."""
+        from .pglVolumeViewer import _uncompressedCopy
+        items = []
+        try:
+            for scanIndex, name in zip(scanIndices, names):
+                if number not in self.volumeRequests: return
+                try:
+                    source = mri._acquisitionFile(scanIndex)
+                    cache = mri._viewerCacheDirectory(scanIndex)
+                    items.append((_uncompressedCopy(source, cache) if cache else source, source, name))
+                except Exception as error:
+                    self.volumesFetched.emit(number, None, f"Could not open MRI scan {scanIndex}: {pglMessages.formatError(error)}")
+                    return
+            self.volumesFetched.emit(number, items, "")
+        except RuntimeError:
+            pass  # The viewer closed while the files were being retrieved.
+
+    # =====================================================================
+    @Slot(int, object, object)
+    def showVolumes(self, number, items, problem):
+        """Open the volume viewer on the retrieved scans (unless canceled meanwhile)."""
+        request = self.volumeRequests.pop(number, None)
+        if request is None: return
+        progress, sessionID = request
+        progress.close()
+        if not problem:
+            from .pglVolumeViewer import pglVolumeViewer, _pglViewerVolume
+            try:
+                volumes = [_pglViewerVolume.fromFile(path, name=name, sourcePath=source) for path, source, name in items]
+                pglVolumeViewer.open(volumes, title=f"Session {sessionID}: " + ", ".join(name for _, _, name in items))
+                return
+            except Exception as error:
+                problem = f"Could not read the scan images: {pglMessages.formatError(error)}"
+        pglMessages.warning(problem)
+        QMessageBox.warning(self, "Volume viewer", problem)
 
     # =====================================================================
     def showSession(self, sessionID):

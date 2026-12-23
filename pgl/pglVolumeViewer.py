@@ -1,0 +1,2033 @@
+################################################################
+#   filename: pglVolumeViewer.py
+#    purpose: Viewer for MRI volumes (3D or 4D NIfTI images): linked
+#             orthogonal views, a 3D view, single planes and montages,
+#             animation over frames and scans, and the qform/sform
+#         by: JLG
+#       date: 12/23/2026
+################################################################
+"""
+pglVolumeViewer combines the volume viewing of mrTools:
+
+- mlrVol: three linked orthogonal views (click one to move the others),
+  typed voxel and world coordinates, the header and its qform/sform, header
+  transform adjustments, and a second volume overlaid to check alignment.
+- mrLoadRet: a 3D view of three crossing planes that can be rotated, single
+  planes, and three slices with the 3D view.
+- mlrDisplayEPI: animating over frames, slices and scans, and showing all
+  slices, frames or scans at once.
+
+Display convention (as mlrVol): sagittal with anterior to the right, coronal
+and axial with the subject's right on screen right (neurological; the
+Radiological option flips them), superior up in sagittal and coronal, and
+anterior up in axial. Each scan's voxel planes are shown as stored, without
+resampling, assigned to the anatomical axis nearest to each voxel axis by the
+scan's transform. Voxels are drawn at their true aspect ratio.
+
+Several scans can be loaded together. The cursor is kept in world (scanner)
+coordinates, so moving between scans of different geometry keeps the same
+place in the head.
+
+Example:
+    pglVolumeViewer.open(["anat.nii.gz", "bold.nii.gz"])
+"""
+
+from collections import OrderedDict
+from functools import partial
+import math
+from pathlib import Path
+
+import numpy as np
+
+from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, Qt, QSignalBlocker, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPen, QPolygonF, QShortcut, QTransform, qRgb
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPushButton,
+    QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+)
+
+from .pglDialog import CenteredComboBox, _pglTraitsDialog
+from .pglMessages import pglMessages
+
+
+###########################################################################
+# Volumes: data, transforms and orientation
+###########################################################################
+# the anatomical (world, RAS+) axes: their names, and the letters for their negative and positive ends
+WORLD_AXES = ("left–right", "posterior–anterior", "inferior–superior")
+WORLD_LETTERS = (("L", "R"), ("P", "A"), ("I", "S"))
+# each view: (the world axis it slices, its horizontal world axis, its vertical world axis)
+VIEW_AXES = {"sagittal": (0, 1, 2), "coronal": (1, 0, 2), "axial": (2, 0, 1)}
+VIEW_NAMES = ("sagittal", "coronal", "axial")
+# NIfTI transform codes
+XFORM_CODES = ((0, "0: unknown"), (1, "1: scanner"), (2, "2: aligned"), (3, "3: Talairach"), (4, "4: MNI"))
+
+
+class _pglViewerVolume:
+    """One volume (3D, or 4D with frames) for pglVolumeViewer.
+
+    data is array-like with dimensions (x, y, z[, frame...]), e.g. a NIfTI
+    image's dataobj (read one frame at a time) or a numpy array. qform and
+    sform are 4x4 voxel-to-world (mm) matrices or None, with their NIfTI
+    codes. The viewer may edit them; the originals are kept for reset and
+    nothing is written back to the source.
+    """
+    FRAME_CACHE = 12
+
+    # =====================================================================
+    def __init__(self, data, *, name, qform=None, sform=None, qformCode=0, sformCode=0, zooms=None, trSeconds=None, path=None, details=None):
+        shape = tuple(int(size) for size in data.shape)
+        if len(shape) < 2: raise ValueError(f"{name}: a volume needs at least two dimensions (has shape {shape}).")
+        self.data = data
+        self.name = name
+        self.path = path
+        self.details = dict(details or {})
+        self.shape = shape + (1,) * max(0, 3 - len(shape))
+        self.shape3 = self.shape[:3]
+        self.frameShape = self.shape[3:]
+        self.nFrames = int(np.prod(self.frameShape)) if self.frameShape else 1
+        self.zooms = tuple(float(size) for size in (zooms or (1, 1, 1))[:3]) + (1.0,) * max(0, 3 - len(zooms or (1, 1, 1)))
+        self.trSeconds = trSeconds
+        self.qform = None if qform is None else np.array(qform, dtype=float)
+        self.sform = None if sform is None else np.array(sform, dtype=float)
+        self.qformCode, self.sformCode = int(qformCode or 0), int(sformCode or 0)
+        self.original = (self.qform, self.sform, self.qformCode, self.sformCode)
+        # which transform orients the display and links scans: "auto" (sform if coded, else qform), "qform", "sform" or "voxel" (none)
+        self.useTransform = "auto"
+        # display window (lo, hi), set on first use from the data
+        self.window = None
+        self._frames = OrderedDict()
+        self._orientation = None
+
+    # =====================================================================
+    @classmethod
+    def fromFile(cls, path, *, name=None, sourcePath=None):
+        """A volume read from a NIfTI (or other NiBabel) file. Uncompressed files are memory mapped; .nii.gz reads each frame from the start of the file.
+
+        sourcePath: the file to show in the header when path is a working copy of it (see _uncompressedCopy).
+        """
+        import nibabel
+        path = Path(path).expanduser()
+        image = nibabel.load(str(path))
+        shown = Path(sourcePath) if sourcePath is not None else path
+        return cls.fromImage(image, name=name or _stripNifti(shown.name), path=str(shown))
+
+    # =====================================================================
+    @classmethod
+    def fromImage(cls, image, *, name="volume", path=None):
+        """A volume from a NiBabel image (its data is read lazily, one frame at a time)."""
+        header = image.header
+        qform, qformCode = image.get_qform(coded=True) if hasattr(image, "get_qform") else (None, 0)
+        sform, sformCode = image.get_sform(coded=True) if hasattr(image, "get_sform") else (None, 0)
+        if qform is None and sform is None: qform, qformCode = image.affine, 0
+        zooms = header.get_zooms()
+        trSeconds = None
+        if len(zooms) > 3 and zooms[3] > 0:
+            units = header.get_xyzt_units()[1] if hasattr(header, "get_xyzt_units") else "sec"
+            trSeconds = float(zooms[3]) / (1000.0 if units == "msec" else 1e6 if units == "usec" else 1.0)
+        details = {"dataType": str(header.get_data_dtype())}
+        return cls(image.dataobj, name=name, qform=qform, sform=sform, qformCode=int(qformCode or 0), sformCode=int(sformCode or 0),
+                   zooms=zooms[:3], trSeconds=trSeconds, path=path, details=details)
+
+    # =====================================================================
+    @classmethod
+    def fromArray(cls, array, affine=None, *, name="volume", zooms=None):
+        """A volume from an array (x, y, z[, frame]) and an optional voxel-to-world affine (used as a coded qform and sform)."""
+        array = np.asarray(array)
+        if affine is not None:
+            affine = np.array(affine, dtype=float)
+            if zooms is None: zooms = tuple(np.sqrt((affine[:3, :3] ** 2).sum(axis=0)))
+        return cls(array, name=name, qform=affine, sform=affine, qformCode=1 if affine is not None else 0, sformCode=1 if affine is not None else 0,
+                   zooms=zooms, details={"dataType": str(array.dtype)})
+
+    # =====================================================================
+    def frame(self, frameIndex):
+        """One frame (x, y, z) as float32, cached (the last few)."""
+        frameIndex = int(min(max(frameIndex, 0), self.nFrames - 1))
+        cached = self._frames.get(frameIndex)
+        if cached is not None:
+            self._frames.move_to_end(frameIndex)
+            return cached
+        if self.frameShape:
+            index = (slice(None),) * 3 + tuple(int(i) for i in np.unravel_index(frameIndex, self.frameShape))
+            values = self.data[index]
+        else:
+            values = self.data[...]
+        values = np.asarray(values, dtype=np.float32).reshape(self.shape3)
+        self._frames[frameIndex] = values
+        while len(self._frames) > self.FRAME_CACHE: self._frames.popitem(last=False)
+        return values
+
+    # =====================================================================
+    def frameSeries(self, axis, index):
+        """One slice (along voxel axis) in every frame: an array (frame, a, b), read without caching whole frames."""
+        index3 = [slice(None)] * 3
+        index3[axis] = int(index)
+        if not self.frameShape: return np.asarray(self.data[tuple(index3)], dtype=np.float32)[None]
+        values = np.asarray(self.data[tuple(index3) + (Ellipsis,)], dtype=np.float32)
+        values = values.reshape(values.shape[:2] + (self.nFrames,))
+        return np.moveaxis(values, -1, 0)
+
+    # =====================================================================
+    def autoWindow(self):
+        """A display window from the data: its 0.5th to 99.5th percentiles (from the first and middle frames), so outliers do not wash it out."""
+        samples = []
+        for frameIndex in sorted({0, self.nFrames // 2}):
+            values = self.frame(frameIndex)
+            step = max(1, round((values.size / 400000) ** (1 / 3)))
+            samples.append(values[::step, ::step, ::step].ravel())
+        values = np.concatenate(samples)
+        values = values[np.isfinite(values)]
+        if values.size == 0: return (0.0, 1.0)
+        lo, hi = (float(v) for v in np.percentile(values, (0.5, 99.5)))
+        if hi <= lo: lo, hi = float(values.min()), float(values.max())
+        if hi <= lo: hi = lo + 1.0
+        return (lo, hi)
+
+    # =====================================================================
+    def displayWindow(self):
+        if self.window is None: self.window = self.autoWindow()
+        return self.window
+
+    # =====================================================================
+    def transform(self):
+        """(4x4 voxel-to-world matrix, label) used to orient the display and link scans."""
+        choice = self.useTransform
+        if choice == "auto":
+            if self.sform is not None and self.sformCode > 0: return self.sform, "sform"
+            if self.qform is not None and self.qformCode > 0: return self.qform, "qform"
+            if self.qform is not None: return self.qform, "qform (uncoded)"
+            if self.sform is not None: return self.sform, "sform (uncoded)"
+        elif choice == "qform" and self.qform is not None: return self.qform, "qform"
+        elif choice == "sform" and self.sform is not None: return self.sform, "sform"
+        return np.diag(list(self.zooms) + [1.0]), "voxel axes"
+
+    # =====================================================================
+    def transformsChanged(self):
+        """Call after editing qform/sform (or useTransform): forgets the orientation worked out from them."""
+        self._orientation = None
+
+    # =====================================================================
+    def orientation(self):
+        """For each world axis: the voxel axis nearest to it, and its direction (+1: increasing index runs toward R, A or S)."""
+        if self._orientation is None:
+            matrix = self.transform()[0]
+            rotation = np.array(matrix, dtype=float)[:3, :3]
+            if not np.all(np.isfinite(rotation)) or abs(np.linalg.det(rotation)) < 1e-12: rotation = np.eye(3)
+            # greedy assignment of voxel axes to world axes by the largest normalized components
+            unit = rotation / np.maximum(np.linalg.norm(rotation, axis=0), 1e-12)
+            voxelAxis, direction = [None] * 3, [1] * 3
+            available = np.abs(unit).copy()
+            for _ in range(3):
+                worldAxis, k = np.unravel_index(np.argmax(available), available.shape)
+                voxelAxis[worldAxis], direction[worldAxis] = int(k), (1 if unit[worldAxis, k] >= 0 else -1)
+                available[worldAxis, :], available[:, k] = -1, -1
+            # how far each voxel axis is from its anatomical axis (degrees)
+            obliquity = [math.degrees(math.acos(min(1.0, abs(unit[w, voxelAxis[w]])))) for w in range(3)]
+            self._orientation = (voxelAxis, direction, obliquity)
+        return self._orientation
+
+    # =====================================================================
+    def orientationString(self):
+        """e.g. "LPI": for each voxel axis, the anatomical end it starts from (as mlrVol)."""
+        voxelAxis, direction, _ = self.orientation()
+        letters = [""] * 3
+        for worldAxis in range(3): letters[voxelAxis[worldAxis]] = WORLD_LETTERS[worldAxis][0 if direction[worldAxis] > 0 else 1]
+        return "".join(letters)
+
+    # =====================================================================
+    def sliceGeometry(self, view, radiological=False):
+        """How to cut and draw one view: the voxel axes it slices and shows across and up, the flips, and the edge letters."""
+        sliceWorld, horizontalWorld, verticalWorld = VIEW_AXES[view]
+        voxelAxis, direction, _ = self.orientation()
+        screenSign = -1 if radiological and view != "sagittal" else 1
+        kS, kH, kV = voxelAxis[sliceWorld], voxelAxis[horizontalWorld], voxelAxis[verticalWorld]
+        negative, positive = WORLD_LETTERS[horizontalWorld]
+        return {
+            "view": view, "kS": kS, "kH": kH, "kV": kV,
+            "flipH": direction[horizontalWorld] * screenSign < 0, "flipV": direction[verticalWorld] > 0,
+            "nS": self.shape3[kS], "nH": self.shape3[kH], "nV": self.shape3[kV],
+            "pixelSize": (self.zooms[kH], self.zooms[kV]),
+            # left, right, top, bottom
+            "letters": ((positive, negative) if screenSign < 0 else (negative, positive)) + WORLD_LETTERS[verticalWorld][::-1],
+        }
+
+    # =====================================================================
+    @staticmethod
+    def cutSlice(volume3, geometry, index):
+        """The 2D image of one slice (rows top to bottom, columns left to right) from a 3D array."""
+        kS, kH, kV = geometry["kS"], geometry["kH"], geometry["kV"]
+        index = int(min(max(index, 0), volume3.shape[kS] - 1))
+        # a view rather than a copy (np.take copies, slowly, across the array's strides)
+        plane = volume3[(slice(None),) * kS + (index,)]
+        # the two remaining axes come in increasing order; rows should be the vertical axis
+        if kH < kV: plane = plane.T
+        if geometry["flipH"]: plane = plane[:, ::-1]
+        if geometry["flipV"]: plane = plane[::-1, :]
+        return plane
+
+    # =====================================================================
+    @staticmethod
+    def voxelToPixel(geometry, voxel):
+        """The (column, row) of a voxel in a view's image."""
+        ih, iv = voxel[geometry["kH"]], voxel[geometry["kV"]]
+        col = geometry["nH"] - 1 - ih if geometry["flipH"] else ih
+        row = geometry["nV"] - 1 - iv if geometry["flipV"] else iv
+        return col, row
+
+    # =====================================================================
+    @staticmethod
+    def pixelToVoxel(geometry, col, row, voxel):
+        """The voxel at (column, row) of a view's image, keeping voxel's slice coordinate."""
+        voxel = list(voxel)
+        col = int(min(max(math.floor(col), 0), geometry["nH"] - 1))
+        row = int(min(max(math.floor(row), 0), geometry["nV"] - 1))
+        voxel[geometry["kH"]] = geometry["nH"] - 1 - col if geometry["flipH"] else col
+        voxel[geometry["kV"]] = geometry["nV"] - 1 - row if geometry["flipV"] else row
+        return voxel
+
+    # =====================================================================
+    def voxelToWorld(self, voxel):
+        return (self.transform()[0] @ np.array(list(voxel[:3]) + [1.0]))[:3]
+
+    # =====================================================================
+    def worldToVoxel(self, world, clip=True):
+        """The voxel nearest a world point; None if it falls outside the volume and clip is False."""
+        matrix = self.transform()[0]
+        try:
+            voxel = np.linalg.solve(matrix, np.array(list(world[:3]) + [1.0]))[:3]
+        except np.linalg.LinAlgError:
+            return None
+        voxel = np.rint(voxel).astype(int)
+        inside = all(0 <= voxel[k] < self.shape3[k] for k in range(3))
+        if not inside and not clip: return None
+        return [int(min(max(voxel[k], 0), self.shape3[k] - 1)) for k in range(3)]
+
+
+# =========================================================================
+def _stripNifti(name):
+    """A file name without its .nii, .nii.gz or .img extension."""
+    for extension in (".nii.gz", ".nii", ".img", ".hdr", ".mgz"):
+        if name.lower().endswith(extension): return name[: -len(extension)]
+    return name
+
+
+###########################################################################
+# Images: colormaps and contrast
+###########################################################################
+COLORMAPS = ("gray", "bone", "hot", "viridis", "inferno", "magma", "jet", "coolwarm")
+_colorTables = {}
+
+
+# =========================================================================
+def _colorTable(name):
+    """A 256-entry Qt color table for a matplotlib colormap."""
+    table = _colorTables.get(name)
+    if table is None:
+        from matplotlib import colormaps
+        colors = (colormaps[name](np.linspace(0, 1, 256))[:, :3] * 255).round().astype(int)
+        table = _colorTables[name] = [qRgb(int(r), int(g), int(b)) for r, g, b in colors]
+    return table
+
+
+# =========================================================================
+def _toImage(plane, window, colormap="gray", gamma=1.0):
+    """An indexed QImage of a 2D array, scaled through window (lo, hi) and gamma into a colormap; NaN shows as the colormap's bottom."""
+    lo, hi = window
+    scaled = (np.asarray(plane, dtype=np.float32) - lo) / max(hi - lo, 1e-12)
+    scaled = np.clip(np.nan_to_num(scaled, nan=0.0), 0.0, 1.0)
+    if gamma != 1.0: scaled = scaled ** gamma
+    indices = np.ascontiguousarray((scaled * 255).round().astype(np.uint8))
+    height, width = indices.shape
+    image = QImage(indices.data, width, height, indices.strides[0], QImage.Format_Indexed8).copy()
+    image.setColorTable(_colorTable(colormap))
+    return image
+
+
+# =========================================================================
+def _toOverlayImage(plane, window, colormap="hot", alpha=0.6):
+    """An ARGB QImage of a 2D array in a colormap: more opaque where brighter (so dark background lets the scan below show), and transparent where it is NaN (outside the overlaid volume)."""
+    from matplotlib import colormaps
+    lo, hi = window
+    finite = np.isfinite(plane)
+    scaled = np.clip((np.nan_to_num(plane) - lo) / max(hi - lo, 1e-12), 0, 1)
+    rgba = (colormaps[colormap](scaled) * 255).round().astype(np.uint8)
+    rgba[..., 3] = np.where(finite, np.round(255 * alpha * np.minimum(scaled * 1.5, 1)), 0).astype(np.uint8)
+    # Qt's ARGB32 is BGRA in memory on little-endian machines
+    bgra = np.ascontiguousarray(rgba[..., [2, 1, 0, 3]])
+    height, width = plane.shape
+    return QImage(bgra.data, width, height, bgra.strides[0], QImage.Format_ARGB32).copy()
+
+
+# =========================================================================
+def _uncompressedCopy(path, cacheDirectory, *, limitBytes=10e9):
+    """An uncompressed copy of a .nii.gz, kept in cacheDirectory/volumeViewer for later viewing, so frames can be memory mapped.
+
+    A .nii is returned as is. Copies are named by the source's path, size and
+    modification time, so a changed source gets a new copy. The least
+    recently viewed copies are removed to keep the folder under limitBytes.
+    """
+    import gzip, hashlib, os, shutil
+    path = Path(path).expanduser().absolute()
+    if not path.name.lower().endswith(".nii.gz"): return path
+    status = path.stat()
+    key = hashlib.sha256(f"{path}|{status.st_size}|{status.st_mtime_ns}".encode()).hexdigest()[:24]
+    folder = Path(cacheDirectory).expanduser() / "volumeViewer"
+    folder.mkdir(parents=True, exist_ok=True)
+    copy = folder / f"{key}.nii"
+    if copy.is_file():
+        os.utime(copy)
+        return copy
+    staged = folder / f"{key}.nii.partial-{os.getpid()}"
+    try:
+        with gzip.open(path, "rb") as source, staged.open("wb") as target: shutil.copyfileobj(source, target, 16 << 20)
+        os.replace(staged, copy)
+    finally:
+        staged.unlink(missing_ok=True)
+    # keep the folder under its limit, oldest viewed first
+    copies = sorted(folder.glob("*.nii"), key=lambda file: file.stat().st_mtime)
+    total = sum(file.stat().st_size for file in copies)
+    for file in copies:
+        if total <= limitBytes or file == copy: continue
+        total -= file.stat().st_size
+        file.unlink(missing_ok=True)
+    return copy
+
+
+###########################################################################
+# Display widgets
+###########################################################################
+class _pglSliceView(QWidget):
+    """One 2D view: a slice image drawn at its voxels' aspect ratio, with crosshairs and orientation letters.
+
+    Left click or drag picks a point; hovering reports the voxel under the
+    pointer; the scroll wheel steps the slice; right drag changes contrast
+    (horizontal: width, vertical: level); double click asks to show this
+    view alone.
+    """
+    picked = Signal(str, float, float)
+    hovered = Signal(str, object)
+    stepped = Signal(str, int)
+    windowDragged = Signal(float, float)
+    activated = Signal(str)
+    MARGIN, TITLE = 16, 20
+
+    # =====================================================================
+    def __init__(self, view):
+        super().__init__()
+        self.view = view
+        self.image = None
+        self.overlay = None
+        self.pixelSize = (1.0, 1.0)
+        self.cursor = None
+        self.letters = ("", "", "", "")
+        self.title, self.detail = "", ""
+        self.showCrosshair = True
+        self.smooth = False
+        self.active = False
+        self.dragButton = None
+        self.lastPos = None
+        self.wheelAccumulator = 0
+        self.setMouseTracking(True)
+        self.setMinimumSize(140, 140)
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    # =====================================================================
+    def setContent(self, image, pixelSize, cursor, letters, title, detail, overlay=None):
+        self.image, self.pixelSize, self.cursor, self.letters, self.title, self.detail, self.overlay = image, pixelSize, cursor, letters, title, detail, overlay
+        self.update()
+
+    # =====================================================================
+    def imageRect(self):
+        """Where the image is drawn: as large as fits, at the voxels' aspect ratio."""
+        if self.image is None: return QRectF()
+        area = QRectF(self.MARGIN, self.TITLE + self.MARGIN - 4, self.width() - 2 * self.MARGIN, self.height() - self.TITLE - 2 * self.MARGIN + 4)
+        width = self.image.width() * self.pixelSize[0]
+        height = self.image.height() * self.pixelSize[1]
+        if width <= 0 or height <= 0 or area.width() <= 0 or area.height() <= 0: return QRectF()
+        scale = min(area.width() / width, area.height() / height)
+        drawWidth, drawHeight = width * scale, height * scale
+        return QRectF(area.center().x() - drawWidth / 2, area.center().y() - drawHeight / 2, drawWidth, drawHeight)
+
+    # =====================================================================
+    def toPixel(self, position, clamp=False):
+        """The image (column, row) under a widget position, or None outside the image."""
+        rect = self.imageRect()
+        if rect.isEmpty(): return None
+        col = (position.x() - rect.left()) / rect.width() * self.image.width()
+        row = (position.y() - rect.top()) / rect.height() * self.image.height()
+        inside = 0 <= col < self.image.width() and 0 <= row < self.image.height()
+        if not inside and not clamp: return None
+        return min(max(col, 0), self.image.width() - 1e-3), min(max(row, 0), self.image.height() - 1e-3)
+
+    # =====================================================================
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#111214"))
+        if self.active: painter.setPen(QPen(QColor("#4a8cff"), 1)); painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        font = QFont(painter.font()); font.setPixelSize(12)
+        painter.setFont(font)
+        painter.setPen(QColor("#eaecef"))
+        painter.drawText(QRectF(8, 2, self.width() - 16, self.TITLE), Qt.AlignLeft | Qt.AlignVCenter, self.title)
+        painter.setPen(QColor("#9aa0a6"))
+        painter.drawText(QRectF(8, 2, self.width() - 16, self.TITLE), Qt.AlignRight | Qt.AlignVCenter, self.detail)
+        rect = self.imageRect()
+        if self.image is None or rect.isEmpty(): return
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, self.smooth)
+        painter.drawImage(rect, self.image)
+        if self.overlay is not None: painter.drawImage(rect, self.overlay)
+        # crosshairs through the cursor voxel's center
+        if self.showCrosshair and self.cursor is not None:
+            x = rect.left() + (self.cursor[0] + 0.5) / self.image.width() * rect.width()
+            y = rect.top() + (self.cursor[1] + 0.5) / self.image.height() * rect.height()
+            painter.setRenderHint(QPainter.Antialiasing, False)
+            painter.setPen(QPen(QColor(80, 220, 255, 150), 1))
+            gap = 6
+            painter.drawLine(QPointF(rect.left(), y), QPointF(x - gap, y)); painter.drawLine(QPointF(x + gap, y), QPointF(rect.right(), y))
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, y - gap)); painter.drawLine(QPointF(x, y + gap), QPointF(x, rect.bottom()))
+        # orientation letters at the middle of each edge
+        font.setBold(True); painter.setFont(font)
+        painter.setPen(QColor("#f0c674"))
+        left, right, top, bottom = self.letters
+        painter.drawText(QRectF(rect.left() - self.MARGIN, rect.center().y() - 8, self.MARGIN - 2, 16), Qt.AlignRight | Qt.AlignVCenter, left)
+        painter.drawText(QRectF(rect.right() + 2, rect.center().y() - 8, self.MARGIN, 16), Qt.AlignLeft | Qt.AlignVCenter, right)
+        painter.drawText(QRectF(rect.center().x() - 10, rect.top() - self.MARGIN + 1, 20, self.MARGIN - 2), Qt.AlignCenter, top)
+        painter.drawText(QRectF(rect.center().x() - 10, rect.bottom() + 1, 20, self.MARGIN - 2), Qt.AlignCenter, bottom)
+
+    # =====================================================================
+    def mousePressEvent(self, event):
+        self.dragButton, self.lastPos = event.button(), event.position()
+        if event.button() == Qt.LeftButton:
+            pixel = self.toPixel(event.position())
+            if pixel is not None: self.picked.emit(self.view, *pixel)
+
+    # =====================================================================
+    def mouseMoveEvent(self, event):
+        if self.dragButton == Qt.LeftButton:
+            pixel = self.toPixel(event.position(), clamp=True)
+            if pixel is not None: self.picked.emit(self.view, *pixel)
+        elif self.dragButton == Qt.RightButton and self.lastPos is not None:
+            delta = event.position() - self.lastPos
+            self.lastPos = event.position()
+            self.windowDragged.emit(delta.x() / max(self.width(), 1), delta.y() / max(self.height(), 1))
+        else:
+            self.hovered.emit(self.view, self.toPixel(event.position()))
+
+    # =====================================================================
+    def mouseReleaseEvent(self, event):
+        self.dragButton, self.lastPos = None, None
+
+    # =====================================================================
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton: self.activated.emit(self.view)
+
+    # =====================================================================
+    def leaveEvent(self, event):
+        self.hovered.emit(self.view, None)
+
+    # =====================================================================
+    def wheelEvent(self, event):
+        # one slice per notch (120 units); trackpads send smaller steps that add up
+        self.wheelAccumulator += event.angleDelta().y()
+        steps = int(self.wheelAccumulator / 120)
+        if steps:
+            self.wheelAccumulator -= steps * 120
+            self.stepped.emit(self.view, steps)
+        event.accept()
+
+    # =====================================================================
+    def contextMenuEvent(self, event):
+        event.accept()  # right drag adjusts contrast
+
+
+class _pgl3DView(QWidget):
+    """The three orthogonal planes through the cursor, drawn crossing in 3D (as mrLoadRet's 3D view).
+
+    Drag to rotate, scroll to zoom, double click to reset the view. Each
+    plane is split into four pieces where the others cross it, and the
+    pieces are drawn from back to front.
+    """
+    rotated = Signal(float, float)
+    DEFAULT_VIEW = (-35.0, 25.0)
+
+    # =====================================================================
+    def __init__(self):
+        super().__init__()
+        self.planes = {}
+        self.extent = (1.0, 1.0, 1.0)
+        self.cursorMM = (0.5, 0.5, 0.5)
+        self.azimuth, self.elevation = self.DEFAULT_VIEW
+        self.zoom = 1.0
+        self.smooth = False
+        self.showCrosshair = True
+        self.title = "3D"
+        self.lastPos = None
+        self.setMinimumSize(180, 180)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    # =====================================================================
+    def setContent(self, planes, extent, cursorMM, title="3D"):
+        """planes: {view: (image, corners, split)}: corners are the 3D points (mm) of the image's top-left, top-right,
+        bottom-right and bottom-left; split is the image (column, row) where the other two planes cross it."""
+        self.planes, self.extent, self.cursorMM, self.title = planes, extent, cursorMM, title
+        self.update()
+
+    # =====================================================================
+    def setView(self, azimuth, elevation):
+        self.azimuth, self.elevation = float(azimuth), float(min(max(elevation, -90.0), 90.0))
+        self.update()
+
+    # =====================================================================
+    def project(self, point):
+        """Screen (x, y) and depth of a 3D point (mm): rotate about the volume's center (azimuth about S, then elevation), then view from the front."""
+        center = np.array(self.extent) / 2
+        p = np.array(point, dtype=float) - center
+        a, e = math.radians(self.azimuth), math.radians(self.elevation)
+        x, y = p[0] * math.cos(a) - p[1] * math.sin(a), p[0] * math.sin(a) + p[1] * math.cos(a)
+        y, z = y * math.cos(e) - p[2] * math.sin(e), y * math.sin(e) + p[2] * math.cos(e)
+        scale = self.zoom * 0.8 * min(self.width(), self.height() - 20) / max(np.linalg.norm(self.extent), 1e-6)
+        return QPointF(self.width() / 2 + x * scale, 10 + (self.height() - 10) / 2 - z * scale), y
+
+    # =====================================================================
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#111214"))
+        font = QFont(painter.font()); font.setPixelSize(12); painter.setFont(font)
+        painter.setPen(QColor("#eaecef"))
+        painter.drawText(QRectF(8, 2, self.width() - 16, 20), Qt.AlignLeft | Qt.AlignVCenter, self.title)
+        painter.setPen(QColor("#9aa0a6"))
+        painter.drawText(QRectF(8, 2, self.width() - 16, 20), Qt.AlignRight | Qt.AlignVCenter, f"rotate {self.azimuth:.0f}°  tilt {self.elevation:.0f}°")
+        if not self.planes: return
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, self.smooth)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        pieces = []
+        for view, (image, corners, split) in self.planes.items():
+            topLeft, topRight, bottomRight, bottomLeft = (np.array(c, dtype=float) for c in corners)
+            width, height = image.width(), image.height()
+            cols = sorted({0.0, min(max(split[0], 0.0), width), float(width)})
+            rows = sorted({0.0, min(max(split[1], 0.0), height), float(height)})
+
+            def point(col, row):
+                return topLeft + (col / width) * (topRight - topLeft) + (row / height) * (bottomLeft - topLeft)
+            for c0, c1 in zip(cols[:-1], cols[1:]):
+                for r0, r1 in zip(rows[:-1], rows[1:]):
+                    if c1 - c0 < 1e-6 or r1 - r0 < 1e-6: continue
+                    quad = [point(c0, r0), point(c1, r0), point(c1, r1), point(c0, r1)]
+                    projected = [self.project(q) for q in quad]
+                    depth = self.project(sum(quad) / 4)[1]
+                    pieces.append((depth, image, QRectF(c0, r0, c1 - c0, r1 - r0), [p for p, _ in projected]))
+        # farthest first (larger depth is farther from the viewer)
+        for depth, image, source, corners in sorted(pieces, key=lambda piece: -piece[0]):
+            transform = QTransform()
+            sourceQuad = QPolygonF([source.topLeft(), source.topRight(), source.bottomRight(), source.bottomLeft()])
+            if not QTransform.quadToQuad(sourceQuad, QPolygonF(corners), transform): continue
+            painter.setTransform(transform)
+            painter.drawImage(source, image, source)
+        painter.resetTransform()
+        # the bounding box and the lines where the planes cross
+        ex, ey, ez = self.extent
+        boxCorners = [(x, y, z) for x in (0, ex) for y in (0, ey) for z in (0, ez)]
+        painter.setPen(QPen(QColor(150, 155, 165, 110), 1))
+        for i, a in enumerate(boxCorners):
+            for b in boxCorners[i + 1:]:
+                if sum(1 for u, v in zip(a, b) if u != v) == 1: painter.drawLine(self.project(a)[0], self.project(b)[0])
+        if self.showCrosshair:
+            cx, cy, cz = self.cursorMM
+            painter.setPen(QPen(QColor(80, 220, 255, 170), 1))
+            for a, b in (((0, cy, cz), (ex, cy, cz)), ((cx, 0, cz), (cx, ey, cz)), ((cx, cy, 0), (cx, cy, ez))):
+                painter.drawLine(self.project(a)[0], self.project(b)[0])
+        # letters at the positive end of each axis
+        font.setBold(True); painter.setFont(font); painter.setPen(QColor("#f0c674"))
+        for letter, point in (("R", (ex * 1.08, ey / 2, ez / 2)), ("A", (ex / 2, ey * 1.08, ez / 2)), ("S", (ex / 2, ey / 2, ez * 1.08))):
+            position = self.project(point)[0]
+            painter.drawText(QRectF(position.x() - 10, position.y() - 8, 20, 16), Qt.AlignCenter, letter)
+
+    # =====================================================================
+    def mousePressEvent(self, event):
+        self.lastPos = event.position()
+
+    # =====================================================================
+    def mouseMoveEvent(self, event):
+        if self.lastPos is None: return
+        delta = event.position() - self.lastPos
+        self.lastPos = event.position()
+        self.setView(self.azimuth - delta.x() * 0.5, self.elevation + delta.y() * 0.5)
+        self.rotated.emit(self.azimuth, self.elevation)
+
+    # =====================================================================
+    def mouseReleaseEvent(self, event):
+        self.lastPos = None
+
+    # =====================================================================
+    def resetView(self):
+        """Back to the default angle and zoom."""
+        self.zoom = 1.0
+        self.setView(*self.DEFAULT_VIEW)
+        self.rotated.emit(self.azimuth, self.elevation)
+
+    # =====================================================================
+    def mouseDoubleClickEvent(self, event):
+        self.resetView()
+
+    # =====================================================================
+    def wheelEvent(self, event):
+        self.zoom = min(max(self.zoom * (1.0015 ** event.angleDelta().y()), 0.3), 6.0)
+        self.update()
+        event.accept()
+
+
+class _pglMontageView(QWidget):
+    """Many images at once in a grid (all slices, all frames or all scans), each labeled.
+
+    Click a tile to choose it (and the point in it); double click to show it
+    alone.
+    """
+    tileClicked = Signal(int, float, float)
+    tileActivated = Signal(int)
+    GAP = 2
+
+    # =====================================================================
+    def __init__(self):
+        super().__init__()
+        self.tiles, self.labels = [], []
+        self.pixelSizes, self.cellMM = [], (1.0, 1.0)
+        self.current = None
+        self.cursor = None
+        self.title = ""
+        self.smooth = False
+        self.showCrosshair = True
+        self.setMinimumSize(180, 180)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    # =====================================================================
+    def setTiles(self, tiles, labels, pixelSize, current=None, cursor=None, title=""):
+        """pixelSize is one (width, height) in mm for every tile, or a list with one per tile (e.g. scans of different shapes)."""
+        self.tiles, self.labels, self.current, self.cursor, self.title = tiles, labels, current, cursor, title
+        self.pixelSizes = list(pixelSize) if isinstance(pixelSize, list) else [pixelSize] * len(tiles)
+        # cells as wide and as tall (in mm) as the largest tile
+        sizes = [self.tileSize(index) for index in range(len(tiles))]
+        self.cellMM = (max((width for width, _ in sizes), default=1.0), max((height for _, height in sizes), default=1.0))
+        self.update()
+
+    # =====================================================================
+    def tileSize(self, index):
+        """A tile's size in mm."""
+        return self.tiles[index].width() * self.pixelSizes[index][0], self.tiles[index].height() * self.pixelSizes[index][1]
+
+    # =====================================================================
+    def layout(self):
+        """(columns, tile width, tile height, left, top): the grid that makes the tiles largest."""
+        n = len(self.tiles)
+        if not n: return None
+        width, height = self.cellMM
+        areaWidth, areaHeight = self.width() - 8, self.height() - 26
+        best = None
+        for columns in range(1, n + 1):
+            rows = math.ceil(n / columns)
+            scale = min((areaWidth - self.GAP * (columns - 1)) / (columns * width), (areaHeight - self.GAP * (rows - 1)) / (rows * height))
+            if best is None or scale > best[1]: best = (columns, scale)
+        columns, scale = best
+        tileWidth, tileHeight = max(width * scale, 1), max(height * scale, 1)
+        rows = math.ceil(n / columns)
+        left = (self.width() - (columns * tileWidth + (columns - 1) * self.GAP)) / 2
+        top = 22 + (areaHeight - (rows * tileHeight + (rows - 1) * self.GAP)) / 2
+        return columns, tileWidth, tileHeight, left, top
+
+    # =====================================================================
+    def tileRect(self, index, grid):
+        """Where a tile is drawn: centered in its cell, at the same scale (pixels per mm) as every other tile."""
+        columns, cellWidth, cellHeight, left, top = grid
+        row, col = divmod(index, columns)
+        width, height = self.tileSize(index)
+        scale = min(cellWidth / max(self.cellMM[0], 1e-9), cellHeight / max(self.cellMM[1], 1e-9))
+        x = left + col * (cellWidth + self.GAP) + (cellWidth - width * scale) / 2
+        y = top + row * (cellHeight + self.GAP) + (cellHeight - height * scale) / 2
+        return QRectF(x, y, width * scale, height * scale)
+
+    # =====================================================================
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#111214"))
+        font = QFont(painter.font()); font.setPixelSize(12); painter.setFont(font)
+        painter.setPen(QColor("#eaecef"))
+        painter.drawText(QRectF(8, 2, self.width() - 16, 20), Qt.AlignLeft | Qt.AlignVCenter, self.title)
+        grid = self.layout()
+        if grid is None: return
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, self.smooth)
+        font.setPixelSize(10); painter.setFont(font)
+        for index, image in enumerate(self.tiles):
+            rect = self.tileRect(index, grid)
+            painter.drawImage(rect, image)
+            if index == self.current:
+                if self.showCrosshair and self.cursor is not None:
+                    x = rect.left() + (self.cursor[0] + 0.5) / image.width() * rect.width()
+                    y = rect.top() + (self.cursor[1] + 0.5) / image.height() * rect.height()
+                    painter.setPen(QPen(QColor(80, 220, 255, 150), 1))
+                    painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y)); painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+                painter.setPen(QPen(QColor("#4a8cff"), 2)); painter.drawRect(rect.adjusted(-1, -1, 1, 1))
+            if rect.height() >= 24:
+                painter.setPen(QColor("#f0c674"))
+                painter.drawText(rect.adjusted(3, 1, -2, -2), Qt.AlignLeft | Qt.AlignTop, self.labels[index])
+
+    # =====================================================================
+    def tileAt(self, position):
+        grid = self.layout()
+        if grid is None: return None
+        for index in range(len(self.tiles)):
+            rect = self.tileRect(index, grid)
+            if rect.contains(position):
+                image = self.tiles[index]
+                return index, (position.x() - rect.left()) / rect.width() * image.width(), (position.y() - rect.top()) / rect.height() * image.height()
+        return None
+
+    # =====================================================================
+    def mousePressEvent(self, event):
+        hit = self.tileAt(event.position())
+        if hit is not None and event.button() == Qt.LeftButton: self.tileClicked.emit(*hit)
+
+    # =====================================================================
+    def mouseDoubleClickEvent(self, event):
+        hit = self.tileAt(event.position())
+        if hit is not None: self.tileActivated.emit(hit[0])
+
+
+###########################################################################
+# Controls
+###########################################################################
+class _pglSliderRow(QWidget):
+    """A labeled slider with a spin box beside it, kept in step: a position, frame or scan.
+
+    play adds a play/pause button (playToggled). ends sets small labels at
+    the slider's ends (e.g. "L" and "R").
+    """
+    valueChanged = Signal(int)
+    playToggled = Signal(bool)
+    LABEL_WIDTH = 150
+
+    # =====================================================================
+    def __init__(self, label, *, play=False, extra=None):
+        super().__init__()
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.playButton = None
+        if play:
+            self.playButton = QToolButton()
+            self.playButton.setCheckable(True)
+            self.playButton.setText("▶")
+            self.playButton.setFixedSize(28, 24)
+            self.playButton.setToolTip("Play / pause")
+            self.playButton.toggled.connect(self.togglePlay)
+            layout.addWidget(self.playButton)
+        self.label = QLabel(label)
+        self.label.setFixedWidth(self.LABEL_WIDTH - (36 if play else 0))
+        layout.addWidget(self.label)
+        self.leftEnd, self.rightEnd = QLabel(), QLabel()
+        for end in (self.leftEnd, self.rightEnd):
+            end.setObjectName("sliderEnd")
+            end.setFixedWidth(14)
+            end.setAlignment(Qt.AlignCenter)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.spin = QSpinBox()
+        self.spin.setFixedWidth(84)
+        self.spin.setKeyboardTracking(False)
+        self.ofLabel = QLabel()
+        self.ofLabel.setObjectName("ofLabel")
+        self.ofLabel.setMinimumWidth(70)
+        layout.addWidget(self.leftEnd)
+        layout.addWidget(self.slider, stretch=1)
+        layout.addWidget(self.rightEnd)
+        layout.addWidget(self.spin)
+        layout.addWidget(self.ofLabel)
+        if extra is not None: layout.addWidget(extra)
+        self.slider.valueChanged.connect(self.sliderChanged)
+        self.spin.valueChanged.connect(self.spinChanged)
+
+    # =====================================================================
+    def sliderChanged(self, value):
+        with QSignalBlocker(self.spin): self.spin.setValue(value)
+        self.valueChanged.emit(value)
+
+    # =====================================================================
+    def spinChanged(self, value):
+        with QSignalBlocker(self.slider): self.slider.setValue(value)
+        self.valueChanged.emit(value)
+
+    # =====================================================================
+    def togglePlay(self, playing):
+        self.playButton.setText("❚❚" if playing else "▶")
+        self.playToggled.emit(playing)
+
+    # =====================================================================
+    def setPlaying(self, playing):
+        if self.playButton is None: return
+        with QSignalBlocker(self.playButton): self.playButton.setChecked(playing)
+        self.playButton.setText("❚❚" if playing else "▶")
+
+    # =====================================================================
+    def setState(self, value, count, *, label=None, of=None, ends=("", ""), inverted=False):
+        """Set the range (0 to count-1), the value and the labels, without sending valueChanged."""
+        with QSignalBlocker(self.slider), QSignalBlocker(self.spin):
+            self.slider.setRange(0, max(count - 1, 0))
+            self.spin.setRange(0, max(count - 1, 0))
+            self.slider.setInvertedAppearance(inverted)
+            self.slider.setInvertedControls(inverted)
+            self.slider.setValue(int(value))
+            self.spin.setValue(int(value))
+        if label is not None: self.label.setText(label)
+        self.ofLabel.setText(of if of is not None else f"of {count}")
+        self.leftEnd.setText(ends[0]); self.rightEnd.setText(ends[1])
+
+
+###########################################################################
+# The viewer
+###########################################################################
+class pglVolumeViewer(QDialog):
+    """View: Browse MRI volumes in linked orthogonal views, 3D, single planes or montages.
+
+    volumes is a list of NIfTI file names, NiBabel images, arrays (x, y,
+    z[, frame]) or (array, affine) pairs; names optionally labels them.
+    Use open() to show a viewer from a script or notebook.
+
+    Controls:
+        View: three views (click one to move the others), three views with
+            3D, 3D, a single sagittal, coronal or axial plane, or all slices,
+            frames or scans at once.
+        Position: sliders and boxes for each slice (voxel indices, from 0)
+            and for world coordinates (mm); click or drag in a view, scroll
+            to step its slice. Arrow keys step the slice (up/down) and the
+            frame (left/right); space plays frames.
+        Frames and scans: sliders with play buttons to animate.
+        Contrast: lowest and highest values shown, Auto, gamma; right drag
+            in a view changes width (horizontal) and level (vertical).
+        Header: the scan's size, voxel size, orientation, qform and sform
+            (editable), adjustments to them, and another scan overlaid to
+            check alignment. Changes stay in this viewer.
+    """
+    VIEW_MODES = (("Three views", "three"), ("Three views + 3D", "multi"), ("3D", "3d"), ("Sagittal", "sagittal"), ("Coronal", "coronal"),
+                  ("Axial", "axial"), ("All slices", "slices"), ("All frames", "frames"), ("All scans", "scans"))
+    SINGLE_VIEWS = ("sagittal", "coronal", "axial")
+    MONTAGES = ("slices", "frames", "scans")
+    # the most tiles a montage of frames shows at once (every Nth frame beyond that)
+    MAX_TILES = 400
+    _openViewers = set()
+
+    # =====================================================================
+    def __init__(self, volumes, *, names=None, title=None, parent=None):
+        super().__init__(parent)
+        if not isinstance(volumes, (list, tuple)): volumes = [volumes]
+        names = list(names or [])
+        self.volumes = [self.asVolume(volume, names[index] if index < len(names) else None) for index, volume in enumerate(volumes)]
+        if not self.volumes: raise ValueError("pglVolumeViewer needs at least one volume.")
+        self.setWindowTitle(title or f"PGL Volume Viewer · {self.volumes[0].name}" + (f" (+{len(self.volumes) - 1})" if len(self.volumes) > 1 else ""))
+        self.setWindowFlag(Qt.WindowMinMaxButtonsHint, True)
+        self.resize(1280, 820)
+        self.preferences = QSettings("pgl", "pglVolumeViewer")
+
+        # state: the scan shown, its frame, the cursor (voxel of the shown scan) and the world point it anchors to
+        self.scanIndex, self.frame = 0, 0
+        self.cursor = [size // 2 for size in self.vol.shape3]
+        self.world = self.vol.voxelToWorld(self.cursor)
+        self.mode = "three"
+        self.previousMultiMode = "three"
+        self.montageOrientation = "axial"
+        self.colormap, self.gamma = "gray", 1.0
+        self.radiological, self.crosshair, self.smooth = False, True, False
+        self.activeView = "axial"
+        self.hoverVoxel = None
+        self.overlayIndex, self.overlayAlpha = None, 0.5
+        self.message = ""
+        self._frameSeries = {}
+
+        self.buildInterface()
+        # Enter in a field must not press a button
+        for button in self.findChildren(QPushButton): button.setAutoDefault(False); button.setDefault(False)
+        self.restorePreferences()
+        self.finished.connect(self.savePreferences)
+        self.updateModeChoices()
+        self.placeViews()
+        self.refreshHeader()
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    @staticmethod
+    def asVolume(volume, name=None):
+        """A _pglViewerVolume from a file name, NiBabel image, array or (array, affine)."""
+        if isinstance(volume, _pglViewerVolume):
+            if name: volume.name = name
+            return volume
+        if isinstance(volume, (str, Path)): return _pglViewerVolume.fromFile(volume, name=name)
+        if hasattr(volume, "dataobj") and hasattr(volume, "header"): return _pglViewerVolume.fromImage(volume, name=name or "volume")
+        if isinstance(volume, tuple) and len(volume) == 2: return _pglViewerVolume.fromArray(volume[0], volume[1], name=name or "volume")
+        return _pglViewerVolume.fromArray(volume, name=name or "volume")
+
+    # =====================================================================
+    @classmethod
+    def open(cls, volumes, *, names=None, title=None):
+        """Show a viewer. Without a running Qt application (e.g. from a script), this waits until the window is closed.
+
+        Example:
+            pglVolumeViewer.open(["anat.nii.gz", "bold.nii.gz"])
+        """
+        app = QApplication.instance()
+        created = app is None
+        if created: app = QApplication([])
+        viewer = cls(volumes, names=names, title=title)
+        viewer.setAttribute(Qt.WA_DeleteOnClose, True)
+        # keep a reference while the window is open, since nothing else may
+        cls._openViewers.add(viewer)
+        viewer.finished.connect(lambda result, viewer=viewer: cls._openViewers.discard(viewer))
+        viewer.show()
+        viewer.raise_()
+        if created: app.exec()
+        return viewer
+
+    # =====================================================================
+    @classmethod
+    def openFiles(cls, files, *, names=None, sourcePaths=None, title=None):
+        """Show a viewer of NIfTI files without blocking the caller.
+
+        With a Qt application in this process (e.g. the database viewer, or
+        %gui qt in a notebook), the viewer opens here and is returned.
+        Otherwise it opens in a Python process of its own, which is returned.
+
+        names: a name for each file. sourcePaths: the file to show in the
+        header for each, when files are working copies (see _uncompressedCopy).
+        """
+        import os, subprocess, sys
+        files = [str(file) for file in files]
+        names = list(names) if names is not None else [_stripNifti(Path(file).name) for file in files]
+        sourcePaths = [str(path) for path in sourcePaths] if sourcePaths is not None else list(files)
+        if QApplication.instance() is not None:
+            volumes = [_pglViewerVolume.fromFile(file, name=name, sourcePath=source) for file, name, source in zip(files, names, sourcePaths)]
+            return cls.open(volumes, title=title)
+        # a child process: the caller (e.g. a notebook) keeps running, and needs no Qt event loop.
+        # It imports this same checkout, as the caller may have found it through sys.path
+        command = [sys.executable, "-m", "pgl.pglVolumeViewer"] + (["--title", title] if title else [])
+        for file, name, source in zip(files, names, sourcePaths): command += ["--file", file, "--name", name, "--source", source]
+        environment = os.environ.copy()
+        packageRoot = str(Path(__file__).resolve().parent.parent)
+        environment["PYTHONPATH"] = os.pathsep.join(filter(None, (packageRoot, environment.get("PYTHONPATH"))))
+        return subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL)
+
+    # =====================================================================
+    @property
+    def vol(self):
+        return self.volumes[self.scanIndex]
+
+    # =====================================================================
+    def frameIndex(self, volume=None):
+        volume = volume or self.vol
+        return min(self.frame, volume.nFrames - 1)
+
+    # ++++++++++++++++++++++++++++++ interface ++++++++++++++++++++++++++++++
+    # =====================================================================
+    def buildInterface(self):
+        self.setStyleSheet(_pglTraitsDialog._darkStyle() + """
+            QDialog { background-color: #1e1f22; }
+            QWidget#topBar, QWidget#controls { background-color: #26282c; }
+            QWidget#topBar { border-bottom: 1px solid #3a3d42; }
+            QWidget#controls { border-top: 1px solid #3a3d42; }
+            QLabel#barLabel, QLabel#ofLabel { color: #9aa0a6; }
+            QLabel#sliderEnd { color: #f0c674; font-weight: bold; }
+            QLabel#infoLine { color: #eaecef; font-family: Menlo, Monaco, monospace; font-size: 12px; }
+            QLabel#sectionTitle { color: #ffffff; font-weight: bold; font-size: 13px; padding-top: 6px; }
+            QLabel#note { color: #9aa0a6; font-size: 12px; }
+            QLabel#headerInfo { color: #eaecef; font-family: Menlo, Monaco, monospace; font-size: 12px; }
+            QComboBox#barSelector {
+                color: #eaecef; font-size: 13px; background-color: #34373c;
+                border: 1px solid #6b7078; border-radius: 4px; padding: 1px 6px;
+            }
+            QComboBox#barSelector:focus { border-color: #4a8cff; }
+            QToolButton, QPushButton {
+                background-color: #34373c; color: #eaecef;
+                border: 1px solid #6b7078; border-radius: 4px; padding: 2px 8px;
+            }
+            QToolButton:checked { background-color: #2f5fb3; border-color: #4a8cff; }
+            QToolButton:hover, QPushButton:hover { background-color: #3d4046; }
+            QSlider::groove:horizontal { height: 4px; background: #3a3d42; border-radius: 2px; }
+            QSlider::sub-page:horizontal { background: #4a8cff; border-radius: 2px; }
+            QSlider::handle:horizontal { background: #eaecef; width: 14px; margin: -6px 0; border-radius: 7px; }
+            QTableWidget { background-color: #2b2d31; color: #eaecef; gridline-color: #3a3d42; font-family: Menlo, Monaco, monospace; font-size: 12px; }
+            QHeaderView::section { background-color: #26282c; color: #9aa0a6; border: none; }
+            QScrollArea#headerPanel, QWidget#headerContents { background-color: #1e1f22; }
+            QSplitter::handle { background-color: #3a3d42; }
+        """)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # the top bar: scan, view, montage plane, colormap, contrast and display options
+        topBar = QWidget(); topBar.setObjectName("topBar")
+        bar = QHBoxLayout(topBar)
+        bar.setContentsMargins(12, 6, 12, 6)
+        bar.setSpacing(8)
+
+        def selector(name, items, tooltip):
+            combo = CenteredComboBox()
+            combo.setObjectName("barSelector")
+            combo.setAccessibleName(name)
+            combo.displayFormat = "{}  ▾"
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            combo.setToolTip(tooltip)
+            for label, data in items: combo.addItem(label, data)
+            return combo
+
+        def barLabel(text):
+            label = QLabel(text); label.setObjectName("barLabel")
+            return label
+
+        self.scanSelector = selector("Scan", [(volume.name, index) for index, volume in enumerate(self.volumes)], "The scan shown")
+        self.scanSelector.setVisible(len(self.volumes) > 1)
+        # long scan names would widen the window: cap the selector, showing the whole name in its list
+        self.scanSelector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.scanSelector.setMinimumContentsLength(18); self.scanSelector.setMaximumWidth(320)
+        self.scanSelector.view().setMinimumWidth(self.scanSelector.view().sizeHintForColumn(0) + 24)
+        self.viewSelector = selector("View", self.VIEW_MODES, "How the volume is shown")
+        self.orientationSelector = selector("Plane", [(name.capitalize(), name) for name in VIEW_NAMES], "The plane the montage shows")
+        self.colormapSelector = selector("Colormap", [(name, name) for name in COLORMAPS], "Colormap")
+        self.windowLow, self.windowHigh = QDoubleSpinBox(), QDoubleSpinBox()
+        for spin, tip in ((self.windowLow, "Lowest value shown (darkest)"), (self.windowHigh, "Highest value shown (brightest)")):
+            spin.setRange(-1e12, 1e12); spin.setDecimals(2); spin.setKeyboardTracking(False); spin.setFixedWidth(104); spin.setToolTip(tip)
+        self.autoButton = QToolButton(); self.autoButton.setText("Auto")
+        self.autoButton.setToolTip("Set the contrast from the data (0.5th to 99.5th percentile)")
+        self.gammaSpin = QDoubleSpinBox(); self.gammaSpin.setRange(0.1, 5.0); self.gammaSpin.setSingleStep(0.1); self.gammaSpin.setValue(1.0)
+        self.gammaSpin.setFixedWidth(64); self.gammaSpin.setToolTip("Gamma: below 1 brightens dark values, above 1 darkens them")
+
+        def toggle(text, tip, checked):
+            button = QToolButton(); button.setText(text); button.setCheckable(True); button.setChecked(checked); button.setToolTip(tip)
+            return button
+        self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
+        self.smoothButton = toggle("Smooth", "Interpolate between voxels when drawing", False)
+        self.radiologicalButton = toggle("Radiological", "Show the subject's right on screen left in coronal and axial views", False)
+        self.headerButton = toggle("Header", "Show the scan's header, qform and sform, and alignment tools", False)
+        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector): bar.addWidget(widget)
+        bar.addStretch(1)
+        for widget in (self.colormapSelector, barLabel("Contrast"), self.windowLow, barLabel("to"), self.windowHigh, self.autoButton,
+                       barLabel("γ"), self.gammaSpin, self.crosshairButton, self.smoothButton, self.radiologicalButton, self.headerButton):
+            bar.addWidget(widget)
+        root.addWidget(topBar)
+
+        # the views, with the header panel to their right
+        self.sliceViews = {view: _pglSliceView(view) for view in VIEW_NAMES}
+        self.view3D = _pgl3DView()
+        self.montage = _pglMontageView()
+        self.viewArea = QWidget()
+        self.viewGrid = QGridLayout(self.viewArea)
+        self.viewGrid.setContentsMargins(4, 4, 4, 4)
+        self.viewGrid.setSpacing(4)
+        self.headerPanel = self.buildHeaderPanel()
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.addWidget(self.viewArea)
+        self.splitter.addWidget(self.headerPanel)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setSizes([1000, 440])
+        self.headerPanel.hide()
+        root.addWidget(self.splitter, stretch=1)
+
+        # position, world coordinates, frames, scans, 3D view and montage controls
+        controls = QWidget(); controls.setObjectName("controls")
+        controlLayout = QVBoxLayout(controls)
+        controlLayout.setContentsMargins(12, 8, 12, 8)
+        controlLayout.setSpacing(4)
+        self.positionRows = [_pglSliderRow(f"{VIEW_NAMES[w].capitalize()} slice") for w in range(3)]
+        for worldAxis, row in enumerate(self.positionRows):
+            row.valueChanged.connect(partial(self.positionChanged, worldAxis))
+            controlLayout.addWidget(row)
+        worldRow = QWidget()
+        worldLayout = QHBoxLayout(worldRow)
+        worldLayout.setContentsMargins(0, 0, 0, 0)
+        worldLayout.setSpacing(8)
+        worldTitle = QLabel("World (mm)"); worldTitle.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
+        worldLayout.addWidget(worldTitle)
+        self.worldSpins = []
+        for letter in ("R", "A", "S"):
+            label = QLabel(letter); label.setObjectName("sliderEnd")
+            spin = QDoubleSpinBox(); spin.setRange(-100000, 100000); spin.setDecimals(1); spin.setKeyboardTracking(False); spin.setFixedWidth(96)
+            spin.setToolTip(f"World coordinate toward {letter} (mm); type one to move there")
+            spin.valueChanged.connect(self.worldChanged)
+            worldLayout.addWidget(label); worldLayout.addWidget(spin)
+            self.worldSpins.append(spin)
+        self.worldNote = QLabel(); self.worldNote.setObjectName("ofLabel")
+        worldLayout.addWidget(self.worldNote)
+        worldLayout.addStretch(1)
+        controlLayout.addWidget(worldRow)
+
+        self.fpsSpin = QSpinBox(); self.fpsSpin.setRange(1, 60); self.fpsSpin.setValue(10); self.fpsSpin.setSuffix(" fps"); self.fpsSpin.setFixedWidth(84)
+        self.fpsSpin.setToolTip("Animation speed (frames or scans per second)")
+        self.frameRow = _pglSliderRow("Frame", play=True, extra=self.fpsSpin)
+        self.frameRow.valueChanged.connect(self.setFrame)
+        self.frameRow.playToggled.connect(self.playFrames)
+        controlLayout.addWidget(self.frameRow)
+        self.scanRow = _pglSliderRow("Scan", play=True)
+        self.scanRow.valueChanged.connect(self.setScan)
+        self.scanRow.playToggled.connect(self.playScans)
+        controlLayout.addWidget(self.scanRow)
+
+        # 3D view: rotation and tilt, which planes to draw, reset
+        self.row3D = QWidget()
+        layout3D = QHBoxLayout(self.row3D)
+        layout3D.setContentsMargins(0, 0, 0, 0)
+        layout3D.setSpacing(8)
+        title3D = QLabel("3D view"); title3D.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
+        layout3D.addWidget(title3D)
+        self.rotateSpin, self.tiltSpin = QSpinBox(), QSpinBox()
+        for label, spin, low, high in (("Rotate", self.rotateSpin, -360, 360), ("Tilt", self.tiltSpin, -90, 90)):
+            spin.setRange(low, high); spin.setSuffix("°"); spin.setFixedWidth(84); spin.setWrapping(label == "Rotate")
+            spin.valueChanged.connect(self.viewAngleChanged)
+            layout3D.addWidget(QLabel(label)); layout3D.addWidget(spin)
+        self.view3DRotated(*self.view3D.DEFAULT_VIEW)
+        self.planeChecks = {}
+        for view in VIEW_NAMES:
+            check = QCheckBox(view.capitalize()); check.setChecked(True)
+            check.toggled.connect(lambda checked: self.render())
+            self.planeChecks[view] = check
+            layout3D.addWidget(check)
+        reset3D = QToolButton(); reset3D.setText("Reset view")
+        reset3D.clicked.connect(self.view3D.resetView)
+        layout3D.addWidget(reset3D)
+        layout3D.addStretch(1)
+        controlLayout.addWidget(self.row3D)
+
+        # montage: show every Nth tile
+        self.montageRow = QWidget()
+        montageLayout = QHBoxLayout(self.montageRow)
+        montageLayout.setContentsMargins(0, 0, 0, 0)
+        montageLayout.setSpacing(8)
+        montageTitle = QLabel("Montage"); montageTitle.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
+        montageLayout.addWidget(montageTitle)
+        self.stepSpin = QSpinBox(); self.stepSpin.setRange(1, 64); self.stepSpin.setPrefix("every "); self.stepSpin.setFixedWidth(96)
+        self.stepSpin.setToolTip("Show every Nth slice or frame")
+        self.stepSpin.valueChanged.connect(lambda value: self.render())
+        montageLayout.addWidget(self.stepSpin)
+        self.montageNote = QLabel(); self.montageNote.setObjectName("ofLabel")
+        montageLayout.addWidget(self.montageNote)
+        montageLayout.addStretch(1)
+        controlLayout.addWidget(self.montageRow)
+
+        self.infoLine = QLabel(); self.infoLine.setObjectName("infoLine")
+        self.infoLine.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        controlLayout.addWidget(self.infoLine)
+        root.addWidget(controls)
+
+        # signals
+        self.scanSelector.currentIndexChanged.connect(lambda index: self.setScan(self.scanSelector.itemData(index)))
+        self.viewSelector.currentIndexChanged.connect(lambda index: self.setMode(self.viewSelector.itemData(index)))
+        self.orientationSelector.currentIndexChanged.connect(self.orientationChanged)
+        self.colormapSelector.currentIndexChanged.connect(self.colormapChanged)
+        self.windowLow.valueChanged.connect(self.windowEdited)
+        self.windowHigh.valueChanged.connect(self.windowEdited)
+        self.autoButton.clicked.connect(self.autoWindow)
+        self.gammaSpin.valueChanged.connect(self.gammaChanged)
+        self.crosshairButton.toggled.connect(self.displayOptionsChanged)
+        self.smoothButton.toggled.connect(self.displayOptionsChanged)
+        self.radiologicalButton.toggled.connect(self.displayOptionsChanged)
+        self.headerButton.toggled.connect(self.headerPanel.setVisible)
+        for view in self.sliceViews.values():
+            view.picked.connect(self.picked)
+            view.hovered.connect(self.hovered)
+            view.stepped.connect(self.stepped)
+            view.windowDragged.connect(self.windowDragged)
+            view.activated.connect(self.viewActivated)
+        self.view3D.rotated.connect(self.view3DRotated)
+        self.montage.tileClicked.connect(self.tileClicked)
+        self.montage.tileActivated.connect(self.tileActivated)
+
+        # animation
+        self.frameTimer, self.scanTimer = QTimer(self), QTimer(self)
+        self.frameTimer.timeout.connect(lambda: self.setFrame((self.frame + 1) % max(self.vol.nFrames, 1)))
+        self.scanTimer.timeout.connect(lambda: self.setScan((self.scanIndex + 1) % len(self.volumes)))
+        self.fpsSpin.valueChanged.connect(self.fpsChanged)
+
+        # keys: up/down step the active view's slice, left/right the frame, space plays, page up/down the scan
+        for key, action in ((Qt.Key_Up, lambda: self.stepped(self.activeView, 1)), (Qt.Key_Down, lambda: self.stepped(self.activeView, -1)),
+                            (Qt.Key_Right, lambda: self.setFrame(min(self.frame + 1, self.vol.nFrames - 1))), (Qt.Key_Left, lambda: self.setFrame(max(self.frame - 1, 0))),
+                            (Qt.Key_Space, lambda: self.frameRow.playButton.toggle()), (Qt.Key_PageDown, lambda: self.setScan(min(self.scanIndex + 1, len(self.volumes) - 1))),
+                            (Qt.Key_PageUp, lambda: self.setScan(max(self.scanIndex - 1, 0)))):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.WindowShortcut)
+            shortcut.activated.connect(action)
+
+    # =====================================================================
+    def restorePreferences(self):
+        """The view, colormap and display options chosen last time, and the window's size and place."""
+        geometry = self.preferences.value("geometry")
+        if isinstance(geometry, QByteArray): self.restoreGeometry(geometry)
+        mode = self.preferences.value("viewMode")
+        if mode in dict((data, label) for label, data in self.VIEW_MODES) and self.modeAvailable(mode): self.mode = mode
+        if self.mode in self.SINGLE_VIEWS or self.mode in ("three", "multi", "3d"): self.previousMultiMode = self.mode if self.mode in ("three", "multi", "3d") else "three"
+        colormap = self.preferences.value("colormap")
+        if colormap in COLORMAPS: self.colormap = colormap
+        orientation = self.preferences.value("montageOrientation")
+        if orientation in VIEW_NAMES: self.montageOrientation = orientation
+        for name, button in (("radiological", self.radiologicalButton), ("crosshair", self.crosshairButton), ("smooth", self.smoothButton)):
+            value = self.preferences.value(name)
+            if value is not None:
+                with QSignalBlocker(button): button.setChecked(value in (True, "true", "1", 1))
+        self.radiological, self.crosshair, self.smooth = self.radiologicalButton.isChecked(), self.crosshairButton.isChecked(), self.smoothButton.isChecked()
+        with QSignalBlocker(self.viewSelector): self.viewSelector.setCurrentIndex(self.viewSelector.findData(self.mode))
+        with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
+        with QSignalBlocker(self.orientationSelector): self.orientationSelector.setCurrentIndex(self.orientationSelector.findData(self.montageOrientation))
+
+    # =====================================================================
+    def savePreferences(self, *args):
+        self.preferences.setValue("geometry", self.saveGeometry())
+        self.preferences.setValue("viewMode", self.mode)
+        self.preferences.setValue("colormap", self.colormap)
+        self.preferences.setValue("montageOrientation", self.montageOrientation)
+        self.preferences.setValue("radiological", self.radiological)
+        self.preferences.setValue("crosshair", self.crosshair)
+        self.preferences.setValue("smooth", self.smooth)
+
+    # =====================================================================
+    def closeEvent(self, event):
+        self.frameTimer.stop(); self.scanTimer.stop()
+        super().closeEvent(event)
+
+    # +++++++++++++++++++++++++++++++ layout ++++++++++++++++++++++++++++++++
+    # =====================================================================
+    def placeViews(self):
+        """Put the views the mode shows in the grid, and hide the rest."""
+        for widget in list(self.sliceViews.values()) + [self.view3D, self.montage]:
+            self.viewGrid.removeWidget(widget)
+            widget.hide()
+        for index in range(3):
+            self.viewGrid.setRowStretch(index, 0); self.viewGrid.setColumnStretch(index, 0)
+        placements = {
+            "three": [(self.sliceViews["sagittal"], 0, 0), (self.sliceViews["coronal"], 0, 1), (self.sliceViews["axial"], 0, 2)],
+            "multi": [(self.sliceViews["sagittal"], 0, 0), (self.sliceViews["coronal"], 0, 1), (self.sliceViews["axial"], 1, 0), (self.view3D, 1, 1)],
+            "3d": [(self.view3D, 0, 0)],
+        }
+        placed = placements.get(self.mode) or ([(self.sliceViews[self.mode], 0, 0)] if self.mode in self.SINGLE_VIEWS else [(self.montage, 0, 0)])
+        for widget, row, column in placed:
+            self.viewGrid.addWidget(widget, row, column)
+            self.viewGrid.setRowStretch(row, 1); self.viewGrid.setColumnStretch(column, 1)
+            widget.show()
+        self.orientationSelector.setVisible(self.mode in self.MONTAGES)
+
+    # =====================================================================
+    def modeAvailable(self, mode):
+        """Whether a view mode has anything to show: all scans needs several scans, all frames a scan with several frames."""
+        if mode == "scans": return len(self.volumes) > 1
+        if mode == "frames": return self.vol.nFrames > 1
+        return True
+
+    # =====================================================================
+    def updateModeChoices(self):
+        """Gray out view modes with nothing to show for the shown scan, and leave one if it is chosen."""
+        model = self.viewSelector.model()
+        for index in range(self.viewSelector.count()):
+            item = model.item(index) if hasattr(model, "item") else None
+            if item is not None: item.setEnabled(self.modeAvailable(self.viewSelector.itemData(index)))
+        if not self.modeAvailable(self.mode): self.setMode(self.previousMultiMode)
+
+    # =====================================================================
+    def setMode(self, mode):
+        if mode is None or mode == self.mode or not self.modeAvailable(mode): return
+        if mode in ("three", "multi", "3d"): self.previousMultiMode = mode
+        if mode in self.SINGLE_VIEWS: self.activeView = mode
+        self.mode = mode
+        with QSignalBlocker(self.viewSelector): self.viewSelector.setCurrentIndex(self.viewSelector.findData(mode))
+        self.placeViews()
+        self.updateControls()
+        self.render()
+
+    # ++++++++++++++++++++++++++++++ state changes ++++++++++++++++++++++++++
+    # =====================================================================
+    def setCursor(self, voxel, *, anchor=True):
+        """Move the cursor to a voxel of the shown scan; anchor also moves the world point that other scans follow."""
+        self.cursor = [int(min(max(voxel[k], 0), self.vol.shape3[k] - 1)) for k in range(3)]
+        if anchor: self.world = self.vol.voxelToWorld(self.cursor)
+        self.message = ""
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    def setFrame(self, frame):
+        self.frame = int(min(max(frame, 0), max(self.vol.nFrames - 1, 0)))
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    def setScan(self, index):
+        """Show another scan at the same place in the head (its voxel nearest the world point) and frame."""
+        if index is None or not 0 <= index < len(self.volumes): return
+        if index != self.scanIndex:
+            self.scanIndex = int(index)
+            self.cursor = self.vol.worldToVoxel(self.world)
+            self._frameSeries = {}
+            self.refreshHeader()
+            self.updateModeChoices()
+        with QSignalBlocker(self.scanSelector): self.scanSelector.setCurrentIndex(self.scanIndex)
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    def positionChanged(self, worldAxis, value):
+        voxelAxis = self.vol.orientation()[0][worldAxis]
+        voxel = list(self.cursor)
+        voxel[voxelAxis] = value
+        self.setCursor(voxel)
+
+    # =====================================================================
+    def worldChanged(self, value):
+        """A typed world coordinate: move to the voxel there (if it is inside the scan)."""
+        world = [spin.value() for spin in self.worldSpins]
+        voxel = self.vol.worldToVoxel(world, clip=False)
+        if voxel is None:
+            self.message = f"({world[0]:.1f}, {world[1]:.1f}, {world[2]:.1f}) mm is outside {self.vol.name}"
+            self.updateInfo()
+            return
+        self.cursor = voxel
+        self.world = np.array(world, dtype=float)
+        self.message = ""
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    def playFrames(self, playing):
+        if playing and self.vol.nFrames > 1: self.frameTimer.start(int(1000 / self.fpsSpin.value()))
+        else:
+            self.frameTimer.stop()
+            self.frameRow.setPlaying(False)
+
+    # =====================================================================
+    def playScans(self, playing):
+        if playing and len(self.volumes) > 1: self.scanTimer.start(int(1000 / self.fpsSpin.value()))
+        else:
+            self.scanTimer.stop()
+            self.scanRow.setPlaying(False)
+
+    # =====================================================================
+    def fpsChanged(self, fps):
+        for timer in (self.frameTimer, self.scanTimer):
+            if timer.isActive(): timer.setInterval(int(1000 / fps))
+
+    # =====================================================================
+    def orientationChanged(self, index):
+        self.montageOrientation = self.orientationSelector.itemData(index)
+        self._frameSeries = {}
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    def colormapChanged(self, index):
+        self.colormap = self.colormapSelector.itemData(index)
+        self.render()
+
+    # =====================================================================
+    def windowEdited(self, value):
+        lo, hi = self.windowLow.value(), self.windowHigh.value()
+        if hi <= lo: return
+        self.vol.window = (lo, hi)
+        self.render()
+
+    # =====================================================================
+    def autoWindow(self):
+        self.vol.window = self.vol.autoWindow()
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    def gammaChanged(self, value):
+        self.gamma = float(value)
+        self.render()
+
+    # =====================================================================
+    def displayOptionsChanged(self, *args):
+        self.crosshair, self.smooth, self.radiological = self.crosshairButton.isChecked(), self.smoothButton.isChecked(), self.radiologicalButton.isChecked()
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    def viewAngleChanged(self, value):
+        self.view3D.setView(self.rotateSpin.value(), self.tiltSpin.value())
+
+    # =====================================================================
+    def view3DRotated(self, azimuth, elevation):
+        with QSignalBlocker(self.rotateSpin), QSignalBlocker(self.tiltSpin):
+            self.rotateSpin.setValue(int(round(azimuth)) % 360 if abs(azimuth) >= 360 else int(round(azimuth)))
+            self.tiltSpin.setValue(int(round(elevation)))
+
+    # ++++++++++++++++++++++++++++++ mouse ++++++++++++++++++++++++++++++++++
+    # =====================================================================
+    def picked(self, view, col, row):
+        """A click or drag in a view: move the cursor there (the other views follow)."""
+        geometry = self.vol.sliceGeometry(view, self.radiological)
+        self.setActiveView(view)
+        self.setCursor(_pglViewerVolume.pixelToVoxel(geometry, col, row, self.cursor))
+
+    # =====================================================================
+    def hovered(self, view, pixel):
+        """The pointer over a view: show the voxel under it (as mlrVol), or the cursor again when it leaves."""
+        if pixel is None: self.hoverVoxel = None
+        else: self.hoverVoxel = _pglViewerVolume.pixelToVoxel(self.vol.sliceGeometry(view, self.radiological), pixel[0], pixel[1], self.cursor)
+        self.updateInfo()
+
+    # =====================================================================
+    def stepped(self, view, steps):
+        """Scroll (or arrow keys) in a view: step its slice, toward R, A or S for positive steps."""
+        sliceWorld = VIEW_AXES[view][0]
+        voxelAxis, direction, _ = self.vol.orientation()
+        voxel = list(self.cursor)
+        voxel[voxelAxis[sliceWorld]] += steps * direction[sliceWorld]
+        self.setActiveView(view)
+        self.setCursor(voxel)
+
+    # =====================================================================
+    def setActiveView(self, view):
+        self.activeView = view
+        for name, widget in self.sliceViews.items():
+            if widget.active != (name == view):
+                widget.active = name == view
+                widget.update()
+
+    # =====================================================================
+    def windowDragged(self, dx, dy):
+        """Right drag: horizontal changes the contrast width, vertical the level (dragging up brightens)."""
+        lo, hi = self.vol.displayWindow()
+        autoLo, autoHi = self.vol.autoWindow() if not hasattr(self, "_dragScale") else self._dragScale
+        self._dragScale = (autoLo, autoHi)
+        scale = max(autoHi - autoLo, 1e-6)
+        width, level = max(hi - lo + dx * scale * 2, scale * 1e-3), (hi + lo) / 2 + dy * scale * 2
+        self.vol.window = (level - width / 2, level + width / 2)
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    def viewActivated(self, view):
+        """Double click a view: show it alone, or go back to the views shown before."""
+        self.setMode(self.previousMultiMode if self.mode == view else view)
+
+    # =====================================================================
+    def tileClicked(self, index, col, row):
+        """A click on a montage tile: choose that slice, frame or scan, and the point in it."""
+        geometry = self.vol.sliceGeometry(self.montageOrientation, self.radiological)
+        if self.mode == "slices":
+            voxel = _pglViewerVolume.pixelToVoxel(geometry, col, row, self.cursor)
+            voxel[geometry["kS"]] = self.montageSlices()[index]
+            self.setCursor(voxel)
+        elif self.mode == "frames":
+            self.frame = self.montageFrames()[index]
+            self.setCursor(_pglViewerVolume.pixelToVoxel(geometry, col, row, self.cursor))
+        else:
+            self.setScan(index)
+
+    # =====================================================================
+    def tileActivated(self, index):
+        """Double click a montage tile: show its plane alone there."""
+        self.activeView = self.montageOrientation
+        self.setMode(self.montageOrientation)
+
+    # ++++++++++++++++++++++++++++++ controls +++++++++++++++++++++++++++++++
+    # =====================================================================
+    def updateControls(self):
+        """Bring the sliders, boxes and labels up to date with the state and the mode."""
+        vol = self.vol
+        voxelAxis, direction, _ = vol.orientation()
+        single = self.mode if self.mode in self.SINGLE_VIEWS else self.montageOrientation if self.mode in self.MONTAGES else None
+        sliceWorld = VIEW_AXES[single][0] if single else None
+        order = [sliceWorld] + [w for w in range(3) if w != sliceWorld] if single else [0, 1, 2]
+        layout = self.positionRows[0].parentWidget().layout()
+        for position, worldAxis in enumerate(order):
+            row = self.positionRows[worldAxis]
+            layout.removeWidget(row); layout.insertWidget(position, row)
+            k = voxelAxis[worldAxis]
+            if single is None: label = f"{VIEW_NAMES[worldAxis].capitalize()} slice"
+            elif worldAxis == sliceWorld: label = f"{single.capitalize()} slice"
+            else: label = f"{WORLD_AXES[worldAxis].capitalize()}"
+            # sliders run toward R, A or S whichever way the voxel index runs
+            row.setState(self.cursor[k], vol.shape3[k], label=label, ends=WORLD_LETTERS[worldAxis], inverted=direction[worldAxis] < 0,
+                         of=f"of {vol.shape3[k]}  (axis {k})")
+            row.label.setStyleSheet("font-weight: bold;" if worldAxis == sliceWorld else "")
+        with QSignalBlocker(self.worldSpins[0]), QSignalBlocker(self.worldSpins[1]), QSignalBlocker(self.worldSpins[2]):
+            for spin, value in zip(self.worldSpins, self.world): spin.setValue(float(value))
+        self.worldNote.setText(f"through the {vol.transform()[1]}")
+        self.frameRow.setVisible(vol.nFrames > 1 or self.mode == "frames")
+        timing = f"  ·  {self.frameIndex() * vol.trSeconds:.1f} s" if vol.trSeconds else ""
+        self.frameRow.setState(self.frameIndex(), vol.nFrames, of=f"of {vol.nFrames}{timing}")
+        self.scanRow.setVisible(len(self.volumes) > 1)
+        self.scanRow.setState(self.scanIndex, len(self.volumes), of=vol.name)
+        self.row3D.setVisible(self.mode in ("multi", "3d"))
+        self.montageRow.setVisible(self.mode in ("slices", "frames"))
+        lo, hi = vol.displayWindow()
+        with QSignalBlocker(self.windowLow), QSignalBlocker(self.windowHigh):
+            self.windowLow.setValue(lo); self.windowHigh.setValue(hi)
+        self.updateInfo()
+
+    # =====================================================================
+    def updateInfo(self):
+        """The line under the controls: the voxel under the pointer (or the cursor), its world coordinates and value."""
+        vol = self.vol
+        voxel = self.hoverVoxel or self.cursor
+        world = vol.voxelToWorld(voxel)
+        value = vol.frame(self.frameIndex())[tuple(voxel)]
+        prefix = "Pointer" if self.hoverVoxel else "Cursor"
+        text = (f"{prefix}  voxel [{voxel[0]}, {voxel[1]}, {voxel[2]}]   world ({world[0]:.1f}, {world[1]:.1f}, {world[2]:.1f}) mm   "
+                f"value {value:.6g}   frame {self.frameIndex()}")
+        if self.message: text += f"   ·   {self.message}"
+        self.infoLine.setText(text)
+
+    # ++++++++++++++++++++++++++++++ drawing ++++++++++++++++++++++++++++++++
+    # =====================================================================
+    def render(self):
+        """Draw the views the mode shows."""
+        if self.mode in self.SINGLE_VIEWS: self.renderSlice(self.mode)
+        elif self.mode in ("three", "multi"):
+            for view in VIEW_NAMES: self.renderSlice(view)
+        if self.mode in ("multi", "3d"): self.render3D()
+        if self.mode in self.MONTAGES: self.renderMontage()
+
+    # =====================================================================
+    def renderSlice(self, view):
+        vol = self.vol
+        geometry = vol.sliceGeometry(view, self.radiological)
+        plane = _pglViewerVolume.cutSlice(vol.frame(self.frameIndex()), geometry, self.cursor[geometry["kS"]])
+        image = _toImage(plane, vol.displayWindow(), self.colormap, self.gamma)
+        overlay = self.overlayImage(geometry) if self.overlayIndex is not None else None
+        widget = self.sliceViews[view]
+        widget.showCrosshair, widget.smooth = self.crosshair, self.smooth
+        widget.setContent(image, geometry["pixelSize"], _pglViewerVolume.voxelToPixel(geometry, self.cursor), geometry["letters"],
+                          view.capitalize(), f"slice {self.cursor[geometry['kS']]} of {geometry['nS']}", overlay)
+
+    # =====================================================================
+    def render3D(self):
+        """The three planes through the cursor, placed in a box the size of the scan (mm), with R, A and S increasing."""
+        vol = self.vol
+        voxelAxis, direction, _ = vol.orientation()
+        extent = [vol.shape3[voxelAxis[w]] * vol.zooms[voxelAxis[w]] for w in range(3)]
+
+        # position (mm) of the cursor's voxel center along each world axis
+        def place(worldAxis):
+            k = voxelAxis[worldAxis]
+            index = self.cursor[k] if direction[worldAxis] > 0 else vol.shape3[k] - 1 - self.cursor[k]
+            return (index + 0.5) * vol.zooms[k]
+        cx, cy, cz = (place(w) for w in range(3))
+        ex, ey, ez = extent
+        corners = {
+            "sagittal": ((cx, 0, ez), (cx, ey, ez), (cx, ey, 0), (cx, 0, 0)),
+            "coronal": ((0, cy, ez), (ex, cy, ez), (ex, cy, 0), (0, cy, 0)),
+            "axial": ((0, ey, cz), (ex, ey, cz), (ex, 0, cz), (0, 0, cz)),
+        }
+        planes = {}
+        frame = vol.frame(self.frameIndex())
+        for view in VIEW_NAMES:
+            if not self.planeChecks[view].isChecked(): continue
+            # always neurological here: the box itself shows which way is right
+            geometry = vol.sliceGeometry(view, False)
+            plane = _pglViewerVolume.cutSlice(frame, geometry, self.cursor[geometry["kS"]])
+            col, row = _pglViewerVolume.voxelToPixel(geometry, self.cursor)
+            planes[view] = (_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), corners[view], (col + 0.5, row + 0.5))
+        self.view3D.smooth, self.view3D.showCrosshair = self.smooth, self.crosshair
+        self.view3D.setContent(planes, extent, (cx, cy, cz), "3D")
+
+    # =====================================================================
+    def montageSlices(self):
+        geometry = self.vol.sliceGeometry(self.montageOrientation, self.radiological)
+        return list(range(0, geometry["nS"], self.stepSpin.value()))
+
+    # =====================================================================
+    def montageFrames(self):
+        step = max(self.stepSpin.value(), math.ceil(self.vol.nFrames / self.MAX_TILES))
+        return list(range(0, self.vol.nFrames, step))
+
+    # =====================================================================
+    def renderMontage(self):
+        """All slices of the chosen plane, the cursor's slice in every frame, or the cursor's slice in every scan."""
+        vol = self.vol
+        view = self.montageOrientation
+        geometry = vol.sliceGeometry(view, self.radiological)
+        window = vol.displayWindow()
+        cursorPixel = _pglViewerVolume.voxelToPixel(geometry, self.cursor)
+        self.montage.smooth, self.montage.showCrosshair = self.smooth, self.crosshair
+        if self.mode == "slices":
+            frame = vol.frame(self.frameIndex())
+            slices = self.montageSlices()
+            tiles = [_toImage(_pglViewerVolume.cutSlice(frame, geometry, index), window, self.colormap, self.gamma) for index in slices]
+            current = slices.index(self.cursor[geometry["kS"]]) if self.cursor[geometry["kS"]] in slices else None
+            self.montageNote.setText(f"{len(slices)} of {geometry['nS']} {view} slices")
+            self.montage.setTiles(tiles, [str(index) for index in slices], geometry["pixelSize"], current, cursorPixel,
+                                  f"{vol.name}: all {view} slices, frame {self.frameIndex()}")
+        elif self.mode == "frames":
+            key = (self.scanIndex, geometry["kS"], self.cursor[geometry["kS"]])
+            series = self._frameSeries.get(key)
+            if series is None:
+                self._frameSeries = {key: vol.frameSeries(geometry["kS"], self.cursor[geometry["kS"]])}
+                series = self._frameSeries[key]
+            frames = self.montageFrames()
+            tiles = []
+            for index in frames:
+                plane = series[index]
+                if geometry["kH"] < geometry["kV"]: plane = plane.T
+                if geometry["flipH"]: plane = plane[:, ::-1]
+                if geometry["flipV"]: plane = plane[::-1, :]
+                tiles.append(_toImage(plane, window, self.colormap, self.gamma))
+            current = frames.index(self.frameIndex()) if self.frameIndex() in frames else None
+            self.montageNote.setText(f"{len(frames)} of {vol.nFrames} frames")
+            self.montage.setTiles(tiles, [str(index) for index in frames], geometry["pixelSize"], current, cursorPixel,
+                                  f"{vol.name}: {view} slice {self.cursor[geometry['kS']]} in every frame")
+        else:
+            tiles, labels, sizes = [], [], []
+            for index, other in enumerate(self.volumes):
+                otherGeometry = other.sliceGeometry(view, self.radiological)
+                voxel = self.cursor if index == self.scanIndex else other.worldToVoxel(self.world)
+                plane = _pglViewerVolume.cutSlice(other.frame(self.frameIndex(other)), otherGeometry, voxel[otherGeometry["kS"]])
+                tiles.append(_toImage(plane, other.displayWindow(), self.colormap, self.gamma))
+                labels.append(other.name)
+                sizes.append(otherGeometry["pixelSize"])
+            self.montage.setTiles(tiles, labels, sizes, self.scanIndex, cursorPixel, f"{view.capitalize()} slice through the cursor in every scan")
+
+    # =====================================================================
+    def overlayImage(self, geometry):
+        """Another scan resampled into this view's slice through both scans' transforms (as mlrVol's alignment overlay), or None."""
+        from scipy.ndimage import map_coordinates
+        overlay = self.volumes[self.overlayIndex]
+        if overlay is self.vol: return None
+        vol = self.vol
+        nH, nV = geometry["nH"], geometry["nV"]
+        cols, rows = np.meshgrid(np.arange(nH), np.arange(nV))
+        voxels = np.zeros((3, nV, nH))
+        voxels[geometry["kS"]] = self.cursor[geometry["kS"]]
+        voxels[geometry["kH"]] = nH - 1 - cols if geometry["flipH"] else cols
+        voxels[geometry["kV"]] = nV - 1 - rows if geometry["flipV"] else rows
+        points = np.vstack([voxels.reshape(3, -1), np.ones((1, nH * nV))])
+        mapping = np.linalg.solve(overlay.transform()[0], vol.transform()[0])
+        overlayVoxels = (mapping @ points)[:3]
+        values = map_coordinates(overlay.frame(self.frameIndex(overlay)), overlayVoxels, order=1, mode="constant", cval=np.nan).reshape(nV, nH)
+        return _toOverlayImage(values, overlay.displayWindow(), "hot", self.overlayAlpha)
+
+    # ++++++++++++++++++++++++++++ header panel +++++++++++++++++++++++++++++
+    # =====================================================================
+    def buildHeaderPanel(self):
+        """The header panel: the scan's size and orientation, its qform and sform (editable), adjustments, and an alignment overlay."""
+        panel = QScrollArea(); panel.setObjectName("headerPanel")
+        panel.setWidgetResizable(True)
+        panel.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        panel.setMinimumWidth(400)
+        contents = QWidget(); contents.setObjectName("headerContents")
+        layout = QVBoxLayout(contents)
+        layout.setContentsMargins(12, 8, 12, 12)
+        layout.setSpacing(6)
+
+        def section(text):
+            label = QLabel(text); label.setObjectName("sectionTitle")
+            layout.addWidget(label)
+
+        def note(text):
+            label = QLabel(text); label.setObjectName("note"); label.setWordWrap(True)
+            layout.addWidget(label)
+            return label
+
+        section("Scan")
+        self.headerInfo = QLabel(); self.headerInfo.setObjectName("headerInfo")
+        self.headerInfo.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.headerInfo.setWordWrap(True)
+        layout.addWidget(self.headerInfo)
+
+        section("Orientation")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Orient and link scans by"))
+        self.transformSelector = QComboBox()
+        for label, data in (("sform if coded, else qform", "auto"), ("qform", "qform"), ("sform", "sform"), ("voxel axes (no transform)", "voxel")):
+            self.transformSelector.addItem(label, data)
+        self.transformSelector.currentIndexChanged.connect(self.transformChoiceChanged)
+        self.transformSelector.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        row.addWidget(self.transformSelector, stretch=1)
+        layout.addLayout(row)
+
+        # the two matrices, each editable, with its code and quick settings
+        self.matrixTables, self.codeSelectors = {}, {}
+        for name in ("qform", "sform"):
+            section(name)
+            table = QTableWidget(4, 4)
+            table.horizontalHeader().setVisible(False); table.verticalHeader().setVisible(False)
+            table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+            table.verticalHeader().setDefaultSectionSize(22)
+            table.setFixedHeight(4 * 22 + 4)
+            table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            table.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            table.setToolTip(f"The {name}: voxel (column, from 0) to world (mm); edit a value to change it in this viewer")
+            table.itemChanged.connect(partial(self.matrixEdited, name))
+            layout.addWidget(table)
+            self.matrixTables[name] = table
+            row = QHBoxLayout()
+            row.addWidget(QLabel("Code"))
+            code = QComboBox()
+            for value, label in XFORM_CODES: code.addItem(label, value)
+            code.currentIndexChanged.connect(partial(self.codeChanged, name))
+            code.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            row.addWidget(code, stretch=1)
+            self.codeSelectors[name] = code
+            layout.addLayout(row)
+            row = QHBoxLayout()
+            other = "sform" if name == "qform" else "qform"
+            for text, action, tip in ((f"From {other}", partial(self.setMatrix, name, "copy"), f"Set the {name} to the {other}"),
+                                      ("Voxel size", partial(self.setMatrix, name, "voxel"), f"Set the {name} to the voxel sizes on the diagonal"),
+                                      ("Reset", partial(self.setMatrix, name, "reset"), f"Set the {name} back to the scan's own")):
+                button = QPushButton(text); button.setToolTip(tip); button.clicked.connect(action)
+                button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+                row.addWidget(button)
+            layout.addLayout(row)
+
+        # adjustments, as mlrVol: swaps and flips relabel the voxel axes; shifts and rotations move the scan in the world
+        section("Adjust")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Apply to"))
+        self.applyChecks = {name: QCheckBox(name) for name in ("qform", "sform")}
+        for check in self.applyChecks.values(): check.setChecked(True); row.addWidget(check)
+        row.addStretch(1)
+        layout.addLayout(row)
+        grid = QGridLayout()
+        for column, (text, action) in enumerate((("Swap X↔Y", ("swap", 0, 1)), ("Swap X↔Z", ("swap", 0, 2)), ("Swap Y↔Z", ("swap", 1, 2)))):
+            button = QPushButton(text); button.clicked.connect(partial(self.adjustTransform, *action)); grid.addWidget(button, 0, column)
+            button.setToolTip("Exchange two voxel axes (applied to the checked transforms)")
+            button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        for column, axis in enumerate("XYZ"):
+            button = QPushButton(f"Flip {axis}"); button.clicked.connect(partial(self.adjustTransform, "flip", column)); grid.addWidget(button, 1, column)
+            button.setToolTip(f"Reverse voxel axis {axis} (applied to the checked transforms)")
+            button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        layout.addLayout(grid)
+        self.shiftSpins, self.rotateSpins = [], []
+        for title, spins, suffix, tip in (("Shift (mm)", self.shiftSpins, " mm", "Move the scan in the world toward R, A, S"),
+                                           ("Rotate (°)", self.rotateSpins, "°", "Rotate the scan about its center: about the R (tilt), A (roll) and S (turn) axes")):
+            row = QHBoxLayout()
+            label = QLabel(title); label.setFixedWidth(78); label.setToolTip(tip)
+            row.addWidget(label)
+            for letter in "RAS":
+                spin = QDoubleSpinBox(); spin.setRange(-360 if suffix == "°" else -1000, 360 if suffix == "°" else 1000); spin.setDecimals(1)
+                spin.setPrefix(f"{letter} "); spin.setToolTip(tip)
+                spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed); spin.setMinimumWidth(60)
+                row.addWidget(spin, stretch=2); spins.append(spin)
+            apply = QPushButton("Apply"); apply.clicked.connect(partial(self.adjustTransform, "shift" if suffix == " mm" else "rotate"))
+            apply.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed); row.setStretchFactor(apply, 1)
+            row.addWidget(apply, stretch=1)
+            layout.addLayout(row)
+        note("Swaps and flips change which way the voxel axes point (the image is redrawn in its new orientation). "
+             "Shifts and rotations move the scan in the world, which changes how it lines up with the other scans (see Overlay). "
+             "Changes stay in this viewer; nothing is saved to the scan.")
+
+        section("Overlay")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Scan"))
+        self.overlaySelector = QComboBox()
+        self.overlaySelector.addItem("None", None)
+        for index, volume in enumerate(self.volumes): self.overlaySelector.addItem(volume.name, index)
+        self.overlaySelector.currentIndexChanged.connect(self.overlayChanged)
+        self.overlaySelector.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        row.addWidget(self.overlaySelector, stretch=1)
+        layout.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Opacity"))
+        self.alphaSlider = QSlider(Qt.Horizontal); self.alphaSlider.setRange(0, 100); self.alphaSlider.setValue(int(self.overlayAlpha * 100))
+        self.alphaSlider.valueChanged.connect(self.alphaChanged)
+        row.addWidget(self.alphaSlider, stretch=1)
+        layout.addLayout(row)
+        note("Draws another scan over this one (in hot colors), resampled through both scans' transforms, to check how well they line up.")
+
+        row = QHBoxLayout()
+        copy = QPushButton("Copy matrices"); copy.setToolTip("Copy the qform and sform to the clipboard as Python"); copy.clicked.connect(self.copyMatrices)
+        printButton = QPushButton("Print header"); printButton.setToolTip("Print the header to the console"); printButton.clicked.connect(self.printHeader)
+        row.addWidget(copy); row.addWidget(printButton); row.addStretch(1)
+        layout.addLayout(row)
+        layout.addStretch(1)
+        panel.setWidget(contents)
+        return panel
+
+    # =====================================================================
+    def refreshHeader(self):
+        """Show the shown scan's header in the panel."""
+        vol = self.vol
+        voxelAxis, direction, obliquity = vol.orientation()
+        lines = [f"<b>{vol.name}</b>"]
+        if vol.path:
+            parts = [("\u200b".join(part[i:i + 24] for i in range(0, len(part), 24))) for part in str(vol.path).split("/")]
+            lines.append("<span style='color:#9aa0a6'>" + "/\u200b".join(parts) + "</span>")
+        size = " × ".join(str(n) for n in vol.shape3)
+        lines.append(f"Size        {size}" + (f" × {vol.nFrames} frames" if vol.nFrames > 1 else ""))
+        lines.append("Voxel size  " + " × ".join(f"{z:.4g}" for z in vol.zooms) + " mm")
+        if vol.trSeconds: lines.append(f"TR          {vol.trSeconds:.4g} s")
+        if vol.details.get("dataType"): lines.append(f"Data type   {vol.details['dataType']}")
+        lines.append(f"Orientation {vol.orientationString()}  (from the {vol.transform()[1]})")
+        for k in range(3):
+            worldAxis = voxelAxis.index(k)
+            fromEnd, toEnd = WORLD_LETTERS[worldAxis] if direction[worldAxis] > 0 else WORLD_LETTERS[worldAxis][::-1]
+            names = {"L": "left", "R": "right", "P": "posterior", "A": "anterior", "I": "inferior", "S": "superior"}
+            tilt = f", {obliquity[worldAxis]:.0f}° oblique" if obliquity[worldAxis] >= 1 else ""
+            lines.append(f"  axis {'XYZ'[k]}   {names[fromEnd]} → {names[toEnd]}{tilt}")
+        self.headerInfo.setText("<br>".join(line.replace("  ", "&nbsp;&nbsp;") for line in lines))
+        self.headerInfo.setToolTip(str(vol.path or ""))
+        with QSignalBlocker(self.transformSelector): self.transformSelector.setCurrentIndex(self.transformSelector.findData(vol.useTransform))
+        for name in ("qform", "sform"):
+            matrix = getattr(vol, name)
+            table = self.matrixTables[name]
+            with QSignalBlocker(table):
+                for r in range(4):
+                    for c in range(4):
+                        text = "" if matrix is None else f"{matrix[r, c]:.6g}"
+                        item = QTableWidgetItem(text)
+                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                        if r == 3: item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                        table.setItem(r, c, item)
+            with QSignalBlocker(self.codeSelectors[name]):
+                self.codeSelectors[name].setCurrentIndex(max(self.codeSelectors[name].findData(getattr(vol, f"{name}Code")), 0))
+
+    # =====================================================================
+    def transformsChanged(self, *, keepWorld=False):
+        """After a header edit: recompute the orientation, keep the cursor voxel (or world point), and redraw."""
+        self.vol.transformsChanged()
+        if keepWorld: self.cursor = self.vol.worldToVoxel(self.world)
+        else: self.world = self.vol.voxelToWorld(self.cursor)
+        self.refreshHeader()
+        self.updateControls()
+        self.render()
+
+    # =====================================================================
+    def transformChoiceChanged(self, index):
+        self.vol.useTransform = self.transformSelector.itemData(index)
+        self.transformsChanged()
+
+    # =====================================================================
+    def matrixEdited(self, name, item):
+        vol = self.vol
+        try:
+            value = float(item.text())
+        except ValueError:
+            self.refreshHeader()
+            return
+        matrix = np.array(getattr(vol, name) if getattr(vol, name) is not None else np.diag(list(vol.zooms) + [1.0]), dtype=float)
+        matrix[item.row(), item.column()] = value
+        setattr(vol, name, matrix)
+        self.transformsChanged()
+
+    # =====================================================================
+    def codeChanged(self, name, index):
+        setattr(self.vol, f"{name}Code", int(self.codeSelectors[name].itemData(index)))
+        self.transformsChanged()
+
+    # =====================================================================
+    def setMatrix(self, name, how):
+        """Set the qform or sform: from the other one, to the voxel sizes, or back to the scan's own."""
+        vol = self.vol
+        other = "sform" if name == "qform" else "qform"
+        if how == "copy":
+            if getattr(vol, other) is None: return
+            setattr(vol, name, np.array(getattr(vol, other))); setattr(vol, f"{name}Code", getattr(vol, f"{other}Code"))
+        elif how == "voxel":
+            setattr(vol, name, np.diag(list(vol.zooms) + [1.0]))
+        else:
+            qform, sform, qformCode, sformCode = vol.original
+            original = {"qform": (qform, qformCode), "sform": (sform, sformCode)}[name]
+            setattr(vol, name, None if original[0] is None else np.array(original[0])); setattr(vol, f"{name}Code", original[1])
+        self.transformsChanged()
+
+    # =====================================================================
+    def adjustTransform(self, operation, *args):
+        """Adjust the checked transforms of the shown scan: swap or flip voxel axes, or shift or rotate the scan in the world."""
+        vol = self.vol
+        if operation == "swap":
+            a, b = args
+            change = np.eye(4); change[:, [a, b]] = change[:, [b, a]]
+            right, left = change, None
+        elif operation == "flip":
+            (a,) = args
+            change = np.eye(4); change[a, a] = -1; change[a, 3] = vol.shape3[a] - 1
+            right, left = change, None
+        elif operation == "shift":
+            left, right = np.eye(4), None
+            left[:3, 3] = [spin.value() for spin in self.shiftSpins]
+        else:
+            # rotate about the scan's center in the world, about R, then A, then S
+            rx, ry, rz = (math.radians(spin.value()) for spin in self.rotateSpins)
+            rotX = np.array([[1, 0, 0], [0, math.cos(rx), -math.sin(rx)], [0, math.sin(rx), math.cos(rx)]])
+            rotY = np.array([[math.cos(ry), 0, math.sin(ry)], [0, 1, 0], [-math.sin(ry), 0, math.cos(ry)]])
+            rotZ = np.array([[math.cos(rz), -math.sin(rz), 0], [math.sin(rz), math.cos(rz), 0], [0, 0, 1]])
+            center = vol.voxelToWorld([(n - 1) / 2 for n in vol.shape3])
+            left = np.eye(4); left[:3, :3] = rotZ @ rotY @ rotX
+            left[:3, 3] = center - left[:3, :3] @ center
+            right = None
+        changed = False
+        for name, check in self.applyChecks.items():
+            matrix = getattr(vol, name)
+            if not check.isChecked() or matrix is None: continue
+            if left is not None: matrix = left @ matrix
+            if right is not None: matrix = matrix @ right
+            setattr(vol, name, matrix)
+            changed = True
+        if not changed:
+            self.message = "Check qform or sform (one the scan has) to adjust"
+            self.updateInfo()
+            return
+        for spin in self.shiftSpins + self.rotateSpins:
+            with QSignalBlocker(spin): spin.setValue(0)
+        # swaps and flips keep the cursor on its voxel; shifts and rotations keep it on its voxel too (the scan moves under the world point)
+        self.transformsChanged()
+
+    # =====================================================================
+    def overlayChanged(self, index):
+        self.overlayIndex = self.overlaySelector.itemData(index)
+        self.render()
+
+    # =====================================================================
+    def alphaChanged(self, value):
+        self.overlayAlpha = value / 100
+        if self.overlayIndex is not None: self.render()
+
+    # =====================================================================
+    def matricesText(self):
+        vol = self.vol
+
+        def text(matrix):
+            if matrix is None: return "None"
+            rows = ",\n    ".join("[" + ", ".join(f"{value:.6g}" for value in row) + "]" for row in matrix)
+            return f"np.array([\n    {rows}])"
+        return f"# {vol.name}\nqform = {text(vol.qform)}  # code {vol.qformCode}\nsform = {text(vol.sform)}  # code {vol.sformCode}\n"
+
+    # =====================================================================
+    def copyMatrices(self):
+        QApplication.clipboard().setText(self.matricesText())
+        self.message = "Copied the qform and sform"
+        self.updateInfo()
+
+    # =====================================================================
+    def printHeader(self):
+        """Print the shown scan's header (as mlrVol's Display header)."""
+        vol = self.vol
+        pglMessages.printHeader(f"{vol.name}")
+        if vol.path: print(f"  File        : {vol.path}")
+        print(f"  Size        : {' x '.join(str(n) for n in vol.shape3)}" + (f" x {vol.nFrames} frames" if vol.nFrames > 1 else ""))
+        print(f"  Voxel size  : {' x '.join(f'{z:.4g}' for z in vol.zooms)} mm")
+        if vol.trSeconds: print(f"  TR          : {vol.trSeconds:.4g} s")
+        print(f"  Orientation : {vol.orientationString()} (from the {vol.transform()[1]})")
+        print(self.matricesText())
+        pglMessages.printHeader()
+
+
+if __name__ == "__main__":
+    # python -m pgl.pglVolumeViewer --file a.nii [--name A] [--source a.nii.gz] --file b.nii ... [--title T]
+    # (each --name and --source applies to the --file before it), or just file names
+    import argparse, faulthandler, sys
+    faulthandler.enable()
+    parser = argparse.ArgumentParser(description="PGL volume viewer")
+    parser.add_argument("paths", nargs="*", help="NIfTI files")
+    parser.add_argument("--file", action="append", default=[])
+    parser.add_argument("--name", action="append", default=[])
+    parser.add_argument("--source", action="append", default=[])
+    parser.add_argument("--title")
+    arguments = parser.parse_args()
+    files = arguments.paths + arguments.file
+    if not files: parser.error("no files to view")
+    names = [_stripNifti(Path(file).name) for file in arguments.paths] + (arguments.name or [_stripNifti(Path(file).name) for file in arguments.file])
+    sources = list(arguments.paths) + (arguments.source or list(arguments.file))
+    if not (len(names) == len(sources) == len(files)): parser.error("give a --name and --source for every --file, or none")
+    app = QApplication(sys.argv)
+    try:
+        volumes = [_pglViewerVolume.fromFile(file, name=name, sourcePath=source) for file, name, source in zip(files, names, sources)]
+    except Exception as error:
+        pglMessages.warning(f"Volume viewer could not read the images: {pglMessages.formatError(error)}")
+        sys.exit(1)
+    viewer = pglVolumeViewer.open(volumes, title=arguments.title)
+    viewer.finished.connect(app.quit)
+    sys.exit(app.exec())

@@ -2235,14 +2235,16 @@ class pglMRI(pglActionable, pglHelp):
     ################################################################
     # Display an acquisition in an external viewer
     ################################################################
-    def viewer(self, scanNum=0, *, backend="mlrvol", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
-        """View #1: Open a selected original acquisition in AFNI or MATLAB mlrVol.
+    def viewer(self, scanNum=0, *, backend="pgl", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
+        """View #1: Open selected original acquisitions in PGL's volume viewer, AFNI or MATLAB mlrVol.
 
         scanNum:
-            Zero-based index in this MRI collection's scans.
+            Zero-based index in this MRI collection's scans. The PGL viewer
+            also takes a list of indices, to step, animate or compare across
+            those scans in one window.
 
         backend:
-            "mlrVol" (default) or "afni", case-insensitive.
+            "pgl" (default), "mlrVol" or "afni", case-insensitive.
 
         afniDirectory:
             Optional AFNI executable directory.
@@ -2257,6 +2259,15 @@ class pglMRI(pglActionable, pglHelp):
         cacheDirectory:
             Optional cache override for acquisition retrieval and viewer files.
 
+        The PGL viewer (pglVolumeViewer) shows three orthogonal views, a 3D
+        view, single planes, or montages of all slices, frames or scans, and
+        displays and adjusts the qform and sform. Its header edits stay in the
+        viewer. A .nii.gz is unpacked once into the cache's volumeViewer
+        folder, so frames read quickly. With a running Qt application (e.g.
+        %gui qt) the viewer opens in this process and is returned; otherwise
+        it opens in a process of its own, which is returned, so the caller is
+        not blocked.
+
         MATLAB returns a viewer record containing its tool and retained paths.
         AFNI retains its existing return behavior. Failures warn and return None.
 
@@ -2265,46 +2276,29 @@ class pglMRI(pglActionable, pglHelp):
         MATLAB calls reuse a retained Engine session without the desktop.
 
         Example:
-            session.mri.viewer(4)                   # mlrVol
+            session.mri.viewer(4)                   # PGL volume viewer
+            session.mri.viewer([4, 5, 6])           # several scans in one viewer
+            session.mri.viewer(4, backend="mlrVol")
             session.mri.viewer(4, backend="afni")
         """
-        from pathlib import Path
-
         from .pglExternalTools import pglAFNI, pglMATLAB
         from .pglMessages import pglMessages
 
         try:
-            if not isinstance(backend, str) or backend.lower() not in ("afni", "mlrvol"):
-                raise ValueError("backend must be 'afni' or 'mlrVol'.")
+            if not isinstance(backend, str) or backend.lower() not in ("pgl", "afni", "mlrvol"):
+                raise ValueError("backend must be 'pgl', 'mlrVol' or 'afni'.")
             backendName = backend.lower()
+            backendLabel = {"pgl": "the PGL volume viewer", "afni": "AFNI", "mlrvol": "mlrVol"}[backendName]
 
-            scans = list(self.scans)
-            if not scans: raise ValueError("No MRI scans are attached.")
-            if type(scanNum) is not int or not 0 <= scanNum < len(scans):
-                raise ValueError(f"scanNum must be a zero-based integer between 0 and {len(scans) - 1}.")
+            if backendName == "pgl":
+                return self._openVolumeViewer(scanNum, cacheDirectory=cacheDirectory)
 
-            scan = scans[scanNum]
-
-            # Prefer acquisition backing. Do not accidentally display an edited
-            # working array in place of the original acquisition.
-            if scan._backing is not None:
-                cache = scan._cacheDirectory if cacheDirectory is None else cacheDirectory
-                if cache is None or not str(cache).strip():
-                    raise ValueError("A local cache directory is required to retrieve this acquisition.")
-
-                source = Path(scan._backing.materialize(cache))
-
-            elif scan.localPath:
-                source = Path(scan.localPath).expanduser().absolute()
-
-            else:
-                raise ValueError(f"MRI scan {scanNum} has no acquisition source.")
-
-            if not source.is_file():
-                raise FileNotFoundError(f"MRI scan {scanNum}'s acquisition file is unavailable: {source}")
+            if isinstance(scanNum, (list, tuple)):
+                raise ValueError(f"{backendLabel} opens one scan at a time: give scanNum as one index, or use backend='pgl' for several.")
+            source = self._acquisitionFile(scanNum, cacheDirectory=cacheDirectory)
 
             # Identify the scan with the same summary line that print() shows
-            pglMessages.message(f"Opening MRI scan {scanNum} in {'AFNI' if backendName == 'afni' else 'mlrVol'}:")
+            pglMessages.message(f"Opening MRI scan {scanNum} in {backendLabel}:")
             self.print(scanNum=scanNum)
 
             if backendName == "afni":
@@ -2323,7 +2317,67 @@ class pglMRI(pglActionable, pglHelp):
         except Exception as error:
             pglMessages.warning(f"MRI viewer could not be opened: {type(error).__name__}: {error}")
             return None
-        
+
+    # =====================================================================
+    def _openVolumeViewer(self, scanNums, *, cacheDirectory=None):
+        """viewer() with the PGL backend: retrieve and unpack each scan's acquisition, then open pglVolumeViewer on them."""
+        from .pglMessages import pglMessages
+        from .pglVolumeViewer import pglVolumeViewer, _uncompressedCopy
+
+        scanNums = list(scanNums) if isinstance(scanNums, (list, tuple)) else [scanNums]
+        if not scanNums: raise ValueError("scanNum must name at least one scan.")
+        scans = list(self.scans)
+        files, sources, names = [], [], []
+        for scanNum in scanNums:
+            source = self._acquisitionFile(scanNum, cacheDirectory=cacheDirectory)
+            cache = self._viewerCacheDirectory(scanNum) if cacheDirectory is None else cacheDirectory
+            pglMessages.message(f"Opening MRI scan {scanNum} in the PGL volume viewer:")
+            self.print(scanNum=scanNum)
+            files.append(_uncompressedCopy(source, cache) if cache is not None and str(cache).strip() else source)
+            sources.append(source)
+            # the acquisition label (e.g. the series description), else the file name
+            label, fileName = scans[scanNum]._getScanLabel()
+            if label == "(unlabeled)": label = re.sub(r"\.nii(\.gz)?$", "", fileName or "")
+            name = " ".join(str(label or fileName or scans[scanNum].name or "").split())
+            names.append(f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}")
+        return pglVolumeViewer.openFiles(files, names=names, sourcePaths=sources, title="MRI " + ", ".join(names))
+
+    ################################################################
+    # The local file of a scan's original acquisition, for viewers
+    ################################################################
+    def _acquisitionFile(self, scanNum, *, cacheDirectory=None):
+        """The local path of a scan's original acquisition (retrieved to the cache if needed), for viewers.
+
+        Prefers the acquisition backing, so an edited working array is never
+        shown in place of the original acquisition. Raises ValueError or
+        FileNotFoundError saying what is missing.
+        """
+        from pathlib import Path
+
+        scans = list(self.scans)
+        if not scans: raise ValueError("No MRI scans are attached.")
+        if type(scanNum) is not int or not 0 <= scanNum < len(scans):
+            raise ValueError(f"scanNum must be a zero-based integer between 0 and {len(scans) - 1}.")
+        scan = scans[scanNum]
+        if scan._backing is not None:
+            cache = scan._cacheDirectory if cacheDirectory is None else cacheDirectory
+            if cache is None or not str(cache).strip():
+                raise ValueError("A local cache directory is required to retrieve this acquisition.")
+            source = Path(scan._backing.materialize(cache))
+        elif scan.localPath:
+            source = Path(scan.localPath).expanduser().absolute()
+        else:
+            raise ValueError(f"MRI scan {scanNum} has no acquisition source.")
+        if not source.is_file():
+            raise FileNotFoundError(f"MRI scan {scanNum}'s acquisition file is unavailable: {source}")
+        return source
+
+    # =====================================================================
+    def _viewerCacheDirectory(self, scanNum):
+        """The cache directory a scan retrieves into (None if it has none), where viewers may keep working copies."""
+        scans = list(self.scans)
+        return scans[scanNum]._cacheDirectory if 0 <= scanNum < len(scans) else None
+
     ################################################################
     # Try the remembered folder before resolving the latest export history
     ################################################################
