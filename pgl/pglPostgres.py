@@ -6,6 +6,8 @@
 #       date: Oct 5, 2026
 ################################################################
 
+import atexit
+import copy
 import getpass
 import json
 import os
@@ -17,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -108,118 +111,208 @@ class pglPostgresTransport:
         except OSError:
             return False
 
+    # ================================================================
+    # Shared SSH connections (OpenSSH control masters)
+    # ================================================================
+    # One OpenSSH connection per server and SSH user, kept open for the life of
+    # the process. Each database connection adds a port forward to it, which
+    # needs no new SSH handshake (several network round trips: seconds on a
+    # distant server). Masters are per process: a forked child starts its own.
+    _masters = {}
+    _mastersLock = threading.Lock()
+    _mastersCleanupRegistered = False
+
+    # ++++++++++++++++++++++++++++ _sshArguments ++++++++++++++++++++++++++++++
+    @staticmethod
+    def _sshArguments(ssh, postgres):
+        """OpenSSH options shared by the master and tunnel-only connections."""
+        return [
+            ssh, "-N", "-T",
+            "-p", str(postgres.sshPort),
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", f"ConnectTimeout={postgres.connectTimeoutSeconds}",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
+        ] + (["-l", postgres.sshUser] if postgres.sshUser else [])
+
+    # +++++++++++++++++++++++++++++ _masterAlive ++++++++++++++++++++++++++++++
+    @staticmethod
+    def _masterAlive(ssh, master):
+        """Whether a master is running and answering on its control socket (local, no network)."""
+        if master["process"].poll() is not None or not Path(master["controlPath"]).exists(): return False
+        try:
+            check = subprocess.run([ssh, "-S", master["controlPath"], "-O", "check", master["host"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
+        except subprocess.TimeoutExpired:
+            return False
+        return check.returncode == 0
+
+    # +++++++++++++++++++++++++++++ _stopMaster +++++++++++++++++++++++++++++++
+    @staticmethod
+    def _stopMaster(master):
+        """End a master's SSH connection and remove its control directory."""
+        process = master["process"]
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        master["diagnostic"].close()
+        shutil.rmtree(master["directory"], ignore_errors=True)
+
+    # ++++++++++++++++++++++++++++ _stopMasters +++++++++++++++++++++++++++++++
+    @classmethod
+    def _stopMasters(cls):
+        """At exit: end this process's masters (never a parent process's)."""
+        with cls._mastersLock:
+            for key, master in list(cls._masters.items()):
+                if key[0] == os.getpid(): cls._stopMaster(master)
+                cls._masters.pop(key, None)
+
+    # +++++++++++++++++++++++++++++ _sshMaster ++++++++++++++++++++++++++++++++
+    @classmethod
+    def _sshMaster(cls, ssh, postgres):
+        """A running master for postgres's SSH server, started (and authenticated) if needed."""
+        key = (os.getpid(), postgres.sshHost, postgres.sshPort, postgres.sshUser or "")
+        with cls._mastersLock:
+            master = cls._masters.get(key)
+            if master is not None and cls._masterAlive(ssh, master): return master
+            if master is not None: cls._stopMaster(master)
+            cls._masters.pop(key, None)
+
+            # A short private directory avoids Unix control-socket path limits.
+            temporaryRoot = "/tmp" if os.name == "posix" and Path("/tmp").is_dir() else None
+            directory = tempfile.mkdtemp(prefix="pgl-ssh-", dir=temporaryRoot)
+            controlPath = str(Path(directory) / "control")
+            arguments = cls._sshArguments(ssh, postgres)
+            arguments[3:3] = ["-M", "-S", controlPath, "-o", "ControlPersist=no", "-o", "ForkAfterAuthentication=no"]
+            arguments.append(postgres.sshHost)
+            diagnostic = tempfile.TemporaryFile(mode="w+b")
+            process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic)
+            master = {"process": process, "controlPath": controlPath, "directory": directory, "diagnostic": diagnostic, "host": postgres.sshHost}
+
+            try:
+                deadline = time.monotonic() + postgres.connectTimeoutSeconds
+                while not cls._masterAlive(ssh, master):
+                    if process.poll() is not None:
+                        detail = cls._sshDiagnostic(diagnostic)
+                        raise RuntimeError(f"SSH tunnel failed: {detail or 'SSH exited before the tunnel was ready.'}")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for the SSH tunnel.")
+                    time.sleep(0.05)
+            except BaseException:
+                cls._stopMaster(master)
+                raise
+
+            cls._masters[key] = master
+            if not cls._mastersCleanupRegistered:
+                atexit.register(cls._stopMasters)
+                cls._mastersCleanupRegistered = True
+            return master
+
+    # +++++++++++++++++++++++++++++ _reservePort ++++++++++++++++++++++++++++++
+    @staticmethod
+    def _reservePort():
+        """A free local port. OpenSSH takes ownership after release; ExitOnForwardFailure makes a binding race fail explicitly."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            return reservation.getsockname()[1]
+
+    # ++++++++++++++++++++++++++++++++ _ssh +++++++++++++++++++++++++++++++++++
     @classmethod
     @contextmanager
     def _ssh(cls, postgres, options):
-        """Open an SSH tunnel whose lifetime matches the database connection.
+        """Open an SSH-tunneled database connection; the tunnel closes with it.
 
-        On macOS/Linux, readiness is confirmed through an OpenSSH control
-        socket. Windows OpenSSH lacks control-master support, so there the
-        tunnel runs without one and readiness is confirmed by the forwarded
-        local port accepting connections (OpenSSH binds it only after
+        On macOS/Linux the tunnel is a port forward on this process's shared
+        OpenSSH master for the server (see _sshMaster), so only the first
+        connection pays the SSH handshake. Windows OpenSSH lacks control-master
+        support, so there each connection runs its own tunnel, ready once the
+        forwarded local port accepts connections (OpenSSH binds it only after
         authentication and forward setup).
         """
-        useControlMaster = cls._sshControlMasterSupported()
         ssh = shutil.which("ssh")
 
         if ssh is None:
             raise RuntimeError("OpenSSH was not found.")
 
-        # Reserve a candidate port. OpenSSH takes ownership after release.
-        # ExitOnForwardFailure makes any binding race fail explicitly.
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            localPort = reservation.getsockname()[1]
-
         host = postgres.connectionHost
         forwardHost = f"[{host}]" if ":" in host and not host.startswith("[") else host
-        forwarding = f"127.0.0.1:{localPort}:{forwardHost}:{postgres.connectionPort}"
 
-        # A short private directory avoids Unix control-socket path limits.
-        temporaryRoot = "/tmp" if os.name == "posix" and Path("/tmp").is_dir() else None
+        def connectThrough(localPort):
+            tunnelOptions = dict(options)
+            # Preserve the logical database hostname for TLS hostname
+            # verification, while connecting to the local tunnel.
+            tunnelOptions["hostaddr"] = "127.0.0.1"
+            tunnelOptions["port"] = localPort
+            return psycopg.connect(**tunnelOptions)
 
-        with tempfile.TemporaryDirectory(prefix="pgl-ssh-", dir=temporaryRoot) as directory:
-            controlPath = str(Path(directory) / "control")
-
-            arguments = [ssh, "-N", "-T"]
-            if useControlMaster:
-                arguments.extend(["-M", "-S", controlPath])
-            arguments.extend([
-                "-p", str(postgres.sshPort),
-                "-L", forwarding,
-                "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=yes",
-                "-o", "ExitOnForwardFailure=yes",
-                "-o", f"ConnectTimeout={postgres.connectTimeoutSeconds}",
-                "-o", "ServerAliveInterval=15",
-                "-o", "ServerAliveCountMax=3",
-            ])
-            if useControlMaster:
-                arguments.extend(["-o", "ControlPersist=no", "-o", "ForkAfterAuthentication=no"])
+        if cls._sshControlMasterSupported():
+            master = cls._sshMaster(ssh, postgres)
+            forwardFailure = ""
+            for attempt in range(3):
+                localPort = cls._reservePort()
+                forwarding = f"127.0.0.1:{localPort}:{forwardHost}:{postgres.connectionPort}"
+                result = subprocess.run([ssh, "-S", master["controlPath"], "-O", "forward", "-L", forwarding, postgres.sshHost], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=postgres.connectTimeoutSeconds, check=False)
+                if result.returncode == 0: break
+                forwardFailure = result.stderr.decode("utf-8", errors="replace").strip()
             else:
-                arguments.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
+                raise RuntimeError(f"SSH tunnel failed: {forwardFailure or 'could not forward a local port.'}")
 
-            if postgres.sshUser:
-                arguments.extend(["-l", postgres.sshUser])
-
-            arguments.append(postgres.sshHost)
-
-            with tempfile.TemporaryFile(mode="w+b") as diagnostic:
-                popenOptions = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-                process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic, **popenOptions)
-
+            try:
+                connection = connectThrough(localPort)
                 try:
-                    deadline = time.monotonic() + postgres.connectTimeoutSeconds
+                    yield connection
+                finally:
+                    connection.close()
+            finally:
+                subprocess.run([ssh, "-S", master["controlPath"], "-O", "cancel", "-L", forwarding, postgres.sshHost], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+            return
 
-                    while True:
-                        if process.poll() is not None:
-                            detail = cls._sshDiagnostic(diagnostic)
-                            raise RuntimeError(f"SSH tunnel failed: {detail or 'SSH exited before the tunnel was ready.'}")
+        # Windows: a tunnel of its own for this connection.
+        localPort = cls._reservePort()
+        forwarding = f"127.0.0.1:{localPort}:{forwardHost}:{postgres.connectionPort}"
+        arguments = cls._sshArguments(ssh, postgres)
+        arguments[3:3] = ["-L", forwarding, "-o", "ControlMaster=no", "-o", "ControlPath=none"]
+        arguments.append(postgres.sshHost)
 
-                        if not useControlMaster:
-                            if cls._localPortAcceptsConnections(localPort):
-                                break
-                        elif Path(controlPath).exists():
-                            try:
-                                check = subprocess.run([ssh, "-S", controlPath, "-O", "check", postgres.sshHost], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1, check=False)
-                            except subprocess.TimeoutExpired:
-                                check = None
+        with tempfile.TemporaryFile(mode="w+b") as diagnostic:
+            popenOptions = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic, **popenOptions)
 
-                            if check is not None and check.returncode == 0:
-                                break
+            try:
+                deadline = time.monotonic() + postgres.connectTimeoutSeconds
 
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("Timed out waiting for the SSH tunnel.")
-
-                        time.sleep(0.1)
-
+                while not cls._localPortAcceptsConnections(localPort):
                     if process.poll() is not None:
                         detail = cls._sshDiagnostic(diagnostic)
-                        raise RuntimeError(f"SSH exited while establishing the tunnel: {detail}")
+                        raise RuntimeError(f"SSH tunnel failed: {detail or 'SSH exited before the tunnel was ready.'}")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for the SSH tunnel.")
+                    time.sleep(0.1)
 
-                    tunnelOptions = dict(options)
+                if process.poll() is not None:
+                    detail = cls._sshDiagnostic(diagnostic)
+                    raise RuntimeError(f"SSH exited while establishing the tunnel: {detail}")
 
-                    # Preserve the logical database hostname for TLS hostname
-                    # verification, while connecting to the local tunnel.
-                    tunnelOptions["hostaddr"] = "127.0.0.1"
-                    tunnelOptions["port"] = localPort
+                connection = connectThrough(localPort)
+                try:
+                    yield connection
+                finally:
+                    connection.close()
 
-                    connection = psycopg.connect(**tunnelOptions)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
 
                     try:
-                        yield connection
-                    finally:
-                        connection.close()
-
-                finally:
-                    if process.poll() is None:
-                        process.terminate()
-
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
 
 
 ################################################################
@@ -266,6 +359,11 @@ class pglPostgres(pglTraitSettings):
 
     CONFIGURATION_VERSION = 3
     CONFIGURATION_FILENAME = "configuration.json"
+
+    # remote configuration documents read in this process: {key: (monotonic time, result)};
+    # reused for this long, and cleared when this process saves a configuration
+    CONFIGURATION_CACHE_SECONDS = 300
+    _configurationCache = {}
     STARTUP_TIMEOUT_SECONDS = 60
     CONNECT_TIMEOUT_SECONDS = 10
 
@@ -435,6 +533,33 @@ class pglPostgres(pglTraitSettings):
 
         return filesystem, path, isLocal
 
+    # ========================================================================
+    class HostUnreachable(ConnectionError):
+        """The SSH host of a databasePath can't be reached (network, VPN, or host down)."""
+
+    # ========================================================================
+    @classmethod
+    def _requireReachableHost(cls, location):
+        """Raise HostUnreachable unless the SSH port of the host in an ssh:// URL accepts a connection.
+
+        The host and port come from `ssh -G`, so ~/.ssh/config aliases work. Only
+        opens and closes a TCP connection (an ICMP ping is often blocked).
+        """
+        parts = urlsplit(location)
+        host, port = parts.hostname, parts.port
+        if not host: return
+        try:
+            # resolve ~/.ssh/config (HostName, Port) without connecting
+            resolved = subprocess.run(["ssh", "-G", *(["-p", str(port)] if port else []), host], capture_output=True, text=True, timeout=5)
+            fields = dict(line.split(" ", 1) for line in resolved.stdout.splitlines() if " " in line)
+            host, port = fields.get("hostname", host), int(fields.get("port", port or 22))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            port = port or 22
+        try:
+            socket.create_connection((host, port), timeout=cls.CONNECT_TIMEOUT_SECONDS).close()
+        except OSError as error:
+            raise cls.HostUnreachable(f"Host {host} is not reachable.") from error
+
     @classmethod
     def _readConfigurationDocument(cls, location, *, filesystem=None, storageOptions=None):
         """Read configuration with explicit filesystem ownership.
@@ -511,9 +636,25 @@ class pglPostgres(pglTraitSettings):
 
             return resolvedFilesystem, path, isLocal, data
 
+        # A remote configuration read recently in this process is reused: reading it
+        # costs a fresh SSH connection (seconds on a distant server) every time.
+        remote = urlsplit(location).scheme in ("ssh", "sftp")
+        cacheKey = (os.getpid(), str(location), json.dumps(storageOptions or {}, sort_keys=True, default=str))
+        if remote:
+            cached = cls._configurationCache.get(cacheKey)
+            if cached is not None and time.monotonic() - cached[0] < cls.CONFIGURATION_CACHE_SECONDS:
+                readFilesystem, path, isLocal, data = cached[1]
+                return readFilesystem, path, isLocal, copy.deepcopy(data)
+
         # Never reuse a cached connection for this short configuration read.
         options = dict(storageOptions or {})
         options["skip_instance_cache"] = True
+
+        # Over SSH, fail fast with a clear message when the host can't be
+        # reached, and bound the connection setup (it otherwise waits forever)
+        if urlsplit(location).scheme in ("ssh", "sftp"):
+            cls._requireReachableHost(location)
+            options.setdefault("timeout", cls.CONNECT_TIMEOUT_SECONDS)
 
         for attempt in range(2):
             ownedFilesystem = None
@@ -539,6 +680,7 @@ class pglPostgres(pglTraitSettings):
                 with ownedFilesystem.open(path, "rt", encoding="utf-8") as file:
                     data = json.load(file)
 
+                if remote: cls._configurationCache[cacheKey] = (time.monotonic(), (ownedFilesystem, path, isLocal, copy.deepcopy(data)))
                 return ownedFilesystem, path, isLocal, data
 
             except Exception as error:
@@ -690,6 +832,9 @@ class pglPostgres(pglTraitSettings):
             return cls.load(filename, filesystem=filesystem, storageOptions=storageOptions)
         except FileNotFoundError:
             pglMessages.warning("No PostgreSQL configuration was found in the configured databasePath.")
+            return None
+        except cls.HostUnreachable as error:
+            pglMessages.warning(str(error))
             return None
         except PermissionError:
             pglMessages.warning(
@@ -1976,6 +2121,36 @@ class pglPostgres(pglTraitSettings):
 
         return connection
 
+    # ========================================================================
+    @contextmanager
+    def _adminConnectSSH(self, password, database=None):
+        """Administrator connection to the server of an SSH configuration, through its tunnel.
+
+        For a configuration loaded over SSH (e.g. to apply migrations from the
+        viewer). The connection arrives at the server's loopback address like a
+        local administrator connection. Before yielding, it verifies that it
+        reached the configured server: data directory, port, and major version.
+        """
+        self._validateValues()
+        if self.connectionTransport != "ssh" or not self.sshHost:
+            raise RuntimeError("SSH administration requires a configuration with an SSH transport.")
+        with pglPostgresTransport.connect(self, user=self.adminUser, password=password, database=database) as connection:
+            identity = connection.execute("SELECT current_user").fetchone()[0]
+            dataDirectory = connection.execute("SHOW data_directory").fetchone()[0]
+            port = int(connection.execute("SHOW port").fetchone()[0])
+            versionNumber = int(connection.execute("SHOW server_version_num").fetchone()[0])
+            # installDirectory is a path on the server, possibly starting with ~/
+            expected = posixpath.join(self.installDirectory.rstrip("/"), "data")
+            if expected.startswith("~/"): matches = dataDirectory.endswith(expected[1:])
+            else: matches = posixpath.normpath(dataDirectory) == posixpath.normpath(expected)
+            if identity != self.adminUser:
+                raise RuntimeError(f"Unexpected administrator identity on {self.sshHost}: {identity}")
+            if not matches or port != self.postgresPort:
+                raise RuntimeError(f"The server on {self.sshHost} ({dataDirectory}, port {port}) is not the configured one ({expected}, port {self.postgresPort}).")
+            if versionNumber // 10000 != int(self.postgresVersion):
+                raise RuntimeError(f"Expected PostgreSQL {self.postgresVersion} on {self.sshHost}, found {versionNumber // 10000}.")
+            yield connection
+
     # ------------------------------------------------------------
     # Local software installation
     # ------------------------------------------------------------
@@ -2092,6 +2267,70 @@ class pglPostgres(pglTraitSettings):
                 "connection. Run server management on the installation machine "
                 "using its local server configuration."
             )
+
+    # ========================================================================
+    def _sshServiceStatus(self, *, start=False):
+        """Inspect the configured cluster on the SSH host, optionally starting it if stopped."""
+        self._validateValues()
+        if (self.connectionTransport != "ssh" or not self.sshHost or
+                self.connectionHost != self.postgresHost or self.connectionPort != self.postgresPort):
+            raise ValueError("SSH server management requires PostgreSQL on the SSH host's configured loopback endpoint.")
+        # Expand server-local paths on the installation machine. Pass values as
+        # quoted positional arguments; only the fixed script is shell code.
+        script = r"""
+set -eu
+fail() { echo "$*" >&2; exit 1; }
+root=$1
+major=$2
+port=$3
+case "$root" in
+    "~/"*) root=$HOME/${root#??} ;;
+    /*) ;;
+    *) fail "The PostgreSQL installation directory must be an absolute path on the SSH host." ;;
+esac
+data="$root/data"
+[ -O "$data" ] && [ -r "$data/PG_VERSION" ] ||
+    fail "The SSH user must own the initialized PostgreSQL data directory: $data"
+[ "$(cat "$data/PG_VERSION")" = "$major" ] || fail "Configured PostgreSQL version does not match $data."
+pgCtl=$(command -v pg_ctl || true)
+matchesVersion() {
+    [ -x "$1" ] && "$1" --version | grep -Eq " $major([.]|$)"
+}
+if ! matchesVersion "$pgCtl"; then
+    for brew in "$(command -v brew || true)" /opt/homebrew/bin/brew /usr/local/bin/brew; do
+        [ -x "$brew" ] || continue
+        prefix=$("$brew" --prefix "postgresql@$major") || continue
+        pgCtl="$prefix/bin/pg_ctl"
+        matchesVersion "$pgCtl" && break
+    done
+fi
+matchesVersion "$pgCtl" || fail "Cannot find pg_ctl for PostgreSQL $major on the SSH host."
+if "$pgCtl" -D "$data" status >/dev/null; then
+    echo running
+else
+    code=$?
+    [ "$code" = 3 ] || fail "pg_ctl could not inspect $data (exit $code)."
+    if [ "$4" = start ]; then
+        LC_ALL=C "$pgCtl" -D "$data" -l "$root/postgres.log" -o "-h 127.0.0.1 -p $port -k ''" -t "$5" -w start </dev/null
+        echo running
+    else
+        echo stopped
+    fi
+fi
+"""
+        command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                   "-o", f"ConnectTimeout={self.connectTimeoutSeconds}", "-p", str(self.sshPort)]
+        if self.sshUser: command.extend(["-l", self.sshUser])
+        remote = ["sh", "-s", "--", self.installDirectory, self.postgresVersion, str(self.postgresPort),
+                  "start" if start else "status", str(self.startupTimeoutSeconds)]
+        command.extend([self.sshHost, shlex.join(remote)])
+        result = subprocess.run(command, input=script, text=True, capture_output=True, errors="replace",
+                                timeout=self.connectTimeoutSeconds + self.startupTimeoutSeconds + 10)
+        state = result.stdout.strip().splitlines()
+        if result.returncode or not state or state[-1] not in ("running", "stopped"):
+            detail = result.stderr.strip() or f"Unexpected response from pg_ctl (SSH exit {result.returncode})."
+            raise RuntimeError(f"PostgreSQL on {self.sshHost}: {detail}")
+        return state[-1] == "running"
 
     # +++++++++++++++++++++++++++++++ status +++++++++++++++++++++++++++++++++
     def status(self):

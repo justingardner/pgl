@@ -45,5 +45,12 @@ class pgl(pglBase, pglResolution, pglDraw, pglTransform, pglProfile, pglBatch, p
       pglSettingsManager.__init__(self, *args, **kwargs)
       pglDialogs.__init__(self, *args, **kwargs)
 
+    # ========================================================================
+    @staticmethod
+    def database():
+        """Open the database viewer and wait until it closes."""
+        from .pglDatabaseViewer import pglDatabaseViewer
+        pglDatabaseViewer.openViewer()
+
 # Preserve the existing public class identity for pickle and introspection.
 pgl.__module__ = "pgl"

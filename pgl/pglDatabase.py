@@ -7,6 +7,7 @@
 ################################################################
 
 import hashlib
+import io
 import json
 import posixpath
 import re
@@ -14,6 +15,7 @@ import tempfile
 import uuid
 from copy import deepcopy
 from pathlib import Path
+from threading import RLock
 
 import psycopg
 from psycopg import sql
@@ -251,11 +253,17 @@ class pglDatabase:
     # Settings
     # -------------------------------------------------------------------------
     @classmethod
-    def settings(cls):
+    def settings(cls, settingsName=None):
         """
         Edit database settings using the standard settings dialog.
+
+        settingsName: the profile the dialog shows first (e.g. the database
+        selected in the database viewer); by default the default profile.
+        Which profile is the default is unchanged.
         """
         settingsList = cls.getSettings(returnSettingsList=True)
+        # the dialog opens on the first profile in the list
+        settingsList.sort(key=lambda profile: profile.name != settingsName)
 
         original = pglDatabaseSettingsList(settingsList)
 
@@ -5052,6 +5060,268 @@ class pglDatabase:
 
         return {runPath: savedIn.get(digest) for runPath, digest in digests.items()}
 
+    # ++++++++++++++++++++++++ _readExperimentSummaries ++++++++++++++++++++++++
+    @staticmethod
+    def _readExperimentSummaries(postgres, *, sslRootCert=None):
+        """Count subjects, raw sessions and checkpoints for each experiment, in one query.
+
+        Used by the database viewer. Experiments and subjects come from the
+        labels mirrored on each raw checkpoint (meta.pgl_session_labels); raw
+        checkpoints without them count under "Unknown". A session saved in
+        several raw versions (updateRawSession) counts once. Checkpoints are
+        the complete derived checkpoints of an experiment's raw sessions.
+        Deleted and removed checkpoints are left out. Reads only the catalog,
+        no payloads.
+
+        Returns:
+            dict: {experimentName: {"subjects": n, "rawSessions": n, "checkpoints": n,
+            "bySubject": {subjectID: {"rawSessions": n, "checkpoints": n}}}}, or None if
+            the connection was cancelled. A session with runs of several subjects counts
+            for each; runs without a subjectID count under "Unknown".
+        """
+        from psycopg.rows import tuple_row
+
+        statement = sql.SQL("""
+            WITH roots AS (
+                SELECT checkpoint.session_id,
+                       EXISTS (
+                           SELECT 1 FROM {sessions} AS later
+                           WHERE (to_jsonb(later) ->> 'replaces_session_id')::bigint = checkpoint.session_id
+                             AND later.status = 'complete' AND later.deleted_at IS NULL
+                       ) AS replaced,
+                       checkpoint.meta -> 'pgl_session_labels' -> 'labels' AS labels
+                FROM {sessions} AS checkpoint
+                WHERE checkpoint.origin = 'raw' AND checkpoint.status = 'complete'
+                  AND checkpoint.deleted_at IS NULL AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
+            ),
+            labeled AS (
+                SELECT DISTINCT roots.session_id, roots.replaced,
+                       coalesce(label ->> 'experimentName', 'Unknown') AS experiment,
+                       label ->> 'subjectID' AS subject
+                FROM roots
+                LEFT JOIN LATERAL jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(roots.labels) = 'array' THEN roots.labels ELSE '[]'::jsonb END
+                ) AS label ON true
+            ),
+            derived AS (
+                SELECT root_session_id, count(*) AS checkpoints
+                FROM {sessions} AS checkpoint
+                WHERE origin = 'derived' AND status = 'complete'
+                  AND deleted_at IS NULL AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
+                GROUP BY root_session_id
+            ),
+            groups AS (
+                -- one row per experiment (all subjects), and one per experiment and subject
+                SELECT experiment, subject, GROUPING(subject) = 1 AS all_subjects,
+                       count(DISTINCT subject) AS subjects,
+                       count(DISTINCT session_id) FILTER (WHERE NOT replaced) AS raw_sessions,
+                       array_agg(DISTINCT session_id) AS roots
+                FROM labeled GROUP BY GROUPING SETS ((experiment), (experiment, subject))
+            )
+            SELECT experiment, subject, all_subjects, subjects, raw_sessions,
+                   coalesce((SELECT sum(checkpoints) FROM derived WHERE root_session_id = ANY(groups.roots)), 0)
+            FROM groups
+        """).format(sessions=sql.Identifier(postgres.databaseSchema, "session"))
+
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            with connection.cursor(row_factory=tuple_row) as cursor:
+                cursor.execute(statement)
+                rows = cursor.fetchall()
+        summaries = {}
+        for experiment, subject, allSubjects, subjects, rawSessions, checkpoints in rows:
+            summary = summaries.setdefault(experiment, {"subjects": 0, "rawSessions": 0, "checkpoints": 0, "bySubject": {}})
+            if allSubjects: summary.update(subjects=int(subjects), rawSessions=int(rawSessions), checkpoints=int(checkpoints))
+            else: summary["bySubject"][subject if subject is not None else "Unknown"] = {"rawSessions": int(rawSessions), "checkpoints": int(checkpoints)}
+        return summaries
+
+    # ++++++++++++++++++++++++++ _readExperimentSessions +++++++++++++++++++++++++
+    @staticmethod
+    def _readExperimentSessions(postgres, experimentName, *, sslRootCert=None):
+        """The raw sessions of an experiment and the checkpoints derived from them, in one query.
+
+        Used by the database viewer to draw sessions. Like printSessions(), a
+        raw session saved in several versions (updateRawSession) appears once,
+        by its latest version; an earlier version appears only if checkpoints
+        were derived from it. Deleted, removed and incomplete checkpoints are
+        left out. Experiments come from the labels mirrored on each raw
+        checkpoint; "Unknown" selects raw checkpoints without them. Reads only
+        the catalog, no payloads.
+
+        Returns:
+            list of dict, one per checkpoint, raw sessions first in order of
+            acquisition: sessionID, parentID (None for a raw session), rootID,
+            origin ("raw" or "derived"), acquiredAt (when the raw session was
+            acquired, in the acquiring machine's time zone, or None),
+            createdAt, checkpointName, modalities, runs (number of behavioral
+            runs) and subjects (the raw session's subjectIDs). None if the
+            connection was cancelled.
+        """
+        from psycopg.rows import tuple_row
+
+        sessions = sql.Identifier(postgres.databaseSchema, "session")
+        statement = sql.SQL("""
+            WITH visible AS (
+                SELECT checkpoint.*,
+                       CASE WHEN jsonb_typeof(checkpoint.meta -> 'pgl_session_labels' -> 'labels') = 'array'
+                            THEN checkpoint.meta -> 'pgl_session_labels' -> 'labels' ELSE '[]'::jsonb END AS labels
+                FROM {sessions} AS checkpoint
+                WHERE checkpoint.status = 'complete' AND checkpoint.deleted_at IS NULL
+                  AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
+            ),
+            roots AS (
+                SELECT session_id, labels FROM visible
+                WHERE origin = 'raw'
+                  AND (EXISTS (SELECT 1 FROM jsonb_array_elements(labels) AS label
+                               WHERE coalesce(label ->> 'experimentName', 'Unknown') = %(experiment)s)
+                       OR (%(experiment)s = 'Unknown' AND jsonb_array_length(labels) = 0))
+            )
+            SELECT checkpoint.session_id, checkpoint.parent_session_id, checkpoint.root_session_id,
+                   checkpoint.origin, root.acquired_at, root.meta -> 'pgl_acquisition' ->> 'acquisitionDateTime',
+                   checkpoint.created_at, checkpoint.checkpoint_name,
+                   checkpoint.modalities,
+                   CASE WHEN jsonb_array_length(checkpoint.labels) > 0 THEN checkpoint.labels ELSE roots.labels END,
+                   roots.labels,
+                   -- a later complete raw version replaces this one
+                   EXISTS (SELECT 1 FROM visible AS later
+                           WHERE (to_jsonb(later) ->> 'replaces_session_id')::bigint = checkpoint.session_id),
+                   EXISTS (SELECT 1 FROM visible AS child WHERE child.parent_session_id = checkpoint.session_id)
+            FROM visible AS checkpoint
+            JOIN roots ON roots.session_id = checkpoint.root_session_id
+            JOIN {sessions} AS root ON root.session_id = checkpoint.root_session_id
+            ORDER BY coalesce(root.acquired_at, (root.meta -> 'pgl_acquisition' ->> 'acquisitionDateTime')::timestamptz) NULLS LAST,
+                     checkpoint.root_session_id, checkpoint.session_id
+        """).format(sessions=sessions)
+
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            with connection.cursor(row_factory=tuple_row) as cursor:
+                cursor.execute(statement, {"experiment": experimentName})
+                rows = cursor.fetchall()
+
+        records = []
+        from datetime import datetime
+        for sessionID, parentID, rootID, origin, acquiredAt, acquisitionText, createdAt, checkpointName, modalities, labels, rootLabels, replaced, hasChildren in rows:
+            # an earlier raw version is shown only if something derives from it
+            if origin == "raw" and replaced and not hasChildren: continue
+            # behavioral sessions record when they were acquired, with the rig's UTC offset
+            if acquisitionText:
+                try: acquiredAt = datetime.fromisoformat(acquisitionText)
+                except ValueError: pass
+            records.append({
+                "sessionID": sessionID, "parentID": parentID, "rootID": rootID, "origin": origin,
+                "acquiredAt": acquiredAt, "createdAt": createdAt, "checkpointName": checkpointName,
+                "modalities": list(modalities or []),
+                "runs": sum(1 for label in labels if label.get("runIndex") is not None),
+                "subjects": sorted({label.get("subjectID") or "Unknown" for label in rootLabels} or {"Unknown"}),
+            })
+        return records
+
+    # ++++++++++++++++++++++++++++++ _runSummary ++++++++++++++++++++++++++++++
+    # Direct callers: _recordSavedRunSummaries; pglDatabaseViewer.
+    @staticmethod
+    def _runSummary(run):
+        """Summarize one behavioral run for session_run_summary (migration 0021).
+
+        Reads the run through its public API: data (start time and duration),
+        experimentSettings (task names) and getTask() (the main task: the one
+        with the most trials, preferring tasks set to run a fixed number).
+        getTask() loads all of the run's tasks. Raises if the run cannot be read.
+
+        Returns:
+            dict: mainTask, nTrials, taskNames, startDateTime (the recorded
+            ISO text, or None) and durationSeconds (or None).
+        """
+        import math
+
+        data = run.data
+        startDateTime = data.startDateTime if data is not None and data.startDateTime else None
+        seconds = run.experimentDuration()
+        taskNames = [str(name) for name in run.experimentSettings.tasks] if run.experimentSettings is not None else []
+        task = run.getTask() if taskNames else None
+        nTrials = task.data.nTrials if task is not None and task.data is not None else None
+        return {
+            "mainTask": str(task.settings.taskName) if task is not None else None,
+            "nTrials": int(nTrials) if nTrials is not None else None,
+            "taskNames": taskNames,
+            "startDateTime": str(startDateTime) if startDateTime else None,
+            "durationSeconds": float(seconds) if seconds and math.isfinite(seconds) and seconds > 0 else None,
+        }
+
+    # ++++++++++++++++++++++++++ _readRunSummaries ++++++++++++++++++++++++++++
+    # Direct callers: pglDatabaseViewer.
+    @staticmethod
+    def _readRunSummaries(postgres, sessionID, *, sslRootCert=None):
+        """The recorded run summaries of a checkpoint (session_run_summary), from one query.
+
+        Returns:
+            dict {runIndex: summary} with the keys _runSummary() returns, for
+            the runs that have been summarized ({} for none). None if the
+            connection was cancelled.
+        """
+        table = sql.Identifier(postgres.databaseSchema, "session_run_summary")
+        statement = sql.SQL("SELECT run_index, main_task, n_trials, task_names, start_date_time, duration_seconds FROM {} WHERE session_id = %s AND summary_version = 1").format(table)
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            rows = connection.execute(statement, (sessionID,)).fetchall()
+        return {
+            runIndex: {"mainTask": mainTask, "nTrials": nTrials, "taskNames": list(taskNames or []), "startDateTime": startDateTime, "durationSeconds": durationSeconds}
+            for runIndex, mainTask, nTrials, taskNames, startDateTime, durationSeconds in rows
+        }
+
+    # ++++++++++++++++++++++++++ _recordRunSummaries ++++++++++++++++++++++++++
+    # Direct callers: _recordSavedRunSummaries; pglDatabaseViewer.
+    @staticmethod
+    def _recordRunSummaries(postgres, sessionID, summaries, *, sslRootCert=None):
+        """Record run summaries {runIndex: summary} of a completed checkpoint.
+
+        Summaries already recorded are kept (rows are write-once), so callers
+        may record the same runs again. Returns False if the connection was
+        cancelled, else True.
+        """
+        rows = []
+        for runIndex, summary in sorted(summaries.items()):
+            if type(runIndex) is not int or runIndex < 0: raise ValueError(f"Invalid run index: {runIndex!r}")
+            rows.append((sessionID, runIndex, summary["mainTask"], summary["nTrials"], list(summary["taskNames"]), summary["startDateTime"], summary["durationSeconds"]))
+        if not rows: return True
+        table = sql.Identifier(postgres.databaseSchema, "session_run_summary")
+        statement = sql.SQL("INSERT INTO {} (session_id, run_index, main_task, n_trials, task_names, start_date_time, duration_seconds) VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (session_id, run_index) DO NOTHING").format(table)
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return False
+            with connection.transaction(), connection.cursor() as cursor:
+                cursor.executemany(statement, rows)
+        return True
+
+    # +++++++++++++++++++++++ _recordSavedRunSummaries ++++++++++++++++++++++++
+    # Direct callers in this module: _refreshSavedSessionReaders.
+    @classmethod
+    def _recordSavedRunSummaries(cls, session, postgres, *, sslRootCert=None):
+        """After a save, record a summary of each run for listings (best effort).
+
+        Summarizes runs whose contents are already loaded or come from local
+        files (e.g. a raw session's acquisition files), so a save never
+        downloads run files only for this. Other runs are summarized later,
+        e.g. by the database viewer the first time it shows the checkpoint.
+        A failure is a minor warning; the checkpoint itself is saved.
+        """
+        def isLocal(filesystem):
+            protocol = getattr(filesystem, "protocol", None)
+            return any(name in ("file", "local") for name in (protocol if isinstance(protocol, (tuple, list)) else (protocol,)))
+
+        summaries = {}
+        for runIndex, run in enumerate(session.runs or []):
+            loaded = not any(run.lazyIsPending(name) for name in ("data", "experimentSettings", "tasks"))
+            if not loaded and not isLocal(run.filesystem): continue
+            try:
+                summaries[runIndex] = cls._runSummary(run)
+            except Exception as error:
+                pglMessages.warning(f"Checkpoint {session.sessionID}: could not summarize run {runIndex} for listings ({pglMessages.formatError(error)}). They will read its run files instead.", level=1)
+        if not summaries: return
+        try:
+            cls._recordRunSummaries(postgres, session.sessionID, summaries, sslRootCert=sslRootCert)
+        except Exception as error:
+            pglMessages.warning(f"Checkpoint {session.sessionID}: could not record its run summaries ({pglMessages.formatError(error)}). Listings will read the run files instead.", level=1)
+
     # +++++++++++++++++++++++++++++ printStorage ++++++++++++++++++++++++++++
     # User-facing database API. Also reached through print(storage=True).
     @staticmethod
@@ -7053,8 +7323,10 @@ class pglDatabase:
         access = pglDatabaseAccess(postgres, storageOptionsByBackend)
 
         try:
-            manifest = cls.loadRawManifest(connection, postgres, sessionID, includeDeleted=includeDeleted, accessContext=access)
-            fileLocations = cls.getRawFileLocations(connection, postgres, sessionID, manifest, includeDeleted=includeDeleted)
+            # one lookup of the manifest's identity and locations serves both steps
+            manifestLocations = cls.getRawManifestLocations(connection, postgres, sessionID, includeDeleted=includeDeleted)
+            manifest = cls.loadRawManifest(connection, postgres, sessionID, includeDeleted=includeDeleted, accessContext=access, manifestLocations=manifestLocations)
+            fileLocations = cls.getRawFileLocations(connection, postgres, sessionID, manifest, includeDeleted=includeDeleted, manifestLocations=manifestLocations)
             filesystem = pglCheckpointFilesystem(manifest, fileLocations, accessContext=access, ownsAccess=True)
             runPaths = [record["path"] for record in manifest["runs"]]
             session = pglSession(filesystem=filesystem, runList=runPaths)
@@ -9348,6 +9620,10 @@ class pglDatabase:
         """Open the committed checkpoint's readers and retain them on the live session."""
         from contextlib import suppress
 
+        # before the session switches to the checkpoint's readers, while its
+        # runs still read their original (e.g. local acquisition) files
+        cls._recordSavedRunSummaries(session, postgres, sslRootCert=sslRootCert)
+
         sessionID = session.sessionID
         saved = None
         try:
@@ -9458,7 +9734,7 @@ class pglDatabase:
 
     # ++++++++++++++++++++++++++++ loadRawManifest +++++++++++++++++++++++++++
     @classmethod
-    def loadRawManifest(cls, connection, postgres, sessionID, storageOptionsByBackend=None, maxBytes=16 * 1024 * 1024, *, includeDeleted=False, accessContext=None):
+    def loadRawManifest(cls, connection, postgres, sessionID, storageOptionsByBackend=None, maxBytes=16 * 1024 * 1024, *, includeDeleted=False, accessContext=None, manifestLocations=None):
         """Read and verify a completed raw behavioral checkpoint manifest.
 
         Called by raw session loading and raw-checkpoint duplicate detection.
@@ -9474,6 +9750,10 @@ class pglDatabase:
 
         Does not modify records, reconstruct runs, or retain a SQL connection.
         includeDeleted permits inspection without changing lifecycle state.
+
+        manifestLocations, if supplied, is this session's
+        getRawManifestLocations() result read on the same connection; it saves
+        repeating that lookup (several round trips to a remote database).
         """
         if type(maxBytes) is not int or maxBytes <= 0:
             raise ValueError("maxBytes must be a positive integer.")
@@ -9484,7 +9764,7 @@ class pglDatabase:
         if accessContext is not None and storageOptionsByBackend:
             raise ValueError("Configure storage options on accessContext, not on both arguments.")
 
-        located = cls.getRawManifestLocations(connection, postgres, sessionID, includeDeleted=includeDeleted)
+        located = manifestLocations if manifestLocations is not None else cls.getRawManifestLocations(connection, postgres, sessionID, includeDeleted=includeDeleted)
 
         if located["size_bytes"] > maxBytes:
             raise ValueError("Manifest exceeds the configured size limit.")
@@ -9539,7 +9819,7 @@ class pglDatabase:
                 access.close()
 
     # ++++++++++++++++++++++++ getRawManifestLocations ++++++++++++++++++++++++
-    # Direct callers in this module: getRawFileLocations, loadRawManifest.
+    # Direct callers in this module: getRawFileLocations, loadRawManifest, loadRawSession.
     @staticmethod
     def getRawManifestLocations(connection, postgres, sessionID, *, includeDeleted=False):
         """
@@ -9609,15 +9889,17 @@ class pglDatabase:
     # ++++++++++++++++++++++++++ getRawFileLocations ++++++++++++++++++++++++++
     # Direct callers in this module: _saveRawSession, loadRawSession.
     @classmethod
-    def getRawFileLocations(cls, connection, postgres, sessionID, manifest, *, includeDeleted=False):
+    def getRawFileLocations(cls, connection, postgres, sessionID, manifest, *, includeDeleted=False, manifestLocations=None):
         """
         Return acquisition-file identities and candidate storage locations.
         Deleted sessions are hidden unless includeDeleted=True.
         The override permits inspection; it does not undelete the session.
+        manifestLocations, if supplied, is this session's
+        getRawManifestLocations() result read on the same connection.
         """
         cls.validateRawManifest(manifest)
 
-        manifestIdentity = cls.getRawManifestLocations(connection, postgres, sessionID, includeDeleted=includeDeleted)
+        manifestIdentity = manifestLocations if manifestLocations is not None else cls.getRawManifestLocations(connection, postgres, sessionID, includeDeleted=includeDeleted)
         manifestBytes = cls.encodeRawManifest(manifest)
 
         if hashlib.sha256(manifestBytes).hexdigest() != manifestIdentity["sha256"] or len(manifestBytes) != manifestIdentity["size_bytes"]:
@@ -17659,7 +17941,7 @@ class pglDatabase:
     # ++++++++++++++++++++++++++ _initDatabaseSchema ++++++++++++++++++++++++++
     # Direct callers in this module: initDatabase.
     @classmethod
-    def _initDatabaseSchema(cls, postgres=None, *, settings=None, settingsName=None):
+    def _initDatabaseSchema(cls, postgres=None, *, settings=None, settingsName=None, password=None):
         """Apply schema migrations using saved administrator credentials.
 
         Returns False on missing configuration, cancellation, or an
@@ -17682,8 +17964,17 @@ class pglDatabase:
         postgres._validateValues()
         migrations = cls._readMigrations()
 
+        # A configuration read over SSH is administered through its SSH tunnel
+        overSSH = getattr(postgres, "_configurationLoadedRemotely", False) and postgres.connectionTransport == "ssh"
+        savedPassword = False
+        if overSSH and password is None:
+            password = postgres._readSavedPassword(postgres.adminUser)
+            savedPassword = password is not None
+            if password is None: password = postgres._askPassword(f"PostgreSQL password for {postgres.adminUser} on {postgres.sshHost}: ")
+            if password is None: return False
+
         try:
-            with postgres._localConnect(database=postgres.databaseName) as connection:
+            with (postgres._adminConnectSSH(password, database=postgres.databaseName) if overSSH else postgres._localConnect(database=postgres.databaseName, password=password)) as connection:
                 if connection is None:
                     return False
 
@@ -17694,8 +17985,14 @@ class pglDatabase:
                     cls._grantApplicationAccess(connection, postgres)
 
         except psycopg.OperationalError as error:
+            if overSSH and (error.sqlstate == "28P01" or "password authentication failed" in str(error).lower()):
+                if savedPassword: postgres.clearSavedPassword(user=postgres.adminUser)
+                pglMessages.warning(f"PostgreSQL on {postgres.sshHost} rejected the password for {postgres.adminUser!r}. No migrations were applied.", level=0)
+                return False
             pglMessages.warning(f"Could not complete schema initialization for {postgres.databaseName!r}. If the connection was lost during commit, rerun initialization to check migration state.\n{error}", level=0)
             return False
+
+        if overSSH and not savedPassword: postgres._saveVerifiedPassword(postgres.adminUser, password)
 
         if applied:
             pglMessages.message(f"Applied migrations: {', '.join(applied)}")
@@ -18095,6 +18392,13 @@ class pglDatabase:
         Migration status verifies recorded versions, names, and checksums
         against shipped files; it does not audit every schema object or grant.
         """
+        if cls._checkStatus(postgres, settings=settings, settingsName=settingsName, interactive=True):
+            return True
+
+    # ========================================================================
+    @classmethod
+    def _checkStatus(cls, postgres=None, *, settings=None, settingsName=None, interactive=False):
+        """Return a one-line success summary. Interactive status also prints the report and may prompt."""
         from .pglPostgres import pglPostgres
 
         if postgres is not None and (settings is not None or settingsName is not None):
@@ -18137,7 +18441,8 @@ class pglDatabase:
                 except (TypeError, ValueError) as error:
                     configurationError = error
 
-        cls._printHeader("Database status", settings=resolvedSettings, settingsName=settingsName, postgres=postgres, explicitPostgres=explicitPostgres)
+        if interactive:
+            cls._printHeader("Database status", settings=resolvedSettings, settingsName=settingsName, postgres=postgres, explicitPostgres=explicitPostgres)
 
         if not explicitPostgres:
             if resolvedSettings is None:
@@ -18176,10 +18481,11 @@ class pglDatabase:
             )
             return
 
-        pglMessages.print("✅ PostgreSQL configuration is valid.")
         target = f"{postgres.connectionHost}:{postgres.connectionPort} as {postgres.databaseUser}"
         if postgres.connectionTransport == "ssh": target += f" via SSH to {postgres.sshHost}"
-        pglMessages.print(f"PostgreSQL target = {target}")
+        if interactive:
+            pglMessages.print("✅ PostgreSQL configuration is valid.")
+            pglMessages.print(f"PostgreSQL target = {target}")
 
         isLocalManagementTarget = (
             not getattr(postgres, "_configurationLoadedRemotely", False)
@@ -18209,11 +18515,15 @@ class pglDatabase:
                 "using that machine's locally managed configuration—not this remote client configuration.\n"
                 f"Then rerun {retryCall}."
             )
-            migrationHelp = (
-                "On the installation machine, load its matching locally managed configuration as postgres, "
-                "then run pglDatabase.applyMigrations(postgres=postgres).\n"
-                f"Then rerun {retryCall} from this client."
-            )
+            if getattr(postgres, "_configurationLoadedRemotely", False) and postgres.connectionTransport == "ssh":
+                # applyMigrations() administers an SSH database through its tunnel
+                migrationHelp = f"Run {migrationCall} (the administrator connects through the SSH tunnel; use Update schema in pgl.database()), then rerun {retryCall}."
+            else:
+                migrationHelp = (
+                    "On the installation machine, load its matching locally managed configuration as postgres, "
+                    "then run pglDatabase.applyMigrations(postgres=postgres).\n"
+                    f"Then rerun {retryCall} from this client."
+                )
             initializationHelp = (
                 "On the installation machine, verify the intended installation and load its matching local "
                 "configuration as postgres, then run pglDatabase.initDatabase(postgres=postgres).\n"
@@ -18231,9 +18541,15 @@ class pglDatabase:
                 store = postgres._passwordStore()
                 password = store.get_password(service, databaseUser)
             except Exception as error:
+                if not interactive:
+                    pglMessages.warning(f"Could not read the saved PostgreSQL password ({type(error).__name__}). Check keychain access.")
+                    return
                 pglMessages.warning(f"Could not read the saved PostgreSQL password ({type(error).__name__}). Please enter it instead.", level=1)
 
             if not password:
+                if not interactive:
+                    pglMessages.warning("Password required. Store the database password in Settings.")
+                    return
                 password = postgres._askPassword(f"PostgreSQL password for {databaseUser}: ")
 
             if not password:
@@ -18249,8 +18565,9 @@ class pglDatabase:
                     pglMessages.message(f"Database status check cancelled. To try again, run {retryCall}.")
                     return
 
-                pglMessages.print("✅ PostgreSQL is reachable and accepting connections.")
-                pglMessages.print("✅ Application database and configured schema are accessible.")
+                if interactive:
+                    pglMessages.print("✅ PostgreSQL is reachable and accepting connections.")
+                    pglMessages.print("✅ Application database and configured schema are accessible.")
 
                 try:
                     migrations = cls._readMigrations()
@@ -18262,7 +18579,7 @@ class pglDatabase:
                     )
                     return
 
-                pglMessages.print(f"Client migration files = {len(migrations)} (latest: {migrations[-1]['name']})")
+                if interactive: pglMessages.print(f"Client migration files = {len(migrations)} (latest: {migrations[-1]['name']})")
                 migrationTable = sql.Identifier(postgres.databaseSchema, "schema_migrations")
 
                 # Read only: never prepare a missing schema/history table.
@@ -18298,11 +18615,11 @@ class pglDatabase:
                 report = cls._compareMigrationHistory(migrations, history)
                 applied = report["applied"]
                 latestApplied = applied[-1]["name"] if applied else "none"
-                pglMessages.print(f"Database migrations applied = {len(applied)} (latest: {latestApplied})")
+                if interactive: pglMessages.print(f"Database migrations applied = {len(applied)} (latest: {latestApplied})")
 
                 if report["compatible"]:
-                    pglMessages.print(f"✅ Schema is up to date: {len(applied)} migration(s) verified.")
-                    return True
+                    if interactive: pglMessages.print(f"✅ Schema is up to date: {len(applied)} migration(s) verified.")
+                    return f"Connected · {postgres.databaseName}/{postgres.databaseSchema} · {target} · Schema current ({len(applied)} migrations)"
                 elif report["pending"]:
                     pendingText = "\n".join(f"    {migration['name']}" for migration in report["pending"])
                     pglMessages.warning(
@@ -18345,8 +18662,16 @@ class pglDatabase:
 
     # ++++++++++++++++++++++++++++ applyMigrations ++++++++++++++++++++++++++++
     @classmethod
-    def applyMigrations(cls, postgres=None, *, settings=None, settingsName=None):
+    def applyMigrations(cls, postgres=None, *, settings=None, settingsName=None, password=None):
         """Apply schema migrations using saved administrator credentials.
+
+        For a database reached over SSH (a databasePath like ssh://host/path),
+        the administrator connects through the SSH tunnel to the server's
+        loopback address, after checking it is the configured server. The
+        migrations are this PGL checkout's.
+
+        password: the administrator's password; by default the saved one, or
+        a prompt. A password that works is saved in the OS credential store.
 
         Uses default PGL settings unless settings or settingsName is supplied.
         An explicit postgres object may be supplied instead.
@@ -18362,7 +18687,7 @@ class pglDatabase:
         Uses the existing local administrator connection path; this does not
         add support for remote migration administration.
         """
-        return cls._initDatabaseSchema(postgres=postgres, settings=settings, settingsName=settingsName)
+        return cls._initDatabaseSchema(postgres=postgres, settings=settings, settingsName=settingsName, password=password)
 
     # ++++++++++++++++++++++++++++ _applyMigrations +++++++++++++++++++++++++++
     # Direct callers in this module: _initDatabaseSchema.
@@ -18445,9 +18770,9 @@ class pglDatabase:
         pipelineTable = sql.Identifier(postgres.databaseSchema, "pipelines")
         connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE (description, recipe_json, recipe_hash, updated_by, updated_at) ON TABLE {} TO {}").format(pipelineTable, application))
 
-        # Published matrix records and export mappings are append-only.
+        # Published matrix records, export mappings, and run summaries are append-only.
         # Triggers additionally reject row mutation by broader-permission callers.
-        for name in ("matrix_revisions", "session_export_mappings"):
+        for name in ("matrix_revisions", "session_export_mappings", "session_run_summary"):
             table = sql.Identifier(postgres.databaseSchema, name)
             connection.execute(sql.SQL("REVOKE ALL PRIVILEGES ON TABLE {} FROM {}").format(table, application))
             connection.execute(sql.SQL("GRANT SELECT, INSERT ON TABLE {} TO {}").format(table, application))
@@ -28251,6 +28576,10 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         self._accessContext = accessContext
         self._ownsAccess = ownsAccess
         self._pglClosed = False
+        # verified bytes read ahead with a run's other files (see _prefetchRun)
+        self._prefetched = {}
+        self._prefetchedRuns = set()
+        self._prefetchLock = RLock()
 
         for name, record in self._payloads.items():
             expected = expectedFiles[name]
@@ -28396,6 +28725,51 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         options = self._storageOptionsByBackend.get(backendID, {})
         return url_to_fs(registeredRoot, **options)
 
+    # +++++++++++++++++++++++++++++ _prefetchRun ++++++++++++++++++++++++++++
+    # A run's JSON files are each small and read one after another (data,
+    # settings, then every task and parameter), which over SFTP costs several
+    # round trips per file. Reading them together costs one. Other files of a
+    # run (e.g. eye-tracker recordings) are larger and often never opened, so
+    # they are read only on request.
+    prefetchFileBytes = 4 * 1024 * 1024
+    prefetchRunBytes = 32 * 1024 * 1024
+
+    def _prefetchRun(self, name):
+        """Read ahead, once, the JSON files of the run that name belongs to (runs/NNNNNN/...).
+
+        Uses storage that can read many files in one request
+        (pglSSHFilesystem.readMany); other storage, larger files, and any
+        failure are left to ordinary opens. Every file read ahead is verified
+        against its manifest identity before it is kept.
+        """
+        parts = name.split("/")
+        if self._accessContext is None or len(parts) < 3 or parts[0] != "runs": return
+        prefix = "/".join(parts[:2]) + "/"
+        with self._prefetchLock:
+            if prefix in self._prefetchedRuns: return
+            self._prefetchedRuns.add(prefix)
+
+            # the run's files, grouped by where their first copy is stored
+            groups, total = {}, 0
+            for candidate, record in sorted(self._payloads.items(), key=lambda item: item[1]["size_bytes"]):
+                if not candidate.startswith(prefix) or not candidate.endswith(".json") or candidate in self._prefetched: continue
+                if record["size_bytes"] > self.prefetchFileBytes or total + record["size_bytes"] > self.prefetchRunBytes: continue
+                location = record["locations"][0]
+                groups.setdefault((location["backend_id"], location["url_prefix"]), []).append((candidate, record, location))
+                total += record["size_bytes"]
+
+            for group in groups.values():
+                if len(group) < 2: continue
+                try:
+                    filesystem, root = self._resolveLocation(group[0][2])
+                    if not hasattr(filesystem, "readMany"): continue
+                    contents = filesystem.readMany([posixpath.join(root, location["object_key"]) for _, _, location in group], [record["size_bytes"] for _, record, _ in group])
+                except Exception:
+                    continue
+                for (candidate, record, _), content in zip(group, contents or []):
+                    if len(content) == record["size_bytes"] and hashlib.sha256(content).hexdigest() == record["sha256"]:
+                        self._prefetched[candidate] = content
+
     # +++++++++++++++++++++++++++++++ _open +++++++++++++++++++++++++++++++++
     def _open(self, path, mode="rb", **kwargs):
         """Return fully verified bytes, trying eligible replicas in order.
@@ -28425,6 +28799,11 @@ class pglCheckpointFilesystem(AbstractFileSystem):
 
         record = self._payloads[entry["name"]]
         failures = []
+
+        # verified when it was read ahead with its run
+        self._prefetchRun(entry["name"])
+        content = self._prefetched.get(entry["name"])
+        if content is not None: return io.BytesIO(content)
 
         for location in record["locations"]:
             backendID = location["backend_id"]
@@ -28598,6 +28977,7 @@ class pglCheckpointFilesystem(AbstractFileSystem):
             return
 
         self._pglClosed = True
+        self._prefetched = {}
 
         if self._ownsAccess and self._accessContext is not None:
             self._accessContext.close()

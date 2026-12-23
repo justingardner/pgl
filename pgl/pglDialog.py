@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal, QObject, QEvent
 import html
-from PySide6.QtGui import QColor, QStandardItemModel
+from PySide6.QtGui import QColor, QFontMetrics, QStandardItemModel
 from PySide6.QtCore import QPoint, QPropertyAnimation, QEasingCurve
 
 from traitlets import (
@@ -2947,7 +2947,8 @@ class _pglTraitsDialog(QDialog):
     #########################################
     # Style
     #########################################
-    def _darkStyle(self):
+    @staticmethod
+    def _darkStyle():
         return """
         QDialog {
             background-color: #1e1f22;
@@ -3868,7 +3869,16 @@ class CenteredComboBox(QComboBox):
         opt.currentText = ""  # suppress default left-aligned text
         painter.drawControl(QStyle.CE_ComboBoxLabel, opt)
         painter.drawText(self.rect(), Qt.AlignCenter, self.displayFormat.format(self.currentText()))
-        
+
+    def showPopup(self):
+        # Qt (on macOS in particular) can size the list narrower than its items, cutting
+        # them off (e.g. "lagavul"), especially with a large or bold style-sheet font:
+        # widen it to fit the longest choice, plus room for the checkmark and margins
+        metrics = QFontMetrics(self.view().font())
+        widest = max((metrics.horizontalAdvance(self.itemText(index)) for index in range(self.count())), default=0)
+        self.view().setMinimumWidth(max(self.width(), widest + 3 * metrics.height()))
+        super().showPopup()
+
 class ScrollableFigureCanvas(FigureCanvasQTAgg):
     def wheelEvent(self, event):
         # Allow Ctrl+wheel for matplotlib zoom if desired

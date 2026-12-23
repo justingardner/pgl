@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import RLock
@@ -112,7 +113,9 @@ class _pglSFTPFile(io.BufferedIOBase):
                 start = self._handle.tell()
                 end = self._sizeBytes if size is None or size < 0 else min(start + size, self._sizeBytes)
                 if end <= start: return b""
-                if end - start >= self.prefetchThreshold:
+                # Any bulk range longer than one SFTP request is pipelined,
+                # including the short tail of a file read in large chunks.
+                if end - start > self._handle.MAX_REQUEST_SIZE:
                     self._handle.prefetch(file_size=end)
 
             return self._handle.read(size)
@@ -645,6 +648,7 @@ class pglSSHFilesystem(SFTPFileSystem):
         self._pglDaskToken = uuid4().hex
         self._pglClosed = False
         self._remoteHashCommand = None
+        self._readManyCompression = None
         self._pglConnection = None
         self.client = None
         self.ftp = None
@@ -901,6 +905,70 @@ class pglSSHFilesystem(SFTPFileSystem):
 
         digests = [digest for batchDigests in results for digest in batchDigests]
         return [{"sha256": digest, "size_bytes": sizes[path]} for path, digest in zip(paths, digests)]
+
+    # +++++++++++++++++++++++++++++ readMany ++++++++++++++++++++++++++++++++
+    def readMany(self, paths, sizes):
+        """Read several whole files with one remote command; returns their bytes or None.
+
+        Opening, reading, and closing one file over SFTP takes several network
+        round trips each (about a second per small file on a distant server).
+        This streams all of them through one `cat` on a separate SSH channel
+        instead: one round trip plus the transfer, compressed with gzip when
+        the server has it (JSON shrinks several-fold, which matters on a slow
+        link). sizes are the expected byte counts (e.g. from a manifest) that
+        split the stream. Callers must still verify each file's contents.
+
+        Returns None, for the caller to read the files one at a time, when a
+        path cannot be passed safely to the remote shell, a file is missing,
+        or the output does not have the expected length. Does not hold the
+        SFTP lock.
+        """
+        if self._pglClosed:
+            raise ValueError("SSH filesystem is closed.")
+
+        paths = [self._strip_protocol(path) for path in paths]
+        if not paths: return []
+        if len(sizes) != len(paths) or any(type(size) is not int or size < 0 for size in sizes): raise ValueError("readMany needs one nonnegative byte count per path.")
+
+        # Plain absolute paths only, as for serverSHA256Many.
+        for path in paths:
+            if not isinstance(path, str) or not path.startswith("/") or any(character in path for character in ("\x00", "\n", "\r", "!", "\\")):
+                return None
+
+        total = sum(sizes)
+        quoted = " ".join(shlex.quote(path) for path in paths)
+        # Shell startup files may print first; the marker starts the file bytes.
+        marker = b"PGL-READ-MANY-" + uuid4().hex.encode() + b"\n"
+        compressions = [self._readManyCompression] if self._readManyCompression is not None else [True, False]
+
+        for compressed in compressions:
+            command = f"printf '%s\\n' {marker.decode().strip()} && cat -- {quoted}" + (" | gzip -1 -c" if compressed else "")
+            _, stdout, _ = self.client.exec_command(command, timeout=self._ioTimeoutSeconds + total / (1024 * 1024))
+            output = stdout.read()
+            status = stdout.channel.recv_exit_status()
+            start = output.find(marker)
+            content = None
+            if status == 0 and start >= 0:
+                content = output[start + len(marker):]
+                if compressed:
+                    # never expand beyond the expected bytes (+1 to detect excess)
+                    try:
+                        decompressor = zlib.decompressobj(wbits=31)
+                        content = decompressor.decompress(content, total + 1)
+                        if not decompressor.eof: content = None
+                    except zlib.error:
+                        content = None
+            # a missing file leaves the stream short (cat's status is lost in the pipe)
+            if content is not None and len(content) == total:
+                self._readManyCompression = compressed
+                files, offset = [], 0
+                for size in sizes:
+                    files.append(content[offset:offset + size])
+                    offset += size
+                return files
+            if self._readManyCompression is not None: return None
+
+        return None
 
     # +++++++++++++++++++++++++++++ _remoteSizes ++++++++++++++++++++++++++++
     def _remoteSizes(self, paths):

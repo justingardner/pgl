@@ -285,7 +285,8 @@ class pglSettingsManager:
 
             # database settings and upload
             if action == "databaseSettings":
-                pglDatabase.settings()
+                # open the settings on the database chosen in the launcher
+                pglDatabase.settings(settingsName=selectedDatabase)
                 uploadChecks.clear()
                 continue
             if action == "uploadToDatabase":
