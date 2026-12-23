@@ -3172,11 +3172,13 @@ class pglSession(pglActionable, pglHelp):
     ################################################################
     # Display the saved MRI scan/run correspondence
     ################################################################
-    def displayScanRunMapping(self, **plotOptions):
+    def displayScanRunMapping(self, fig=None, **plotOptions):
         """Scan/run matching #3: Plot saved scan/run matches using current collection indices.
 
         Defaults to recorded UTC alignment and continuous matched-scan zoom.
-        Additional options are passed to pglScanTimelinePlot.
+        Additional options are passed to pglScanTimelinePlot. fig draws into
+        an existing matplotlib Figure (e.g. one embedded in a window) instead
+        of showing a new pyplot window.
 
         Examples:
             session.displayScanRunMapping()
@@ -3211,9 +3213,10 @@ class pglSession(pglActionable, pglHelp):
             pglRuns=self.runs,
             pglScans=self.mri.scans,
             proposedMatch=matches,
+            fig=fig,
             **options,
         )
-        plot.show()
+        if fig is None: plot.show()
         return plot
 
     ################################################################

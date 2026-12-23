@@ -39,6 +39,9 @@ class pglScanTimelinePlot:
     showBehaviorVolumes controls timeline markers only. Alignment and scatter
     comparisons still use behavioral triggers.
 
+    fig draws into an existing matplotlib Figure (e.g. one embedded in a
+    window) instead of a new pyplot figure; show() is then not needed.
+
     Input timestamps are not modified.
     """
 
@@ -48,7 +51,7 @@ class pglScanTimelinePlot:
     def __init__(self, pglRuns, pglScans, proposedMatch='first',
                  alignmentMode='first', volumeMarkerStyle='tick',
                  readHeaders=True, figsize=(16, 12), zoom=False,
-                 showTrialSegments=True, showBehaviorVolumes=True):
+                 showTrialSegments=True, showBehaviorVolumes=True, fig=None):
         import math
         import warnings
         import numpy as np
@@ -323,7 +326,7 @@ class pglScanTimelinePlot:
             self.viewEnd = max(lastTimes) + padding
             self.zoomWindows = [{'start': self.viewStart, 'end': self.viewEnd}]
 
-        self._drawFigure(figsize)
+        self._drawFigure(figsize, fig)
 
     ################################################################
     # Extract main-task segment starts through the behavioral table
@@ -390,12 +393,14 @@ class pglScanTimelinePlot:
     ################################################################
     # Draw the three timelines and paired-volume scatter
     ################################################################
-    def _drawFigure(self, figsize):
+    def _drawFigure(self, figsize, fig=None):
         import numpy as np
         import matplotlib.pyplot as plt
         from datetime import datetime, timezone
 
-        self.fig, axes = plt.subplots(4, 1, figsize=figsize)
+        # a supplied figure (e.g. embedded in a window) keeps its size and stays out of pyplot
+        if fig is None: self.fig, axes = plt.subplots(4, 1, figsize=figsize)
+        else: self.fig, axes = fig, fig.subplots(4, 1)
         axes[1].sharex(axes[0])
         axes[2].sharex(axes[0])
 

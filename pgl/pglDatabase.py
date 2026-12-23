@@ -5624,6 +5624,26 @@ class pglDatabase:
         runOf = {scanIndex: runIndex for scanIndex, runIndex in matches}
         return {scanIndex: cls._scanSummary(scan, runOf.get(scanIndex)) for scanIndex, scan in enumerate(scans)}
 
+    # ++++++++++++++++++++++++++ _readScanMatchState +++++++++++++++++++++++++++
+    # Direct callers: pglDatabaseViewer.
+    @staticmethod
+    def _readScanMatchState(postgres, sessionID, *, sslRootCert=None):
+        """Whether a checkpoint's recorded scan summaries match any scan to a run, from one small query.
+
+        Returns True (some scan is matched), False (scans are summarized and
+        none is matched), or None when unknown: no summaries recorded yet, a
+        database without migration 0022, or a cancelled connection.
+        """
+        table = sql.Identifier(postgres.databaseSchema, "session_scan_summary")
+        statement = sql.SQL("SELECT count(*), count(run_index) FROM {} WHERE session_id = %s AND summary_version = 1").format(table)
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            try:
+                nScans, nMatched = connection.execute(statement, (sessionID,)).fetchone()
+            except psycopg.errors.UndefinedTable:
+                return None
+        return None if nScans == 0 else nMatched > 0
+
     # ++++++++++++++++++++++++++ _readScanSummaries +++++++++++++++++++++++++++
     # Direct callers: _printScanOverview; pglDatabaseViewer.
     @staticmethod

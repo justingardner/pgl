@@ -84,7 +84,9 @@ class _pglPaneSplitter(QSplitter):
 
         self.addWidget(pane if top else workspace)
         self.addWidget(workspace if top else pane)
-        self.setCollapsible(1 - self.paneIndex, False)
+        # the right pane can be pulled all the way to the left, hiding the sessions; the top pane cannot hide what is below it
+        self.workspaceCollapsible = not top
+        self.setCollapsible(1 - self.paneIndex, self.workspaceCollapsible)
         self.setStretchFactor(1 - self.paneIndex, 1)
         self.setHandleWidth(14)
         handle = self.handle(1)
@@ -109,8 +111,9 @@ class _pglPaneSplitter(QSplitter):
 
     # =====================================================================
     def rememberPaneSize(self):
-        size = self.sizes()[self.paneIndex]
-        if size > 0:
+        # not the size of a pane filling the window (the sessions hidden): reopening would hide them again
+        size, workspaceSize = self.sizes()[self.paneIndex], self.sizes()[1 - self.paneIndex]
+        if size > 0 and workspaceSize > 0:
             self.savedSize = size
 
     # =====================================================================
@@ -138,7 +141,10 @@ class _pglPaneSplitter(QSplitter):
     def togglePane(self):
         sizes = self.sizes()
         total = sum(sizes)
-        if sizes[self.paneIndex]:
+        if sizes[1 - self.paneIndex] == 0:
+            # the pane fills the window: bring the sessions back beside it
+            size = min(self.savedSize, max(total - 160, 0))
+        elif sizes[self.paneIndex]:
             self.rememberPaneSize()
             size = 0
         else:
@@ -167,10 +173,15 @@ class _pglPaneSplitter(QSplitter):
     def updateTab(self):
         expanded = self.sizes()[self.paneIndex] > 0
         self.tab.setArrowType(self.closeArrow if expanded else self.openArrow)
-        action = "Collapse" if expanded else "Open"
-        label = f"{action} {self.paneName} pane"
+        if self.sizes()[1 - self.paneIndex] == 0:
+            # the pane fills the window; the arrow (pointing away from it) brings the sessions back
+            label, tip = "Show the sessions", "Drag to resize. Click the arrow to show the sessions again."
+        else:
+            action = "Collapse" if expanded else "Open"
+            drag = " Drag all the way left to hide the sessions." if self.workspaceCollapsible else ""
+            label, tip = f"{action} {self.paneName} pane", f"Drag to resize.{drag} Click the arrow to {action.lower()} the {self.paneName} pane."
         self.tab.setAccessibleName(label)
-        self.handle(1).setToolTip(f"Drag to resize. Click the arrow to {action.lower()} the {self.paneName} pane.")
+        self.handle(1).setToolTip(tip)
 
 
 ###########################################################################
@@ -907,8 +918,10 @@ class pglDatabaseViewer(QDialog):
     runUpdated = Signal(int, object, object)
     runShown = Signal(int, object, object)
     scansReady = Signal(int, object, object)
+    scanMatchesKnown = Signal(int, object, object)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default
-    SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"))
+    SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"),
+                     ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
     RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"))
     SCAN_VIEWS = (("Summary", "summary"), ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # how long a session's summary must stay shown before the session loads in the background
@@ -1087,6 +1100,10 @@ class pglDatabaseViewer(QDialog):
         # each MRI session's scans and their matches to runs, by sessionID (see scanColumn, scanState)
         self.scanCache = {}
         self.loadingScans = set()
+        # whether each MRI session matches any scan to a run: True, False, or None if not known (see sessionViewProblem),
+        # and the sessions whose state is being read
+        self.scanMatchState = {}
+        self.readingScanMatches = set()
         self.selectedRunIndices = []
         # sessions being loaded, each run's plot and printout once made, and the run the pane shows
         self.loadingSessions = set()
@@ -1116,6 +1133,7 @@ class pglDatabaseViewer(QDialog):
         self.runUpdated.connect(self.receiveRunUpdate, Qt.QueuedConnection)
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
         self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
+        self.scanMatchesKnown.connect(self.receiveScanMatchState, Qt.QueuedConnection)
         self.sessionsReady.connect(self.receiveSessions, Qt.QueuedConnection)
         self.databaseSelector.currentIndexChanged.connect(self.refreshStatus)
         settingsButton = QPushButton("Settings")
@@ -1303,6 +1321,10 @@ class pglDatabaseViewer(QDialog):
         self.loadingSessions = set()
         self.scanCache = {}
         self.loadingScans = set()
+        # whether each MRI session matches any scan to a run: True, False, or None if not known (see sessionViewProblem),
+        # and the sessions whose state is being read
+        self.scanMatchState = {}
+        self.readingScanMatches = set()
         self.runViews = {}
         self.shownRun = None
         self.sessionGeneration += 1
@@ -1655,13 +1677,16 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     @staticmethod
-    def scanState(summaries, note=""):
-        """The scans column's state (see _pglSessionGraph.setRuns) from scan summaries {scanIndex: pglDatabase._scanSummary()}."""
+    def scanState(summaries, note="", resolved=True):
+        """The scans column's state (see _pglSessionGraph.setRuns) from scan summaries {scanIndex: pglDatabase._scanSummary()}.
+
+        resolved is False when the scan/run matches could not be resolved (the scans then show unmatched).
+        """
         scans = [{"scanIndex": scanIndex, "name": summary["name"], "fileName": summary["fileName"], "series": summary["seriesNumber"],
                   "acquiredAt": summary["acquiredAt"], "nVolumes": summary["nVolumes"], "trSeconds": summary["trSeconds"],
                   "dims": list(summary["dims"]), "runIndex": summary["runIndex"]} for scanIndex, summary in sorted(summaries.items())]
         matches = [(scan["scanIndex"], scan["runIndex"]) for scan in scans if scan["runIndex"] is not None]
-        return {"state": "done", "scans": scans, "matches": matches, "summaries": summaries, "note": note or ("" if scans else "This session has no MRI scans")}
+        return {"state": "done", "scans": scans, "matches": matches, "summaries": summaries, "resolved": resolved, "note": note or ("" if scans else "This session has no MRI scans")}
 
     # =====================================================================
     def readScanSummariesJob(self, generation, sessionID, settingsName, postgres):
@@ -1716,7 +1741,7 @@ class pglDatabaseViewer(QDialog):
         try:
             session = self.workerSession(generation, sessionID, settingsName)
             summaries, resolved = self.scanRecords(session)
-            self.scansReady.emit(generation, sessionID, self.scanState(summaries))
+            self.scansReady.emit(generation, sessionID, self.scanState(summaries, resolved=resolved))
             if summaries and resolved and postgres is not None: self.summaryWriter.submit(0, partial(self.recordScanSummariesJob, postgres, sessionID, summaries))
         except _pglSessionLoadFailed as failure:
             self.scansReady.emit(generation, sessionID, {"state": "done", "scans": [], "matches": [], "summaries": {}, "note": str(failure)})
@@ -1737,6 +1762,7 @@ class pglDatabaseViewer(QDialog):
         if generation != self.sessionGeneration: return
         self.loadingScans.discard(sessionID)
         self.scanCache[sessionID] = state
+        if state.get("resolved") and state["scans"]: self.receiveScanMatchState(generation, sessionID, bool(state["matches"]))
         if self.runSession == sessionID and sessionID in self.runCache: self.sessionGraph.setRuns(self.runCache[sessionID], state)
 
     # =====================================================================
@@ -1869,6 +1895,16 @@ class pglDatabaseViewer(QDialog):
         self.rightSplitter.showPane(minimumSize=620)
         mode = self.viewSelector(runIndex).currentData()
         key = self.shownRun = (sessionID, runIndex, mode)
+        if runIndex is None:
+            self.updateSessionViews(sessionID)
+            problem = self.sessionViewProblem(sessionID, mode)
+            if problem:
+                self.showPaneMessage(problem, self.viewTitle(sessionID, None), selector=self.sessionViewSelector)
+                return
+            # the scan/run match views wait for the quick check of whether there are any, rather than loading the session for nothing
+            if mode in ("matches", "mapping") and sessionID in self.readingScanMatches:
+                self.showPaneMessage("Checking for scan/run matches…", self.viewTitle(sessionID, None), selector=self.sessionViewSelector)
+                return
         view = self.runViews.get(key)
         if view is not None:
             self.displayView(key, view)
@@ -1888,6 +1924,57 @@ class pglDatabaseViewer(QDialog):
             QTimer.singleShot(self.PRELOAD_DELAY_MS, partial(self.preloadIfShown, self.sessionGeneration, sessionID, settingsName))
         else:
             self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeViewJob, self.sessionGeneration, key, settingsName, self.connectedPostgres))
+
+    # =====================================================================
+    def sessionViewProblem(self, sessionID, mode):
+        """Why a session view does not apply to this session (its dropdown item is grayed out), or "".
+
+        session.mri.print() needs MRI scans; session.printScanRunMatches()
+        and displayScanRunMapping() need scans matched to runs, which shows
+        as soon as that is known.
+        """
+        if mode not in ("mri", "matches", "mapping"): return ""
+        if not self.hasScans(sessionID): return f"Session {sessionID} has no MRI scans."
+        if mode in ("matches", "mapping") and self.scanMatchState.get(sessionID) is False: return f"Session {sessionID} has no scans matched to runs."
+        return ""
+
+    # =====================================================================
+    def updateSessionViews(self, sessionID):
+        """Gray out the session views that do not apply to this session, and find out (once) whether its scans match runs."""
+        model = self.sessionViewSelector.model()
+        for index in range(self.sessionViewSelector.count()):
+            model.item(index).setEnabled(not self.sessionViewProblem(sessionID, self.sessionViewSelector.itemData(index)))
+        if self.hasScans(sessionID) and sessionID not in self.scanMatchState and sessionID not in self.readingScanMatches and self.connectedPostgres is not None:
+            self.readingScanMatches.add(sessionID)
+            Thread(target=self.readScanMatchStateJob, args=(self.sessionGeneration, sessionID, self.connectedPostgres), name="pglDatabaseScanMatches", daemon=True).start()
+
+    # =====================================================================
+    def readScanMatchStateJob(self, generation, sessionID, postgres):
+        """Thread: whether the session's recorded scan summaries match any scan to a run (None if not recorded yet)."""
+        try:
+            state = pglDatabase._readScanMatchState(postgres, sessionID)
+        except Exception as error:
+            pglMessages.warning(f"Could not read the scan/run matches of session {sessionID}: {pglMessages.formatError(error)}", level=1)
+            state = None
+        try:
+            self.scanMatchesKnown.emit(generation, sessionID, state)
+        except RuntimeError:
+            pass  # The viewer closed while the database was responding.
+
+    # =====================================================================
+    @Slot(int, object, object)
+    def receiveScanMatchState(self, generation, sessionID, state):
+        """Whether a session's scans match runs is known (state None: still unknown): update its dropdown if it is shown."""
+        if generation != self.sessionGeneration: return
+        waiting = sessionID in self.readingScanMatches
+        self.readingScanMatches.discard(sessionID)
+        # a read that found no summaries does not undo what the loaded session showed
+        if state is not None or self.scanMatchState.get(sessionID) is None: self.scanMatchState[sessionID] = state
+        if self.shownRun is None or self.shownRun[:2] != (sessionID, None): return
+        self.updateSessionViews(sessionID)
+        # a scan/run match view waiting for this, or one that no longer applies (there are no matches): show it now
+        mode = self.shownRun[2]
+        if (waiting and mode in ("matches", "mapping")) or self.sessionViewProblem(sessionID, mode): self.showView(sessionID, None)
 
     # =====================================================================
     def preloadIfShown(self, generation, sessionID, settingsName):
@@ -1949,6 +2036,28 @@ class pglDatabaseViewer(QDialog):
                     else: session.mri.print(scanNum=runIndex[1], verbose=True, readHeaders=False)
             except Exception as error:
                 output.write(f"\n\x1b[31mCould not print scan {runIndex[1]}: {pglMessages.formatError(error)}\x1b[0m\n")
+            self.runShown.emit(generation, key, {"figures": [], "problem": "", "printed": output.getvalue()})
+            return
+        if kind == "session" and mode == "mapping":
+            # the scan/run timelines, drawn into the pane rather than a window of their own (from the scans' stored metadata)
+            from matplotlib.figure import Figure
+            figure, problem = Figure(figsize=(9, 10)), ""
+            try:
+                with _pglThreadOutput.capture(output), self.displayLock:
+                    session.displayScanRunMapping(fig=figure, readHeaders=False)
+            except Exception as error:
+                figure, problem = None, f"Could not display the scan/run matches of session {sessionID}: {pglMessages.formatError(error)}"
+            self.runShown.emit(generation, key, {"figures": [(figure, 4)] if figure is not None else [], "problem": problem, "printed": output.getvalue()})
+            return
+        if kind == "session" and mode in ("mri", "matches"):
+            # the session's MRI scans (without opening their files), or how its scans match its runs
+            try:
+                with _pglThreadOutput.capture(output):
+                    if session.mri is None or not session.mri.scans: print(f"Session {sessionID} has no MRI scans.")
+                    elif mode == "mri": session.mri.print(readHeaders=False)
+                    else: session.printScanRunMatches()
+            except Exception as error:
+                output.write(f"\n\x1b[31mCould not print the MRI scans of session {sessionID}: {pglMessages.formatError(error)}\x1b[0m\n")
             self.runShown.emit(generation, key, {"figures": [], "problem": "", "printed": output.getvalue()})
             return
         target = session if runIndex is None else session.runs[runIndex]
