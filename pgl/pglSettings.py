@@ -320,6 +320,12 @@ class pglSettingsManager:
         from .pglExperiment import pglExperiment
         from ._graphics import pgl
         from .pglDialog import pglLogWindow
+        from .pglKeyboardMouse import pglKeyboardMouse
+
+        # keyboard input needs the Accessibility permission (macOS): without it, a dialog explains how to give it, before anything opens
+        if not pglKeyboardMouse.ensureAccessibilityPermission():
+            pglMessages.message(f"{taskClass.__name__} was not run: keyboard input needs the Accessibility permission.")
+            return
 
         p = pgl()
         log = None
@@ -3964,6 +3970,10 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     _pglDesktopApp.dialogsInProcess = True
     _pglDesktopApp.LAUNCHER.markEnvironment()
+    # runs need keyboard access (macOS Accessibility permission): ask now, rather than at the first Run
+    # (Not now opens the launcher anyway, and Run asks again)
+    from .pglKeyboardMouse import pglKeyboardMouse
+    pglKeyboardMouse.ensureAccessibilityPermission(atStart=True)
     pglSettingsManager.launcher()
 
 

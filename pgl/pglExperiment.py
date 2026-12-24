@@ -1268,6 +1268,11 @@ class pglExperiment(pglExperimentBase):
         if getattr(self.pgl, "_moviePlaybacks", []) or getattr(self.pgl, "_movieDrawSamples", []):
             raise RuntimeError("Export existing movie data, then call pgl.recordingClear().")
 
+        # Keyboard input needs the Accessibility permission (macOS). Without it, a dialog explains
+        # how to give it, before the screen opens; the run stops if the user cancels.
+        if not self.pgl.devicesGet(pglKeyboardMouse) and not pglKeyboardMouse.ensureAccessibilityPermission():
+            raise RuntimeError("The run was not started: keyboard input needs the Accessibility permission of the app pgl runs in.")
+
         # Initialize recovery bookkeeping before task configuration can fail.
         self._runSavePath = None
         self._runStarted = False
@@ -1376,13 +1381,9 @@ class pglExperiment(pglExperimentBase):
                 keyboardMouse = pglKeyboardMouse(eatKeys=None)
                 self.pgl.devicesAdd(keyboardMouse)
 
-                # Check whether the keyboard listener is running.
+                # Check whether the keyboard listener is running (pglKeyboardMouse has said why if not).
                 if not keyboardMouse.isRunning():
-                    pglMessages.warning(
-                        "Accessibility permission not granted for keyboard/mouse access.\n"
-                        "On macOS, enable your terminal or application in Privacy & Security > Accessibility."
-                    )
-                    raise RuntimeError("Keyboard/mouse listener could not start.")
+                    raise RuntimeError("The keyboard listener could not start. If the Accessibility permission was just given, quit and reopen the app pgl runs in.")
             else:
                 # If already loaded, use the existing keyboard device.
                 keyboardMouse = keyboardDevices[0]

@@ -146,6 +146,8 @@ def main():
 
     # settings shown for viewing only (pglDialogs.traitsDialog(readOnly=True)): --read-only inFile [width]
     if len(sys.argv) > 1 and sys.argv[1] == "--read-only": return runReadOnly(*sys.argv[2:])
+    # the keyboard access steps (pglDialogs.accessibilityDialog): exits 0 once given and continued, 1 if cancelled
+    if len(sys.argv) > 1 and sys.argv[1] == "--accessibility": return runAccessibility(atStart="--at-start" in sys.argv[2:])
 
     toolMode = len(sys.argv) > 1 and sys.argv[1] == "--tool-schema"
     arguments = sys.argv[2:] if toolMode else sys.argv[1:]
@@ -214,6 +216,21 @@ def runReadOnly(inFile, requestedWidth=None):
     window.raise_()
     app.exec()
     return 0
+
+
+# =====================================================================
+def runAccessibility(atStart=False):
+    """Show the keyboard access steps (pglDialogs.accessibilityDialog) until closed: 0 if the permission was given and the user continued, else 1."""
+    from pgl.pglDialog import _pglAccessibilityDialog
+    desktopApp = _pglDesktopApp.current()
+    if desktopApp is not None: desktopApp.prepare()
+    app = QApplication.instance() or QApplication(sys.argv)
+    if desktopApp is not None: desktopApp.apply(app, secondary=True)
+    dialog = _pglAccessibilityDialog(atStart=atStart)
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
+    return 0 if dialog.exec() == QDialog.Accepted else 1
 
 
 # =====================================================================

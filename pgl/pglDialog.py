@@ -5296,6 +5296,180 @@ os._exit(exitCode)
 # pglTraitsDialogStandalone which runs outside the jupyter notebook
 # to avoid crashy-conflicty behavior.
 #####################################################################
+class _pglAccessibilityDialog(QDialog):
+    """Explains that macOS has not given keyboard access, and walks the user through giving it (pglDialogs.accessibilityDialog).
+
+    Like an installer's permission step: why it is needed, then three steps,
+    open the settings, turn the app on, come back, with a status line that
+    changes once the permission is given (checked every second), which
+    enables Continue. Accepted with Continue, rejected with Cancel.
+
+    atStart: asked as PGL Launcher opens, rather than for a run: Continue
+    opens the launcher, and Not now opens it anyway (Run asks again).
+    """
+    CHECK_MS = 1000
+
+    # =====================================================================
+    def __init__(self, parent=None, atStart=False):
+        super().__init__(parent)
+        self.atStart = atStart
+        import platform
+        from .pglKeyboardMouse import pglKeyboardMouse
+        self.keyboard = pglKeyboardMouse
+        appName, self.appPath = pglKeyboardMouse.accessibilityApp()
+        appName = appName or "the app you started pgl from"
+        launcher = _pglDesktopApp.current()
+        # System Settings from macOS 13 (Ventura); System Preferences before
+        macVersion = platform.mac_ver()[0]
+        major = int(macVersion.split(".")[0]) if macVersion[:1].isdigit() else 13
+        settingsApp = "System Settings" if major >= 13 else "System Preferences"
+
+        self.setWindowTitle("Keyboard access")
+        self.setModal(True)
+        self.setStyleSheet("""
+            QDialog { background-color: #1e1f22; }
+            QLabel { color: #d6d9de; font-size: 13px; }
+            QLabel#accessTitle { color: #ffffff; font-size: 19px; font-weight: bold; }
+            QLabel#accessStepNumber { color: #ffffff; background-color: #4a8cff; border-radius: 12px; font-weight: bold; }
+            QLabel#accessStepTitle { color: #ffffff; font-weight: bold; }
+            QLabel#accessNote { color: #9aa0a6; font-size: 12px; }
+            QLabel#accessWaiting { color: #e3b341; font-weight: bold; }
+            QLabel#accessGranted { color: #7ee787; font-weight: bold; }
+            QFrame#accessRule { background-color: #3a3d42; border: none; }
+            QPushButton { background-color: #34373c; color: #eaecef; border: 1px solid #6b7078; border-radius: 6px; padding: 5px 14px; font-size: 13px; }
+            QPushButton:hover { background-color: #43464c; }
+            QPushButton:disabled { color: #6b7078; border-color: #44474d; }
+            QPushButton#accessPrimary { background-color: #2f6fec; border-color: #2f6fec; color: #ffffff; }
+            QPushButton#accessPrimary:hover { background-color: #4a8cff; }
+            QPushButton#accessPrimary:disabled { background-color: #2b3a55; border-color: #2b3a55; color: #8a93a3; }
+        """)
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(24, 22, 24, 18)
+        outer.setSpacing(20)
+        # the app's icon at the left, as an installer shows its own
+        icon = QLabel()
+        appIcon = (launcher or _pglDesktopApp.LAUNCHER).icon()
+        if not appIcon.isNull(): icon.setPixmap(appIcon.pixmap(88, 88))
+        icon.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+        outer.addWidget(icon, alignment=Qt.AlignTop)
+
+        column = QVBoxLayout()
+        column.setSpacing(10)
+        outer.addLayout(column, stretch=1)
+        title = QLabel(f"Allow {appName} to read the keyboard")
+        title.setObjectName("accessTitle")
+        title.setWordWrap(True)
+        column.addWidget(title)
+        why = QLabel(f"PGL reads the subject's key presses with precise timing, and keeps the response keys from reaching "
+                     f"other apps during a run. macOS allows that only for apps turned on under Privacy & Security ▸ "
+                     f"Accessibility, and {appName} is not turned on yet" + (". Give the permission now, so runs can start." if atStart else ", so the run has not started."))
+        why.setWordWrap(True)
+        column.addWidget(why)
+        column.addWidget(self.rule())
+
+        # step 1: open the settings
+        openButton = QPushButton(f"Open Accessibility Settings")
+        openButton.clicked.connect(self.openSettings)
+        column.addLayout(self.step(1, "Open the Accessibility settings",
+                                   f"In {settingsApp}: Privacy & Security ▸ Accessibility. (You may also see a macOS dialog asking about "
+                                   f"{appName}. Click Deny or Open System Settings, either is fine; it doesn't affect turning {appName} on.)", openButton))
+        # step 2: turn the app on
+        home = lambda path: str(path).replace(str(Path.home()), "~", 1)
+        if launcher is not None:
+            # the launcher's program is Python, which macOS checks too: both need to be on
+            program = pglKeyboardMouse.accessibilityProgram()
+            heading = f"Turn on {appName} (and {program}) in Accessibility settings"
+            detail = f"Turn on the switches beside {appName} and {program}. You may need to enter your password."
+            if self.appPath:
+                detail += (f" If one is not in the list, click + and choose {Path(self.appPath).name} from {home(Path(self.appPath).parent)}, "
+                           f"or for {program} press ⌘⇧G and enter {home(os.path.realpath(sys.executable))}.")
+        else:
+            heading = f"Turn on {appName} in Accessibility settings"
+            detail = f"Turn on the switch beside {appName}. You may need to enter your password."
+            if self.appPath: detail += f" If it is not in the list, click + and choose {Path(self.appPath).name}."
+        column.addLayout(self.step(2, heading, detail))
+        # step 3: come back
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        column.addLayout(self.step(3, "Come back here", "This window notices when the permission is given, then Continue " + ("opens the launcher." if atStart else "starts the run."), None, self.status))
+        column.addWidget(self.rule())
+
+        buttons = QHBoxLayout()
+        note = QLabel("The permission is asked for once per app.")
+        note.setObjectName("accessNote")
+        buttons.addWidget(note, stretch=1)
+        cancel = QPushButton("Not now" if atStart else "Cancel")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        self.continueButton = QPushButton("Continue")
+        self.continueButton.setObjectName("accessPrimary")
+        self.continueButton.clicked.connect(self.accept)
+        buttons.addWidget(self.continueButton)
+        column.addLayout(buttons)
+
+        self.setFixedWidth(620)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.check)
+        self.timer.start(self.CHECK_MS)
+        self.check()
+
+    # =====================================================================
+    @staticmethod
+    def rule():
+        line = QFrame()
+        line.setObjectName("accessRule")
+        line.setFixedHeight(1)
+        return line
+
+    # =====================================================================
+    @staticmethod
+    def step(number, heading, detail, button=None, status=None):
+        """A numbered step: its number in a circle, a bold heading, the detail below, and a button (or a status line) under that."""
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        circle = QLabel(str(number))
+        circle.setObjectName("accessStepNumber")
+        circle.setFixedSize(24, 24)
+        circle.setAlignment(Qt.AlignCenter)
+        row.addWidget(circle, alignment=Qt.AlignTop)
+        text = QVBoxLayout()
+        text.setSpacing(4)
+        headingLabel = QLabel(heading)
+        headingLabel.setObjectName("accessStepTitle")
+        text.addWidget(headingLabel)
+        detailLabel = QLabel(detail)
+        detailLabel.setWordWrap(True)
+        text.addWidget(detailLabel)
+        if button is not None: text.addWidget(button, alignment=Qt.AlignLeft)
+        if status is not None: text.addWidget(status)
+        row.addLayout(text, stretch=1)
+        return row
+
+    # =====================================================================
+    def openSettings(self):
+        # listing the app under Accessibility first leaves only its switch to turn on
+        self.keyboard.requestAccessibilityPermission()
+        if not self.keyboard.openAccessibilitySettings():
+            self.status.setText("Could not open the settings: open System Settings ▸ Privacy & Security ▸ Accessibility yourself.")
+
+    # =====================================================================
+    def check(self):
+        """Show whether the permission has been given, enabling Continue once it has."""
+        granted = self.keyboard.hasAccessibilityPermission()
+        self.status.setObjectName("accessGranted" if granted else "accessWaiting")
+        self.status.setText(f"✓ Permission given. Click Continue to {'open the launcher' if self.atStart else 'start the run'}." if granted else "Waiting for the permission…")
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+        self.continueButton.setEnabled(granted)
+        if granted:
+            self.timer.stop()
+            self.continueButton.setDefault(True)
+            # bring this window back in front of the settings
+            self.raise_()
+            self.activateWindow()
+
+
 class pglDialogs:
     # ========================================================================
     @staticmethod
@@ -5404,6 +5578,43 @@ class pglDialogs:
             pglMessages.warning(f"Error running traitsDialog: {e}")
             return None
         
+    # ========================================================================
+    @staticmethod
+    def accessibilityDialog(atStart=False):
+        """Walk the user through giving keyboard access (macOS Accessibility permission), as an installer does.
+
+        atStart: asked as PGL Launcher opens (its wording says so), rather than for a run.
+
+        Explains why pgl needs it, opens Privacy & Security > Accessibility,
+        and waits for the app to be turned on. Returns True once the
+        permission is given (and the user clicks Continue), False if they
+        cancel. Returns True at once if the permission is already given or
+        the system needs none (Windows, Linux).
+
+        Example:
+            if not pglDialogs.accessibilityDialog(): return
+        """
+        from .pglKeyboardMouse import pglKeyboardMouse
+        if pglKeyboardMouse.hasAccessibilityPermission(): return True
+        try:
+            if _pglDesktopApp.dialogsInProcess and QApplication.instance() is not None:
+                # a desktop app (PGL Launcher) shows its dialogs itself
+                dialog = _pglAccessibilityDialog(atStart=atStart)
+                dialog.raise_()
+                return dialog.exec() == QDialog.Accepted and pglKeyboardMouse.hasAccessibilityPermission()
+            if pglRemoteDialog._isRemote():
+                pglMessages.warning("Keyboard input needs the Accessibility permission of the app pgl runs in. On the Mac, open System Settings > "
+                                    "Privacy & Security > Accessibility, turn that app on, then try again.")
+                return False
+            # its own process, as the settings dialogs: macOS checks the permission of the same app
+            scriptPath = Path(__file__).parent / "pglTraitsDialogStandalone.py"
+            exitCode = subprocess.run([sys.executable, str(scriptPath), "--accessibility"] + (["--at-start"] if atStart else []), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            return exitCode == 0 and pglKeyboardMouse.hasAccessibilityPermission()
+        except Exception as error:
+            pglMessages.warning(f"Could not show the keyboard access dialog ({error}). Open System Settings > Privacy & Security > Accessibility, "
+                                "turn on the app pgl runs in, then try again.")
+            return False
+
     # ========================================================================
     # windows opened in this process (by a desktop app), kept until closed
     _readOnlyWindows = []

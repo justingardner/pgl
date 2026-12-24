@@ -162,8 +162,133 @@ class pglKeyboardMouse(pglDevice):
             pglMessages.warning(error.rstrip('\n'))
         else:
             accessibilityPermission = True
-        
+
         return(accessibilityPermission)
+
+    ################################################################
+    # Accessibility permission (macOS)
+    ################################################################
+    # the Privacy & Security > Accessibility pane: this address opens it in System Preferences
+    # (macOS 10.10 to 12) and System Settings (macOS 13 and later)
+    ACCESSIBILITY_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    _APPLICATION_SERVICES = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+    _CORE_FOUNDATION = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+
+    # ================================================================
+    @staticmethod
+    def hasAccessibilityPermission():
+        """Whether this process may read (and keep from other apps) keyboard events.
+
+        On macOS that needs the Accessibility permission of the app pgl runs in
+        (PGL Launcher, Terminal, VS Code...), which the listener checks with
+        AXIsProcessTrusted too. Other systems need no permission: always True.
+        """
+        if sys.platform != "darwin": return True
+        import ctypes
+        try:
+            services = ctypes.cdll.LoadLibrary(pglKeyboardMouse._APPLICATION_SERVICES)
+        except OSError:
+            # cannot tell: the listener reports it if it cannot start
+            return True
+        services.AXIsProcessTrusted.restype = ctypes.c_bool
+        return bool(services.AXIsProcessTrusted())
+
+    # ================================================================
+    @staticmethod
+    def requestAccessibilityPermission():
+        """Ask macOS to list this app under Accessibility, so the permission is one switch to turn on.
+
+        macOS may show its own alert offering to open the settings (the first
+        time it is asked for this app). Returns whether the permission is
+        already given. Does nothing on other systems.
+        """
+        if sys.platform != "darwin": return True
+        import ctypes
+        try:
+            services = ctypes.cdll.LoadLibrary(pglKeyboardMouse._APPLICATION_SERVICES)
+            foundation = ctypes.cdll.LoadLibrary(pglKeyboardMouse._CORE_FOUNDATION)
+        except OSError:
+            return pglKeyboardMouse.hasAccessibilityPermission()
+        # AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: true})
+        keys = (ctypes.c_void_p * 1)(ctypes.c_void_p.in_dll(services, "kAXTrustedCheckOptionPrompt").value)
+        values = (ctypes.c_void_p * 1)(ctypes.c_void_p.in_dll(foundation, "kCFBooleanTrue").value)
+        foundation.CFDictionaryCreate.restype = ctypes.c_void_p
+        foundation.CFDictionaryCreate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+        options = foundation.CFDictionaryCreate(None, keys, values, 1, ctypes.addressof(ctypes.c_char.in_dll(foundation, "kCFTypeDictionaryKeyCallBacks")),
+                                                ctypes.addressof(ctypes.c_char.in_dll(foundation, "kCFTypeDictionaryValueCallBacks")))
+        try:
+            services.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
+            services.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
+            return bool(services.AXIsProcessTrustedWithOptions(options))
+        finally:
+            foundation.CFRelease.argtypes = [ctypes.c_void_p]
+            foundation.CFRelease(options)
+
+    # ================================================================
+    @staticmethod
+    def openAccessibilitySettings():
+        """Open Privacy & Security > Accessibility in System Settings (System Preferences before macOS 13); returns whether it opened."""
+        if sys.platform != "darwin": return False
+        import subprocess
+        for command in (["open", pglKeyboardMouse.ACCESSIBILITY_SETTINGS_URL], ["open", "-b", "com.apple.systempreferences"]):
+            try:
+                if subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=10).returncode == 0: return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return False
+
+    # ================================================================
+    @staticmethod
+    def accessibilityApp():
+        """The app macOS asks about for this process's Accessibility permission: (name, path of its .app), or (None, None) if unknown.
+
+        PGL Launcher when started from its launcher; otherwise the app this
+        process was started from (Terminal, iTerm, VS Code...), found among
+        its parent processes. macOS may list a launcher by its program's
+        name instead (e.g. python3.12, see accessibilityProgram).
+        """
+        import os
+        import subprocess
+        from pathlib import Path
+        from .pglDialog import _pglDesktopApp
+        app = _pglDesktopApp.current()
+        if app is not None: return app.name, str(Path.home() / "Applications" / f"{app.name}.app")
+        pid = os.getpid()
+        for _ in range(30):
+            try:
+                found = subprocess.run(["ps", "-o", "ppid=", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                break
+            if not found: break
+            parent, _, command = found.partition(" ")
+            if ".app/" in command:
+                # the outermost app (e.g. Visual Studio Code.app, not the helper app inside it)
+                bundle = command.split(".app/")[0] + ".app"
+                return Path(bundle).stem, bundle
+            if not parent.strip().isdigit() or int(parent) <= 1: break
+            pid = int(parent)
+        return None, None
+
+    # ================================================================
+    @staticmethod
+    def accessibilityProgram():
+        """The name of the program running pgl (e.g. python3.12): macOS may list it under Accessibility instead of its app."""
+        import os
+        return os.path.basename(os.path.realpath(sys.executable))
+
+    # ================================================================
+    @staticmethod
+    def ensureAccessibilityPermission(atStart=False):
+        """Return True if keyboard input can be read; otherwise show a dialog explaining how to give the permission.
+
+        The dialog opens the Accessibility settings, waits for the permission
+        and returns True once it is given and the user continues, or False if
+        they cancel. Other systems need no permission: always True.
+        atStart: asked as PGL Launcher opens, rather than for a run (its wording).
+        """
+        if pglKeyboardMouse.hasAccessibilityPermission(): return True
+        from .pglDialog import pglDialogs
+        return pglDialogs.accessibilityDialog(atStart=atStart)
 
     def __del__(self):
         if self.isRunning():
