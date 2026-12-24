@@ -24,7 +24,7 @@ from datetime import datetime
 from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
+    QApplication, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
     QMenu, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
@@ -858,7 +858,9 @@ class pglDatabaseViewer(QDialog):
     volumesFetched = Signal(int, object, object)
     cacheRead = Signal(int, object, object, object)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default.
-    # Cache shows the local cache (all sessions), with buttons to clear it
+    # Cache shows what the local cache keeps for the session and its lineage, with buttons to clear it
+    # the Cache view's groups of sessions: the session, those downstream of it, and every session from its raw session
+    CACHE_GROUPS = ("session", "downstream", "lineage")
     SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"), ("Cache", "cache"))
     RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"), ("Cache", "cache"))
@@ -885,6 +887,11 @@ class pglDatabaseViewer(QDialog):
             QLabel#runPrint { color: #eaecef; }
             QLabel#runProblem { color: #ff7b72; }
             QWidget#cachePage QPushButton { min-width: 0px; padding: 5px 12px; }
+            QLabel#cacheHeading { color: #ffffff; font-weight: bold; }
+            QLabel#cacheGroup { color: #eaecef; }
+            QLabel#cacheNote { color: #9aa0a6; }
+            QLabel#cacheBytes { color: #eaecef; font-family: Menlo, Monaco, monospace; }
+            QFrame#cacheRule { background-color: #4a4d53; border: none; }
             QWidget#infoBar { background-color: #26282c; border-bottom: 1px solid #3a3d42; }
             QComboBox#databaseSelector {
                 color: #ffffff; font-size: 17px; font-weight: bold;
@@ -1041,23 +1048,42 @@ class pglDatabaseViewer(QDialog):
         self.cachePage.setObjectName("cachePage")
         cacheLayout = QVBoxLayout(self.cachePage)
         cacheLayout.setContentsMargins(0, 0, 0, 0)
-        cacheButtons = QHBoxLayout()
-        self.clearSessionCacheButton = QPushButton("Clear session")
-        self.clearSessionCacheButton.setAutoDefault(False)
-        self.clearSessionCacheButton.clicked.connect(self.clearSessionCache)
+        # the header: what the session, the sessions downstream of it, and its raw session's whole lineage keep in the cache, each with a button to clear it
+        def rule(height=1):
+            line = QFrame(); line.setObjectName("cacheRule"); line.setFixedHeight(height)
+            return line
+        self.cacheHeading = QLabel(); self.cacheHeading.setObjectName("cacheHeading")
+        cacheLayout.addWidget(self.cacheHeading)
+        cacheLayout.addWidget(rule())
+        groups = QGridLayout()
+        groups.setContentsMargins(0, 2, 0, 2); groups.setHorizontalSpacing(14); groups.setVerticalSpacing(4)
+        self.cacheGroupRows = {}
+        for row, key in enumerate(self.CACHE_GROUPS):
+            title = QLabel(); title.setObjectName("cacheGroup"); title.setWordWrap(True)
+            size = QLabel(); size.setObjectName("cacheBytes"); size.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            button = QPushButton("Clear"); button.setAutoDefault(False); button.setEnabled(False)
+            button.clicked.connect(partial(self.clearCacheGroup, key))
+            groups.addWidget(title, row, 0); groups.addWidget(size, row, 1); groups.addWidget(button, row, 2)
+            self.cacheGroupRows[key] = (title, size, button)
+        groups.setColumnStretch(0, 1)
+        cacheLayout.addLayout(groups)
+        cacheLayout.addWidget(rule())
+        # the whole cache (every database and session): its disk use, Clear all and the limits
+        wholeCache = QHBoxLayout()
+        self.wholeCacheNote = QLabel(); self.wholeCacheNote.setObjectName("cacheNote"); self.wholeCacheNote.setWordWrap(True)
+        wholeCache.addWidget(self.wholeCacheNote, stretch=1)
         self.clearCacheButton = QPushButton("Clear all")
         self.clearCacheButton.setAutoDefault(False)
-        self.clearCacheButton.setToolTip("Remove everything in the cache folder; files are downloaded again when next needed")
+        self.clearCacheButton.setToolTip("Remove everything in the cache folder (every database and session); files are downloaded again when next needed")
         self.clearCacheButton.clicked.connect(self.clearAllCache)
         self.cacheSettingsButton = QPushButton("Settings…")
         self.cacheSettingsButton.setAutoDefault(False)
         self.cacheSettingsButton.setToolTip("Limit the cache's size per session or in total (the least recently used files are removed first)")
         self.cacheSettingsButton.clicked.connect(self.editCacheLimits)
-        for button in (self.clearSessionCacheButton, self.clearCacheButton, self.cacheSettingsButton):
-            button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-            cacheButtons.addWidget(button)
-        cacheButtons.addStretch(1)
-        cacheLayout.addLayout(cacheButtons)
+        wholeCache.addWidget(self.clearCacheButton); wholeCache.addWidget(self.cacheSettingsButton)
+        cacheLayout.addLayout(wholeCache)
+        # a heavier line between the header and the details below
+        cacheLayout.addWidget(rule(2))
         self.cacheText = QLabel()
         self.cacheText.setObjectName("runPrint")
         self.cacheText.setTextFormat(Qt.RichText)
@@ -1072,7 +1098,8 @@ class pglDatabaseViewer(QDialog):
         cacheScroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         cacheScroll.setWidget(cacheDetails)
         cacheLayout.addWidget(cacheScroll, stretch=1)
-        self.cacheShown = self.cacheSessionArea = None
+        # the session the Cache view shows, and the cache areas of each of its groups (to clear)
+        self.cacheShown, self.cacheGroupAreas = None, {}
         for widget in (self.paneMessage, self.runDisplay, self.cachePage): self.paneStack.addWidget(widget)
         paneLayout.addLayout(titleRow)
         paneLayout.addWidget(self.paneStack, stretch=1)
@@ -2080,15 +2107,17 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def showCache(self, sessionID, runIndex):
-        """The Cache view: what the local cache holds (read on a thread), the shown session first, with buttons to clear it."""
+        """The Cache view: what the local cache keeps for the session, the sessions downstream of it and its raw session's lineage (read on a thread), with buttons to clear each."""
         if runIndex is None: self.updateSessionViews(sessionID)
         self.setPaneTitle("Cache", selector=self.viewSelector(runIndex))
         self.paneStack.setCurrentWidget(self.cachePage)
-        self.cacheShown, self.cacheSessionArea = sessionID, None
-        self.clearSessionCacheButton.setText(f"Clear session {sessionID}")
-        for button in (self.clearSessionCacheButton, self.clearCacheButton): button.setEnabled(False)
+        self.cacheShown, self.cacheGroupAreas = sessionID, {}
+        self.cacheHeading.setText(f"Cache used by session {sessionID} and its lineage")
+        for title, size, button in self.cacheGroupRows.values(): size.setText(""); button.setEnabled(False)
+        self.clearCacheButton.setEnabled(False)
         cache = self.cacheFolder()
         if cache is None:
+            self.wholeCacheNote.setText("")
             self.cacheText.setText(self.ansiToHtml("The database settings have no local cache folder (cacheDir)."))
             return
         if not self.cacheText.text(): self.cacheText.setText(self.ansiToHtml("Reading the cache…"))
@@ -2108,60 +2137,122 @@ class pglDatabaseViewer(QDialog):
             pass  # The viewer closed while the cache was being read.
 
     # =====================================================================
+    def sessionLineage(self, sessionID):
+        """From the sessions the viewer has read (each one's parent): (the raw session sessionID comes from, whether it is known to be raw, the sessions downstream of sessionID, every session from the raw one).
+
+        The raw session is the first one up the chain of parents (an earlier
+        one may not be read yet, e.g. in another experiment: then the earliest read).
+        """
+        records = {record["sessionID"]: record for records in self.sessionCache.values() for record in records}
+        raw, seen = sessionID, {sessionID}
+        while raw in records and records[raw]["origin"] != "raw" and records[raw]["parentID"] in records and records[raw]["parentID"] not in seen:
+            raw = records[raw]["parentID"]
+            seen.add(raw)
+        children = {}
+        for record in records.values(): children.setdefault(record["parentID"], []).append(record["sessionID"])
+
+        def downstreamOf(root):
+            found, stack = set(), list(children.get(root, []))
+            while stack:
+                child = stack.pop()
+                if child in found or child == root: continue
+                found.add(child)
+                stack.extend(children.get(child, []))
+            return found
+        isRaw = raw in records and records[raw]["origin"] == "raw"
+        return raw, isRaw, sorted(downstreamOf(sessionID)), sorted({raw} | downstreamOf(raw))
+
+    # =====================================================================
     @Slot(int, object, object, object)
     def receiveCache(self, generation, sessionID, summary, problem):
-        """Show the cache read by readCacheJob, if the Cache view still shows that session."""
+        """Show what the cache keeps for the session, the sessions downstream of it and its raw session's lineage, if the Cache view still shows that session."""
         if self.shownRun is None or self.shownRun[2] != "cache" or self.cacheShown != sessionID: return
         self.clearCacheButton.setEnabled(summary is not None)
         if summary is None:
             self.cacheText.setText(self.ansiToHtml(problem))
             return
-        # the shown session's area: by the connected database's folder, or else by the database name it was labeled with
-        area = self.sessionCacheArea(sessionID)
-        if area is None:
-            database = self.databaseSelector.currentText()
-            area = next((entry["area"] for entry in summary["areas"] if entry["kind"] == "session" and int(entry["area"].rsplit("session", 1)[1]) == sessionID and (entry.get("label") or {}).get("database") == database), None)
-        self.cacheSessionArea = area
-        # the shown session first, with the experiment and subjects the viewer knows for its sessions
-        summary["areas"].sort(key=lambda entry: entry["area"] != area)
+        limits = summary["limits"]
+        def limitText(value): return "no limit" if value is None else _pglCache.formatBytes(value)
+        self.wholeCacheNote.setText(f"Whole cache, all databases: {_pglCache.formatBytes(summary['diskBytes'])}")
+        self.wholeCacheNote.setToolTip(f"The cache folder {summary['root']}, with every database and session\n"
+                                       f"Limits: {limitText(limits['sessionLimitBytes'])} per session, {limitText(limits['totalLimitBytes'])} in total")
+        database = self.databaseSelector.currentText()
+        sessions = {entry["area"]: entry for entry in summary["areas"] if entry["kind"] == "session"}
+        # the connected database's folder in the cache (else its sessions are found by the database name they were labeled with)
+        shownArea = self.sessionCacheArea(sessionID)
+        namespace = shownArea.split("/")[0] if shownArea else None
+
+        def entryOf(number):
+            if namespace is not None: return sessions.get(_pglCache.sessionArea(namespace, number))
+            return next((entry for entry in sessions.values() if int(entry["area"].rsplit("session", 1)[1]) == number and (entry.get("label") or {}).get("database") == database), None)
+        raw, isRaw, downstream, lineage = self.sessionLineage(sessionID)
+        members = {"session": [sessionID], "downstream": downstream, "lineage": lineage}
+        entries = {number: entryOf(number) for number in lineage + [sessionID]}
+        self.cacheGroupAreas = {key: [entries[number]["area"] for number in numbers if entries[number] is not None] for key, numbers in members.items()}
+        totals = {key: sum(entries[number]["bytes"] for number in numbers if entries[number] is not None) for key, numbers in members.items()}
+
+        def count(numbers): return f"{len(numbers)} session{'s' if len(numbers) != 1 else ''}"
+        rawText = f"raw session {raw}" if isRaw else f"session {raw} (the earliest read)"
+        def title(name, detail): return f'<b>{name}</b><br><span style="color: #9aa0a6;">{detail}</span>'
+        titles = {"session": title("This session", f"session {sessionID} alone"),
+                  "downstream": title("Downstream", f"{count(downstream)} derived from session {sessionID}" if downstream else f"none derived from session {sessionID}"),
+                  "lineage": title("Whole lineage", f"{count(lineage)} from {rawText}, including the above")}
+        for key, (title, size, button) in self.cacheGroupRows.items():
+            title.setText(titles[key])
+            size.setText(_pglCache.formatBytes(totals[key]))
+            button.setEnabled(bool(self.cacheGroupAreas[key]))
+            button.setToolTip(f"Remove the cache folders of {count(self.cacheGroupAreas[key])} ({_pglCache.formatBytes(totals[key])}), with everything in them" if self.cacheGroupAreas[key] else "Nothing in the cache")
+
+        # the details: the session, those downstream, and the rest of the lineage, each session listed once with its files
         known = {record["sessionID"]: (experiment, record) for experiment, records in self.sessionCache.items() for record in records}
-        databases = {area.split("/")[0]: self.databaseSelector.currentText()} if area else {}
-        titles = {}
-        for entry in summary["areas"]:
-            if entry["kind"] != "session": continue
-            number = int(entry["area"].rsplit("session", 1)[1])
-            if entry["area"].split("/")[0] == (area or "").split("/")[0] and number in known:
-                experiment, record = known[number]
-                titles[entry["area"]] = f"{_pglCache.areaTitle(entry, databases=databases)} · {experiment} · {', '.join(record['subjects'] or [])}"
-        sessionEntry = next((entry for entry in summary["areas"] if entry["area"] == area), None)
-        self.clearSessionCacheButton.setEnabled(sessionEntry is not None)
-        self.clearSessionCacheButton.setToolTip(f"Remove session {sessionID}'s cache folder ({_pglCache.formatBytes(sessionEntry['bytes'])}), with everything in it" if sessionEntry else f"Session {sessionID} has nothing in the cache")
-        text = _pglCache.formatSummary(summary, titles=titles, databases=databases)
-        if sessionEntry is None: text = text.replace("\n\n", f"\n\nSession {sessionID} has nothing in the cache.\n\n", 1)
-        self.cacheText.setText(self.ansiToHtml(text))
+        databases = {namespace: database} if namespace else {}
+
+        def sessionTitle(number, entry):
+            title = _pglCache.areaTitle(entry, databases=databases)
+            if number in known: title += f" · {known[number][0]} · {', '.join(known[number][1]['subjects'] or [])}"
+            return title
+        rest = [number for number in lineage if number != sessionID and number not in downstream]
+        sections = ((f"This session: session {sessionID}", [sessionID]), (f"Downstream of session {sessionID}", downstream),
+                    (f"The rest of the lineage from {rawText} (upstream and other branches)", rest))
+        width = _pglCache.areaColumnWidth([entry for entry in entries.values() if entry is not None], items=True)
+        line = "─" * 56
+        blocks = []
+        for heading, numbers in sections:
+            cached = [number for number in numbers if entries[number] is not None]
+            # each section between rules, then its sessions (a blank line between them)
+            parts = [["\x1b[1m" + line, f"{heading} — {_pglCache.formatBytes(sum(entries[number]['bytes'] for number in cached))}", line + "\x1b[0m"]]
+            if not numbers: parts.append(["    No sessions."])
+            parts += [_pglCache.areaLines(entries[number], title=sessionTitle(number, entries[number]), width=width, items=True, indent="    ") for number in cached]
+            empty = [str(number) for number in numbers if entries[number] is None]
+            if empty: parts.append([f"    Nothing in the cache for session{'s' if len(empty) != 1 else ''} {', '.join(empty)}."])
+            blocks.append("\n".join(parts[0]) + "\n" + "\n\n".join("\n".join(part) for part in parts[1:]))
+        self.cacheText.setText(self.ansiToHtml("\n\n".join(blocks)))
 
     # =====================================================================
-    def clearSessionCache(self):
-        """Clear session N: remove the shown session's cache folder, after asking."""
-        cache, area = self.cacheFolder(), self.cacheSessionArea
-        if cache is None or area is None: return
-        answer = QMessageBox.question(self, "Clear session cache", f"Remove session {self.cacheShown}'s cache folder, with everything in it?\n\nIts files are downloaded again when next needed.")
+    def clearCacheGroup(self, key):
+        """Clear one group of the Cache view (the session, those downstream of it, or the whole lineage): remove their cache folders, after asking."""
+        cache, areas = self.cacheFolder(), self.cacheGroupAreas.get(key) or []
+        if cache is None or not areas: return
+        numbers = ", ".join(str(int(area.rsplit("session", 1)[1])) for area in areas)
+        what = {"session": f"session {self.cacheShown}'s cache folder", "downstream": f"the cache folders of the sessions downstream of session {self.cacheShown}",
+                "lineage": f"the cache folders of every session in session {self.cacheShown}'s lineage"}[key]
+        answer = QMessageBox.question(self, "Clear cache", f"Remove {what}, with everything in them?\n\nSessions: {numbers}\n\nTheir files are downloaded again when next needed.")
         if answer != QMessageBox.Yes: return
-        self.runCacheClear(cache, [area])
+        self.runCacheClear(cache, areas)
 
     # =====================================================================
     def clearAllCache(self):
         """Clear all: remove everything in the cache folder, after asking."""
         cache = self.cacheFolder()
         if cache is None: return
-        answer = QMessageBox.question(self, "Clear cache", f"Remove everything in the cache folder?\n\n{cache.root}\n\nFiles are downloaded again when next needed.")
+        answer = QMessageBox.question(self, "Clear cache", f"Remove everything in the cache folder (every database and session)?\n\n{cache.root}\n\nFiles are downloaded again when next needed.")
         if answer != QMessageBox.Yes: return
         self.runCacheClear(cache, None)
 
     # =====================================================================
     def runCacheClear(self, cache, areas):
         """Clear the cache (areas, or all) on a thread, then show it again."""
-        for button in (self.clearSessionCacheButton, self.clearCacheButton): button.setEnabled(False)
+        for button in [row[2] for row in self.cacheGroupRows.values()] + [self.clearCacheButton]: button.setEnabled(False)
         self.cacheText.setText(self.ansiToHtml("Clearing…"))
         sessionID = self.cacheShown
         def job():

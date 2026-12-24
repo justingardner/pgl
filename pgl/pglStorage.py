@@ -2850,8 +2850,10 @@ class _pglCache:
 
         Returns {"root", "diskBytes", "limits", "areas": [{"area", "kind"
         ("session", "unsaved", "localFiles" or "toolLogs"), "label", "bytes",
-        "categories": {name: [count, bytes]}, "strays": [[path, bytes]]}],
-        "strays": [[path, bytes]]} (strays outside any area).
+        "categories": {name: [count, bytes]}, "items": {name: [[item,
+        bytes]]} (each item of a category, e.g. an MRI scan's folder, as a
+        path within the area), "strays": [[path, bytes]]}], "strays": [[path,
+        bytes]]} (strays outside any area).
         """
         import stat
         import time
@@ -2884,7 +2886,7 @@ class _pglCache:
                 if area is None:
                     strays.append([relative, info.st_size])
                     continue
-                entry = areas.setdefault(area, {"area": area, "kind": kind, "label": labels.get(area, {}), "bytes": 0, "categories": {}, "strays": [], "_groups": {}})
+                entry = areas.setdefault(area, {"area": area, "kind": kind, "label": labels.get(area, {}), "bytes": 0, "categories": {}, "items": {}, "strays": [], "_groups": {}})
                 entry["bytes"] += info.st_size
                 inArea = relative[len(area) + 1:]
                 if filename.startswith(".partial-") and now - info.st_mtime < self.PARTIAL_SECONDS: category, group = "Files being added", relative
@@ -2894,10 +2896,15 @@ class _pglCache:
                 else: category, group = self._category(kind, inArea)
                 counts = entry["categories"].setdefault(category, [0, 0])
                 counts[1] += info.st_size
+                items = entry["items"].setdefault(category, {})
+                item = group[len(area) + 1:] if group.startswith(area + "/") else group
+                items[item] = items.get(item, 0) + info.st_size
                 if group not in entry["_groups"].setdefault(category, set()):
                     entry["_groups"][category].add(group)
                     counts[0] += 1
-        for entry in areas.values(): entry.pop("_groups")
+        for entry in areas.values():
+            entry.pop("_groups")
+            entry["items"] = {category: sorted([item, size] for item, size in items.items()) for category, items in entry["items"].items()}
         order = {"session": 0, "unsaved": 1, "localFiles": 2, "toolLogs": 3}
         return {"root": str(self.root), "diskBytes": diskBytes, "limits": self.limits(),
                 "areas": sorted(areas.values(), key=lambda entry: (order[entry["kind"]], entry["area"])), "strays": sorted(strays)}
@@ -2993,6 +3000,39 @@ class _pglCache:
         return {"localFiles": "Files not from a database", "toolLogs": "External tool logs"}[entry["kind"]]
 
     # =====================================================================
+    @staticmethod
+    def areaColumnWidth(entries, *, items=False):
+        """The width of the kinds' column that lines up areaLines() of these areas of summary() (with items: their items too)."""
+        widths = [len("Unrecognized files")] + [len(name) for entry in entries for name in entry["categories"]]
+        if items: widths += [len(item) - 3 for entry in entries for listed in entry.get("items", {}).values() for item, _ in listed]
+        return max(widths)
+
+    # =====================================================================
+    @classmethod
+    def areaLines(cls, entry, *, title, width=0, items=False, indent=""):
+        """Lines for one area of summary(): its title and size, then its files by kind (count and size).
+
+        width: the kinds' column width (to line up several areas). items:
+        also list each item of a kind (e.g. each MRI scan's folder) with its
+        size. indent: before every line.
+        """
+        lines = [f"{indent}{title} — {cls.formatBytes(entry['bytes'])}"]
+        width = max([width, cls.areaColumnWidth([entry], items=items)])
+        order = ["MRI scans", "MEG/EEG recordings", "Behavioral runs", "Other database files", "Derived files"]
+        for name, (count, size) in sorted(entry["categories"].items(), key=lambda item: (order.index(item[0]) if item[0] in order else len(order), item[0])):
+            lines.append(f"{indent}    {name:<{width}}  {count:>5}  {cls.formatBytes(size):>9}")
+            # each item indented under its kind, its size in the same column
+            if items:
+                for item, itemSize in entry.get("items", {}).get(name, []): lines.append(f"{indent}        {item:<{width + 3}}  {cls.formatBytes(itemSize):>9}")
+        if entry["strays"]:
+            total = sum(size for _, size in entry["strays"])
+            lines.append(f"{indent}    {'Unrecognized files':<{width}}  {len(entry['strays']):>5}  {cls.formatBytes(total):>9}")
+            shown = entry["strays"] if items else entry["strays"][:5]
+            for path, size in shown: lines.append(f"{indent}        {path}  ({cls.formatBytes(size)})")
+            if len(entry["strays"]) > len(shown): lines.append(f"{indent}        … and {len(entry['strays']) - len(shown)} more")
+        return lines
+
+    # =====================================================================
     @classmethod
     def formatSummary(cls, summary, *, titles=None, databases=None):
         """summary() as text: disk use and limits, then each area's files by kind.
@@ -3016,15 +3056,7 @@ class _pglCache:
         if not summary["areas"] and not summary["strays"]:
             lines += ["", "The cache is empty."]
         for entry in summary["areas"]:
-            lines += ["", f"{(titles or {}).get(entry['area']) or cls.areaTitle(entry, databases=databases)} — {cls.formatBytes(entry['bytes'])}"]
-            order = ["MRI scans", "MEG/EEG recordings", "Behavioral runs", "Other database files", "Derived files"]
-            for name, (count, size) in sorted(entry["categories"].items(), key=lambda item: (order.index(item[0]) if item[0] in order else len(order), item[0])):
-                lines.append(f"    {name:<{width}}  {count:>5}  {cls.formatBytes(size):>9}")
-            if entry["strays"]:
-                total = sum(size for _, size in entry["strays"])
-                lines.append(f"    {'Unrecognized files':<{width}}  {len(entry['strays']):>5}  {cls.formatBytes(total):>9}")
-                for path, size in entry["strays"][:5]: lines.append(f"        {path}  ({cls.formatBytes(size)})")
-                if len(entry["strays"]) > 5: lines.append(f"        … and {len(entry['strays']) - 5} more")
+            lines += [""] + cls.areaLines(entry, title=(titles or {}).get(entry["area"]) or cls.areaTitle(entry, databases=databases), width=width)
         if summary["strays"]:
             # grouped by top-level folder
             groups = {}
