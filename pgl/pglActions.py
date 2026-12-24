@@ -242,7 +242,7 @@ class pglActions(pglActionCollection):
         confirm = Bool(True, help="Show a dialog to confirm the save and edit the notebook's name. False saves under outputName without asking.")
         checkpointName = Unicode("", help="Name of the database checkpoint published after archiving. Blank publishes it without a name.")
         saveSession = Bool(True, help="Publish a database checkpoint after recording the notebook product in session history.")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local cache for prepared notebook files. None uses ~/.cache/pgl.")
+        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local cache for prepared notebook files. None uses the database settings' cacheDir (else ~/.cache/pgl).")
 
         _kind = "notebook"
         _mediaExtensions = {
@@ -399,6 +399,24 @@ class pglActions(pglActionCollection):
             return text
 
         # ================================================================
+        def _stagingCache(self, session):
+            """The local cache (_pglCache) to stage the archived files in: cacheDirectory, else the cache the session was loaded through, else the database settings' cacheDir; None if none is a local folder."""
+            from .pglDatabase import pglDatabase
+            from .pglStorage import _pglCache
+
+            directory = self.cacheDirectory
+            if not directory:
+                target = getattr(getattr(session, "filesystem", None), "_fileCache", None)
+                if target is not None: return target[0]
+            if not directory:
+                try:
+                    settings = pglDatabase.getSettings()
+                except Exception:
+                    settings = None
+                directory = getattr(settings, "cacheDir", None)
+            return _pglCache.at(directory) if directory else None
+
+        # ================================================================
         def _run(self, session):
             import base64
             import hashlib
@@ -409,7 +427,7 @@ class pglActions(pglActionCollection):
 
             from .pglPipeline import pglActionStatus
 
-            workspace = None
+            workspace, cache, area = None, None, None
             added = []
             published = False
             try:
@@ -440,9 +458,15 @@ class pglActions(pglActionCollection):
                     if previous is None or previous.kind != self._kind:
                         raise ValueError(f"Choose an outputName reserved for this notebook. {name!r} is already in use.")
 
-                cache = Path(self.cacheDirectory).expanduser().resolve() if self.cacheDirectory else Path.home() / ".cache" / "pgl"
-                cache.mkdir(parents=True, exist_ok=True)
-                workspace = Path(mkdtemp(prefix="notebook-", dir=cache))
+                # an unsaved area of the session cache: its files are linked into the session's cache
+                # folder when the session is saved, and the area is removed afterwards (see _pglCache.newUnsavedArea)
+                cache, area = self._stagingCache(session), None
+                if cache is not None:
+                    area, workspace = cache.newUnsavedArea("saved notebook")
+                else:
+                    folder = Path(self.cacheDirectory).expanduser().resolve() if self.cacheDirectory else Path.home() / ".cache" / "pgl"
+                    folder.mkdir(parents=True, exist_ok=True)
+                    workspace = Path(mkdtemp(prefix="notebook-", dir=folder))
                 pending, figures = {}, set()
 
                 def store(content, mediaType="application/json"):
@@ -518,9 +542,10 @@ class pglActions(pglActionCollection):
                 if not published:
                     if added:
                         session.derivedFiles = {name: record for name, record in session.derivedFiles.items() if name not in added}
-                    if workspace is not None: shutil.rmtree(workspace, ignore_errors=True)
-                elif workspace is not None and not added:
-                    workspace.rmdir()
+                if workspace is not None and (not published or not added):
+                    # nothing of it is attached to the session
+                    if area is not None: cache.clear([area])
+                    else: shutil.rmtree(workspace, ignore_errors=True)
 
         # ================================================================
         @classmethod
@@ -768,17 +793,25 @@ class pglActions(pglActionCollection):
         # ================================================================
         @classmethod
         def _openViewer(cls, session, product, *, openBrowser=True, cacheDirectory=None):
-            """Serve only the requested section and its assets on loopback."""
+            """Write the notebook as a read-only web page in the session's cache, and open it in the browser.
+
+            The page and its figures go in the session's cache folder, under
+            derived/notebooks/<product>/ (see _pagePlace), so they are
+            counted, limited and cleared with the session's other cached
+            files, and the page keeps working after this process ends. A page
+            already written is opened as it is. The page runs under a
+            script-free Content-Security-Policy.
+
+            Returns {"url": the page's file URL, "path": its Path, "close": a
+            function kept for callers of the earlier loopback viewer, which
+            does nothing}.
+            """
             import json
-            import secrets
+            import os
             import shutil
-            import webbrowser
             from datetime import datetime
             from functools import lru_cache
             from html import escape
-            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-            from threading import Thread
-            from urllib.parse import urlsplit
 
             try:
                 import nbformat
@@ -791,10 +824,21 @@ class pglActions(pglActionCollection):
             import bleach
             from pygments.formatters import HtmlFormatter
 
+            # where the page goes, and whether it is already there
+            cache, area, folder = cls._pagePlace(session, product, cacheDirectory)
+            pageName = (re.sub(r"[^A-Za-z0-9._-]+", "_", product.name).strip("._") or "notebook") + ".html"
+            page = folder / pageName
+            stamp = folder / ".pglNotebookPage"
+            try: written = page.is_file() and stamp.read_text(encoding="utf-8") == cls._PAGE_VERSION
+            except OSError: written = False
+            if written:
+                return cls._showPage(page, openBrowser)
+
             manifest = cls._readManifest(product, cacheDirectory)
             sections = manifest["sections"]
             title = escape(product.name)
-            prefix = "/" + secrets.token_urlsafe(24)
+            # figures sit beside the page, in assets/
+            prefix = "assets"
             imageTypes = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml")
 
             # nbconvert's own sanitizer escapes ordinary markdown tags such as
@@ -812,7 +856,7 @@ class pglActions(pglActionCollection):
                 """Keep layout attributes, safe links, and this viewer's images."""
                 if name in ("class", "id", "title"): return True
                 if tag == "a" and name == "href": return not value.strip().lower().startswith(("javascript:", "vbscript:", "data:"))
-                if tag == "img" and name == "src": return value.startswith(f"{prefix}/asset/") or value.startswith("data:image/")
+                if tag == "img" and name == "src": return value.startswith(f"{prefix}/") or value.startswith("data:image/")
                 if tag == "img" and name in ("alt", "loading", "width", "height"): return True
                 return tag in ("td", "th") and name in ("colspan", "rowspan", "align")
 
@@ -839,7 +883,7 @@ class pglActions(pglActionCollection):
                         if reference is not None:
                             key = cls._attachmentName(reference["mediaType"], reference["sha256"])
                             assets[key] = reference
-                            src = escape(f"{prefix}/asset/{index}/{key}", quote=True)
+                            src = escape(f"{prefix}/{key}", quote=True)
                             output["data"] = {"text/html": f'<img src="{src}" alt="Notebook figure" loading="lazy">'}
                         else:
                             output["data"] = {mime: data[mime] for mime in ("text/html", "text/markdown", "text/plain") if mime in data}
@@ -936,6 +980,7 @@ class pglActions(pglActionCollection):
 
                 highlight = HtmlFormatter(style="default").get_style_defs(".highlight")
                 page = f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' file: data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{pageTitle}</title><style>
 :root {{--text:#1d2630; --muted:#5b6876; --accent:#245278; --line:#d5dce3; --code:#f4f6f8; --panel:#fafbfc}}
@@ -983,80 +1028,98 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
 <main>{"".join(contents)}</main></div></html>"""
                 return page.encode("utf-8")
 
-            class Request(BaseHTTPRequestHandler):
-                # ========================================================
-                def log_message(self, format, *args):
-                    """Keep browser asset requests out of the notebook console."""
-
-                # ========================================================
-                def do_GET(self):
-                    """Serve the notebook page or a figure one of its sections references."""
-                    path = urlsplit(self.path).path
-                    if not path.startswith(prefix + "/"):
-                        self.send_error(404)
-                        return
-                    parts = path[len(prefix) + 1:].split("/")
+            def place(relative, write=None, source=None):
+                """Put one of the page's files in its folder: written by write(path), or linked (else copied) from source; indexed by the cache if there is one."""
+                target = folder / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if cache is not None:
+                    cacheRelative = f"{cls._cacheRelative(cache, folder)}/{relative}"
+                    if source is not None and cache.link(source, cacheRelative, area=area, kind="derived") is not None: return
+                    partial = cache.partialFile(cacheRelative)
                     try:
-                        asset = len(parts) == 3 and parts[0] == "asset"
-                        if not asset and len(parts) != 1: raise ValueError("Invalid route.")
-                        index = int(parts[1]) if asset else 0
-                        if not 0 <= index < len(sections): raise ValueError("Invalid section.")
-                    except ValueError:
-                        self.send_error(404)
-                        return
-                    try:
-                        if asset:
-                            _, assets = loadSection(index)
-                            reference = assets.get(parts[2])
-                            if reference is None:
-                                self.send_error(404)
-                                return
-                            source = cls._readAttachment(session, reference, cacheDirectory)
-                            with source.open("rb") as stream:
-                                self._headers(reference["mediaType"], reference["size_bytes"], "sandbox; default-src 'none'")
-                                shutil.copyfileobj(stream, self.wfile)
-                        else:
-                            page = renderPage()
-                            self._headers("text/html; charset=utf-8", len(page), "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-                            self.wfile.write(page)
-                    except (BrokenPipeError, ConnectionResetError):
-                        return
-                    except (ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
-                        pglMessages.warning(f"Could not show saved notebook content. {error}")
-                        self.send_error(500, "Saved notebook content could not be loaded.")
+                        if source is not None: shutil.copyfile(source, partial)
+                        else: write(partial)
+                        cache.publish(partial, cacheRelative, area=area, kind="derived")
+                    except BaseException:
+                        partial.unlink(missing_ok=True)
+                        raise
+                    return
+                partial = target.with_name(f".partial-{os.getpid()}-{target.name}")
+                try:
+                    if source is not None: shutil.copyfile(source, partial)
+                    else: write(partial)
+                    os.replace(partial, target)
+                except BaseException:
+                    partial.unlink(missing_ok=True)
+                    raise
 
-                # ========================================================
-                def _headers(self, mediaType, size, policy):
-                    """Set a restrictive policy on both pages and direct asset URLs."""
-                    self.send_response(200)
-                    self.send_header("Content-Type", mediaType)
-                    self.send_header("Content-Length", str(size))
-                    self.send_header("Content-Security-Policy", policy)
-                    self.send_header("X-Content-Type-Options", "nosniff")
-                    self.send_header("Referrer-Policy", "no-referrer")
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
+            # the figures, then the page, then the stamp saying it is complete
+            for index in range(len(sections)):
+                for key, reference in loadSection(index)[1].items():
+                    place(f"{prefix}/{key}", source=cls._readAttachment(session, reference, cacheDirectory))
+            html = renderPage()
+            place(pageName, write=lambda path: path.write_bytes(html))
+            place(stamp.name, write=lambda path: path.write_text(cls._PAGE_VERSION, encoding="utf-8"))
+            return cls._showPage(page, openBrowser)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), Request)
-            thread = Thread(target=server.serve_forever, daemon=True, name="PGL notebook viewer")
-            thread.start()
-            url = f"http://127.0.0.1:{server.server_port}{prefix}/"
+        # ================================================================
+        # the version of the page _openViewer writes: a page written by an earlier version is written again
+        _PAGE_VERSION = "1"
 
-            def close():
-                """Stop serving the viewer and discard rendered sections."""
-                server.shutdown()
-                server.server_close()
-                thread.join()
-                renderPage.cache_clear()
-                loadSection.cache_clear()
+        # ================================================================
+        @staticmethod
+        def _showPage(page, openBrowser):
+            """Open a written notebook page in the browser; returns what _openViewer returns."""
+            import webbrowser
 
+            url = page.resolve().as_uri()
             if openBrowser:
                 try:
                     webbrowser.open(url, new=2)
                 except (OSError, webbrowser.Error):
                     pass
             pglMessages.print(url)
-            return {"url": url, "close": close}
+            return {"url": url, "path": page, "close": lambda: None}
+
+        # ================================================================
+        @staticmethod
+        def _cacheRelative(cache, folder):
+            """folder's path within the cache, as the cache names files (with /)."""
+            return folder.resolve().relative_to(cache.root).as_posix()
+
+        # ================================================================
+        @staticmethod
+        def _pagePlace(session, product, cacheDirectory):
+            """Where a notebook product's page goes: (_pglCache or None, its area or None, folder).
+
+            In the cache folder of the session whose files hold the notebook
+            (or of the unsaved session that made it): <area>/derived/notebooks/<product>.
+            Otherwise in localFiles/notebooks/<product> of the database
+            settings' cache, or failing that ~/.cache/pgl/notebooks/<product>.
+            """
+            from .pglDatabase import pglDatabase
+            from .pglStorage import _pglCache
+
+            name = (product.productID or product.name or "notebook")[:8]
+            manifest = product.getFile("manifest", cacheDirectory=cacheDirectory)
+            if manifest is not None:
+                manifest = Path(manifest).resolve()
+                for parent in manifest.parents:
+                    if not (parent / _pglCache.INDEX_NAME).is_file(): continue
+                    cache, parts = _pglCache.at(parent), manifest.relative_to(parent).parts
+                    if len(parts) > 3 and parts[1] == "sessions": area = "/".join(parts[:3])
+                    elif len(parts) > 2 and parts[0] == "unsaved": area = "/".join(parts[:2])
+                    else: break
+                    if cache is not None: return cache, area, cache.path(f"{area}/derived/notebooks/{name}")
+                    break
+            try:
+                settings = pglDatabase.getSettings()
+            except Exception:
+                settings = None
+            directory = cacheDirectory or getattr(settings, "cacheDir", None)
+            cache = _pglCache.at(directory) if directory else None
+            if cache is not None: return cache, "localFiles", cache.path(f"localFiles/notebooks/{name}")
+            return None, None, Path.home() / ".cache" / "pgl" / "notebooks" / name
 
     ################################################################
     # makeStimulusMovie
