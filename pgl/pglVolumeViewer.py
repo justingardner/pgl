@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .pglDialog import CenteredComboBox, _pglTraitsDialog
+from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglTraitsDialog
 from .pglMessages import pglMessages
 
 
@@ -53,7 +53,7 @@ from .pglMessages import pglMessages
 # Volumes: data, transforms and orientation
 ###########################################################################
 # the anatomical (world, RAS+) axes: their names, and the letters for their negative and positive ends
-WORLD_AXES = ("left–right", "posterior–anterior", "inferior–superior")
+WORLD_AXES = ("Left-right", "Posterior-anterior", "Inferior-superior")
 WORLD_LETTERS = (("L", "R"), ("P", "A"), ("I", "S"))
 # each view: (the world axis it slices, its horizontal world axis, its vertical world axis)
 VIEW_AXES = {"sagittal": (0, 1, 2), "coronal": (1, 0, 2), "axial": (2, 0, 1)}
@@ -1071,6 +1071,13 @@ class pglVolumeViewer(QDialog):
             QHeaderView::section { background-color: #26282c; color: #9aa0a6; border: none; }
             QScrollArea#headerPanel, QWidget#headerContents { background-color: #1e1f22; }
             QSplitter::handle { background-color: #3a3d42; }
+            QSplitter::handle:hover { background-color: #4a4d53; }
+            QToolButton#paneTab { padding: 0; }
+            #buttonBar QPushButton {
+                background-color: #34373c; color: #eaecef; border: 1px solid #3a3d42; border-radius: 6px;
+                padding: 7px 20px; font-size: 13px; min-width: 84px;
+            }
+            #buttonBar QPushButton:hover { background-color: #3f4247; }
         """)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1134,12 +1141,10 @@ class pglVolumeViewer(QDialog):
         self.viewGrid.setContentsMargins(4, 4, 4, 4)
         self.viewGrid.setSpacing(4)
         self.headerPanel = self.buildHeaderPanel()
-        self.splitter = QSplitter(Qt.Horizontal)
-        self.splitter.addWidget(self.viewArea)
-        self.splitter.addWidget(self.headerPanel)
-        self.splitter.setStretchFactor(0, 1)
-        self.splitter.setSizes([1000, 440])
-        self.headerPanel.hide()
+        # the header panel retracts to the right (the arrow on its divider, or the Header button), starting closed
+        self.splitter = _pglPaneSplitter(Qt.Horizontal, self.headerPanel, self.viewArea, 440, paneName="header", workspaceName="the views", workspaceCollapsible=False)
+        self.splitter.setSizes([1440, 0])
+        self.splitter.updateTab()
         root.addWidget(self.splitter, stretch=1)
 
         # position, world coordinates, frames, scans, 3D view and montage controls
@@ -1228,6 +1233,15 @@ class pglVolumeViewer(QDialog):
         controlLayout.addWidget(self.infoLine)
         root.addWidget(controls)
 
+        # Close at the bottom right, as in the database viewer
+        buttonBar = QWidget(); buttonBar.setObjectName("buttonBar")
+        buttonLayout = QHBoxLayout(buttonBar)
+        buttonLayout.setContentsMargins(24, 8, 24, 8)
+        buttonLayout.addStretch()
+        closeButton = QPushButton("Close"); closeButton.clicked.connect(self.close)
+        buttonLayout.addWidget(closeButton)
+        root.addWidget(buttonBar)
+
         # signals
         self.scanSelector.currentIndexChanged.connect(lambda index: self.setScan(self.scanSelector.itemData(index)))
         self.viewSelector.currentIndexChanged.connect(lambda index: self.setMode(self.viewSelector.itemData(index)))
@@ -1238,7 +1252,9 @@ class pglVolumeViewer(QDialog):
         self.autoButton.clicked.connect(self.autoWindow)
         self.gammaSpin.valueChanged.connect(self.gammaChanged)
         self.crosshairButton.toggled.connect(self.displayOptionsChanged)
-        self.headerButton.toggled.connect(self.headerPanel.setVisible)
+        self.headerButton.toggled.connect(self.headerToggled)
+        self.splitter.tab.clicked.connect(self.syncHeaderButton)
+        self.splitter.splitterMoved.connect(self.syncHeaderButton)
         for view in self.sliceViews.values():
             view.picked.connect(self.picked)
             view.hovered.connect(self.hovered)
@@ -1283,6 +1299,8 @@ class pglVolumeViewer(QDialog):
         with QSignalBlocker(self.viewSelector): self.viewSelector.setCurrentIndex(self.viewSelector.findData(self.mode))
         with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
         with QSignalBlocker(self.orientationSelector): self.orientationSelector.setCurrentIndex(self.orientationSelector.findData(self.montageOrientation))
+        self.splitter.restorePane(self.preferences)
+        self.syncHeaderButton()
 
     # =====================================================================
     def savePreferences(self, *args):
@@ -1291,6 +1309,7 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("colormap", self.colormap)
         self.preferences.setValue("montageOrientation", self.montageOrientation)
         self.preferences.setValue("crosshair", self.crosshair)
+        self.splitter.savePane(self.preferences)
 
     # =====================================================================
     def closeEvent(self, event):
@@ -1298,6 +1317,16 @@ class pglVolumeViewer(QDialog):
         super().closeEvent(event)
 
     # +++++++++++++++++++++++++++++++ layout ++++++++++++++++++++++++++++++++
+    # =====================================================================
+    def headerToggled(self, checked):
+        """The Header button: open or close the header pane."""
+        if checked: self.splitter.showPane(minimumSize=400)
+        elif self.splitter.sizes()[self.splitter.paneIndex] > 0: self.splitter.togglePane()
+
+    # =====================================================================
+    def syncHeaderButton(self, *args):
+        """Keep the Header button showing whether the header pane is open (it can also be opened by its arrow or by dragging)."""
+        with QSignalBlocker(self.headerButton): self.headerButton.setChecked(self.splitter.sizes()[self.splitter.paneIndex] > 0)
     # =====================================================================
     def placeViews(self):
         """Put the views the mode shows in the grid, and hide the rest."""
@@ -1547,13 +1576,9 @@ class pglVolumeViewer(QDialog):
             row = self.positionRows[worldAxis]
             layout.removeWidget(row); layout.insertWidget(position, row)
             k = voxelAxis[worldAxis]
-            if single is None: label = f"{VIEW_NAMES[worldAxis].capitalize()} slice"
-            elif worldAxis == sliceWorld: label = f"{single.capitalize()} slice"
-            else: label = f"{WORLD_AXES[worldAxis].capitalize()}"
             # sliders run toward R, A or S whichever way the voxel index runs
-            row.setState(self.cursor[k], vol.shape3[k], label=label, ends=WORLD_LETTERS[worldAxis], inverted=direction[worldAxis] < 0,
+            row.setState(self.cursor[k], vol.shape3[k], label=WORLD_AXES[worldAxis], ends=WORLD_LETTERS[worldAxis], inverted=direction[worldAxis] < 0,
                          of=f"of {vol.shape3[k]}  (axis {k})")
-            row.label.setStyleSheet("font-weight: bold;" if worldAxis == sliceWorld else "")
         with QSignalBlocker(self.worldSpins[0]), QSignalBlocker(self.worldSpins[1]), QSignalBlocker(self.worldSpins[2]):
             for spin, value in zip(self.worldSpins, self.world): spin.setValue(float(value))
         self.worldNote.setText(f"through the {vol.transform()[1]}")
