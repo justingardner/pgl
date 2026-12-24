@@ -17,12 +17,12 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from threading import Lock, Thread, local
+from threading import Event, Lock, Thread, local
 
 from datetime import datetime
 
 from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
@@ -984,6 +984,272 @@ class _pglHistoryGraph(QGraphicsView):
 
 
 ###########################################################################
+# Stimulus viewer: the image each trial of a task showed
+###########################################################################
+class _pglStimulusViewer(QWidget):
+    """The images a task's stimulus database (task.stimulusDatabase) showed, trial by trial, as the volume viewer steps through frames.
+
+    A slider (with a play button, the trial number and a speed) chooses the
+    trial; its image is shown above two lines (fixed width, so they keep
+    still from trial to trial) saying which image it is, from where, which
+    showing of it this was, and when the trial was completed. Left and
+    right arrows step, and space plays. Images load on a thread of their
+    own: the chosen trial's first, then the next few, then all the others
+    in the order they were shown (up to BACKGROUND_BYTES of them); each is
+    kept once loaded.
+    """
+    imageLoaded = Signal(int, object, str)
+    # largest width and height the images are shown at
+    IMAGE_SIZE = 440
+    # trials loaded ahead of the one shown
+    PREFETCH = 6
+    # images loaded in the background (before they are needed) stop at about this much memory
+    BACKGROUND_BYTES = 1536 * 1024 * 1024
+    RATES = (("1 / s", 1000), ("2 / s", 500), ("4 / s", 250), ("8 / s", 125))
+
+    # =====================================================================
+    def __init__(self, database, trials, zone=None, parent=None):
+        from .pglVolumeViewer import _pglSliderRow
+        super().__init__(parent)
+        self.database, self.trials, self.zone = database, trials, zone
+        # loaded images, why others could not be, and what each image is (size, mode, format, color tags)
+        self.pixmaps, self.problems, self.info = {}, {}, {}
+        self.setFocusPolicy(Qt.StrongFocus)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(6)
+        self.image = QLabel()
+        self.image.setObjectName("stimulusImage")
+        self.image.setFixedSize(self.IMAGE_SIZE, self.IMAGE_SIZE)
+        self.image.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.image, alignment=Qt.AlignLeft)
+        # two lines in a fixed width font, each field as wide as its widest in the run
+        self.caption = QLabel()
+        self.caption.setObjectName("runPrint")
+        self.caption.setTextFormat(Qt.PlainText)
+        self.caption.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        font = QFont(["Menlo", "Monaco", "monospace"])
+        font.setPixelSize(12)
+        self.caption.setFont(font)
+        shown = [trial for trial in trials if not trial["blank"]]
+        self.widths = {"trial": len(str(max((trial["trialNum"] for trial in trials), default=0))),
+                       "name": max((len(trial["name"]) for trial in shown), default=0),
+                       "number": len(str(max((trial["stimulusNum"] for trial in shown), default=0))),
+                       "source": max((len(trial.get("source") or "") for trial in shown), default=0),
+                       "count": len(str(max((trial.get("presentation", (1, 1))[1] for trial in shown), default=1))),
+                       "elapsed": len(f"{max((trial['elapsed'] or 0 for trial in trials), default=0):.1f}")}
+        layout.addWidget(self.caption)
+        self.rate = QComboBox()
+        for label, interval in self.RATES: self.rate.addItem(label, interval)
+        self.rate.setCurrentIndex(1)
+        self.rate.setToolTip("Trials shown per second while playing")
+        self.rate.currentIndexChanged.connect(lambda index: self.timer.setInterval(self.rate.currentData()))
+        self.slider = _pglSliderRow("Trial", play=True, extra=self.rate)
+        self.slider.label.setFixedWidth(60)
+        # "of 120" needs less room than the volume viewer keeps for scan names
+        self.slider.ofLabel.setFixedWidth(self.slider.ofLabel.fontMetrics().horizontalAdvance(f"of {len(trials)}") + 12)
+        self.slider.valueChanged.connect(self.showTrial)
+        self.slider.playToggled.connect(self.play)
+        layout.addWidget(self.slider)
+        # how many of the images have loaded (they go on loading in the background)
+        self.order = list(dict.fromkeys(trial["stimulusNum"] for trial in shown))
+        self.loadStatus = QLabel()
+        self.loadStatus.setObjectName("sliderEnd")
+        layout.addWidget(self.loadStatus)
+        self.timer = QTimer(self)
+        self.timer.setInterval(self.rate.currentData())
+        self.timer.timeout.connect(self.step)
+        # the image thread: the stimulus numbers wanted, the most wanted last (it outlives this widget only until it next wakes)
+        self.wanted, self.wantedLock, self.wake, self.closed = [], Lock(), Event(), {"closed": False}
+        closed, wake = self.closed, self.wake
+        self.destroyed.connect(lambda *_: (closed.update(closed=True), wake.set()))
+        self.imageLoaded.connect(self.receiveImage, Qt.QueuedConnection)
+        self.slider.setState(0, len(trials), of=f"of {len(trials)}")
+        self.showTrial(0)
+        self.updateLoadStatus()
+        self.wake.set()
+        Thread(target=self.loadImages, name="pglStimulusImages", daemon=True).start()
+
+    # =====================================================================
+    def loadImages(self):
+        """Thread: load the wanted images (the most recently wanted first), and otherwise the rest in the order they were shown, sending each as a QImage (imageLoaded)."""
+        done, loadedBytes = set(), 0
+        while True:
+            if self.closed["closed"]: return
+            with self.wantedLock:
+                number = None
+                while self.wanted and number is None:
+                    candidate = self.wanted.pop()
+                    if candidate not in done: number = candidate
+                # nothing wanted now: the next image not yet loaded, while there is memory for it
+                if number is None and loadedBytes < self.BACKGROUND_BYTES: number = next((candidate for candidate in self.order if candidate not in done), None)
+                if number is None: self.wake.clear()
+            if number is None:
+                self.wake.wait()
+                continue
+            done.add(number)
+            image, info, problem = None, None, ""
+            try:
+                # loading an image prints where it is read from: keep that out of the viewer's output
+                stimulus = self.database.stimuli[number]
+                with _pglThreadOutput.capture(StringIO()):
+                    original = stimulus.img
+                info = self.imageInfo(stimulus, original)
+                picture = original.convert("RGBA")
+                image = QImage(picture.tobytes("raw", "RGBA"), picture.width, picture.height, 4 * picture.width, QImage.Format_RGBA8888).copy()
+                loadedBytes += 4 * picture.width * picture.height
+            except Exception as error:
+                problem = f"Could not load image {number}: {pglMessages.formatError(error)}"
+            if self.closed["closed"]: return
+            try:
+                self.imageLoaded.emit(number, (image, info), problem)
+            except RuntimeError:
+                return  # the viewer has closed
+
+    # =====================================================================
+    def want(self, trialIndex):
+        """Ask the image thread for a trial's image and the next few (the trial's first)."""
+        numbers = []
+        for index in list(range(trialIndex + self.PREFETCH, trialIndex, -1)) + [trialIndex]:
+            if 0 <= index < len(self.trials) and not self.trials[index]["blank"]: numbers.append(self.trials[index]["stimulusNum"])
+        numbers = [number for number in numbers if number not in self.pixmaps and number not in self.problems]
+        if not numbers: return
+        with self.wantedLock:
+            self.wanted = [number for number in self.wanted if number not in numbers] + numbers
+            self.wake.set()
+
+    # =====================================================================
+    @Slot(int, object, str)
+    def receiveImage(self, number, loaded, problem):
+        """An image has loaded (loaded: (QImage, its info)): keep it, and show it if its trial is shown."""
+        image, info = loaded
+        if info is not None: self.info[number] = info
+        if image is not None: self.pixmaps[number] = QPixmap.fromImage(image)
+        else: self.problems[number] = problem
+        self.updateLoadStatus()
+        trial = self.trials[self.slider.slider.value()]
+        if not trial["blank"] and trial["stimulusNum"] == number: self.showTrial(self.slider.slider.value())
+
+    # =====================================================================
+    # bits per channel of PIL image modes
+    MODE_BITS = {"1": 1, "L": 8, "LA": 8, "P": 8, "PA": 8, "RGB": 8, "RGBA": 8, "RGBX": 8, "CMYK": 8, "YCbCr": 8, "LAB": 8, "HSV": 8, "I;16": 16, "I;16B": 16, "I;16L": 16, "I": 32, "F": 32}
+
+    # =====================================================================
+    @classmethod
+    def imageInfo(cls, stimulus, picture):
+        """Thread: what an image is, as a line (fixed width fields): its size, mode and bits, file format and size, and the color tags it carries."""
+        size = f"{picture.width:>5} x {picture.height:<5}"
+        bits = cls.MODE_BITS.get(picture.mode)
+        mode = f"{picture.mode} {bits}-bit" if bits else picture.mode
+        fileText = picture.format or "image"
+        try:
+            if stimulus.filesystem is not None and stimulus.filename: fileText += f" {_pglCache.formatBytes(stimulus.filesystem.size(stimulus.filename))}"
+        except Exception:
+            pass
+        # its color: an embedded ICC profile, else PNG sRGB, gamma or chromaticity tags, else none
+        info, tags = picture.info or {}, []
+        if info.get("icc_profile"):
+            try:
+                from io import BytesIO
+                from PIL import ImageCms
+                description = ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(BytesIO(info["icc_profile"]))).strip()
+                tags.append(f"ICC profile {description!r}")
+            except Exception:
+                tags.append("an ICC profile (unreadable)")
+        if "srgb" in info: tags.append("sRGB tag")
+        # a PNG gAMA chunk stores the inverse of the decoding gamma (0.45455 for 2.2)
+        if info.get("gamma"): tags.append(f"gamma {1 / info['gamma']:.2f} (gAMA {info['gamma']:.5g})")
+        if info.get("chromaticity"): tags.append("chromaticity tag")
+        color = ", ".join(tag for tag in tags if tag) or "no color profile or tags (untagged)"
+        return f"Image {size} · {mode:<11} · {fileText:<12} · {color}"
+
+    # =====================================================================
+    def updateLoadStatus(self):
+        """Say how many of the images have loaded, and how many could not be."""
+        text = f"Images loaded: {len(self.pixmaps)} of {len(self.order)}"
+        if self.problems: text += f" ({len(self.problems)} could not be loaded)"
+        self.loadStatus.setText(text)
+
+    # =====================================================================
+    def showTrial(self, index):
+        """Show a trial: its image (or that it was blank) and what it was."""
+        if not 0 <= index < len(self.trials): return
+        trial = self.trials[index]
+        if trial["blank"]:
+            self.image.setPixmap(QPixmap())
+            self.image.setText("Blank trial\n(no image)")
+        elif trial["stimulusNum"] in self.pixmaps:
+            self.image.setPixmap(self.pixmaps[trial["stimulusNum"]].scaled(self.IMAGE_SIZE, self.IMAGE_SIZE, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.image.setPixmap(QPixmap())
+            self.image.setText(self.problems.get(trial["stimulusNum"], "Loading the image…"))
+        self.caption.setText(self.describe(trial))
+        self.want(index)
+
+    # =====================================================================
+    def describe(self, trial):
+        """Two lines, each field padded to its widest in the run: what a trial showed (and which showing of it), and when it was completed."""
+        widths = self.widths
+        first = f"Trial {trial['trialNum']:>{widths['trial']}} of {len(self.trials)} · "
+        # what it showed: the image, its number in the run's stimuli, and where it came from
+        imageWidth = widths["name"] + len(" · image ") + widths["number"] + (len(" · ") + widths["source"] if widths["source"] else 0)
+        presentationWidth = len("Presentation ") + 2 * widths["count"] + len(" of ")
+        if trial["blank"]:
+            first += f"{'Blank (no image)':<{imageWidth}}"
+            second = f"{'Blank trial':<{presentationWidth}}"
+        else:
+            what = f"{trial['name']:<{widths['name']}} · image {trial['stimulusNum']:>{widths['number']}}"
+            if widths["source"]: what += f" · {trial.get('source') or '':<{widths['source']}}"
+            first += what
+            showing, count = trial.get("presentation", (1, 1))
+            presentation = f"Presentation {showing:>{widths['count']}} of {count}"
+            second = f"{presentation:<{presentationWidth}}"
+        second += f" · {trial['status']}"
+        if trial["completedAt"]:
+            try:
+                completed = datetime.fromisoformat(trial["completedAt"])
+                completed = completed.astimezone(self.zone) if self.zone is not None else completed.astimezone()
+                second += f" at {completed:%H:%M:%S}.{completed.microsecond // 10000:02d}"
+                if trial.get("elapsed") is not None: second += f", {trial['elapsed']:>{widths['elapsed']}.1f} s after the first trial"
+            except ValueError:
+                second += f" at {trial['completedAt']}"
+        # what the image itself is, once it has loaded
+        if trial["blank"]: third = ""
+        else: third = self.info.get(trial["stimulusNum"]) or ("Image " + self.problems.get(trial["stimulusNum"], "loading…"))
+        return f"{first}\n{second}\n{third}"
+
+    # =====================================================================
+    def step(self):
+        """Playing: the next trial, stopping at the last."""
+        index = self.slider.slider.value() + 1
+        if index >= len(self.trials):
+            self.play(False)
+            return
+        self.slider.slider.setValue(index)
+
+    # =====================================================================
+    def play(self, playing):
+        """Start or stop stepping through the trials (from the first if at the last)."""
+        self.slider.setPlaying(playing)
+        if not playing:
+            self.timer.stop()
+            return
+        if self.slider.slider.value() >= len(self.trials) - 1: self.slider.slider.setValue(0)
+        self.timer.start()
+
+    # =====================================================================
+    def keyPressEvent(self, event):
+        """Left and right arrows step through the trials; space plays."""
+        if event.key() in (Qt.Key_Left, Qt.Key_Right):
+            self.play(False)
+            self.slider.slider.setValue(self.slider.slider.value() + (1 if event.key() == Qt.Key_Right else -1))
+        elif event.key() == Qt.Key_Space:
+            self.play(not self.timer.isActive())
+        else:
+            super().keyPressEvent(event)
+
+
+###########################################################################
 # Database viewer
 ###########################################################################
 class _pglCacheLimitsDialog(QDialog):
@@ -1159,7 +1425,7 @@ class pglDatabaseViewer(QDialog):
                      ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
                      ("session.history(showProducts=True)", "historyProducts"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
-    RUN_VIEWS = (("Summary", "summary"), ("Settings", "settings"), ("Task code", "code"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
+    RUN_VIEWS = (("Summary", "summary"), ("Settings", "settings"), ("Task code", "code"), ("Stimuli", "stimuli"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
     SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
@@ -1182,6 +1448,7 @@ class pglDatabaseViewer(QDialog):
             QWidget#runDetails { background-color: #1e1f22; }
             QLabel#runPrint { color: #eaecef; }
             QLabel#runProblem { color: #ff7b72; }
+            QLabel#stimulusImage { background-color: #2b2d31; border: 1px solid #3a3d42; color: #9aa0a6; }
             QWidget#cachePage QPushButton { min-width: 0px; padding: 5px 12px; }
             QLabel#cacheHeading { color: #ffffff; font-weight: bold; }
             QLabel#cacheGroup { color: #eaecef; }
@@ -1425,6 +1692,8 @@ class pglDatabaseViewer(QDialog):
         self.shownRun = None
         # the task last chosen in the Task code view, shown for other runs that have it
         self.codeTaskName = None
+        # and in the Stimuli view
+        self.stimulusTaskName = None
         # session reads happen on one background thread; capture its printing per thread
         self.sessionWorkers = _pglSessionWorkers()
         # display() draws with matplotlib, which is not safe on two threads at once
@@ -2526,7 +2795,7 @@ class pglDatabaseViewer(QDialog):
         if view is not None:
             self.displayView(key, view)
             return
-        what = {"summary": "summary", "settings": "settings", "code": "task code"}.get(mode, f"{mode}()")
+        what = {"summary": "summary", "settings": "settings", "code": "task code", "stimuli": "stimuli"}.get(mode, f"{mode}()")
         self.showPaneMessage(f"Loading {self.viewKind(runIndex)} {what}…", self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
         settingsName = self.databaseSelector.currentText() or None
@@ -3324,6 +3593,21 @@ class pglDatabaseViewer(QDialog):
             if not tasks and not problem: problem = f"Run {runIndex} has no tasks."
             self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "code": tasks})
             return
+        if kind == "run" and mode == "stimuli":
+            # the images each task with a stimulus database showed, trial by trial (see stimulusPage)
+            # times in the run's own time zone (from when it started), as the run boxes show them
+            started = getattr(getattr(target, "data", None), "startDateTime", None)
+            if isinstance(started, str):
+                try: started = datetime.fromisoformat(started)
+                except ValueError: started = None
+            zone = started.tzinfo if isinstance(started, datetime) and started.tzinfo is not None else next((record["startDateTime"].tzinfo for record in self.runCache.get(sessionID, []) if record.get("startDateTime") is not None), None)
+            try:
+                tasks, problem = self.runStimuli(target), ""
+            except Exception as error:
+                tasks, problem = [], f"Could not read the stimuli of run {runIndex}: {pglMessages.formatError(error)}"
+            if not tasks and not problem: problem = f"None of run {runIndex}'s tasks saved a stimulus database (task.stimulusDatabase), so there are no stimuli to show."
+            self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "stimuli": tasks, "zone": zone})
+            return
         if mode == "print":
             try:
                 with _pglThreadOutput.capture(output):
@@ -3446,13 +3730,158 @@ class pglDatabaseViewer(QDialog):
         bar.setValue(int(y - 6))
 
     # =====================================================================
+    @staticmethod
+    def runStimuli(run):
+        """Worker: each of a run's tasks with a stimulus database (task.stimulusDatabase), for the Stimuli view.
+
+        Returns [{"name", "main", "database", "header" (what print() would
+        say about it), "trials" [{"trialNum", "stimulusNum", "blank", "name",
+        "source", "status", "completedAt", "elapsed", "presentation" (this
+        trial's showing of its stimulus and how many times the run showed
+        it: (1, 2), ...)}]}]. Reads the first image (for its size); the
+        viewer loads the rest.
+        """
+        from collections import Counter
+        tasks = []
+        for index, task in enumerate(run.tasks or []):
+            database = getattr(task, "stimulusDatabase", None)
+            if database is None: continue
+            settings = getattr(task, "settings", None)
+            name = getattr(settings, "taskName", "") or f"Task {index}"
+            main = bool(getattr(settings, "isMainTask", False))
+            stimuli, trials = list(database.stimuli or []), list(database.trials or [])
+
+            def sourceOf(stimulus):
+                """Where a stimulus came from, e.g. "imgBrick 134" (its dataset and index in the original file)."""
+                info = dict(getattr(stimulus, "sourceInfo", None) or {})
+                if info.get("datasetPath") is not None and info.get("imageIndex") is not None: return f"{info['datasetPath']} {info['imageIndex']}"
+                if info.get("filename"): return os.path.basename(str(info["filename"]))
+                return ""
+
+            times = []
+            for trial in trials:
+                try: times.append(datetime.fromisoformat(trial.completedAt) if trial.completedAt else None)
+                except (TypeError, ValueError): times.append(None)
+            first = next((time for time in times if time is not None), None)
+            records = [{"trialNum": trial.trialNum, "stimulusNum": trial.stimulusNum, "blank": trial.isBlank,
+                        "name": "" if trial.isBlank or trial.stimulus is None else trial.stimulus.name,
+                        "source": "" if trial.isBlank or trial.stimulus is None else sourceOf(trial.stimulus),
+                        "status": trial.status, "completedAt": trial.completedAt,
+                        "elapsed": (time - first).total_seconds() if time is not None and first is not None else None}
+                       for trial, time in zip(trials, times)]
+            # which showing of its stimulus each trial was, of how many
+            counts, seen = Counter(record["stimulusNum"] for record in records if not record["blank"]), Counter()
+            for record in records:
+                if record["blank"]: continue
+                seen[record["stimulusNum"]] += 1
+                record["presentation"] = (seen[record["stimulusNum"]], counts[record["stimulusNum"]])
+
+            # the header: what was saved, how the trials used it, and where the images came from
+            shown = Counter(trial.stimulusNum for trial in trials if not trial.isBlank)
+            blanks = sum(1 for trial in trials if trial.isBlank)
+            statuses = Counter(trial.status for trial in trials)
+            size = ""
+            if stimuli:
+                try:
+                    with _pglThreadOutput.capture(StringIO()): picture = stimuli[0].img
+                    size = f", {picture.width} x {picture.height} {picture.mode}"
+                except Exception as error:
+                    size = f" (could not read the first: {pglMessages.formatError(error)})"
+            sources = Counter((str((stimulus.sourceInfo or {}).get("filename") or ""), (stimulus.sourceInfo or {}).get("datasetPath")) for stimulus in stimuli)
+            conditions = Counter(stimulus.condition for stimulus in stimuli if getattr(stimulus, "condition", ""))
+            lines = [("Task", f"{name} (main task)" if main else name),
+                     ("Stimuli", f"{len(stimuli)} saved with the run ({type(database).__name__}){size}"),
+                     ("Trials", f"{len(trials)}: {len(trials) - blanks} with a stimulus, {blanks} blank" + ("".join(f", {count} {status}" for status, count in sorted(statuses.items())) if statuses else ""))]
+            if shown: lines.append(("Repeated", f"{sum(1 for count in shown.values() if count > 1)} stimuli shown more than once (at most {max(shown.values())} times)"))
+            for (filename, dataset), count in sorted(sources.items(), key=lambda item: -item[1]):
+                if filename: lines.append(("Source", f"{filename}" + (f", dataset {dataset}" if dataset else "") + f" ({count} stimuli)"))
+            if conditions: lines.append(("Conditions", ", ".join(f"{condition}: {count}" for condition, count in sorted(conditions.items()))))
+            # how PGL was set to convert the images' colors to the display (settings saved with the run)
+            runSettings = getattr(run, "settings", None)
+            if runSettings is not None:
+                names = ("colorManagement", "imageColorProfile", "imageGamma")
+                missing = [name for name in names if name in (getattr(runSettings, "_pglMissingFields", None) or ())]
+                if len(missing) == len(names): lines.append(("Shown with", "color settings not recorded (the run was saved before PGL had colorManagement, imageColorProfile and imageGamma)"))
+                else: lines.append(("Shown with", ", ".join(f"{name} {'not recorded' if name in missing else getattr(runSettings, name, '?')}" for name in names)))
+            completed = [time for time in times if time is not None]
+            if completed: lines.append(("Duration", f"{(max(completed) - min(completed)).total_seconds():.1f} s from the first trial completed to the last"))
+            width = max(len(label) for label, _ in lines)
+            header = "\n".join(f"  {label:<{width}} : {text}" for label, text in lines)
+            tasks.append({"name": name, "main": main, "database": database, "header": header, "trials": records})
+        return tasks
+
+    # =====================================================================
+    def addTaskChooser(self, layout, tasks, remembered, what, show):
+        """Add a dropdown of a view's tasks to a page's layout (a heading if there is only one), calling show(index) when one is chosen.
+
+        Returns the index to show first: the task last chosen in this view
+        (the viewer attribute named by remembered) if the run has one of that
+        name, else its main task, else its first.
+        """
+        names = [entry["name"] for entry in tasks]
+        chosen = names.index(getattr(self, remembered)) if getattr(self, remembered) in names else next((index for index, entry in enumerate(tasks) if entry["main"]), 0)
+        if len(tasks) > 1:
+            row = QHBoxLayout()
+            row.setContentsMargins(8, 6, 8, 0)
+            label = QLabel("Task")
+            label.setObjectName("runPrint")
+            row.addWidget(label)
+            selector = QComboBox()
+            for entry in tasks: selector.addItem(f"{entry['name']} (main task)" if entry["main"] else entry["name"])
+            selector.setCurrentIndex(chosen)
+            selector.setToolTip(f"The task whose {what} is shown")
+            def choose(index):
+                if index < 0: return
+                setattr(self, remembered, names[index])
+                show(index)
+            selector.currentIndexChanged.connect(choose)
+            row.addWidget(selector)
+            row.addStretch()
+            layout.addLayout(row)
+        else:
+            heading = QLabel(f"{tasks[0]['name']} (main task)" if tasks[0]["main"] else tasks[0]["name"])
+            heading.setObjectName("cacheHeading")
+            heading.setContentsMargins(8, 6, 8, 0)
+            layout.addWidget(heading)
+        return chosen
+
+    # =====================================================================
+    def stimulusPage(self, tasks, layout, zone):
+        """Add the Stimuli view's contents to a page's layout: a dropdown of the tasks (if more than one has stimuli), the chosen task's header, then its trials' images."""
+        holder = QWidget()
+        holderLayout = QVBoxLayout(holder)
+        holderLayout.setContentsMargins(0, 0, 0, 0)
+        holderLayout.setSpacing(6)
+
+        def show(index):
+            # a new header and viewer for the task (the old ones go, and their image thread with them)
+            while holderLayout.count():
+                widget = holderLayout.takeAt(0).widget()
+                if widget is not None: widget.deleteLater()
+            entry = tasks[index]
+            header = QLabel(self.ansiToHtml(entry["header"]))
+            header.setObjectName("runPrint")
+            header.setTextFormat(Qt.RichText)
+            header.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            header.setContentsMargins(8, 0, 8, 0)
+            holderLayout.addWidget(header)
+            if entry["trials"]: holderLayout.addWidget(_pglStimulusViewer(entry["database"], entry["trials"], zone))
+            else:
+                note = QLabel("No trials were recorded for these stimuli.")
+                note.setObjectName("runProblem")
+                note.setContentsMargins(8, 0, 8, 0)
+                holderLayout.addWidget(note)
+
+        chosen = self.addTaskChooser(layout, tasks, "stimulusTaskName", "stimuli", show)
+        layout.addWidget(holder)
+        show(chosen)
+
+    # =====================================================================
     def codePage(self, tasks, layout):
         """Add the Task code view's contents to a page's layout: a dropdown of the tasks (if there is more than one), then the chosen task's code, highlighted.
 
         Shows the task last chosen here if the run has one of that name, else its main task, else its first.
         """
-        names = [entry["name"] for entry in tasks]
-        chosen = names.index(self.codeTaskName) if self.codeTaskName in names else next((index for index, entry in enumerate(tasks) if entry["main"]), 0)
         code = QLabel()
         code.setObjectName("runPrint")
         code.setTextFormat(Qt.RichText)
@@ -3481,29 +3910,7 @@ class pglDatabaseViewer(QDialog):
             if entry["source"] is not None and entry.get("classLine"):
                 QTimer.singleShot(0, partial(self.scrollToCodeLine, code, entry["classLine"], len(entry["source"].rstrip("\n").split("\n"))))
 
-        if len(tasks) > 1:
-            row = QHBoxLayout()
-            row.setContentsMargins(8, 6, 8, 0)
-            label = QLabel("Task")
-            label.setObjectName("runPrint")
-            row.addWidget(label)
-            selector = QComboBox()
-            for entry in tasks: selector.addItem(f"{entry['name']} (main task)" if entry["main"] else entry["name"])
-            selector.setCurrentIndex(chosen)
-            selector.setToolTip("The task whose code is shown")
-            def choose(index):
-                if index < 0: return
-                self.codeTaskName = names[index]
-                show(index)
-            selector.currentIndexChanged.connect(choose)
-            row.addWidget(selector)
-            row.addStretch()
-            layout.addLayout(row)
-        else:
-            heading = QLabel(f"{tasks[0]['name']} (main task)" if tasks[0]["main"] else tasks[0]["name"])
-            heading.setObjectName("cacheHeading")
-            heading.setContentsMargins(8, 6, 8, 0)
-            layout.addWidget(heading)
+        chosen = self.addTaskChooser(layout, tasks, "codeTaskName", "code", show)
         show(chosen)
         layout.addWidget(code)
         # the pane widens to show about 100 columns of code (see displayView)
@@ -3544,7 +3951,7 @@ class pglDatabaseViewer(QDialog):
         sessionID, runIndex, _ = key
         page = self.viewPage(view)
         # settings dialogs need their width: the pane widens to fit them (if there is room), else they scroll sideways
-        dialogs = bool(view.get("settings"))
+        dialogs = bool(view.get("settings") or view.get("stimuli"))
         # code keeps its lines whole, scrolling sideways when they are wider than the pane
         self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if dialogs or view.get("code") else Qt.ScrollBarAlwaysOff)
         self.runDisplay.setWidget(page)
@@ -3586,6 +3993,7 @@ class pglDatabaseViewer(QDialog):
             heading.setContentsMargins(8, 6, 8, 0)
             layout.addWidget(heading)
         if view.get("code"): details.setProperty("codeWidth", self.codePage(view["code"], layout))
+        if view.get("stimuli"): self.stimulusPage(view["stimuli"], layout, view.get("zone"))
         for heading, settings in view.get("settings", []):
             # each in its dialog, as it was set, but read-only
             title = QLabel(heading)
@@ -3621,7 +4029,7 @@ class pglDatabaseViewer(QDialog):
         printed.setObjectName("runPrint")
         printed.setTextFormat(Qt.RichText)
         text = self.withoutProgress(view["printed"]).strip("\n")
-        if text.strip() or not (view["problem"] or view["figures"] or view.get("settings") or view.get("code")): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
+        if text.strip() or not (view["problem"] or view["figures"] or view.get("settings") or view.get("code") or view.get("stimuli")): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
         printed.setWordWrap(True)
         printed.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         printed.setTextInteractionFlags(Qt.TextSelectableByMouse)
