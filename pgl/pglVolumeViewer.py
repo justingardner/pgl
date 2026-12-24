@@ -76,6 +76,8 @@ class _pglViewerVolume:
     nothing is written back to the source.
     """
     FRAME_CACHE = 12
+    # the most slices a scan can have to be shown in its own plane (fewSliceView), as scouts of 1 to 5 slices are
+    FEW_SLICES = 8
     # maps computed from a scan of several frames (computedMap()): their short names (menus, the info line) and colorbar labels
     COMPUTED_MAPS = {"tsnr": "tSNR"}
     COMPUTED_LABELS = {"tsnr": "Temporal signal-to-noise ratio (mean / sd)"}
@@ -314,6 +316,17 @@ class _pglViewerVolume:
             obliquity = [math.degrees(math.acos(min(1.0, abs(unit[w, voxelAxis[w]])))) for w in range(3)]
             self._orientation = (voxelAxis, direction, obliquity)
         return self._orientation
+
+    # =====================================================================
+    def fewSliceView(self):
+        """For a scan of a few slices (e.g. a scout): the view that shows its slices whole ("sagittal", "coronal" or "axial"); otherwise None.
+
+        A few slices: FEW_SLICES or fewer along one voxel axis, with the other two at least four times as many.
+        """
+        thin = [k for k in range(3) if self.shape3[k] <= self.FEW_SLICES and all(self.shape3[j] >= 4 * self.shape3[k] for j in range(3) if j != k)]
+        if len(thin) != 1: return None
+        voxelAxis = self.orientation()[0]
+        return next((view for view in VIEW_NAMES if voxelAxis[VIEW_AXES[view][0]] == thin[0]), None)
 
     # =====================================================================
     def orientationString(self):
@@ -1258,7 +1271,8 @@ class pglVolumeViewer(QDialog):
     Controls:
         View: three views (click one to move the others), three views with
             3D, 3D, a single sagittal, coronal or axial plane, or all slices,
-            frames or scans at once.
+            frames or scans at once. With a single plane chosen, a scan of
+            a few slices (8 or fewer, e.g. a scout) is shown in its own plane.
         Position: sliders and boxes for each slice (voxel indices, from 0)
             and for magnet coordinates (mm); click or drag in a view, scroll
             to step its slice. Arrow keys step the slice (up/down) and the
@@ -1316,6 +1330,8 @@ class pglVolumeViewer(QDialog):
         self.cursor = [size // 2 for size in self.vol.shape3]
         self.world = self.vol.voxelToWorld(self.cursor)
         self.mode = "three"
+        # the view mode last chosen (saved with the preferences); the mode shown can differ, e.g. a scout shown in its own plane
+        self.chosenMode = self.mode
         self.previousMultiMode = "three"
         self.montageOrientation = "axial"
         self.colormap, self.gamma = "gray", 1.0
@@ -1705,6 +1721,10 @@ class pglVolumeViewer(QDialog):
         mode = self.preferences.value("viewMode")
         if mode in dict((data, label) for label, data in self.VIEW_MODES) and self.modeAvailable(mode): self.mode = mode
         if self.mode in self.SINGLE_VIEWS or self.mode in ("three", "multi", "3d"): self.previousMultiMode = self.mode if self.mode in ("three", "multi", "3d") else "three"
+        self.chosenMode = self.mode
+        # a scan of a few slices (e.g. a scout) opens in its own plane when a single plane is chosen
+        thinView = self.vol.fewSliceView()
+        if thinView is not None and self.mode in self.SINGLE_VIEWS: self.mode = self.activeView = thinView
         colormap = self.preferences.value("colormap")
         if colormap in COLORMAPS: self.colormap = colormap
         colormap = self.preferences.value("overlay/colormap")
@@ -1734,7 +1754,7 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def savePreferences(self, *args):
         self.preferences.setValue("geometry", self.saveGeometry())
-        self.preferences.setValue("viewMode", self.mode)
+        self.preferences.setValue("viewMode", self.chosenMode)
         self.preferences.setValue("colormap", self.colormap)
         self.preferences.setValue("montageOrientation", self.montageOrientation)
         self.preferences.setValue("crosshair", self.crosshair)
@@ -1796,11 +1816,14 @@ class pglVolumeViewer(QDialog):
         for index in range(self.viewSelector.count()):
             item = model.item(index) if hasattr(model, "item") else None
             if item is not None: item.setEnabled(self.modeAvailable(self.viewSelector.itemData(index)))
-        if not self.modeAvailable(self.mode): self.setMode(self.previousMultiMode)
+        if not self.modeAvailable(self.mode): self.setMode(self.previousMultiMode, chosen=False)
 
     # =====================================================================
-    def setMode(self, mode):
-        if mode is None or mode == self.mode or not self.modeAvailable(mode): return
+    def setMode(self, mode, *, chosen=True):
+        """Show a view mode; chosen: picked by the user (saved with the preferences), not by the viewer (e.g. for a scout)."""
+        if mode is None or not self.modeAvailable(mode): return
+        if chosen: self.chosenMode = mode
+        if mode == self.mode: return
         if mode in ("three", "multi", "3d"): self.previousMultiMode = mode
         if mode in self.SINGLE_VIEWS: self.activeView = mode
         self.mode = mode
@@ -1837,6 +1860,9 @@ class pglVolumeViewer(QDialog):
             self._frameSeries = {}
             self.refreshHeader()
             self.updateModeChoices()
+            # a scan of a few slices shown in a single plane: show its own plane
+            thinView = self.vol.fewSliceView()
+            if thinView is not None and self.mode in self.SINGLE_VIEWS: self.setMode(thinView, chosen=False)
             if isinstance(self.overlayChoice, str): self.requestStatistics(self.scanIndex)
             self.syncOverlayChoices()
         with QSignalBlocker(self.scanSelector): self.scanSelector.setCurrentIndex(self.scanIndex)
