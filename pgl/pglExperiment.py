@@ -1060,8 +1060,9 @@ class pglExperimentBase(pglStateDataSettings):
     def _findCalibrationDir(self, calibrationType):
         '''
         Local directory of the calibration copy saved in the run folder (calibrations/<type>),
-        or None. Runs on remote storage, such as database checkpoints, are first copied to
-        a local temporary directory.
+        or None. A database checkpoint's copy is its verified files in the session cache
+        (shared with other sessions' caches and reused on later loads). Runs on other
+        remote storage are first copied to a local temporary directory.
         '''
         fullDataPath = getattr(self, "fullDataPath", None)
         if not fullDataPath: return None
@@ -1073,8 +1074,18 @@ class pglExperimentBase(pglStateDataSettings):
             directory = Path(str(fullDataPath)).expanduser() / "calibrations" / calibrationType
             return directory if (directory / "calibration.json").is_file() else None
 
-        # remote run folder: copy it to a local temporary directory for loading
         source = posixpath.join(str(fullDataPath), "calibrations", calibrationType)
+
+        # database checkpoint: its files together in the session cache (or in place, in storage on this computer)
+        if hasattr(filesystem, "localBundle"):
+            try:
+                if not filesystem.exists(posixpath.join(source, "calibration.json")): return None
+                return self._localBundleDir(filesystem, source, "calibration.json")
+            except Exception as error:
+                pglMessages.warning(f"Could not get the saved {calibrationType} calibration from {source}: {error}")
+                return None
+
+        # other remote run folder: copy it to a local temporary directory for loading
         try:
             if not filesystem.exists(posixpath.join(source, "calibration.json")): return None
             destination = Path(tempfile.mkdtemp(prefix=f"pglCalibration_{calibrationType}_"))
@@ -1092,6 +1103,21 @@ class pglExperimentBase(pglStateDataSettings):
             pglMessages.warning(f"Could not copy the saved {calibrationType} calibration from {source}: {error}")
             return None
         return destination
+
+    # ================================================================
+    @staticmethod
+    def _localBundleDir(filesystem, source, entrypoint):
+        '''
+        Local directory holding every file under source (a folder of a checkpoint
+        filesystem), laid out as in the checkpoint, from filesystem.localBundle
+        '''
+        records, walkRoot = [], None
+        for current, _, fileNames in filesystem.walk(source, detail=False):
+            # walk returns the root first, in the filesystem's own path form
+            if walkRoot is None: walkRoot = current
+            relative = posixpath.relpath(current, walkRoot)
+            records += [{"name": fileName if relative == "." else posixpath.join(relative, fileName)} for fileName in fileNames]
+        return Path(filesystem.localBundle(walkRoot, records, entrypoint)).parent
 
 
 ##############################################

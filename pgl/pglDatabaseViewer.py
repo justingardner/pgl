@@ -1425,7 +1425,7 @@ class pglDatabaseViewer(QDialog):
                      ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
                      ("session.history(showProducts=True)", "historyProducts"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
-    RUN_VIEWS = (("Summary", "summary"), ("Settings", "settings"), ("Task code", "code"), ("Stimuli", "stimuli"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
+    RUN_VIEWS = (("Summary", "summary"), ("Settings", "settings"), ("Task code", "code"), ("Stimuli", "stimuli"), ("Calibrations", "calibrations"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
     SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
@@ -1447,6 +1447,7 @@ class pglDatabaseViewer(QDialog):
             QScrollArea#runDisplay { background-color: #1e1f22; border: 1px solid #3a3d42; }
             QWidget#runDetails { background-color: #1e1f22; }
             QLabel#runPrint { color: #eaecef; }
+            QScrollArea#runPrintScroll, QScrollArea#runPrintScroll > QWidget, QScrollArea#runPrintScroll > QWidget > QLabel { background: transparent; }
             QLabel#runProblem { color: #ff7b72; }
             QLabel#stimulusImage { background-color: #2b2d31; border: 1px solid #3a3d42; color: #9aa0a6; }
             QWidget#cachePage QPushButton { min-width: 0px; padding: 5px 12px; }
@@ -2795,7 +2796,7 @@ class pglDatabaseViewer(QDialog):
         if view is not None:
             self.displayView(key, view)
             return
-        what = {"summary": "summary", "settings": "settings", "code": "task code", "stimuli": "stimuli"}.get(mode, f"{mode}()")
+        what = {"summary": "summary", "settings": "settings", "code": "task code", "stimuli": "stimuli", "calibrations": "calibrations"}.get(mode, f"{mode}()")
         self.showPaneMessage(f"Loading {self.viewKind(runIndex)} {what}…", self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
         settingsName = self.databaseSelector.currentText() or None
@@ -3593,6 +3594,14 @@ class pglDatabaseViewer(QDialog):
             if not tasks and not problem: problem = f"Run {runIndex} has no tasks."
             self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "code": tasks})
             return
+        if kind == "run" and mode == "calibrations":
+            # the display calibrations saved with the run: a summary, then each one's printout and plots
+            try:
+                sections, problem = self.runCalibrations(target, runIndex), ""
+            except Exception as error:
+                sections, problem = [], f"Could not read the calibrations of run {runIndex}: {pglMessages.formatError(error)}"
+            self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "sections": sections})
+            return
         if kind == "run" and mode == "stimuli":
             # the images each task with a stimulus database showed, trial by trial (see stimulusPage)
             # times in the run's own time zone (from when it started), as the run boxes show them
@@ -3728,6 +3737,101 @@ class pglDatabaseViewer(QDialog):
         # the line's top, with a little space above it (the scroll bar stops at the end of the code)
         y = code.mapTo(page, QPoint(0, 0)).y() + margins.top() + (line - 1) * lineHeight
         bar.setValue(int(y - 6))
+
+    # =====================================================================
+    def runCalibrations(self, run, runIndex):
+        """Worker: the display calibrations saved with a run (in its calibrations/ folder), as sections for the Calibrations view.
+
+        Returns [{"heading", "printed", "figures" [(figure, nRows)], "problem"}]:
+        first a summary (which calibration of each type it ran with, then
+        run.getDisplayCalibrations().print()), then each saved calibration's
+        print() and display(), with a section for each further view it lists in
+        getDisplayViews() (gamma validations, bit depth, channel curves, color
+        and image validations). The temporal calibration prints its timing
+        report from display(); its print() would list every recorded frame.
+        """
+        import warnings
+        import matplotlib
+        import matplotlib.pyplot as plt
+        from matplotlib.figure import Figure
+
+        types = (("luminance", "Luminance calibration"), ("spectrum", "Spectral calibration"), ("temporal", "Temporal calibration"))
+        state = run._getSavedState()
+        chosen = dict(getattr(state, "calibrations", None) or {})
+        loaded = {}
+        output = StringIO()
+        with _pglThreadOutput.capture(output), pglMessages.collectWarnings():
+            for calibrationType, _ in types: loaded[calibrationType] = run._getCalibration(calibrationType)
+        if not any(loaded.values()):
+            selected = ", ".join(f"{calibrationType} {name}" for calibrationType, name in chosen.items() if name and name != "None")
+            why = f"Its state names {selected}, but no copies are in its calibrations/ folder." if selected else "Its display had no calibrations selected, or it was saved before PGL kept a copy of them with each run (December 12, 2026)."
+            return [{"heading": "", "printed": "", "figures": [], "problem": f"Run {runIndex} saved no display calibrations. {why}"}]
+
+        # the summary: which calibration of each type the run used, then how drawn colors convert (display, gamma table, white)
+        lines = []
+        for calibrationType, label in types:
+            name = chosen.get(calibrationType)
+            lines.append(f"{label.split()[0]:<10}: {name or 'none'}" + ("" if loaded[calibrationType] is not None else ("  (no copy saved with the run)" if name and name != "None" else "")))
+        summary = StringIO()
+        with _pglThreadOutput.capture(summary), pglMessages.collectWarnings():
+            try:
+                run.getDisplayCalibrations().print()
+            except Exception as error:
+                print(f"Could not summarize the color conversions: {pglMessages.formatError(error)}")
+        sections = [{"heading": "Summary", "printed": "\n".join(lines) + "\n\n" + summary.getvalue(), "figures": [], "problem": ""}]
+
+        # each calibration: what it prints, then its plots, then each further view it has (validations, bit depth, channel curves)
+        def draw(calibration, view):
+            # its plots for one view, with what drawing them prints (pyplot here draws without windows: see main)
+            printed, figures, problem = StringIO(), [], ""
+            with _pglThreadOutput.capture(printed), pglMessages.collectWarnings():
+                try:
+                    with self.displayLock, warnings.catch_warnings(), matplotlib.rc_context({"figure.max_open_warning": 0}):
+                        warnings.simplefilter("ignore", UserWarning)
+                        before = set(plt.get_fignums())
+                        figure = plt.figure(figsize=(10, 6))
+                        if view is None: calibration.display(fig=figure)
+                        else: calibration.display(fig=figure, view=view)
+                        drawn = [figure] + [plt.figure(number) for number in plt.get_fignums() if number not in before and plt.figure(number) is not figure]
+                        for each in drawn: plt.close(each)  # the pane keeps them; pyplot need not
+                    figures = [(each, max(0.8, 2.3 * each.get_figheight() / each.get_figwidth())) for each in drawn if each.axes]
+                except Exception as error:
+                    problem = f"Could not plot it: {pglMessages.formatError(error)}"
+            return printed.getvalue(), figures, problem
+
+        for calibrationType, label in types:
+            calibration = loaded[calibrationType]
+            if calibration is None: continue
+            name = chosen.get(calibrationType)
+            heading = f"{label}: {name}" if name else label
+            printed, problem = StringIO(), ""
+            with _pglThreadOutput.capture(printed), pglMessages.collectWarnings():
+                try:
+                    if calibrationType != "temporal": calibration.print()
+                    else: print(self.temporalSummary(calibration))
+                except Exception as error: problem = f"Could not print it: {pglMessages.formatError(error)}"
+            try:
+                views = list(calibration.getDisplayViews()) if hasattr(calibration, "getDisplayViews") else []
+            except Exception as error:
+                views, problem = [], (problem + "\n" if problem else "") + f"Could not list its views: {pglMessages.formatError(error)}"
+            # the calibration itself, then (e.g.) "gamma 2.2 validation", "bit depth", "color validation" under headings of their own
+            drawnPrinted, figures, drawProblem = draw(calibration, None)
+            sections.append({"heading": heading, "printed": printed.getvalue() + drawnPrinted, "figures": figures, "problem": "\n".join(text for text in (problem, drawProblem) if text)})
+            for view in views:
+                if view == "calibration": continue
+                drawnPrinted, figures, drawProblem = draw(calibration, view)
+                sections.append({"heading": f"{heading}, {view}", "printed": drawnPrinted, "figures": figures, "problem": drawProblem})
+        return sections
+
+    # =====================================================================
+    @staticmethod
+    def temporalSummary(calibration):
+        """A few lines on what a temporal calibration recorded (its display() adds the timing report for photodiode analyses)."""
+        lines = [f"Recorded: {calibration.creationDateTime:%Y-%m-%d %H:%M:%S}" + (f" with {calibration.analogInputDescription}" if calibration.analogInputDescription else "")]
+        if calibration.frameRate: lines.append(f"Frame rate: {calibration.frameRate:g} Hz")
+        if calibration.stimulusDurationFrames: lines.append(f"Stimulus durations: {', '.join(str(frames) for frames in calibration.stimulusDurationFrames)} frames, {calibration.numRepeats} repeats each")
+        lines.append(f"Analysis: {calibration.analysisMethod} ({calibration.analysisStatus})")
+        return "\n".join(lines)
 
     # =====================================================================
     @staticmethod
@@ -3959,7 +4063,8 @@ class pglDatabaseViewer(QDialog):
         self.setPaneTitle(self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         self.paneStack.setCurrentWidget(self.runDisplay)
         if dialogs: self.widenPane(page.minimumSizeHint().width() + self.runDisplay.verticalScrollBar().sizeHint().width() - self.runDisplay.viewport().width())
-        elif page.property("codeWidth"): self.widenPane(page.property("codeWidth") + self.runDisplay.verticalScrollBar().sizeHint().width() - self.runDisplay.viewport().width())
+        # code (its longest line) and calibration plots (legible width) ask for a width of their own
+        elif page.property("wantedWidth"): self.widenPane(page.property("wantedWidth") + self.runDisplay.verticalScrollBar().sizeHint().width() - self.runDisplay.viewport().width())
 
     # =====================================================================
     def widenPane(self, extra):
@@ -3992,8 +4097,43 @@ class pglDatabaseViewer(QDialog):
             heading.setWordWrap(True)
             heading.setContentsMargins(8, 6, 8, 0)
             layout.addWidget(heading)
-        if view.get("code"): details.setProperty("codeWidth", self.codePage(view["code"], layout))
+        if view.get("code"): details.setProperty("wantedWidth", self.codePage(view["code"], layout))
+        if view.get("sections"): details.setProperty("wantedWidth", 820)
         if view.get("stimuli"): self.stimulusPage(view["stimuli"], layout, view.get("zone"))
+        for section in view.get("sections", []):
+            # a heading, what was printed, then its plots
+            if section["heading"]:
+                title = QLabel(section["heading"])
+                title.setObjectName("cacheHeading")
+                title.setContentsMargins(8, 10, 8, 0)
+                layout.addWidget(title)
+            if section["problem"]:
+                note = QLabel(section["problem"])
+                note.setObjectName("runProblem")
+                note.setWordWrap(True)
+                note.setContentsMargins(8, 0, 8, 0)
+                layout.addWidget(note)
+            text = self.withoutProgress(section["printed"]).strip("\n")
+            if text.strip():
+                printedSection = QLabel(self.ansiToHtml(text))
+                printedSection.setObjectName("runPrint")
+                printedSection.setTextFormat(Qt.RichText)
+                printedSection.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                printedSection.setContentsMargins(8, 0, 8, 0)
+                # tables (e.g. color validations) keep their lines whole, scrolling sideways on their own so the plots keep the pane's width
+                sideways = QScrollArea()
+                sideways.setObjectName("runPrintScroll")
+                sideways.setFrameShape(QFrame.NoFrame)
+                sideways.setWidget(printedSection)
+                sideways.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                sideways.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+                printedSection.adjustSize()
+                sideways.setFixedHeight(printedSection.height() + sideways.horizontalScrollBar().sizeHint().height())
+                layout.addWidget(sideways)
+            for figure, nRows in section["figures"]:
+                canvas = _pglScrollingCanvas(figure)
+                canvas.setMinimumHeight(int(260 * nRows))
+                layout.addWidget(canvas)
         for heading, settings in view.get("settings", []):
             # each in its dialog, as it was set, but read-only
             title = QLabel(heading)
@@ -4029,7 +4169,7 @@ class pglDatabaseViewer(QDialog):
         printed.setObjectName("runPrint")
         printed.setTextFormat(Qt.RichText)
         text = self.withoutProgress(view["printed"]).strip("\n")
-        if text.strip() or not (view["problem"] or view["figures"] or view.get("settings") or view.get("code") or view.get("stimuli")): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
+        if text.strip() or not (view["problem"] or view["figures"] or view.get("settings") or view.get("code") or view.get("stimuli") or view.get("sections")): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
         printed.setWordWrap(True)
         printed.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         printed.setTextInteractionFlags(Qt.TextSelectableByMouse)
