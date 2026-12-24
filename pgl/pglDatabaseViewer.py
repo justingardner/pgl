@@ -977,7 +977,8 @@ class pglDatabaseViewer(QDialog):
     # Storage what the database stores for them, with buttons to delete those sessions
     # the Cache view's groups of sessions: the session, those downstream of it, and every session from its raw session
     CACHE_GROUPS = ("session", "downstream", "lineage")
-    SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"),
+    SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
+                     ("session.history(showProducts=True)", "historyProducts"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"), ("Cache", "cache"), ("Storage", "storage"))
     RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"), ("Cache", "cache"), ("Storage", "storage"))
     SCAN_VIEWS = (("Summary", "summary"), ("mri.print()", "print"), ("mri.printDicom()", "dicom"), ("Cache", "cache"), ("Storage", "storage"))
@@ -2857,6 +2858,15 @@ class pglDatabaseViewer(QDialog):
             except Exception as error:
                 figure, problem = None, f"Could not display the scan/run matches of session {sessionID}: {pglMessages.formatError(error)}"
             self.runShown.emit(generation, key, {"figures": [(figure, 4)] if figure is not None else [], "problem": problem, "printed": output.getvalue()})
+            return
+        if kind == "session" and mode in ("history", "historyProducts"):
+            # the actions that made this checkpoint, from its saved history (with the products each made)
+            try:
+                with _pglThreadOutput.capture(output):
+                    session.history(showProducts=mode == "historyProducts")
+            except Exception as error:
+                output.write(f"\n\x1b[31mCould not print the history of session {sessionID}: {pglMessages.formatError(error)}\x1b[0m\n")
+            self.runShown.emit(generation, key, {"figures": [], "problem": "", "printed": output.getvalue()})
             return
         if kind == "session" and mode in ("mri", "matches"):
             # the session's MRI scans (without opening their files), or how its scans match its runs
