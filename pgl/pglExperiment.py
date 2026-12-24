@@ -5681,8 +5681,8 @@ class pglTask(pglTaskBase):
 
     # Human readable name. Subclasses set it at the top of the class, e.g.
     # taskName = Unicode("Bar Mapping Task"). It is copied to settings.taskName (which is saved),
-    # shown in the pgl.run() task chooser, and its camelCase form ("barMappingTask") names saved data.
-    taskName = Unicode("", serialize=False, help="Human readable name of the task, shown in pgl.run(); its camelCase form names saved data")
+    # shown in the pgl.launcher() task chooser, and its camelCase form ("barMappingTask") names saved data.
+    taskName = Unicode("", serialize=False, help="Human readable name of the task, shown in pgl.launcher(); its camelCase form names saved data")
 
     # ================================================================
     def __init__(self, pgl=None, phaseNum=0):
@@ -5746,7 +5746,7 @@ class pglTask(pglTaskBase):
         """
         An important message for whoever is watching the run, e.g. "Waiting for the
         eye tracker". It is printed and, while a pglLogWindow is open (as when
-        pgl.run() runs the experiment), shown in its info bar. See pglMessages.status.
+        pgl.launcher() runs the experiment), shown in its info bar. See pglMessages.status.
 
         Args:
             msg (str or None): the message; None clears it
@@ -5795,7 +5795,7 @@ class pglTask(pglTaskBase):
     def getInitParameters(cls):
         """
         The arguments of the task's __init__ (other than pgl), so a task can be set
-        up from a dialog (pglTaskParameters, pgl.run()). The type comes from the
+        up from a dialog (pglTaskParameters, pgl.launcher()). The type comes from the
         argument's annotation, else its default: bool, int, float or str, or else
         "value", any Python literal entered as text (e.g. None, 3, [1, 2]). Arguments
         whose default is not a Python literal are left out, so the task uses its

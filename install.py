@@ -7,9 +7,13 @@ Run from the PGL repository folder:
     python install.py                  # All supported features in pgl
     python install.py --omit mri,mne    # Skip MRI and MNE dependencies
     python install.py --omit macos      # Skip macOS graphics and acquisition
+    python install.py --omit apps       # Skip the PGL Database and PGL Launcher apps
 
 Already installed? Add --update:
     python install.py --update
+
+Only the PGL Database and PGL Launcher apps (Applications folder, Start menu or desktop menu):
+    python install.py --apps
 
 macOS graphics and acquisition are omitted automatically on Linux and Windows.
 Native macOS builds require Apple's compiler tools:
@@ -17,6 +21,9 @@ Native macOS builds require Apple's compiler tools:
 
 After installation, activate the environment:
     conda activate pgl
+
+Open the database viewer with the PGL Database app or the pglDatabase command, and
+the pgl launcher (pgl.launcher()) with the PGL Launcher app or the pglLauncher command.
 
 No activation is needed before installation. Use python3 if needed.
 PGL is installed in editable mode; keep this repository folder in place.
@@ -80,6 +87,17 @@ def run(command, env=None):
 
 
 # ========================================================================
+def installApps(conda):
+    # Runs in the pgl environment, so the apps start with its Python.
+    script = "import sys; from pgl.pglDialog import _pglDesktopApp; sys.exit(0 if _pglDesktopApp.installLaunchers() else 1)"
+    try:
+        run([conda, "run", "--no-capture-output", "--name", "pgl", "python", "-c", script])
+    except subprocess.CalledProcessError:
+        print("\nThe PGL Database and PGL Launcher apps were not all installed (see above). "
+              "The pglDatabase and pglLauncher commands still open them.", file=sys.stderr)
+
+
+# ========================================================================
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("profile", nargs="?", choices=("all",), help=argparse.SUPPRESS)
@@ -88,19 +106,28 @@ def main():
         action="append",
         default=[],
         metavar="FEATURES",
-        help="Skip comma-separated features: mri, mne, macos.",
+        help="Skip comma-separated features: mri, mne, macos, apps.",
     )
     parser.add_argument(
         "--update",
         action="store_true",
         help="Update the existing pgl environment.",
     )
+    parser.add_argument(
+        "--apps",
+        action="store_true",
+        help="Install only the PGL Database and PGL Launcher apps, for an existing pgl environment.",
+    )
     args = parser.parse_args()
 
+    if args.apps:
+        installApps(findConda())
+        return
+
     omitted = {feature.strip().lower() for value in args.omit for feature in value.split(",")}
-    unknown = omitted - FEATURES.keys()
+    unknown = omitted - FEATURES.keys() - {"apps"}
     if unknown:
-        parser.error(f"unknown --omit feature(s): {', '.join(repr(feature) for feature in sorted(unknown))}. Choose mri, mne, or macos.")
+        parser.error(f"unknown --omit feature(s): {', '.join(repr(feature) for feature in sorted(unknown))}. Choose mri, mne, macos, or apps.")
 
     if sys.platform != "darwin": omitted.add("macos")
     buildNative = "macos" not in omitted
@@ -113,7 +140,7 @@ def main():
 
     with TemporaryDirectory(prefix="pgl-environments-") as temporaryDir:
         yamlPath = Path(temporaryDir) / "environment.yml"
-        yamlPath.write_text(renderEnvironment(omit=omitted), encoding="utf-8")
+        yamlPath.write_text(renderEnvironment(omit=omitted - {"apps"}), encoding="utf-8")
         print("\nInstalling PGL in pgl", flush=True)
         run([conda, "env", "update" if args.update else "create", "--name", "pgl", "--file", str(yamlPath)])
         run([
@@ -121,7 +148,10 @@ def main():
             "-m", "pip", "install", "--no-deps", "--no-build-isolation", "-e", str(ROOT),
         ], env=buildEnv)
 
+    if "apps" not in omitted: installApps(conda)
+
     print("\nInstallation complete. Activate the environment with:\n    conda activate pgl")
+    print("Open the database viewer with the PGL Database app (or pglDatabase), and the pgl launcher with the PGL Launcher app (or pglLauncher).")
 
 if __name__ == "__main__":
     try:

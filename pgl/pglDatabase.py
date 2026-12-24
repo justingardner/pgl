@@ -5037,7 +5037,7 @@ class pglDatabase:
         }
 
     # ++++++++++++++++++++++++++++ getSavedRawRuns ++++++++++++++++++++++++++++
-    # User-facing database API. Used by the Upload to database button of pgl.run().
+    # User-facing database API. Used by the Upload to database button of pgl.launcher().
     @staticmethod
     @_postgresReadAvailability
     def getSavedRawRuns(runPaths, *, postgres=None, settings=None, settingsName=None, sslRootCert=None):

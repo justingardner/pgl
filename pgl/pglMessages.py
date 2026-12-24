@@ -118,7 +118,7 @@ class pglMessages:
         """
         An important message for whoever is watching a run, e.g. "Waiting for scanner
         trigger". It is printed like message() and, while a pglLogWindow is open (as
-        when pgl.run() runs an experiment), also shown in the window's info bar. With
+        when pgl.launcher() runs an experiment), also shown in the window's info bar. With
         no window it is just a printed message, so tasks can call it anywhere.
         Showing it costs a queue handoff, so it can be called during a run.
 

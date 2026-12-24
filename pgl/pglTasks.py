@@ -21,7 +21,7 @@ import numpy as np
 # Fixation task: 2AFC on which arm of the fixation cross dims
 #############
 class pglFixationTaskLeftRight(pglTask):
-    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("Fixation Task Left Right")
 
     ########################
@@ -124,7 +124,7 @@ class pglFixationTaskLeftRight(pglTask):
 # Set up bar task
 class pglBarTask(pglTask):
     
-    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("Bar Mapping Task")
 
     ########################
@@ -351,7 +351,7 @@ class pglBarTask(pglTask):
 # test task for testing settings
 ##############################################
 class pglTestTask(pglTask):
-    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("Test Task")
 
     responseText = ""
@@ -485,7 +485,7 @@ class pglTestTask(pglTask):
 ##############################################
 class pglEyeTrackingCalibrationTask(pglTask):
     
-    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("Eye Tracking Calibration")
 
     ########################
@@ -827,7 +827,7 @@ class pglEyeTrackingCalibrationTask(pglTask):
 ##############################################
 class pglMessageAckTask(pglTask):
     
-    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("Acknowledge Message")
 
     ########################

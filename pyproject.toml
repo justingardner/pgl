@@ -16,3 +16,9 @@ license = "MIT"
 authors = [
   { name = "Justin L Gardner" }
 ]
+
+# pglDatabase opens the database viewer, pglLauncher the pgl launcher (pgl.launcher());
+# GUI scripts: no console window on Windows. The same apps as _pglDesktopApp in pglDialog.py
+[project.gui-scripts]
+pglDatabase = "pgl.pglDatabaseViewer:main"
+pglLauncher = "pgl.pglSettings:main"

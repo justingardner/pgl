@@ -2430,7 +2430,14 @@ class pglDatabaseViewer(QDialog):
             pglMessages.warning(f"Database viewer exited with status {result.returncode}. {result.stderr.strip()[-4000:]}")
 
 
-if __name__ == "__main__":
+###########################################################################
+# =====================================================================
+def main():
+    """The pglDatabase command, the PGL Database app (and python -m pgl.pglDatabaseViewer): open the database viewer."""
+    from .pglDialog import _pglDesktopApp
+    # Started from a launcher there may be no terminal (on Windows, no stdout or stderr at all)
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None: setattr(sys, name, open(os.devnull, "w"))
     # A crash in Qt (e.g. a segfault) then prints the Python traceback to
     # stderr, which openViewer includes in its warning
     import faulthandler
@@ -2438,8 +2445,14 @@ if __name__ == "__main__":
     # The viewer has no terminal, so a terminal password prompt would wait
     # forever: cancel it instead (the viewer asks for passwords itself)
     pglPostgres._askPassword = staticmethod(lambda prompt, *, confirm=False: None)
+    _pglDesktopApp.DATABASE.prepare()
     app = QApplication(sys.argv)
+    _pglDesktopApp.DATABASE.apply(app)
     viewer = pglDatabaseViewer()
     viewer.finished.connect(app.quit)
     viewer.show()
     sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

@@ -28,7 +28,7 @@ from traitlets import (
 )
 
 from .pglSerialize import pglSerialize
-import sys, subprocess, tempfile
+import os, sys, subprocess, tempfile
 from pathlib import Path
 from IPython.display import HTML, display
 from collections import OrderedDict
@@ -4816,7 +4816,7 @@ class _pglTeeStream:
 class pglLogWindow:
     """
     A window that shows a copy of what is printed (stdout, and stderr in red)
-    while it is running, e.g. while pgl.run() runs an experiment. Output still
+    while it is running, e.g. while pgl.launcher() runs an experiment. Output still
     goes to the notebook cell as usual. The window is a separate process, so it
     stays responsive while the kernel is busy, and prints never wait for it: a
     background thread forwards them, so a slow or closed window can't hold up
@@ -7122,3 +7122,214 @@ with responsePath.open("x", encoding="utf-8") as target:
     
     
     
+
+
+################################################################
+# pgl programs as desktop applications
+################################################################
+class _pglDesktopApp:
+    """A pgl program as a desktop application: its name and icon, and a launcher to open it.
+
+    The apps are DATABASE (PGL Database, the database viewer) and LAUNCHER
+    (PGL Launcher, pgl.launcher()). Each is a command (pglDatabase, pglLauncher;
+    see pyproject.toml), and installLaunchers() adds an application for each
+    to open from the Finder, Start menu or desktop (install.py runs it).
+
+    The icon shows on the app's windows, its Dock icon (macOS), taskbar
+    button (Windows) and window list entry (Linux). The images in pgl/icons
+    (<iconName>_16.png to _1024.png) are the sizes Qt chooses from, so small
+    icons use the simplified artwork drawn for them; <iconName>.icns, .ico and
+    .svg are for the launchers. A background app (PGL Launcher) opens its
+    windows in other processes (pglDialogs.traitsDialog), which take its name
+    and icon from the environment (current()).
+    """
+    ICON_DIRECTORY = Path(__file__).resolve().parent / "icons"
+    SIZES = (16, 20, 22, 24, 32, 40, 48, 64, 96, 128, 256, 512, 1024)
+    ENVIRONMENT_KEY = "PGL_DESKTOP_APP"
+
+    # =====================================================================
+    def __init__(self, command, name, iconName, entry, comment, *, background=False):
+        self.command, self.name, self.iconName, self.entry, self.comment, self.background = command, name, iconName, entry, comment, background
+        self.identifier = f"pgl.{command}"
+
+    # =====================================================================
+    @classmethod
+    def apps(cls):
+        return (cls.DATABASE, cls.LAUNCHER)
+
+    # =====================================================================
+    @classmethod
+    def current(cls):
+        """The app this process belongs to (named in the environment by a background app, see markEnvironment), or None."""
+        command = os.environ.get(cls.ENVIRONMENT_KEY)
+        return next((app for app in cls.apps() if app.command == command), None)
+
+    # =====================================================================
+    def markEnvironment(self):
+        """Name this app in the environment, so the windows it opens in other processes show its name and icon."""
+        os.environ[self.ENVIRONMENT_KEY] = self.command
+
+    ################################################################
+    # Name and icon
+    ################################################################
+    # =====================================================================
+    def prepare(self):
+        """Before the QApplication is created: name the process, so the Dock and taskbar show the app rather than Python.
+
+        On Windows, a process of its own (AppUserModelID) keeps the taskbar
+        from grouping the app with python.exe and showing its icon. On macOS,
+        the Dock and menu bar show this name instead of "Python".
+        """
+        try:
+            if sys.platform == "win32":
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(self.identifier)
+            elif sys.platform == "darwin":
+                from Foundation import NSBundle
+                info = NSBundle.mainBundle().localizedInfoDictionary() or NSBundle.mainBundle().infoDictionary()
+                if info is not None: info["CFBundleName"] = self.name
+        except Exception:
+            pass  # only the name shown beside the icon (e.g. pyobjc is not installed)
+
+    # =====================================================================
+    def icon(self):
+        """The icon at every size there is an image for (an empty QIcon if none are installed)."""
+        from PySide6.QtGui import QIcon
+        icon = QIcon()
+        for size in self.SIZES:
+            path = self.ICON_DIRECTORY / f"{self.iconName}_{size}.png"
+            if path.is_file(): icon.addFile(str(path))
+        return icon
+
+    # =====================================================================
+    def apply(self, app):
+        """Give the application (and so every window it opens) the app's icon."""
+        icon = self.icon()
+        if icon.isNull():
+            pglMessages.warning(f"The {self.name} icons are missing from {self.ICON_DIRECTORY}, so it shows the default icon. Reinstall pgl to restore them.", level=1)
+            return
+        app.setWindowIcon(icon)
+        # Linux desktops that match windows to the installed desktop entry (e.g. under Wayland) use its icon
+        if sys.platform.startswith("linux"): app.setDesktopFileName(self.command)
+
+    ################################################################
+    # Launchers
+    ################################################################
+    # =====================================================================
+    @classmethod
+    def installLaunchers(cls):
+        """Add the PGL Database and PGL Launcher launchers for this user; returns True if both were installed."""
+        return all([app.installLauncher() is not None for app in cls.apps()])
+
+    # =====================================================================
+    def launchArguments(self):
+        """The arguments after this Python that start the app: -c "from <module> import <function>; <function>()"."""
+        module, function = self.entry.split(":")
+        return ["-c", f"from {module} import {function}; {function}()"]
+
+    # =====================================================================
+    def installLauncher(self):
+        """Add the app's launcher for this user, starting it with this Python; returns where, or None after a warning.
+
+        macOS: ~/Applications/<name>.app. Windows: a Start menu shortcut.
+        Linux: a desktop entry (<command>.desktop) and the icons, under
+        ~/.local/share. Installing again replaces the launcher.
+        """
+        try:
+            if sys.platform == "darwin": where = self._installMacApp()
+            elif sys.platform == "win32": where = self._installWindowsShortcut()
+            else: where = self._installDesktopEntry()
+        except (OSError, subprocess.CalledProcessError) as error:
+            detail = getattr(error, "stderr", None) or error
+            pglMessages.warning(f"Could not install the {self.name} launcher: {detail}. The {self.command} command still opens it.")
+            return None
+        if where is not None: pglMessages.message(f"Installed {self.name}: {where}")
+        return where
+
+    # =====================================================================
+    def _installMacApp(self):
+        """~/Applications/<name>.app: an app bundle whose program starts the app with this Python."""
+        import plistlib
+        import shlex
+        import shutil
+        app = Path.home() / "Applications" / f"{self.name}.app"
+        contents = app / "Contents"
+        if app.exists():
+            # replace only an earlier launcher, never another app of the same name
+            try:
+                with open(contents / "Info.plist", "rb") as handle: identifier = plistlib.load(handle).get("CFBundleIdentifier")
+            except (OSError, plistlib.InvalidFileException):
+                identifier = None
+            if identifier != self.identifier:
+                pglMessages.warning(f"{app} is not a {self.name} launcher, so it was left alone. Move or rename it, then install the launcher again.")
+                return None
+            shutil.rmtree(app)
+        (contents / "MacOS").mkdir(parents=True)
+        (contents / "Resources").mkdir()
+        icns = contents / "Resources" / f"{self.iconName}.icns"
+        shutil.copy2(self.ICON_DIRECTORY / f"{self.iconName}.icns", icns)
+        info = {"CFBundleName": self.name, "CFBundleDisplayName": self.name, "CFBundleIdentifier": self.identifier,
+                "CFBundleExecutable": self.command, "CFBundleIconFile": icns.name, "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": "1.0", "NSHighResolutionCapable": True}
+        # a background app shows no Dock icon of its own: its windows (in other processes) show the icon
+        if self.background: info["LSUIElement"] = True
+        with open(contents / "Info.plist", "wb") as handle: plistlib.dump(info, handle)
+        program = contents / "MacOS" / self.command
+        program.write_text(f'#!/bin/sh\nexec {shlex.join([sys.executable, *self.launchArguments()])} "$@"\n', encoding="utf-8")
+        program.chmod(0o755)
+        # macOS 26 and later draw an app's own icon on a gray rounded plate unless it fills a rounded square;
+        # the same icon set as the bundle's custom icon (as Finder's Get Info does) shows as drawn, with its transparency
+        try:
+            from AppKit import NSImage, NSWorkspace
+            image = NSImage.alloc().initWithContentsOfFile_(str(icns))
+            if image is not None: NSWorkspace.sharedWorkspace().setIcon_forFile_options_(image, str(app), 0)
+        except ImportError:
+            pass  # without pyobjc the launcher keeps its own icon (on the plate)
+        # tell Launch Services about it, so the Finder and Spotlight show its icon and name now
+        register = Path("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+        if register.exists(): subprocess.run([str(register), "-f", str(app)], capture_output=True)
+        return app
+
+    # =====================================================================
+    def _installWindowsShortcut(self):
+        """A Start menu shortcut, <name>, that starts the app with this Python (pythonw.exe: no console window)."""
+        programs = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        programs.mkdir(parents=True, exist_ok=True)
+        shortcut = programs / f"{self.name}.lnk"
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        # the values go through the environment, so no quoting can break the script
+        script = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:PGL_SHORTCUT); $s.TargetPath = $env:PGL_TARGET; "
+                  "$s.Arguments = $env:PGL_ARGUMENTS; $s.IconLocation = $env:PGL_ICON; $s.WorkingDirectory = $env:USERPROFILE; "
+                  "$s.Description = $env:PGL_COMMENT; $s.Save()")
+        environment = {**os.environ, "PGL_SHORTCUT": str(shortcut), "PGL_TARGET": str(pythonw if pythonw.is_file() else Path(sys.executable)),
+                       "PGL_ARGUMENTS": subprocess.list2cmdline(self.launchArguments()), "PGL_ICON": str(self.ICON_DIRECTORY / f"{self.iconName}.ico"), "PGL_COMMENT": self.comment}
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], env=environment, check=True, capture_output=True, text=True)
+        return shortcut
+
+    # =====================================================================
+    def _installDesktopEntry(self):
+        """~/.local/share/applications/<command>.desktop, with the icons in ~/.local/share/icons/hicolor (Icon=<iconName>)."""
+        import shutil
+        data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+        icons = data / "icons" / "hicolor"
+        for size in self.SIZES:
+            target = icons / f"{size}x{size}" / "apps" / f"{self.iconName}.png"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.ICON_DIRECTORY / f"{self.iconName}_{size}.png", target)
+        (icons / "scalable" / "apps").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.ICON_DIRECTORY / f"{self.iconName}.svg", icons / "scalable" / "apps" / f"{self.iconName}.svg")
+        entry = data / "applications" / f"{self.command}.desktop"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        # each Exec argument quoted, escaping ", `, $ and \ (Desktop Entry Specification)
+        command = " ".join('"' + re.sub(r'(["`$\\])', r"\\\1", argument) + '"' for argument in [sys.executable, *self.launchArguments()])
+        entry.write_text("[Desktop Entry]\nType=Application\n"
+                         f"Name={self.name}\nComment={self.comment}\nExec={command}\n"
+                         f"Icon={self.iconName}\nTerminal=false\nCategories=Science;Education;\n", encoding="utf-8")
+        # refresh the menus' caches where these tools are installed (desktops also notice on their own)
+        for refresh in (["update-desktop-database", str(entry.parent)], ["gtk-update-icon-cache", "-q", "-t", str(icons)]):
+            if shutil.which(refresh[0]): subprocess.run(refresh, capture_output=True)
+        return entry
+
+
+_pglDesktopApp.DATABASE = _pglDesktopApp("pglDatabase", "PGL Database", "pgl", "pgl.pglDatabaseViewer:main", "Browse PGL databases")
+_pglDesktopApp.LAUNCHER = _pglDesktopApp("pglLauncher", "PGL Launcher", "pgl-display", "pgl.pglSettings:main", "Run PGL experiments and edit their settings", background=True)

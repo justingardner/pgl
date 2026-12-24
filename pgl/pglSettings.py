@@ -49,7 +49,7 @@ class pglSettingsManager:
 
         Args:
             settings (pglSettings, optional): settings to show first (e.g. the ones
-                selected in pgl.run()); added to the list if they are not saved.
+                selected in pgl.launcher()); added to the list if they are not saved.
             settingsName (str, optional): name of saved settings to show first, if
                 settings is not given. With neither, the default settings are first.
         """
@@ -79,7 +79,7 @@ class pglSettingsManager:
 
         Args:
             settings (pglSettings, optional): settings whose display is shown first
-                (e.g. the ones selected in pgl.run())
+                (e.g. the ones selected in pgl.launcher())
             settingsName (str, optional): name of saved settings whose display is
                 shown first, if settings is not given
         """
@@ -116,7 +116,7 @@ class pglSettingsManager:
 
     # ========================================================================
     @classmethod
-    def run(cls, taskName=None, settingsName=None, settings=None, subjectID=None, databaseName=None, **taskParameters):
+    def launcher(cls, taskName=None, settingsName=None, settings=None, subjectID=None, databaseName=None, **taskParameters):
         """
         Open a dialog to choose a task and the settings to run it with, with
         buttons for the other pgl dialogs (settings, display settings, eye tracker
@@ -150,8 +150,8 @@ class pglSettingsManager:
                 arguments of the task and of the right type.
 
         Example:
-            pgl.run("pglNSDMiniTask", experimentFilePath="/Users/justin/proj/nsdmini", tr=1.51)
-            pgl.run("pglNSDMiniTask", settingsName="7t", subjectID="s0123")
+            pgl.launcher("pglNSDMiniTask", experimentFilePath="/Users/justin/proj/nsdmini", tr=1.51)
+            pgl.launcher("pglNSDMiniTask", settingsName="7t", subjectID="s0123")
         """
         from .pglExperiment import pglTask
         tasks = pglTask.getSubclasses()
@@ -181,7 +181,7 @@ class pglSettingsManager:
                 if not parameters.setValues(**taskParameters): return
                 edited[taskName] = parameters
         elif taskParameters:
-            pglMessages.warning(f"Task parameters ({', '.join(taskParameters)}) need a task. Pass taskName, e.g. pgl.run(\"pglNSDMiniTask\", ...).")
+            pglMessages.warning(f"Task parameters ({', '.join(taskParameters)}) need a task. Pass taskName, e.g. pgl.launcher(\"pglNSDMiniTask\", ...).")
             return
         # tasks in order of their readable names (the one asked for first)
         taskNames = ([taskName] if taskName else []) + sorted((name for name in tasks if name != taskName), key=lambda name: tasks[name].getTaskName().casefold())
@@ -268,7 +268,7 @@ class pglSettingsManager:
             # task parameters and run, for the task chosen
             if action in ("taskParameters", "run"):
                 if not taskNames:
-                    pglMessages.warning("No tasks were found. Define a subclass of pglTask, then open pgl.run() again.")
+                    pglMessages.warning("No tasks were found. Define a subclass of pglTask, then open pgl.launcher() again.")
                     continue
                 taskClass = tasks[taskNames[0]]
                 parameters = edited.get(taskClass.__name__) or pglTaskParameters(taskClass)
@@ -313,7 +313,7 @@ class pglSettingsManager:
         Run an experiment with one task, created with the arguments in parameters
         (pglTaskParameters), settings (pglSettings, the default settings if None)
         and subjectID (pglExperiment's default if None), for the Run button of
-        pgl.run()
+        pgl.launcher()
         """
         kwargs = parameters.getKwargs()
         if kwargs is None: return
@@ -1526,7 +1526,7 @@ class pglSettingsManager:
 
         Args:
             settings (pglSettings, optional): settings whose LabJack preset is shown
-                first (e.g. the ones selected in pgl.run())
+                first (e.g. the ones selected in pgl.launcher())
             settingsName (str, optional): name of saved settings whose LabJack preset
                 is shown first, if settings is not given
         """
@@ -3944,17 +3944,36 @@ class pglSettingsList(pglTraitSettings):
 ################################################################
 # pglLauncher
 ################################################################
+# =====================================================================
+def main():
+    """The pglLauncher command and the PGL Launcher app: open the pgl launcher (pgl.launcher()) until it is closed.
+
+    It lists the tasks in pgl (tasks defined in a notebook need pgl.launcher() in
+    that notebook). Its dialogs open in their own processes, which show the
+    PGL Launcher name and icon.
+    """
+    import os
+    import sys
+    from .pglDialog import _pglDesktopApp
+    # Started from a launcher there may be no terminal (on Windows, no stdout or stderr at all)
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None: setattr(sys, name, open(os.devnull, "w"))
+    _pglDesktopApp.LAUNCHER.markEnvironment()
+    pglSettingsManager.launcher()
+
+
+#####################################################################
 class pglLauncher(pglTraitSettings):
     """
-    A dialog of full width buttons that open other pgl dialogs (pgl.run()).
+    A dialog of full width buttons that open other pgl dialogs (pgl.launcher()).
     Each button is a Bool trait with isButton=True whose name is the
     pglSettingsManager method it runs. Clicking one closes the launcher; the
     method then runs in the caller's process (so changes reach the pgl session)
     and the launcher opens again, until it is closed. At the top, task is a
     dropdown of task classes (pglTask.getSubclasses) and settingsName one of the
-    saved settings (default first), both filled in by pgl.run(). The subjectID
+    saved settings (default first), both filled in by pgl.launcher(). The subjectID
     (set with its button, which shows it once set) enables Run. The subjectID,
-    Task parameters and Run buttons are handled by pgl.run() itself, and a button
+    Task parameters and Run buttons are handled by pgl.launcher() itself, and a button
     whose method takes a settings argument gets the settings selected. Under
     Database, Upload to database turns green when runs of the selected task (and
     subject, if set) are not yet in the database (checked in a background thread).
@@ -3977,10 +3996,10 @@ class pglLauncher(pglTraitSettings):
     databaseName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Database: {}", section="Database", traitDisplayName="Database to use", help="Database runs are uploaded to: the saved database settings, starting with the default ones. Edit them with Database settings")
     databaseSettings = Bool(False, isButton=True, traitDisplayName="Database settings", help="Edit database settings: where each database is, and which is the default")
     uploadToDatabase = Bool(False, isButton=True, checkFunction="checkUpload", checkOn=["task", "settingsName", "databaseName"], displayFormat="Upload to database ({})", traitDisplayName="Upload to database", help="Save the runs of the task selected above (for the subjectID if it is set, otherwise for all subjects) that are not yet in the database, as raw sessions (a session with new runs is saved whole). Enabled (green) once the database has been checked and there are runs to upload")
-    # set by pgl.run(): the dialog runs in its own process, so these are traits (saved with the launcher)
+    # set by pgl.launcher(): the dialog runs in its own process, so these are traits (saved with the launcher)
     dataPaths = Dict(visible=False, help="Where each settings saves runs (dataPath), by settings name")
     taskSaveNames = Dict(visible=False, help="Folder each task's runs are saved in (its camelCase taskName), by task class name")
-    uploadChecks = Dict(visible=False, help="Results of checkUpload by folder, subjectID and database, passed by pgl.run() from one launcher to the next, and cleared after Run and Upload")
+    uploadChecks = Dict(visible=False, help="Results of checkUpload by folder, subjectID and database, passed by pgl.launcher() from one launcher to the next, and cleared after Run and Upload")
 
     # ================================================================
     def getButtonNames(self):
@@ -4004,7 +4023,7 @@ class pglLauncher(pglTraitSettings):
         Folder holding the selected task's runs, dataPath/experimentSaveName (the
         experiment is named after the task, see pglSettingsManager._runLauncherTask),
         or None if the task or settings is not set. Uses dataPaths and taskSaveNames,
-        set by pgl.run().
+        set by pgl.launcher().
         """
         task = self.task[0] if self.task else None
         settingsName = self.settingsName[0] if self.settingsName else None
@@ -4017,7 +4036,7 @@ class pglLauncher(pglTraitSettings):
         Check for the Upload to database button, run in a background thread:
         whether runs of the selected task (for the subjectID, if set, otherwise
         for all subjects) are not yet in the database. Results are kept in
-        uploadChecks, which pgl.run() passes from one launcher to the next.
+        uploadChecks, which pgl.launcher() passes from one launcher to the next.
 
         Returns:
             tuple: (isReady, label, details): label is shown in the button, e.g.
@@ -4144,7 +4163,7 @@ class pglLauncher(pglTraitSettings):
 ################################################################
 class pglSubjectID(pglTraitSettings):
     """
-    The ID of the subject pgl.run() runs, edited with its subjectID button:
+    The ID of the subject pgl.launcher() runs, edited with its subjectID button:
     sNNNN, the letter s followed by four digits (e.g. s0123)
     """
     dialogTitle = "Subject ID"
@@ -4166,7 +4185,7 @@ class pglSubjectID(pglTraitSettings):
 class pglTaskParameters(pglTraitSettings):
     """
     The arguments a task is created with (pglTask.getInitParameters) as traits, so
-    a dialog can show and edit them (Task parameters in pgl.run()). The traits
+    a dialog can show and edit them (Task parameters in pgl.launcher()). The traits
     are added to each instance from fields, which is saved with it, so a saved or
     copied pglTaskParameters gets them back.
 

@@ -88,7 +88,7 @@ def pglDigitalBrainConfigure(e, currentRun):
 ###########################################
 class pglDigitalBrainMemoryTask(pglTask):
     
-    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("Memory description task")
 
     ########################
@@ -276,7 +276,7 @@ class pglNSDMiniTask(pglTask):
     runNum=None continues from the last saved run.
     '''
 
-    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("NSD-mini")
 
     ########################

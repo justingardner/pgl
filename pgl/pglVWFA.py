@@ -63,7 +63,7 @@ def _gray_to_rgba_pil(img_uint8: np.ndarray) -> PILImage.Image:
 
 class pglVWFATask(pglTask):
 
-    # human readable name (shown in pgl.run(); its camelCase form names saved data)
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("VWFA Task")
 
     # Condition index (stimType, fontType)

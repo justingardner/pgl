@@ -15,7 +15,7 @@ from PySide6.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QPoint, QPoin
 from PySide6.QtGui import QKeyEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from pgl.pglDialog import _pglTraitsDialog, pglToolDialog
+from pgl.pglDialog import _pglDesktopApp, _pglTraitsDialog, pglToolDialog
 from pgl.pglSerialize import pglSerialize
 
 
@@ -170,7 +170,11 @@ def main():
         # settings classes can name their dialog window (class attribute dialogTitle)
         title = getattr(settings, "dialogTitle", None) or "Settings"
 
+    # opened by an app such as PGL Launcher: show its name and icon rather than Python's
+    desktopApp = _pglDesktopApp.current()
+    if desktopApp is not None and QApplication.instance() is None: desktopApp.prepare()
     app = QApplication.instance() or QApplication(sys.argv)
+    if desktopApp is not None: desktopApp.apply(app)
     dlg = _pglTraitsDialog(settings, title=title)
 
     if requestedWidth is not None:

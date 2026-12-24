@@ -65,6 +65,6 @@ if build_native:
 setup(
     packages=find_packages() + ["pgl.vscodePglDialogs"],
     package_dir={"pgl.vscodePglDialogs": "extensions/vscode-pgl-dialogs"},
-    package_data={"pgl.vscodePglDialogs": ["extension.js", "package.json"]},
+    package_data={"pgl.vscodePglDialogs": ["extension.js", "package.json"], "pgl": ["icons/*.png", "icons/*.icns", "icons/*.ico", "icons/*.svg"]},
     ext_modules=extensions,
 )
