@@ -943,6 +943,8 @@ class pglDatabaseViewer(QDialog):
     scansReady = Signal(int, object, object)
     scanMatchesKnown = Signal(int, object, object)
     volumesFetched = Signal(int, object, object)
+    # a volume viewer request moving on to its next scan: (request number, position among its scans, scan name)
+    volumeScanStarted = Signal(int, int, str)
     cacheRead = Signal(int, object, object, object)
     storageRead = Signal(int, int, object, object)
     storageDeleted = Signal(int, object, object)
@@ -1216,6 +1218,7 @@ class pglDatabaseViewer(QDialog):
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
         self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
         self.volumesFetched.connect(self.showVolumes, Qt.QueuedConnection)
+        self.volumeScanStarted.connect(self.showVolumeScan, Qt.QueuedConnection)
         self.cacheRead.connect(self.receiveCache, Qt.QueuedConnection)
         self.storageRead.connect(self.receiveStorage, Qt.QueuedConnection)
         self.storageDeleted.connect(self.storageSessionsDeleted, Qt.QueuedConnection)
@@ -2036,6 +2039,8 @@ class pglDatabaseViewer(QDialog):
         what = f"MRI scan {scanIndices[0]}" if len(scanIndices) == 1 else f"{len(scanIndices)} MRI scans"
         progress = QProgressDialog(f"Opening {what} of session {sessionID} in the volume viewer…\nRetrieving and unpacking the images", "Cancel", 0, 0, self)
         progress.setProperty("baseText", progress.labelText())  # updateNetwork adds the download in progress below it
+        progress.setProperty("openingText", f"Opening {what} of session {sessionID} in the volume viewer…")  # showVolumeScan adds the scan being retrieved
+        progress.setProperty("scanCount", len(scanIndices))
         progress.setWindowTitle("Volume viewer")
         progress.setWindowModality(Qt.NonModal)
         progress.setMinimumDuration(0)
@@ -2064,8 +2069,9 @@ class pglDatabaseViewer(QDialog):
         """Thread: each scan's acquisition, from the session cache (downloaded if needed, and unpacked while it downloads, so its frames read quickly)."""
         items = []
         try:
-            for scanIndex, name in zip(scanIndices, names):
+            for position, (scanIndex, name) in enumerate(zip(scanIndices, names), start=1):
                 if number not in self.volumeRequests: return
+                if len(scanIndices) > 1: self.volumeScanStarted.emit(number, position, name)
                 try:
                     view, source = mri._viewerFile(scanIndex)
                     items.append((view, source, name))
@@ -2075,6 +2081,17 @@ class pglDatabaseViewer(QDialog):
             self.volumesFetched.emit(number, items, "")
         except RuntimeError:
             pass  # The viewer closed while the files were being retrieved.
+
+    # =====================================================================
+    @Slot(int, int, str)
+    def showVolumeScan(self, number, position, name):
+        """Say in a volume viewer request's progress dialog which of its scans is being retrieved."""
+        request = self.volumeRequests.get(number)
+        if request is None: return
+        progress = request[0]
+        base = f"{progress.property('openingText')}\n{name} ({position} of {progress.property('scanCount')})\nRetrieving and unpacking the images"
+        progress.setProperty("baseText", base)
+        progress.setLabelText(base)  # updateNetwork adds the download in progress below it at its next poll
 
     # =====================================================================
     @Slot(int, object, object)
