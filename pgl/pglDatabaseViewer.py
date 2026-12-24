@@ -33,6 +33,7 @@ from .pglDatabase import pglDatabase
 from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglTraitsDialog
 from .pglMessages import pglMessages
 from .pglPostgres import pglPostgres
+from .pglSerialize import pglSerialize
 from .pglProgress import _pglNetworkActivity
 from .pglStorage import _pglCache
 
@@ -3654,27 +3655,16 @@ class pglDatabaseViewer(QDialog):
         """
         from .pglSettings import pglTraitSettings
         sections = []
-        def add(heading, settings):
-            if isinstance(settings, pglTraitSettings): sections.append((heading, settings))
-        add("Experiment settings", run.experimentSettings)
-        settings = run.settings
-        if settings is not None:
-            add(f"PGL settings: {settings.name}" if getattr(settings, "name", "") else "PGL settings", settings)
-            # the display it ran on is the first (selected) of its displays
-            displays = getattr(settings, "displays", None) or []
-            if displays: add(f"Display settings: {displays[0].name}", displays[0])
-        for task in run.tasks or []:
-            taskSettings = getattr(task, "settings", None)
-            taskName = getattr(taskSettings, "taskName", "") or "task"
-            add(f"Task settings: {taskName}", taskSettings)
-            for parameter in getattr(task, "parameters", None) or []:
-                output = StringIO()
-                try:
-                    with _pglThreadOutput.capture(output): parameter.print()
-                except Exception as error:
-                    output.write(f"Could not print it: {pglMessages.formatError(error)}")
-                parameterName = getattr(getattr(parameter, "settings", None), "name", "") or type(parameter).__name__
-                sections.append((f"{taskName} parameter: {parameterName}", output.getvalue()))
+        for heading, settings in run._settingsSections():
+            if isinstance(settings, pglTraitSettings):
+                sections.append((heading, settings))
+                continue
+            output = StringIO()
+            try:
+                with _pglThreadOutput.capture(output): settings.print()
+            except Exception as error:
+                output.write(f"Could not print it: {pglMessages.formatError(error)}")
+            sections.append((heading, output.getvalue()))
         return sections
 
     # =====================================================================
@@ -3692,32 +3682,14 @@ class pglDatabaseViewer(QDialog):
             entry = {"name": getattr(settings, "taskName", "") or f"Task {index}", "main": bool(getattr(settings, "isMainTask", False)), "source": None, "note": "", "classLine": None}
             with pglMessages.collectWarnings() as warnings, _pglThreadOutput.capture(StringIO()):
                 try:
-                    entry["source"], metadata = task._savedSource()
-                    entry["classLine"] = pglDatabaseViewer.classLine(entry["source"], (metadata or {}).get("className"), entry["name"])
+                    info = task.getSource()
+                    if info is not None: entry["source"], entry["classLine"] = info["source"], info["classLine"]
                 except Exception as error:
                     entry["note"] = f"Could not read the code saved for {entry['name']}: {pglMessages.formatError(error)}"
             if entry["source"] is None and not entry["note"]:
                 entry["note"] = f"No code was saved for {entry['name']} with this run (runs saved before PGL kept task code have none)." if not warnings or "No saved task source" in warnings[-1] else warnings[-1]
             tasks.append(entry)
         return tasks
-
-    # =====================================================================
-    @staticmethod
-    def classLine(source, className, taskName):
-        """The line number (from 1) of a task's class definition in its source: class <className>, else the class that sets taskName to the task's name; None if neither is found."""
-        if not source: return None
-        lines = source.splitlines()
-        name = (className or "").rsplit(".", 1)[-1]
-        if name:
-            pattern = re.compile(rf"^\s*class\s+{re.escape(name)}\b")
-            found = next((number for number, line in enumerate(lines, start=1) if pattern.match(line)), None)
-            if found is not None: return found
-        # a task without its class name recorded: the class above the line naming the task
-        setting = re.compile(rf"^\s*taskName\s*=.*[\"']{re.escape(taskName)}[\"']")
-        definition = re.compile(r"^\s*class\s+\w+")
-        for number, line in enumerate(lines, start=1):
-            if setting.match(line): return next((above for above in range(number, 0, -1) if definition.match(lines[above - 1])), None)
-        return None
 
     # =====================================================================
     def scrollToCodeLine(self, code, line, nLines, attempts=5):
@@ -3743,42 +3715,36 @@ class pglDatabaseViewer(QDialog):
         """Worker: the display calibrations saved with a run (in its calibrations/ folder), as sections for the Calibrations view.
 
         Returns [{"heading", "printed", "figures" [(figure, nRows)], "problem"}]:
-        first a summary (which calibration of each type it ran with, then
-        run.getDisplayCalibrations().print()), then each saved calibration's
-        print() and display(), with a section for each further view it lists in
-        getDisplayViews() (gamma validations, bit depth, channel curves, color
-        and image validations). The temporal calibration prints its timing
-        report from display(); its print() would list every recorded frame.
+        first a summary (run.getDisplayCalibrations().print()), then each
+        calibration's print() and display(), with a section for each further
+        view it lists in getDisplayViews() (gamma validations, bit depth,
+        channel curves, color and image validations): what
+        pglDisplayCalibrations.print(verbose=True) and display() show, with
+        headings.
         """
         import warnings
         import matplotlib
         import matplotlib.pyplot as plt
-        from matplotlib.figure import Figure
 
         types = (("luminance", "Luminance calibration"), ("spectrum", "Spectral calibration"), ("temporal", "Temporal calibration"))
-        state = run._getSavedState()
-        chosen = dict(getattr(state, "calibrations", None) or {})
-        loaded = {}
         output = StringIO()
         with _pglThreadOutput.capture(output), pglMessages.collectWarnings():
-            for calibrationType, _ in types: loaded[calibrationType] = run._getCalibration(calibrationType)
+            calibrations = run.getDisplayCalibrations()
+            loaded = {"luminance": calibrations.luminance, "spectrum": calibrations.spectrum, "temporal": calibrations.temporal}
+        chosen = calibrations.names
         if not any(loaded.values()):
-            selected = ", ".join(f"{calibrationType} {name}" for calibrationType, name in chosen.items() if name and name != "None")
+            selected = ", ".join(f"{calibrationType} {name}" for calibrationType, name in chosen.items())
             why = f"Its state names {selected}, but no copies are in its calibrations/ folder." if selected else "Its display had no calibrations selected, or it was saved before PGL kept a copy of them with each run (December 12, 2026)."
             return [{"heading": "", "printed": "", "figures": [], "problem": f"Run {runIndex} saved no display calibrations. {why}"}]
 
-        # the summary: which calibration of each type the run used, then how drawn colors convert (display, gamma table, white)
-        lines = []
-        for calibrationType, label in types:
-            name = chosen.get(calibrationType)
-            lines.append(f"{label.split()[0]:<10}: {name or 'none'}" + ("" if loaded[calibrationType] is not None else ("  (no copy saved with the run)" if name and name != "None" else "")))
+        # the summary: which calibration of each type the run used, how drawn colors convert, and the conversions available
         summary = StringIO()
         with _pglThreadOutput.capture(summary), pglMessages.collectWarnings():
             try:
-                run.getDisplayCalibrations().print()
+                calibrations.print()
             except Exception as error:
-                print(f"Could not summarize the color conversions: {pglMessages.formatError(error)}")
-        sections = [{"heading": "Summary", "printed": "\n".join(lines) + "\n\n" + summary.getvalue(), "figures": [], "problem": ""}]
+                print(f"Could not summarize the calibrations: {pglMessages.formatError(error)}")
+        sections = [{"heading": "Summary", "printed": summary.getvalue(), "figures": [], "problem": ""}]
 
         # each calibration: what it prints, then its plots, then each further view it has (validations, bit depth, channel curves)
         def draw(calibration, view):
@@ -3806,9 +3772,7 @@ class pglDatabaseViewer(QDialog):
             heading = f"{label}: {name}" if name else label
             printed, problem = StringIO(), ""
             with _pglThreadOutput.capture(printed), pglMessages.collectWarnings():
-                try:
-                    if calibrationType != "temporal": calibration.print()
-                    else: print(self.temporalSummary(calibration))
+                try: calibration.print()
                 except Exception as error: problem = f"Could not print it: {pglMessages.formatError(error)}"
             try:
                 views = list(calibration.getDisplayViews()) if hasattr(calibration, "getDisplayViews") else []
@@ -3816,22 +3780,14 @@ class pglDatabaseViewer(QDialog):
                 views, problem = [], (problem + "\n" if problem else "") + f"Could not list its views: {pglMessages.formatError(error)}"
             # the calibration itself, then (e.g.) "gamma 2.2 validation", "bit depth", "color validation" under headings of their own
             drawnPrinted, figures, drawProblem = draw(calibration, None)
+            # a temporal calibration's display() repeats the timing report its print() showed
+            if calibrationType == "temporal": drawnPrinted = ""
             sections.append({"heading": heading, "printed": printed.getvalue() + drawnPrinted, "figures": figures, "problem": "\n".join(text for text in (problem, drawProblem) if text)})
             for view in views:
                 if view == "calibration": continue
                 drawnPrinted, figures, drawProblem = draw(calibration, view)
                 sections.append({"heading": f"{heading}, {view}", "printed": drawnPrinted, "figures": figures, "problem": drawProblem})
         return sections
-
-    # =====================================================================
-    @staticmethod
-    def temporalSummary(calibration):
-        """A few lines on what a temporal calibration recorded (its display() adds the timing report for photodiode analyses)."""
-        lines = [f"Recorded: {calibration.creationDateTime:%Y-%m-%d %H:%M:%S}" + (f" with {calibration.analogInputDescription}" if calibration.analogInputDescription else "")]
-        if calibration.frameRate: lines.append(f"Frame rate: {calibration.frameRate:g} Hz")
-        if calibration.stimulusDurationFrames: lines.append(f"Stimulus durations: {', '.join(str(frames) for frames in calibration.stimulusDurationFrames)} frames, {calibration.numRepeats} repeats each")
-        lines.append(f"Analysis: {calibration.analysisMethod} ({calibration.analysisStatus})")
-        return "\n".join(lines)
 
     # =====================================================================
     @staticmethod
@@ -3845,7 +3801,6 @@ class pglDatabaseViewer(QDialog):
         it: (1, 2), ...)}]}]. Reads the first image (for its size); the
         viewer loads the rest.
         """
-        from collections import Counter
         tasks = []
         for index, task in enumerate(run.tasks or []):
             database = getattr(task, "stimulusDatabase", None)
@@ -3853,7 +3808,7 @@ class pglDatabaseViewer(QDialog):
             settings = getattr(task, "settings", None)
             name = getattr(settings, "taskName", "") or f"Task {index}"
             main = bool(getattr(settings, "isMainTask", False))
-            stimuli, trials = list(database.stimuli or []), list(database.trials or [])
+            trials = list(database.trials or [])
 
             def sourceOf(stimulus):
                 """Where a stimulus came from, e.g. "imgBrick 134" (its dataset and index in the original file)."""
@@ -3862,10 +3817,7 @@ class pglDatabaseViewer(QDialog):
                 if info.get("filename"): return os.path.basename(str(info["filename"]))
                 return ""
 
-            times = []
-            for trial in trials:
-                try: times.append(datetime.fromisoformat(trial.completedAt) if trial.completedAt else None)
-                except (TypeError, ValueError): times.append(None)
+            times = database._completionTimes()
             first = next((time for time in times if time is not None), None)
             records = [{"trialNum": trial.trialNum, "stimulusNum": trial.stimulusNum, "blank": trial.isBlank,
                         "name": "" if trial.isBlank or trial.stimulus is None else trial.stimulus.name,
@@ -3874,41 +3826,18 @@ class pglDatabaseViewer(QDialog):
                         "elapsed": (time - first).total_seconds() if time is not None and first is not None else None}
                        for trial, time in zip(trials, times)]
             # which showing of its stimulus each trial was, of how many
-            counts, seen = Counter(record["stimulusNum"] for record in records if not record["blank"]), Counter()
-            for record in records:
-                if record["blank"]: continue
-                seen[record["stimulusNum"]] += 1
-                record["presentation"] = (seen[record["stimulusNum"]], counts[record["stimulusNum"]])
+            for record, presentation in zip(records, database._presentations()):
+                if presentation is not None: record["presentation"] = presentation
 
-            # the header: what was saved, how the trials used it, and where the images came from
-            shown = Counter(trial.stimulusNum for trial in trials if not trial.isBlank)
-            blanks = sum(1 for trial in trials if trial.isBlank)
-            statuses = Counter(trial.status for trial in trials)
-            size = ""
-            if stimuli:
-                try:
-                    with _pglThreadOutput.capture(StringIO()): picture = stimuli[0].img
-                    size = f", {picture.width} x {picture.height} {picture.mode}"
-                except Exception as error:
-                    size = f" (could not read the first: {pglMessages.formatError(error)})"
-            sources = Counter((str((stimulus.sourceInfo or {}).get("filename") or ""), (stimulus.sourceInfo or {}).get("datasetPath")) for stimulus in stimuli)
-            conditions = Counter(stimulus.condition for stimulus in stimuli if getattr(stimulus, "condition", ""))
-            lines = [("Task", f"{name} (main task)" if main else name),
-                     ("Stimuli", f"{len(stimuli)} saved with the run ({type(database).__name__}){size}"),
-                     ("Trials", f"{len(trials)}: {len(trials) - blanks} with a stimulus, {blanks} blank" + ("".join(f", {count} {status}" for status, count in sorted(statuses.items())) if statuses else ""))]
-            if shown: lines.append(("Repeated", f"{sum(1 for count in shown.values() if count > 1)} stimuli shown more than once (at most {max(shown.values())} times)"))
-            for (filename, dataset), count in sorted(sources.items(), key=lambda item: -item[1]):
-                if filename: lines.append(("Source", f"{filename}" + (f", dataset {dataset}" if dataset else "") + f" ({count} stimuli)"))
-            if conditions: lines.append(("Conditions", ", ".join(f"{condition}: {count}" for condition, count in sorted(conditions.items()))))
+            # the header: the task, then what the database's print() shows (what was saved, how the trials used it, where the images came from)
+            with _pglThreadOutput.capture(StringIO()): lines = [("Task", f"{name} (main task)" if main else name)] + database._summaryLines()
             # how PGL was set to convert the images' colors to the display (settings saved with the run)
             runSettings = getattr(run, "settings", None)
             if runSettings is not None:
                 names = ("colorManagement", "imageColorProfile", "imageGamma")
-                missing = [name for name in names if name in (getattr(runSettings, "_pglMissingFields", None) or ())]
+                missing = [name for name in names if name in pglSerialize.missingFields(runSettings)]
                 if len(missing) == len(names): lines.append(("Shown with", "color settings not recorded (the run was saved before PGL had colorManagement, imageColorProfile and imageGamma)"))
                 else: lines.append(("Shown with", ", ".join(f"{name} {'not recorded' if name in missing else getattr(runSettings, name, '?')}" for name in names)))
-            completed = [time for time in times if time is not None]
-            if completed: lines.append(("Duration", f"{(max(completed) - min(completed)).total_seconds():.1f} s from the first trial completed to the last"))
             width = max(len(label) for label, _ in lines)
             header = "\n".join(f"  {label:<{width}} : {text}" for label, text in lines)
             tasks.append({"name": name, "main": main, "database": database, "header": header, "trials": records})

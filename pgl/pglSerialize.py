@@ -1347,6 +1347,23 @@ class pglSerialize:
             return obj
     
     ##########################
+    # missingFields - saved fields a loaded object lacked
+    ##########################
+    @staticmethod
+    def missingFields(obj):
+        """The fields obj was loaded without (a frozenset of trait names), which hold their defaults.
+
+        E.g. fields added to the class after the file was saved: an analysis can
+        tell a saved value from a default. Empty for an object that was not
+        loaded, or was saved with every field.
+
+        Example:
+            settings = session.runs[0].settings
+            pglSerialize.missingFields(settings)   # frozenset({'colorManagement'})
+        """
+        return frozenset(getattr(obj, "_pglMissingFields", None) or ())
+
+    ##########################
     # updateTraitsFromDict - For HasTraits objects
     ##########################
     def updateTraitsFromDict(self, data, filename=None, typeConverter=None):

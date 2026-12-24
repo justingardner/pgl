@@ -13,7 +13,7 @@ import sys
 
 from PySide6.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QSettings, QTimer, Qt
 from PySide6.QtGui import QKeyEvent, QWheelEvent
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from pgl.pglDialog import _pglDesktopApp, _pglTraitsDialog, pglToolDialog
 from pgl.pglSerialize import pglSerialize
@@ -144,6 +144,9 @@ class _TraitsDisplayBridge:
 def main():
     """Open either a serialized settings dialog or a portable tool editor."""
 
+    # settings shown for viewing only (pglDialogs.traitsDialog(readOnly=True)): --read-only inFile [width]
+    if len(sys.argv) > 1 and sys.argv[1] == "--read-only": return runReadOnly(*sys.argv[2:])
+
     toolMode = len(sys.argv) > 1 and sys.argv[1] == "--tool-schema"
     arguments = sys.argv[2:] if toolMode else sys.argv[1:]
 
@@ -161,6 +164,56 @@ def main():
         desktopApp.prepare()
         desktopApp.apply(QApplication(sys.argv), secondary=True)
     return runDialog(inFile, outFile, requestedWidth, toolMode=toolMode)
+
+
+# =====================================================================
+def readOnlyWindow(settings, requestedWidth=None):
+    """A window showing settings for viewing only (as the database viewer's Settings view does), with a Close button."""
+    # its class's dialog title, else what it is and its name (e.g. "pglSettings: 7T")
+    name = getattr(settings, "name", "")
+    title = getattr(settings, "dialogTitle", None) or (f"{type(settings).__name__}: {name}" if isinstance(name, str) and name else type(settings).__name__)
+    window = QWidget()
+    window.setWindowTitle(f"{title} (read only)")
+    window.setAttribute(Qt.WA_DeleteOnClose)
+    layout = QVBoxLayout(window)
+    form = _pglTraitsDialog(settings, title=title, readOnly=True)
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setWidget(form)
+    layout.addWidget(scroll)
+    buttons = QHBoxLayout()
+    buttons.addStretch(1)
+    close = QPushButton("Close")
+    close.setDefault(True)
+    close.clicked.connect(window.close)
+    buttons.addWidget(close)
+    layout.addLayout(buttons)
+
+    # big enough for the form, within the screen
+    hint = form.sizeHint()
+    screen = window.screen() or QApplication.primaryScreen()
+    available = screen.availableGeometry() if screen is not None else QRect(0, 0, 1600, 1000)
+    width = max(int(requestedWidth), hint.width()) if requestedWidth else hint.width()
+    window.resize(min(width + 40, available.width() - 80), min(hint.height() + 70, available.height() - 80))
+    return window
+
+
+# =====================================================================
+def runReadOnly(inFile, requestedWidth=None):
+    """Show the settings saved in inFile for viewing only, until the window is closed (removing inFile's directory once read)."""
+    import shutil
+    settings = pglSerialize.load(inFile)
+    if Path(inFile).parent.name.startswith("pglReadOnlyDialog_"): shutil.rmtree(Path(inFile).parent, ignore_errors=True)
+    desktopApp = _pglDesktopApp.current()
+    if desktopApp is not None: desktopApp.prepare()
+    app = QApplication.instance() or QApplication(sys.argv)
+    if desktopApp is not None: desktopApp.apply(app, secondary=True)
+    window = readOnlyWindow(settings, int(requestedWidth) if requestedWidth else None)
+    window.show()
+    window.raise_()
+    app.exec()
+    return 0
 
 
 # =====================================================================

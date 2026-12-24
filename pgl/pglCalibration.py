@@ -4451,8 +4451,34 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         )
         return fig
 
-    def display(self, fig=None):
-        """Select the display appropriate to the recording's analysis provenance."""
+    # ================================================================
+    def print(self):
+        """Print what the temporal calibration recorded (when, with what, at which frame rate) and how it was analyzed.
+
+        A photodiode analysis also prints its timing report (printTemporalTimingReport).
+        """
+        when = f"{self.creationDateTime:%Y-%m-%d %H:%M:%S}" if self.creationDateTime is not None else "unknown date"
+        pglMessages.printHeader(f"Temporal calibration {when}")
+        pglMessages.print(f"Recorded: {when}" + (f" with {self.analogInputDescription}" if self.analogInputDescription else ""))
+        if self.frameRate: pglMessages.print(f"Frame rate: {self.frameRate:g} Hz")
+        if self.stimulusDurationFrames: pglMessages.print(f"Stimulus durations: {', '.join(str(frames) for frames in self.stimulusDurationFrames)} frames, {self.numRepeats} repeats each")
+        pglMessages.print(f"Analysis: {self.analysisMethod} ({self.analysisStatus})")
+        if self.analysisMethod == "photodiodeThresholdRelativeToDrawablePresented": self.printTemporalTimingReport()
+
+    # ================================================================
+    def getDisplayViews(self):
+        """The views display(view=...) can show: only "calibration" (as for the luminance and spectral calibrations)."""
+        return ["calibration"]
+
+    # ================================================================
+    def display(self, fig=None, view="calibration"):
+        """Select the display appropriate to the recording's analysis provenance.
+
+        view: only "calibration" (see getDisplayViews).
+        """
+        if view != "calibration":
+            pglMessages.warning(f"A temporal calibration has no {view!r} view, only 'calibration'.")
+            return None
         if self.analysisMethod == "photodiodeThresholdRelativeToDrawablePresented":
             self.printTemporalTimingReport()
             return self.plotPresentationLatency(fig=fig)
@@ -7408,9 +7434,18 @@ class pglDisplayCalibrations:
         gamma (float or None): the calibrateForGamma setting
         gammaTable (tuple of 3 arrays or None): gamma table in use (red, green, blue),
             None for a linear table
+        names (dict): the calibration used for each type, e.g. {"luminance":
+            "20261220_192804", "spectrum": "20261220_200024"}; a type with no
+            calibration is left out
+
+    Example:
+        calibrations = session.runs[0].getDisplayCalibrations()
+        calibrations.print(verbose=True)   # each calibration in full
+        calibrations.display()             # every calibration's plots and validations
+        rgb = calibrations.lab2rgb([50, 20, 0])
     '''
     # ================================================================
-    def __init__(self, luminance=None, spectrum=None, gammaTable=None, gamma=None, displayName=None, temporalLoader=None):
+    def __init__(self, luminance=None, spectrum=None, gammaTable=None, gamma=None, displayName=None, temporalLoader=None, names=None):
         '''
         Args:
             luminance (pglDisplayLuminanceCalibrationData, optional): luminance calibration
@@ -7419,8 +7454,10 @@ class pglDisplayCalibrations:
             gamma (float, optional): the calibrateForGamma setting, for information
             displayName (str, optional): display name, for messages
             temporalLoader (callable, optional): returns the temporal calibration when first asked for
+            names (dict, optional): the calibration used for each type, e.g. {"luminance": "20261220_192804"}
         '''
         self.luminance = luminance
+        self.names = dict(names or {})
         self.spectrum = spectrum
         self.gamma = gamma
         self.displayName = displayName
@@ -7931,13 +7968,23 @@ class pglDisplayCalibrations:
         return {"fromXYZ": fromXYZ, "lut": lut, "table": table, "tableRange": tableRange, "whiteLuminance": float(whiteLuminance), "maxWhiteLuminance": float(maxWhiteLuminance), "black": np.asarray(black, dtype=float), "displayToXYZ": displayToXYZ, "source": source}
 
     # ================================================================
-    def print(self):
+    def print(self, verbose=False):
         '''
-        Print which calibrations are available and how drawn rgb values are converted
+        Print which calibrations are available, how drawn rgb values are converted, and
+        the color conversions they allow
+
+        Args:
+            verbose (bool): also print each calibration in full (luminance, spectral and temporal)
         '''
         pglMessages.printHeader(f"Calibrations for display {self.displayName}")
-        for label, calibration in (("Luminance", self.luminance), ("Spectrum", self.spectrum)):
-            pglMessages.print(f"{label}: {'none' if calibration is None else getattr(calibration, 'creationDateTime', 'loaded')}")
+        for label, calibrationType, calibration in (("Luminance", "luminance", self.luminance), ("Spectrum", "spectrum", self.spectrum)):
+            measured = getattr(calibration, "creationDateTime", None)
+            name = self.names.get(calibrationType)
+            if calibration is None: description = f"{name} (not available)" if name else "none"
+            else: description = (name or "loaded") + (f" (measured {measured:%Y-%m-%d %H:%M})" if measured is not None else "")
+            pglMessages.print(f"{label}: {description}")
+        # named only: the temporal calibration is loaded when first used
+        pglMessages.print(f"Temporal: {self.names.get('temporal') or 'none'}")
         if self.gammaTable is None:
             tableDescription = "linear"
         else:
@@ -7947,3 +7994,38 @@ class pglDisplayCalibrations:
             white, gray = self.getWhiteXYZ(), self.rgb2XYZ([0.5, 0.5, 0.5])
             if white is not None and gray is not None:
                 pglMessages.print(f"White luminance: {white[1]:.2f}, drawn rgb [0.5, 0.5, 0.5] luminance: {gray[1]:.2f} (L* {self.rgb2lab([0.5, 0.5, 0.5])[0]:.1f})")
+
+        # the conversions these calibrations allow
+        if self.spectrum is not None:
+            pglMessages.print("Color conversions: rgb2XYZ/XYZ2rgb, rgb2xyY/xyY2rgb, rgb2lab/lab2rgb, rgb2dkl/dkl2rgb, XYZ2dkl/dkl2XYZ, rgb2linear/linear2rgb, getWhiteXYZ")
+        elif self.luminance is not None:
+            pglMessages.print("Color conversions: rgb2linear/linear2rgb only (XYZ, xyY, Lab and DKL need a spectral calibration)")
+        else:
+            pglMessages.print("Color conversions: none (no luminance or spectral calibration)")
+
+        # each calibration in full
+        if verbose:
+            for calibration in (self.luminance, self.spectrum, self.temporal):
+                if calibration is not None: calibration.print()
+
+    # ================================================================
+    def display(self):
+        '''
+        Plot every calibration: for the luminance, spectral and temporal calibrations
+        in turn, each view its getDisplayViews() lists (the calibration itself, then
+        e.g. gamma validations, bit depth, channel curves, color and image validations),
+        one figure each
+
+        Returns:
+            list of matplotlib figures (empty, after a warning, if there are no calibrations)
+        '''
+        import matplotlib.pyplot as plt
+        figures = []
+        for calibration in (self.luminance, self.spectrum, self.temporal):
+            if calibration is None: continue
+            for view in calibration.getDisplayViews():
+                figure = plt.figure(figsize=(10, 6))
+                calibration.display(fig=figure, view=view)
+                figures.append(figure)
+        if not figures: pglMessages.warning(f"Display {self.displayName} has no calibrations to display.", level=1)
+        return figures

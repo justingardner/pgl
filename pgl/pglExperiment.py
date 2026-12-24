@@ -963,7 +963,9 @@ class pglExperimentBase(pglStateDataSettings):
         take and return the rgb values you draw with and account for the gamma
         table in use, so they are correct whatever calibrateForGamma is set to.
         They need both a spectral and a luminance calibration. The individual
-        calibrations are in .luminance, .spectrum and .temporal. A loaded run
+        calibrations are in .luminance, .spectrum and .temporal, and the name of
+        each in .names. print(verbose=True) shows them all, with the conversions
+        available, and display() plots each with its validations. A loaded run
         uses the copies saved in its run folder and the gamma table it ran
         with, so this works on any machine.
 
@@ -987,7 +989,9 @@ class pglExperimentBase(pglStateDataSettings):
         gammas = list(getattr(settings, "calibrateForGamma", None) or [])
 
         from .pglCalibration import pglDisplayCalibrations
-        calibrations = pglDisplayCalibrations(luminance, spectrum, gammaTable=gammaTable, gamma=gammas[0] if gammas else None, displayName=displayName, temporalLoader=lambda: self._getCalibration("temporal"))
+        # the calibration used for each type (recorded in the experiment state when the run started)
+        names = {calibrationType: name for calibrationType, name in (getattr(self._getSavedState(), "calibrations", None) or {}).items() if name and name != "None"}
+        calibrations = pglDisplayCalibrations(luminance, spectrum, gammaTable=gammaTable, gamma=gammas[0] if gammas else None, displayName=displayName, temporalLoader=lambda: self._getCalibration("temporal"), names=names)
         if final: self._displayCalibrations = calibrations
         return calibrations
 
@@ -5612,12 +5616,97 @@ class pglTaskBase(pglTraitSettings):
         return source
 
     # ================================================================
+    def getSource(self):
+        """Return the task's verified source (as printSource reads it) with what is known about it.
+
+        Returns a dict, or None after a warning when no source was saved:
+            source (str): the task's defining module or notebook cell
+            className (str): the task's class, as recorded when it was captured
+            classLine (int or None): line (from 1) of the class definition in source
+            sourceFile (str or None): file the source was captured from
+            sha256 (str): SHA-256 of source, checked before returning it
+        Raises as printSource does for malformed metadata, integrity failures
+        and storage-read errors.
+
+        Example:
+            info = session.runs[0].getMainTask().getSource()
+            print(info["className"], info["classLine"])
+        """
+        source, metadata = self._savedSource()
+        if source is None: return None
+        metadata = metadata or {}
+        taskName = getattr(getattr(self, "settings", None), "taskName", "") or ""
+        return {"source": source, "className": metadata.get("className"), "classLine": self._findClassLine(source, metadata.get("className"), taskName),
+                "sourceFile": metadata.get("sourceFile"), "sha256": metadata.get("sha256")}
+
+    # ================================================================
+    def openSource(self):
+        """Open the task's verified source in an editor, at its class definition: VS Code if available, else the system's editor for .py files.
+
+        Opens a read-only copy (in a temporary folder named by the source's
+        SHA-256, so opening it again reuses the same file), never the run's
+        own files. Returns the copy's Path, or None after a warning when no
+        source was saved.
+
+        Example:
+            session.runs[0].getMainTask().openSource()
+        """
+        import os
+        import subprocess
+        import sys
+        info = self.getSource()
+        if info is None: return None
+
+        # a read-only copy, named for the task's class
+        name = (info["className"] or "").rsplit(".", 1)[-1] or "taskSource"
+        directory = Path(tempfile.gettempdir()) / "pglTaskSource" / (info["sha256"] or "unverified")[:16]
+        path = directory / f"{name}.py"
+        if not path.is_file():
+            directory.mkdir(parents=True, exist_ok=True)
+            path.write_text(info["source"], encoding="utf-8")
+            path.chmod(0o444)
+
+        # VS Code (its command line tool, or the app's copy of it on macOS) opens at the class line
+        code = shutil.which("code") or next((candidate for candidate in ("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",) if os.path.isfile(candidate)), None)
+        try:
+            if code is not None:
+                subprocess.Popen([code, "-g", f"{path}:{info['classLine'] or 1}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-t", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif sys.platform.startswith("win"):
+                os.startfile(str(path))
+            else:
+                subprocess.Popen(["xdg-open", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as error:
+            pglMessages.warning(f"Could not open an editor for the task source ({error}). The source is in {path}.")
+        return path
+
+    # ================================================================
+    @staticmethod
+    def _findClassLine(source, className, taskName):
+        """The line number (from 1) of a task's class definition in its source: class <className>, else the class that sets taskName to the task's name; None if neither is found."""
+        import re
+        if not source: return None
+        lines = source.splitlines()
+        name = (className or "").rsplit(".", 1)[-1]
+        if name:
+            pattern = re.compile(rf"^\s*class\s+{re.escape(name)}\b")
+            found = next((number for number, line in enumerate(lines, start=1) if pattern.match(line)), None)
+            if found is not None: return found
+        # a task without its class name recorded: the class above the line naming the task
+        if not taskName: return None
+        setting = re.compile(rf"^\s*taskName\s*=.*[\"']{re.escape(taskName)}[\"']")
+        definition = re.compile(r"^\s*class\s+\w+")
+        for number, line in enumerate(lines, start=1):
+            if setting.match(line): return next((above for above in range(number, 0, -1) if definition.match(lines[above - 1])), None)
+        return None
+
+    # ================================================================
     def _savedSource(self):
         """The task's verified source, as printSource reads it, with its capture metadata (e.g. className, sourceFile): (source, metadata).
 
         (None, None) after a warning when no source is available; raises as
-        printSource does. Used by printSource and the database viewer's Task
-        code view (to find the task's class in the source).
+        printSource does. Used by printSource and getSource.
         """
         import hashlib
         import json

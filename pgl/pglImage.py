@@ -1304,11 +1304,79 @@ class pglStimulusDatabase(pglTraitSettings):
         '''
         pass
     
+    # ================================================================
     def print(self):
         '''
-        print a representation of stimulus database. 
+        Print a summary of the stimulus database: how many stimuli, how the run's trials
+        used them (blanks, repeats, status), where they came from, their conditions,
+        and how long the trials took.
+
+        Example:
+            session.runs[0].getMainTask().stimulusDatabase.print()
         '''
-        pglMessages.message(" ".join(f"{iImage}: {image.name}" for iImage, image in enumerate(self.stimuli)))      
+        lines = self._summaryLines()
+        width = max(len(label) for label, _ in lines)
+        pglMessages.printHeader(f"{type(self).__name__}")
+        for label, text in lines: pglMessages.print(f"{label:<{width}} : {text}")
+
+    # ================================================================
+    def _summaryLines(self):
+        '''
+        The lines print shows, as [(label, text)]. Also used by the database viewer's
+        Stimuli view, which adds the task and the run's color settings.
+        '''
+        from collections import Counter
+        stimuli, trials = list(self.stimuli or []), list(self.trials or [])
+        shown = Counter(trial.stimulusNum for trial in trials if not trial.isBlank)
+        blanks = sum(1 for trial in trials if trial.isBlank)
+        statuses = Counter(trial.status for trial in trials)
+        size = ""
+        if stimuli and hasattr(stimuli[0], "img"):
+            try:
+                picture = stimuli[0].img
+                size = f", {picture.width} x {picture.height} {picture.mode}"
+            except Exception as error:
+                size = f" (could not read the first: {error})"
+        lines = [("Stimuli", f"{len(stimuli)} ({type(self).__name__}){size}"),
+                 ("Trials", f"{len(trials)}: {len(trials) - blanks} with a stimulus, {blanks} blank" + ("".join(f", {count} {status}" for status, count in sorted(statuses.items())) if statuses else ""))]
+        if shown: lines.append(("Repeated", f"{sum(1 for count in shown.values() if count > 1)} stimuli shown more than once (at most {max(shown.values())} times)"))
+        sources = Counter((str((getattr(stimulus, "sourceInfo", None) or {}).get("filename") or ""), (getattr(stimulus, "sourceInfo", None) or {}).get("datasetPath")) for stimulus in stimuli)
+        for (filename, dataset), count in sorted(sources.items(), key=lambda item: -item[1]):
+            if filename: lines.append(("Source", f"{filename}" + (f", dataset {dataset}" if dataset else "") + f" ({count} stimuli)"))
+        conditions = Counter(stimulus.condition for stimulus in stimuli if getattr(stimulus, "condition", ""))
+        if conditions: lines.append(("Conditions", ", ".join(f"{condition}: {count}" for condition, count in sorted(conditions.items()))))
+        completed = [time for time in self._completionTimes() if time is not None]
+        if completed: lines.append(("Duration", f"{(max(completed) - min(completed)).total_seconds():.1f} s from the first trial completed to the last"))
+        return lines
+
+    # ================================================================
+    def _completionTimes(self):
+        '''
+        When each trial was completed (a datetime, or None if it was not recorded)
+        '''
+        from datetime import datetime
+        times = []
+        for trial in self.trials or []:
+            try: times.append(datetime.fromisoformat(trial.completedAt) if trial.completedAt else None)
+            except (TypeError, ValueError): times.append(None)
+        return times
+
+    # ================================================================
+    def _presentations(self):
+        '''
+        For each trial, which showing of its stimulus it was and how many times the
+        trials showed it: (1, 2), (2, 2), ...; None for a blank trial
+        '''
+        from collections import Counter
+        trials = list(self.trials or [])
+        counts, seen, presentations = Counter(trial.stimulusNum for trial in trials if not trial.isBlank), Counter(), []
+        for trial in trials:
+            if trial.isBlank:
+                presentations.append(None)
+                continue
+            seen[trial.stimulusNum] += 1
+            presentations.append((seen[trial.stimulusNum], counts[trial.stimulusNum]))
+        return presentations
 
 ############################################
 # pglMovieDatabse
@@ -1852,9 +1920,66 @@ class pglImageDatabase(pglStimulusDatabase):
         return f"{imageStem}.png"
 
 
-    def display(self, ax=None):
+    def display(self, trialNum=None, ax=None):
         '''
-        Display a representation of the database; not implemented yet.
+        Show the image a trial displayed, with its caption: the stimulus, which
+        showing of it this was (e.g. 2 of 3), and when in the run. With no trialNum,
+        a contact sheet of the stimuli (the first 64).
+
+        Args:
+            trialNum (int, optional): the trial (from 0, as in trials); None for the contact sheet
+            ax (matplotlib axes, optional): axes to draw a trial's image into
+
+        Example:
+            stimuli = session.runs[0].getMainTask().stimulusDatabase
+            stimuli.display(5)    # the image trial 5 showed
+            stimuli.display()     # all the stimuli
         '''
-        pass
+        import matplotlib.pyplot as plt
+        stimuli, trials = list(self.stimuli or []), list(self.trials or [])
+
+        # a contact sheet of the stimuli
+        if trialNum is None:
+            if not stimuli:
+                pglMessages.warning("The stimulus database has no stimuli to display.", level=1)
+                return None
+            shown = stimuli[:64]
+            # read quietly: each image says it is loading
+            import contextlib, io
+            with contextlib.redirect_stdout(io.StringIO()): pictures = [np.asarray(stimulus.img) for stimulus in shown]
+            columns = min(8, len(shown))
+            rows = -(-len(shown) // columns)
+            figure, axes = plt.subplots(rows, columns, figsize=(1.6 * columns, 1.75 * rows + 0.4), squeeze=False)
+            for index, axis in enumerate(axes.flat):
+                axis.axis("off")
+                if index >= len(shown): continue
+                axis.imshow(pictures[index])
+                axis.set_title(f"{index}: {shown[index].name}", fontsize=6)
+            figure.suptitle(f"{len(stimuli)} stimuli" + (f" (the first {len(shown)})" if len(shown) < len(stimuli) else ""))
+            figure.tight_layout()
+            return figure
+
+        # one trial's image
+        if not 0 <= trialNum < len(trials):
+            pglMessages.warning(f"There is no trial {trialNum}: the database has {len(trials)} trials (0 to {len(trials) - 1}).")
+            return None
+        trial = trials[trialNum]
+        presentation = self._presentations()[trialNum]
+        times = self._completionTimes()
+        first = next((time for time in times if time is not None), None)
+        when = f", at {(times[trialNum] - first).total_seconds():.1f} s" if times[trialNum] is not None and first is not None else ""
+        if ax is None: _, ax = plt.subplots(figsize=(6, 6.4))
+        if trial.isBlank or trial.stimulus is None:
+            # gray where the image would be (axes left on, so their background shows, without ticks)
+            ax.set_xticks([]); ax.set_yticks([]); ax.set_aspect("equal")
+            ax.set_facecolor("0.5")
+            ax.text(0.5, 0.5, "blank trial", ha="center", va="center", transform=ax.transAxes)
+            ax.set_title(f"Trial {trialNum}: blank{when}", fontsize=10)
+        else:
+            ax.axis("off")
+            picture = trial.stimulus.img
+            ax.imshow(np.asarray(picture))
+            ax.set_title(f"Trial {trialNum}: stimulus {trial.stimulusNum} {trial.stimulus.name}\n"
+                         f"showing {presentation[0]} of {presentation[1]}{when}, {picture.width} x {picture.height} {picture.mode}", fontsize=10)
+        return ax.figure
 

@@ -489,7 +489,7 @@ class _pglTraitsDialog(QDialog):
     # ================================================================
     def _blankMissingFields(self):
         """readOnly: blank the controls of fields the settings were saved without, while they hold their defaults (a value set since, e.g. from older fields, is shown)."""
-        missing = getattr(self.settings, "_pglMissingFields", None) or ()
+        missing = pglSerialize.missingFields(self.settings)
         note = "Not saved with these settings (they were saved before this setting existed), so left blank."
         for traitName, entry in self.traitWidgets.get(("root",), {}).items():
             if traitName not in missing: continue
@@ -5346,7 +5346,7 @@ class pglDialogs:
 
     # ========================================================================
     @staticmethod
-    def traitsDialog(settings, width=None):
+    def traitsDialog(settings, width=None, readOnly=False):
         """
         Pops up a PySide6 dialog in a separate process, blocks until closed,
         and returns edited settings (OK) or None (Cancel).
@@ -5354,9 +5354,18 @@ class pglDialogs:
         width optionally requests a dialog width in Qt logical pixels.
         None preserves the normal dialog width.
         The standalone process limits the requested width to the screen.
+
+        readOnly=True shows the settings for viewing only (e.g. those saved with
+        a run), in a window with a Close button. It returns None at once,
+        leaving the window open. Fields the settings were loaded without are
+        left blank (see pglSerialize.missingFields).
+
+        Example:
+            pglDialogs.traitsDialog(session.runs[0].settings, readOnly=True)
         """
         if width is not None and (type(width) is not int or width <= 0):
             raise ValueError("width must be a positive integer or None.")
+        if readOnly: return pglDialogs._readOnlyDialog(settings, width)
 
         try:
             with tempfile.TemporaryDirectory() as tmpDirStr:
@@ -5395,6 +5404,48 @@ class pglDialogs:
             pglMessages.warning(f"Error running traitsDialog: {e}")
             return None
         
+    # ========================================================================
+    # windows opened in this process (by a desktop app), kept until closed
+    _readOnlyWindows = []
+
+    # ========================================================================
+    @staticmethod
+    def _readOnlyDialog(settings, width=None):
+        """traitsDialog(readOnly=True): show settings for viewing only, without waiting for the window to close."""
+        import json
+        import shutil
+        try:
+            # saved without the fields it was loaded without, so the window's process sees them as missing too
+            directory = Path(tempfile.mkdtemp(prefix="pglReadOnlyDialog_"))
+            inFile = directory / "in.json"
+            settings.save(inFile)
+            missing = pglSerialize.missingFields(settings)
+            if missing:
+                data = json.loads(inFile.read_text(encoding="utf-8"))
+                for name in missing: data.pop(name, None)
+                inFile.write_text(json.dumps(data), encoding="utf-8")
+
+            scriptPath = Path(__file__).parent / "pglTraitsDialogStandalone.py"
+            command = [sys.executable, str(scriptPath), "--read-only", str(inFile)] + ([str(width)] if width is not None else [])
+            if _pglDesktopApp.dialogsInProcess and QApplication.instance() is not None:
+                # a desktop app (PGL Launcher) shows its windows itself
+                from .pglTraitsDialogStandalone import readOnlyWindow
+                window = readOnlyWindow(pglSerialize.load(inFile), width)
+                shutil.rmtree(directory, ignore_errors=True)
+                pglDialogs._readOnlyWindows.append(window)
+                window.destroyed.connect(lambda *_: pglDialogs._readOnlyWindows.remove(window) if window in pglDialogs._readOnlyWindows else None)
+                window.show()
+            elif pglRemoteDialog._isRemote():
+                # a mirrored window lasts as long as its process is followed
+                try: pglRemoteDialog._runQtWindow(command, "Settings", stderr=subprocess.DEVNULL)
+                finally: shutil.rmtree(directory, ignore_errors=True)
+            else:
+                # its process removes the directory once it has read the settings
+                subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as error:
+            pglMessages.warning(f"Could not show the settings: {error}")
+        return None
+
     # ========================================================================
     @staticmethod
     def toolDialog(document, width=None, *, returnValidation=False):

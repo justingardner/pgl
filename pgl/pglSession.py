@@ -80,6 +80,8 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
         If taskName is not set, get the task that has the largest number of trials run, preferring
         tasks in which settings.nTrials has been set (i.e. that have been set to run nTrials and have completed those trials)
 
+        taskName is one of the names getTaskNames lists, or a task's own name (settings.taskName).
+
         Example:
             task = session.runs[0].getTask()   # the task with the most trials
         '''
@@ -105,7 +107,11 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
                     task = t
         else:
             # named task asked for, so try to find it 
-            matchingTasks = [(iTask, t) for iTask, t in enumerate(self.tasks) if t.taskName == taskName]
+            # by the name getTaskNames lists (the experiment's), or the task's own (settings.taskName)
+            savedNames = list(getattr(self.experimentSettings, "tasks", None) or [])
+            def names(iTask, t):
+                return {savedNames[iTask] if iTask < len(savedNames) else None, getattr(getattr(t, "settings", None), "taskName", None), getattr(t, "taskName", None)}
+            matchingTasks = [(iTask, t) for iTask, t in enumerate(self.tasks) if taskName in names(iTask, t)]
 
             # no match
             if not matchingTasks:
@@ -216,7 +222,101 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
             session.runs[0].getTaskNames()
         '''
         return(", ".join(self.experimentSettings.tasks))
-    
+
+    # ================================================================
+    def printSource(self, taskName=None):
+        """
+        Tasks: Print and return the code saved for one of the run's tasks (task.printSource): the main task by default.
+
+        Args:
+            taskName (str, optional): the task's name (see getTaskNames); None for the main task (getMainTask)
+
+        Example:
+            session.runs[0].printSource()
+        """
+        task = self._sourceTask(taskName)
+        return task.printSource() if task is not None else None
+
+    # ================================================================
+    def openSource(self, taskName=None):
+        """
+        Tasks: Open the code saved for one of the run's tasks in an editor, at its class (task.openSource): the main task by default.
+
+        Args:
+            taskName (str, optional): the task's name (see getTaskNames); None for the main task (getMainTask)
+
+        Example:
+            session.runs[0].openSource()
+        """
+        task = self._sourceTask(taskName)
+        return task.openSource() if task is not None else None
+
+    # ================================================================
+    def _sourceTask(self, taskName):
+        '''
+        The task printSource and openSource show: the one named, else the main task (None after a warning)
+        '''
+        task = self.getTask(taskName) if taskName else self.getMainTask()
+        # (getTask has said why a named task was not found)
+        if task is None and not taskName: pglMessages.warning(f"Could not choose a main task to show the code of. Pass taskName= with one of: {self.getTaskNames()}.")
+        return task
+
+    # ================================================================
+    def printSettings(self, dialog=False):
+        """
+        Information: Print the settings saved with the run: its experiment's, PGL's, the
+        display it ran on, and each task's settings and parameters.
+
+        Fields the run was saved without (e.g. added to PGL later) hold their
+        defaults; each section lists them as not saved (see
+        pglSerialize.missingFields).
+
+        Args:
+            dialog (bool): show the settings in their dialogs instead, read only
+                (pglDialogs.traitsDialog(readOnly=True)), one window each; task
+                parameters are printed
+
+        Example:
+            session.runs[0].printSettings()
+            session.runs[0].printSettings(dialog=True)
+        """
+        from .pglSerialize import pglSerialize
+        if dialog: from .pglDialog import pglDialogs
+        for heading, settings in self._settingsSections():
+            if dialog and isinstance(settings, pglTraitSettings):
+                pglDialogs.traitsDialog(settings, readOnly=True)
+                continue
+            pglMessages.printHeader(heading)
+            settings.print()
+            missing = sorted(pglSerialize.missingFields(settings))
+            if missing: pglMessages.print(f"Not saved with the run (defaults shown): {', '.join(missing)}")
+
+    # ================================================================
+    def _settingsSections(self):
+        '''
+        The settings saved with the run, as [(heading, settings)]: its experiment's,
+        PGL's, the display it ran on (the first of its displays), then each task's
+        settings and parameters (a parameter is its pglParameter, whose values are
+        outside its traits). Used by printSettings and the database viewer's
+        Settings view.
+        '''
+        sections = []
+        if isinstance(self.experimentSettings, pglTraitSettings): sections.append(("Experiment settings", self.experimentSettings))
+        settings = self.settings
+        if isinstance(settings, pglTraitSettings):
+            sections.append((f"PGL settings: {settings.name}" if getattr(settings, "name", "") else "PGL settings", settings))
+            displays = getattr(settings, "displays", None) or []
+            if displays and isinstance(displays[0], pglTraitSettings): sections.append((f"Display settings: {displays[0].name}", displays[0]))
+        for task in self.tasks or []:
+            taskSettings = getattr(task, "settings", None)
+            taskName = getattr(taskSettings, "taskName", "") or "task"
+            if isinstance(taskSettings, pglTraitSettings): sections.append((f"Task settings: {taskName}", taskSettings))
+            for parameter in getattr(task, "parameters", None) or []:
+                parameterName = getattr(getattr(parameter, "settings", None), "name", "") or type(parameter).__name__
+                sections.append((f"{taskName} parameter: {parameterName}", parameter))
+        return sections
+
+    # ================================================================
     def display(self, fig=None):
         """
         Information #2: Plot the run's event timeline, with one panel per task.
