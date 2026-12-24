@@ -32,6 +32,7 @@ from .pglDatabase import pglDatabase
 from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglTraitsDialog
 from .pglMessages import pglMessages
 from .pglPostgres import pglPostgres
+from .pglProgress import _pglNetworkActivity
 
 
 ###########################################################################
@@ -793,6 +794,8 @@ class pglDatabaseViewer(QDialog):
     SCAN_VIEWS = (("Summary", "summary"), ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
+    # how often the network activity at the right of the info bar updates
+    NETWORK_POLL_MS = 250
 
     # =====================================================================
     def __init__(self):
@@ -828,6 +831,7 @@ class pglDatabaseViewer(QDialog):
             }
             QComboBox#viewSelector:focus { border-color: #4a8cff; }
             QLabel#stateLine { color: #eaecef; font-size: 14px; }
+            QLabel#networkLine { color: #a8adb5; }
             QSplitter::handle { background-color: #3a3d42; }
             QSplitter::handle:hover { background-color: #4a4d53; }
             QToolButton {
@@ -855,8 +859,20 @@ class pglDatabaseViewer(QDialog):
         self.statusLabel.setObjectName("stateLine")
         self.statusLabel.setTextFormat(Qt.RichText)
         self.statusLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        # network activity at the right: what is being downloaded, and the link's round trip and speed (updateNetwork)
+        self.networkLabel = QLabel()
+        self.networkLabel.setObjectName("networkLine")
+        self.networkLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        networkFont = QFont(self.networkLabel.font())
+        networkFont.setPixelSize(13)
+        try:
+            networkFont.setFeature(QFont.Tag("tnum"), 1)  # same-width digits, so changing numbers stay in place
+        except (AttributeError, TypeError):
+            pass
+        self.networkLabel.setFont(networkFont)
         infoLayout.addWidget(self.databaseSelector)
         infoLayout.addWidget(self.statusLabel, stretch=1)
+        infoLayout.addWidget(self.networkLabel)
         self.startButton = QPushButton("Start postgres")
         self.startButton.setAutoDefault(False)
         self.startButton.clicked.connect(self.startPostgres)
@@ -1005,6 +1021,12 @@ class pglDatabaseViewer(QDialog):
         # scans being fetched for the volume viewer: request number: (progress dialog, sessionID); a canceled request is removed
         self.volumeRequests = {}
         self.volumeRequestNumbers = count()
+        # poll the network activity recorder: transfers report their bytes without calling back here, so polling costs them nothing
+        self.action = None
+        self.networkTimer = QTimer(self)
+        self.networkTimer.setInterval(self.NETWORK_POLL_MS)
+        self.networkTimer.timeout.connect(self.updateNetwork)
+        self.networkTimer.start()
         self.scanMatchesKnown.connect(self.receiveScanMatchState, Qt.QueuedConnection)
         self.sessionsReady.connect(self.receiveSessions, Qt.QueuedConnection)
         self.databaseSelector.currentIndexChanged.connect(self.refreshStatus)
@@ -1179,6 +1201,53 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     @Slot(int, str, bool, object)
+    def updateNetwork(self):
+        """Show network activity at the right of the info bar (polled): a download in progress with its
+        bytes, percent and speed; otherwise the last measured download speed. The database link's round trip
+        always comes last, so it stays at the far right whatever else is shown."""
+        snapshot = _pglNetworkActivity.snapshot()
+        formatBytes = _pglNetworkActivity.formatBytes
+        postgres = self.action[1] if self.action is not None and len(self.action) > 1 and isinstance(self.action[1], pglPostgres) else None
+        host = postgres._networkHost if postgres is not None else None
+        roundTrip = snapshot["roundTrips"].get(host) if host is not None else None
+        roundTripText = None if roundTrip is None else ("round trip <1 ms" if roundTrip < 0.0005 else f"round trip {roundTrip * 1000:.0f} ms")
+        transfers = snapshot["transfers"]
+        activity = ""
+        if transfers:
+            # the oldest transfer, with a count of any others alongside
+            transfer = transfers[0]
+            done, total = transfer["done"], transfer["total"]
+            amount = f"{formatBytes(done)} / {formatBytes(total)} ({100 * done / total:.0f}%)" if total else f"{formatBytes(done)} received"
+            activity = f"{transfer['description']} — {amount}"
+            if len(transfers) > 1: activity += f" (+{len(transfers) - 1} more)"
+            parts = [activity]
+            if transfer["rate"]: parts.append(f"{formatBytes(transfer['rate'])}/s")
+            if roundTripText: parts.append(roundTripText)
+        else:
+            parts = []
+            # this server's last measured download speed, else the latest measured anywhere (e.g. storage reached under another name)
+            speeds = snapshot["speeds"]
+            speed = speeds.get((host, "download")) if host is not None else None
+            if speed is None and postgres is not None and postgres.connectionTransport == "ssh":
+                speed = next((rate for (_, direction), rate in reversed(speeds.items()) if direction == "download"), None)
+            if speed is not None: parts.append(f"download {formatBytes(speed)}/s")
+            if roundTripText: parts.append(roundTripText)
+        text = "  ·  ".join(parts)
+        if text != self.networkLabel.text():
+            self.networkLabel.setText(text)
+            self.networkLabel.setToolTip("Network activity. The round trip is timed on a one-query exchange with the database when it connects;"
+                                         " the download speed is measured on file transfers from the server." if text else "")
+        # volume viewer requests waiting on their files show the download too
+        for progress, _ in list(self.volumeRequests.values()):
+            label = progress.property("baseText") + (f"\n{activity}" if activity else "")
+            if progress.labelText() != label: progress.setLabelText(label)
+            if transfers and transfers[0]["total"]:
+                progress.setRange(0, 1000)
+                progress.setValue(round(1000 * transfers[0]["done"] / transfers[0]["total"]))
+            elif progress.maximum() != 0:
+                progress.setRange(0, 0)
+
+    # =====================================================================
     def showStatus(self, generation, detail, failed, action=None):
         # A slow check can finish after a profile change or a Settings edit.
         # action: ("start", postgres) when PostgreSQL is stopped, ("migrate",
@@ -1761,6 +1830,7 @@ class pglDatabaseViewer(QDialog):
         number = next(self.volumeRequestNumbers)
         what = f"MRI scan {scanIndices[0]}" if len(scanIndices) == 1 else f"{len(scanIndices)} MRI scans"
         progress = QProgressDialog(f"Opening {what} of session {sessionID} in the volume viewer…\nRetrieving and unpacking the images", "Cancel", 0, 0, self)
+        progress.setProperty("baseText", progress.labelText())  # updateNetwork adds the download in progress below it
         progress.setWindowTitle("Volume viewer")
         progress.setWindowModality(Qt.NonModal)
         progress.setMinimumDuration(0)

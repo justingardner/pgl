@@ -33,6 +33,7 @@ from fsspec.core import url_to_fs
 from traitlets import Bool, Int, Unicode, List
 
 from .pglMessages import pglMessages
+from .pglProgress import _pglNetworkActivity
 from .pglSettings import pglTraitSettings
 
 
@@ -425,6 +426,11 @@ class pglPostgres(pglTraitSettings):
     @property
     def connectionHost(self):
         return self.databaseHost or self.postgresHost
+
+    @property
+    def _networkHost(self):
+        """The machine database traffic crosses the network to: the SSH server for an SSH tunnel, else the database host (labels round-trip reports)."""
+        return self.sshHost if self.connectionTransport == "ssh" else self.connectionHost
 
     @property
     def connectionPort(self):
@@ -1893,13 +1899,16 @@ class pglPostgres(pglTraitSettings):
                     break
 
                 # Check the connection's identity and schema, and set the search path, in
-                # one round trip (on a distant server each round trip is a noticeable wait)
+                # one round trip (on a distant server each round trip is a noticeable wait).
+                # Timing it gives the link's round-trip time for status displays, at no extra cost
+                roundTripStart = time.monotonic()
                 cursor = connection.execute(sql.SQL(
                     "SET search_path TO {schema}, pg_catalog; "
                     "SELECT current_database(), current_user, EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = {name}), current_schema()"
                 ).format(schema=sql.Identifier(self.databaseSchema), name=sql.Literal(self.databaseSchema)))
                 cursor.nextset()
                 database, connectedUser, schemaExists, currentSchema = cursor.fetchone()
+                _pglNetworkActivity.recordRoundTrip(self._networkHost, time.monotonic() - roundTripStart)
 
                 if (database, connectedUser) != (self.databaseName, databaseUser):
                     raise RuntimeError(f"Unexpected connection identity: {(database, connectedUser)}")

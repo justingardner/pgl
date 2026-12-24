@@ -11,6 +11,7 @@
 
 from .pglActionProgress import borrowProgress
 import math
+import threading
 import time
 
 from .pglMessages import pglMessages
@@ -327,3 +328,110 @@ class pglProgress:
 
         self.close(outcome)
         return False
+
+################################################################
+# Network activity: transfers in progress, round trips and speeds
+################################################################
+class _pglNetworkActivity:
+    """What PGL is sending or receiving over the network, for status displays (e.g. the database viewer).
+
+    Transfers (SFTP reads and writes, batched reads) report their bytes as they
+    arrive; database connections report the time of a query that takes one
+    network round trip. Recording is a lock and a clock reading per piece of
+    data, so it does not slow transfers. Displays poll snapshot() on their own
+    schedule; nothing here calls back into them.
+
+    Speeds and round trips are kept per server (host name). A finished
+    transfer updates its server's download or upload speed only when it was
+    large enough to measure bandwidth rather than latency.
+    """
+    _lock = threading.Lock()
+    _transfers = {}
+    _nextToken = 0
+    roundTrips = {}         # host: seconds
+    speeds = {}             # (host, "download" or "upload"): bytes per second
+    # transfers smaller than this mostly measure latency, so they do not set the speed
+    MEASURE_MIN_BYTES = 256 * 1024
+    # the live speed is measured between pieces of data arriving over about this many recent seconds,
+    # once they span at least RATE_MIN_SECONDS; with no data for STALL_SECONDS it falls toward zero
+    WINDOW_SECONDS = 3.0
+    RATE_MIN_SECONDS = 0.5
+    STALL_SECONDS = 3.0
+
+    # =====================================================================
+    @classmethod
+    def start(cls, description, host, *, totalBytes=None, direction="download"):
+        """Begin a transfer; returns its token for advance() and finish()."""
+        now = time.monotonic()
+        with cls._lock:
+            cls._nextToken += 1
+            token = cls._nextToken
+            cls._transfers[token] = {"description": str(description), "host": host or "", "direction": direction, "done": 0,
+                                     "total": totalBytes, "started": now, "firstData": None, "firstBytes": 0, "samples": []}
+        return token
+
+    # =====================================================================
+    @classmethod
+    def advance(cls, token, nBytes, *, totalBytes=None):
+        """Count bytes moved (and the total, once it is known)."""
+        if not nBytes and totalBytes is None: return
+        now = time.monotonic()
+        with cls._lock:
+            transfer = cls._transfers.get(token)
+            if transfer is None: return
+            if totalBytes is not None: transfer["total"] = totalBytes
+            if not nBytes: return
+            if transfer["firstData"] is None: transfer["firstData"], transfer["firstBytes"] = now, nBytes
+            transfer["done"] += nBytes
+            samples = transfer["samples"]
+            samples.append((now, transfer["done"]))
+            # keep about one window of samples, and at least two
+            while len(samples) > 2 and now - samples[1][0] > cls.WINDOW_SECONDS: samples.pop(0)
+
+    # =====================================================================
+    @classmethod
+    def finish(cls, token):
+        """End a transfer; a large enough one sets its server's speed."""
+        now = time.monotonic()
+        with cls._lock:
+            transfer = cls._transfers.pop(token, None)
+            if transfer is None or transfer["done"] < cls.MEASURE_MIN_BYTES: return
+            # from the first data to the end: the wait for the first piece is latency, not bandwidth
+            if transfer["firstData"] is not None and now - transfer["firstData"] > 0.05:
+                rate = (transfer["done"] - transfer["firstBytes"]) / (now - transfer["firstData"])
+            else:
+                rate = transfer["done"] / max(now - transfer["started"], 1e-6)
+            cls.speeds[(transfer["host"], transfer["direction"])] = rate
+
+    # =====================================================================
+    @classmethod
+    def recordRoundTrip(cls, host, seconds):
+        """The time of one network round trip to a server (e.g. a one-query exchange with its database)."""
+        with cls._lock:
+            cls.roundTrips[host or ""] = float(seconds)
+
+    # =====================================================================
+    @classmethod
+    def snapshot(cls):
+        """Transfers in progress (oldest first, each with its live speed) and the recorded round trips and speeds."""
+        now = time.monotonic()
+        with cls._lock:
+            transfers = []
+            for transfer in cls._transfers.values():
+                rate = None
+                samples = transfer["samples"]
+                if len(samples) >= 2:
+                    (t0, d0), (t1, d1) = samples[0], samples[-1]
+                    # between arrivals, so the speed holds steady between pieces; a stalled transfer slows toward zero
+                    if now - t1 > cls.STALL_SECONDS: rate = (d1 - d0) / (now - t0)
+                    elif t1 - t0 >= cls.RATE_MIN_SECONDS: rate = (d1 - d0) / (t1 - t0)
+                transfers.append({key: transfer[key] for key in ("description", "host", "direction", "done", "total", "started")} | {"rate": rate})
+            return {"transfers": transfers, "roundTrips": dict(cls.roundTrips), "speeds": dict(cls.speeds)}
+
+    # =====================================================================
+    @staticmethod
+    def formatBytes(count):
+        """A byte count for people: 950 B, 12.3 KB, 4.5 MB, 1.20 GB."""
+        for unit, size in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+            if count >= size: return f"{count / size:.2f} {unit}" if unit == "GB" else f"{count / size:.1f} {unit}"
+        return f"{int(count)} B"

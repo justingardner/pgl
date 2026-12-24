@@ -27,6 +27,7 @@ from fsspec.implementations.sftp import SFTPFileSystem
 from fsspec.mapping import FSMap
 
 from .pglMessages import pglMessages
+from .pglProgress import _pglNetworkActivity
 
 
 # =========================================================================
@@ -64,13 +65,19 @@ class _pglSFTPFile(io.BufferedIOBase):
     pipelineThreshold = 64 * 1024
 
     # +++++++++++++++++++++++++++++ __init__ ++++++++++++++++++++++++++++++++
-    def __init__(self, handle, mode, lock):
-        """Wrap an open binary handle without reading or writing."""
+    # bulk reads are taken from the prefetch in pieces of this size, so transfer progress (_pglNetworkActivity)
+    # updates while a large read arrives: about once a second even on a slow (~300 KB/s) link
+    reportBytes = 256 * 1024
+
+    def __init__(self, handle, mode, lock, *, name="", host=""):
+        """Wrap an open binary handle without reading or writing. name and host label its transfer in activity reports."""
         super().__init__()
         self._handle = handle
         self._mode = mode
         self._ioLock = lock
         self._sizeBytes = None
+        self._name, self._host = name, host
+        self._activity = None
 
     # +++++++++++++++++++++++++++++ readable ++++++++++++++++++++++++++++++++
     def readable(self):
@@ -117,8 +124,27 @@ class _pglSFTPFile(io.BufferedIOBase):
                 # including the short tail of a file read in large chunks.
                 if end - start > self._handle.MAX_REQUEST_SIZE:
                     self._handle.prefetch(file_size=end)
+                # the prefetch is already in flight: take it in pieces, counting each as it arrives
+                pieces = []
+                while start < end:
+                    piece = self._handle.read(min(self.reportBytes, end - start))
+                    if not piece: break
+                    self._reportTransfer("download", len(piece))
+                    pieces.append(piece)
+                    start += len(piece)
+                return b"".join(pieces)
 
-            return self._handle.read(size)
+            content = self._handle.read(size)
+            self._reportTransfer("download", len(content))
+            return content
+
+    # +++++++++++++++++++++++++++ _reportTransfer +++++++++++++++++++++++++++
+    def _reportTransfer(self, direction, nBytes):
+        """Count bytes in this file's transfer (begun at its first read or write, ended when it closes)."""
+        if self._activity is None:
+            what = "Downloading" if direction == "download" else "Uploading"
+            self._activity = _pglNetworkActivity.start(f"{what} {posixpath.basename(self._name) or 'file'}", self._host, totalBytes=self._sizeBytes, direction=direction)
+        _pglNetworkActivity.advance(self._activity, nBytes, totalBytes=self._sizeBytes)
 
     # ++++++++++++++++++++++++++++++ read1 ++++++++++++++++++++++++++++++++++
     def read1(self, size=-1):
@@ -167,11 +193,13 @@ class _pglSFTPFile(io.BufferedIOBase):
                 written = self._handle.write(content)
 
             if written is None:
+                self._reportTransfer("upload", len(content))
                 return len(content)
 
             if type(written) is not int or not 0 <= written <= len(content):
                 raise OSError("SFTP returned an invalid write count.")
 
+            self._reportTransfer("upload", written)
             return written
 
     # +++++++++++++++++++ _collectWriteAcknowledgements +++++++++++++++++++
@@ -236,6 +264,7 @@ class _pglSFTPFile(io.BufferedIOBase):
             try:
                 super().close()
             finally:
+                if self._activity is not None: _pglNetworkActivity.finish(self._activity)
                 self._handle.close()
 
 
@@ -259,10 +288,11 @@ class _pglSFTPClient:
     """
 
     # +++++++++++++++++++++++++++++ __init__ ++++++++++++++++++++++++++++++++
-    def __init__(self, client, lock):
-        """Retain the connected SFTP client and its filesystem-owned lock."""
+    def __init__(self, client, lock, *, host=""):
+        """Retain the connected SFTP client and its filesystem-owned lock. host labels its transfers in activity reports."""
         self._client = client
         self._ioLock = lock
+        self._host = host
 
     # +++++++++++++++++++++++++++++++ open ++++++++++++++++++++++++++++++++++
     def open(self, filename, mode="rb", bufsize=-1):
@@ -277,7 +307,7 @@ class _pglSFTPClient:
 
         with self._ioLock:
             handle = self._client.open(filename, remoteMode, bufsize=0)
-            return _pglSFTPFile(handle, mode, self._ioLock)
+            return _pglSFTPFile(handle, mode, self._ioLock, name=str(filename), host=self._host)
 
     # +++++++++++++++++++++++++++++++ file ++++++++++++++++++++++++++++++++++
     def file(self, filename, mode="rb", bufsize=-1):
@@ -780,7 +810,7 @@ class pglSSHFilesystem(SFTPFileSystem):
 
         self._pglConnection = entry
         self.client = entry["client"]
-        self.ftp = _pglSFTPClient(sftp, self._ioLock)
+        self.ftp = _pglSFTPClient(sftp, self._ioLock, host=self._accessConfiguration["host"])
 
     # +++++++++++++++++++++++++++++++ _open +++++++++++++++++++++++++++++++++
     def _open(self, path, mode="rb", block_size=None, **kwargs):
@@ -944,7 +974,18 @@ class pglSSHFilesystem(SFTPFileSystem):
         for compressed in compressions:
             command = f"printf '%s\\n' {marker.decode().strip()} && cat -- {quoted}" + (" | gzip -1 -c" if compressed else "")
             _, stdout, _ = self.client.exec_command(command, timeout=self._ioTimeoutSeconds + total / (1024 * 1024))
-            output = stdout.read()
+            # read the stream in pieces, so transfer progress updates as it arrives (compressed bytes: the real download)
+            activity = _pglNetworkActivity.start(f"Downloading {len(paths)} file{'s' if len(paths) != 1 else ''} ({_pglNetworkActivity.formatBytes(total)}, compressed)", self._accessConfiguration["host"])
+            pieces = []
+            try:
+                while True:
+                    piece = stdout.read(256 * 1024)
+                    if not piece: break
+                    pieces.append(piece)
+                    _pglNetworkActivity.advance(activity, len(piece))
+            finally:
+                _pglNetworkActivity.finish(activity)
+            output = b"".join(pieces)
             status = stdout.channel.recv_exit_status()
             start = output.find(marker)
             content = None
