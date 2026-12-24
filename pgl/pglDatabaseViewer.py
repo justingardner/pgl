@@ -34,6 +34,7 @@ from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglTraitsDialog
 from .pglMessages import pglMessages
 from .pglPostgres import pglPostgres
 from .pglProgress import _pglNetworkActivity
+from .pglStorage import _pglCache
 
 
 ###########################################################################
@@ -779,6 +780,50 @@ class _pglSessionGraph(QGraphicsView):
 ###########################################################################
 # Database viewer
 ###########################################################################
+class _pglCacheLimitsDialog(QDialog):
+    """The cache's limits, per session and in total, in GB (blank: no limit)."""
+    # =====================================================================
+    def __init__(self, limits, parent=None):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout
+        super().__init__(parent)
+        self.setWindowTitle("Cache settings")
+        layout = QVBoxLayout(self)
+        note = QLabel("When adding a file would exceed a limit, the least recently used files are removed first.\n"
+                      "The file just added is always kept. Leave a limit blank for no limit.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        form = QFormLayout()
+        self.fields = {}
+        for key, label in (("sessionLimitBytes", "Per-session limit (GB)"), ("totalLimitBytes", "Total cache limit (GB)")):
+            field = QLineEdit("" if limits[key] is None else f"{limits[key] / 1e9:g}")
+            field.setPlaceholderText("no limit")
+            form.addRow(label, field)
+            self.fields[key] = field
+        layout.addLayout(form)
+        self.problem = QLabel()
+        self.problem.setStyleSheet("color: #ff7b72;")
+        layout.addWidget(self.problem)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    # =====================================================================
+    def limits(self):
+        """{"sessionLimitBytes", "totalLimitBytes"}: bytes, or None for no limit."""
+        return {key: (round(float(field.text()) * 1e9) if field.text().strip() else None) for key, field in self.fields.items()}
+
+    # =====================================================================
+    def accept(self):
+        try:
+            if any(value is not None and value <= 0 for value in self.limits().values()): raise ValueError
+        except ValueError:
+            self.problem.setText("Enter a positive number of GB, or leave it blank for no limit.")
+            return
+        super().accept()
+
+
+###########################################################################
 class _pglLeftElidedLabel(QLabel):
     """A one-line label that, when its text is too long, cuts it at the left with "…", keeping the end (e.g. the round trip) in view."""
     # =====================================================================
@@ -798,11 +843,13 @@ class pglDatabaseViewer(QDialog):
     scansReady = Signal(int, object, object)
     scanMatchesKnown = Signal(int, object, object)
     volumesFetched = Signal(int, object, object)
-    # the views of a session and of a run offered in the right pane (label, mode); the first is the default
+    cacheRead = Signal(int, object, object, object)
+    # the views of a session and of a run offered in the right pane (label, mode); the first is the default.
+    # Cache shows the local cache (all sessions), with buttons to clear it
     SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"),
-                     ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
-    RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"))
-    SCAN_VIEWS = (("Summary", "summary"), ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
+                     ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"), ("Cache", "cache"))
+    RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"), ("Cache", "cache"))
+    SCAN_VIEWS = (("Summary", "summary"), ("mri.print()", "print"), ("mri.printDicom()", "dicom"), ("Cache", "cache"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
     # how often the network activity at the right of the info bar updates
@@ -824,6 +871,7 @@ class pglDatabaseViewer(QDialog):
             QWidget#runDetails { background-color: #1e1f22; }
             QLabel#runPrint { color: #eaecef; }
             QLabel#runProblem { color: #ff7b72; }
+            QWidget#cachePage QPushButton { min-width: 0px; padding: 5px 12px; }
             QWidget#infoBar { background-color: #26282c; border-bottom: 1px solid #3a3d42; }
             QComboBox#databaseSelector {
                 color: #ffffff; font-size: 17px; font-weight: bold;
@@ -975,7 +1023,44 @@ class pglDatabaseViewer(QDialog):
         self.runDisplay.setObjectName("runDisplay")
         self.runDisplay.setWidgetResizable(True)
         self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        for widget in (self.paneMessage, self.runDisplay): self.paneStack.addWidget(widget)
+        # the Cache view: what the local cache holds, with buttons to clear it and set its limits
+        self.cachePage = QWidget()
+        self.cachePage.setObjectName("cachePage")
+        cacheLayout = QVBoxLayout(self.cachePage)
+        cacheLayout.setContentsMargins(0, 0, 0, 0)
+        cacheButtons = QHBoxLayout()
+        self.clearSessionCacheButton = QPushButton("Clear session")
+        self.clearSessionCacheButton.setAutoDefault(False)
+        self.clearSessionCacheButton.clicked.connect(self.clearSessionCache)
+        self.clearCacheButton = QPushButton("Clear all")
+        self.clearCacheButton.setAutoDefault(False)
+        self.clearCacheButton.setToolTip("Remove everything in the cache folder; files are downloaded again when next needed")
+        self.clearCacheButton.clicked.connect(self.clearAllCache)
+        self.cacheSettingsButton = QPushButton("Settings…")
+        self.cacheSettingsButton.setAutoDefault(False)
+        self.cacheSettingsButton.setToolTip("Limit the cache's size per session or in total (the least recently used files are removed first)")
+        self.cacheSettingsButton.clicked.connect(self.editCacheLimits)
+        for button in (self.clearSessionCacheButton, self.clearCacheButton, self.cacheSettingsButton):
+            button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            cacheButtons.addWidget(button)
+        cacheButtons.addStretch(1)
+        cacheLayout.addLayout(cacheButtons)
+        self.cacheText = QLabel()
+        self.cacheText.setObjectName("runPrint")
+        self.cacheText.setTextFormat(Qt.RichText)
+        self.cacheText.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.cacheText.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        cacheDetails = QWidget()
+        cacheDetails.setObjectName("runDetails")
+        QVBoxLayout(cacheDetails).addWidget(self.cacheText)
+        cacheScroll = QScrollArea()
+        cacheScroll.setObjectName("runDisplay")
+        cacheScroll.setWidgetResizable(True)
+        cacheScroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        cacheScroll.setWidget(cacheDetails)
+        cacheLayout.addWidget(cacheScroll, stretch=1)
+        self.cacheShown = self.cacheSessionArea = None
+        for widget in (self.paneMessage, self.runDisplay, self.cachePage): self.paneStack.addWidget(widget)
         paneLayout.addLayout(titleRow)
         paneLayout.addWidget(self.paneStack, stretch=1)
         self.showPaneMessage("")
@@ -1040,6 +1125,7 @@ class pglDatabaseViewer(QDialog):
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
         self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
         self.volumesFetched.connect(self.showVolumes, Qt.QueuedConnection)
+        self.cacheRead.connect(self.receiveCache, Qt.QueuedConnection)
         # scans being fetched for the volume viewer: request number: (progress dialog, sessionID); a canceled request is removed
         self.volumeRequests = {}
         self.volumeRequestNumbers = count()
@@ -1882,16 +1968,14 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def fetchVolumesJob(self, number, mri, scanIndices, names):
-        """Thread: each scan's acquisition file (retrieved to the cache if needed), unpacked once so its frames read quickly."""
-        from .pglVolumeViewer import _uncompressedCopy
+        """Thread: each scan's acquisition, from the session cache (downloaded if needed, and unpacked while it downloads, so its frames read quickly)."""
         items = []
         try:
             for scanIndex, name in zip(scanIndices, names):
                 if number not in self.volumeRequests: return
                 try:
-                    source = mri._acquisitionFile(scanIndex)
-                    cache = mri._viewerCacheDirectory(scanIndex)
-                    items.append((_uncompressedCopy(source, cache) if cache else source, source, name))
+                    view, source = mri._viewerFile(scanIndex)
+                    items.append((view, source, name))
                 except Exception as error:
                     self.volumesFetched.emit(number, None, f"Could not open MRI scan {scanIndex}: {pglMessages.formatError(error)}")
                     return
@@ -1936,6 +2020,9 @@ class pglDatabaseViewer(QDialog):
         self.rightSplitter.showPane(minimumSize=620)
         mode = self.viewSelector(runIndex).currentData()
         key = self.shownRun = (sessionID, runIndex, mode)
+        if mode == "cache":
+            self.showCache(sessionID, runIndex)
+            return
         if runIndex is None:
             self.updateSessionViews(sessionID)
             problem = self.sessionViewProblem(sessionID, mode)
@@ -1965,6 +2052,123 @@ class pglDatabaseViewer(QDialog):
             QTimer.singleShot(self.PRELOAD_DELAY_MS, partial(self.preloadIfShown, self.sessionGeneration, sessionID, settingsName))
         else:
             self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeViewJob, self.sessionGeneration, key, settingsName, self.connectedPostgres))
+
+    # =====================================================================
+    def cacheFolder(self):
+        """The selected database's local cache (_pglCache), or None."""
+        settings = pglDatabase.getSettings(settingsName=self.databaseSelector.currentText() or None)
+        return _pglCache.at(settings.cacheDir) if settings is not None and settings.cacheDir else None
+
+    # =====================================================================
+    def sessionCacheArea(self, sessionID):
+        """The cache area of a session of the connected database, or None."""
+        if self.connectedPostgres is None or sessionID is None: return None
+        return _pglCache.sessionArea(pglDatabase._mneCacheContext(self.connectedPostgres, sessionID)["namespace"], sessionID)
+
+    # =====================================================================
+    def showCache(self, sessionID, runIndex):
+        """The Cache view: what the local cache holds (read on a thread), the shown session first, with buttons to clear it."""
+        if runIndex is None: self.updateSessionViews(sessionID)
+        self.setPaneTitle("Cache", selector=self.viewSelector(runIndex))
+        self.paneStack.setCurrentWidget(self.cachePage)
+        self.cacheShown, self.cacheSessionArea = sessionID, None
+        self.clearSessionCacheButton.setText(f"Clear session {sessionID}")
+        for button in (self.clearSessionCacheButton, self.clearCacheButton): button.setEnabled(False)
+        cache = self.cacheFolder()
+        if cache is None:
+            self.cacheText.setText(self.ansiToHtml("The database settings have no local cache folder (cacheDir)."))
+            return
+        if not self.cacheText.text(): self.cacheText.setText(self.ansiToHtml("Reading the cache…"))
+        Thread(target=self.readCacheJob, args=(self.sessionGeneration, sessionID, cache), name="pglCacheSummary", daemon=True).start()
+
+    # =====================================================================
+    def readCacheJob(self, generation, sessionID, cache):
+        """Thread: what the cache holds (cache.summary())."""
+        try:
+            cache.waitForBackground()
+            summary, problem = cache.summary(), None
+        except Exception as error:
+            summary, problem = None, f"Could not read the cache in {cache.root}: {pglMessages.formatError(error)}"
+        try:
+            self.cacheRead.emit(generation, sessionID, summary, problem)
+        except RuntimeError:
+            pass  # The viewer closed while the cache was being read.
+
+    # =====================================================================
+    @Slot(int, object, object, object)
+    def receiveCache(self, generation, sessionID, summary, problem):
+        """Show the cache read by readCacheJob, if the Cache view still shows that session."""
+        if self.shownRun is None or self.shownRun[2] != "cache" or self.cacheShown != sessionID: return
+        self.clearCacheButton.setEnabled(summary is not None)
+        if summary is None:
+            self.cacheText.setText(self.ansiToHtml(problem))
+            return
+        # the shown session's area: by the connected database's folder, or else by the database name it was labeled with
+        area = self.sessionCacheArea(sessionID)
+        if area is None:
+            database = self.databaseSelector.currentText()
+            area = next((entry["area"] for entry in summary["areas"] if entry["kind"] == "session" and int(entry["area"].rsplit("session", 1)[1]) == sessionID and (entry.get("label") or {}).get("database") == database), None)
+        self.cacheSessionArea = area
+        # the shown session first, with the experiment and subjects the viewer knows for its sessions
+        summary["areas"].sort(key=lambda entry: entry["area"] != area)
+        known = {record["sessionID"]: (experiment, record) for experiment, records in self.sessionCache.items() for record in records}
+        databases = {area.split("/")[0]: self.databaseSelector.currentText()} if area else {}
+        titles = {}
+        for entry in summary["areas"]:
+            if entry["kind"] != "session": continue
+            number = int(entry["area"].rsplit("session", 1)[1])
+            if entry["area"].split("/")[0] == (area or "").split("/")[0] and number in known:
+                experiment, record = known[number]
+                titles[entry["area"]] = f"{_pglCache.areaTitle(entry, databases=databases)} · {experiment} · {', '.join(record['subjects'] or [])}"
+        sessionEntry = next((entry for entry in summary["areas"] if entry["area"] == area), None)
+        self.clearSessionCacheButton.setEnabled(sessionEntry is not None)
+        self.clearSessionCacheButton.setToolTip(f"Remove session {sessionID}'s cache folder ({_pglCache.formatBytes(sessionEntry['bytes'])}), with everything in it" if sessionEntry else f"Session {sessionID} has nothing in the cache")
+        text = _pglCache.formatSummary(summary, titles=titles, databases=databases)
+        if sessionEntry is None: text = text.replace("\n\n", f"\n\nSession {sessionID} has nothing in the cache.\n\n", 1)
+        self.cacheText.setText(self.ansiToHtml(text))
+
+    # =====================================================================
+    def clearSessionCache(self):
+        """Clear session N: remove the shown session's cache folder, after asking."""
+        cache, area = self.cacheFolder(), self.cacheSessionArea
+        if cache is None or area is None: return
+        answer = QMessageBox.question(self, "Clear session cache", f"Remove session {self.cacheShown}'s cache folder, with everything in it?\n\nIts files are downloaded again when next needed.")
+        if answer != QMessageBox.Yes: return
+        self.runCacheClear(cache, [area])
+
+    # =====================================================================
+    def clearAllCache(self):
+        """Clear all: remove everything in the cache folder, after asking."""
+        cache = self.cacheFolder()
+        if cache is None: return
+        answer = QMessageBox.question(self, "Clear cache", f"Remove everything in the cache folder?\n\n{cache.root}\n\nFiles are downloaded again when next needed.")
+        if answer != QMessageBox.Yes: return
+        self.runCacheClear(cache, None)
+
+    # =====================================================================
+    def runCacheClear(self, cache, areas):
+        """Clear the cache (areas, or all) on a thread, then show it again."""
+        for button in (self.clearSessionCacheButton, self.clearCacheButton): button.setEnabled(False)
+        self.cacheText.setText(self.ansiToHtml("Clearing…"))
+        sessionID = self.cacheShown
+        def job():
+            try:
+                freed = cache.clear(areas)
+                pglMessages.message(f"Cleared {_pglCache.formatBytes(freed)} from the cache in {cache.root}.")
+            except Exception as error:
+                pglMessages.warning(f"Could not clear the cache in {cache.root}: {pglMessages.formatError(error)}")
+            self.readCacheJob(self.sessionGeneration, sessionID, cache)
+        Thread(target=job, name="pglCacheClear", daemon=True).start()
+
+    # =====================================================================
+    def editCacheLimits(self):
+        """Settings…: the per-session and total cache limits (blank: no limit)."""
+        cache = self.cacheFolder()
+        if cache is None: return
+        dialog = _pglCacheLimitsDialog(cache.limits(), self)
+        if dialog.exec() != QDialog.Accepted: return
+        cache.setLimits(**dialog.limits())
+        self.showCache(self.cacheShown, self.shownRun[1] if self.shownRun is not None else None)
 
     # =====================================================================
     def sessionViewProblem(self, sessionID, mode):

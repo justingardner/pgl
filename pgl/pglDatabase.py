@@ -27,7 +27,7 @@ from fsspec.core import url_to_fs
 
 from .pglData import pglDataMatrix
 from .pglMessages import pglMessages
-from .pglStorage import pglStorage
+from .pglStorage import pglStorage, _pglCache, _pglGunzipWriter
 from .pglInfo import pglInfo
 from .pglSettings import pglTraitSettings
 from traitlets import Instance, List, Unicode, default
@@ -733,6 +733,57 @@ class pglDatabase:
     # -------------------------------------------------------------------------
     # User entry points for loading saved sessions and publishing raw or derived checkpoints.
 
+    # ++++++++++++++++++++++++++++++ printCache +++++++++++++++++++++++++++++++
+    @classmethod
+    def printCache(cls, settingsName=None):
+        """Print what the local cache (cacheDir in the database settings) holds.
+
+        Shows its disk use and limits, then each session's files by kind (MRI
+        scans, MEG/EEG recordings, behavioral runs, other database files and
+        derived files), files made for sessions not saved yet, and any files
+        the cache does not recognize. pglDatabase.clearCache() removes them.
+        """
+        cache = cls._localCache(settingsName)
+        if cache is None: return
+        cache.waitForBackground()
+        pglMessages.print(_pglCache.formatSummary(cache.summary()))
+
+    # ++++++++++++++++++++++++++++++ clearCache +++++++++++++++++++++++++++++++
+    @classmethod
+    def clearCache(cls, sessionIDs=None, *, settingsName=None):
+        """Remove files from the local cache (cacheDir in the database settings) to free disk space; returns the bytes freed.
+
+        sessionIDs: the sessions whose cache folders to remove, with everything
+        in them, from the database the settings connect to; None removes
+        everything in the cache. Removed files are downloaded again when next
+        needed, including by sessions already loaded.
+        """
+        cache = cls._localCache(settingsName)
+        if cache is None: return 0
+        if sessionIDs is None:
+            freed = cache.clear()
+        else:
+            from .pglPostgres import pglPostgres
+            if isinstance(sessionIDs, int): sessionIDs = [sessionIDs]
+            settings = cls.getSettings(settingsName=settingsName)
+            postgres = pglPostgres.fromSettings(settings=settings)
+            areas = [_pglCache.sessionArea(cls._mneCacheContext(postgres, sessionID)["namespace"], sessionID) for sessionID in sessionIDs]
+            freed = cache.clear(areas)
+        pglMessages.message(f"Cleared {_pglCache.formatBytes(freed)} from the cache in {cache.root}.")
+        return freed
+
+    # ++++++++++++++++++++++++++++++ _localCache ++++++++++++++++++++++++++++++
+    @classmethod
+    def _localCache(cls, settingsName=None):
+        """The local cache of the settings' cacheDir (_pglCache), or None after a warning."""
+        settings = cls.getSettings(settingsName=settingsName)
+        if settings is None:
+            pglMessages.warning("Database settings are unavailable, so the cache folder is not known. Check the settingsName, or create settings with pglDatabase.setup().")
+            return None
+        cache = _pglCache.at(settings.cacheDir) if settings.cacheDir else None
+        if cache is None: pglMessages.warning(f"The database settings' cacheDir ({settings.cacheDir!r}) is not a local folder. Set cacheDir in the database settings.")
+        return cache
+
     # ++++++++++++++++++++++++++++++ loadSession ++++++++++++++++++++++++++++++
     # User-facing database API. See the docstring for configuration, side effects, and return
     # conventions.
@@ -922,9 +973,12 @@ class pglDatabase:
                         # Read publication attribution in the same SQL snapshot.
                         # Validate it before constructing retained payload readers.
                         publicationInfo = cls._getCheckpointPublicationInfo(connection, postgres, sessionID)
-                        # checkpoint files read from remote storage are kept in settings.cacheDir
-                        with pglCheckpointFilesystem.cachingTo(cls._checkpointFileCache(postgres, sessionID, cacheDirectory, settings=resolvedSettings)):
+                        # checkpoint files read from remote storage are kept in the session's folder in settings.cacheDir
+                        cacheTarget = cls._checkpointFileCache(postgres, sessionID, cacheDirectory, settings=resolvedSettings)
+                        with pglCheckpointFilesystem.cachingTo(cacheTarget):
                             session = loader(connection, postgres, sessionID, **loadOptions)
+                        if cacheTarget is not None:
+                            cacheTarget[0].labelArea(cacheTarget[1], {"database": resolvedSettings.name, "sessionID": sessionID, "checkpointName": checkpoint[3] if checkpoint is not None else None})
                         pendingBinding = cls._prepareCheckpointBinding(sessionID, postgres, databaseID=databaseID, databaseName=resolvedSettings.name)
                         pendingPostgres = postgres.withTimeouts()
 
@@ -9796,20 +9850,21 @@ class pglDatabase:
     # Direct callers in this module: loadSession.
     @classmethod
     def _checkpointFileCache(cls, postgres, sessionID, cacheDirectory=None, *, settings):
-        """Where loadSession keeps local copies of a checkpoint's remote files, or None.
+        """The session cache a checkpoint's files are kept in: (_pglCache, area), or None.
 
-        Laid out like the checkpoint itself, beside the session's MNE cache:
-        <cacheDir>/<database namespace>/sessions/session000041/files/runs/000001/data.json.
-        Checkpoints never change and every copy is verified against its SHA-256
-        before use, so copies never need refreshing. None (no caching) if the
-        cache directory is not a usable local path. Creates nothing.
+        The area is <cacheDir>/<database namespace>/sessions/session000041,
+        laid out like the checkpoint itself (files/runs/000001/data.json), with
+        files PGL makes from them in derived/. Checkpoints never change, so
+        copies never need refreshing. None (no caching) if the cache directory
+        is not a usable local path. Creates nothing.
         """
         try:
-            root = Path(cls._resolveCacheDirectory(cacheDirectory, settings=settings))
+            root = cls._resolveCacheDirectory(cacheDirectory, settings=settings)
             context = cls._mneCacheContext(postgres, sessionID)
         except (ValueError, TypeError, OSError):
             return None
-        return root / context["namespace"] / "sessions" / f"session{sessionID:06d}" / "files"
+        cache = _pglCache.at(root)
+        return None if cache is None else (cache, _pglCache.sessionArea(context["namespace"], sessionID))
 
     # -------------------------------------------------------------------------
     # Session loading: bundle coordination
@@ -9941,7 +9996,14 @@ class pglDatabase:
             failures = []
             manifestContent = None
 
-            for location in manifestLocations:
+            # the session cache's copy (see pglCheckpointFilesystem.cachingTo): no storage connection needed
+            cacheTarget = pglCheckpointFilesystem._fileCacheTarget.get()
+            if cacheTarget is not None:
+                cache, area = cacheTarget
+                cached = cache.verifiedPath(f"{area}/manifest.json", manifestHash, manifestSize, area=area)
+                if cached is not None: manifestContent = cached.read_bytes()
+
+            for location in manifestLocations if manifestContent is None else ():
                 backendID = location["backend_id"]
 
                 try:
@@ -9960,6 +10022,9 @@ class pglDatabase:
                     continue
 
                 manifestContent = content
+                # kept for remote storage only: storage on this computer is read in place
+                from fsspec.implementations.local import LocalFileSystem
+                if cacheTarget is not None and type(filesystem) is not LocalFileSystem: cache.publishBytes(content, f"{area}/manifest.json", area=area, sha256=manifestHash)
                 break
 
             if manifestContent is None:
@@ -10192,15 +10257,21 @@ class pglDatabase:
                     if databaseID != reference["databaseID"]:
                         raise ValueError("Saved checkpoint database identity changed.")
 
-                    if origin == "raw" and session.mri is None and session.mne is None:
-                        saved = cls.loadRawSession(connection, postgres, sessionID, storageOptionsByBackend=storageOptionsByBackend)
-                    else:
-                        needsCache = session.mne is not None or session.mri is not None or bool(session.derivedFiles)
-                        cacheDirectory = cls._resolveCacheDirectory(settings=settings) if needsCache else None
-                        saved = cls._loadSessionBundle(connection, postgres, sessionID, storageOptionsByBackend=storageOptionsByBackend, cacheDirectory=cacheDirectory, origin=origin, readersOnly=True)
+                    # the saved checkpoint's files are read through its own folder in the session cache
+                    cacheTarget = cls._checkpointFileCache(postgres, sessionID, settings=settings)
+                    with pglCheckpointFilesystem.cachingTo(cacheTarget):
+                        if origin == "raw" and session.mri is None and session.mne is None:
+                            saved = cls.loadRawSession(connection, postgres, sessionID, storageOptionsByBackend=storageOptionsByBackend)
+                        else:
+                            needsCache = session.mne is not None or session.mri is not None or bool(session.derivedFiles)
+                            cacheDirectory = cls._resolveCacheDirectory(settings=settings) if needsCache else None
+                            saved = cls._loadSessionBundle(connection, postgres, sessionID, storageOptionsByBackend=storageOptionsByBackend, cacheDirectory=cacheDirectory, origin=origin, readersOnly=True)
+                    if cacheTarget is not None:
+                        cacheTarget[0].labelArea(cacheTarget[1], {"database": settings.name, "sessionID": sessionID, "checkpointName": session.checkpointName})
 
             if cls._getBoundCheckpointReference(session) != reference:
                 raise ValueError("The working checkpoint changed while opening its readers.")
+            cls._cacheSavedLocalFiles(session, saved)
             cls._adoptSavedSessionReaders(session, saved, acquisition=origin == "raw")
 
         except Exception as error:
@@ -10212,6 +10283,37 @@ class pglDatabase:
             if saved is not None and session.filesystem is not saved.filesystem:
                 with suppress(Exception):
                     saved.filesystem.close()
+
+    # ++++++++++++++++++++++++ _cacheSavedLocalFiles +++++++++++++++++++++++++++
+    @staticmethod
+    def _cacheSavedLocalFiles(session, saved):
+        """Hard link a just-saved session's local files (e.g. converted scans, generated movies) into its folder in the session cache.
+
+        They hold the bytes just saved, so the saved checkpoint need not
+        download them again; each is checked against its SHA-256 the first time
+        it is used. Files in an unsaved area of the cache (see
+        _pglCache.newUnsavedArea) mark it saved, so it is removed once this
+        process ends. Files on another disk are left alone.
+        """
+        filesystem = saved.filesystem
+        target = getattr(filesystem, "_fileCache", None)
+        if target is None: return
+        cache, area = target
+        pairs = []
+        if session.mri is not None and getattr(saved, "mri", None) is not None:
+            for scan, savedScan in zip(session.mri.scans, saved.mri.scans):
+                backing = savedScan._backing
+                if scan.localPath and scan._backing is None and backing is not None and backing.fs is filesystem: pairs.append((scan.localPath, backing.path))
+        for name, attachment in (session.derivedFiles or {}).items():
+            backing = getattr(saved, "_derivedFileBackings", {}).get(name)
+            if isinstance(attachment, dict) and attachment.get("localPath") and backing is not None and backing["filesystem"] is filesystem: pairs.append((attachment["localPath"], backing["path"]))
+        for localPath, path in pairs:
+            try:
+                logical = filesystem._logicalPath(path)
+                record = filesystem._payloads.get(logical)
+                if record is not None: cache.adoptLocalFile(localPath, f"{area}/files/{logical}", area=area, sha256=record["sha256"], size=record["size_bytes"])
+            except OSError as error:
+                pglMessages.warning(f"Could not keep {localPath} in the session cache ({error}); it will be downloaded when needed.", level=1)
 
     # ++++++++++++++++++++++++ _adoptSavedSessionReaders ++++++++++++++++++++++++
     @staticmethod
@@ -11997,6 +12099,17 @@ class pglDatabase:
         ):
             raise ValueError("Invalid derived filename.")
 
+        # A database checkpoint: its verified copy in the session cache (or in place in local storage)
+        checkpointFile = getattr(backing["filesystem"], "localFile", None)
+        if callable(checkpointFile):
+            record = backing["filesystem"]._payloads.get(backing["filesystem"]._logicalPath(backing["path"]))
+            if record is not None and {"sha256": record["sha256"], "size_bytes": record["size_bytes"]} != expected:
+                raise ValueError(f"Derived file integrity mismatch: {name!r}")
+            try:
+                return Path(checkpointFile(backing["path"]))
+            except ValueError:
+                pass  # no session cache: keep a copy below
+
         cacheValue = backing["cacheDirectory"] if cacheDirectory is None else cacheDirectory
         if cacheValue is None:
             raise ValueError("A local cacheDirectory is required to retrieve this derived file.")
@@ -12011,7 +12124,7 @@ class pglDatabase:
         ):
             raise ValueError("cacheDirectory must be an ordinary local filesystem path.")
 
-        cacheRoot = Path(cacheText).expanduser().resolve() / "derivedFiles"
+        cacheRoot = Path(cacheText).expanduser().resolve() / "localFiles" / "derivedFiles"
 
         # Identity-addressed cache directories allow safe reuse across sessions.
         # Include filename so media players retain the expected extension.
@@ -29070,12 +29183,9 @@ class pglCheckpointFilesystem(AbstractFileSystem):
     protocol = "pglcheckpoint"
     cachable = False
 
-    # local copies of remote checkpoint files (see cachingTo). Payloads under
-    # mne/, mri/ and derived/ have caches of their own (their JSON descriptors
-    # are kept here), and larger files are read when needed rather than copied.
-    _fileCacheDirectory = ContextVar("pglCheckpointFileCache", default=None)
-    fileCacheBytes = 64 * 1024 * 1024
-    fileCacheSkipped = ("mne/", "mri/", "derived/")
+    # the session cache (_pglCache, area) remote files are copied into (see cachingTo);
+    # files in storage on this computer are used where they are
+    _fileCacheTarget = ContextVar("pglCheckpointFileCache", default=None)
 
     ################################################################
     # Validate inventory and retain deferred payload access
@@ -29141,9 +29251,8 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         self._prefetched = {}
         self._prefetchedRuns = set()
         self._prefetchLock = RLock()
-        # where verified copies of remote files are kept, set by the loader (see cachingTo)
-        self._fileCache = self._fileCacheDirectory.get()
-        self._fileCacheWarned = False
+        # the session cache verified copies of remote files are kept in, set by the loader (see cachingTo)
+        self._fileCache = self._fileCacheTarget.get()
 
         for name, record in self._payloads.items():
             expected = expectedFiles[name]
@@ -29290,74 +29399,188 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         return url_to_fs(registeredRoot, **options)
 
     ################################################################
-    # Local copies of remote checkpoint files
+    # Local copies of checkpoint files (the session cache)
     ################################################################
     # +++++++++++++++++++++++++++++++ cachingTo +++++++++++++++++++++++++++++
     @classmethod
     @contextmanager
-    def cachingTo(cls, directory):
-        """Checkpoint filesystems made inside this block keep local copies of remote files in directory.
+    def cachingTo(cls, target):
+        """Checkpoint filesystems made inside this block keep local copies of remote files in a session's cache folder.
 
-        Used by pglDatabase.loadSession (see _checkpointFileCache). Copies are
-        laid out by checkpoint path (directory/runs/000001/data.json) and are
-        verified against their SHA-256 before every use, so a damaged or
-        stale copy is read again from storage. None turns caching off.
+        target is (_pglCache, area) (see pglDatabase._checkpointFileCache), or
+        None for no copies. Copies are laid out by checkpoint path
+        (<area>/files/runs/000001/data.json) and hashed once, when added.
+        Used by pglDatabase.loadSession and after a save.
         """
-        token = cls._fileCacheDirectory.set(None if directory is None else Path(directory))
+        token = cls._fileCacheTarget.set(target)
         try:
             yield
         finally:
-            cls._fileCacheDirectory.reset(token)
+            cls._fileCacheTarget.reset(token)
 
-    # +++++++++++++++++++++++++++++ _cachePath ++++++++++++++++++++++++++++++
-    def _cachePath(self, name):
-        """Where a checkpoint file's local copy belongs, or None if it is not cached."""
-        if self._fileCache is None or (name.startswith(self.fileCacheSkipped) and not name.endswith(".json")): return None
-        if self._payloads[name]["size_bytes"] > self.fileCacheBytes: return None
-        return self._fileCache.joinpath(*name.split("/"))
+    # +++++++++++++++++++++++++++++ _cachedPath +++++++++++++++++++++++++++++
+    def _cachedPath(self, name):
+        """A checkpoint file's verified copy in the session cache (a Path), or None."""
+        if self._fileCache is None: return None
+        cache, area = self._fileCache
+        record = self._payloads[name]
+        try:
+            return cache.verifiedPath(f"{area}/files/{name}", record["sha256"], record["size_bytes"], area=area)
+        except OSError:
+            return None
 
     # +++++++++++++++++++++++++++ _readCachedFile +++++++++++++++++++++++++++
     def _readCachedFile(self, name):
-        """A checkpoint file's verified local copy (bytes), or None."""
-        path = self._cachePath(name)
+        """A checkpoint file's verified cached bytes, or None."""
+        path = self._cachedPath(name)
         if path is None: return None
-        record = self._payloads[name]
-        try:
-            if path.stat().st_size != record["size_bytes"]: return None
-            content = path.read_bytes()
-        except OSError:
-            return None
-        if len(content) != record["size_bytes"] or hashlib.sha256(content).hexdigest() != record["sha256"]: return None
-        return content
+        try: return path.read_bytes()
+        except OSError: return None
 
     # +++++++++++++++++++++++++++ _writeCachedFile ++++++++++++++++++++++++++
-    def _writeCachedFile(self, name, source):
-        """Keep a local copy of a verified checkpoint file (bytes or a seekable stream).
+    def _writeCachedFile(self, name, content):
+        """Keep a copy of a checkpoint file's verified bytes in the session cache (written in the background)."""
+        if self._fileCache is None: return
+        cache, area = self._fileCache
+        cache.publishBytes(content, f"{area}/files/{name}", area=area, sha256=self._payloads[name]["sha256"])
 
-        Written to a temporary file and renamed into place, so readers never
-        see a partial copy. A failure leaves the cache as it was and warns once.
+    # +++++++++++++++++++++++++ _localStoragePath +++++++++++++++++++++++++++
+    # in-place files verified in this process, when there is no cache to record it: path -> (size, mtime, sha256)
+    _storageVerified = {}
+
+    def _localStoragePath(self, name):
+        """A checkpoint file's verified copy in storage on this computer, used where it is (never copied), or None.
+
+        Locality comes from the resolved filesystem, never the stored path:
+        a server's storage reached over SSH is not local even if the same path
+        exists here. Hashed once, then trusted while unchanged.
         """
-        path = self._cachePath(name)
-        if path is None: return
-        temporary = None
+        from fsspec.implementations.local import LocalFileSystem
+
+        record = self._payloads[name]
+        for location in record["locations"]:
+            try:
+                filesystem, root = self._resolveLocation(location)
+            except Exception:
+                continue
+            if type(filesystem) is not LocalFileSystem: continue
+            path = Path(filesystem._strip_protocol(posixpath.join(root, location["object_key"]))).expanduser()
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            if info.st_size != record["size_bytes"]: continue
+            try:
+                if self._fileCache is not None:
+                    if self._fileCache[0].verifiedStorageFile(path, record["sha256"], record["size_bytes"]): return path
+                    continue
+                if self._storageVerified.get(str(path)) == (info.st_size, info.st_mtime_ns, record["sha256"]): return path
+                if _pglCache.hashFile(path) == (record["sha256"], record["size_bytes"]):
+                    self._storageVerified[str(path)] = (info.st_size, info.st_mtime_ns, record["sha256"])
+                    return path
+            except OSError:
+                continue
+        return None
+
+    # ++++++++++++++++++++++++++++++ localFile ++++++++++++++++++++++++++++++
+    def localFile(self, path, *, uncompressed=False, inPlace=True):
+        """A verified local file holding a checkpoint file (a Path): its copy in the session cache, downloaded if needed.
+
+        A file in storage on this computer is used where it is (inPlace False
+        puts a copy of it in the cache instead). A file
+        another session's cache already holds is hard linked. A download is
+        written straight to the cache and hashed as it arrives.
+
+        uncompressed: for a .gz file, return an uncompressed copy instead (in
+        the session cache's derived/), made while the file downloads, or from
+        the cached file. Raises ValueError without a cache to hold copies, and
+        OSError if no stored copy can be read and verified.
+        """
+        name = self._logicalPath(path)
+        entry = self.info(name)
+        if entry["type"] != "file": raise IsADirectoryError(name)
+        record = self._payloads[name]
+        identity = (record["sha256"], record["size_bytes"])
+        decompress = uncompressed and name.lower().endswith(".gz")
+
+        local = self._cachedPath(name)
+        if local is None and inPlace: local = self._localStoragePath(name)
+        if local is None and self._fileCache is not None:
+            cache, area = self._fileCache
+            relative = f"{area}/files/{name}"
+            # another session's cached copy: a hard link costs no time or space
+            source = cache.findCopy(*identity)
+            if source is not None: local = cache.link(source, relative, area=area, sha256=identity[0], size=identity[1])
+            # storage on this computer is copied, never linked: a change to the copy must not reach storage
+            source = None if local is not None or inPlace else self._localStoragePath(name)
+            if source is not None:
+                partial = cache.partialFile(relative)
+                try:
+                    import shutil
+                    shutil.copyfile(source, partial)
+                    local = cache.publish(partial, relative, area=area, sha256=identity[0], size=identity[1])
+                except BaseException:
+                    try: os.unlink(partial)
+                    except OSError: pass
+                    raise
+        if local is not None:
+            if not decompress: return local
+            if self._fileCache is None: raise ValueError("An uncompressed copy needs a cache folder (cacheDir in the database settings).")
+            cache, area = self._fileCache
+            return cache.uncompressedCopy(local, relative=f"{area}/derived/{name[:-3]}", area=area, sourceKey=identity[0])
+        if self._fileCache is None:
+            raise ValueError(f"Reading {name!r} into a local file needs a cache folder (cacheDir in the database settings).")
+        return self._download(name, decompress=decompress)
+
+    # ++++++++++++++++++++++++++++++ _download ++++++++++++++++++++++++++++++
+    def _download(self, name, *, decompress=False):
+        """Download a checkpoint file into the session cache, hashing it as it arrives; returns its path (or its uncompressed copy's)."""
+        cache, area = self._fileCache
+        record = self._payloads[name]
+        relative = f"{area}/files/{name}"
+        derivedRelative = f"{area}/derived/{name[:-3]}"
+        partial = cache.partialFile(relative)
+        gunzip = _pglGunzipWriter(cache.partialFile(derivedRelative)) if decompress else None
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            handle, temporary = tempfile.mkstemp(prefix=".partial-", dir=path.parent)
-            with os.fdopen(handle, "wb") as target:
-                if isinstance(source, bytes):
-                    target.write(source)
-                else:
-                    source.seek(0)
-                    while chunk := source.read(1024 * 1024): target.write(chunk)
-                    source.seek(0)
-            os.replace(temporary, path)
-        except OSError as error:
-            if temporary is not None:
-                try: os.unlink(temporary)
-                except OSError: pass
-            if not self._fileCacheWarned:
-                self._fileCacheWarned = True
-                pglMessages.warning(f"Could not keep a local copy of checkpoint files in {self._fileCache} ({error}); they will be read from storage each time. Check that the cacheDir in the database settings is writable.", level=1)
+            with open(partial, "wb") as target:
+                class sink:
+                    @staticmethod
+                    def write(piece):
+                        if target.write(piece) != len(piece): raise OSError("Incomplete cache write.")
+                        if gunzip is not None: gunzip.feed(piece)
+                    @staticmethod
+                    def reset():
+                        target.seek(0)
+                        target.truncate()
+                        if gunzip is not None: gunzip.reset()
+                self._streamVerified(name, sink)
+            path = cache.publish(partial, relative, area=area, sha256=record["sha256"], size=record["size_bytes"])
+            if gunzip is None: return path
+            derived = cache.publish(gunzip.finish(), derivedRelative, area=area, kind="derived", source=record["sha256"])
+            cache.background(lambda: cache._hashDerived(derivedRelative))
+            return derived
+        except BaseException:
+            try: os.unlink(partial)
+            except OSError: pass
+            if gunzip is not None: gunzip.abort()
+            raise
+
+    # +++++++++++++++++++++++++++++ localBundle +++++++++++++++++++++++++++++
+    def localBundle(self, resourceRoot, records, entrypoint):
+        """The local path of a bundle's entry file (e.g. a FIF recording split over several files), with its other files beside it as in the checkpoint.
+
+        Uses storage on this computer in place when its files sit together;
+        otherwise the bundle's files are put together in the session cache.
+        """
+        def paths(inPlace):
+            return {record["name"]: self.localFile(posixpath.join(resourceRoot, record["name"]), inPlace=inPlace) for record in records}
+
+        located = paths(True)
+        entry = located[entrypoint]
+        base = entry
+        for _ in entrypoint.split("/"): base = base.parent
+        if all(path == base.joinpath(*relative.split("/")) for relative, path in located.items()): return entry
+        return paths(False)[entrypoint]
 
     # +++++++++++++++++++++++++++++ _prefetchRun ++++++++++++++++++++++++++++
     # A run's JSON files are each small and read one after another (data,
@@ -29462,18 +29685,56 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         if entry["type"] != "file":
             raise IsADirectoryError(entry["name"])
 
-        record = self._payloads[entry["name"]]
-        failures = []
+        name = entry["name"]
 
-        # verified when it was read ahead with its run
-        self._prefetchRun(entry["name"])
-        content = self._prefetched.get(entry["name"])
-        if content is None: content = self._readCachedFile(entry["name"])
+        # the session cache's copy, verified when it was added
+        cached = self._cachedPath(name)
+        if cached is not None: return open(cached, "rb")
+
+        # verified when it was read ahead with its run (and kept in the cache then)
+        self._prefetchRun(name)
+        content = self._prefetched.get(name)
         if content is not None: return io.BytesIO(content)
-        content = self._readCompressed(entry["name"])
+        content = self._readCompressed(name)
         if content is not None:
-            self._writeCachedFile(entry["name"], content)
+            self._writeCachedFile(name, content)
             return io.BytesIO(content)
+
+        local = self._localStoragePath(name)
+        if local is not None: return open(local, "rb")
+        if self._fileCache is not None: return open(self.localFile(name), "rb")
+
+        # no cache: read into bounded-memory temporary storage (large files spill to disk)
+        buffer = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+        try:
+            class sink:
+                @staticmethod
+                def write(piece):
+                    if buffer.write(piece) != len(piece): raise OSError("Incomplete checkpoint verification-buffer write.")
+                @staticmethod
+                def reset():
+                    buffer.seek(0)
+                    buffer.truncate()
+            self._streamVerified(name, sink)
+        except BaseException:
+            buffer.close()
+            raise
+        buffer.seek(0)
+        return buffer
+
+    # +++++++++++++++++++++++++++ _streamVerified +++++++++++++++++++++++++++
+    def _streamVerified(self, name, sink):
+        """Read a checkpoint file from storage into sink (write(piece), reset()), trying replicas in order, verifying size and SHA-256.
+
+        Read and integrity failures advance to another replica (sink.reset()
+        starts it over). A lost owned SSH connection gets one retry from the
+        start of the file. Authentication/security exceptions outside those
+        categories propagate. Raises OSError if no replica verifies.
+        """
+        from paramiko import SSHException
+
+        record = self._payloads[name]
+        failures = []
 
         for location in record["locations"]:
             backendID = location["backend_id"]
@@ -29481,7 +29742,7 @@ class pglCheckpointFilesystem(AbstractFileSystem):
 
             for attempt in range(2):
                 filesystem = None
-                buffer = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+                sink.reset()
 
                 try:
                     filesystem, root = self._resolveLocation(location)
@@ -29492,27 +29753,17 @@ class pglCheckpointFilesystem(AbstractFileSystem):
                     with filesystem.open(payloadPath, "rb") as source:
                         while True:
                             chunk = source.read(1024 * 1024)
-
-                            if not chunk:
-                                break
-
+                            if not chunk: break
                             sizeBytes += len(chunk)
-
                             if sizeBytes > record["size_bytes"]:
                                 raise ValueError("Payload exceeds expected size.")
-
                             digest.update(chunk)
-
-                            if buffer.write(chunk) != len(chunk):
-                                raise OSError("Incomplete checkpoint verification-buffer write.")
+                            sink.write(chunk)
 
                     if sizeBytes != record["size_bytes"] or digest.hexdigest() != record["sha256"]:
                         raise ValueError("Payload integrity check failed.")
 
-                    buffer.seek(0)
-
                 except (OSError, ValueError, EOFError, SSHException) as error:
-                    buffer.close()
                     disconnected = self._accessContext is not None and self._accessContext._discardDisconnectedReader(backendID, registeredRoot, filesystem, error)
                     if disconnected and attempt == 0:
                         continue
@@ -29531,16 +29782,10 @@ class pglCheckpointFilesystem(AbstractFileSystem):
                     failures.append(f"backend {backendID}: {reason}")
                     break
 
-                except BaseException:
-                    buffer.close()
-                    raise
-
                 else:
-                    # files already on this computer are not copied
-                    if not isinstance(filesystem, LocalFileSystem): self._writeCachedFile(entry["name"], buffer)
-                    return buffer
+                    return filesystem
 
-        raise OSError(f"No verified copy available for {entry['name']!r}: {'; '.join(failures)}")
+        raise OSError(f"No verified copy available for {name!r}: {'; '.join(failures)}")
 
     # +++++++++++++++++++++++++ localBundlePaths ++++++++++++++++++++++++++++
     def localBundlePaths(self, resourceRoot, records):

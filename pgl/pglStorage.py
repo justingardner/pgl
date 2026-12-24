@@ -11,6 +11,7 @@ import json
 import os
 import posixpath
 import re
+import threading
 from pathlib import Path
 
 from fsspec import AbstractFileSystem
@@ -2359,3 +2360,804 @@ class pglFigureRowExport:
             pglMessages.warning(f"Could not {operation} ({type(error).__name__}); combined export was disabled. Analysis and notebook display will continue.", level=2)
 
         self.close()
+
+
+################################################################
+# Local cache of database files
+################################################################
+class _pglCache:
+    """PGL's local cache of database files, kept in settings.cacheDir.
+
+    Each session read from a database has its own folder, laid out like the
+    session in the database:
+
+        <cacheDir>/<database>/sessions/session000055/files/runs/000001/data.json
+        <cacheDir>/<database>/sessions/session000055/files/mri/scans/000004/source.nii.gz
+        <cacheDir>/<database>/sessions/session000055/derived/mri/scans/000004/source.nii
+
+    files/ holds exact copies of database files; derived/ holds files PGL
+    makes from them (e.g. the volume viewer's uncompressed scans). Other areas:
+    unsaved/<id>/ for files made for a session not yet saved (e.g. DICOM
+    conversions), localFiles/ for files that are not from a database, and
+    toolLogs/ for external tools' logs.
+
+    An index (pglCache.sqlite) records each file's area, size, SHA-256 and
+    last use. A file is hashed once, when it is added, and trusted afterwards
+    while its size is unchanged. A file another area already holds is hard
+    linked rather than copied. Limits (pglCache.json, set from the database
+    viewer) remove the least recently used files when adding one would
+    exceed them; the file just added is always kept, and unsaved areas (the
+    only copy of their files) are never removed.
+
+    One instance per cache folder and process (at()); safe to use from any
+    thread and alongside other processes using the same folder.
+    """
+    INDEX_NAME = "pglCache.sqlite"
+    SETTINGS_NAME = "pglCache.json"
+    # a file's last use is written at most this often (seconds)
+    TOUCH_SECONDS = 60
+    # leftover partial downloads older than this are removed (seconds)
+    PARTIAL_SECONDS = 24 * 3600
+    # external tools' logs are kept this long (seconds)
+    TOOL_LOG_SECONDS = 7 * 24 * 3600
+    _instances = {}
+    _instancesLock = threading.Lock()
+
+    # =====================================================================
+    @classmethod
+    def at(cls, cacheDirectory):
+        """The cache in a folder (a local path, e.g. settings.cacheDir), or None if it is not a usable local path."""
+        try:
+            text = os.fspath(cacheDirectory)
+        except TypeError:
+            return None
+        if not isinstance(text, str) or not text.strip() or "://" in text or "::" in text or any(c in text for c in ("\x00", "\n", "\r")): return None
+        root = Path(text).expanduser().resolve()
+        with cls._instancesLock:
+            cache = cls._instances.get(root)
+            if cache is None: cache = cls._instances[root] = cls(root)
+        return cache
+
+    # =====================================================================
+    def __init__(self, root):
+        import queue
+        self.root = Path(root)
+        self._threadLocal = threading.local()
+        self._lock = threading.RLock()
+        # files known to be verified in this process: relative path -> (sha256, size)
+        self._verified = {}
+        # when each file's last use was last written: relative path -> time
+        self._touched = {}
+        self._work = queue.Queue()
+        self._worker = None
+        self._maintained = False
+
+    ################################################################
+    # Index
+    ################################################################
+    # =====================================================================
+    def _db(self):
+        """This thread's connection to the index (created with the cache folder if needed)."""
+        import sqlite3
+        connection = getattr(self._threadLocal, "connection", None)
+        if connection is None:
+            self.root.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(str(self.root / self.INDEX_NAME), timeout=30, isolation_level=None)
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("""CREATE TABLE IF NOT EXISTS files (
+                path TEXT PRIMARY KEY, area TEXT NOT NULL, kind TEXT NOT NULL,
+                sha256 TEXT, size INTEGER NOT NULL, source TEXT, added REAL NOT NULL, lastUsed REAL NOT NULL)""")
+            connection.execute("CREATE INDEX IF NOT EXISTS filesIdentity ON files(sha256, size)")
+            connection.execute("CREATE INDEX IF NOT EXISTS filesArea ON files(area)")
+            # files in storage on this computer, used in place (never copied or removed by the cache)
+            connection.execute("CREATE TABLE IF NOT EXISTS storage (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, mtimeNs INTEGER NOT NULL)")
+            connection.execute("""CREATE TABLE IF NOT EXISTS areas (
+                area TEXT PRIMARY KEY, label TEXT, ownerPID INTEGER, saved INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL)""")
+            self._threadLocal.connection = connection
+            self._startMaintenance()
+        return connection
+
+    # =====================================================================
+    def _record(self, relative, area, kind, sha256, size, *, source=None):
+        """Add or replace a file's index entry."""
+        import time
+        now = time.time()
+        self._db().execute("INSERT OR REPLACE INTO files (path, area, kind, sha256, size, source, added, lastUsed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (relative, area, kind, sha256, size, source, now, now))
+        self._db().execute("INSERT OR IGNORE INTO areas (area, created) VALUES (?, ?)", (area, now))
+        with self._lock:
+            if sha256 is not None: self._verified[relative] = (sha256, size)
+            self._touched[relative] = now
+
+    # =====================================================================
+    def _forget(self, relative):
+        self._db().execute("DELETE FROM files WHERE path = ?", (relative,))
+        with self._lock:
+            self._verified.pop(relative, None)
+            self._touched.pop(relative, None)
+
+    # =====================================================================
+    def touch(self, relative):
+        """Note a file's use (written at most every TOUCH_SECONDS, in the background)."""
+        import time
+        now = time.time()
+        with self._lock:
+            if now - self._touched.get(relative, 0) < self.TOUCH_SECONDS: return
+            self._touched[relative] = now
+        self.background(lambda: self._db().execute("UPDATE files SET lastUsed = ? WHERE path = ?", (now, relative)))
+
+    ################################################################
+    # Background work
+    ################################################################
+    # =====================================================================
+    def background(self, job):
+        """Run job on the cache's background thread (failures are reported as minor warnings)."""
+        self._work.put(job)
+        with self._lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._runBackground, name="pglCache", daemon=True)
+                self._worker.start()
+
+    # =====================================================================
+    def _runBackground(self):
+        while True:
+            job = self._work.get()
+            try:
+                job()
+            except Exception as error:
+                pglMessages.warning(f"Cache upkeep in {self.root} failed ({type(error).__name__}: {error}).", level=1)
+            finally:
+                self._work.task_done()
+
+    # =====================================================================
+    def waitForBackground(self):
+        """Wait until queued background work is done (e.g. before reporting the cache's size)."""
+        self._work.join()
+
+    ################################################################
+    # Paths and verification
+    ################################################################
+    # =====================================================================
+    @staticmethod
+    def hashFile(path):
+        """A file's SHA-256 and size."""
+        digest, size = hashlib.sha256(), 0
+        with open(path, "rb") as source:
+            while block := source.read(8 * 1024 * 1024):
+                digest.update(block)
+                size += len(block)
+        return digest.hexdigest(), size
+
+    # =====================================================================
+    def path(self, relative):
+        return self.root.joinpath(*relative.split("/"))
+
+    # =====================================================================
+    def verifiedPath(self, relative, sha256, size, *, area, kind="files"):
+        """The cached file at relative if it holds these bytes, else None (a damaged copy is removed).
+
+        Trusted without hashing when the index (or this process) already
+        verified it and its size is unchanged; otherwise hashed once.
+        """
+        import stat
+        path = self.path(relative)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            self._discard(relative)
+            return None
+        with self._lock:
+            known = self._verified.get(relative)
+        if known is None:
+            row = self._db().execute("SELECT sha256, size FROM files WHERE path = ?", (relative,)).fetchone()
+            known = tuple(row) if row is not None and row[0] is not None else None
+        if known != (sha256, size):
+            if self.hashFile(path) != (sha256, size):
+                self._discard(relative)
+                return None
+            self._record(relative, area, kind, sha256, size)
+        else:
+            with self._lock: self._verified[relative] = known
+            self.touch(relative)
+        return path
+
+    # =====================================================================
+    def _discard(self, relative):
+        try: os.unlink(self.path(relative))
+        except OSError: pass
+        self._forget(relative)
+
+    # =====================================================================
+    def verifiedStorageFile(self, path, sha256, size):
+        """Whether a file in storage on this computer (used in place, never copied) holds these bytes.
+
+        Hashed once, then trusted while its size and modification time are
+        unchanged (it is outside the cache, so a change of either counts).
+        """
+        info = os.stat(path)
+        if info.st_size != size: return False
+        key = str(path)
+        row = self._db().execute("SELECT sha256, size, mtimeNs FROM storage WHERE path = ?", (key,)).fetchone()
+        if row is not None and tuple(row) == (sha256, size, info.st_mtime_ns): return True
+        if self.hashFile(path) != (sha256, size): return False
+        self._db().execute("INSERT OR REPLACE INTO storage (path, sha256, size, mtimeNs) VALUES (?, ?, ?, ?)", (key, sha256, size, info.st_mtime_ns))
+        return True
+
+    # =====================================================================
+    def findCopy(self, sha256, size):
+        """Another cached file with these bytes (to hard link), or None."""
+        for (relative,) in self._db().execute("SELECT path FROM files WHERE sha256 = ? AND size = ? AND kind = 'files'", (sha256, size)).fetchall():
+            try:
+                if os.lstat(self.path(relative)).st_size == size: return self.path(relative)
+            except OSError:
+                self._forget(relative)
+        return None
+
+    # =====================================================================
+    def partialFile(self, relative):
+        """A new private file beside where relative belongs, to download or build it in (publish() moves it into place)."""
+        import tempfile
+        target = self.path(relative)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(prefix=".partial-", dir=str(target.parent))
+        os.close(handle)
+        return Path(name)
+
+    # =====================================================================
+    def publish(self, partial, relative, *, area, kind="files", sha256=None, size=None, source=None):
+        """Move a finished partial file into place and index it; returns its path."""
+        target = self.path(relative)
+        os.replace(partial, target)
+        self._record(relative, area, kind, sha256, os.path.getsize(target) if size is None else size, source=source)
+        self.background(lambda: self.enforceLimits(area, keep=relative))
+        return target
+
+    # =====================================================================
+    def link(self, source, relative, *, area, kind="files", sha256=None, size=None):
+        """Hard link an existing file (another area's copy, or a local original) into place, or return None if it is on another disk."""
+        target = self.path(relative)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.parent / f".partial-link-{os.getpid()}-{target.name}"
+        try:
+            try: os.unlink(partial)
+            except FileNotFoundError: pass
+            os.link(source, partial)
+            os.replace(partial, target)
+        except OSError:
+            try: os.unlink(partial)
+            except OSError: pass
+            return None
+        self._record(relative, area, kind, sha256, os.path.getsize(target) if size is None else size)
+        return target
+
+    # =====================================================================
+    def publishBytes(self, content, relative, *, area, sha256):
+        """Keep a copy of verified bytes, written in the background (the caller already has them)."""
+        def write():
+            if self.verifiedPath(relative, sha256, len(content), area=area) is not None: return
+            partial = self.partialFile(relative)
+            try:
+                partial.write_bytes(content)
+                self.publish(partial, relative, area=area, sha256=sha256, size=len(content))
+            except BaseException:
+                try: os.unlink(partial)
+                except OSError: pass
+                raise
+        self.background(write)
+
+    ################################################################
+    # Derived files
+    ################################################################
+    # =====================================================================
+    def uncompressedCopy(self, source, *, relative=None, area=None, sourceKey=None):
+        """An uncompressed copy of a gzip file (e.g. image.nii.gz) for fast random access, made once; other files are returned as they are.
+
+        By default a file in a session's files/ gets its copy in that
+        session's derived/, and any other file in localFiles/; relative, area
+        and sourceKey (what identifies the source's bytes, e.g. its SHA-256)
+        place it explicitly. Used by the volume viewer.
+        """
+        source = Path(source).absolute()
+        if not source.name.lower().endswith(".gz"): return source
+        if relative is None: relative, area, sourceKey = self._derivedLocation(source)
+        row = self._db().execute("SELECT size, source FROM files WHERE path = ?", (relative,)).fetchone()
+        target = self.path(relative)
+        try:
+            if row is not None and row[1] == sourceKey and target.stat().st_size == row[0]:
+                self.touch(relative)
+                return target
+        except OSError:
+            pass
+        partial = self.partialFile(relative)
+        try:
+            import gzip
+            import shutil
+            with gzip.open(source, "rb") as reader, open(partial, "wb") as writer:
+                shutil.copyfileobj(reader, writer, 8 * 1024 * 1024)
+            target = self.publish(partial, relative, area=area, kind="derived", source=sourceKey)
+        except BaseException:
+            try: os.unlink(partial)
+            except OSError: pass
+            raise
+        self.background(lambda: self._hashDerived(relative))
+        return target
+
+    # =====================================================================
+    def _derivedLocation(self, source, *, sourceKey=None):
+        """Where a derived uncompressed copy of source belongs: (relative path, area, key identifying the source)."""
+        name = source.name[:-3]
+        try:
+            relative = source.relative_to(self.root).as_posix()
+        except ValueError:
+            relative = None
+        if relative is not None and "/files/" in relative:
+            area, _, rest = relative.partition("/files/")
+            if sourceKey is None:
+                row = self._db().execute("SELECT sha256 FROM files WHERE path = ?", (relative,)).fetchone()
+                sourceKey = row[0] if row is not None and row[0] else None
+            if sourceKey is None:
+                info = source.stat()
+                sourceKey = f"{info.st_size}-{info.st_mtime_ns}"
+            return f"{area}/derived/{posixpath.dirname(rest) + '/' if posixpath.dirname(rest) else ''}{name}", area, sourceKey
+        info = source.stat()
+        sourceKey = f"{source}|{info.st_size}|{info.st_mtime_ns}"
+        digest = hashlib.sha256(sourceKey.encode("utf-8")).hexdigest()[:24]
+        return f"localFiles/uncompressed/{digest}/{name}", "localFiles", sourceKey
+
+    # =====================================================================
+    def _hashDerived(self, relative):
+        """Record a derived file's SHA-256 (in the background, after it is in use)."""
+        path = self.path(relative)
+        if not path.exists(): return
+        sha256, size = self.hashFile(path)
+        self._db().execute("UPDATE files SET sha256 = ?, size = ? WHERE path = ?", (sha256, size, relative))
+
+    ################################################################
+    # Areas: sessions, unsaved imports, local files
+    ################################################################
+    # =====================================================================
+    @staticmethod
+    def sessionArea(namespace, sessionID):
+        """The area of a database session: <database>/sessions/session000055."""
+        return f"{namespace}/sessions/session{sessionID:06d}"
+
+    # =====================================================================
+    def labelArea(self, area, label):
+        """Describe an area (a JSON-safe dict, e.g. its database and session) for the cache summary."""
+        import time
+        self.background(lambda: self._db().execute(
+            "INSERT INTO areas (area, label, created) VALUES (?, ?, ?) ON CONFLICT(area) DO UPDATE SET label = excluded.label",
+            (area, json.dumps(label, sort_keys=True, default=str), time.time())))
+
+    # =====================================================================
+    def newUnsavedArea(self, purpose):
+        """A folder for files made for a session that is not saved yet (e.g. DICOM conversions): returns (area, path).
+
+        Its files are linked into the session's folder when it is saved (see
+        adoptLocalFile); the folder is removed once it is saved and the process
+        that made it has ended. One never saved is listed by summary() until cleared.
+        """
+        import time
+        import uuid
+        area = f"unsaved/{uuid.uuid4().hex}"
+        path = self.path(area)
+        path.mkdir(parents=True, exist_ok=False)
+        self._db().execute("INSERT OR REPLACE INTO areas (area, label, ownerPID, saved, created) VALUES (?, ?, ?, 0, ?)",
+                           (area, json.dumps({"purpose": purpose}), os.getpid(), time.time()))
+        return area, path
+
+    # =====================================================================
+    def unsavedAreaOf(self, path):
+        """The unsaved area a local path is in, or None."""
+        try:
+            parts = Path(path).absolute().relative_to(self.root).parts
+        except ValueError:
+            return None
+        return f"unsaved/{parts[1]}" if len(parts) > 2 and parts[0] == "unsaved" else None
+
+    # =====================================================================
+    def adoptLocalFile(self, localPath, relative, *, area, sha256, size):
+        """Hard link a local file holding a database file's bytes (e.g. a converted scan, just saved) into its session's folder.
+
+        Its bytes are checked against sha256 the first time it is used. A
+        file in an unsaved area marks that area saved. Returns the path, or None
+        (nothing done) if the file is missing, the wrong size, or on another disk.
+        """
+        try:
+            if os.path.getsize(localPath) != size: return None
+        except OSError:
+            return None
+        if self.verifiedPath(relative, sha256, size, area=area) is not None: return self.path(relative)
+        target = self.link(localPath, relative, area=area, sha256=None, size=size)
+        unsaved = self.unsavedAreaOf(localPath)
+        if target is not None and unsaved is not None:
+            self._db().execute("UPDATE areas SET saved = 1 WHERE area = ?", (unsaved,))
+        return target
+
+    ################################################################
+    # Limits
+    ################################################################
+    # =====================================================================
+    def limits(self):
+        """{"sessionLimitBytes": bytes or None, "totalLimitBytes": bytes or None} (None: no limit)."""
+        try:
+            document = json.loads((self.root / self.SETTINGS_NAME).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            document = {}
+        result = {}
+        for key in ("sessionLimitBytes", "totalLimitBytes"):
+            value = document.get(key)
+            result[key] = int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+        return result
+
+    # =====================================================================
+    def setLimits(self, *, sessionLimitBytes=None, totalLimitBytes=None):
+        """Set the per-session and total limits (None: no limit), and apply them."""
+        import tempfile
+        document = {"sessionLimitBytes": sessionLimitBytes, "totalLimitBytes": totalLimitBytes}
+        self.root.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(prefix=".partial-", dir=str(self.root))
+        with os.fdopen(handle, "w", encoding="utf-8") as target: json.dump(document, target, indent=2)
+        os.replace(name, self.root / self.SETTINGS_NAME)
+        self.background(lambda: self.enforceLimits(None))
+
+    # =====================================================================
+    def enforceLimits(self, area, *, keep=None):
+        """Remove least recently used files while an area (or, with area None, every area) or the whole cache is over its limit.
+
+        keep (the file just added) is never removed, nor are unsaved areas.
+        Removing a file hard linked into other areas frees no disk space, so
+        the total counts each distinct file once and removes all its links together.
+        """
+        limits = self.limits()
+        if limits["sessionLimitBytes"] is None and limits["totalLimitBytes"] is None: return
+        db = self._db()
+        if limits["sessionLimitBytes"] is not None:
+            areas = [area] if area is not None else [row[0] for row in db.execute("SELECT DISTINCT area FROM files")]
+            for each in areas:
+                if each.startswith("unsaved/"): continue
+                rows = db.execute("SELECT path, size FROM files WHERE area = ? ORDER BY lastUsed", (each,)).fetchall()
+                total = sum(size for _, size in rows)
+                for relative, size in rows:
+                    if total <= limits["sessionLimitBytes"]: break
+                    if relative == keep: continue
+                    self._discard(relative)
+                    total -= size
+        if limits["totalLimitBytes"] is not None:
+            groups = {}
+            for relative, sha256, size, lastUsed, kind, each in db.execute("SELECT path, sha256, size, lastUsed, kind, area FROM files").fetchall():
+                key = (sha256, size) if sha256 is not None and kind == "files" else (relative,)
+                group = groups.setdefault(key, {"size": size, "lastUsed": 0, "paths": [], "pinned": False})
+                group["lastUsed"] = max(group["lastUsed"], lastUsed)
+                group["paths"].append(relative)
+                if relative == keep or each.startswith("unsaved/"): group["pinned"] = True
+            total = sum(group["size"] for group in groups.values())
+            for group in sorted(groups.values(), key=lambda group: group["lastUsed"]):
+                if total <= limits["totalLimitBytes"]: break
+                if group["pinned"]: continue
+                for relative in group["paths"]: self._discard(relative)
+                total -= group["size"]
+
+    ################################################################
+    # Summary and clearing
+    ################################################################
+    # =====================================================================
+    def summary(self):
+        """What the cache holds: its disk use, and each area's files by kind, with unrecognized files.
+
+        Returns {"root", "diskBytes", "limits", "areas": [{"area", "kind"
+        ("session", "unsaved", "localFiles" or "toolLogs"), "label", "bytes",
+        "categories": {name: [count, bytes]}, "strays": [[path, bytes]]}],
+        "strays": [[path, bytes]]} (strays outside any area).
+        """
+        import stat
+        import time
+        if not self.root.exists():
+            return {"root": str(self.root), "diskBytes": 0, "limits": self.limits(), "areas": [], "strays": []}
+        db = self._db()
+        labels = {area: (json.loads(label) if label else {}) for area, label in db.execute("SELECT area, label FROM areas")}
+        areas, strays, seen, diskBytes = {}, [], set(), 0
+        now = time.time()
+
+        def areaOf(parts):
+            if len(parts) >= 3 and parts[1] == "sessions" and re.fullmatch(r"session\d{6}", parts[2]): return "/".join(parts[:3]), "session"
+            if len(parts) >= 2 and parts[0] == "unsaved": return "/".join(parts[:2]), "unsaved"
+            if parts[0] in ("localFiles", "toolLogs"): return parts[0], parts[0]
+            return None, None
+
+        for directory, subdirectories, filenames in os.walk(self.root):
+            for filename in filenames:
+                path = Path(directory) / filename
+                relative = path.relative_to(self.root).as_posix()
+                try: info = os.lstat(path)
+                except OSError: continue
+                if (info.st_dev, info.st_ino) not in seen:
+                    seen.add((info.st_dev, info.st_ino))
+                    diskBytes += info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+                parts = relative.split("/")
+                if len(parts) == 1 and (filename.startswith(self.INDEX_NAME) or filename == self.SETTINGS_NAME): continue
+                if filename == ".cache.lock": continue  # the MNE cache's lock (pglMNECache)
+                area, kind = areaOf(parts)
+                if area is None:
+                    strays.append([relative, info.st_size])
+                    continue
+                entry = areas.setdefault(area, {"area": area, "kind": kind, "label": labels.get(area, {}), "bytes": 0, "categories": {}, "strays": [], "_groups": {}})
+                entry["bytes"] += info.st_size
+                inArea = relative[len(area) + 1:]
+                if filename.startswith(".partial-") and now - info.st_mtime < self.PARTIAL_SECONDS: category, group = "Files being added", relative
+                # a session's folder holds database files (files/, and mne/ for MNE bundles), derived/ and the manifest; anything else is unaccounted for.
+                # Database files not indexed yet (e.g. copied in by hand) are checked against their SHA-256 when first used
+                elif kind == "session" and inArea.split("/")[0] not in ("files", "derived", "mne") and inArea != "manifest.json": entry["strays"].append([inArea, info.st_size]); continue
+                else: category, group = self._category(kind, inArea)
+                counts = entry["categories"].setdefault(category, [0, 0])
+                counts[1] += info.st_size
+                if group not in entry["_groups"].setdefault(category, set()):
+                    entry["_groups"][category].add(group)
+                    counts[0] += 1
+        for entry in areas.values(): entry.pop("_groups")
+        order = {"session": 0, "unsaved": 1, "localFiles": 2, "toolLogs": 3}
+        return {"root": str(self.root), "diskBytes": diskBytes, "limits": self.limits(),
+                "areas": sorted(areas.values(), key=lambda entry: (order[entry["kind"]], entry["area"])), "strays": sorted(strays)}
+
+    # =====================================================================
+    @staticmethod
+    def _category(kind, inArea):
+        """(category, what counts as one item) for a file within an area."""
+        parts = inArea.split("/")
+        if kind != "session": return {"unsaved": "Unsaved session files", "localFiles": "Files not from a database", "toolLogs": "External tool logs"}[kind], "/".join(parts[:2])
+        if parts[0] == "derived": return "Derived files", inArea
+        if parts[:3] == ["files", "mri", "scans"] and len(parts) > 4: return "MRI scans", "/".join(parts[:4])
+        if parts[:2] == ["files", "mne"] and len(parts) > 3: return "MEG/EEG recordings", "/".join(parts[:3])
+        if parts[0] == "mne" and len(parts) > 2: return "MEG/EEG recordings", "/".join(parts[:2])
+        if parts[:2] == ["files", "runs"] and len(parts) > 3: return "Behavioral runs", "/".join(parts[:3])
+        return "Other database files", inArea
+
+    # =====================================================================
+    def clear(self, areas=None):
+        """Remove areas (e.g. a session's folder, with everything in it), or with None everything in the cache folder; returns bytes freed."""
+        import shutil
+        if not self.root.exists(): return 0
+        self.waitForBackground()
+        db = self._db()
+        if areas is None:
+            targets = [path for path in self.root.iterdir() if not (path.name.startswith(self.INDEX_NAME) or path.name == self.SETTINGS_NAME)]
+        else:
+            targets = [self.path(area) for area in areas]
+        freed = 0
+        for target in targets:
+            freed += self._sizeOf(target)
+            if target.is_dir() and not target.is_symlink(): shutil.rmtree(target, ignore_errors=True)
+            else:
+                try: os.unlink(target)
+                except OSError: pass
+        if areas is None:
+            db.execute("DELETE FROM files")
+            db.execute("DELETE FROM areas")
+        else:
+            for area in areas:
+                db.execute("DELETE FROM files WHERE area = ?", (area,))
+                db.execute("DELETE FROM areas WHERE area = ?", (area,))
+        with self._lock:
+            self._verified.clear()
+            self._touched.clear()
+        for area in areas or ():
+            # remove the database's folder too once its last session is gone
+            parent = self.path(area).parent
+            for folder in (parent, parent.parent):
+                try: folder.rmdir()
+                except OSError: break
+        return freed
+
+    # =====================================================================
+    @staticmethod
+    def _sizeOf(path):
+        """Bytes a file or folder uses on disk (hard links counted once)."""
+        total, seen = 0, set()
+        paths = [path] if not path.is_dir() or path.is_symlink() else (Path(directory) / name for directory, _, names in os.walk(path) for name in names)
+        for each in paths:
+            try: info = os.lstat(each)
+            except OSError: continue
+            if (info.st_dev, info.st_ino) in seen: continue
+            seen.add((info.st_dev, info.st_ino))
+            total += info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+        return total
+
+    ################################################################
+    # Describing the cache
+    ################################################################
+    # =====================================================================
+    @staticmethod
+    def formatBytes(count):
+        """A byte count for people: 950 B, 12.3 KB, 4.5 MB, 1.20 GB."""
+        for unit, size in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+            if count >= size: return f"{count / size:.2f} {unit}" if unit in ("GB", "TB") else f"{count / size:.1f} {unit}"
+        return f"{int(count)} B"
+
+    # =====================================================================
+    @classmethod
+    def areaTitle(cls, entry, *, databases=None):
+        """A heading for an area of summary(): e.g. "lagavulin · session 55 (matched)". databases: {namespace: database name} for areas not labeled with one."""
+        label = entry.get("label") or {}
+        if entry["kind"] == "session":
+            sessionID = int(entry["area"].rsplit("session", 1)[1])
+            namespace = entry["area"].split("/")[0]
+            database = label.get("database") or (databases or {}).get(namespace)
+            title = f"{database} · session {sessionID}" if database else f"Session {sessionID} ({namespace})"
+            return title + (f" ({label['checkpointName']})" if label.get("checkpointName") else "")
+        if entry["kind"] == "unsaved":
+            purpose = label.get("purpose", "files")
+            return f"Unsaved session: {purpose}"
+        return {"localFiles": "Files not from a database", "toolLogs": "External tool logs"}[entry["kind"]]
+
+    # =====================================================================
+    @classmethod
+    def formatSummary(cls, summary, *, titles=None, databases=None):
+        """summary() as text: disk use and limits, then each area's files by kind.
+
+        titles: {area: heading} to use instead of areaTitle(). databases:
+        {namespace: database name}, for sessions not labeled with theirs; other
+        sessions of the same database also supply it.
+        """
+        lines = []
+        databases = dict(databases or {})
+        for entry in summary["areas"]:
+            name = (entry.get("label") or {}).get("database")
+            if entry["kind"] == "session" and name: databases.setdefault(entry["area"].split("/")[0], name)
+        # one column width for every area, so the counts line up
+        width = max([len(name) for entry in summary["areas"] for name in entry["categories"]] + [len("Unrecognized files")])
+        limits = summary["limits"]
+        def limitText(value): return "none" if value is None else cls.formatBytes(value)
+        lines.append(f"Cache folder : {summary['root']}")
+        lines.append(f"Disk used    : {cls.formatBytes(summary['diskBytes'])}")
+        lines.append(f"Limits       : {limitText(limits['sessionLimitBytes'])} per session, {limitText(limits['totalLimitBytes'])} in total")
+        if not summary["areas"] and not summary["strays"]:
+            lines += ["", "The cache is empty."]
+        for entry in summary["areas"]:
+            lines += ["", f"{(titles or {}).get(entry['area']) or cls.areaTitle(entry, databases=databases)} — {cls.formatBytes(entry['bytes'])}"]
+            order = ["MRI scans", "MEG/EEG recordings", "Behavioral runs", "Other database files", "Derived files"]
+            for name, (count, size) in sorted(entry["categories"].items(), key=lambda item: (order.index(item[0]) if item[0] in order else len(order), item[0])):
+                lines.append(f"    {name:<{width}}  {count:>5}  {cls.formatBytes(size):>9}")
+            if entry["strays"]:
+                total = sum(size for _, size in entry["strays"])
+                lines.append(f"    {'Unrecognized files':<{width}}  {len(entry['strays']):>5}  {cls.formatBytes(total):>9}")
+                for path, size in entry["strays"][:5]: lines.append(f"        {path}  ({cls.formatBytes(size)})")
+                if len(entry["strays"]) > 5: lines.append(f"        … and {len(entry['strays']) - 5} more")
+        if summary["strays"]:
+            # grouped by top-level folder
+            groups = {}
+            for path, size in summary["strays"]:
+                top = path.split("/")[0] + ("/" if "/" in path else "")
+                group = groups.setdefault(top, [0, 0])
+                group[0] += 1
+                group[1] += size
+            lines += ["", f"Unrecognized files — {cls.formatBytes(sum(size for _, size in summary['strays']))} (removed by clearing the whole cache)"]
+            for top, (count, size) in sorted(groups.items(), key=lambda item: -item[1][1]):
+                lines.append(f"    {top}  {count} file{'s' if count != 1 else ''}, {cls.formatBytes(size)}")
+        return "\n".join(lines)
+
+    ################################################################
+    # Upkeep
+    ################################################################
+    # =====================================================================
+    def _startMaintenance(self):
+        """Once per process: tidy the cache in the background."""
+        with self._lock:
+            if self._maintained: return
+            self._maintained = True
+        self.background(self._maintain)
+
+    # =====================================================================
+    def _maintain(self):
+        """Remove saved unsaved areas whose process has ended, old partial downloads, and old tool logs."""
+        import shutil
+        import time
+        db = self._db()
+        for area, ownerPID in db.execute("SELECT area, ownerPID FROM areas WHERE area LIKE 'unsaved/%' AND saved = 1").fetchall():
+            if ownerPID is not None and self._processAlive(ownerPID): continue
+            shutil.rmtree(self.path(area), ignore_errors=True)
+            db.execute("DELETE FROM files WHERE area = ?", (area,))
+            db.execute("DELETE FROM areas WHERE area = ?", (area,))
+        now = time.time()
+        logs = self.root / "toolLogs"
+        if logs.is_dir():
+            for folder in logs.iterdir():
+                try:
+                    if now - folder.stat().st_mtime > self.TOOL_LOG_SECONDS: shutil.rmtree(folder, ignore_errors=True)
+                except OSError:
+                    pass
+        for directory, _, filenames in os.walk(self.root):
+            for filename in filenames:
+                if not filename.startswith(".partial-"): continue
+                path = Path(directory) / filename
+                try:
+                    if now - path.stat().st_mtime > self.PARTIAL_SECONDS: os.unlink(path)
+                except OSError:
+                    pass
+
+    # =====================================================================
+    @staticmethod
+    def _processAlive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+
+################################################################
+# Decompress a gzip download while it arrives
+################################################################
+class _pglGunzipWriter:
+    """Write the decompressed bytes of a gzip stream to a file, on a thread of its own, as its pieces arrive.
+
+    Used while downloading a .nii.gz into the cache, so its uncompressed copy
+    (for the volume viewer) is ready about when the download is. feed() takes
+    each piece in order, reset() starts over (a retried download), finish()
+    waits for the rest and raises any error, abort() stops and removes the file.
+    """
+    _RESET = object()
+
+    # =====================================================================
+    def __init__(self, path):
+        import queue
+        self.path = Path(path)
+        self._queue = queue.Queue(maxsize=64)
+        self._error = None
+        self._thread = threading.Thread(target=self._run, name="pglGunzip", daemon=True)
+        self._thread.start()
+
+    # =====================================================================
+    def _run(self):
+        import zlib
+        try:
+            with open(self.path, "wb") as target:
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                while True:
+                    piece = self._queue.get()
+                    if piece is None: break
+                    if self._error is not None: continue
+                    if piece is self._RESET:
+                        target.seek(0)
+                        target.truncate()
+                        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        continue
+                    # a gzip file can hold several members, one after another
+                    while piece:
+                        if decompressor.eof: decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        target.write(decompressor.decompress(piece))
+                        piece = decompressor.unused_data if decompressor.eof else b""
+                target.write(decompressor.flush())
+        except BaseException as error:
+            self._error = error
+            # keep taking pieces so the downloader is never blocked
+            while self._queue.get() is not None: pass
+
+    # =====================================================================
+    def feed(self, piece):
+        if self._error is not None: raise self._error
+        self._queue.put(bytes(piece))
+
+    # =====================================================================
+    def reset(self):
+        self._queue.put(self._RESET)
+
+    # =====================================================================
+    def finish(self):
+        self._queue.put(None)
+        self._thread.join()
+        if self._error is not None: raise self._error
+        return self.path
+
+    # =====================================================================
+    def abort(self):
+        if self._thread.is_alive():
+            self._error = self._error or RuntimeError("aborted")
+            self._queue.put(None)
+            self._thread.join()
+        try: os.unlink(self.path)
+        except OSError: pass

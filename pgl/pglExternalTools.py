@@ -1842,11 +1842,12 @@ class pglExternalTool:
             executionDetails["resolvedExecutable"] = str(executable)
             executionDetails["executableIdentity"] = self._fileIdentity(executable)
 
-            if cacheRoot is not None: cacheRoot.mkdir(parents=True, exist_ok=True)
+            # logs go in the cache's toolLogs/ (kept a week, see _pglCache), else a temporary folder
+            if cacheRoot is not None: (cacheRoot / "toolLogs").mkdir(parents=True, exist_ok=True)
 
             logDirectory = Path(tempfile.mkdtemp(
                 prefix="pgl-tool-",
-                dir=None if cacheRoot is None else str(cacheRoot),
+                dir=None if cacheRoot is None else str(cacheRoot / "toolLogs"),
             ))
             result.logDirectory = logDirectory
             result.stdoutPath = logDirectory / "stdout.log"

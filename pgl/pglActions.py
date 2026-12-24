@@ -1127,7 +1127,7 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             if "://" in str(directory):
                 raise ValueError("Stimulus movie generation requires a local cache directory.")
 
-            return Path(directory).expanduser().resolve() / "stimulusMovies"
+            return Path(directory).expanduser().resolve()
 
         ################################################################
         # Construct a closed renderer; recordingMovie owns open/close
@@ -1239,9 +1239,14 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             # Snapshot metadata, not payloads. Concurrent session mutation
             # remains unsupported, but detectable changes are not overwritten.
             originalAttachments = deepcopy(session.derivedFiles)
-            cacheRoot = self._cacheRoot()
-            cacheRoot.mkdir(parents=True, exist_ok=True)
-            outputDirectory = Path(tempfile.mkdtemp(prefix="generation-", dir=str(cacheRoot)))
+            # made for this session before it is saved: an unsaved area of the cache, whose
+            # files are linked into the session's cache folder when it is saved
+            from .pglStorage import _pglCache
+            cache = _pglCache.at(self._cacheRoot())
+            if cache is None: raise ValueError("Stimulus movie generation requires a local cache directory.")
+            _, areaPath = cache.newUnsavedArea("stimulus movies")
+            outputDirectory = areaPath / "derived" / "stimulusMovies"
+            outputDirectory.mkdir(parents=True)
             registrationStarted = False
 
             try:
@@ -1318,7 +1323,7 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
 
                 if safeToRemove:
                     try:
-                        shutil.rmtree(outputDirectory)
+                        shutil.rmtree(areaPath)
                     except BaseException as cleanupError:
                         if hasattr(error, "add_note"):
                             error.add_note(f"Generated-file cleanup failed: {cleanupError}")
@@ -1939,7 +1944,6 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             import tempfile
             import zipfile
             from pathlib import Path, PurePosixPath
-            from uuid import uuid4
 
             from .pglExternalTools import pglDcm2niix
             from .pglFlywheel import pglFlywheelMRIBacking
@@ -1953,9 +1957,14 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             if not toolAvailable:
                 pglMessages.warning(str(tool._conversionSetupError()), wrapText=False)
 
-            conversionRoot = cacheDirectory / "pgl-dicom-conversions"
-            conversionRoot.mkdir(parents=True, exist_ok=True)
-            publishedDirectory = conversionRoot / uuid4().hex
+            # converted for a session not saved yet: an unsaved area of the cache, whose files
+            # are linked into the session's cache folder when it is saved (the DICOM downloads
+            # are removed as soon as each is converted)
+            from .pglStorage import _pglCache
+            cache = _pglCache.at(cacheDirectory)
+            if cache is None: raise ValueError("DICOM conversion requires a local cache directory.")
+            conversionArea, conversionAreaPath = cache.newUnsavedArea("DICOM conversion")
+            publishedDirectory = conversionAreaPath / "derived" / "dicomConversions"
 
             def extractArchive(archivePath, destination):
                 """Extract a ZIP without allowing paths or links outside it."""
@@ -2184,8 +2193,8 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
 
             mri = pglMRI()
             scanCount = len(records)
-            with tempfile.TemporaryDirectory(prefix=".pgl-dicom-", dir=str(cacheDirectory)) as temporary:
-                publishedDirectory.mkdir()
+            with tempfile.TemporaryDirectory(prefix=".pgl-dicom-", dir=str(conversionAreaPath)) as temporary:
+                publishedDirectory.mkdir(parents=True)
                 try:
                     for index, record in enumerate(records):
                         provenance = record["sourceMetadata"]
@@ -2215,7 +2224,10 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                             if not toolAvailable:
                                 raise RuntimeError("dcm2niix is unavailable.")
                             scans = convertSource(backing, provenance, sourceDirectory, outputDirectory, scanProgress)
+                            # the downloaded DICOMs are not needed once converted
+                            shutil.rmtree(sourceDirectory, ignore_errors=True)
                         except Exception as error:
+                            shutil.rmtree(sourceDirectory, ignore_errors=True)
                             pglMessages.print(
                                 f"DICOM import failed for {sourceName!r} ({error}). "
                                 "Checking its Flywheel acquisition for an existing NIfTI."
@@ -2234,11 +2246,11 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                         mri.scans = [*mri.scans, *scans]
                         if scanProgress is not None: scanProgress(1, f"Loaded — {sourceName}")
                 except BaseException:
-                    shutil.rmtree(publishedDirectory)
+                    cache.clear([conversionArea])
                     raise
 
-                if not mri.scans:
-                    publishedDirectory.rmdir()
+            if not mri.scans:
+                cache.clear([conversionArea])
 
             if progress is not None: progress(1, "Summarizing imported MRI scans")
             pglMessages.printHeader("DICOM conversion results", fillChar="-")

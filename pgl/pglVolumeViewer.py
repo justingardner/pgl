@@ -103,7 +103,7 @@ class _pglViewerVolume:
     def fromFile(cls, path, *, name=None, sourcePath=None):
         """A volume read from a NIfTI (or other NiBabel) file. Uncompressed files are memory mapped; .nii.gz reads each frame from the start of the file.
 
-        sourcePath: the file to show in the header when path is a working copy of it (see _uncompressedCopy).
+        sourcePath: the file to show in the header when path is a working copy of it (e.g. an uncompressed copy in the cache).
         """
         import nibabel
         path = Path(path).expanduser()
@@ -355,41 +355,6 @@ def _toOverlayImage(plane, window, colormap="hot", alpha=0.6):
     bgra = np.ascontiguousarray(rgba[..., [2, 1, 0, 3]])
     height, width = plane.shape
     return QImage(bgra.data, width, height, bgra.strides[0], QImage.Format_ARGB32).copy()
-
-
-# =========================================================================
-def _uncompressedCopy(path, cacheDirectory, *, limitBytes=10e9):
-    """An uncompressed copy of a .nii.gz, kept in cacheDirectory/volumeViewer for later viewing, so frames can be memory mapped.
-
-    A .nii is returned as is. Copies are named by the source's path, size and
-    modification time, so a changed source gets a new copy. The least
-    recently viewed copies are removed to keep the folder under limitBytes.
-    """
-    import gzip, hashlib, os, shutil
-    path = Path(path).expanduser().absolute()
-    if not path.name.lower().endswith(".nii.gz"): return path
-    status = path.stat()
-    key = hashlib.sha256(f"{path}|{status.st_size}|{status.st_mtime_ns}".encode()).hexdigest()[:24]
-    folder = Path(cacheDirectory).expanduser() / "volumeViewer"
-    folder.mkdir(parents=True, exist_ok=True)
-    copy = folder / f"{key}.nii"
-    if copy.is_file():
-        os.utime(copy)
-        return copy
-    staged = folder / f"{key}.nii.partial-{os.getpid()}"
-    try:
-        with gzip.open(path, "rb") as source, staged.open("wb") as target: shutil.copyfileobj(source, target, 16 << 20)
-        os.replace(staged, copy)
-    finally:
-        staged.unlink(missing_ok=True)
-    # keep the folder under its limit, oldest viewed first
-    copies = sorted(folder.glob("*.nii"), key=lambda file: file.stat().st_mtime)
-    total = sum(file.stat().st_size for file in copies)
-    for file in copies:
-        if total <= limitBytes or file == copy: continue
-        total -= file.stat().st_size
-        file.unlink(missing_ok=True)
-    return copy
 
 
 # =========================================================================
@@ -1011,7 +976,7 @@ class pglVolumeViewer(QDialog):
         Otherwise it opens in a Python process of its own, which is returned.
 
         names: a name for each file. sourcePaths: the file to show in the
-        header for each, when files are working copies (see _uncompressedCopy).
+        header for each, when files are working copies (e.g. uncompressed copies in the cache).
         """
         import os, subprocess, sys
         files = [str(file) for file in files]

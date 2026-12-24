@@ -144,6 +144,18 @@ class pglMRIFileBacking:
         ):
             raise ValueError("cacheDirectory must be an ordinary local path.")
 
+        # A database file: its verified copy in the session cache (downloaded
+        # if needed, written and hashed once), or in place in local storage.
+        localFile = getattr(self.fs, "localFile", None)
+        if callable(localFile):
+            record = self.fs._payloads.get(self.fs._logicalPath(self.path))
+            if record is not None and self.expectedIdentity not in (None, {"sha256": record["sha256"], "size_bytes": record["size_bytes"]}):
+                raise ValueError("MRI source identity does not match its checkpoint record.")
+            try:
+                return Path(localFile(self.path))
+            except ValueError:
+                pass  # no session cache: keep a copy below
+
         # Cache filenames retain the format extension required by NiBabel.
         # Source labels and remote paths never become local directory paths.
         lowerPath = self.path.lower()
@@ -154,7 +166,8 @@ class pglMRIFileBacking:
         else:
             raise ValueError("MRI materialization supports .nii and .nii.gz.")
 
-        cacheRoot = Path(cacheText).expanduser().resolve() / "mri"
+        # files that are not from a database (e.g. Flywheel sources) are kept by their identity
+        cacheRoot = Path(cacheText).expanduser().resolve() / "localFiles" / "mri"
         expected = self.expectedIdentity
 
         def cachePath(identity):
@@ -2322,18 +2335,17 @@ class pglMRI(pglActionable, pglHelp):
     def _openVolumeViewer(self, scanNums, *, cacheDirectory=None):
         """viewer() with the PGL backend: retrieve and unpack each scan's acquisition, then open pglVolumeViewer on them."""
         from .pglMessages import pglMessages
-        from .pglVolumeViewer import pglVolumeViewer, _uncompressedCopy
+        from .pglVolumeViewer import pglVolumeViewer
 
         scanNums = list(scanNums) if isinstance(scanNums, (list, tuple)) else [scanNums]
         if not scanNums: raise ValueError("scanNum must name at least one scan.")
         scans = list(self.scans)
         files, sources, names = [], [], []
         for scanNum in scanNums:
-            source = self._acquisitionFile(scanNum, cacheDirectory=cacheDirectory)
-            cache = self._viewerCacheDirectory(scanNum) if cacheDirectory is None else cacheDirectory
+            view, source = self._viewerFile(scanNum, cacheDirectory=cacheDirectory)
             pglMessages.message(f"Opening MRI scan {scanNum} in the PGL volume viewer:")
             self.print(scanNum=scanNum)
-            files.append(_uncompressedCopy(source, cache) if cache is not None and str(cache).strip() else source)
+            files.append(view)
             sources.append(source)
             # the acquisition label (e.g. the series description), else the file name
             label, fileName = scans[scanNum]._getScanLabel()
@@ -2373,10 +2385,37 @@ class pglMRI(pglActionable, pglHelp):
         return source
 
     # =====================================================================
-    def _viewerCacheDirectory(self, scanNum):
-        """The cache directory a scan retrieves into (None if it has none), where viewers may keep working copies."""
+    def _viewerFile(self, scanNum, *, cacheDirectory=None):
+        """(file to view, acquisition file) for a scan: an uncompressed copy of its acquisition, so the volume viewer can memory map frames.
+
+        A database scan's copy is in its session cache's derived/, made while
+        the scan downloads (or once from the cached file); another scan's is in
+        the cache's localFiles/. A scan already uncompressed is viewed as it is.
+        """
+        from pathlib import Path
+        from .pglStorage import _pglCache
+
         scans = list(self.scans)
-        return scans[scanNum]._cacheDirectory if 0 <= scanNum < len(scans) else None
+        if not scans: raise ValueError("No MRI scans are attached.")
+        if type(scanNum) is not int or not 0 <= scanNum < len(scans):
+            raise ValueError(f"scanNum must be a zero-based integer between 0 and {len(scans) - 1}.")
+        scan = scans[scanNum]
+        backing = scan._backing
+        localFile = getattr(backing.fs, "localFile", None) if backing is not None else None
+        if callable(localFile):
+            try:
+                view = Path(localFile(backing.path, uncompressed=True))
+                return view, Path(localFile(backing.path))
+            except ValueError:
+                pass  # no session cache: copy below
+        source = self._acquisitionFile(scanNum, cacheDirectory=cacheDirectory)
+        cacheValue = cacheDirectory if cacheDirectory is not None else scan._cacheDirectory
+        if cacheValue is None:
+            from .pglDatabase import pglDatabase
+            settings = pglDatabase.getSettings()
+            cacheValue = settings.cacheDir if settings is not None else None
+        cache = _pglCache.at(cacheValue) if cacheValue is not None else None
+        return (cache.uncompressedCopy(source) if cache is not None else source), source
 
     ################################################################
     # Try the remembered folder before resolving the latest export history

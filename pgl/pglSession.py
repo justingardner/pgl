@@ -634,6 +634,15 @@ class pglMNECache:
         validator = getattr(backing.fs, "validateBundleIdentities", None)
         if callable(validator): validator(backing.bundle["root"], backing.bundle["files"])
 
+        # A database checkpoint: the bundle's files in the session cache, laid out as in
+        # the checkpoint (or in place in local storage), each verified when it was added
+        localBundle = getattr(backing.fs, "localBundle", None)
+        if callable(localBundle):
+            try:
+                return str(localBundle(backing.bundle["root"], backing.bundle["files"], backing.bundle["entrypoint"]))
+            except ValueError:
+                pass  # no session cache: build a bundle below
+
         manifest = {
             "version": 1,
             "kind": backing.bundle["kind"],
