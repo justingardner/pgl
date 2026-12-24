@@ -1357,6 +1357,11 @@ class pglSerialize:
 
         Diagnostics never read the destination field or depend on an optional
         type-description helper.
+
+        The saved fields missing from data (e.g. added to the class after it
+        was saved), which keep their defaults, are recorded in the object's
+        _pglMissingFields (a frozenset of trait names, never serialized), so a
+        viewer can show them as not saved (see _pglTraitsDialog readOnly).
         """
         strictPath = _pglStrictRestorePath.get()
 
@@ -1377,6 +1382,10 @@ class pglSerialize:
             for key in set(data).intersection(traits):
                 if traits[key].metadata.get("serialize", True) is False:
                     raise ValueError(f"{strictPath}.{key}: cannot restore a nonpersistent trait.")
+
+        missing = frozenset(key for key, trait in traits.items() if key not in data and trait.metadata.get("serialize", True) is not False)
+        try: object.__setattr__(self, "_pglMissingFields", missing)
+        except AttributeError: pass
 
         for key, trait in traits.items():
             if key not in data:

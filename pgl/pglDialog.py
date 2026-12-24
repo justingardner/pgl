@@ -411,7 +411,9 @@ class _pglTraitsDialog(QDialog):
     another window (e.g. the database viewer's view of a saved run): every
     control is disabled (their help still shows on hover), the form is not
     in its own scroll area, there are no OK/Cancel buttons, and no button
-    checks are run.
+    checks are run. Fields the settings were saved without (their
+    _pglMissingFields, see pglSerialize.updateTraitsFromDict) are left blank
+    while they hold their defaults, as they were not set.
     """
     # height of full width controls: action buttons (a run button is double) and fullWidth=True traits
     fullWidthHeight = 40
@@ -468,6 +470,7 @@ class _pglTraitsDialog(QDialog):
                         )
 
             if readOnly:
+                self._blankMissingFields()
                 # disabling the form disables every control in it, whatever enables them
                 self.formLayout.parentWidget().setEnabled(False)
                 return
@@ -482,6 +485,40 @@ class _pglTraitsDialog(QDialog):
             raise
 
 
+
+    # ================================================================
+    def _blankMissingFields(self):
+        """readOnly: blank the controls of fields the settings were saved without, while they hold their defaults (a value set since, e.g. from older fields, is shown)."""
+        missing = getattr(self.settings, "_pglMissingFields", None) or ()
+        note = "Not saved with these settings (they were saved before this setting existed), so left blank."
+        for traitName, entry in self.traitWidgets.get(("root",), {}).items():
+            if traitName not in missing: continue
+            try: isDefault = bool(getattr(self.settings, traitName) == self.settings.trait_defaults(traitName))
+            except Exception: isDefault = True
+            if not isDefault: continue
+            widget = entry["widget"]
+            # spin boxes and combo boxes are blanked as a whole, not through their own text fields
+            owners = []
+            for control in [widget] + widget.findChildren(QWidget):
+                if any(owner.isAncestorOf(control) for owner in owners): continue
+                if isinstance(control, QAbstractSpinBox):
+                    control.setSpecialValueText(" ")
+                    if isinstance(control, (QSpinBox, QDoubleSpinBox)): control.setValue(control.minimum())
+                    owners.append(control)
+                elif isinstance(control, QComboBox):
+                    control.setCurrentIndex(-1)
+                    if control.isEditable(): control.lineEdit().clear()
+                    owners.append(control)
+                elif isinstance(control, QLineEdit):
+                    control.clear()
+                    control.setPlaceholderText("")
+                elif isinstance(control, QCheckBox):
+                    # neither checked nor unchecked: an empty dashed box
+                    control.setTristate(True)
+                    control.setCheckState(Qt.PartiallyChecked)
+                    control.setStyleSheet(control.styleSheet() + "QCheckBox::indicator:indeterminate { background-color: transparent; border: 1px dashed #8a8f98; }")
+                control.setToolTip(f"{note}\n\n{control.toolTip()}" if control.toolTip() else note)
+            if entry.get("label") is not None: entry["label"].setToolTip(f"{note}\n\n{entry['label'].toolTip()}" if entry["label"].toolTip() else note)
 
     #########################################
     # Public entry point
