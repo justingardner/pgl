@@ -515,8 +515,21 @@ class _pglSessionGraph(QGraphicsView):
         elif isinstance(box, _pglScanBox) and event.button() == Qt.LeftButton:
             # the double-clicked scan, with the others that were selected with it
             scans = self.scansAtPress if box.scanIndex in self.scansAtPress else [box.scanIndex]
+            # the first click changed the selection (a plain click keeps only this scan, Cmd-click deselects it): select the scans opened again
+            self.selectScans(scans)
             self.scansActivated.emit(list(scans))
         else: super().mouseDoubleClickEvent(event)
+
+    # =====================================================================
+    def selectScans(self, scanIndices):
+        """Select these scans and no others (other kinds of boxes keep their selection)."""
+        self.redrawing = True
+        try:
+            for item in self.scene().items():
+                if isinstance(item, _pglScanBox): item.setSelected(item.scanIndex in scanIndices)
+        finally:
+            self.redrawing = False
+        self.selectionChanged.emit(self.selectedKeys())
 
     # =====================================================================
     def showMessage(self, text):
