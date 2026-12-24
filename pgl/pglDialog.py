@@ -4966,6 +4966,14 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPlainTextEdit,
 
 title, avoidScreen = sys.argv[1], sys.argv[2]
 app = QApplication([sys.argv[0]])
+# opened by a desktop app (PGL Launcher, see _pglDesktopApp): no Dock icon of its own on macOS,
+# since keeping that in the Dock would keep Python rather than the app
+if os.environ.get("PGL_DESKTOP_APP") and sys.platform == "darwin":
+    try:
+        from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+        NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+    except ImportError:
+        pass
 
 # one log window at a time: an earlier one (an earlier run, maybe from another kernel)
 # is asked to close, and saves where it was, before this one opens
@@ -5300,7 +5308,11 @@ class pglDialogs:
                 scriptPath = Path(__file__).parent / "pglTraitsDialogStandalone.py"
                 command = [sys.executable, str(scriptPath), str(inFile), str(outFile)]
                 if width is not None: command.append(str(width))
-                if pglRemoteDialog._isRemote():
+                if _pglDesktopApp.dialogsInProcess and QApplication.instance() is not None:
+                    # a desktop app (PGL Launcher) shows its dialogs itself, so they belong to its Dock icon
+                    from .pglTraitsDialogStandalone import runDialog
+                    exitCode = runDialog(inFile, outFile, width)
+                elif pglRemoteDialog._isRemote():
                     errorPath = tmpDir / "stderr.log"
                     with errorPath.open("wb") as stderr:
                         exitCode = pglRemoteDialog._runQtWindow(command, "Settings", stderr=stderr)
@@ -7139,17 +7151,20 @@ class _pglDesktopApp:
     button (Windows) and window list entry (Linux). The images in pgl/icons
     (<iconName>_16.png to _1024.png) are the sizes Qt chooses from, so small
     icons use the simplified artwork drawn for them; <iconName>.icns, .ico and
-    .svg are for the launchers. A background app (PGL Launcher) opens its
-    windows in other processes (pglDialogs.traitsDialog), which take its name
-    and icon from the environment (current()).
+    .svg are for the launchers. PGL Launcher shows its dialogs in its own
+    process (dialogsInProcess), so they belong to its Dock icon; windows it
+    opens in other processes (e.g. the output log of a run) take its name and
+    icon from the environment (current()).
     """
     ICON_DIRECTORY = Path(__file__).resolve().parent / "icons"
     SIZES = (16, 20, 22, 24, 32, 40, 48, 64, 96, 128, 256, 512, 1024)
     ENVIRONMENT_KEY = "PGL_DESKTOP_APP"
+    # set by a desktop app that shows pglDialogs.traitsDialog dialogs in its own process (PGL Launcher)
+    dialogsInProcess = False
 
     # =====================================================================
-    def __init__(self, command, name, iconName, entry, comment, *, background=False):
-        self.command, self.name, self.iconName, self.entry, self.comment, self.background = command, name, iconName, entry, comment, background
+    def __init__(self, command, name, iconName, entry, comment):
+        self.command, self.name, self.iconName, self.entry, self.comment = command, name, iconName, entry, comment
         self.identifier = f"pgl.{command}"
 
     # =====================================================================
@@ -7168,6 +7183,14 @@ class _pglDesktopApp:
     def markEnvironment(self):
         """Name this app in the environment, so the windows it opens in other processes show its name and icon."""
         os.environ[self.ENVIRONMENT_KEY] = self.command
+
+    # =====================================================================
+    def start(self):
+        """The QApplication of the app's own process, with its name and icon (call before any other Qt use)."""
+        self.prepare()
+        app = QApplication.instance() or QApplication(sys.argv)
+        self.apply(app)
+        return app
 
     ################################################################
     # Name and icon
@@ -7202,8 +7225,19 @@ class _pglDesktopApp:
         return icon
 
     # =====================================================================
-    def apply(self, app):
-        """Give the application (and so every window it opens) the app's icon."""
+    def apply(self, app, *, secondary=False):
+        """Give the application (and so every window it opens) the app's icon.
+
+        secondary: a window the app opens in another process. On macOS it gets
+        no Dock icon of its own, since keeping that in the Dock would keep
+        Python rather than the app.
+        """
+        if secondary and sys.platform == "darwin":
+            try:
+                from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+                NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+            except ImportError:
+                pass  # without pyobjc it shows a Dock icon of its own (with the app's icon)
         icon = self.icon()
         if icon.isNull():
             pglMessages.warning(f"The {self.name} icons are missing from {self.ICON_DIRECTORY}, so it shows the default icon. Reinstall pgl to restore them.", level=1)
@@ -7271,8 +7305,6 @@ class _pglDesktopApp:
         info = {"CFBundleName": self.name, "CFBundleDisplayName": self.name, "CFBundleIdentifier": self.identifier,
                 "CFBundleExecutable": self.command, "CFBundleIconFile": icns.name, "CFBundlePackageType": "APPL",
                 "CFBundleShortVersionString": "1.0", "NSHighResolutionCapable": True}
-        # a background app shows no Dock icon of its own: its windows (in other processes) show the icon
-        if self.background: info["LSUIElement"] = True
         with open(contents / "Info.plist", "wb") as handle: plistlib.dump(info, handle)
         program = contents / "MacOS" / self.command
         program.write_text(f'#!/bin/sh\nexec {shlex.join([sys.executable, *self.launchArguments()])} "$@"\n', encoding="utf-8")
@@ -7332,4 +7364,4 @@ class _pglDesktopApp:
 
 
 _pglDesktopApp.DATABASE = _pglDesktopApp("pglDatabase", "PGL Database", "pgl", "pgl.pglDatabaseViewer:main", "Browse PGL databases")
-_pglDesktopApp.LAUNCHER = _pglDesktopApp("pglLauncher", "PGL Launcher", "pgl-display", "pgl.pglSettings:main", "Run PGL experiments and edit their settings", background=True)
+_pglDesktopApp.LAUNCHER = _pglDesktopApp("pglLauncher", "PGL Launcher", "pgl-display", "pgl.pglSettings:main", "Run PGL experiments and edit their settings")

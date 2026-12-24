@@ -155,6 +155,23 @@ def main():
     if requestedWidth is not None and requestedWidth <= 0:
         raise ValueError("Dialog width must be positive.")
 
+    # opened by an app such as PGL Launcher: show its name and icon rather than Python's
+    desktopApp = _pglDesktopApp.current()
+    if desktopApp is not None:
+        desktopApp.prepare()
+        desktopApp.apply(QApplication(sys.argv), secondary=True)
+    return runDialog(inFile, outFile, requestedWidth, toolMode=toolMode)
+
+
+# =====================================================================
+def runDialog(inFile, outFile, requestedWidth=None, *, toolMode=False):
+    """Show the dialog for the settings saved in inFile, saving the edited settings to outFile.
+
+    Returns 0 (OK: outFile written), 1 (Cancel) or 2 (the remote display
+    failed). Runs in this process, creating the QApplication if there is
+    none: main() for pglDialogs.traitsDialog's own process, or a desktop app
+    such as PGL Launcher, which shows its dialogs itself.
+    """
     document = None
 
     if toolMode:
@@ -170,11 +187,7 @@ def main():
         # settings classes can name their dialog window (class attribute dialogTitle)
         title = getattr(settings, "dialogTitle", None) or "Settings"
 
-    # opened by an app such as PGL Launcher: show its name and icon rather than Python's
-    desktopApp = _pglDesktopApp.current()
-    if desktopApp is not None and QApplication.instance() is None: desktopApp.prepare()
     app = QApplication.instance() or QApplication(sys.argv)
-    if desktopApp is not None: desktopApp.apply(app)
     dlg = _pglTraitsDialog(settings, title=title)
 
     if requestedWidth is not None:

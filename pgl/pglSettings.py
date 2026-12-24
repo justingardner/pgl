@@ -3949,8 +3949,9 @@ def main():
     """The pglLauncher command and the PGL Launcher app: open the pgl launcher (pgl.launcher()) until it is closed.
 
     It lists the tasks in pgl (tasks defined in a notebook need pgl.launcher() in
-    that notebook). Its dialogs open in their own processes, which show the
-    PGL Launcher name and icon.
+    that notebook). It shows its dialogs itself, so they belong to its Dock icon
+    (and Keep in Dock keeps PGL Launcher); windows opened in other processes,
+    such as a run's output log, show its name and icon.
     """
     import os
     import sys
@@ -3958,6 +3959,10 @@ def main():
     # Started from a launcher there may be no terminal (on Windows, no stdout or stderr at all)
     for name in ("stdout", "stderr"):
         if getattr(sys, name) is None: setattr(sys, name, open(os.devnull, "w"))
+    app = _pglDesktopApp.LAUNCHER.start()
+    # one dialog closes before the next opens: that must not quit the application
+    app.setQuitOnLastWindowClosed(False)
+    _pglDesktopApp.dialogsInProcess = True
     _pglDesktopApp.LAUNCHER.markEnvironment()
     pglSettingsManager.launcher()
 
