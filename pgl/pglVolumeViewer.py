@@ -722,7 +722,8 @@ class _pgl3DView(QWidget):
         if self.lastPos is None: return
         delta = event.position() - self.lastPos
         self.lastPos = event.position()
-        self.setView(self.azimuth - delta.x() * 0.5, self.elevation + delta.y() * 0.5)
+        # the near side follows the mouse: dragging right turns it right (a larger azimuth), dragging down tips it down
+        self.setView(self.azimuth + delta.x() * 0.5, self.elevation + delta.y() * 0.5)
         self.rotated.emit(self.azimuth, self.elevation)
 
     # =====================================================================
