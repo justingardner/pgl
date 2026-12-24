@@ -406,14 +406,22 @@ class _pglTraitsDialog(QDialog):
     tooltip. While the check runs the button shows "checking...". The method must
     not use Qt. disabledLabel is what a button shows while it is disabled (e.g. by
     contingentOn), to say why, e.g. "Run (subjectID not set)".
+
+    readOnly=True shows the settings for viewing only, as a widget to put in
+    another window (e.g. the database viewer's view of a saved run): every
+    control is disabled (their help still shows on hover), the form is not
+    in its own scroll area, there are no OK/Cancel buttons, and no button
+    checks are run.
     """
     # height of full width controls: action buttons (a run button is double) and fullWidth=True traits
     fullWidthHeight = 40
 
-    def __init__(self, settings, parent=None, title="Settings"):
+    def __init__(self, settings, parent=None, title="Settings", readOnly=False):
         super().__init__(parent)
 
         try:
+            self.readOnly = readOnly
+            if readOnly: self.setWindowFlags(Qt.Widget)
             # Original settings remain untouched until the caller accepts edits.
             self.settings = copy.deepcopy(settings)
             self.settings._dialog = self
@@ -446,7 +454,7 @@ class _pglTraitsDialog(QDialog):
             self._buildUI()
             self._compactTraitRows()
             self._refreshContingencies()
-            self._startButtonChecks()
+            if not readOnly: self._startButtonChecks()
 
             # Scope this change to consolidated checkbox descriptions.
             # Indicator styling continues to come from the dialog stylesheet.
@@ -458,6 +466,11 @@ class _pglTraitsDialog(QDialog):
                             "QCheckBox { color: #000000; }"
                             "QCheckBox:disabled { color: #6b7078; }"
                         )
+
+            if readOnly:
+                # disabling the form disables every control in it, whatever enables them
+                self.formLayout.parentWidget().setEnabled(False)
+                return
 
             # First fit immediately, then repeat once Qt has resolved widget
             # geometry and the standalone launcher has applied any width.
@@ -636,6 +649,11 @@ class _pglTraitsDialog(QDialog):
         mainLayout = QVBoxLayout(self)
         mainLayout.setContentsMargins(0, 0, 0, 0)
         mainLayout.setSpacing(0)
+        if self.readOnly:
+            # for viewing in another window, which scrolls it: no scroll area, buttons, or window placement
+            scroll.takeWidget()
+            mainLayout.addWidget(formWidget)
+            return
         mainLayout.addWidget(scroll)
 
         buttonBar = QWidget()

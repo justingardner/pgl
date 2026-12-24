@@ -1159,7 +1159,7 @@ class pglDatabaseViewer(QDialog):
                      ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
                      ("session.history(showProducts=True)", "historyProducts"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
-    RUN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
+    RUN_VIEWS = (("Summary", "summary"), ("Settings", "settings"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
     SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
@@ -2524,7 +2524,7 @@ class pglDatabaseViewer(QDialog):
         if view is not None:
             self.displayView(key, view)
             return
-        what = "summary" if mode == "summary" else f"{mode}()"
+        what = mode if mode in ("summary", "settings") else f"{mode}()"
         self.showPaneMessage(f"Loading {self.viewKind(runIndex)} {what}…", self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
         settingsName = self.databaseSelector.currentText() or None
@@ -3304,6 +3304,15 @@ class pglDatabaseViewer(QDialog):
             return
         target = session if runIndex is None else session.runs[runIndex]
         name = f"session {sessionID}" if runIndex is None else f"run {runIndex}"
+        if kind == "run" and mode == "settings":
+            # the settings saved with the run, shown in their dialogs (built on the GUI thread, see viewPage)
+            try:
+                sections, problem = self.runSettings(target), ""
+            except Exception as error:
+                sections, problem = [], f"Could not read the settings of run {runIndex}: {pglMessages.formatError(error)}"
+            if not sections and not problem: problem = f"Run {runIndex} has no saved settings."
+            self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "settings": sections})
+            return
         if mode == "print":
             try:
                 with _pglThreadOutput.capture(output):
@@ -3329,6 +3338,40 @@ class pglDatabaseViewer(QDialog):
                 self.runSummarized(generation, sessionID, runIndex, pglDatabase._runSummary(target), postgres)
             except Exception as error:
                 pglMessages.warning(f"Could not summarize run {runIndex} of session {sessionID}: {pglMessages.formatError(error)}", level=1)
+
+    # =====================================================================
+    @staticmethod
+    def runSettings(run):
+        """Worker: the settings saved with a run, as [(heading, settings)] for the Settings view: its experiment's, PGL's, the display it ran on, and each task's settings and parameters.
+
+        Reads them here, off the GUI thread, since the run loads them when first used.
+        A task's parameters keep their values outside their traits, so each is
+        what its print() prints (a str) rather than its settings.
+        """
+        from .pglSettings import pglTraitSettings
+        sections = []
+        def add(heading, settings):
+            if isinstance(settings, pglTraitSettings): sections.append((heading, settings))
+        add("Experiment settings", run.experimentSettings)
+        settings = run.settings
+        if settings is not None:
+            add(f"PGL settings: {settings.name}" if getattr(settings, "name", "") else "PGL settings", settings)
+            # the display it ran on is the first (selected) of its displays
+            displays = getattr(settings, "displays", None) or []
+            if displays: add(f"Display settings: {displays[0].name}", displays[0])
+        for task in run.tasks or []:
+            taskSettings = getattr(task, "settings", None)
+            taskName = getattr(taskSettings, "taskName", "") or "task"
+            add(f"Task settings: {taskName}", taskSettings)
+            for parameter in getattr(task, "parameters", None) or []:
+                output = StringIO()
+                try:
+                    with _pglThreadOutput.capture(output): parameter.print()
+                except Exception as error:
+                    output.write(f"Could not print it: {pglMessages.formatError(error)}")
+                parameterName = getattr(getattr(parameter, "settings", None), "name", "") or type(parameter).__name__
+                sections.append((f"{taskName} parameter: {parameterName}", output.getvalue()))
+        return sections
 
     # =====================================================================
     def drawRun(self, run, runIndex):
@@ -3361,10 +3404,29 @@ class pglDatabaseViewer(QDialog):
     def displayView(self, key, view):
         """Put a session's or run's view (its plots, then what it printed) in the right pane."""
         sessionID, runIndex, _ = key
-        self.runDisplay.setWidget(self.viewPage(view))
+        page = self.viewPage(view)
+        # settings dialogs need their width: the pane widens to fit them (if there is room), else they scroll sideways
+        dialogs = bool(view.get("settings"))
+        self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if dialogs else Qt.ScrollBarAlwaysOff)
+        self.runDisplay.setWidget(page)
         self.runDisplay.verticalScrollBar().setValue(0)
         self.setPaneTitle(self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         self.paneStack.setCurrentWidget(self.runDisplay)
+        if dialogs: self.widenPane(page.minimumSizeHint().width() + self.runDisplay.verticalScrollBar().sizeHint().width() - self.runDisplay.viewport().width())
+
+    # =====================================================================
+    def widenPane(self, extra):
+        """Widen the open right pane by extra pixels, as far as the sessions can give (keeping 160 for them)."""
+        splitter = self.rightSplitter
+        sizes, pane = splitter.sizes(), splitter.paneIndex
+        if extra <= 0 or sizes[pane] == 0: return
+        extra = min(extra, max(sizes[1 - pane] - 160, 0))
+        if extra <= 0: return
+        sizes[pane] += extra
+        sizes[1 - pane] -= extra
+        splitter.setSizes(sizes)
+        splitter.rememberPaneSize()
+        splitter.updateTab()
 
     # =====================================================================
     def viewPage(self, view):
@@ -3383,6 +3445,28 @@ class pglDatabaseViewer(QDialog):
             heading.setWordWrap(True)
             heading.setContentsMargins(8, 6, 8, 0)
             layout.addWidget(heading)
+        for heading, settings in view.get("settings", []):
+            # each in its dialog, as it was set, but read-only
+            title = QLabel(heading)
+            title.setObjectName("cacheHeading")
+            title.setContentsMargins(8, 10, 8, 0)
+            layout.addWidget(title)
+            try:
+                if isinstance(settings, str):
+                    text = QLabel(self.ansiToHtml(self.withoutProgress(settings).strip("\n") or "(nothing printed)"))
+                    text.setObjectName("runPrint")
+                    text.setTextFormat(Qt.RichText)
+                    text.setWordWrap(True)
+                    text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                    text.setContentsMargins(8, 0, 8, 0)
+                    layout.addWidget(text)
+                else:
+                    layout.addWidget(_pglTraitsDialog(settings, parent=details, title=heading, readOnly=True))
+            except Exception as error:
+                note = QLabel(f"Could not show {heading}: {pglMessages.formatError(error)}")
+                note.setObjectName("runProblem")
+                note.setWordWrap(True)
+                layout.addWidget(note)
         for figure, nRows in view["figures"]:
             canvas = _pglScrollingCanvas(figure)
             canvas.setMinimumHeight(int(260 * nRows))
@@ -3396,7 +3480,7 @@ class pglDatabaseViewer(QDialog):
         printed.setObjectName("runPrint")
         printed.setTextFormat(Qt.RichText)
         text = self.withoutProgress(view["printed"]).strip("\n")
-        if text.strip() or not (view["problem"] or view["figures"]): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
+        if text.strip() or not (view["problem"] or view["figures"] or view.get("settings")): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
         printed.setWordWrap(True)
         printed.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         printed.setTextInteractionFlags(Qt.TextSelectableByMouse)
