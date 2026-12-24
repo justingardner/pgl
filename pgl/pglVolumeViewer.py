@@ -35,6 +35,7 @@ from collections import OrderedDict
 from functools import partial
 import math
 from pathlib import Path
+from threading import Thread
 
 import numpy as np
 
@@ -166,6 +167,13 @@ class _pglViewerVolume:
         values = np.asarray(self.data[tuple(index3) + (Ellipsis,)], dtype=np.float32)
         values = values.reshape(values.shape[:2] + (self.nFrames,))
         return np.moveaxis(values, -1, 0)
+
+    # =====================================================================
+    def voxelSeries(self, voxel):
+        """One voxel's value in every frame: an array (frame,) of float64, read without caching whole frames."""
+        index = tuple(int(value) for value in voxel[:3])
+        if not self.frameShape: return np.asarray([self.data[index]], dtype=float)
+        return np.asarray(self.data[index + (Ellipsis,)], dtype=float).reshape(-1)
 
     # =====================================================================
     def autoWindow(self):
@@ -377,14 +385,15 @@ class _pglSliceView(QWidget):
 
     Left click or drag picks a point; hovering reports the voxel under the
     pointer; the scroll wheel steps the slice; right drag changes contrast
-    (horizontal: width, vertical: level); double click asks to show this
-    view alone.
+    (horizontal: width, vertical: level); double click reports the point
+    (column, row; None beside the image), whose voxel's time series the
+    viewer shows.
     """
     picked = Signal(str, float, float)
     hovered = Signal(str, object)
     stepped = Signal(str, int)
     windowDragged = Signal(float, float)
-    activated = Signal(str)
+    doubleClicked = Signal(str, object)
     MARGIN, TITLE = 16, 20
 
     # =====================================================================
@@ -493,7 +502,7 @@ class _pglSliceView(QWidget):
 
     # =====================================================================
     def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.LeftButton: self.activated.emit(self.view)
+        if event.button() == Qt.LeftButton: self.doubleClicked.emit(self.view, self.toPixel(event.position()))
 
     # =====================================================================
     def leaveEvent(self, event):
@@ -764,6 +773,86 @@ class _pglMontageView(QWidget):
 ###########################################################################
 # Controls
 ###########################################################################
+class _pglTimeSeriesPanel(QWidget):
+    """The time series of one voxel: its value in every frame, with its place and statistics in the title above.
+
+    The frame shown in the views is marked (a dashed line); clicking the plot
+    shows that frame (frameChosen). The plot (matplotlib) is made the first
+    time a series is shown.
+    """
+    frameChosen = Signal(int)
+
+    # =====================================================================
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("timeSeriesPanel")
+        self.panelLayout = QVBoxLayout(self)
+        self.panelLayout.setContentsMargins(12, 6, 12, 2)
+        self.panelLayout.setSpacing(2)
+        self.title = QLabel(); self.title.setObjectName("seriesTitle")
+        self.title.setWordWrap(True)
+        self.title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.panelLayout.addWidget(self.title)
+        self.canvas, self.axes, self.frameLine = None, None, None
+        self.step = 1.0
+
+    # =====================================================================
+    def ensureCanvas(self):
+        if self.canvas is not None: return
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        figure = Figure(facecolor="#1e1f22", layout="constrained")
+        self.canvas = FigureCanvasQTAgg(figure)
+        self.canvas.setMinimumHeight(100)
+        self.axes = figure.add_subplot(111)
+        self.canvas.mpl_connect("button_press_event", self.plotClicked)
+        self.panelLayout.addWidget(self.canvas, stretch=1)
+
+    # =====================================================================
+    def showSeries(self, values, *, trSeconds, title, frame):
+        """Plot values (one per frame) against time (trSeconds known) or frame number, marking frame."""
+        self.ensureCanvas()
+        self.title.setText(title)
+        axes = self.axes
+        axes.clear()
+        axes.set_axis_on()
+        self.step = trSeconds or 1.0
+        times = np.arange(len(values)) * self.step
+        axes.set_facecolor("#111214")
+        axes.plot(times, values, color="#4a8cff", linewidth=1.2, marker="o" if len(values) <= 40 else None, markersize=3)
+        self.frameLine = axes.axvline(frame * self.step, color="#f0c674", linewidth=1, linestyle="--")
+        axes.set_xlim(times[0], times[-1] if len(times) > 1 else self.step)
+        axes.set_xlabel("Time (s)" if trSeconds else "Frame (number)", color="#eaecef", fontsize=10)
+        axes.set_ylabel("Image intensity", color="#eaecef", fontsize=10)
+        axes.tick_params(colors="#9aa0a6", labelsize=9)
+        for spine in axes.spines.values(): spine.set_color("#6b7078")
+        axes.grid(True, color="#3a3d42", linewidth=0.6)
+        self.canvas.draw_idle()
+
+    # =====================================================================
+    def showMessage(self, text):
+        """Text in place of a time series (e.g. a scan of one frame)."""
+        self.title.setText(text)
+        self.frameLine = None
+        if self.axes is not None:
+            self.axes.clear()
+            self.axes.set_axis_off()
+            self.canvas.draw_idle()
+
+    # =====================================================================
+    def setFrame(self, frame):
+        """Move the mark to the frame shown in the views."""
+        if self.frameLine is None: return
+        self.frameLine.set_xdata([frame * self.step] * 2)
+        self.canvas.draw_idle()
+
+    # =====================================================================
+    def plotClicked(self, event):
+        if event.inaxes is self.axes and event.xdata is not None and event.button == 1 and self.frameLine is not None:
+            self.frameChosen.emit(int(round(event.xdata / self.step)))
+
+
+###########################################################################
 class _pglSliderRow(QWidget):
     """A labeled slider with a spin box beside it, kept in step: a position, frame or scan.
 
@@ -886,7 +975,13 @@ class pglVolumeViewer(QDialog):
         Header: the scan's size, voxel size, orientation, qform and sform
             (editable), adjustments to them, and another scan overlaid to
             check alignment. Changes stay in this viewer.
+        Time series: double click a point to show its voxel's value in every
+            frame, in a panel that drops down from the top (the arrow on its
+            divider closes and reopens it). While it is open it follows the
+            cursor; click the plot to show that frame. Double clicking a
+            scan of one frame (or beside the image) shows that view alone.
     """
+    seriesRead = Signal(object, object, object)
     VIEW_MODES = (("Three views", "three"), ("Three views + 3D", "multi"), ("3D", "3d"), ("Sagittal", "sagittal"), ("Coronal", "coronal"),
                   ("Axial", "axial"), ("All slices", "slices"), ("All frames", "frames"), ("All scans", "scans"))
     SINGLE_VIEWS = ("sagittal", "coronal", "axial")
@@ -921,6 +1016,8 @@ class pglVolumeViewer(QDialog):
         self.overlayIndex, self.overlayAlpha = None, 0.5
         self.message = ""
         self._frameSeries = {}
+        # the time series panel: the (scan, voxel) shown, the one wanted, and whether a read is in progress (one at a time)
+        self.seriesShown, self.seriesWanted, self.seriesReading = None, None, False
 
         self.buildInterface()
         # Enter in a field must not press a button
@@ -1034,7 +1131,8 @@ class pglVolumeViewer(QDialog):
             QSlider::handle:horizontal { background: #eaecef; width: 14px; margin: -6px 0; border-radius: 7px; }
             QTableWidget { background-color: #2b2d31; color: #eaecef; gridline-color: #3a3d42; font-family: Menlo, Monaco, monospace; font-size: 12px; }
             QHeaderView::section { background-color: #26282c; color: #9aa0a6; border: none; }
-            QScrollArea#headerPanel, QWidget#headerContents { background-color: #1e1f22; }
+            QScrollArea#headerPanel, QWidget#headerContents, QWidget#timeSeriesPanel { background-color: #1e1f22; }
+            QLabel#seriesTitle { color: #eaecef; font-size: 12px; }
             QSplitter::handle { background-color: #3a3d42; }
             QSplitter::handle:hover { background-color: #4a4d53; }
             QToolButton#paneTab { padding: 0; }
@@ -1110,7 +1208,12 @@ class pglVolumeViewer(QDialog):
         self.splitter = _pglPaneSplitter(Qt.Horizontal, self.headerPanel, self.viewArea, 440, paneName="header", workspaceName="the views", workspaceCollapsible=False)
         self.splitter.setSizes([1440, 0])
         self.splitter.updateTab()
-        root.addWidget(self.splitter, stretch=1)
+        # a voxel's time series (double click a point) drops down from the top, full width; the arrow on its divider closes and reopens it
+        self.timeSeries = _pglTimeSeriesPanel()
+        self.seriesSplitter = _pglPaneSplitter(Qt.Vertical, self.timeSeries, self.splitter, 240, paneName="time series", workspaceName="the views", workspaceCollapsible=False)
+        self.seriesSplitter.setSizes([0, 1000])
+        self.seriesSplitter.updateTab()
+        root.addWidget(self.seriesSplitter, stretch=1)
 
         # position, world coordinates, frames, scans, 3D view and montage controls
         controls = QWidget(); controls.setObjectName("controls")
@@ -1225,7 +1328,11 @@ class pglVolumeViewer(QDialog):
             view.hovered.connect(self.hovered)
             view.stepped.connect(self.stepped)
             view.windowDragged.connect(self.windowDragged)
-            view.activated.connect(self.viewActivated)
+            view.doubleClicked.connect(self.viewDoubleClicked)
+        self.timeSeries.frameChosen.connect(self.setFrame)
+        self.seriesSplitter.tab.clicked.connect(self.updateTimeSeries)
+        self.seriesSplitter.splitterMoved.connect(self.updateTimeSeries)
+        self.seriesRead.connect(self.receiveSeries, Qt.QueuedConnection)
         self.view3D.rotated.connect(self.view3DRotated)
         self.montage.tileClicked.connect(self.tileClicked)
         self.montage.tileActivated.connect(self.tileActivated)
@@ -1266,6 +1373,9 @@ class pglVolumeViewer(QDialog):
         with QSignalBlocker(self.orientationSelector): self.orientationSelector.setCurrentIndex(self.orientationSelector.findData(self.montageOrientation))
         self.splitter.restorePane(self.preferences)
         self.syncHeaderButton()
+        # the time series panel keeps its height, but opens only when a point is double clicked (or by its arrow)
+        self.seriesSplitter.restorePane(self.preferences)
+        if self.seriesOpen(): self.seriesSplitter.togglePane()
 
     # =====================================================================
     def savePreferences(self, *args):
@@ -1275,6 +1385,7 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("montageOrientation", self.montageOrientation)
         self.preferences.setValue("crosshair", self.crosshair)
         self.splitter.savePane(self.preferences)
+        self.seriesSplitter.savePane(self.preferences)
 
     # =====================================================================
     def closeEvent(self, event):
@@ -1348,12 +1459,14 @@ class pglVolumeViewer(QDialog):
         self.message = ""
         self.updateControls()
         self.render()
+        self.updateTimeSeries()
 
     # =====================================================================
     def setFrame(self, frame):
         self.frame = int(min(max(frame, 0), max(self.vol.nFrames - 1, 0)))
         self.updateControls()
         self.render()
+        self.updateTimeSeries()
 
     # =====================================================================
     def setScan(self, index):
@@ -1368,6 +1481,7 @@ class pglVolumeViewer(QDialog):
         with QSignalBlocker(self.scanSelector): self.scanSelector.setCurrentIndex(self.scanIndex)
         self.updateControls()
         self.render()
+        self.updateTimeSeries()
 
     # =====================================================================
     def positionChanged(self, worldAxis, value):
@@ -1504,8 +1618,87 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def viewActivated(self, view):
-        """Double click a view: show it alone, or go back to the views shown before."""
+        """Show a view alone, or go back to the views shown before."""
         self.setMode(self.previousMultiMode if self.mode == view else view)
+
+    # ++++++++++++++++++++++++++++ time series ++++++++++++++++++++++++++++++
+    # =====================================================================
+    def viewDoubleClicked(self, view, pixel):
+        """Double click a point: show its voxel's time series in the panel at the top. A scan of one frame, or a double click beside the image, shows the view alone (or goes back)."""
+        if pixel is None or self.vol.nFrames <= 1:
+            self.viewActivated(view)
+            return
+        self.picked(view, *pixel)
+        self.seriesSplitter.showPane(minimumSize=180)
+        self.updateTimeSeries()
+
+    # =====================================================================
+    def seriesOpen(self):
+        return self.seriesSplitter.sizes()[self.seriesSplitter.paneIndex] > 0
+
+    # =====================================================================
+    def updateTimeSeries(self, *args):
+        """With the panel open, show the cursor voxel's time series, marking the frame shown.
+
+        The series is read on a thread (a compressed file is read from its
+        start), one read at a time: a read finishing after the cursor moved on
+        is followed by a read where it is now.
+        """
+        if not self.seriesOpen(): return
+        vol = self.vol
+        key = (self.scanIndex, tuple(self.cursor))
+        if key == self.seriesShown:
+            self.timeSeries.setFrame(self.frameIndex())
+            return
+        self.seriesShown = self.seriesWanted = key
+        if vol.nFrames <= 1:
+            self.timeSeries.showMessage(f"{vol.name} has one frame, so its voxels have no time series.")
+            return
+        if not self.seriesReading: self.startSeriesRead(key)
+
+    # =====================================================================
+    def startSeriesRead(self, key):
+        self.seriesReading = True
+        Thread(target=self.readSeriesJob, args=(key, self.volumes[key[0]]), name="pglVoxelSeries", daemon=True).start()
+        # a slow read (e.g. a compressed file) says so after a moment
+        QTimer.singleShot(400, lambda: self.seriesReading and self.seriesWanted == key and self.timeSeries.title.setText(f"Reading the time series of voxel [{', '.join(str(value) for value in key[1])}]…"))
+
+    # =====================================================================
+    def readSeriesJob(self, key, volume):
+        """Thread: the voxel's value in every frame."""
+        try:
+            values, problem = volume.voxelSeries(key[1]), None
+        except Exception as error:
+            values, problem = None, pglMessages.formatError(error)
+        try:
+            self.seriesRead.emit(key, values, problem)
+        except RuntimeError:
+            pass  # The viewer closed while the series was being read.
+
+    # =====================================================================
+    def receiveSeries(self, key, values, problem):
+        """A series read by readSeriesJob: show it, or read the one wanted now if the cursor moved on."""
+        self.seriesReading = False
+        if key != self.seriesWanted:
+            if self.seriesWanted is not None and self.seriesOpen() and self.volumes[self.seriesWanted[0]].nFrames > 1: self.startSeriesRead(self.seriesWanted)
+            return
+        voxelText = ", ".join(str(value) for value in key[1])
+        if problem is not None:
+            self.timeSeries.showMessage(f"Could not read the time series of voxel [{voxelText}]: {problem}")
+            return
+        volume = self.volumes[key[0]]
+        self.timeSeries.showSeries(values, trSeconds=volume.trSeconds, title=self.seriesTitle(volume, key[1], values), frame=self.frameIndex(volume))
+
+    # =====================================================================
+    def seriesTitle(self, volume, voxel, values):
+        """The panel's title: the scan, the voxel and its magnet coordinates, the frames, and the series' mean, sd and tSNR."""
+        magnet = volume.voxelToWorld(voxel)
+        mean, sd = float(np.nanmean(values)), float(np.nanstd(values))
+        frames = f"{len(values)} frames" + (f", TR {volume.trSeconds:g} s" if volume.trSeconds else "")
+        statistics = f"mean {mean:.5g}, sd {sd:.4g}" + (f", tSNR {mean / sd:.1f}" if sd > 0 else "")
+        parts = (volume.name, f"voxel [{', '.join(str(value) for value in voxel)}]",
+                 "magnet (" + ", ".join(f"{coordinate:.1f}" for coordinate in magnet) + ") mm", frames, statistics)
+        return "   ·   ".join(parts)
 
     # =====================================================================
     def tileClicked(self, index, col, row):
