@@ -811,6 +811,179 @@ class _pglSessionGraph(QGraphicsView):
 
 
 ###########################################################################
+# History graph: a box per action, in the order run, with its products beside it
+###########################################################################
+class _pglActionBox(_pglBox):
+    """One action of a session's history (blue; red if it did not succeed).
+
+    record is one entry of pglDatabaseViewer.historyEntries (index, name,
+    succeeded, status, runAt, duration, tooltip, products, logs).
+    """
+    WIDTH = 280
+    COLORS = ("#27354a", "#4a6fa5")
+    FAILEDCOLORS = ("#3d2626", "#b5534f")
+
+    # =====================================================================
+    def __init__(self, record):
+        self.record = record
+        self.actionIndex = record["index"]
+        if not record["succeeded"]: self.COLORS = self.FAILEDCOLORS
+        parts = [self.formatTime(record["runAt"]), self.shortDuration(record["duration"])]
+        if not record["succeeded"]: parts.insert(0, record["status"])
+        super().__init__(("action", self.actionIndex), record["name"], " · ".join(part for part in parts if part), f"#{self.actionIndex}", record["tooltip"])
+
+    # =====================================================================
+    @staticmethod
+    def shortDuration(seconds):
+        """e.g. "275 ms", "12.3 s", "41 min 37 s", "2 h 55 min" (None: "")."""
+        if seconds is None: return ""
+        if seconds < 1: return f"{seconds * 1000:.0f} ms"
+        if seconds < 60: return f"{seconds:.1f} s"
+        minutes, secs = divmod(round(seconds), 60)
+        if minutes < 60: return f"{minutes} min {secs} s"
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours} h {minutes} min"
+
+
+class _pglProductBox(_pglBox):
+    """A product an action made (purple; dotted if it was not committed).
+
+    record is one of its action's products in pglDatabaseViewer.historyEntries
+    (productID, name, kind, committed, notebook, detail, tooltip).
+    """
+    WIDTH = 250
+    COLORS = ("#332b45", "#7a64a8")
+
+    # =====================================================================
+    def __init__(self, record, actionIndex):
+        self.record, self.actionIndex = record, actionIndex
+        self.faded = not record["committed"]
+        super().__init__(("product", actionIndex, record["productID"]), record["name"], record["detail"], "", record["tooltip"])
+
+
+class _pglLogsBox(_pglBox):
+    """The logs an action saved: its output and that of the commands it ran (gray)."""
+    WIDTH = 250
+    COLORS = ("#2b2d31", "#5a5f67")
+
+    # =====================================================================
+    def __init__(self, count, actionIndex):
+        self.actionIndex = actionIndex
+        super().__init__(("logs", actionIndex), "Logs", f"{count} saved log{'s' if count != 1 else ''} (stdout, stderr)", "",
+                         f"The output #{actionIndex} saved (its own, and that of any commands it ran)\nClick for its action's details; double-click to show the logs")
+
+
+class _pglHistoryGraph(QGraphicsView):
+    """A session's history: its actions top to bottom in the order they ran,
+    with arrows down from each to the next, and the products each made (and
+    its command logs) in boxes to its right.
+
+    Double-clicking an action sends actionActivated with its history index,
+    a product productActivated with (index, productID), and the logs
+    logsActivated with the index. Hovering a box shows its details, and
+    clicking it sends boxClicked with its key (("action", index), ("product",
+    index, productID) or ("logs", index)).
+    """
+    boxClicked = Signal(object)
+    actionActivated = Signal(int)
+    productActivated = Signal(int, str)
+    logsActivated = Signal(int)
+    HGAP, VGAP, STEP, MARGIN = 40, 8, 26, 18
+
+    # =====================================================================
+    def __init__(self):
+        super().__init__()
+        self.setScene(QGraphicsScene(self))
+        self.setRenderHint(QPainter.Antialiasing)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.setFrameShape(QGraphicsView.NoFrame)
+        self.setBackgroundBrush(QColor("#1e1f22"))
+
+    # =====================================================================
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        box = self.itemAt(event.position().toPoint())
+        if event.button() == Qt.LeftButton and isinstance(box, (_pglActionBox, _pglProductBox, _pglLogsBox)): self.boxClicked.emit(box.key)
+
+    # =====================================================================
+    def mouseDoubleClickEvent(self, event):
+        box = self.itemAt(event.position().toPoint())
+        if event.button() != Qt.LeftButton or not isinstance(box, _pglBox):
+            super().mouseDoubleClickEvent(event)
+            return
+        if isinstance(box, _pglActionBox): self.actionActivated.emit(box.actionIndex)
+        elif isinstance(box, _pglProductBox): self.productActivated.emit(box.actionIndex, box.record["productID"])
+        elif isinstance(box, _pglLogsBox): self.logsActivated.emit(box.actionIndex)
+
+    # =====================================================================
+    def showMessage(self, text):
+        """Clear the boxes and show text instead (e.g. "Loading the history…")."""
+        self.scene().clear()
+        if text:
+            item = QGraphicsSimpleTextItem(text)
+            item.setBrush(QColor("#9aa0a6"))
+            item.setPos(self.MARGIN, self.MARGIN)
+            self.scene().addItem(item)
+        self.fitScene()
+
+    # =====================================================================
+    def fitScene(self):
+        """Scroll over the drawing plus a margin, keeping the origin at the top left."""
+        bounds = self.scene().itemsBoundingRect()
+        self.scene().setSceneRect(QRectF(0, 0, bounds.right() + self.MARGIN, bounds.bottom() + self.MARGIN))
+
+    # =====================================================================
+    def addArrow(self, points, color, width=1.4):
+        """A line through points (behind the boxes) with an arrowhead at the last, pointing along the last segment."""
+        path = QPainterPath(points[0])
+        for point in points[1:-1]: path.lineTo(point)
+        tip, before = points[-1], points[-2]
+        # stop the line short of the tip, so the arrowhead ends it
+        dx, dy = tip.x() - before.x(), tip.y() - before.y()
+        length = max((dx * dx + dy * dy) ** 0.5, 1e-6)
+        ux, uy = dx / length, dy / length
+        path.lineTo(tip.x() - 6 * ux, tip.y() - 6 * uy)
+        line = QGraphicsPathItem(path)
+        line.setPen(QPen(color, width)); line.setZValue(-1)
+        self.scene().addItem(line)
+        back = QPointF(tip.x() - 7 * ux, tip.y() - 7 * uy)
+        head = QGraphicsPolygonItem(QPolygonF([tip, QPointF(back.x() - 4 * uy, back.y() + 4 * ux), QPointF(back.x() + 4 * uy, back.y() - 4 * ux)]))
+        head.setPen(QPen(Qt.NoPen)); head.setBrush(color); head.setZValue(-1)
+        self.scene().addItem(head)
+
+    # =====================================================================
+    def setHistory(self, entries):
+        """Draw entries (pglDatabaseViewer.historyEntries)."""
+        self.showMessage("" if entries else "This session has no history.")
+        if not entries: return
+        height = _pglBox.HEIGHT
+        left, right = self.MARGIN, self.MARGIN + _pglActionBox.WIDTH + self.HGAP
+        y, previous = self.MARGIN, None
+        for entry in entries:
+            action = _pglActionBox(entry)
+            action.setPos(left, y)
+            self.scene().addItem(action)
+            # down from the action before (time runs downward)
+            if previous is not None:
+                x = left + _pglActionBox.WIDTH / 2
+                self.addArrow([QPointF(x, previous.y() + height), QPointF(x, y - 1)], QColor("#8b9099"))
+            boxes = [_pglProductBox(product, entry["index"]) for product in entry["products"]]
+            if entry["logs"]: boxes.append(_pglLogsBox(entry["logs"], entry["index"]))
+            # its products to the right, one below the other, each joined to it
+            start = QPointF(left + _pglActionBox.WIDTH, y + height / 2)
+            for row, box in enumerate(boxes):
+                box.setPos(right, y + row * (height + self.VGAP))
+                self.scene().addItem(box)
+                end = QPointF(right - 1, box.y() + height / 2)
+                middle = start.x() + self.HGAP / 2
+                points = [start, end] if row == 0 else [start, QPointF(middle, start.y()), QPointF(middle, end.y()), end]
+                self.addArrow(points, QColor("#6f6590"), 1.2)
+            previous = action
+            y += max(1, len(boxes)) * (height + self.VGAP) - self.VGAP + self.STEP
+        self.fitScene()
+
+
+###########################################################################
 # Database viewer
 ###########################################################################
 class _pglCacheLimitsDialog(QDialog):
@@ -964,6 +1137,10 @@ class pglDatabaseViewer(QDialog):
     runsReady = Signal(int, object, object, str)
     runUpdated = Signal(int, object, object)
     runShown = Signal(int, object, object)
+    # a session's history read for the History view: (generation, sessionID, (historyEntries or None, problem))
+    historyRead = Signal(int, object, object)
+    # something double-clicked in the History view, ready to show: (generation, (sessionID, target), view)
+    historyOutputReady = Signal(int, object, object)
     scansReady = Signal(int, object, object)
     scanMatchesKnown = Signal(int, object, object)
     volumesFetched = Signal(int, object, object)
@@ -977,11 +1154,13 @@ class pglDatabaseViewer(QDialog):
     # Storage what the database stores for them, with buttons to delete those sessions
     # the Cache view's groups of sessions: the session, those downstream of it, and every session from its raw session
     CACHE_GROUPS = ("session", "downstream", "lineage")
-    SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
+    # each dropdown: the viewer's own views (read from the database and cache), then, after a separator (None), what PGL functions print or display
+    SESSION_VIEWS = (("Summary", "summary"), ("History", "historyGraph"), ("Cache", "cache"), ("Storage", "storage"), None,
+                     ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
                      ("session.history(showProducts=True)", "historyProducts"),
-                     ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"), ("Cache", "cache"), ("Storage", "storage"))
-    RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"), ("Cache", "cache"), ("Storage", "storage"))
-    SCAN_VIEWS = (("Summary", "summary"), ("mri.print()", "print"), ("mri.printDicom()", "dicom"), ("Cache", "cache"), ("Storage", "storage"))
+                     ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
+    RUN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
+    SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
     # how often the network activity at the right of the info bar updates
@@ -1153,7 +1332,9 @@ class pglDatabaseViewer(QDialog):
             selector.displayFormat = "{}  ▾"
             selector.setSizeAdjustPolicy(QComboBox.AdjustToContents)
             selector.setToolTip("Summary reads only the database, so it shows at once; print() and display() load the session")
-            for label, mode in views: selector.addItem(label, mode)
+            for view in views:
+                if view is None: selector.insertSeparator(selector.count())
+                else: selector.addItem(*view)
             titleRow.addWidget(selector)
             selector.hide()
             setattr(self, attribute, selector)
@@ -1185,7 +1366,22 @@ class pglDatabaseViewer(QDialog):
         self.storageShown, self.storagePlan = None, None
         # the session the Cache view shows, and the cache areas of each of its groups (to clear)
         self.cacheShown, self.cacheGroupAreas = None, {}
-        for widget in (self.paneMessage, self.runDisplay, self.cachePage, self.storagePage): self.paneStack.addWidget(widget)
+        # the History view: the session's actions and their products, with what a double-click shows below
+        self.historyGraph = _pglHistoryGraph()
+        self.historyGraph.boxClicked.connect(self.showHistoryDetails)
+        self.historyGraph.actionActivated.connect(lambda index: self.showHistoryOutput(("action", index)))
+        self.historyGraph.productActivated.connect(lambda index, productID: self.showHistoryOutput(("product", index, productID)))
+        self.historyGraph.logsActivated.connect(lambda index: self.showHistoryOutput(("logs", index)))
+        self.historyOutput = QScrollArea()
+        self.historyOutput.setObjectName("runDisplay")
+        self.historyOutput.setWidgetResizable(True)
+        self.historyOutput.setFrameShape(QFrame.NoFrame)
+        # the details below the history, with an arrow to close and reopen them, or drag them up over the whole history
+        self.historyPage = _pglPaneSplitter(Qt.Vertical, self.historyOutput, self.historyGraph, 300, bottom=True, paneName="details", workspaceName="the history")
+        self.historyPage.setObjectName("historySplitter")
+        # the session the History view shows, and what was double-clicked in it (see showHistoryOutput)
+        self.historyShown, self.historyTarget = None, None
+        for widget in (self.paneMessage, self.runDisplay, self.cachePage, self.storagePage, self.historyPage): self.paneStack.addWidget(widget)
         paneLayout.addLayout(titleRow)
         paneLayout.addWidget(self.paneStack, stretch=1)
         self.showPaneMessage("")
@@ -1250,6 +1446,8 @@ class pglDatabaseViewer(QDialog):
         self.runsReady.connect(self.receiveRuns, Qt.QueuedConnection)
         self.runUpdated.connect(self.receiveRunUpdate, Qt.QueuedConnection)
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
+        self.historyRead.connect(self.receiveHistory, Qt.QueuedConnection)
+        self.historyOutputReady.connect(self.receiveHistoryOutput, Qt.QueuedConnection)
         self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
         self.volumesFetched.connect(self.showVolumes, Qt.QueuedConnection)
         self.volumeScanStarted.connect(self.showVolumeScan, Qt.QueuedConnection)
@@ -1512,6 +1710,7 @@ class pglDatabaseViewer(QDialog):
         self.scanMatchState = {}
         self.readingScanMatches = set()
         self.runViews = {}
+        self.historyData, self.historyOutputs = {}, {}
         self.shownRun = None
         self.sessionGeneration += 1
         self.showPaneMessage("")
@@ -2308,6 +2507,9 @@ class pglDatabaseViewer(QDialog):
         if mode == "storage":
             self.showStorage(sessionID, runIndex)
             return
+        if mode == "historyGraph":
+            self.showHistory(sessionID)
+            return
         if runIndex is None:
             self.updateSessionViews(sessionID)
             problem = self.sessionViewProblem(sessionID, mode)
@@ -2337,6 +2539,226 @@ class pglDatabaseViewer(QDialog):
             QTimer.singleShot(self.PRELOAD_DELAY_MS, partial(self.preloadIfShown, self.sessionGeneration, sessionID, settingsName))
         else:
             self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeViewJob, self.sessionGeneration, key, settingsName, self.connectedPostgres))
+
+    # =====================================================================
+    def showHistory(self, sessionID):
+        """The History view: the session's actions in the order they ran, with the products each made (reading its history the first time)."""
+        self.setPaneTitle(self.viewTitle(sessionID, None), selector=self.sessionViewSelector)
+        self.paneStack.setCurrentWidget(self.historyPage)
+        if self.historyShown != sessionID:
+            self.historyShown, self.historyTarget = sessionID, None
+            self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": "Double-click an action to show its details and the products it made here, or a product to show just it. Notebooks open in your browser."}))
+            # half for the history, half for what is clicked
+            total = sum(self.historyPage.sizes()) or 600
+            self.historyPage.setSizes([total // 2, total - total // 2])
+            self.historyPage.rememberPaneSize(); self.historyPage.updateTab()
+        entries = self.historyData.get(sessionID)
+        if entries is not None:
+            self.historyGraph.setHistory(entries)
+            return
+        self.historyGraph.showMessage("Loading the history…")
+        settingsName = self.databaseSelector.currentText() or None
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeHistoryJob, self.sessionGeneration, sessionID, settingsName))
+
+    # =====================================================================
+    def makeHistoryJob(self, generation, sessionID, settingsName):
+        """Worker: the session's history for the History view (loading the session if needed)."""
+        if generation != self.sessionGeneration or self.shownRun != (sessionID, None, "historyGraph"): return
+        try:
+            session = self.workerSession(generation, sessionID, settingsName)
+            result = (self.historyEntries(session), "")
+        except _pglSessionLoadFailed as failure:
+            result = (None, str(failure))
+        except Exception as error:
+            result = (None, f"Could not read the history of session {sessionID}: {pglMessages.formatError(error)}")
+        try:
+            self.historyRead.emit(generation, sessionID, result)
+        except RuntimeError:
+            pass  # The viewer closed meanwhile.
+
+    # =====================================================================
+    @classmethod
+    def historyEntries(cls, session):
+        """Worker: what the History view draws for each action of session.actionHistory, from its recorded metadata (no payloads).
+
+        Returns a list of dict: index, name, succeeded, status, runAt
+        (datetime or None), duration (seconds or None), printout (what
+        session.history(index) prints), tooltip (the start of it), logs
+        (number of saved logs) and products (for each: productID, name, kind,
+        committed, notebook, detail (the line its box shows), printout (what
+        its product.print() prints) and tooltip).
+        """
+        from datetime import datetime
+
+        def printed(call):
+            """What call() prints."""
+            output = StringIO()
+            try:
+                with _pglThreadOutput.capture(output): call()
+            except Exception as error:
+                output.write(f"\n{pglMessages.formatError(error)}")
+            return output.getvalue()
+
+        def tooltip(printout):
+            """A printout, without colors or header lines, as a tooltip (at most 45 lines)."""
+            lines = [line for line in re.sub(r"\x1b\[[0-9;]*m", "", printout).strip("\n").splitlines() if not line.startswith("====")]
+            if len(lines) > 45: lines = lines[:45] + ["…"]
+            return "<pre style='font-size: 11px;'>" + escape("\n".join(lines)) + "</pre>"
+
+        entries = []
+        for index, entry in enumerate(session.actionHistory):
+            try: runAt = datetime.fromisoformat(entry.runDateTime) if entry.runDateTime else None
+            except ValueError: runAt = None
+            status = getattr(entry.actionStatus, "name", str(entry.actionStatus))
+            logs = sum(1 for streams in (entry.actionLogs or {}).values() if isinstance(streams, dict) for stream in ("stdout", "stderr") if isinstance(streams.get(stream), dict))
+            products = []
+            for record in entry.actionProducts:
+                committed = record.get("recordStatus") == "committed"
+                name, kind = record.get("name") or "(unnamed)", record.get("kind") or "unspecified"
+                product = None
+                if committed:
+                    with _pglThreadOutput.capture(StringIO()): product = session.getProduct(productID=record["productID"])
+                # the box's line: its kind, then what it holds
+                parts = [kind]
+                scans = (record.get("metadata") or {}).get("scans")
+                if isinstance(scans, list) and scans: parts.append(f"{len(scans)} scan{'s' if len(scans) != 1 else ''}")
+                if product is not None:
+                    files, matrices = len(product.listArtifacts()), len(product.listMatrices())
+                    if files: parts.append(f"{files} file{'s' if files != 1 else ''}")
+                    if matrices: parts.append(f"{matrices} matri{'ces' if matrices != 1 else 'x'}")
+                if not committed: parts.append(record.get("recordStatus") or "not committed")
+                notebook = kind == "notebook"
+                printout = printed(product.print) if product is not None else f"{name} ({kind}): {record.get('recordStatus') or 'not committed'}, so it cannot be shown."
+                tip = tooltip(printout) + ("Click for these details; double-click to open it in your browser" if notebook else "Click for these details; double-click to show it" if product is not None else "")
+                products.append({"productID": record.get("productID") or "", "name": name, "kind": kind, "committed": product is not None, "notebook": notebook,
+                                 "detail": " · ".join(parts), "printout": printout, "tooltip": tip})
+            printout = printed(lambda: session.history(index))
+            entries.append({"index": index, "name": entry.actionName or "(unnamed action)", "succeeded": status == "SUCCESS", "status": status,
+                            "runAt": runAt, "duration": entry.runDuration if status == "SUCCESS" or entry.runDuration else None,
+                            "printout": printout, "tooltip": tooltip(printout) + "Click for these details; double-click to show them with its products",
+                            "logs": logs, "products": products})
+        return entries
+
+    # =====================================================================
+    @Slot(int, object, object)
+    def receiveHistory(self, generation, sessionID, result):
+        """A session's history is read: draw it if the History view still shows that session."""
+        if generation != self.sessionGeneration: return
+        entries, problem = result
+        if entries is not None: self.historyData[sessionID] = entries
+        if self.shownRun != (sessionID, None, "historyGraph"): return
+        if entries is None: self.historyGraph.showMessage(problem)
+        else: self.historyGraph.setHistory(entries)
+
+    # =====================================================================
+    def showHistoryDetails(self, key):
+        """Show below the history the details of a clicked action (or of the action whose logs were clicked) or product: what hovering it shows, in full."""
+        entries = self.historyData.get(self.historyShown) or []
+        entry = next((entry for entry in entries if entry["index"] == key[1]), None)
+        if entry is None: return
+        # a display still on its way (a double-click) then no longer replaces these details
+        self.historyTarget = ("details", key)
+        self.historyPage.showPane(minimumSize=160)
+        if key[0] == "product":
+            product = next((product for product in entry["products"] if product["productID"] == key[2]), None)
+            if product is None: return
+            heading, printout = f"{product['name']} ({product['kind']}), made by #{entry['index']} {entry['name']}", product["printout"]
+        else:
+            heading, printout = f"#{entry['index']} {entry['name']}", entry["printout"]
+        self.historyOutput.setWidget(self.viewPage({"heading": heading, "figures": [], "problem": "", "printed": printout}))
+
+    # =====================================================================
+    def showHistoryOutput(self, target):
+        """Show below the history what was double-clicked: an action (("action", index)): its details and its products'
+        displays; a product (("product", index, productID)): its display (a notebook opens in the browser); or the logs (("logs", index))."""
+        sessionID = self.historyShown
+        if sessionID is None: return
+        self.historyTarget = target
+        self.historyPage.showPane(minimumSize=160)
+        view = self.historyOutputs.get((sessionID, target))
+        if view is not None:
+            self.historyOutput.setWidget(self.viewPage(view))
+            return
+        what = {"action": "action", "product": "product", "logs": "logs"}[target[0]]
+        self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": f"Loading the {what}…"}))
+        settingsName = self.databaseSelector.currentText() or None
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeHistoryOutputJob, self.sessionGeneration, sessionID, target, settingsName))
+
+    # =====================================================================
+    def makeHistoryOutputJob(self, generation, sessionID, target, settingsName):
+        """Worker: what showHistoryOutput shows for target, as a view (heading, figures, problem, printed; notebook: whether it opened one)."""
+        import warnings
+        import matplotlib
+        import matplotlib.pyplot as plt
+        from matplotlib.figure import Figure
+
+        if generation != self.sessionGeneration or (self.historyShown, self.historyTarget) != (sessionID, target): return
+        output, figures, problems, notebook = StringIO(), [], [], False
+
+        def collect(result):
+            """The matplotlib figures in what a display returned (a figure, a list of them, or something else)."""
+            if isinstance(result, Figure): return [result]
+            if isinstance(result, (list, tuple)): return [figure for item in result for figure in collect(item)]
+            return []
+
+        def display(product):
+            """Draw a product's display into figures for the pane (pyplot here draws without windows: see main)."""
+            # without "FigureCanvasAgg is non-interactive, and thus cannot be shown", or "More than 20 figures have been opened" (the pane keeps them, not pyplot)
+            with self.displayLock, warnings.catch_warnings(), matplotlib.rc_context({"figure.max_open_warning": 0}):
+                warnings.simplefilter("ignore", UserWarning)
+                drawn = collect(product.display())
+                for figure in drawn: plt.close(figure)  # the pane keeps the figure; pyplot need not
+            # the pane's width, and a height to keep each figure's shape
+            figures.extend((figure, max(0.8, 2.3 * figure.get_figheight() / figure.get_figwidth())) for figure in drawn)
+
+        try:
+            session = self.workerSession(generation, sessionID, settingsName)
+            index = target[1]
+            entry = session.actionHistory[index]
+            with _pglThreadOutput.capture(output), pglMessages.collectWarnings() as warned:
+                if target[0] == "logs":
+                    heading = f"#{index} {entry.actionName}: logs"
+                    session.history(index, showLogs=True, tail=200)
+                elif target[0] == "product":
+                    product = session.getProduct(productID=target[2])
+                    if product is None: raise ValueError("The product could not be found in this session.")
+                    heading = f"{product.name} ({product.kind}), made by #{index} {entry.actionName}"
+                    if product.kind == "notebook":
+                        notebook = True
+                        product.display()
+                        print(f"Opened the notebook {product.name} in your browser.")
+                    else:
+                        display(product)
+                        product.print()
+                else:
+                    heading = f"#{index} {entry.actionName}"
+                    session.history(index, showProducts=True)
+                    for record in entry.actionProducts:
+                        if record.get("recordStatus") != "committed": continue
+                        product = session.getProduct(productID=record["productID"])
+                        if product is None: continue
+                        if product.kind == "notebook": print(f"\nNotebook {product.name}: double-click it to open it in your browser.")
+                        else: display(product)
+            problems.extend(warned)
+        except _pglSessionLoadFailed as failure:
+            heading, problems = "", [str(failure)]
+        except Exception as error:
+            heading = ""
+            problems.append(f"Could not show it: {pglMessages.formatError(error)}")
+        view = {"heading": heading, "figures": figures, "problem": "\n".join(problems), "printed": output.getvalue(), "notebook": notebook}
+        try:
+            self.historyOutputReady.emit(generation, (sessionID, target), view)
+        except RuntimeError:
+            pass  # The viewer closed meanwhile.
+
+    # =====================================================================
+    @Slot(int, object, object)
+    def receiveHistoryOutput(self, generation, key, view):
+        """What was double-clicked in the History view is ready: show it if it is still wanted (kept to show again, unless it opened a notebook)."""
+        if generation != self.sessionGeneration: return
+        if not view.get("notebook"): self.historyOutputs[key] = view
+        if (self.historyShown, self.historyTarget) == key and self.shownRun is not None and self.shownRun[2] == "historyGraph":
+            self.historyOutput.setWidget(self.viewPage(view))
 
     # =====================================================================
     def cacheFolder(self):
@@ -2753,6 +3175,7 @@ class pglDatabaseViewer(QDialog):
         """Gray out the session views that do not apply to this session, and find out (once) whether its scans match runs."""
         model = self.sessionViewSelector.model()
         for index in range(self.sessionViewSelector.count()):
+            if self.sessionViewSelector.itemData(index) is None: continue  # the separator
             model.item(index).setEnabled(not self.sessionViewProblem(sessionID, self.sessionViewSelector.itemData(index)))
         if self.hasScans(sessionID) and sessionID not in self.scanMatchState and sessionID not in self.readingScanMatches and self.connectedPostgres is not None:
             self.readingScanMatches.add(sessionID)
@@ -2938,12 +3361,28 @@ class pglDatabaseViewer(QDialog):
     def displayView(self, key, view):
         """Put a session's or run's view (its plots, then what it printed) in the right pane."""
         sessionID, runIndex, _ = key
-        # a new page for each view; the scroll area deletes the previous one
+        self.runDisplay.setWidget(self.viewPage(view))
+        self.runDisplay.verticalScrollBar().setValue(0)
+        self.setPaneTitle(self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
+        self.paneStack.setCurrentWidget(self.runDisplay)
+
+    # =====================================================================
+    def viewPage(self, view):
+        """A page showing a view (see makeViewJob): its plots, any problem, then what it printed, under its heading if it has one.
+
+        A new page for each view; the scroll area showing it deletes the previous one.
+        """
         details = QWidget()
         details.setObjectName("runDetails")
         layout = QVBoxLayout(details)
         layout.setContentsMargins(0, 0, 0, 8)
         layout.setSpacing(6)
+        if view.get("heading"):
+            heading = QLabel(view["heading"])
+            heading.setObjectName("cacheHeading")
+            heading.setWordWrap(True)
+            heading.setContentsMargins(8, 6, 8, 0)
+            layout.addWidget(heading)
         for figure, nRows in view["figures"]:
             canvas = _pglScrollingCanvas(figure)
             canvas.setMinimumHeight(int(260 * nRows))
@@ -2964,10 +3403,7 @@ class pglDatabaseViewer(QDialog):
         printed.setContentsMargins(8, 0, 8, 0)
         layout.addWidget(printed)
         layout.addStretch()
-        self.runDisplay.setWidget(details)
-        self.runDisplay.verticalScrollBar().setValue(0)
-        self.setPaneTitle(self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
-        self.paneStack.setCurrentWidget(self.runDisplay)
+        return details
 
     # =====================================================================
     def selectSessions(self, keys):
@@ -3019,6 +3455,9 @@ def main():
     # The viewer has no terminal, so a terminal password prompt would wait
     # forever: cancel it instead (the viewer asks for passwords itself)
     pglPostgres._askPassword = staticmethod(lambda prompt, *, confirm=False: None)
+    # Figures go in the viewer's panes: pyplot (e.g. a saved product's display) draws without windows of its own
+    import matplotlib
+    matplotlib.use("Agg")
     _pglDesktopApp.DATABASE.prepare()
     app = QApplication(sys.argv)
     _pglDesktopApp.DATABASE.apply(app)

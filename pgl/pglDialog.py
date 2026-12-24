@@ -3872,27 +3872,31 @@ class _pglPaneHandle(QSplitterHandle):
 
 
 class _pglPaneSplitter(QSplitter):
-    """A pane at the top (Qt.Vertical) or right (Qt.Horizontal) of a workspace, with an arrow on the divider
+    """A pane at the top or bottom (Qt.Vertical) or right (Qt.Horizontal) of a workspace, with an arrow on the divider
     that collapses and reopens it; drag the divider to resize.
 
-    paneName names the pane in tooltips and saved preferences (default "top" or "right").
+    bottom puts a Qt.Vertical pane below the workspace instead of above it.
+    paneName names the pane in tooltips and saved preferences (default "top", "bottom" or "right").
     workspaceName names what is beside it (e.g. "the sessions"). workspaceCollapsible lets
-    a right pane be dragged over the whole workspace (default: True for a right pane).
+    the pane be dragged over the whole workspace (default: True for a right or bottom pane).
     """
     # =====================================================================
-    def __init__(self, orientation, pane, workspace, initialSize, *, paneName=None, workspaceName="the sessions", workspaceCollapsible=None):
+    def __init__(self, orientation, pane, workspace, initialSize, *, bottom=False, paneName=None, workspaceName="the sessions", workspaceCollapsible=None):
         super().__init__(orientation)
-        top = orientation == Qt.Vertical
+        vertical = orientation == Qt.Vertical
+        top = vertical and not bottom
         self.paneIndex = 0 if top else 1
-        self.paneName = paneName or ("top" if top else "right")
+        self.paneName = paneName or ("top" if top else "bottom" if vertical else "right")
         self.workspaceName = workspaceName
-        self.openArrow = Qt.DownArrow if top else Qt.LeftArrow
-        self.closeArrow = Qt.UpArrow if top else Qt.RightArrow
+        self.openArrow = Qt.DownArrow if top else Qt.UpArrow if vertical else Qt.LeftArrow
+        self.closeArrow = Qt.UpArrow if top else Qt.DownArrow if vertical else Qt.RightArrow
+        # which way to drag the divider to hide the workspace
+        self.hideDirection = "up" if vertical else "left"
         self.savedSize = initialSize
 
         self.addWidget(pane if top else workspace)
         self.addWidget(workspace if top else pane)
-        # the right pane can be pulled all the way to the left, hiding the sessions; the top pane cannot hide what is below it
+        # a right or bottom pane can be pulled over the whole workspace, hiding it; the top pane cannot hide what is below it
         self.workspaceCollapsible = (not top) if workspaceCollapsible is None else workspaceCollapsible
         self.setCollapsible(1 - self.paneIndex, self.workspaceCollapsible)
         self.setStretchFactor(1 - self.paneIndex, 1)
@@ -3903,14 +3907,14 @@ class _pglPaneSplitter(QSplitter):
         self.tab.setAutoRaise(True)
         # The whole divider owns the drag gesture, including the arrow.
         self.tab.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.tab.setFixedSize(36 if top else 14, 14 if top else 36)
+        self.tab.setFixedSize(36 if vertical else 14, 14 if vertical else 36)
         layout = QHBoxLayout(handle)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.tab, alignment=Qt.AlignCenter)
         self.tab.clicked.connect(self.togglePane)
         self.splitterMoved.connect(self.updateTab)
 
-        sizes = [initialSize, 480] if top else [680, initialSize]
+        sizes = [initialSize, 480] if top else [480 if vertical else 680, initialSize]
         self.setSizes(sizes)
         self.updateTab()
 
@@ -3987,7 +3991,7 @@ class _pglPaneSplitter(QSplitter):
             label, tip = f"Show {self.workspaceName}", f"Drag to resize. Click the arrow to show {self.workspaceName} again."
         else:
             action = "Collapse" if expanded else "Open"
-            drag = f" Drag all the way left to hide {self.workspaceName}." if self.workspaceCollapsible else ""
+            drag = f" Drag all the way {self.hideDirection} to hide {self.workspaceName}." if self.workspaceCollapsible else ""
             label, tip = f"{action} {self.paneName} pane", f"Drag to resize.{drag} Click the arrow to {action.lower()} the {self.paneName} pane."
         self.tab.setAccessibleName(label)
         self.handle(1).setToolTip(tip)
