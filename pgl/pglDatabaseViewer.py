@@ -24,7 +24,7 @@ from datetime import datetime
 from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
     QMenu, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
@@ -194,6 +194,8 @@ class _pglBox(QGraphicsObject):
     """
     WIDTH, HEIGHT, RADIUS = 200, 54, 10
     COLORS = ("#273a2e", "#4f8a5b")  # (fill, border)
+    # a deleted session's box: a dotted border, and the whole box paler
+    faded = False
 
     # =====================================================================
     def __init__(self, key, title, detail, label, tooltip):
@@ -222,7 +224,10 @@ class _pglBox(QGraphicsObject):
         fillColor = QColor(fill).lighter(125 if self.hovered else 100)
         if self.isSelected(): fillColor = QColor(fill).lighter(150)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#4a8cff") if self.isSelected() else QColor(border), 2.5 if self.isSelected() else 1.2))
+        if self.faded: painter.setOpacity(0.6)
+        pen = QPen(QColor("#4a8cff") if self.isSelected() else QColor(border), 2.5 if self.isSelected() else 1.2)
+        if self.faded: pen.setStyle(Qt.DotLine); pen.setWidthF(pen.widthF() + 0.6)
+        painter.setPen(pen)
         painter.setBrush(QBrush(fillColor))
         painter.drawRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
 
@@ -261,6 +266,7 @@ class _pglCheckpointBox(_pglBox):
         self.record = record
         self.sessionID = record["sessionID"]
         if record["origin"] == "raw": self.COLORS = self.RAWCOLORS
+        self.faded = bool(record.get("deleted"))
         title, detail = self.describe(record)
         super().__init__(self.sessionID, title, detail, str(self.sessionID), self.tooltip(record))
 
@@ -285,8 +291,20 @@ class _pglCheckpointBox(_pglBox):
         if record["origin"] == "derived" and record["checkpointName"]: lines.append(f"Name: {record['checkpointName']}")
         lines.append(f"Acquired: {cls.formatTime(record['acquiredAt'])}")
         if record["origin"] == "derived" and record["createdAt"] is not None: lines.append(f"Saved: {cls.formatTime(record['createdAt'].astimezone())}")
-        lines.append("Click for its details; double-click to show its runs")
+        if record.get("deleted"):
+            lines[0] = "Deleted: " + lines[0][0].lower() + lines[0][1:]
+            lines.append(cls.deletionText(record))
+            lines.append("Double-click to undelete it")
+        else:
+            lines.append("Click for its details; double-click to show its runs")
         return "\n".join(lines)
+
+    # =====================================================================
+    @classmethod
+    def deletionText(cls, record):
+        """e.g. "Deleted by jlg, Dec 23, 2026  14:02" (who, if recorded)."""
+        when = cls.formatTime(record["deletedAt"].astimezone()) if record.get("deletedAt") is not None else "at an unknown time"
+        return f"Deleted by {record['deletedBy']}, {when}" if record.get("deletedBy") else f"Deleted {when}"
 
 
 class _pglRunBox(_pglBox):
@@ -586,10 +604,12 @@ class _pglSessionGraph(QGraphicsView):
                 self.scene().addItem(box)
                 self.boxes[sessionID] = box
 
-            # arrows from each checkpoint to those derived from it, behind the boxes
-            pen = QPen(QColor("#8b9099"), 1.4)
+            # arrows from each checkpoint to those derived from it, behind the boxes; dotted and paler to a deleted one
             for parentID, childIDs in children.items():
                 for childID in childIDs:
+                    deleted = bool(byID[childID].get("deleted"))
+                    color = QColor("#8b9099") if not deleted else QColor("#5d6168")
+                    pen = QPen(color, 1.4 if not deleted else 1.6, Qt.DotLine if deleted else Qt.SolidLine)
                     parent, child = self.boxes[parentID].pos(), self.boxes[childID].pos()
                     start = QPointF(parent.x() + width, parent.y() + height / 2)
                     end = QPointF(child.x() - 2, child.y() + height / 2)
@@ -602,7 +622,7 @@ class _pglSessionGraph(QGraphicsView):
                     line.setPen(pen); line.setZValue(-1)
                     self.scene().addItem(line)
                     head = QGraphicsPolygonItem(QPolygonF([end, QPointF(end.x() - 7, end.y() - 4), QPointF(end.x() - 7, end.y() + 4)]))
-                    head.setPen(QPen(Qt.NoPen)); head.setBrush(QColor("#8b9099")); head.setZValue(-1)
+                    head.setPen(QPen(Qt.NoPen)); head.setBrush(color); head.setZValue(-1)
                     self.scene().addItem(head)
             self.fitScene()
         finally:
@@ -937,6 +957,10 @@ class _pglLineagePage(QWidget):
 class pglDatabaseViewer(QDialog):
     statusReady = Signal(int, str, bool, object)
     sessionsReady = Signal(int, str, object, str)
+    # the experiments read again after sessions were deleted or undeleted: (its read's number, (session generation, _readExperimentSummaries or None))
+    experimentsRead = Signal(int, object)
+    # a deletion group restored: (generation, its top-level session, whether it changed, problems)
+    sessionsUndeleted = Signal(int, int, object, object)
     runsReady = Signal(int, object, object, str)
     runUpdated = Signal(int, object, object)
     runShown = Signal(int, object, object)
@@ -1004,6 +1028,7 @@ class pglDatabaseViewer(QDialog):
             }
             QComboBox#viewSelector:focus { border-color: #4a8cff; }
             QLabel#stateLine { color: #eaecef; font-size: 14px; }
+            QCheckBox#showDeleted { color: #c8ccd2; font-size: 13px; }
             QLabel#networkLine { color: #a8adb5; }
             QSplitter#statusSplitter::handle { background-color: transparent; }
             QSplitter#statusSplitter::handle:hover { background-color: #34373c; }
@@ -1098,6 +1123,12 @@ class pglDatabaseViewer(QDialog):
         experimentLayout.addWidget(self.experimentSelector)
         experimentLayout.addWidget(self.subjectSelector)
         experimentLayout.addStretch(1)
+        # deleted sessions, drawn dotted, to undelete (double-click)
+        self.showDeletedBox = QCheckBox("Show deleted sessions")
+        self.showDeletedBox.setObjectName("showDeleted")
+        self.showDeletedBox.setToolTip("Also show deleted sessions, drawn with dotted borders; double-click one to undelete it")
+        self.showDeletedBox.toggled.connect(self.showDeletedChanged)
+        experimentLayout.addWidget(self.showDeletedBox)
         topLayout.addWidget(self.experimentBar)
         self.experimentBar.hide()
         self.experiments = {}
@@ -1174,8 +1205,10 @@ class pglDatabaseViewer(QDialog):
         workspaceLayout.addWidget(self.sessionGraph)
         # sessions of each experiment of the connected database, read once (cleared on each status check)
         self.connectedPostgres = None
-        self.sessionCache = {}
+        # sessionCache holds the sessions that are not deleted; sessionRecords every one read, deleted ones included (in the order to draw them)
+        self.sessionCache, self.sessionRecords = {}, {}
         self.sessionGeneration = 0
+        self.experimentsGeneration = 0
         self.selectedSessionIDs = []
         # each session's run details, by sessionID (cleared on each status check), and the
         # session whose runs are shown: the worker reads runs only for that session
@@ -1233,6 +1266,8 @@ class pglDatabaseViewer(QDialog):
         self.networkTimer.start()
         self.scanMatchesKnown.connect(self.receiveScanMatchState, Qt.QueuedConnection)
         self.sessionsReady.connect(self.receiveSessions, Qt.QueuedConnection)
+        self.experimentsRead.connect(self.receiveExperiments, Qt.QueuedConnection)
+        self.sessionsUndeleted.connect(self.sessionsRestored, Qt.QueuedConnection)
         self.databaseSelector.currentIndexChanged.connect(self.refreshStatus)
         settingsButton = QPushButton("Settings")
         settingsButton.clicked.connect(self.editSettings)
@@ -1259,6 +1294,7 @@ class pglDatabaseViewer(QDialog):
         self.statusSplitter.restorePane(self.preferences)
         # the scans shown beside the runs (all, or only those matched to runs), and the session and run views, chosen last time
         if self.preferences.value("scanMode") in dict(_pglSessionGraph.SCAN_MODES): self.sessionGraph.scanMode = self.preferences.value("scanMode")
+        with QSignalBlocker(self.showDeletedBox): self.showDeletedBox.setChecked(self.preferences.value("showDeleted") in (True, "true"))
         for kind in ("session", "run", "scan"):
             selector = self.viewSelector(kind)
             viewIndex = selector.findData(self.preferences.value(f"{kind}View"))
@@ -1465,7 +1501,7 @@ class pglDatabaseViewer(QDialog):
         kind = action[0] if action is not None else None
         self.startButton.setVisible(kind == "start")
         self.connectedPostgres = action[1] if kind == "connected" else None
-        self.sessionCache = {}
+        self.sessionCache, self.sessionRecords = {}, {}
         self.runCache = {}
         self.loadingSessions = set()
         self.scanCache = {}
@@ -1505,15 +1541,45 @@ class pglDatabaseViewer(QDialog):
         self.experimentBar.setVisible(experiments is not None)
         self.fitTopPane()
         if experiments is None: return
-        names = sorted(experiments, key=lambda name: (name == "Unknown", name.casefold(), name))
-        remembered = self.preferences.value(f"experiment/{self.databaseSelector.currentData()}")
+        self.fillExperiments(self.preferences.value(f"experiment/{self.databaseSelector.currentData()}"))
+        self.showExperiment(remember=False)
+
+    # =====================================================================
+    def listed(self, counts):
+        """Whether to list an experiment or subject with these counts (_readExperimentSummaries): one whose sessions are all deleted only while Show deleted sessions is set."""
+        return bool(counts.get("rawSessions")) or not counts.get("deletedRawSessions") or self.showDeletedBox.isChecked()
+
+    # =====================================================================
+    def fillExperiments(self, selected):
+        """List the experiments in the experiment dropdown, selecting selected if listed (else the first); returns whether it is."""
+        names = sorted((name for name, counts in self.experiments.items() if self.listed(counts)), key=lambda name: (name == "Unknown", name.casefold(), name))
         with QSignalBlocker(self.experimentSelector):
             self.experimentSelector.clear()
             self.experimentSelector.addItems(names)
-            if remembered in names: self.experimentSelector.setCurrentIndex(names.index(remembered))
+            if selected in names: self.experimentSelector.setCurrentIndex(names.index(selected))
         self.experimentSelector.setVisible(bool(names))
         self.subjectSelector.setVisible(bool(names))
-        self.showExperiment(remember=False)
+        return selected in names
+
+    # =====================================================================
+    def fillSubjects(self, selected):
+        """List the selected experiment's subjects in the subject dropdown, with their raw sessions (and deleted ones, if shown), selecting selected if listed (else All); returns whether it is."""
+        counts = self.experiments.get(self.experimentSelector.currentText(), {})
+        bySubject = {subject: entry for subject, entry in counts.get("bySubject", {}).items() if self.listed(entry)}
+        subjects = sorted(bySubject, key=lambda subject: (subject == "Unknown", subject.casefold(), subject))
+        showDeleted = self.showDeletedBox.isChecked()
+        # subjects whose sessions are all deleted count when shown ("Unknown" stands for sessions without a subject, which are not counted)
+        nSubjects = counts.get("subjects", 0) + sum(1 for subject, entry in bySubject.items() if not entry["rawSessions"] and subject != "Unknown")
+        with QSignalBlocker(self.subjectSelector):
+            self.subjectSelector.clear()
+            self.subjectSelector.addItem(f"All (n={nSubjects})", None)
+            for subject in subjects:
+                entry = bySubject[subject]
+                deleted = f", {entry['deletedRawSessions']} deleted" if showDeleted and entry.get("deletedRawSessions") else ""
+                self.subjectSelector.addItem(f"{subject} (n={entry['rawSessions']}{deleted})", subject)
+            index = self.subjectSelector.findData(selected) if selected else 0
+            self.subjectSelector.setCurrentIndex(max(index, 0))
+        return index >= 0
 
     # =====================================================================
     def showExperiment(self, index=None, *, remember=True):
@@ -1524,17 +1590,7 @@ class pglDatabaseViewer(QDialog):
             return
         databaseID = self.databaseSelector.currentData()
         if remember: self.preferences.setValue(f"experiment/{databaseID}", name)
-        counts = self.experiments.get(name, {})
-        bySubject = counts.get("bySubject", {})
-        subjects = sorted(bySubject, key=lambda subject: (subject == "Unknown", subject.casefold(), subject))
-        remembered = self.preferences.value(f"subject/{databaseID}/{name}")
-        with QSignalBlocker(self.subjectSelector):
-            self.subjectSelector.clear()
-            self.subjectSelector.addItem(f"All (n={counts.get('subjects', 0)})", None)
-            for subject in subjects:
-                self.subjectSelector.addItem(f"{subject} (n={bySubject[subject]['rawSessions']})", subject)
-            index = self.subjectSelector.findData(remembered) if remembered else 0
-            self.subjectSelector.setCurrentIndex(max(index, 0))
+        self.fillSubjects(self.preferences.value(f"subject/{databaseID}/{name}"))
         self.showSubject(remember=False)
 
     # =====================================================================
@@ -1563,7 +1619,7 @@ class pglDatabaseViewer(QDialog):
         def read():
             with pglMessages.collectWarnings() as warnings:
                 try:
-                    records, error = pglDatabase._readExperimentSessions(postgres, experiment), ""
+                    records, error = pglDatabase._readExperimentSessions(postgres, experiment, includeDeleted=True), ""
                     if records is None: error = warnings[-1] if warnings else "The connection was cancelled."
                 except Exception as exception:
                     records, error = None, f"Could not read the sessions: {pglMessages.formatError(exception)}"
@@ -1583,13 +1639,16 @@ class pglDatabaseViewer(QDialog):
         if records is None:
             if experiment == self.experimentSelector.currentText(): self.sessionGraph.showMessage(error)
             return
-        self.sessionCache[experiment] = records
+        self.sessionRecords[experiment] = records
+        self.sessionCache[experiment] = [record for record in records if not record.get("deleted") and not record.get("onlyWithDeleted")]
         if experiment == self.experimentSelector.currentText(): self.drawSessions()
 
     # =====================================================================
-    def subjectSessions(self):
-        """The cached sessions of the selected experiment, for the selected subject (or all)."""
-        records = self.sessionCache.get(self.experimentSelector.currentText(), [])
+    def subjectSessions(self, *, includeDeleted=None):
+        """The cached sessions of the selected experiment, for the selected subject (or all); deleted ones too if includeDeleted (by default, as Show deleted sessions is set)."""
+        if includeDeleted is None: includeDeleted = self.showDeletedBox.isChecked()
+        experiment = self.experimentSelector.currentText()
+        records = self.sessionRecords.get(experiment, []) if includeDeleted else self.sessionCache.get(experiment, [])
         subject = self.subjectSelector.currentData()
         if subject is not None: records = [record for record in records if subject in record["subjects"]]
         return records
@@ -1603,7 +1662,7 @@ class pglDatabaseViewer(QDialog):
     def drawSessions(self):
         """Draw the sessions, or reopen the session that was open last time."""
         remembered = self.preferences.value(self.checkpointKey())
-        sessionID = next((record["sessionID"] for record in self.subjectSessions() if str(record["sessionID"]) == remembered), None)
+        sessionID = next((record["sessionID"] for record in self.subjectSessions(includeDeleted=False) if str(record["sessionID"]) == remembered), None)
         self.showCheckpoint(sessionID, remember=False)
 
     # =====================================================================
@@ -1625,8 +1684,116 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def openSession(self, sessionID):
-        """Show the runs of a double-clicked session."""
-        self.showCheckpoint(sessionID)
+        """Show the runs of a double-clicked session, or offer to undelete a deleted one."""
+        record = self.deletedRecord(sessionID)
+        if record is not None: self.askUndelete(record)
+        else: self.showCheckpoint(sessionID)
+
+    # =====================================================================
+    def deletedRecord(self, sessionID):
+        """The record of a deleted session the viewer has read, else None."""
+        return next((record for records in self.sessionRecords.values() for record in records if record["sessionID"] == sessionID and record.get("deleted")), None)
+
+    # =====================================================================
+    def showDeletedChanged(self, checked):
+        """Show or hide the deleted sessions; remembered for next time."""
+        self.preferences.setValue("showDeleted", bool(checked))
+        if self.connectedPostgres is None: return
+        # experiments and subjects whose sessions are all deleted come and go: if the one selected goes, show the one selected instead
+        if not self.fillExperiments(self.experimentSelector.currentText()):
+            self.showExperiment(remember=False)
+            return
+        if not self.fillSubjects(self.subjectSelector.currentData()):
+            self.showSubject(remember=False)
+            return
+        if self.runSession is not None: return
+        # hiding them: a deleted session whose details are shown goes too
+        if not checked and self.shownRun is not None and self.deletedRecord(self.shownRun[0]) is not None:
+            self.shownRun = None
+            self.showPaneMessage("")
+        self.sessionGraph.setSessions(self.subjectSessions())
+
+    # =====================================================================
+    def askUndelete(self, record):
+        """Offer to undelete a double-clicked deleted session: the whole deletion group it went with, through its top-level session."""
+        sessionID, top = record["sessionID"], record["deletionTop"] or record["sessionID"]
+        group = sorted({other["sessionID"] for records in self.sessionRecords.values() for other in records if other.get("deletionTop") == top} | {sessionID, top})
+        others = [number for number in group if number != sessionID]
+        listed = lambda numbers: ("session " if len(numbers) == 1 else "sessions ") + ", ".join(map(str, numbers))
+        text = [f"{_pglCheckpointBox.deletionText(record)}."]
+        if top != sessionID:
+            text.append(f"It was deleted together with session {top}, and sessions deleted together are undeleted together: undeleting it also undeletes {listed(others)}.")
+        elif others:
+            text.append(f"Undeleting it also undeletes the sessions deleted with it: {listed(others)}.")
+        text.append("Undeleted sessions show in lists and can be loaded again.")
+        box = QMessageBox(QMessageBox.Question, "Undelete session", f"Undelete session {sessionID}?", QMessageBox.Yes | QMessageBox.Cancel, self)
+        box.setInformativeText("\n\n".join(text))
+        button = box.button(QMessageBox.Yes)
+        button.setText("Undelete" if len(group) == 1 else f"Undelete {len(group)} sessions")
+        # macOS message box buttons keep a fixed width that cuts off longer text
+        button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + 40)
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() != QMessageBox.Yes: return
+        settingsName, generation = self.databaseSelector.currentText() or None, self.sessionGeneration
+
+        def job():
+            with pglMessages.collectWarnings() as warnings:
+                try:
+                    changed = pglDatabase.undeleteSession(top, settingsName=settingsName)
+                except Exception as error:
+                    changed = None
+                    pglMessages.warning(f"Could not undelete session {top}: {pglMessages.formatError(error)}")
+            try:
+                self.sessionsUndeleted.emit(generation, top, changed, list(warnings))
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        self.sessionGraph.setCursor(Qt.WaitCursor)
+        Thread(target=job, name="pglUndeleteSession", daemon=True).start()
+
+    # =====================================================================
+    def reloadExperiments(self):
+        """After sessions were deleted or undeleted: read the experiments (their counts, and which have sessions that are not deleted) and their sessions again."""
+        self.sessionCache, self.sessionRecords, self.runCache = {}, {}, {}
+        self.experimentsGeneration += 1
+        generation, sessionGeneration, postgres = self.experimentsGeneration, self.sessionGeneration, self.connectedPostgres
+        self.sessionGraph.showMessage("Loading sessions…")
+
+        def read():
+            try:
+                experiments = pglDatabase._readExperimentSummaries(postgres)
+            except Exception as error:
+                pglMessages.warning(f"Could not read the experiments: {pglMessages.formatError(error)}")
+                experiments = None
+            try:
+                self.experimentsRead.emit(generation, (sessionGeneration, experiments))
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        Thread(target=read, name="pglDatabaseExperiments", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, object)
+    def receiveExperiments(self, generation, result):
+        """The experiments read again (reloadExperiments): list them, keeping the selection where possible, and draw the sessions."""
+        sessionGeneration, experiments = result
+        # only the latest read, and only if the database has not changed since
+        if generation != self.experimentsGeneration or sessionGeneration != self.sessionGeneration: return
+        if experiments is not None: self.experiments = experiments
+        if not self.fillExperiments(self.experimentSelector.currentText()) or experiments is None:
+            self.showExperiment(remember=False)
+            return
+        self.fillSubjects(self.subjectSelector.currentData())
+        self.showSubject(remember=False)
+
+    # =====================================================================
+    @Slot(int, int, object, object)
+    def sessionsRestored(self, generation, top, changed, problems):
+        """A deletion group undeleted (or not): read the experiment's sessions again, so they show restored, or say why not."""
+        self.sessionGraph.unsetCursor()
+        if generation != self.sessionGeneration: return
+        if changed:
+            self.reloadExperiments()
+        else:
+            QMessageBox.warning(self, "Undelete session", "Nothing was undeleted.\n\n" + "\n\n".join(problems or ["The database made no change."]))
 
     # =====================================================================
     def loadRuns(self, sessionID):
@@ -2130,6 +2297,10 @@ class pglDatabaseViewer(QDialog):
         self.rightSplitter.showPane(minimumSize=620)
         mode = self.viewSelector(runIndex).currentData()
         key = self.shownRun = (sessionID, runIndex, mode)
+        deleted = self.deletedRecord(sessionID) if runIndex is None else None
+        if deleted is not None:
+            self.showPaneMessage(f"Session {sessionID} is deleted. {_pglCheckpointBox.deletionText(deleted)}.\n\nDouble-click it to undelete it.", f"Session {sessionID}")
+            return
         if mode == "cache":
             self.showCache(sessionID, runIndex)
             return
@@ -2527,17 +2698,14 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     @Slot(int, object, object)
     def storageSessionsDeleted(self, generation, outcomes, problems):
-        """Sessions deleted from the Storage view: say how it went, and read the experiment's sessions again."""
+        """Sessions deleted from the Storage view: read the experiment's sessions again, so they show gone, and say what went wrong, if anything."""
         if generation != self.sessionGeneration: return
         deleted = [target for target, changed in outcomes if changed]
-        if deleted and not problems:
-            QMessageBox.information(self, "Delete sessions", f"Deleted (marked as deleted): session{'s' if len(deleted) != 1 else ''} {', '.join(map(str, deleted))}, with any downstream sessions.")
-        else:
+        if problems or not deleted:
             QMessageBox.warning(self, "Delete sessions", ("Deleted: " + ", ".join(map(str, deleted)) + "\n\n" if deleted else "Nothing was deleted.\n\n") + "\n\n".join(problems or ["The database made no change."]))
         if deleted:
             # the sessions are read again (lineages may cross experiments), and the graph redrawn without the deleted ones
-            self.sessionCache, self.runCache = {}, {}
-            self.loadSessions()
+            self.reloadExperiments()
         elif self.shownRun is not None and self.shownRun[2] == "storage":
             self.showStorage(self.storageShown, self.shownRun[1])
 

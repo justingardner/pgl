@@ -5129,14 +5129,17 @@ class pglDatabase:
         checkpoints without them count under "Unknown". A session saved in
         several raw versions (updateRawSession) counts once. Checkpoints are
         the complete derived checkpoints of an experiment's raw sessions.
-        Deleted and removed checkpoints are left out. Reads only the catalog,
-        no payloads.
+        Removed checkpoints are left out, and deleted ones are counted
+        separately (deletedRawSessions, deletedCheckpoints), so an experiment
+        or subject whose sessions are all deleted is still listed, with no
+        other sessions. Reads only the catalog, no payloads.
 
         Returns:
             dict: {experimentName: {"subjects": n, "rawSessions": n, "checkpoints": n,
-            "bySubject": {subjectID: {"rawSessions": n, "checkpoints": n}}}}, or None if
-            the connection was cancelled. A session with runs of several subjects counts
-            for each; runs without a subjectID count under "Unknown".
+            "deletedRawSessions": n, "deletedCheckpoints": n,
+            "bySubject": {subjectID: {"rawSessions": n, "checkpoints": n, "deletedRawSessions": n,
+            "deletedCheckpoints": n}}}}, or None if the connection was cancelled. A session with
+            runs of several subjects counts for each; runs without a subjectID count under "Unknown".
         """
         from psycopg.rows import tuple_row
 
@@ -5148,13 +5151,14 @@ class pglDatabase:
                            WHERE (to_jsonb(later) ->> 'replaces_session_id')::bigint = checkpoint.session_id
                              AND later.status = 'complete' AND later.deleted_at IS NULL
                        ) AS replaced,
+                       checkpoint.deleted_at IS NOT NULL AS deleted,
                        checkpoint.meta -> 'pgl_session_labels' -> 'labels' AS labels
                 FROM {sessions} AS checkpoint
                 WHERE checkpoint.origin = 'raw' AND checkpoint.status = 'complete'
-                  AND checkpoint.deleted_at IS NULL AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
+                  AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
             ),
             labeled AS (
-                SELECT DISTINCT roots.session_id, roots.replaced,
+                SELECT DISTINCT roots.session_id, roots.replaced, roots.deleted,
                        coalesce(label ->> 'experimentName', 'Unknown') AS experiment,
                        label ->> 'subjectID' AS subject
                 FROM roots
@@ -5163,22 +5167,25 @@ class pglDatabase:
                 ) AS label ON true
             ),
             derived AS (
-                SELECT root_session_id, count(*) AS checkpoints
+                SELECT root_session_id, count(*) FILTER (WHERE deleted_at IS NULL) AS checkpoints,
+                       count(*) FILTER (WHERE deleted_at IS NOT NULL) AS deleted_checkpoints
                 FROM {sessions} AS checkpoint
                 WHERE origin = 'derived' AND status = 'complete'
-                  AND deleted_at IS NULL AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
+                  AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
                 GROUP BY root_session_id
             ),
             groups AS (
                 -- one row per experiment (all subjects), and one per experiment and subject
                 SELECT experiment, subject, GROUPING(subject) = 1 AS all_subjects,
-                       count(DISTINCT subject) AS subjects,
-                       count(DISTINCT session_id) FILTER (WHERE NOT replaced) AS raw_sessions,
+                       count(DISTINCT subject) FILTER (WHERE NOT deleted) AS subjects,
+                       count(DISTINCT session_id) FILTER (WHERE NOT replaced AND NOT deleted) AS raw_sessions,
+                       count(DISTINCT session_id) FILTER (WHERE NOT replaced AND deleted) AS deleted_raw_sessions,
                        array_agg(DISTINCT session_id) AS roots
                 FROM labeled GROUP BY GROUPING SETS ((experiment), (experiment, subject))
             )
-            SELECT experiment, subject, all_subjects, subjects, raw_sessions,
-                   coalesce((SELECT sum(checkpoints) FROM derived WHERE root_session_id = ANY(groups.roots)), 0)
+            SELECT experiment, subject, all_subjects, subjects, raw_sessions, deleted_raw_sessions,
+                   coalesce((SELECT sum(checkpoints) FROM derived WHERE root_session_id = ANY(groups.roots)), 0),
+                   coalesce((SELECT sum(deleted_checkpoints) FROM derived WHERE root_session_id = ANY(groups.roots)), 0)
             FROM groups
         """).format(sessions=sql.Identifier(postgres.databaseSchema, "session"))
 
@@ -5188,10 +5195,11 @@ class pglDatabase:
                 cursor.execute(statement)
                 rows = cursor.fetchall()
         summaries = {}
-        for experiment, subject, allSubjects, subjects, rawSessions, checkpoints in rows:
-            summary = summaries.setdefault(experiment, {"subjects": 0, "rawSessions": 0, "checkpoints": 0, "bySubject": {}})
-            if allSubjects: summary.update(subjects=int(subjects), rawSessions=int(rawSessions), checkpoints=int(checkpoints))
-            else: summary["bySubject"][subject if subject is not None else "Unknown"] = {"rawSessions": int(rawSessions), "checkpoints": int(checkpoints)}
+        for experiment, subject, allSubjects, subjects, rawSessions, deletedRawSessions, checkpoints, deletedCheckpoints in rows:
+            summary = summaries.setdefault(experiment, {"subjects": 0, "rawSessions": 0, "checkpoints": 0, "deletedRawSessions": 0, "deletedCheckpoints": 0, "bySubject": {}})
+            counts = {"rawSessions": int(rawSessions), "checkpoints": int(checkpoints), "deletedRawSessions": int(deletedRawSessions), "deletedCheckpoints": int(deletedCheckpoints)}
+            if allSubjects: summary.update(subjects=int(subjects), **counts)
+            else: summary["bySubject"][subject if subject is not None else "Unknown"] = counts
         return summaries
 
     # ++++++++++++++++++++++++++++ _readSessionStorage +++++++++++++++++++++++++++
@@ -5268,14 +5276,14 @@ class pglDatabase:
 
     # ++++++++++++++++++++++++++ _readExperimentSessions +++++++++++++++++++++++++
     @staticmethod
-    def _readExperimentSessions(postgres, experimentName, *, sslRootCert=None):
+    def _readExperimentSessions(postgres, experimentName, *, includeDeleted=False, sslRootCert=None):
         """The raw sessions of an experiment and the checkpoints derived from them, in one query.
 
         Used by the database viewer to draw sessions. Like printSessions(), a
         raw session saved in several versions (updateRawSession) appears once,
         by its latest version; an earlier version appears only if checkpoints
-        were derived from it. Deleted, removed and incomplete checkpoints are
-        left out. Experiments come from the labels mirrored on each raw
+        were derived from it. Removed and incomplete checkpoints are left out,
+        and deleted ones unless includeDeleted. Experiments come from the labels mirrored on each raw
         checkpoint; "Unknown" selects raw checkpoints without them. Reads only
         the catalog, no payloads.
 
@@ -5285,8 +5293,13 @@ class pglDatabase:
             origin ("raw" or "derived"), acquiredAt (when the raw session was
             acquired, in the acquiring machine's time zone, or None),
             createdAt, checkpointName, modalities, runs (number of behavioral
-            runs) and subjects (the raw session's subjectIDs). None if the
-            connection was cancelled.
+            runs) and subjects (the raw session's subjectIDs). With
+            includeDeleted, also deleted, deletedAt, deletedBy (the username,
+            None if unknown), deletionTop (the session whose undeleteSession
+            restores it: its deletion group's top-level session, else itself;
+            None if not deleted) and onlyWithDeleted (an earlier raw version
+            shown only because deleted checkpoints derive from it). None if
+            the connection was cancelled.
         """
         from psycopg.rows import tuple_row
 
@@ -5297,7 +5310,7 @@ class pglDatabase:
                        CASE WHEN jsonb_typeof(checkpoint.meta -> 'pgl_session_labels' -> 'labels') = 'array'
                             THEN checkpoint.meta -> 'pgl_session_labels' -> 'labels' ELSE '[]'::jsonb END AS labels
                 FROM {sessions} AS checkpoint
-                WHERE checkpoint.status = 'complete' AND checkpoint.deleted_at IS NULL
+                WHERE checkpoint.status = 'complete' AND (%(includeDeleted)s OR checkpoint.deleted_at IS NULL)
                   AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
             ),
             roots AS (
@@ -5313,26 +5326,39 @@ class pglDatabase:
                    checkpoint.modalities,
                    CASE WHEN jsonb_array_length(checkpoint.labels) > 0 THEN checkpoint.labels ELSE roots.labels END,
                    roots.labels,
-                   -- a later complete raw version replaces this one
+                   -- a later complete raw version (not deleted) replaces this one
                    EXISTS (SELECT 1 FROM visible AS later
-                           WHERE (to_jsonb(later) ->> 'replaces_session_id')::bigint = checkpoint.session_id),
-                   EXISTS (SELECT 1 FROM visible AS child WHERE child.parent_session_id = checkpoint.session_id)
+                           WHERE (to_jsonb(later) ->> 'replaces_session_id')::bigint = checkpoint.session_id AND later.deleted_at IS NULL),
+                   EXISTS (SELECT 1 FROM visible AS child WHERE child.parent_session_id = checkpoint.session_id),
+                   EXISTS (SELECT 1 FROM visible AS child WHERE child.parent_session_id = checkpoint.session_id AND child.deleted_at IS NULL),
+                   -- when deleted: by whom, and the top-level session of its outstanding deletion group
+                   checkpoint.deleted_at,
+                   CASE WHEN checkpoint.deleted_at IS NOT NULL
+                        THEN (SELECT deleter.username FROM {users} AS deleter WHERE deleter.user_id = checkpoint.deleted_by) END,
+                   CASE WHEN checkpoint.deleted_at IS NOT NULL
+                        THEN (SELECT deletion.top_session_id FROM {members} AS member
+                              JOIN {groups} AS deletion ON deletion.deletion_group_id = member.deletion_group_id
+                              WHERE member.session_id = checkpoint.session_id AND member.restored_at IS NULL AND deletion.restored_at IS NULL
+                              LIMIT 1) END
             FROM visible AS checkpoint
             JOIN roots ON roots.session_id = checkpoint.root_session_id
             JOIN {sessions} AS root ON root.session_id = checkpoint.root_session_id
             ORDER BY coalesce(root.acquired_at, (root.meta -> 'pgl_acquisition' ->> 'acquisitionDateTime')::timestamptz) NULLS LAST,
                      checkpoint.root_session_id, checkpoint.session_id
-        """).format(sessions=sessions)
+        """).format(sessions=sessions, users=sql.Identifier(postgres.databaseSchema, "users"),
+                    members=sql.Identifier(postgres.databaseSchema, "session_deletion_group_members"),
+                    groups=sql.Identifier(postgres.databaseSchema, "session_deletion_groups"))
 
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None: return None
             with connection.cursor(row_factory=tuple_row) as cursor:
-                cursor.execute(statement, {"experiment": experimentName})
+                cursor.execute(statement, {"experiment": experimentName, "includeDeleted": bool(includeDeleted)})
                 rows = cursor.fetchall()
 
         records = []
         from datetime import datetime
-        for sessionID, parentID, rootID, origin, acquiredAt, acquisitionText, createdAt, checkpointName, modalities, labels, rootLabels, replaced, hasChildren in rows:
+        for (sessionID, parentID, rootID, origin, acquiredAt, acquisitionText, createdAt, checkpointName, modalities, labels, rootLabels,
+             replaced, hasChildren, hasActiveChildren, deletedAt, deletedBy, deletionTop) in rows:
             # an earlier raw version is shown only if something derives from it
             if origin == "raw" and replaced and not hasChildren: continue
             # behavioral sessions record when they were acquired, with the rig's UTC offset
@@ -5346,6 +5372,10 @@ class pglDatabase:
                 "runs": sum(1 for label in labels if label.get("runIndex") is not None),
                 "subjects": sorted({label.get("subjectID") or "Unknown" for label in rootLabels} or {"Unknown"}),
             })
+            if includeDeleted:
+                records[-1].update({"deleted": deletedAt is not None, "deletedAt": deletedAt, "deletedBy": deletedBy,
+                                    "deletionTop": (deletionTop or sessionID) if deletedAt is not None else None,
+                                    "onlyWithDeleted": origin == "raw" and replaced and not hasActiveChildren and deletedAt is None})
         return records
 
     # ++++++++++++++++++++++++++++++ _runSummary ++++++++++++++++++++++++++++++
