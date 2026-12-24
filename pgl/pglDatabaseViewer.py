@@ -21,7 +21,7 @@ from threading import Lock, Thread, local
 
 from datetime import datetime
 
-from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
+from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
@@ -1159,7 +1159,7 @@ class pglDatabaseViewer(QDialog):
                      ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
                      ("session.history(showProducts=True)", "historyProducts"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
-    RUN_VIEWS = (("Summary", "summary"), ("Settings", "settings"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
+    RUN_VIEWS = (("Summary", "summary"), ("Settings", "settings"), ("Task code", "code"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
     SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
@@ -1423,6 +1423,8 @@ class pglDatabaseViewer(QDialog):
         self.loadingSessions = set()
         self.runViews = {}
         self.shownRun = None
+        # the task last chosen in the Task code view, shown for other runs that have it
+        self.codeTaskName = None
         # session reads happen on one background thread; capture its printing per thread
         self.sessionWorkers = _pglSessionWorkers()
         # display() draws with matplotlib, which is not safe on two threads at once
@@ -2524,7 +2526,7 @@ class pglDatabaseViewer(QDialog):
         if view is not None:
             self.displayView(key, view)
             return
-        what = mode if mode in ("summary", "settings") else f"{mode}()"
+        what = {"summary": "summary", "settings": "settings", "code": "task code"}.get(mode, f"{mode}()")
         self.showPaneMessage(f"Loading {self.viewKind(runIndex)} {what}…", self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
         settingsName = self.databaseSelector.currentText() or None
@@ -3313,6 +3315,15 @@ class pglDatabaseViewer(QDialog):
             if not sections and not problem: problem = f"Run {runIndex} has no saved settings."
             self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "settings": sections})
             return
+        if kind == "run" and mode == "code":
+            # the code of each of its tasks, as saved with the run (shown one at a time, see viewPage)
+            try:
+                tasks, problem = self.runTaskCode(target), ""
+            except Exception as error:
+                tasks, problem = [], f"Could not read the task code of run {runIndex}: {pglMessages.formatError(error)}"
+            if not tasks and not problem: problem = f"Run {runIndex} has no tasks."
+            self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "code": tasks})
+            return
         if mode == "print":
             try:
                 with _pglThreadOutput.capture(output):
@@ -3374,6 +3385,133 @@ class pglDatabaseViewer(QDialog):
         return sections
 
     # =====================================================================
+    @staticmethod
+    def runTaskCode(run):
+        """Worker: each of a run's tasks with the code saved for it, as [{"name", "main", "source" (None if none was saved), "note" (why not), "classLine"}] for the Task code view.
+
+        The code is checked against the SHA-256 recorded when it was saved (as
+        task.printSource does). classLine is the line number (from 1) where the
+        task's class is defined in it, or None if it cannot be found.
+        """
+        tasks = []
+        for index, task in enumerate(run.tasks or []):
+            settings = getattr(task, "settings", None)
+            entry = {"name": getattr(settings, "taskName", "") or f"Task {index}", "main": bool(getattr(settings, "isMainTask", False)), "source": None, "note": "", "classLine": None}
+            with pglMessages.collectWarnings() as warnings, _pglThreadOutput.capture(StringIO()):
+                try:
+                    entry["source"], metadata = task._savedSource()
+                    entry["classLine"] = pglDatabaseViewer.classLine(entry["source"], (metadata or {}).get("className"), entry["name"])
+                except Exception as error:
+                    entry["note"] = f"Could not read the code saved for {entry['name']}: {pglMessages.formatError(error)}"
+            if entry["source"] is None and not entry["note"]:
+                entry["note"] = f"No code was saved for {entry['name']} with this run (runs saved before PGL kept task code have none)." if not warnings or "No saved task source" in warnings[-1] else warnings[-1]
+            tasks.append(entry)
+        return tasks
+
+    # =====================================================================
+    @staticmethod
+    def classLine(source, className, taskName):
+        """The line number (from 1) of a task's class definition in its source: class <className>, else the class that sets taskName to the task's name; None if neither is found."""
+        if not source: return None
+        lines = source.splitlines()
+        name = (className or "").rsplit(".", 1)[-1]
+        if name:
+            pattern = re.compile(rf"^\s*class\s+{re.escape(name)}\b")
+            found = next((number for number, line in enumerate(lines, start=1) if pattern.match(line)), None)
+            if found is not None: return found
+        # a task without its class name recorded: the class above the line naming the task
+        setting = re.compile(rf"^\s*taskName\s*=.*[\"']{re.escape(taskName)}[\"']")
+        definition = re.compile(r"^\s*class\s+\w+")
+        for number, line in enumerate(lines, start=1):
+            if setting.match(line): return next((above for above in range(number, 0, -1) if definition.match(lines[above - 1])), None)
+        return None
+
+    # =====================================================================
+    def scrollToCodeLine(self, code, line, nLines, attempts=5):
+        """Scroll the pane so a line of the code shown in code (a QLabel of nLines lines) is at its top (as far as the code goes), once its page is laid out."""
+        try:
+            page = self.runDisplay.widget()
+            if page is None or not page.isAncestorOf(code): return
+        except RuntimeError:
+            return  # the page has been replaced
+        bar = self.runDisplay.verticalScrollBar()
+        margins = code.contentsMargins()
+        textHeight = code.height() - margins.top() - margins.bottom()
+        if (bar.maximum() == 0 or textHeight <= 0) and attempts > 0:
+            QTimer.singleShot(50, partial(self.scrollToCodeLine, code, line, nLines, attempts - 1))
+            return
+        lineHeight = textHeight / max(nLines, 1)
+        # the line's top, with a little space above it (the scroll bar stops at the end of the code)
+        y = code.mapTo(page, QPoint(0, 0)).y() + margins.top() + (line - 1) * lineHeight
+        bar.setValue(int(y - 6))
+
+    # =====================================================================
+    def codePage(self, tasks, layout):
+        """Add the Task code view's contents to a page's layout: a dropdown of the tasks (if there is more than one), then the chosen task's code, highlighted.
+
+        Shows the task last chosen here if the run has one of that name, else its main task, else its first.
+        """
+        names = [entry["name"] for entry in tasks]
+        chosen = names.index(self.codeTaskName) if self.codeTaskName in names else next((index for index, entry in enumerate(tasks) if entry["main"]), 0)
+        code = QLabel()
+        code.setObjectName("runPrint")
+        code.setTextFormat(Qt.RichText)
+        code.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        code.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        code.setContentsMargins(8, 4, 8, 0)
+        pages = {}
+
+        def show(index):
+            entry = tasks[index]
+            if index not in pages:
+                if entry["source"] is None:
+                    pages[index] = f'<p style="color: #ff7b72;">{escape(entry["note"])}</p>'
+                else:
+                    from pygments import highlight
+                    from pygments.formatters import HtmlFormatter
+                    from pygments.lexers import PythonLexer
+                    # the formatter closes each line's spans before its newline, so numbers can go in front of each line
+                    formatted = highlight(entry["source"], PythonLexer(stripnl=False), HtmlFormatter(noclasses=True, nobackground=True, nowrap=True, style="github-dark"))
+                    lines = formatted.rstrip("\n").split("\n")
+                    width = len(str(len(lines)))
+                    numbered = "\n".join(f'<span style="color: #6e7681;">{number:>{width}}</span>   {line}' for number, line in enumerate(lines, start=1))
+                    pages[index] = f'<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px;">{numbered}</pre>'
+            code.setText(pages[index])
+            # the task's class at the top of the pane
+            if entry["source"] is not None and entry.get("classLine"):
+                QTimer.singleShot(0, partial(self.scrollToCodeLine, code, entry["classLine"], len(entry["source"].rstrip("\n").split("\n"))))
+
+        if len(tasks) > 1:
+            row = QHBoxLayout()
+            row.setContentsMargins(8, 6, 8, 0)
+            label = QLabel("Task")
+            label.setObjectName("runPrint")
+            row.addWidget(label)
+            selector = QComboBox()
+            for entry in tasks: selector.addItem(f"{entry['name']} (main task)" if entry["main"] else entry["name"])
+            selector.setCurrentIndex(chosen)
+            selector.setToolTip("The task whose code is shown")
+            def choose(index):
+                if index < 0: return
+                self.codeTaskName = names[index]
+                show(index)
+            selector.currentIndexChanged.connect(choose)
+            row.addWidget(selector)
+            row.addStretch()
+            layout.addLayout(row)
+        else:
+            heading = QLabel(f"{tasks[0]['name']} (main task)" if tasks[0]["main"] else tasks[0]["name"])
+            heading.setObjectName("cacheHeading")
+            heading.setContentsMargins(8, 6, 8, 0)
+            layout.addWidget(heading)
+        show(chosen)
+        layout.addWidget(code)
+        # the pane widens to show about 100 columns of code (see displayView)
+        font = QFont(["Menlo", "Monaco", "monospace"])
+        font.setPixelSize(12)
+        return QFontMetrics(font).horizontalAdvance("0" * 106) + 16
+
+    # =====================================================================
     def drawRun(self, run, runIndex):
         """Worker: draw run.display() into a new figure (one panel for the experiment and one per task).
 
@@ -3407,12 +3545,14 @@ class pglDatabaseViewer(QDialog):
         page = self.viewPage(view)
         # settings dialogs need their width: the pane widens to fit them (if there is room), else they scroll sideways
         dialogs = bool(view.get("settings"))
-        self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if dialogs else Qt.ScrollBarAlwaysOff)
+        # code keeps its lines whole, scrolling sideways when they are wider than the pane
+        self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if dialogs or view.get("code") else Qt.ScrollBarAlwaysOff)
         self.runDisplay.setWidget(page)
         self.runDisplay.verticalScrollBar().setValue(0)
         self.setPaneTitle(self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         self.paneStack.setCurrentWidget(self.runDisplay)
         if dialogs: self.widenPane(page.minimumSizeHint().width() + self.runDisplay.verticalScrollBar().sizeHint().width() - self.runDisplay.viewport().width())
+        elif page.property("codeWidth"): self.widenPane(page.property("codeWidth") + self.runDisplay.verticalScrollBar().sizeHint().width() - self.runDisplay.viewport().width())
 
     # =====================================================================
     def widenPane(self, extra):
@@ -3445,6 +3585,7 @@ class pglDatabaseViewer(QDialog):
             heading.setWordWrap(True)
             heading.setContentsMargins(8, 6, 8, 0)
             layout.addWidget(heading)
+        if view.get("code"): details.setProperty("codeWidth", self.codePage(view["code"], layout))
         for heading, settings in view.get("settings", []):
             # each in its dialog, as it was set, but read-only
             title = QLabel(heading)
@@ -3480,7 +3621,7 @@ class pglDatabaseViewer(QDialog):
         printed.setObjectName("runPrint")
         printed.setTextFormat(Qt.RichText)
         text = self.withoutProgress(view["printed"]).strip("\n")
-        if text.strip() or not (view["problem"] or view["figures"] or view.get("settings")): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
+        if text.strip() or not (view["problem"] or view["figures"] or view.get("settings") or view.get("code")): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
         printed.setWordWrap(True)
         printed.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         printed.setTextInteractionFlags(Qt.TextSelectableByMouse)

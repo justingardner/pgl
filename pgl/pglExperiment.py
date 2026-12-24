@@ -5580,6 +5580,19 @@ class pglTaskBase(pglTraitSettings):
         Never executes source or reconstructs historical source from the
         currently installed task implementation.
         """
+        source, _ = self._savedSource()
+        if source is None: return None
+        print(source, end="" if source.endswith("\n") else "\n")
+        return source
+
+    # ================================================================
+    def _savedSource(self):
+        """The task's verified source, as printSource reads it, with its capture metadata (e.g. className, sourceFile): (source, metadata).
+
+        (None, None) after a warning when no source is available; raises as
+        printSource does. Used by printSource and the database viewer's Task
+        code view (to find the task's class in the source).
+        """
         import hashlib
         import json
 
@@ -5598,7 +5611,7 @@ class pglTaskBase(pglTraitSettings):
             # Older runs may legitimately have no source artifacts.
             if not hasSource and not hasMetadata:
                 pglMessages.warning(f"No saved task source is available in {self._taskSourcePath}")
-                return None
+                return None, None
 
             # A source file without provenance cannot be hash-verified.
             if not hasMetadata: raise ValueError(f"Task source metadata is missing: {metadataPath}")
@@ -5613,7 +5626,7 @@ class pglTaskBase(pglTraitSettings):
             if metadata.get("captureStatus") == "failed":
                 if hasSource: raise ValueError(f"Task source exists despite failed capture metadata: {sourcePath}")
                 pglMessages.warning(f"Task source capture failed: {metadata.get('captureError', 'Unknown error')}")
-                return None
+                return None, None
 
             if metadata.get("captureStatus") != "complete":
                 raise ValueError(f"Unknown task source capture status: {metadataPath}")
@@ -5636,14 +5649,14 @@ class pglTaskBase(pglTraitSettings):
 
             if snapshot is None:
                 pglMessages.warning("No captured task source or saved source location is available.")
-                return None
+                return None, None
 
             metadata = snapshot["metadata"]
             source = snapshot["source"]
 
             if metadata.get("captureStatus") == "failed":
                 pglMessages.warning(f"Task source capture failed: {metadata.get('captureError', 'Unknown error')}")
-                return None
+                return None, None
 
             if metadata.get("captureStatus") != "complete" or not isinstance(source, str):
                 raise ValueError("Invalid captured task source snapshot.")
@@ -5651,16 +5664,14 @@ class pglTaskBase(pglTraitSettings):
             sourceBytes = source.encode("utf-8")
 
         ################################################################
-        # Verify before displaying; return the same text for convenience
+        # Verify before returning it
         ################################################################
         expectedHash = metadata.get("sha256")
         actualHash = hashlib.sha256(sourceBytes).hexdigest()
         if not isinstance(expectedHash, str) or actualHash != expectedHash:
             raise ValueError(f"Task source SHA-256 mismatch for {metadata.get('className', 'unknown task')}.")
 
-        source = sourceBytes.decode("utf-8")
-        print(source, end="" if source.endswith("\n") else "\n")
-        return source
+        return sourceBytes.decode("utf-8"), metadata
                               
 ##############################################
 # Task class
