@@ -8970,37 +8970,52 @@ class pglDatabase:
         fileIDs = sorted(set(fileIDs))
         if not fileIDs: return {}
 
+        # The backend's name, kind, and URL prefix come only on its first row (they are the same on
+        # every row of that backend, and would otherwise be most of the result's bytes on a slow link).
+        # Binary results also keep the IDs and timestamps compact. Still one round trip.
         statement = sql.SQL("""
-            SELECT location.file_id, backend.backend_id, backend.name,
-                   backend.kind, backend.url_prefix, location.object_key,
-                   location.priority, location.verified_at
-            FROM {} AS location
+            SELECT location.file_id, backend.backend_id,
+                   CASE WHEN firstOfBackend THEN backend.name END,
+                   CASE WHEN firstOfBackend THEN backend.kind END,
+                   CASE WHEN firstOfBackend THEN backend.url_prefix END,
+                   location.object_key, location.priority, location.verified_at, firstOfBackend
+            FROM (
+                SELECT location.*, row_number() OVER (PARTITION BY location.backend_id) = 1 AS firstOfBackend
+                FROM {} AS location
+                JOIN {} AS backend ON backend.backend_id = location.backend_id
+                WHERE location.file_id = ANY(%s::bigint[])
+                  AND (%s OR location.deleted_at IS NULL)
+                  AND location.status = 'present'
+                  AND location.verified_at IS NOT NULL
+                  AND backend.is_active
+            ) AS location
             JOIN {} AS backend ON backend.backend_id = location.backend_id
-            WHERE location.file_id = ANY(%s::bigint[])
-              AND (%s OR location.deleted_at IS NULL)
-              AND location.status = 'present'
-              AND location.verified_at IS NOT NULL
-              AND backend.is_active
             ORDER BY location.file_id, location.priority,
                      backend.backend_id, location.object_key
         """).format(
             sql.Identifier(postgres.databaseSchema, "storage_locations"),
             sql.Identifier(postgres.databaseSchema, "storage_backends"),
+            sql.Identifier(postgres.databaseSchema, "storage_backends"),
         )
 
-        locationsByFile = {}
         with connection.cursor(row_factory=tuple_row) as cursor:
-            cursor.execute(statement, (fileIDs, includeDeleted))
-            for fileID, backendID, backendName, kind, root, key, priority, verifiedAt in cursor.fetchall():
-                locationsByFile.setdefault(fileID, []).append({
-                    "backend_id": backendID,
-                    "backendName": backendName,
-                    "backendKind": kind,
-                    "url_prefix": root,
-                    "object_key": key,
-                    "priority": priority,
-                    "verifiedAt": verifiedAt,
-                })
+            cursor.execute(statement, (fileIDs, includeDeleted), binary=True)
+            rows = cursor.fetchall()
+
+        # each backend's details, from the row that carries them
+        backends = {row[1]: row[2:5] for row in rows if row[8]}
+        locationsByFile = {}
+        for fileID, backendID, _, _, _, key, priority, verifiedAt, _ in rows:
+            backendName, kind, root = backends[backendID]
+            locationsByFile.setdefault(fileID, []).append({
+                "backend_id": backendID,
+                "backendName": backendName,
+                "backendKind": kind,
+                "url_prefix": root,
+                "object_key": key,
+                "priority": priority,
+                "verifiedAt": verifiedAt,
+            })
         return locationsByFile
 
     # +++++++++++++++++++++++ _readCheckpointProducts +++++++++++++++++++++++

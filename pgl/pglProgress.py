@@ -10,6 +10,7 @@
 ################################################################
 
 from .pglActionProgress import borrowProgress
+from contextlib import contextmanager
 import math
 import threading
 import time
@@ -336,8 +337,10 @@ class _pglNetworkActivity:
     """What PGL is sending or receiving over the network, for status displays (e.g. the database viewer).
 
     Transfers (SFTP reads and writes, batched reads) report their bytes as they
-    arrive; database connections report the time of a query that takes one
-    network round trip. Recording is a lock and a clock reading per piece of
+    arrive; database queries report while they run and count their result's
+    bytes when it has arrived; connection setup reports as a timed wait
+    (direction "wait"). Database connections also report the time of a query
+    that takes one network round trip. Recording is a lock and a clock reading per piece of
     data, so it does not slow transfers. Displays poll snapshot() on their own
     schedule; nothing here calls back into them.
 
@@ -402,6 +405,17 @@ class _pglNetworkActivity:
             else:
                 rate = transfer["done"] / max(now - transfer["started"], 1e-6)
             cls.speeds[(transfer["host"], transfer["direction"])] = rate
+
+    # =====================================================================
+    @classmethod
+    @contextmanager
+    def waiting(cls, description, host):
+        """Report a network wait that moves no counted data (e.g. logging in to a server) while the block runs."""
+        token = cls.start(description, host, direction="wait")
+        try:
+            yield
+        finally:
+            cls.finish(token)
 
     # =====================================================================
     @classmethod

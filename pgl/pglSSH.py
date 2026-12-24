@@ -705,6 +705,12 @@ class pglSSHFilesystem(SFTPFileSystem):
 
     # +++++++++++++++++++++++++++++ _connect ++++++++++++++++++++++++++++++++
     def _connect(self):
+        """Connect (see _connectNow), reported as network activity while it waits."""
+        with _pglNetworkActivity.waiting(f"Connecting to storage on {self._accessConfiguration['host']}", self._accessConfiguration["host"]):
+            self._connectNow()
+
+    # ++++++++++++++++++++++++++++ _connectNow ++++++++++++++++++++++++++++++
+    def _connectNow(self):
         """Verify the host, authenticate, and install serialized SFTP access.
 
         Called by construction. Borrows a pooled SSH connection (opening and

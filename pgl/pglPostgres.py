@@ -41,6 +41,71 @@ from .pglSettings import pglTraitSettings
 # PostgreSQL connection transport
 ################################################################
 
+class _pglReportingCursor(psycopg.Cursor):
+    """A cursor that reports its queries as network activity (_pglNetworkActivity) for status displays.
+
+    While a query runs it shows as e.g. "Reading the database (storage
+    locations)"; when its result has arrived, the result's size is counted,
+    so a large result also measures the link's download speed. Installed by
+    pglPostgres.connect() on the connections it returns, which carry the
+    server's name in _pglNetworkHost.
+    """
+    # SQL verbs that change the database; others read it
+    WRITE_VERBS = {"INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "COPY"}
+    # rows measured to estimate a result's size (measuring every value of a large result would cost more than it reports)
+    SAMPLE_ROWS = 64
+
+    # =====================================================================
+    def execute(self, query, params=None, **kwargs):
+        """Run a query (see psycopg.Cursor.execute), reported while it runs and counted when its result arrives."""
+        token = _pglNetworkActivity.start(self._describe(query), getattr(self.connection, "_pglNetworkHost", ""))
+        try:
+            result = super().execute(query, params, **kwargs)
+            _pglNetworkActivity.advance(token, self._resultBytes())
+            return result
+        finally:
+            _pglNetworkActivity.finish(token)
+
+    # =====================================================================
+    def executemany(self, query, paramsSeq, **kwargs):
+        """Run a query for each parameter set (see psycopg.Cursor.executemany), reported while it runs."""
+        token = _pglNetworkActivity.start(self._describe(query), getattr(self.connection, "_pglNetworkHost", ""))
+        try:
+            return super().executemany(query, paramsSeq, **kwargs)
+        finally:
+            _pglNetworkActivity.finish(token)
+
+    # =====================================================================
+    def _describe(self, query):
+        """What a query does, for people: "Reading the database (storage locations)"."""
+        try:
+            text = query.as_string(self) if isinstance(query, sql.Composable) else query.decode("utf-8", "replace") if isinstance(query, bytes) else str(query)
+        except Exception:
+            return "Querying the database"
+        text = text[:4000]
+        verb = text.split(None, 1)[0].upper() if text.strip() else ""
+        action = "Writing" if verb in self.WRITE_VERBS else "Reading" if verb in {"SELECT", "WITH", "SHOW", "TABLE", "VALUES"} else "Querying"
+        # the first table named: after FROM, INTO, UPDATE or TABLE, without its schema
+        match = re.search(r'\b(?:FROM|INTO|UPDATE|TABLE)\s+(?:"?\w+"?\.)?"?(\w+)"?', text, re.IGNORECASE)
+        table = match.group(1).replace("_", " ") if match and not match.group(1).startswith("pg_") else ""
+        return f"{action} the database ({table})" if table else f"{action} the database"
+
+    # =====================================================================
+    def _resultBytes(self):
+        """About how many bytes the last result took on the network: its values (measured on a sample of rows) plus per-row framing."""
+        try:
+            result = self.pgresult
+            if result is None: return 0
+            nRows, nFields = result.ntuples, result.nfields
+            if not nRows or not nFields: return 0
+            sampled = min(nRows, self.SAMPLE_ROWS)
+            valueBytes = sum(len(result.get_value(row, field) or b"") for row in range(sampled) for field in range(nFields))
+            # each row is a message: 5 bytes of header, 2 for the field count, 4 per field for its length
+            return round(valueBytes * nRows / sampled) + nRows * (7 + 4 * nFields)
+        except Exception:
+            return 0  # only a report: never let measuring fail a query
+
+
 class pglPostgresTransport:
     """Open direct or SSH-tunneled PostgreSQL connections.
 
@@ -97,7 +162,9 @@ class pglPostgresTransport:
     @staticmethod
     @contextmanager
     def _direct(options):
-        connection = psycopg.connect(**options)
+        host = options.get("host", "")
+        with _pglNetworkActivity.waiting(f"Logging in to the database on {host}", host):
+            connection = psycopg.connect(**options)
 
         try:
             yield connection
@@ -214,13 +281,14 @@ class pglPostgresTransport:
 
             try:
                 deadline = time.monotonic() + postgres.connectTimeoutSeconds
-                while not cls._masterAlive(ssh, master):
-                    if process.poll() is not None:
-                        detail = cls._sshDiagnostic(diagnostic)
-                        raise RuntimeError(f"SSH tunnel failed: {detail or 'SSH exited before the tunnel was ready.'}")
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("Timed out waiting for the SSH tunnel.")
-                    time.sleep(0.05)
+                with _pglNetworkActivity.waiting(f"Opening an SSH connection to {postgres.sshHost}", postgres.sshHost):
+                    while not cls._masterAlive(ssh, master):
+                        if process.poll() is not None:
+                            detail = cls._sshDiagnostic(diagnostic)
+                            raise RuntimeError(f"SSH tunnel failed: {detail or 'SSH exited before the tunnel was ready.'}")
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Timed out waiting for the SSH tunnel.")
+                        time.sleep(0.05)
             except BaseException:
                 cls._stopMaster(master)
                 raise
@@ -267,7 +335,8 @@ class pglPostgresTransport:
             # verification, while connecting to the local tunnel.
             tunnelOptions["hostaddr"] = "127.0.0.1"
             tunnelOptions["port"] = localPort
-            return psycopg.connect(**tunnelOptions)
+            with _pglNetworkActivity.waiting(f"Logging in to the database on {postgres.sshHost}", postgres.sshHost):
+                return psycopg.connect(**tunnelOptions)
 
         if cls._sshControlMasterSupported():
             master = cls._sshMaster(ssh, postgres)
@@ -611,8 +680,9 @@ class pglPostgres(pglTraitSettings):
         try:
             master = pglPostgresTransport._sshMaster(ssh, server)
             path = unquote(url.path)
-            result = subprocess.run([ssh, "-S", master["controlPath"], server.sshHost, "cat -- " + shlex.quote(path)],
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=cls.CONNECT_TIMEOUT_SECONDS, check=False)
+            with _pglNetworkActivity.waiting(f"Reading the database configuration from {server.sshHost}", server.sshHost):
+                result = subprocess.run([ssh, "-S", master["controlPath"], server.sshHost, "cat -- " + shlex.quote(path)],
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=cls.CONNECT_TIMEOUT_SECONDS, check=False)
         except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
             return None
         if result.returncode != 0:
@@ -1909,6 +1979,9 @@ class pglPostgres(pglTraitSettings):
                 cursor.nextset()
                 database, connectedUser, schemaExists, currentSchema = cursor.fetchone()
                 _pglNetworkActivity.recordRoundTrip(self._networkHost, time.monotonic() - roundTripStart)
+                # from here on, report this connection's queries as network activity
+                connection._pglNetworkHost = self._networkHost
+                connection.cursor_factory = _pglReportingCursor
 
                 if (database, connectedUser) != (self.databaseName, databaseUser):
                     raise RuntimeError(f"Unexpected connection identity: {(database, connectedUser)}")

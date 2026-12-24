@@ -16,12 +16,13 @@ import re
 from pathlib import Path
 import subprocess
 import sys
+import time
 from threading import Lock, Thread, local
 
 from datetime import datetime
 
 from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
@@ -778,6 +779,16 @@ class _pglSessionGraph(QGraphicsView):
 ###########################################################################
 # Database viewer
 ###########################################################################
+class _pglLeftElidedLabel(QLabel):
+    """A one-line label that, when its text is too long, cuts it at the left with "…", keeping the end (e.g. the round trip) in view."""
+    # =====================================================================
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.ElideLeft, rect.width())
+        self.style().drawItemText(painter, rect, int(self.alignment()), self.palette(), self.isEnabled(), text, QPalette.WindowText)
+
+
 class pglDatabaseViewer(QDialog):
     statusReady = Signal(int, str, bool, object)
     sessionsReady = Signal(int, str, object, str)
@@ -796,6 +807,8 @@ class pglDatabaseViewer(QDialog):
     PRELOAD_DELAY_MS = 1000
     # how often the network activity at the right of the info bar updates
     NETWORK_POLL_MS = 250
+    # the network activity pane's width when first shown (room for a download line)
+    NETWORK_PANE_WIDTH = 560
 
     # =====================================================================
     def __init__(self):
@@ -832,6 +845,8 @@ class pglDatabaseViewer(QDialog):
             QComboBox#viewSelector:focus { border-color: #4a8cff; }
             QLabel#stateLine { color: #eaecef; font-size: 14px; }
             QLabel#networkLine { color: #a8adb5; }
+            QSplitter#statusSplitter::handle { background-color: transparent; }
+            QSplitter#statusSplitter::handle:hover { background-color: #34373c; }
             QSplitter::handle { background-color: #3a3d42; }
             QSplitter::handle:hover { background-color: #4a4d53; }
             QToolButton {
@@ -860,8 +875,9 @@ class pglDatabaseViewer(QDialog):
         self.statusLabel.setTextFormat(Qt.RichText)
         self.statusLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         # network activity at the right: what is being downloaded, and the link's round trip and speed (updateNetwork)
-        self.networkLabel = QLabel()
+        self.networkLabel = _pglLeftElidedLabel()
         self.networkLabel.setObjectName("networkLine")
+        self.networkLabel.setContentsMargins(10, 0, 0, 0)  # space after the divider's arrow
         self.networkLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         networkFont = QFont(self.networkLabel.font())
         networkFont.setPixelSize(13)
@@ -870,9 +886,15 @@ class pglDatabaseViewer(QDialog):
         except (AttributeError, TypeError):
             pass
         self.networkLabel.setFont(networkFont)
+        # the divider's width sets the label's: text too long for it is cut at the left, so the round trip stays at the far right
+        self.networkLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        # the network activity is a pane beside the status, with an arrow to close it (its updates can distract) or drag to resize
+        self.statusSplitter = _pglPaneSplitter(Qt.Horizontal, self.networkLabel, self.statusLabel, self.NETWORK_PANE_WIDTH,
+                                               paneName="network activity", workspaceName="the database status", workspaceCollapsible=False)
+        self.statusSplitter.setObjectName("statusSplitter")
+        self.statusSplitter.tab.setFixedSize(14, 20)  # short enough for the one-line bar
         infoLayout.addWidget(self.databaseSelector)
-        infoLayout.addWidget(self.statusLabel, stretch=1)
-        infoLayout.addWidget(self.networkLabel)
+        infoLayout.addWidget(self.statusSplitter, stretch=1)
         self.startButton = QPushButton("Start postgres")
         self.startButton.setAutoDefault(False)
         self.startButton.clicked.connect(self.startPostgres)
@@ -1052,6 +1074,7 @@ class pglDatabaseViewer(QDialog):
         if isinstance(geometry, QByteArray): self.restoreGeometry(geometry)
         self.topSplitter.restorePane(self.preferences)
         self.rightSplitter.restorePane(self.preferences)
+        self.statusSplitter.restorePane(self.preferences)
         # the scans shown beside the runs (all, or only those matched to runs), and the session and run views, chosen last time
         if self.preferences.value("scanMode") in dict(_pglSessionGraph.SCAN_MODES): self.sessionGraph.scanMode = self.preferences.value("scanMode")
         for kind in ("session", "run", "scan"):
@@ -1067,6 +1090,7 @@ class pglDatabaseViewer(QDialog):
         self.preferences.setValue("geometry", self.saveGeometry())
         self.topSplitter.savePane(self.preferences)
         self.rightSplitter.savePane(self.preferences)
+        self.statusSplitter.savePane(self.preferences)
         self.preferences.sync()
         if self.preferences.status() != QSettings.NoError:
             pglMessages.warning("Could not save database viewer preferences. Check access to the user preferences directory.")
@@ -1203,7 +1227,7 @@ class pglDatabaseViewer(QDialog):
     @Slot(int, str, bool, object)
     def updateNetwork(self):
         """Show network activity at the right of the info bar (polled): a download in progress with its
-        bytes, percent and speed; otherwise the last measured download speed. The database link's round trip
+        bytes, percent and speed, or a database query or login with how long it has taken so far; otherwise the last measured download speed. The database link's round trip
         always comes last, so it stays at the far right whatever else is shown."""
         snapshot = _pglNetworkActivity.snapshot()
         formatBytes = _pglNetworkActivity.formatBytes
@@ -1217,7 +1241,9 @@ class pglDatabaseViewer(QDialog):
             # the oldest transfer, with a count of any others alongside
             transfer = transfers[0]
             done, total = transfer["done"], transfer["total"]
-            amount = f"{formatBytes(done)} / {formatBytes(total)} ({100 * done / total:.0f}%)" if total else f"{formatBytes(done)} received"
+            if total: amount = f"{formatBytes(done)} / {formatBytes(total)} ({100 * done / total:.0f}%)"
+            elif done: amount = f"{formatBytes(done)} received"
+            else: amount = f"{time.monotonic() - transfer['started']:.1f} s"  # a wait, or a query whose result has not arrived: how long so far
             activity = f"{transfer['description']} — {amount}"
             if len(transfers) > 1: activity += f" (+{len(transfers) - 1} more)"
             parts = [activity]
