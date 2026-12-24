@@ -5194,6 +5194,78 @@ class pglDatabase:
             else: summary["bySubject"][subject if subject is not None else "Unknown"] = {"rawSessions": int(rawSessions), "checkpoints": int(checkpoints)}
         return summaries
 
+    # ++++++++++++++++++++++++++++ _readSessionStorage +++++++++++++++++++++++++++
+    @staticmethod
+    def _readSessionStorage(postgres, sessionIDs, *, sslRootCert=None):
+        """What the database stores for some sessions: the files each links, which are new in it, their sizes and which sessions use them, in one read-only snapshot.
+
+        Used by the database viewer's Storage view. Reads only the catalog
+        (no payloads). A derived checkpoint links most of its parent's files,
+        so a file can be linked by many sessions: names are read only for the
+        files new in each session (not linked by its parent), and users tells
+        which files only these sessions use (what permanent removal of the
+        deleted ones would free).
+
+        Returns:
+            dict: files ({sessionID: [fileID]}: every file it links), newFiles
+            ({sessionID: [{name, fileID, role}]}: the files its parent does
+            not link, by name; all of a raw session's), sizes ({fileID:
+            bytes}), users ({fileID: sorted IDs of the sessions not deleted
+            that link it, these or any other}) and database ({fileCount,
+            sizeBytes}: every file not deleted). None if the connection was
+            cancelled.
+        """
+        from psycopg.rows import tuple_row
+
+        sessionIDs = sorted({int(sessionID) for sessionID in sessionIDs})
+        sessions = sql.Identifier(postgres.databaseSchema, "session")
+        links = sql.Identifier(postgres.databaseSchema, "session_files")
+        files = sql.Identifier(postgres.databaseSchema, "files")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            with connection.transaction():
+                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                with connection.cursor(row_factory=tuple_row) as cursor:
+                    # each session's files, as one array per session (compact over a slow link)
+                    cursor.execute(sql.SQL("""
+                        SELECT link.session_id, array_agg(link.file_id ORDER BY link.file_id)
+                        FROM {links} AS link
+                        JOIN {files} AS content ON content.file_id = link.file_id
+                        WHERE link.session_id = ANY(%s::bigint[]) AND link.deleted_at IS NULL AND content.deleted_at IS NULL
+                        GROUP BY link.session_id
+                    """).format(links=links, files=files), (sessionIDs,))
+                    bySession = {sessionID: [] for sessionID in sessionIDs}
+                    for sessionID, fileIDs in cursor.fetchall(): bySession[sessionID] = list(fileIDs)
+                    # the files new in each session: those its parent does not link
+                    cursor.execute(sql.SQL("""
+                        SELECT link.session_id, link.name, link.file_id, link.role
+                        FROM {links} AS link
+                        JOIN {sessions} AS checkpoint ON checkpoint.session_id = link.session_id
+                        WHERE link.session_id = ANY(%s::bigint[]) AND link.deleted_at IS NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM {links} AS parent
+                              WHERE parent.session_id = checkpoint.parent_session_id AND parent.file_id = link.file_id AND parent.deleted_at IS NULL
+                          )
+                        ORDER BY link.session_id, link.name
+                    """).format(links=links, sessions=sessions), (sessionIDs,))
+                    newFiles = {sessionID: [] for sessionID in sessionIDs}
+                    for sessionID, name, fileID, role in cursor.fetchall(): newFiles[sessionID].append({"name": name, "fileID": fileID, "role": role})
+                    # each file's size, and every session not deleted that links it (these, or others sharing the content)
+                    fileIDs = sorted({fileID for fileList in bySession.values() for fileID in fileList})
+                    cursor.execute(sql.SQL("""
+                        SELECT content.file_id, content.size_bytes, array_agg(DISTINCT link.session_id ORDER BY link.session_id) FILTER (WHERE checkpoint.session_id IS NOT NULL)
+                        FROM {files} AS content
+                        JOIN {links} AS link ON link.file_id = content.file_id AND link.deleted_at IS NULL
+                        LEFT JOIN {sessions} AS checkpoint ON checkpoint.session_id = link.session_id AND checkpoint.deleted_at IS NULL
+                        WHERE content.file_id = ANY(%s::bigint[])
+                        GROUP BY content.file_id, content.size_bytes
+                    """).format(files=files, links=links, sessions=sessions), (fileIDs,))
+                    sizes, users = {}, {}
+                    for fileID, size, sessionList in cursor.fetchall(): sizes[fileID], users[fileID] = int(size), list(sessionList or [])
+                    cursor.execute(sql.SQL("SELECT count(*), coalesce(sum(size_bytes), 0) FROM {} WHERE deleted_at IS NULL").format(files))
+                    fileCount, sizeBytes = cursor.fetchone()
+        return {"files": bySession, "newFiles": newFiles, "sizes": sizes, "users": users, "database": {"fileCount": int(fileCount), "sizeBytes": int(sizeBytes)}}
+
     # ++++++++++++++++++++++++++ _readExperimentSessions +++++++++++++++++++++++++
     @staticmethod
     def _readExperimentSessions(postgres, experimentName, *, sslRootCert=None):
@@ -17109,8 +17181,16 @@ class pglDatabase:
     # ++++++++++++++++++++++ _changeSessionDeletionState ++++++++++++++++++++++
     # Direct callers in this module: deleteSession, undeleteSession.
     @classmethod
-    def _changeSessionDeletionState(cls, sessionID, *, deleted, deleteDownstreamSessions=False, settings=None, settingsName=None, sslRootCert=None):
-        """Settings-based lifecycle wrapper with confirmation and commit handling."""
+    def _changeSessionDeletionState(cls, sessionID, *, deleted, deleteDownstreamSessions=False, settings=None, settingsName=None, sslRootCert=None, confirm=None):
+        """Settings-based lifecycle wrapper with confirmation and commit handling.
+
+        confirm: asks to delete a session with its downstream sessions, as
+        confirm(sessionID, candidates, databaseLabel=...) -> True to go ahead
+        (candidates: the session records to be newly deleted); by default
+        _confirmSessionDeletion, which asks for 'yes' typed in the terminal.
+        The database viewer passes its own, after asking in a dialog. The
+        deletion set is rechecked after confirmation either way.
+        """
         from .pglPostgres import pglPostgres
 
         if isinstance(sessionID, bool) or not isinstance(sessionID, int) or not 0 <= sessionID <= 9223372036854775807:
@@ -17163,7 +17243,7 @@ class pglDatabase:
                     return False
 
                 databaseLabel = f"{postgres.databaseName}.{postgres.databaseSchema}"
-                confirmed = cls._confirmSessionDeletion(sessionID, candidates, databaseLabel=databaseLabel)
+                confirmed = (confirm or cls._confirmSessionDeletion)(sessionID, candidates, databaseLabel=databaseLabel)
 
                 if confirmed is not True:
                     return False

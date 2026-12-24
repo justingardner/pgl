@@ -847,6 +847,93 @@ class _pglLeftElidedLabel(QLabel):
         self.style().drawItemText(painter, rect, int(self.alignment()), self.palette(), self.isEnabled(), text, QPalette.WindowText)
 
 
+class _pglLineagePage(QWidget):
+    """A right-pane page about a session and its lineage (the Cache and Storage views).
+
+    A heading, then one row per group of sessions (the session, those
+    downstream of it, its raw session's whole lineage) with values in
+    columns and a button, a line about the whole cache or database with
+    its own buttons, and the details below, between rule lines.
+
+    groups: the rows' keys. columns: the values' column names (None: one
+    column without a name). buttonText and pressed (called with a row's
+    key): the rows' buttons. wholeButtons: the buttons beside the whole line.
+    """
+
+    # =====================================================================
+    def __init__(self, groups, *, columns=None, buttonText, pressed, wholeButtons=()):
+        super().__init__()
+        self.setObjectName("cachePage")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.heading = QLabel(); self.heading.setObjectName("cacheHeading")
+        layout.addWidget(self.heading)
+        layout.addWidget(self.rule())
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 2); grid.setHorizontalSpacing(14); grid.setVerticalSpacing(4)
+        first = 0
+        if columns:
+            for column, name in enumerate(columns):
+                label = QLabel(name); label.setObjectName("cacheNote"); label.setAlignment(Qt.AlignRight | Qt.AlignBottom)
+                grid.addWidget(label, 0, column + 1)
+            first = 1
+        self.rows = {}
+        for row, key in enumerate(groups):
+            title = QLabel(); title.setObjectName("cacheGroup"); title.setWordWrap(True)
+            values = [QLabel() for _ in (columns or [None])]
+            button = QPushButton(buttonText[key] if isinstance(buttonText, dict) else buttonText); button.setAutoDefault(False); button.setEnabled(False)
+            button.clicked.connect(partial(pressed, key))
+            grid.addWidget(title, first + row, 0)
+            for column, value in enumerate(values):
+                value.setObjectName("cacheBytes"); value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                grid.addWidget(value, first + row, column + 1)
+            grid.addWidget(button, first + row, len(values) + 1)
+            self.rows[key] = (title, values, button)
+        grid.setColumnStretch(0, 1)
+        layout.addLayout(grid)
+        layout.addWidget(self.rule())
+        whole = QHBoxLayout()
+        self.wholeNote = QLabel(); self.wholeNote.setObjectName("cacheNote"); self.wholeNote.setWordWrap(True)
+        whole.addWidget(self.wholeNote, stretch=1)
+        for button in wholeButtons: whole.addWidget(button)
+        layout.addLayout(whole)
+        # a heavier line between the header and the details below
+        layout.addWidget(self.rule(2))
+        self.text = QLabel()
+        self.text.setObjectName("runPrint")
+        self.text.setTextFormat(Qt.RichText)
+        self.text.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        details = QWidget()
+        details.setObjectName("runDetails")
+        QVBoxLayout(details).addWidget(self.text)
+        scroll = QScrollArea()
+        scroll.setObjectName("runDisplay")
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(details)
+        layout.addWidget(scroll, stretch=1)
+
+    # =====================================================================
+    @staticmethod
+    def rule(height=1):
+        line = QFrame(); line.setObjectName("cacheRule"); line.setFixedHeight(height)
+        return line
+
+    # =====================================================================
+    @staticmethod
+    def groupTitle(name, detail):
+        """A row's title: its name in bold, a detail in gray below."""
+        return f'<b>{escape(name)}</b><br><span style="color: #9aa0a6;">{escape(detail)}</span>'
+
+    # =====================================================================
+    def clearRows(self):
+        for title, values, button in self.rows.values():
+            for value in values: value.setText("")
+            button.setEnabled(False)
+
+
+###########################################################################
 class pglDatabaseViewer(QDialog):
     statusReady = Signal(int, str, bool, object)
     sessionsReady = Signal(int, str, object, str)
@@ -857,14 +944,17 @@ class pglDatabaseViewer(QDialog):
     scanMatchesKnown = Signal(int, object, object)
     volumesFetched = Signal(int, object, object)
     cacheRead = Signal(int, object, object, object)
+    storageRead = Signal(int, int, object, object)
+    storageDeleted = Signal(int, object, object)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default.
-    # Cache shows what the local cache keeps for the session and its lineage, with buttons to clear it
+    # Cache shows what the local cache keeps for the session and its lineage, with buttons to clear it;
+    # Storage what the database stores for them, with buttons to delete those sessions
     # the Cache view's groups of sessions: the session, those downstream of it, and every session from its raw session
     CACHE_GROUPS = ("session", "downstream", "lineage")
     SESSION_VIEWS = (("Summary", "summary"), ("session.print()", "print"), ("session.display()", "display"),
-                     ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"), ("Cache", "cache"))
-    RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"), ("Cache", "cache"))
-    SCAN_VIEWS = (("Summary", "summary"), ("mri.print()", "print"), ("mri.printDicom()", "dicom"), ("Cache", "cache"))
+                     ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"), ("Cache", "cache"), ("Storage", "storage"))
+    RUN_VIEWS = (("Summary", "summary"), ("run.print()", "print"), ("run.display()", "display"), ("Cache", "cache"), ("Storage", "storage"))
+    SCAN_VIEWS = (("Summary", "summary"), ("mri.print()", "print"), ("mri.printDicom()", "dicom"), ("Cache", "cache"), ("Storage", "storage"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
     # how often the network activity at the right of the info bar updates
@@ -1043,35 +1133,7 @@ class pglDatabaseViewer(QDialog):
         self.runDisplay.setObjectName("runDisplay")
         self.runDisplay.setWidgetResizable(True)
         self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        # the Cache view: what the local cache holds, with buttons to clear it and set its limits
-        self.cachePage = QWidget()
-        self.cachePage.setObjectName("cachePage")
-        cacheLayout = QVBoxLayout(self.cachePage)
-        cacheLayout.setContentsMargins(0, 0, 0, 0)
-        # the header: what the session, the sessions downstream of it, and its raw session's whole lineage keep in the cache, each with a button to clear it
-        def rule(height=1):
-            line = QFrame(); line.setObjectName("cacheRule"); line.setFixedHeight(height)
-            return line
-        self.cacheHeading = QLabel(); self.cacheHeading.setObjectName("cacheHeading")
-        cacheLayout.addWidget(self.cacheHeading)
-        cacheLayout.addWidget(rule())
-        groups = QGridLayout()
-        groups.setContentsMargins(0, 2, 0, 2); groups.setHorizontalSpacing(14); groups.setVerticalSpacing(4)
-        self.cacheGroupRows = {}
-        for row, key in enumerate(self.CACHE_GROUPS):
-            title = QLabel(); title.setObjectName("cacheGroup"); title.setWordWrap(True)
-            size = QLabel(); size.setObjectName("cacheBytes"); size.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            button = QPushButton("Clear"); button.setAutoDefault(False); button.setEnabled(False)
-            button.clicked.connect(partial(self.clearCacheGroup, key))
-            groups.addWidget(title, row, 0); groups.addWidget(size, row, 1); groups.addWidget(button, row, 2)
-            self.cacheGroupRows[key] = (title, size, button)
-        groups.setColumnStretch(0, 1)
-        cacheLayout.addLayout(groups)
-        cacheLayout.addWidget(rule())
-        # the whole cache (every database and session): its disk use, Clear all and the limits
-        wholeCache = QHBoxLayout()
-        self.wholeCacheNote = QLabel(); self.wholeCacheNote.setObjectName("cacheNote"); self.wholeCacheNote.setWordWrap(True)
-        wholeCache.addWidget(self.wholeCacheNote, stretch=1)
+        # the Cache view: what the local cache keeps for the session, those downstream of it and its raw session's whole lineage, each with a button to clear it
         self.clearCacheButton = QPushButton("Clear all")
         self.clearCacheButton.setAutoDefault(False)
         self.clearCacheButton.setToolTip("Remove everything in the cache folder (every database and session); files are downloaded again when next needed")
@@ -1080,27 +1142,16 @@ class pglDatabaseViewer(QDialog):
         self.cacheSettingsButton.setAutoDefault(False)
         self.cacheSettingsButton.setToolTip("Limit the cache's size per session or in total (the least recently used files are removed first)")
         self.cacheSettingsButton.clicked.connect(self.editCacheLimits)
-        wholeCache.addWidget(self.clearCacheButton); wholeCache.addWidget(self.cacheSettingsButton)
-        cacheLayout.addLayout(wholeCache)
-        # a heavier line between the header and the details below
-        cacheLayout.addWidget(rule(2))
-        self.cacheText = QLabel()
-        self.cacheText.setObjectName("runPrint")
-        self.cacheText.setTextFormat(Qt.RichText)
-        self.cacheText.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.cacheText.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        cacheDetails = QWidget()
-        cacheDetails.setObjectName("runDetails")
-        QVBoxLayout(cacheDetails).addWidget(self.cacheText)
-        cacheScroll = QScrollArea()
-        cacheScroll.setObjectName("runDisplay")
-        cacheScroll.setWidgetResizable(True)
-        cacheScroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        cacheScroll.setWidget(cacheDetails)
-        cacheLayout.addWidget(cacheScroll, stretch=1)
+        self.cachePage = _pglLineagePage(self.CACHE_GROUPS, buttonText="Clear", pressed=self.clearCacheGroup, wholeButtons=(self.clearCacheButton, self.cacheSettingsButton))
+        self.cacheHeading, self.wholeCacheNote, self.cacheText = self.cachePage.heading, self.cachePage.wholeNote, self.cachePage.text
+        self.cacheGroupRows = {key: (title, values[0], button) for key, (title, values, button) in self.cachePage.rows.items()}
+        # the Storage view: what the database stores for them, each with a button to delete those sessions
+        self.storagePage = _pglLineagePage(self.CACHE_GROUPS, columns=("Total", "Unique"), pressed=self.deleteStorageGroup,
+                                           buttonText={"session": "Delete session…", "downstream": "Delete downstream…", "lineage": "Delete lineage…"})
+        self.storageShown, self.storagePlan = None, None
         # the session the Cache view shows, and the cache areas of each of its groups (to clear)
         self.cacheShown, self.cacheGroupAreas = None, {}
-        for widget in (self.paneMessage, self.runDisplay, self.cachePage): self.paneStack.addWidget(widget)
+        for widget in (self.paneMessage, self.runDisplay, self.cachePage, self.storagePage): self.paneStack.addWidget(widget)
         paneLayout.addLayout(titleRow)
         paneLayout.addWidget(self.paneStack, stretch=1)
         self.showPaneMessage("")
@@ -1166,6 +1217,8 @@ class pglDatabaseViewer(QDialog):
         self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
         self.volumesFetched.connect(self.showVolumes, Qt.QueuedConnection)
         self.cacheRead.connect(self.receiveCache, Qt.QueuedConnection)
+        self.storageRead.connect(self.receiveStorage, Qt.QueuedConnection)
+        self.storageDeleted.connect(self.storageSessionsDeleted, Qt.QueuedConnection)
         # scans being fetched for the volume viewer: request number: (progress dialog, sessionID); a canceled request is removed
         self.volumeRequests = {}
         self.volumeRequestNumbers = count()
@@ -2063,6 +2116,9 @@ class pglDatabaseViewer(QDialog):
         if mode == "cache":
             self.showCache(sessionID, runIndex)
             return
+        if mode == "storage":
+            self.showStorage(sessionID, runIndex)
+            return
         if runIndex is None:
             self.updateSessionViews(sessionID)
             problem = self.sessionViewProblem(sessionID, mode)
@@ -2193,7 +2249,7 @@ class pglDatabaseViewer(QDialog):
 
         def count(numbers): return f"{len(numbers)} session{'s' if len(numbers) != 1 else ''}"
         rawText = f"raw session {raw}" if isRaw else f"session {raw} (the earliest read)"
-        def title(name, detail): return f'<b>{name}</b><br><span style="color: #9aa0a6;">{detail}</span>'
+        title = _pglLineagePage.groupTitle
         titles = {"session": title("This session", f"session {sessionID} alone"),
                   "downstream": title("Downstream", f"{count(downstream)} derived from session {sessionID}" if downstream else f"none derived from session {sessionID}"),
                   "lineage": title("Whole lineage", f"{count(lineage)} from {rawText}, including the above")}
@@ -2248,6 +2304,225 @@ class pglDatabaseViewer(QDialog):
         answer = QMessageBox.question(self, "Clear cache", f"Remove everything in the cache folder (every database and session)?\n\n{cache.root}\n\nFiles are downloaded again when next needed.")
         if answer != QMessageBox.Yes: return
         self.runCacheClear(cache, None)
+
+    # =====================================================================
+    def showStorage(self, sessionID, runIndex):
+        """The Storage view: what the database stores for the session, the sessions downstream of it and its raw session's lineage (read on a thread from the catalog, no payloads), with buttons to delete each."""
+        if runIndex is None: self.updateSessionViews(sessionID)
+        self.setPaneTitle("Storage", selector=self.viewSelector(runIndex))
+        self.paneStack.setCurrentWidget(self.storagePage)
+        page = self.storagePage
+        self.storageShown, self.storagePlan = sessionID, None
+        page.heading.setText(f"Stored in {self.databaseSelector.currentText()} for session {sessionID} and its lineage")
+        page.clearRows()
+        page.wholeNote.setText("")
+        postgres = self.connectedPostgres
+        if postgres is None:
+            page.text.setText(self.ansiToHtml("Not connected to a database."))
+            return
+        page.text.setText(self.ansiToHtml("Reading the database…"))
+        raw, isRaw, downstream, lineage = self.sessionLineage(sessionID)
+        generation = self.sessionGeneration
+
+        def read():
+            with pglMessages.collectWarnings() as warnings:
+                try:
+                    result = pglDatabase._readSessionStorage(postgres, set(lineage) | {sessionID})
+                    problem = None if result is not None else (warnings[-1] if warnings else "The connection was cancelled.")
+                except Exception as error:
+                    result, problem = None, f"Could not read what the database stores: {pglMessages.formatError(error)}"
+            try:
+                self.storageRead.emit(generation, sessionID, result, problem)
+            except RuntimeError:
+                pass  # The viewer closed while the database was responding.
+        Thread(target=read, name="pglDatabaseStorage", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, int, object, object)
+    def receiveStorage(self, generation, sessionID, result, problem):
+        """Show what the database stores for the session and its lineage, if the Storage view still shows that session."""
+        if generation != self.sessionGeneration or self.shownRun is None or self.shownRun[2] != "storage" or self.storageShown != sessionID: return
+        page = self.storagePage
+        if result is None:
+            page.text.setText(self.ansiToHtml(problem))
+            return
+        formatBytes = _pglCache.formatBytes
+        files, newFiles, sizes, users = result["files"], result["newFiles"], result["sizes"], result["users"]
+        raw, isRaw, downstream, lineage = self.sessionLineage(sessionID)
+        members = {"session": [sessionID], "downstream": downstream, "lineage": lineage}
+
+        def linkedFiles(numbers): return {fileID for number in numbers for fileID in files.get(number, [])}
+        def uniqueFiles(numbers):
+            group = set(numbers)
+            return {fileID for fileID in linkedFiles(numbers) if set(users.get(fileID, [])) <= group}
+        def total(fileIDs): return sum(sizes.get(fileID, 0) for fileID in fileIDs)
+        def count(numbers): return f"{len(numbers)} session{'s' if len(numbers) != 1 else ''}"
+        rawText = f"raw session {raw}" if isRaw else f"session {raw} (the earliest read)"
+
+        # the header: each group's total and unique files, and a button to delete its sessions
+        title = _pglLineagePage.groupTitle
+        titles = {"session": title("This session", f"session {sessionID} alone"),
+                  "downstream": title("Downstream", f"{count(downstream)} derived from session {sessionID}" if downstream else f"none derived from session {sessionID}"),
+                  "lineage": title("Whole lineage", f"{count(lineage)} from {rawText}, including the above")}
+        # what each button deletes: (session, with its downstream sessions) for each deletion, and every session that goes
+        records = {record["sessionID"]: record for records in self.sessionCache.values() for record in records}
+        children = [number for number in downstream if records.get(number, {}).get("parentID") == sessionID]
+        self.storagePlan = {"session": ([(sessionID, bool(downstream))], [sessionID] + downstream),
+                            "downstream": ([(child, True) for child in children], downstream),
+                            "lineage": ([(raw, True)], lineage)}
+        tips = {"session": f"Delete session {sessionID}" + (f" and the {count(downstream)} downstream of it (a session cannot be deleted while sessions derived from it remain)" if downstream else ""),
+                "downstream": f"Delete the {count(downstream)} downstream of session {sessionID}, keeping it",
+                "lineage": f"Delete all {count(lineage)} from {rawText}"}
+        for key, (titleLabel, (linkedLabel, uniqueLabel), button) in page.rows.items():
+            numbers = members[key]
+            titleLabel.setText(titles[key])
+            linkedLabel.setText(formatBytes(total(linkedFiles(numbers))))
+            linkedLabel.setToolTip(f"Every file these sessions link, counted once ({len(linkedFiles(numbers)):,} files); derived sessions link most of their parent's files")
+            uniqueLabel.setText(formatBytes(total(uniqueFiles(numbers))))
+            uniqueLabel.setToolTip(f"Unique files, used by no session outside these ({len(uniqueFiles(numbers)):,}): what permanently removing these sessions, once deleted, would free")
+            button.setEnabled(bool(numbers))
+            button.setToolTip(tips[key] if numbers else "No sessions")
+        database = result["database"]
+        page.wholeNote.setText(f"Whole database: {formatBytes(database['sizeBytes'])} in {database['fileCount']:,} files")
+        page.wholeNote.setToolTip("Every file stored in the database (not deleted), for every session")
+
+        # the details: the session, those downstream, and the rest of the lineage, each session listed once with the files new in it
+        known = {record["sessionID"]: (experiment, record) for experiment, records in self.sessionCache.items() for record in records}
+        rest = [number for number in lineage if number != sessionID and number not in downstream]
+        sections = ((f"This session: session {sessionID}", [sessionID]), (f"Downstream of session {sessionID}", downstream),
+                    (f"The rest of the lineage from {rawText} (upstream and other branches)", rest))
+        sessionBlocks = {number: self.storageSessionLines(number, known.get(number), files, newFiles, sizes, users) for number in set(lineage) | {sessionID}}
+        # one column width for every session, so their sizes line up
+        width = max([len(name) for block in sessionBlocks.values() for name in block[1]] + [len(item) - 3 for block in sessionBlocks.values() for _, _, items in block[1].values() for item, _ in items] + [len("Session metadata")])
+        line = "─" * 56
+        blocks = []
+        for heading, numbers in sections:
+            parts = [["\x1b[1m" + line, f"{heading} — {formatBytes(total(linkedFiles(numbers)))} total, {formatBytes(total(uniqueFiles(numbers)))} unique", line + "\x1b[0m"]]
+            if not numbers: parts.append(["    No sessions."])
+            parts += [self.storageSessionText(sessionBlocks[number], width) for number in numbers]
+            blocks.append("\n".join(parts[0]) + "\n" + "\n\n".join("\n".join(part) for part in parts[1:]))
+        page.text.setText(self.ansiToHtml("\n\n".join(blocks)))
+
+    # =====================================================================
+    @staticmethod
+    def storageSessionLines(number, known, files, newFiles, sizes, users):
+        """One session's part of the Storage details: (its heading lines, {kind: [count, bytes, [[item, bytes]]]}) for the files new in it (not linked by its parent)."""
+        formatBytes = _pglCache.formatBytes
+        # each file once (the same content can be linked under two names)
+        linked = sorted(set(files.get(number, [])))
+        new = newFiles.get(number, [])
+        newIDs = {record["fileID"] for record in new}
+        own = [fileID for fileID in linked if users.get(fileID, []) == [number]]
+        experiment, record = known if known else (None, {})
+        parentID = record.get("parentID")
+        name = record.get("checkpointName") or ("raw" if record.get("origin") == "raw" else None)
+        title = f"Session {number}" + (f" ({name})" if name else "") + (f" · {experiment}" if experiment else "") + (f" · {', '.join(record['subjects'])}" if record.get("subjects") else "")
+        heading = [f"    {title} — links {len(linked):,} distinct files ({formatBytes(sum(sizes.get(fileID, 0) for fileID in linked))})",
+                   f"        new in it: {len(newIDs):,} ({formatBytes(sum(sizes.get(fileID, 0) for fileID in newIDs))}) · unique: {len(own):,} ({formatBytes(sum(sizes.get(fileID, 0) for fileID in own))})"]
+        carried = [fileID for fileID in linked if fileID not in newIDs]
+        if parentID is not None and carried: heading.append(f"        carried over from session {parentID}: {len(carried):,} ({formatBytes(sum(sizes.get(fileID, 0) for fileID in carried))})")
+
+        # the new files by kind, each run, scan or recording as one item (each derived or other file alone); long hashes shortened
+        def kindOf(path):
+            parts = path.split("/")
+            if path in ("manifest.json", "history.json"): return "Session metadata", path
+            if parts[0] == "runs" and len(parts) > 2: return "Behavioral runs", "/".join(parts[:2])
+            if parts[:2] == ["mri", "scans"] and len(parts) > 3: return "MRI scans", "/".join(parts[:3])
+            if parts[0] == "mri": return "MRI metadata", path
+            if parts[0] == "mne" and len(parts) > 2: return "MEG/EEG recordings", "/".join(parts[:2])
+            if parts[0] == "derived": return "Derived files", re.sub(r"[0-9a-f]{16,}", lambda match: match.group()[:8] + "…", path)
+            return "Other files", path
+        kinds = {}
+        for entry in new:
+            kind, item = kindOf(entry["name"])
+            size = sizes.get(entry["fileID"], 0)
+            counts = kinds.setdefault(kind, [0, 0, {}])
+            counts[0] += 1; counts[1] += size
+            counts[2][item] = counts[2].get(item, 0) + size
+        return heading, {kind: [fileCount, size, sorted(items.items())] for kind, (fileCount, size, items) in kinds.items()}
+
+    # =====================================================================
+    @staticmethod
+    def storageSessionText(block, width):
+        """Lines for one session's part of the Storage details (from storageSessionLines), its kinds' column width lined up with the others'."""
+        formatBytes = _pglCache.formatBytes
+        heading, kinds = block
+        lines = list(heading)
+        order = ["Session metadata", "Behavioral runs", "MRI metadata", "MRI scans", "MEG/EEG recordings", "Derived files", "Other files"]
+        # kinds and their items, each size in the same column
+        width = max([width] + [len(item) - 3 for _, _, items in kinds.values() for item, _ in items])
+        for kind in sorted(kinds, key=lambda name: order.index(name) if name in order else len(order)):
+            fileCount, size, items = kinds[kind]
+            lines.append(f"        {kind:<{width}}  {fileCount:>5}  {formatBytes(size):>9}")
+            if len(items) > 1 or items[0][0] != kind:
+                for item, itemSize in items: lines.append(f"            {item:<{width + 3}}  {formatBytes(itemSize):>9}")
+        return lines
+
+    # =====================================================================
+    def deleteStorageGroup(self, key):
+        """Delete one group of the Storage view (the session, those downstream of it, or the whole lineage), after asking; nothing is removed from storage."""
+        if self.storagePlan is None or self.connectedPostgres is None: return
+        deletions, sessions = self.storagePlan[key]
+        if not deletions or not sessions: return
+        database = self.databaseSelector.currentText()
+        what = {"session": f"session {self.storageShown}" + (f" and the {len(sessions) - 1} session{'s' if len(sessions) != 2 else ''} downstream of it" if len(sessions) > 1 else ""),
+                "downstream": f"the {len(sessions)} session{'s' if len(sessions) != 1 else ''} downstream of session {self.storageShown}",
+                "lineage": f"all {len(sessions)} session{'s' if len(sessions) != 1 else ''} of session {self.storageShown}'s lineage"}[key]
+        restore = ", ".join(f"pglDatabase.undeleteSession({target})" for target, _ in deletions)
+        box = QMessageBox(QMessageBox.Warning, "Delete sessions",
+                          f"Delete {what} from the database {database}?\n\nSessions: {', '.join(str(number) for number in sorted(sessions))}", parent=self)
+        box.setInformativeText(
+            "Deleting only marks these sessions as deleted: they stop appearing in lists and cannot be loaded, but their files stay in the "
+            f"database's storage, and they can be undeleted ({restore}) until they are cleared.\n\n"
+            "Clearing deleted sessions removes their files from storage for good. It is a separate step, taken by those allowed to "
+            "remove data from the database (pglDatabase.cleanStorage(removeDeleted=True)), and cannot be undone.")
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        box.button(QMessageBox.Yes).setText("Delete")
+        if box.exec() != QMessageBox.Yes: return
+        for title, values, button in self.storagePage.rows.values(): button.setEnabled(False)
+        self.storagePage.text.setText(self.ansiToHtml("Deleting…"))
+        records = {record["sessionID"]: record for records in self.sessionCache.values() for record in records}
+        approved = set(sessions)
+        settingsName, generation = database or None, self.sessionGeneration
+
+        def job():
+            outcomes, problems = [], []
+            with pglMessages.collectWarnings() as warnings:
+                for target, withDownstream in deletions:
+                    # the database's own list of what goes, checked against the sessions approved here (a session derived in an experiment not read here is not deleted unasked)
+                    def confirm(sessionID, candidates, databaseLabel=None):
+                        unasked = sorted(candidate["session_id"] for candidate in candidates if candidate["session_id"] not in approved)
+                        if unasked: problems.append(f"Session {sessionID} has downstream sessions not shown here ({', '.join(map(str, unasked))}); nothing was deleted from it.")
+                        return not unasked
+                    try:
+                        changed = pglDatabase._changeSessionDeletionState(target, deleted=True, deleteDownstreamSessions=withDownstream, settingsName=settingsName, confirm=confirm)
+                    except Exception as error:
+                        changed = None
+                        problems.append(f"Could not delete session {target}: {pglMessages.formatError(error)}")
+                    outcomes.append((target, changed))
+            try:
+                self.storageDeleted.emit(generation, outcomes, problems + list(warnings))
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        Thread(target=job, name="pglDeleteSessions", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, object, object)
+    def storageSessionsDeleted(self, generation, outcomes, problems):
+        """Sessions deleted from the Storage view: say how it went, and read the experiment's sessions again."""
+        if generation != self.sessionGeneration: return
+        deleted = [target for target, changed in outcomes if changed]
+        if deleted and not problems:
+            QMessageBox.information(self, "Delete sessions", f"Deleted (marked as deleted): session{'s' if len(deleted) != 1 else ''} {', '.join(map(str, deleted))}, with any downstream sessions.")
+        else:
+            QMessageBox.warning(self, "Delete sessions", ("Deleted: " + ", ".join(map(str, deleted)) + "\n\n" if deleted else "Nothing was deleted.\n\n") + "\n\n".join(problems or ["The database made no change."]))
+        if deleted:
+            # the sessions are read again (lineages may cross experiments), and the graph redrawn without the deleted ones
+            self.sessionCache, self.runCache = {}, {}
+            self.loadSessions()
+        elif self.shownRun is not None and self.shownRun[2] == "storage":
+            self.showStorage(self.storageShown, self.shownRun[1])
 
     # =====================================================================
     def runCacheClear(self, cache, areas):
