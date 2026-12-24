@@ -360,6 +360,8 @@ class _pglNetworkActivity:
     WINDOW_SECONDS = 3.0
     RATE_MIN_SECONDS = 0.5
     STALL_SECONDS = 3.0
+    # a wait on the main thread lasting this long prints what it is waiting for (see waiting())
+    NOTICE_SECONDS = 2.0
 
     # =====================================================================
     @classmethod
@@ -409,12 +411,26 @@ class _pglNetworkActivity:
     # =====================================================================
     @classmethod
     @contextmanager
-    def waiting(cls, description, host):
-        """Report a network wait that moves no counted data (e.g. logging in to a server) while the block runs."""
+    def waiting(cls, description, host, timeoutSeconds=None):
+        """Report a network wait that moves no counted data (e.g. logging in to a server) while the block runs.
+
+        On the main thread, where someone is usually waiting at a prompt, a wait
+        lasting NOTICE_SECONDS prints what it is waiting for and, given
+        timeoutSeconds, how long it waits for a response. Waits that finish sooner
+        print nothing. Worker threads (e.g. the database viewer's) show waits
+        in their own displays instead.
+        """
         token = cls.start(description, host, direction="wait")
+        notice = None
+        if threading.current_thread() is threading.main_thread():
+            limit = f" (times out after {timeoutSeconds:g} s without a response)" if timeoutSeconds else ""
+            notice = threading.Timer(cls.NOTICE_SECONDS, lambda: print(f"⏳ {description}...{limit}", flush=True))
+            notice.daemon = True
+            notice.start()
         try:
             yield
         finally:
+            if notice is not None: notice.cancel()
             cls.finish(token)
 
     # =====================================================================

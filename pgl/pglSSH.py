@@ -706,7 +706,7 @@ class pglSSHFilesystem(SFTPFileSystem):
     # +++++++++++++++++++++++++++++ _connect ++++++++++++++++++++++++++++++++
     def _connect(self):
         """Connect (see _connectNow), reported as network activity while it waits."""
-        with _pglNetworkActivity.waiting(f"Connecting to storage on {self._accessConfiguration['host']}", self._accessConfiguration["host"]):
+        with _pglNetworkActivity.waiting(f"Connecting to storage on {self._accessConfiguration['host']}", self._accessConfiguration["host"], self._accessConfiguration.get("connectTimeoutSeconds")):
             self._connectNow()
 
     # ++++++++++++++++++++++++++++ _connectNow ++++++++++++++++++++++++++++++

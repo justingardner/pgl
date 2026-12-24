@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -116,6 +116,17 @@ class pglPostgresTransport:
     accepted automatically.
     """
 
+    class SSHTimeout(TimeoutError, RuntimeError):
+        """The SSH server did not answer in time (it accepted the connection, or the network dropped it). Also a
+        RuntimeError, so handlers of other SSH tunnel failures still catch it."""
+
+    # ++++++++++++++++++++++++++++ _sshFailure ++++++++++++++++++++++++++++++++
+    @classmethod
+    def _sshFailure(cls, detail, fallback):
+        """The exception for an ssh process that exited early: SSHTimeout when OpenSSH reports a timeout."""
+        message = f"SSH tunnel failed: {detail or fallback}"
+        return cls.SSHTimeout(message) if "timed out" in (detail or "").lower() else RuntimeError(message)
+
     @classmethod
     @contextmanager
     def connect(cls, postgres, *, user, password, database=None, sslRootCert=None):
@@ -163,7 +174,7 @@ class pglPostgresTransport:
     @contextmanager
     def _direct(options):
         host = options.get("host", "")
-        with _pglNetworkActivity.waiting(f"Logging in to the database on {host}", host):
+        with _pglNetworkActivity.waiting(f"Logging in to the database on {host}", host, options.get("connect_timeout")):
             connection = psycopg.connect(**options)
 
         try:
@@ -281,13 +292,13 @@ class pglPostgresTransport:
 
             try:
                 deadline = time.monotonic() + postgres.connectTimeoutSeconds
-                with _pglNetworkActivity.waiting(f"Opening an SSH connection to {postgres.sshHost}", postgres.sshHost):
+                with _pglNetworkActivity.waiting(f"Opening an SSH connection to {postgres.sshHost}", postgres.sshHost, postgres.connectTimeoutSeconds):
                     while not cls._masterAlive(ssh, master):
                         if process.poll() is not None:
                             detail = cls._sshDiagnostic(diagnostic)
-                            raise RuntimeError(f"SSH tunnel failed: {detail or 'SSH exited before the tunnel was ready.'}")
+                            raise cls._sshFailure(detail, "SSH exited before the tunnel was ready.")
                         if time.monotonic() >= deadline:
-                            raise TimeoutError("Timed out waiting for the SSH tunnel.")
+                            raise cls.SSHTimeout(f"Timed out after {postgres.connectTimeoutSeconds} s waiting for the SSH connection to {postgres.sshHost}.")
                         time.sleep(0.05)
             except BaseException:
                 cls._stopMaster(master)
@@ -335,7 +346,7 @@ class pglPostgresTransport:
             # verification, while connecting to the local tunnel.
             tunnelOptions["hostaddr"] = "127.0.0.1"
             tunnelOptions["port"] = localPort
-            with _pglNetworkActivity.waiting(f"Logging in to the database on {postgres.sshHost}", postgres.sshHost):
+            with _pglNetworkActivity.waiting(f"Logging in to the database on {postgres.sshHost}", postgres.sshHost, postgres.connectTimeoutSeconds):
                 return psycopg.connect(**tunnelOptions)
 
         if cls._sshControlMasterSupported():
@@ -383,9 +394,9 @@ class pglPostgresTransport:
                 while not cls._localPortAcceptsConnections(localPort):
                     if process.poll() is not None:
                         detail = cls._sshDiagnostic(diagnostic)
-                        raise RuntimeError(f"SSH tunnel failed: {detail or 'SSH exited before the tunnel was ready.'}")
+                        raise cls._sshFailure(detail, "SSH exited before the tunnel was ready.")
                     if time.monotonic() >= deadline:
-                        raise TimeoutError("Timed out waiting for the SSH tunnel.")
+                        raise cls.SSHTimeout(f"Timed out after {postgres.connectTimeoutSeconds} s waiting for the SSH connection to {postgres.sshHost}.")
                     time.sleep(0.1)
 
                 if process.poll() is not None:
@@ -667,7 +678,8 @@ class pglPostgres(pglTraitSettings):
         """The JSON document at an ssh:// location, read with `cat` over the shared OpenSSH connection
         (pglPostgresTransport._sshMaster); None if that is unavailable or fails for a reason other than
         the file itself, so the caller can try SFTP. A missing or unreadable file raises
-        FileNotFoundError or PermissionError, as an SFTP read would."""
+        FileNotFoundError or PermissionError, as an SFTP read would, and a server that accepts the
+        connection but never answers raises TimeoutError."""
 
         if not pglPostgresTransport._sshControlMasterSupported(): return None
         ssh = shutil.which("ssh")
@@ -679,8 +691,14 @@ class pglPostgres(pglTraitSettings):
                                        sshUser=user or "", connectTimeoutSeconds=cls.CONNECT_TIMEOUT_SECONDS)
         try:
             master = pglPostgresTransport._sshMaster(ssh, server)
+        except pglPostgresTransport.SSHTimeout:
+            # the server did not answer: SFTP to the same server would only wait as long again
+            raise
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return None
+        try:
             path = unquote(url.path)
-            with _pglNetworkActivity.waiting(f"Reading the database configuration from {server.sshHost}", server.sshHost):
+            with _pglNetworkActivity.waiting(f"Reading the database configuration from {server.sshHost}", server.sshHost, cls.CONNECT_TIMEOUT_SECONDS):
                 result = subprocess.run([ssh, "-S", master["controlPath"], server.sshHost, "cat -- " + shlex.quote(path)],
                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=cls.CONNECT_TIMEOUT_SECONDS, check=False)
         except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError):
@@ -802,10 +820,13 @@ class pglPostgres(pglTraitSettings):
             ownedSFTP = False
 
             try:
-                ownedFilesystem, path, isLocal = cls._resolveConfigurationFile(
-                    location,
-                    storageOptions=options,
-                )
+                # fsspec makes the SFTP connection here
+                waiting = _pglNetworkActivity.waiting(f"Reading the database configuration from {urlsplit(location).hostname} over SFTP", urlsplit(location).hostname, cls.CONNECT_TIMEOUT_SECONDS) if remote else nullcontext()
+                with waiting:
+                    ownedFilesystem, path, isLocal = cls._resolveConfigurationFile(
+                        location,
+                        storageOptions=options,
+                    )
 
                 protocols = ownedFilesystem.protocol
                 protocols = (protocols,) if isinstance(protocols, str) else protocols
@@ -972,10 +993,23 @@ class pglPostgres(pglTraitSettings):
         try:
             return cls.load(filename, filesystem=filesystem, storageOptions=storageOptions)
         except FileNotFoundError:
-            pglMessages.warning("No PostgreSQL configuration was found in the configured databasePath.")
+            pglMessages.warning(
+                f"No PostgreSQL configuration was found in the configured databasePath: {filename}\n"
+                "Check databasePath in the selected database settings.\n"
+                "For a new locally managed installation, run pglDatabase.initDatabase() on the installation machine.\n"
+                "For a remote database, restore access to its existing configuration; do not initialize a replacement locally."
+            )
             return None
         except cls.HostUnreachable as error:
             pglMessages.warning(str(error))
+            return None
+        except TimeoutError:
+            # the host accepted a connection but SSH never answered (e.g. the server is hung or overloaded)
+            pglMessages.warning(
+                f"Timed out reading the PostgreSQL configuration from {urlsplit(filename).hostname or filename}: "
+                f"the host accepted a connection but did not respond within {cls.CONNECT_TIMEOUT_SECONDS} s.\n"
+                "Check that the server is up and its SSH service is responding (e.g. ssh to it from a terminal), then retry."
+            )
             return None
         except PermissionError:
             pglMessages.warning(

@@ -22,7 +22,7 @@ from threading import Event, Lock, Thread, local
 from datetime import datetime
 
 from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QTextDocument
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
@@ -1488,6 +1488,8 @@ class pglDatabaseViewer(QDialog):
                 border: 1px solid #6b7078; border-radius: 4px; padding: 0;
             }
             QToolButton:focus { border-color: #4a8cff; }
+            QToolButton#copyBuffer { padding: 1px 8px; font-size: 13px; }
+            QToolButton#copyBuffer:hover { background-color: #43464c; }
         """)
 
         self.topPane = QWidget()
@@ -1594,6 +1596,18 @@ class pglDatabaseViewer(QDialog):
         titleRow = QHBoxLayout()
         titleRow.setContentsMargins(0, 0, 0, 0)
         titleRow.addWidget(self.paneTitle, stretch=1)
+        # copies the text the pane shows (see copyBuffer)
+        self.copyBufferButton = QToolButton()
+        self.copyBufferButton.setObjectName("copyBuffer")
+        self.copyBufferButton.setText("Copy buffer")
+        self.copyBufferButton.setToolTip("Copy the text shown in this pane to the clipboard")
+        self.copyBufferButton.setCursor(Qt.PointingHandCursor)
+        self.copyBufferButton.clicked.connect(self.copyBuffer)
+        # as wide as its widest label, so "Copied" does not move the dropdown beside it
+        self.copyBufferButton.setText("Nothing to copy")
+        self.copyBufferButton.setFixedWidth(self.copyBufferButton.sizeHint().width())
+        self.copyBufferButton.setText("Copy buffer")
+        titleRow.addWidget(self.copyBufferButton)
         for attribute, name, views in (("sessionViewSelector", "Session view", self.SESSION_VIEWS), ("runViewSelector", "Run view", self.RUN_VIEWS), ("scanViewSelector", "Scan view", self.SCAN_VIEWS)):
             selector = CenteredComboBox()
             selector.setObjectName("viewSelector")
@@ -2596,10 +2610,76 @@ class pglDatabaseViewer(QDialog):
         self.paneStack.setCurrentWidget(self.paneMessage)
 
     # =====================================================================
+    def copyBuffer(self):
+        """Copy the text in the right pane's buffer to the clipboard: what was printed (or the code), as plain text, without headings or plots."""
+        text = self.paneText(self.paneStack.currentWidget())
+        QApplication.clipboard().setText(text)
+        self.copyBufferButton.setText("Copied" if text.strip() else "Nothing to copy")
+        QTimer.singleShot(1500, self.copyBufferButton, lambda: self.copyBufferButton.setText("Copy buffer"))
+
+    # =====================================================================
+    @classmethod
+    def paneText(cls, root):
+        """The printed text on a page (its visible runPrint and runProblem labels), top to bottom; headings and other labels are left out.
+
+        A widget with a "copyText" property holding a function gives its own
+        text instead (code without line numbers, settings dialogs as print()
+        shows them). A property, not an attribute: Qt can drop the Python
+        object of a plain widget, and an attribute set on it with it.
+        """
+        def ownText(widget):
+            own = widget.property("copyText")
+            return own if callable(own) else None
+
+        if ownText(root): return ownText(root)()
+        if isinstance(root, QLabel): return cls.labelText(root)
+        found = []
+
+        def collect(widget):
+            for child in widget.children():
+                if not isinstance(child, QWidget) or child.isHidden(): continue
+                if ownText(child): text = ownText(child)()
+                elif isinstance(child, QLabel):
+                    if child.objectName() not in ("runPrint", "runProblem") or child.property("copySkip"): continue
+                    text = cls.labelText(child)
+                else:
+                    collect(child)
+                    continue
+                if text and text.strip():
+                    where = child.mapTo(root, QPoint(0, 0))
+                    found.append((where.y(), where.x(), text.strip("\n")))
+        collect(root)
+        return "\n\n".join(text for _, _, text in sorted(found, key=lambda item: item[:2]))
+
+    # =====================================================================
+    @staticmethod
+    def printedText(settings):
+        """What settings.print() prints, for copying."""
+        from contextlib import redirect_stdout
+        buffer = StringIO()
+        try:
+            with redirect_stdout(buffer): settings.print()
+        except Exception as error:
+            return f"(could not print the settings: {error})"
+        return buffer.getvalue()
+
+    # =====================================================================
+    @staticmethod
+    def labelText(label):
+        """A label's text as plain text (rich text converted; ANSI codes removed)."""
+        text = label.text()
+        if label.textFormat() == Qt.RichText or (label.textFormat() == Qt.AutoText and text.lstrip().startswith("<")):
+            document = QTextDocument()
+            document.setHtml(text)
+            text = document.toPlainText()
+        return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+    # =====================================================================
     def setPaneTitle(self, title, *, selector=None):
         """Title the right pane, with a view dropdown (the session's or the run's) beside it, or none."""
         self.paneTitle.setText(title)
         self.paneTitle.setVisible(bool(title))
+        self.copyBufferButton.setVisible(bool(title))
         for dropdown in (self.sessionViewSelector, self.runViewSelector, self.scanViewSelector): dropdown.setVisible(dropdown is selector)
 
     # =====================================================================
@@ -3858,6 +3938,7 @@ class pglDatabaseViewer(QDialog):
             row.setContentsMargins(8, 6, 8, 0)
             label = QLabel("Task")
             label.setObjectName("runPrint")
+            label.setProperty("copySkip", True)
             row.addWidget(label)
             selector = QComboBox()
             for entry in tasks: selector.addItem(f"{entry['name']} (main task)" if entry["main"] else entry["name"])
@@ -3922,9 +4003,13 @@ class pglDatabaseViewer(QDialog):
         code.setTextInteractionFlags(Qt.TextSelectableByMouse)
         code.setContentsMargins(8, 4, 8, 0)
         pages = {}
+        # Copy buffer copies the code shown (without the line numbers)
+        shown = {"text": ""}
+        code.setProperty("copyText", lambda: shown["text"])
 
         def show(index):
             entry = tasks[index]
+            shown["text"] = entry["source"] if entry["source"] is not None else entry["note"]
             if index not in pages:
                 if entry["source"] is None:
                     pages[index] = f'<p style="color: #ff7b72;">{escape(entry["note"])}</p>'
@@ -4079,7 +4164,10 @@ class pglDatabaseViewer(QDialog):
                     text.setContentsMargins(8, 0, 8, 0)
                     layout.addWidget(text)
                 else:
-                    layout.addWidget(_pglTraitsDialog(settings, parent=details, title=heading, readOnly=True))
+                    dialog = _pglTraitsDialog(settings, parent=details, title=heading, readOnly=True)
+                    # Copy buffer copies the settings as print() shows them, not the dialog's labels
+                    dialog.setProperty("copyText", partial(self.printedText, settings))
+                    layout.addWidget(dialog)
             except Exception as error:
                 note = QLabel(f"Could not show {heading}: {pglMessages.formatError(error)}")
                 note.setObjectName("runProblem")

@@ -12,6 +12,7 @@ import json
 import os
 import posixpath
 import re
+import subprocess
 import tempfile
 import uuid
 from contextlib import contextmanager
@@ -19275,12 +19276,7 @@ class pglDatabase:
                 return
 
             if postgres is None:
-                pglMessages.warning(
-                    "PostgreSQL configuration unavailable. Connectivity and migrations were not checked.\n"
-                    "Check databasePath and configuration-file permissions in the selected settings.\n"
-                    f"For a new locally managed installation, run {initCall} on the installation machine.\n"
-                    "For a remote database, restore access to its existing configuration; do not initialize a replacement locally."
-                )
+                # fromSettings() has already warned why (no configuration, unreachable host, timeout, permissions)
                 return
 
         if not isinstance(postgres, pglPostgres):
@@ -19460,6 +19456,15 @@ class pglDatabase:
                     "A failed connection does not necessarily mean PostgreSQL is stopped.\n"
                     f"{connectionHelp}"
                 )
+
+        except (TimeoutError, subprocess.TimeoutExpired) as error:
+            # the SSH tunnel or port forward did not answer in time
+            pglMessages.warning(
+                f"Timed out connecting to the database after {postgres.connectTimeoutSeconds} s. Migration status is unknown.\n"
+                f"{error or type(error).__name__}\n"
+                "A timeout does not necessarily mean PostgreSQL is stopped.\n"
+                f"{connectionHelp}"
+            )
 
         except RuntimeError as error:
             # connect() checks database identity and schema access before yielding.
