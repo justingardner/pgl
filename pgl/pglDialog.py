@@ -4028,7 +4028,10 @@ class CenteredComboBox(QComboBox):
         painter.drawComplexControl(QStyle.CC_ComboBox, opt)
         opt.currentText = ""  # suppress default left-aligned text
         painter.drawControl(QStyle.CE_ComboBoxLabel, opt)
-        painter.drawText(self.rect(), Qt.AlignCenter, self.displayFormat.format(self.currentText()))
+        # a choice too long for the box is shortened with an ellipsis, keeping the rest of the format (e.g. its "  ▾")
+        metrics = QFontMetrics(self.font())
+        room = self.width() - 12 - metrics.horizontalAdvance(self.displayFormat.format(""))
+        painter.drawText(self.rect(), Qt.AlignCenter, self.displayFormat.format(metrics.elidedText(self.currentText(), Qt.ElideRight, max(room, 0))))
 
     def showPopup(self):
         # Qt (on macOS in particular) can size the list narrower than its items, cutting

@@ -16,6 +16,8 @@ pglVolumeViewer combines the volume viewing of mrTools:
   planes, and three slices with the 3D view.
 - mlrDisplayEPI: animating over frames, slices and scans, and showing all
   slices, frames or scans at once.
+- mrLoadRet's overlays: a map computed from the scan (tSNR) drawn over it in
+  a colormap, and a voxel's time series and its Fourier transform.
 
 Display convention (as mlrVol): sagittal with anterior to the right, coronal
 and axial with the subject's right on screen right (neurological), superior up in sagittal and coronal, and
@@ -40,7 +42,7 @@ from threading import Thread
 import numpy as np
 
 from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, Qt, QSignalBlocker, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPen, QPolygonF, QShortcut, QTransform, qRgb
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPen, QPolygonF, QShortcut, QTransform, qRgb
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
@@ -73,6 +75,9 @@ class _pglViewerVolume:
     nothing is written back to the source.
     """
     FRAME_CACHE = 12
+    # maps computed from a scan of several frames (computedMap()): their short names (menus, the info line) and colorbar labels
+    COMPUTED_MAPS = {"tsnr": "tSNR"}
+    COMPUTED_LABELS = {"tsnr": "Temporal signal-to-noise ratio (mean / sd)"}
 
     # =====================================================================
     def __init__(self, data, *, name, qform=None, sform=None, qformCode=0, sformCode=0, zooms=None, trSeconds=None, path=None, details=None):
@@ -98,7 +103,9 @@ class _pglViewerVolume:
         self.window = None
         self._frames = OrderedDict()
         self._orientation = None
-        self._fullRange = None
+        # each voxel's mean and sd over frames and the volume's range (statistics()), and maps computed from them (computedMap())
+        self._statistics = None
+        self._computedMaps = {}
 
     # =====================================================================
     @classmethod
@@ -177,37 +184,76 @@ class _pglViewerVolume:
         return np.asarray(self.data[index + (Ellipsis,)], dtype=float).reshape(-1)
 
     # =====================================================================
-    def fullRange(self):
-        """The lowest and highest finite values in the whole volume (every voxel and frame), as (low, high), worked out once.
+    def statistics(self):
+        """Each voxel's mean and standard deviation over frames, and the lowest and highest values in the whole volume, worked out once.
 
-        Reads a few frames at a time. A compressed file (which is read from its
-        start for each part) is read once, unscaled, and the scaling applied to
-        its extremes.
+        A dict: "mean" and "sd" (arrays x, y, z of float32, NaN where a voxel
+        has no finite value) and "fullRange" (low, high). One pass reads a few
+        frames at a time; a compressed file (read from its start for each
+        part) is read once, unscaled, with its scaling applied part by part.
+        Non-finite values are left out. The standard deviation divides by the
+        number of frames (as numpy's std).
         """
-        if self._fullRange is not None: return self._fullRange
+        if self._statistics is not None: return self._statistics
+        total, squares = np.zeros(self.shape3), np.zeros(self.shape3)
+        count = np.zeros(self.shape3, dtype=np.int64)
         low, high = np.inf, -np.inf
 
-        def include(values):
+        def include(block, slope=1.0, inter=0.0):
+            # block: (x, y, z, frames)
             nonlocal low, high
-            values = np.asarray(values)
-            if values.dtype.kind in "fc": values = values[np.isfinite(values)]
-            if values.size: low, high = min(low, float(values.min())), max(high, float(values.max()))
+            block = np.asarray(block, dtype=np.float64).reshape(self.shape3 + (-1,))
+            if slope != 1.0 or inter != 0.0: block = block * slope + inter
+            finite = np.isfinite(block)
+            if not finite.any(): return
+            low, high = min(low, float(block.min(where=finite, initial=np.inf))), max(high, float(block.max(where=finite, initial=-np.inf)))
+            if not finite.all(): block = np.where(finite, block, 0.0)
+            total[...] += block.sum(axis=-1); squares[...] += (block * block).sum(axis=-1); count[...] += finite.sum(axis=-1)
 
+        # about 16 million values at a time
+        step = max(1, (16 << 20) // max(int(np.prod(self.shape3)), 1))
         compressed = str(getattr(self.data, "file_like", "")).endswith(".gz") and hasattr(self.data, "get_unscaled")
-        if compressed:
-            include(self.data.get_unscaled())
+        if compressed and len(self.frameShape) <= 1:
+            unscaled = np.asarray(self.data.get_unscaled()).reshape(self.shape3 + (-1,))
             slope, inter = float(getattr(self.data, "slope", 1.0)), float(getattr(self.data, "inter", 0.0))
-            if np.isfinite(low): low, high = sorted((low * slope + inter, high * slope + inter))
+            for first in range(0, unscaled.shape[-1], step): include(unscaled[..., first:first + step], slope, inter)
+            del unscaled
         elif len(self.frameShape) == 1:
-            # about 64 million values at a time
-            step = max(1, (64 << 20) // max(int(np.prod(self.shape3)), 1))
             for first in range(0, self.nFrames, step): include(self.data[..., first:first + step])
         elif self.frameShape:
             for frameIndex in range(self.nFrames): include(self.frame(frameIndex))
         else:
             include(self.data[...])
-        self._fullRange = (low, high) if np.isfinite(low) else (0.0, 1.0)
-        return self._fullRange
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean = total / count
+            sd = np.sqrt(np.maximum(squares / count - mean * mean, 0.0))
+        self._statistics = {"mean": mean.astype(np.float32), "sd": sd.astype(np.float32),
+                            "fullRange": (low, high) if np.isfinite(low) else (0.0, 1.0)}
+        return self._statistics
+
+    # =====================================================================
+    def fullRange(self):
+        """The lowest and highest finite values in the whole volume (every voxel and frame), as (low, high), from statistics()."""
+        return self.statistics()["fullRange"]
+
+    # =====================================================================
+    def computedMap(self, kind):
+        """A map computed from the scan, if its statistics are known (None until then): (values x, y, z, (low, high) to color).
+
+        kind: "tsnr", each voxel's temporal signal to noise ratio (its mean
+        over frames divided by its standard deviation; NaN where that is 0),
+        colored from 0 to its 99.5th percentile.
+        """
+        if self._statistics is None or kind not in self.COMPUTED_MAPS: return None
+        cached = self._computedMaps.get(kind)
+        if cached is None:
+            statistics = self._statistics
+            with np.errstate(invalid="ignore", divide="ignore"):
+                values = np.where(statistics["sd"] > 0, statistics["mean"] / statistics["sd"], np.nan).astype(np.float32)
+            finite = values[np.isfinite(values)]
+            high = float(np.percentile(finite, 99.5)) if finite.size else 1.0
+            cached = self._computedMaps[kind] = (values, (0.0, high if high > 0 else 1.0))
+        return cached
 
     # =====================================================================
     def autoWindow(self):
@@ -385,18 +431,34 @@ def _toImage(plane, window, colormap="gray", gamma=1.0):
 
 
 # =========================================================================
-def _toOverlayImage(plane, window, colormap="hot", alpha=0.6):
-    """An ARGB QImage of a 2D array in a colormap: more opaque where brighter (so dark background lets the scan below show), and transparent where it is NaN (outside the overlaid volume)."""
+def _toOverlayImage(plane, window, colormap="hot", alpha=0.6, fade=True):
+    """An ARGB QImage of a 2D array in a colormap (values beyond window take its end colors), transparent where it is NaN (outside the overlaid volume).
+
+    fade: more opaque where brighter, so dark background lets the scan below
+    show (the alignment overlay); otherwise alpha everywhere (1: the overlay alone).
+    """
     from matplotlib import colormaps
     lo, hi = window
     finite = np.isfinite(plane)
     scaled = np.clip((np.nan_to_num(plane) - lo) / max(hi - lo, 1e-12), 0, 1)
     rgba = (colormaps[colormap](scaled) * 255).round().astype(np.uint8)
-    rgba[..., 3] = np.where(finite, np.round(255 * alpha * np.minimum(scaled * 1.5, 1)), 0).astype(np.uint8)
+    opacity = alpha * np.minimum(scaled * 1.5, 1) if fade else alpha
+    rgba[..., 3] = np.where(finite, np.round(255 * opacity), 0).astype(np.uint8)
     # Qt's ARGB32 is BGRA in memory on little-endian machines
     bgra = np.ascontiguousarray(rgba[..., [2, 1, 0, 3]])
     height, width = plane.shape
     return QImage(bgra.data, width, height, bgra.strides[0], QImage.Format_ARGB32).copy()
+
+
+# =========================================================================
+def _withOverlay(image, overlay):
+    """An image with an overlay (from _toOverlayImage, the same size) drawn over it, or the image itself when overlay is None."""
+    if overlay is None: return image
+    combined = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    painter = QPainter(combined)
+    painter.drawImage(0, 0, overlay)
+    painter.end()
+    return combined
 
 
 # =========================================================================
@@ -689,6 +751,68 @@ class _pgl3DView(QWidget):
         self.zoom = min(max(self.zoom * (1.0015 ** event.angleDelta().y()), 0.3), 6.0)
         self.update()
         event.accept()
+
+
+class _pglColorbar(QWidget):
+    """A vertical colorbar for an overlay: its colormap from the low end (bottom) to the high end (top), with ticks, their values and a label."""
+    BAR_WIDTH, MARGIN = 14, 14
+
+    # =====================================================================
+    def __init__(self):
+        super().__init__()
+        self.colormap, self.window, self.label = "hot", (0.0, 1.0), ""
+        self.setFixedWidth(96)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+
+    # =====================================================================
+    def setContent(self, colormap, window, label):
+        if (colormap, tuple(window), label) == (self.colormap, self.window, self.label): return
+        self.colormap, self.window, self.label = colormap, tuple(window), label
+        self.update()
+
+    # =====================================================================
+    def ticks(self):
+        """Round values within the range, about one per 50 pixels of bar."""
+        from matplotlib.ticker import MaxNLocator
+        lo, hi = self.window
+        count = max(2, min(8, int(self.barRect().height() / 50)))
+        return [value for value in MaxNLocator(nbins=count).tick_values(lo, hi) if lo - 1e-9 * abs(hi - lo) <= value <= hi + 1e-9 * abs(hi - lo)]
+
+    # =====================================================================
+    def barRect(self):
+        top = _pglSliceView.TITLE + self.MARGIN
+        return QRectF(10, top, self.BAR_WIDTH, max(self.height() - top - self.MARGIN, 10))
+
+    # =====================================================================
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#111214"))
+        rect = self.barRect()
+        lo, hi = self.window
+        # the colormap, its top at the high end
+        indices = np.ascontiguousarray(np.arange(255, -1, -1, dtype=np.uint8).reshape(256, 1))
+        image = QImage(indices.data, 1, 256, indices.strides[0], QImage.Format_Indexed8).copy()
+        image.setColorTable(_colorTable(self.colormap))
+        painter.drawImage(rect, image)
+        painter.setPen(QPen(QColor("#6b7078"), 1)); painter.drawRect(rect)
+        font = QFont(painter.font()); font.setPixelSize(11); painter.setFont(font)
+        metrics = QFontMetrics(font)
+        widest = 0
+        for value in self.ticks():
+            y = rect.bottom() - (value - lo) / max(hi - lo, 1e-12) * rect.height()
+            painter.setPen(QPen(QColor("#9aa0a6"), 1))
+            painter.drawLine(QPointF(rect.right(), y), QPointF(rect.right() + 4, y))
+            text = f"{value:g}"
+            widest = max(widest, metrics.horizontalAdvance(text))
+            painter.setPen(QColor("#eaecef"))
+            painter.drawText(QRectF(rect.right() + 7, y - 8, 60, 16), Qt.AlignLeft | Qt.AlignVCenter, text)
+        # the label, reading upward, beside the values
+        painter.save()
+        painter.translate(rect.right() + 12 + widest + 4 + metrics.height(), rect.center().y())
+        painter.rotate(-90)
+        painter.setPen(QColor("#eaecef"))
+        painter.drawText(QRectF(-rect.height() / 2, -metrics.height(), rect.height(), 2 * metrics.height()), Qt.AlignCenter | Qt.TextWordWrap, self.label)
+        painter.restore()
 
 
 class _pglMontageView(QWidget):
@@ -1147,6 +1271,13 @@ class pglVolumeViewer(QDialog):
         Frames and scans: sliders with play buttons to animate.
         Contrast: lowest and highest values shown, Auto, gamma; right drag
             in a view changes width (horizontal) and level (vertical).
+        Overlay: a map computed from the scan drawn over it, with its
+            colormap and opacity: tSNR (each voxel's mean over frames
+            divided by its standard deviation), colored from 0 to its 99.5th
+            percentile (shown in a colorbar beside the views). At full opacity
+            only the overlay shows. Its value at the cursor (or pointer)
+            shows in the line at the bottom. It is computed in the
+            background the first time it is shown for a scan.
         Header: the scan's size, voxel size, orientation, qform and sform
             (editable), adjustments to them, and another scan overlaid to
             check alignment. Changes stay in this viewer.
@@ -1161,7 +1292,8 @@ class pglVolumeViewer(QDialog):
             view alone.
     """
     seriesRead = Signal(object, object, object)
-    fullRangeRead = Signal(int, object, object)
+    statisticsRead = Signal(int, object)
+    COMPUTED_OVERLAYS = (("None", None),) + tuple((label, kind) for kind, label in _pglViewerVolume.COMPUTED_MAPS.items())
     VIEW_MODES = (("Three views", "three"), ("Three views + 3D", "multi"), ("3D", "3d"), ("Sagittal", "sagittal"), ("Coronal", "coronal"),
                   ("Axial", "axial"), ("All slices", "slices"), ("All frames", "frames"), ("All scans", "scans"))
     SINGLE_VIEWS = ("sagittal", "coronal", "axial")
@@ -1194,12 +1326,14 @@ class pglVolumeViewer(QDialog):
         self.activeView = "axial"
         self.hoverVoxel = None
         self.overlayIndex, self.overlayAlpha = None, 0.5
+        # the map computed from the shown scan drawn over it (None, or a kind of _pglViewerVolume.COMPUTED_MAPS), its colormap and opacity
+        self.computedOverlay, self.computedColormap, self.computedAlpha = None, "hot", 0.7
         self.message = ""
         self._frameSeries = {}
         # the time series panel: the (scan, voxel) shown, the one wanted, and whether a read is in progress (one at a time)
         self.seriesShown, self.seriesWanted, self.seriesReading = None, None, False
-        # scans whose full range (for the time series' Full range axis) is being read
-        self.rangeReading = set()
+        # scans whose statistics (for the time series' Full range axis and computed overlays) are being read
+        self.statisticsReading = set()
 
         self.buildInterface()
         # Enter in a field must not press a button
@@ -1302,6 +1436,9 @@ class pglVolumeViewer(QDialog):
                 border: 1px solid #6b7078; border-radius: 4px; padding: 1px 6px;
             }
             QComboBox#barSelector:focus { border-color: #4a8cff; }
+            QComboBox#barSelector:disabled, QLabel#barLabel:disabled { color: #6b7078; }
+            QSlider::sub-page:horizontal:disabled { background: #4a4d53; }
+            QSlider::handle:horizontal:disabled { background: #6b7078; }
             QToolButton, QPushButton {
                 background-color: #34373c; color: #eaecef;
                 border: 1px solid #6b7078; border-radius: 4px; padding: 2px 8px;
@@ -1332,7 +1469,7 @@ class pglVolumeViewer(QDialog):
         topBar = QWidget(); topBar.setObjectName("topBar")
         bar = QHBoxLayout(topBar)
         bar.setContentsMargins(12, 6, 12, 6)
-        bar.setSpacing(8)
+        bar.setSpacing(6)
 
         def selector(name, items, tooltip):
             combo = CenteredComboBox()
@@ -1352,14 +1489,25 @@ class pglVolumeViewer(QDialog):
         self.scanSelector.setVisible(len(self.volumes) > 1)
         # long scan names would widen the window: cap the selector, showing the whole name in its list
         self.scanSelector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.scanSelector.setMinimumContentsLength(18); self.scanSelector.setMaximumWidth(320)
+        self.scanSelector.setMinimumContentsLength(10); self.scanSelector.setMaximumWidth(320)
         self.scanSelector.view().setMinimumWidth(self.scanSelector.view().sizeHintForColumn(0) + 24)
         self.viewSelector = selector("View", self.VIEW_MODES, "How the volume is shown")
         self.orientationSelector = selector("Plane", [(name.capitalize(), name) for name in VIEW_NAMES], "The plane the montage shows")
         self.colormapSelector = selector("Colormap", [(name, name) for name in COLORMAPS], "Colormap")
+        # a map computed from the scan (e.g. tSNR) drawn over it, with its own colormap and opacity (shown only with an overlay chosen)
+        self.computedSelector = selector("Overlay", self.COMPUTED_OVERLAYS, "A map computed from the scan to draw over it: tSNR is each voxel's mean over frames divided by its standard deviation")
+        self.computedSelector.displayFormat = "Overlay: {}  ▾"
+        # wide enough for the label it draws (its size from the choices alone leaves out "Overlay: ")
+        font = QFont(self.computedSelector.font()); font.setPixelSize(13)
+        self.computedSelector.setMinimumWidth(max(QFontMetrics(font).horizontalAdvance(self.computedSelector.displayFormat.format(label)) for label, _ in self.COMPUTED_OVERLAYS) + 20)
+        self.computedColormapSelector = selector("Overlay colormap", [(name, name) for name in COLORMAPS], "The overlay's colormap")
+        self.computedAlphaSlider = QSlider(Qt.Horizontal); self.computedAlphaSlider.setRange(0, 100); self.computedAlphaSlider.setFixedWidth(64)
+        self.computedAlphaSlider.setToolTip("The overlay's opacity")
+        self.computedAlphaLabel = barLabel("α"); self.computedAlphaLabel.setToolTip("The overlay's opacity")
+        self.computedControls = (self.computedColormapSelector, self.computedAlphaLabel, self.computedAlphaSlider)
         self.windowLow, self.windowHigh = QDoubleSpinBox(), QDoubleSpinBox()
         for spin, tip in ((self.windowLow, "Lowest value shown (darkest)"), (self.windowHigh, "Highest value shown (brightest)")):
-            spin.setRange(-1e12, 1e12); spin.setDecimals(2); spin.setKeyboardTracking(False); spin.setFixedWidth(104); spin.setToolTip(tip)
+            spin.setRange(-1e12, 1e12); spin.setDecimals(2); spin.setKeyboardTracking(False); spin.setFixedWidth(88); spin.setToolTip(tip)
         self.autoButton = QToolButton(); self.autoButton.setText("Auto")
         self.autoButton.setToolTip("Set the contrast from the data (0.5th to 99.5th percentile)")
         self.gammaSpin = QDoubleSpinBox(); self.gammaSpin.setRange(0.1, 5.0); self.gammaSpin.setSingleStep(0.1); self.gammaSpin.setValue(1.0)
@@ -1370,7 +1518,9 @@ class pglVolumeViewer(QDialog):
             return button
         self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
         self.headerButton = toggle("Header", "Show the scan's header, qform and sform, and alignment tools", False)
-        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector): bar.addWidget(widget)
+        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.computedSelector) + self.computedControls: bar.addWidget(widget)
+        # the overlay's colormap and opacity are greyed out until an overlay is chosen (always there, so the bar keeps its width)
+        for widget in self.computedControls: widget.setEnabled(False)
         bar.addStretch(1)
         for widget in (self.colormapSelector, barLabel("Contrast"), self.windowLow, barLabel("to"), self.windowHigh, self.autoButton,
                        barLabel("γ"), self.gammaSpin, self.crosshairButton, self.headerButton):
@@ -1387,7 +1537,13 @@ class pglVolumeViewer(QDialog):
         self.viewGrid.setSpacing(4)
         self.headerPanel = self.buildHeaderPanel()
         # the header panel retracts to the right (the arrow on its divider, or the Header button), starting closed
-        self.splitter = _pglPaneSplitter(Qt.Horizontal, self.headerPanel, self.viewArea, 440, paneName="header", workspaceName="the views", workspaceCollapsible=False)
+        # the computed overlay's colorbar, to the right of the views while an overlay is shown
+        self.colorbar = _pglColorbar(); self.colorbar.hide()
+        viewsAndColorbar = QWidget()
+        viewsLayout = QHBoxLayout(viewsAndColorbar)
+        viewsLayout.setContentsMargins(0, 0, 0, 0); viewsLayout.setSpacing(0)
+        viewsLayout.addWidget(self.viewArea, stretch=1); viewsLayout.addWidget(self.colorbar)
+        self.splitter = _pglPaneSplitter(Qt.Horizontal, self.headerPanel, viewsAndColorbar, 440, paneName="header", workspaceName="the views", workspaceCollapsible=False)
         self.splitter.setSizes([1440, 0])
         self.splitter.updateTab()
         # a voxel's time series (double click a point) drops down from the top, full width; the arrow on its divider closes and reopens it
@@ -1497,6 +1653,9 @@ class pglVolumeViewer(QDialog):
         self.viewSelector.currentIndexChanged.connect(lambda index: self.setMode(self.viewSelector.itemData(index)))
         self.orientationSelector.currentIndexChanged.connect(self.orientationChanged)
         self.colormapSelector.currentIndexChanged.connect(self.colormapChanged)
+        self.computedSelector.currentIndexChanged.connect(self.computedOverlayChanged)
+        self.computedColormapSelector.currentIndexChanged.connect(self.computedColormapChanged)
+        self.computedAlphaSlider.valueChanged.connect(self.computedAlphaChanged)
         self.windowLow.valueChanged.connect(self.windowEdited)
         self.windowHigh.valueChanged.connect(self.windowEdited)
         self.autoButton.clicked.connect(self.autoWindow)
@@ -1515,8 +1674,8 @@ class pglVolumeViewer(QDialog):
         self.seriesSplitter.tab.clicked.connect(self.updateTimeSeries)
         self.seriesSplitter.splitterMoved.connect(self.updateTimeSeries)
         self.seriesRead.connect(self.receiveSeries, Qt.QueuedConnection)
-        self.timeSeries.fullRangeWanted.connect(lambda: self.seriesShown is not None and self.requestFullRange(self.seriesShown[0]))
-        self.fullRangeRead.connect(self.receiveFullRange, Qt.QueuedConnection)
+        self.timeSeries.fullRangeWanted.connect(self.showFullRange)
+        self.statisticsRead.connect(self.receiveStatistics, Qt.QueuedConnection)
         self.view3D.rotated.connect(self.view3DRotated)
         self.montage.tileClicked.connect(self.tileClicked)
         self.montage.tileActivated.connect(self.tileActivated)
@@ -1546,6 +1705,14 @@ class pglVolumeViewer(QDialog):
         if self.mode in self.SINGLE_VIEWS or self.mode in ("three", "multi", "3d"): self.previousMultiMode = self.mode if self.mode in ("three", "multi", "3d") else "three"
         colormap = self.preferences.value("colormap")
         if colormap in COLORMAPS: self.colormap = colormap
+        colormap = self.preferences.value("overlay/colormap")
+        if colormap in COLORMAPS: self.computedColormap = colormap
+        try:
+            self.computedAlpha = min(max(float(self.preferences.value("overlay/opacity", self.computedAlpha)), 0.0), 1.0)
+        except (TypeError, ValueError):
+            pass
+        with QSignalBlocker(self.computedColormapSelector): self.computedColormapSelector.setCurrentIndex(self.computedColormapSelector.findData(self.computedColormap))
+        with QSignalBlocker(self.computedAlphaSlider): self.computedAlphaSlider.setValue(int(round(self.computedAlpha * 100)))
         orientation = self.preferences.value("montageOrientation")
         if orientation in VIEW_NAMES: self.montageOrientation = orientation
         value = self.preferences.value("crosshair")
@@ -1569,6 +1736,8 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("colormap", self.colormap)
         self.preferences.setValue("montageOrientation", self.montageOrientation)
         self.preferences.setValue("crosshair", self.crosshair)
+        self.preferences.setValue("overlay/colormap", self.computedColormap)
+        self.preferences.setValue("overlay/opacity", self.computedAlpha)
         self.splitter.savePane(self.preferences)
         self.seriesSplitter.savePane(self.preferences)
         self.preferences.setValue("timeSeries/plot", self.timeSeries.plotMode())
@@ -1666,6 +1835,7 @@ class pglVolumeViewer(QDialog):
             self._frameSeries = {}
             self.refreshHeader()
             self.updateModeChoices()
+            if self.computedOverlay is not None: self.requestStatistics(self.scanIndex)
         with QSignalBlocker(self.scanSelector): self.scanSelector.setCurrentIndex(self.scanIndex)
         self.updateControls()
         self.render()
@@ -1723,6 +1893,25 @@ class pglVolumeViewer(QDialog):
     def colormapChanged(self, index):
         self.colormap = self.colormapSelector.itemData(index)
         self.render()
+
+    # =====================================================================
+    def computedOverlayChanged(self, index):
+        """Draw a map computed from the scan over it (or none), computing the scan's statistics in the background if they are not known yet."""
+        self.computedOverlay = self.computedSelector.itemData(index)
+        for widget in self.computedControls: widget.setEnabled(self.computedOverlay is not None)
+        if self.computedOverlay is not None: self.requestStatistics(self.scanIndex)
+        self.updateInfo()
+        self.render()
+
+    # =====================================================================
+    def computedColormapChanged(self, index):
+        self.computedColormap = self.computedColormapSelector.itemData(index)
+        if self.computedOverlay is not None: self.render()
+
+    # =====================================================================
+    def computedAlphaChanged(self, value):
+        self.computedAlpha = value / 100
+        if self.computedOverlay is not None: self.render()
 
     # =====================================================================
     def windowEdited(self, value):
@@ -1875,40 +2064,53 @@ class pglVolumeViewer(QDialog):
             self.timeSeries.showMessage(f"Could not read the time series of voxel [{voxelText}]: {problem}")
             return
         volume = self.volumes[key[0]]
-        self.timeSeries.showSeries(values, trSeconds=volume.trSeconds, title=self.seriesTitle(volume, key[1], values), frame=self.frameIndex(volume), fullRange=volume._fullRange)
-        if self.timeSeries.wantsFullRange(): self.requestFullRange(key[0])
+        statistics = volume._statistics
+        self.timeSeries.showSeries(values, trSeconds=volume.trSeconds, title=self.seriesTitle(volume, key[1], values), frame=self.frameIndex(volume),
+                                   fullRange=statistics["fullRange"] if statistics else None)
+        if self.timeSeries.wantsFullRange(): self.requestStatistics(key[0])
 
     # =====================================================================
-    def requestFullRange(self, index):
-        """Read a scan's full range (every voxel and frame) on a thread, for the time series' Full range axis; until then it shows min to max."""
+    def showFullRange(self):
+        """The time series wants its scan's full range: give it, or read it (receiveStatistics gives it when read)."""
+        if self.seriesShown is None: return
+        statistics = self.requestStatistics(self.seriesShown[0])
+        if statistics is not None: self.timeSeries.setFullRange(statistics["fullRange"])
+
+    # =====================================================================
+    def requestStatistics(self, index):
+        """A scan's statistics (each voxel's mean and sd, the volume's range) if known; otherwise read them on a thread (receiveStatistics uses them) and return None."""
         volume = self.volumes[index]
-        if volume._fullRange is not None:
-            self.receiveFullRange(index, volume._fullRange, None)
-            return
-        if index in self.rangeReading: return
-        self.rangeReading.add(index)
-        Thread(target=self.readFullRangeJob, args=(index, volume), name="pglVolumeRange", daemon=True).start()
+        if volume._statistics is not None: return volume._statistics
+        if index not in self.statisticsReading:
+            self.statisticsReading.add(index)
+            Thread(target=self.readStatisticsJob, args=(index, volume), name="pglVolumeStatistics", daemon=True).start()
+        return None
 
     # =====================================================================
-    def readFullRangeJob(self, index, volume):
-        """Thread: the scan's lowest and highest values."""
+    def readStatisticsJob(self, index, volume):
+        """Thread: read the scan's statistics (kept by the volume)."""
         try:
-            fullRange, problem = volume.fullRange(), None
+            volume.statistics()
+            problem = None
         except Exception as error:
-            fullRange, problem = None, pglMessages.formatError(error)
+            problem = pglMessages.formatError(error)
         try:
-            self.fullRangeRead.emit(index, fullRange, problem)
+            self.statisticsRead.emit(index, problem)
         except RuntimeError:
             pass  # The viewer closed while the scan was being read.
 
     # =====================================================================
-    def receiveFullRange(self, index, fullRange, problem):
-        """A scan's full range: use it if its time series is shown."""
-        self.rangeReading.discard(index)
+    def receiveStatistics(self, index, problem):
+        """A scan's statistics are read: give its time series the full range, and draw its computed overlay."""
+        self.statisticsReading.discard(index)
+        volume = self.volumes[index]
         if problem is not None:
-            pglMessages.warning(f"Could not read the full range of {self.volumes[index].name}, so its time series shows min to max: {problem}", level=1)
+            pglMessages.warning(f"Could not compute the statistics of {volume.name} (for the time series' full range and the overlay): {problem}", level=1)
             return
-        if self.seriesShown is not None and self.seriesShown[0] == index: self.timeSeries.setFullRange(fullRange)
+        if self.seriesShown is not None and self.seriesShown[0] == index: self.timeSeries.setFullRange(volume._statistics["fullRange"])
+        if self.computedOverlay is not None and index == self.scanIndex:
+            self.updateInfo()
+            self.render()
 
     # =====================================================================
     def seriesTitle(self, volume, voxel, values):
@@ -1989,13 +2191,24 @@ class pglVolumeViewer(QDialog):
         valueText = f"{value:>8.0f}" if value.is_integer() and abs(value) < 1e7 else f"{value:>8.4g}"
         frameText = f"   frame {self.frameIndex():>{len(str(max(vol.nFrames - 1, 0)))}d}" if vol.nFrames > 1 else ""
         text = f"{'Pointer' if pointer else 'Cursor ':7s}  voxel [{voxelText}]   magnet ({magnetText}) mm   value {valueText}{frameText}"
+        if self.computedOverlay is not None:
+            label = _pglViewerVolume.COMPUTED_MAPS[self.computedOverlay]
+            computed = self.computedMap()
+            if computed is not None:
+                overlayValue = float(computed[0][tuple(voxel)])
+                text += f"   {label} {overlayValue:>7.4g}" if np.isfinite(overlayValue) else f"   {label} {'—':>7s}"
+            elif vol.nFrames <= 1: text += f"   {label} needs a scan of several frames"
+            else: text += f"   {label} computing…"
         if self.message: text += f"   ·   {self.message}"
         self.infoLine.setText(text)
 
     # ++++++++++++++++++++++++++++++ drawing ++++++++++++++++++++++++++++++++
     # =====================================================================
     def render(self):
-        """Draw the views the mode shows."""
+        """Draw the views the mode shows, and the computed overlay's colorbar."""
+        computed = self.computedMap()
+        if computed is not None: self.colorbar.setContent(self.computedColormap, computed[1], _pglViewerVolume.COMPUTED_LABELS[self.computedOverlay])
+        self.colorbar.setVisible(computed is not None)
         if self.mode in self.SINGLE_VIEWS: self.renderSlice(self.mode)
         elif self.mode in ("three", "multi"):
             for view in VIEW_NAMES: self.renderSlice(view)
@@ -2007,7 +2220,7 @@ class pglVolumeViewer(QDialog):
         vol = self.vol
         geometry = vol.sliceGeometry(view)
         plane = _pglViewerVolume.cutSlice(vol.frame(self.frameIndex()), geometry, self.cursor[geometry["kS"]])
-        image = _toImage(plane, vol.displayWindow(), self.colormap, self.gamma)
+        image = _withOverlay(_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), self.computedPlane(geometry))
         overlay = self.overlayImage(geometry) if self.overlayIndex is not None else None
         widget = self.sliceViews[view]
         widget.showCrosshair = self.crosshair
@@ -2041,7 +2254,8 @@ class pglVolumeViewer(QDialog):
             geometry = vol.sliceGeometry(view)
             plane = _pglViewerVolume.cutSlice(frame, geometry, self.cursor[geometry["kS"]])
             col, row = _pglViewerVolume.voxelToPixel(geometry, self.cursor)
-            planes[view] = (_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), corners[view], (col + 0.5, row + 0.5))
+            image = _withOverlay(_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), self.computedPlane(geometry))
+            planes[view] = (image, corners[view], (col + 0.5, row + 0.5))
         self.view3D.showCrosshair = self.crosshair
         self.view3D.setContent(planes, extent, (cx, cy, cz), "3D")
 
@@ -2067,7 +2281,8 @@ class pglVolumeViewer(QDialog):
         if self.mode == "slices":
             frame = vol.frame(self.frameIndex())
             slices = self.montageSlices()
-            tiles = [_toImage(_pglViewerVolume.cutSlice(frame, geometry, index), window, self.colormap, self.gamma) for index in slices]
+            tiles = [_withOverlay(_toImage(_pglViewerVolume.cutSlice(frame, geometry, index), window, self.colormap, self.gamma), self.computedPlane(geometry, index))
+                     for index in slices]
             current = slices.index(self.cursor[geometry["kS"]]) if self.cursor[geometry["kS"]] in slices else None
             self.montageNote.setText(f"{len(slices)} of {geometry['nS']} {view} slices")
             self.montage.setTiles(tiles, [str(index) for index in slices], geometry["pixelSize"], current, cursorPixel,
@@ -2079,13 +2294,15 @@ class pglVolumeViewer(QDialog):
                 self._frameSeries = {key: vol.frameSeries(geometry["kS"], self.cursor[geometry["kS"]])}
                 series = self._frameSeries[key]
             frames = self.montageFrames()
+            # the computed overlay is one map for every frame
+            overlay = self.computedPlane(geometry)
             tiles = []
             for index in frames:
                 plane = series[index]
                 if geometry["kH"] < geometry["kV"]: plane = plane.T
                 if geometry["flipH"]: plane = plane[:, ::-1]
                 if geometry["flipV"]: plane = plane[::-1, :]
-                tiles.append(_toImage(plane, window, self.colormap, self.gamma))
+                tiles.append(_withOverlay(_toImage(plane, window, self.colormap, self.gamma), overlay))
             current = frames.index(self.frameIndex()) if self.frameIndex() in frames else None
             self.montageNote.setText(f"{len(frames)} of {vol.nFrames} frames")
             self.montage.setTiles(tiles, [str(index) for index in frames], geometry["pixelSize"], current, cursorPixel,
@@ -2100,6 +2317,21 @@ class pglVolumeViewer(QDialog):
                 labels.append(other.name)
                 sizes.append(otherGeometry["pixelSize"])
             self.montage.setTiles(tiles, labels, sizes, self.scanIndex, cursorPixel, f"{view.capitalize()} slice through the cursor in every scan")
+
+    # =====================================================================
+    def computedMap(self):
+        """The computed overlay of the shown scan, (values, (low, high)), or None (none chosen, a scan of one frame, or still being computed)."""
+        if self.computedOverlay is None or self.vol.nFrames <= 1: return None
+        return self.vol.computedMap(self.computedOverlay)
+
+    # =====================================================================
+    def computedPlane(self, geometry, sliceIndex=None):
+        """The computed overlay's slice (the cursor's, or sliceIndex) as an image to draw over the scan's, or None."""
+        computed = self.computedMap()
+        if computed is None: return None
+        values, window = computed
+        plane = _pglViewerVolume.cutSlice(values, geometry, self.cursor[geometry["kS"]] if sliceIndex is None else sliceIndex)
+        return _toOverlayImage(plane, window, self.computedColormap, self.computedAlpha, fade=False)
 
     # =====================================================================
     def overlayImage(self, geometry):
