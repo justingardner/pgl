@@ -767,7 +767,7 @@ class pglDatabase:
             if isinstance(sessionIDs, int): sessionIDs = [sessionIDs]
             settings = cls.getSettings(settingsName=settingsName)
             postgres = pglPostgres.fromSettings(settings=settings)
-            areas = [_pglCache.sessionArea(cls._mneCacheContext(postgres, sessionID)["namespace"], sessionID) for sessionID in sessionIDs]
+            areas = [_pglCache.sessionArea(cls._mneCacheContext(postgres, sessionID, cache)["namespace"], sessionID) for sessionID in sessionIDs]
             freed = cache.clear(areas)
         pglMessages.message(f"Cleared {_pglCache.formatBytes(freed)} from the cache in {cache.root}.")
         return freed
@@ -9923,8 +9923,14 @@ class pglDatabase:
 
     # ++++++++++++++++++++++++++++ _mneCacheContext +++++++++++++++++++++++++
     @classmethod
-    def _mneCacheContext(cls, postgres, sessionID):
+    def _mneCacheContext(cls, postgres, sessionID, cache=None):
         """Build a caller-local MNE cache namespace for this database endpoint.
+
+        The namespace is the database's folder in the cache (_pglCache):
+        a readable name such as lagavulin (see _cacheDatabaseName and
+        _pglCache.databaseFolder). Without a cache it is the older
+        <database>-<schema>-<digest> form, which the cache also renames
+        to the readable one the first time it is used.
 
         Called by session bundle loading before installing deferred MNE
         backings. Includes SSH endpoint information so different installations
@@ -9945,8 +9951,36 @@ class pglDatabase:
         document = {"cacheNamespaceVersion": 2, "databaseIdentity": cls._checkpointDatabaseIdentity(postgres)}
         digest = hashlib.sha256(pglStorage.encodeJSON(document)).hexdigest()[:16]
         label = re.sub(r"[^A-Za-z0-9_-]", "_", f"{postgres.databaseName}-{postgres.databaseSchema}")[:64]
+        namespace = f"{label}-{digest}"
+        if cache is not None:
+            import sqlite3
+            try: namespace = cache.databaseFolder(digest, cls._cacheDatabaseName(postgres), legacy=namespace)
+            except (OSError, sqlite3.Error) as error: pglMessages.warning(f"Could not look up the database's folder in the cache {cache.root}, so its older name is used. {error}", level=1)
 
-        return {"namespace": f"{label}-{digest}", "sessionID": sessionID}
+        return {"namespace": namespace, "sessionID": sessionID}
+
+    # +++++++++++++++++++++++++++ _cacheDatabaseName ++++++++++++++++++++++++++
+    @staticmethod
+    def _cacheDatabaseName(postgres):
+        """A readable name for a database's folder in the cache: the host it is reached through (e.g. lagavulin), or local.
+
+        The SSH host for an SSH connection, else the database host; local
+        for this computer. Its database and schema are added when they are
+        not the usual pgl (e.g. lagavulin-lab). Names of IP addresses keep
+        all their parts (10-0-0-5).
+        """
+        import ipaddress
+
+        host = postgres.sshHost if postgres.connectionTransport == "ssh" and postgres.sshHost else postgres.connectionHost
+        host = (host or "").strip().strip("[]")
+        if not host or host.startswith("/") or host.lower() in ("localhost", "127.0.0.1", "::1"):
+            name = "local"
+        else:
+            try: name = str(ipaddress.ip_address(host)).replace(".", "-").replace(":", "-")
+            except ValueError: name = host.split(".")[0]
+        for part in (postgres.databaseName, postgres.databaseSchema):
+            if part and part != "pgl" and part not in name.split("-"): name += f"-{part}"
+        return name
 
     # +++++++++++++++++++++++++++ _checkpointFileCache ++++++++++++++++++++++++
     # Direct callers in this module: loadSession.
@@ -9954,19 +9988,22 @@ class pglDatabase:
     def _checkpointFileCache(cls, postgres, sessionID, cacheDirectory=None, *, settings):
         """The session cache a checkpoint's files are kept in: (_pglCache, area), or None.
 
-        The area is <cacheDir>/<database namespace>/sessions/session000041,
+        The area is <cacheDir>/<database folder>/sessions/session000041 (the
+        folder a readable name such as lagavulin, see _mneCacheContext),
         laid out like the checkpoint itself (files/runs/000001/data.json), with
         files PGL makes from them in derived/. Checkpoints never change, so
         copies never need refreshing. None (no caching) if the cache directory
-        is not a usable local path. Creates nothing.
+        is not a usable local path. Creates no files (the cache may rename
+        an older database folder to its readable name).
         """
         try:
             root = cls._resolveCacheDirectory(cacheDirectory, settings=settings)
-            context = cls._mneCacheContext(postgres, sessionID)
+            cache = _pglCache.at(root)
+            if cache is None: return None
+            context = cls._mneCacheContext(postgres, sessionID, cache)
         except (ValueError, TypeError, OSError):
             return None
-        cache = _pglCache.at(root)
-        return None if cache is None else (cache, _pglCache.sessionArea(context["namespace"], sessionID))
+        return cache, _pglCache.sessionArea(context["namespace"], sessionID)
 
     # -------------------------------------------------------------------------
     # Session loading: bundle coordination
@@ -10186,7 +10223,7 @@ class pglDatabase:
 
             # MNE retains its existing cache namespace. Generic derived files
             # use their own content-addressed cache under cacheDirectory.
-            cacheContext = cls._mneCacheContext(postgres, sessionID) if hasMNE else None
+            cacheContext = cls._mneCacheContext(postgres, sessionID, _pglCache.at(cacheDirectory) if cacheDirectory else None) if hasMNE else None
             session = cls._reconstructSessionBundle(
                 manifest,
                 fileLocations,

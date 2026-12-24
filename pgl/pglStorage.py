@@ -2431,6 +2431,8 @@ class _pglCache:
         self._work = queue.Queue()
         self._worker = None
         self._maintained = False
+        # each database's folder, once looked up: key -> folder (see databaseFolder)
+        self._databaseFolders = {}
 
     ################################################################
     # Index
@@ -2454,6 +2456,8 @@ class _pglCache:
             connection.execute("CREATE TABLE IF NOT EXISTS storage (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, mtimeNs INTEGER NOT NULL)")
             connection.execute("""CREATE TABLE IF NOT EXISTS areas (
                 area TEXT PRIMARY KEY, label TEXT, ownerPID INTEGER, saved INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL)""")
+            # each database's folder (a readable name, see databaseFolder), by what identifies the database
+            connection.execute("CREATE TABLE IF NOT EXISTS databases (key TEXT PRIMARY KEY, folder TEXT NOT NULL UNIQUE, created REAL NOT NULL)")
             self._threadLocal.connection = connection
             self._startMaintenance()
         return connection
@@ -2723,6 +2727,71 @@ class _pglCache:
     def sessionArea(namespace, sessionID):
         """The area of a database session: <database>/sessions/session000055."""
         return f"{namespace}/sessions/session{sessionID:06d}"
+
+    # =====================================================================
+    # top-level folders of the cache that are not databases
+    RESERVED_FOLDERS = ("unsaved", "localFiles", "toolLogs")
+
+    # =====================================================================
+    def databaseFolder(self, key, name, *, legacy=None):
+        """The folder of a database in this cache: a readable name, e.g. lagavulin, the same every time.
+
+        key identifies the database (e.g. a digest of its endpoint) and name
+        is the readable name wanted for it. The first database to ask for a
+        name gets it; another database wanting the same name gets name-2,
+        then name-3, and so on. legacy is the folder an earlier version of
+        PGL kept the database in (e.g. pgl-pgl-2cee4a4447a667a7): the first
+        time, it is renamed to the new folder, with its index entries. If
+        that rename fails, the database keeps its legacy folder.
+        """
+        with self._lock:
+            folder = self._databaseFolders.get(key)
+        if folder is not None: return folder
+        import time
+        base = re.sub(r"[^A-Za-z0-9_-]+", "_", name or "").strip("_-")[:48] or "database"
+        db = self._db()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute("SELECT folder FROM databases WHERE key = ?", (key,)).fetchone()
+            if row is not None:
+                folder = row[0]
+            else:
+                taken = {each for (each,) in db.execute("SELECT folder FROM databases")}
+                folder, number = base, 1
+                # a folder already on disk that is not this database's legacy folder belongs to something else
+                while folder in taken or folder in self.RESERVED_FOLDERS or (folder != legacy and os.path.lexists(self.root / folder)):
+                    number += 1
+                    folder = f"{base}-{number}"
+                if legacy and legacy != folder and (self.root / legacy).is_dir():
+                    folder = self._moveDatabaseFolder(db, legacy, folder)
+                db.execute("INSERT INTO databases (key, folder, created) VALUES (?, ?, ?)", (key, folder, time.time()))
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        with self._lock:
+            self._databaseFolders[key] = folder
+        return folder
+
+    # =====================================================================
+    def _moveDatabaseFolder(self, db, old, new):
+        """Rename a database's folder from old to new, with its index entries, in db's open transaction. Returns the folder it is in afterwards (old if the rename failed)."""
+        length = len(old) + 2
+        for table, column in (("files", "path"), ("files", "area"), ("areas", "area")):
+            db.execute(f"UPDATE {table} SET {column} = ? || substr({column}, ?) WHERE substr({column}, 1, ?) = ?", (f"{new}/", length, length - 1, f"{old}/"))
+        try:
+            os.rename(self.root / old, self.root / new)
+        except OSError as error:
+            # undo the index changes; the caller's transaction stays open
+            for table, column in (("files", "path"), ("files", "area"), ("areas", "area")):
+                db.execute(f"UPDATE {table} SET {column} = ? || substr({column}, ?) WHERE substr({column}, 1, ?) = ?", (f"{old}/", len(new) + 2, len(new) + 1, f"{new}/"))
+            pglMessages.warning(f"Could not rename the cache folder {self.root / old} to {new}, so it keeps its name. {error}", level=1)
+            return old
+        with self._lock:
+            for store in (self._verified, self._touched):
+                for relative in [each for each in store if each.startswith(f"{old}/")]:
+                    store[f"{new}/{relative[len(old) + 1:]}"] = store.pop(relative)
+        return new
 
     # =====================================================================
     def labelArea(self, area, label):

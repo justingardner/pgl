@@ -2770,7 +2770,7 @@ class pglDatabaseViewer(QDialog):
     def sessionCacheArea(self, sessionID):
         """The cache area of a session of the connected database, or None."""
         if self.connectedPostgres is None or sessionID is None: return None
-        return _pglCache.sessionArea(pglDatabase._mneCacheContext(self.connectedPostgres, sessionID)["namespace"], sessionID)
+        return _pglCache.sessionArea(pglDatabase._mneCacheContext(self.connectedPostgres, sessionID, self.cacheFolder())["namespace"], sessionID)
 
     # =====================================================================
     def showCache(self, sessionID, runIndex):
