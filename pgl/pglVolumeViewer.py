@@ -98,6 +98,7 @@ class _pglViewerVolume:
         self.window = None
         self._frames = OrderedDict()
         self._orientation = None
+        self._fullRange = None
 
     # =====================================================================
     @classmethod
@@ -174,6 +175,39 @@ class _pglViewerVolume:
         index = tuple(int(value) for value in voxel[:3])
         if not self.frameShape: return np.asarray([self.data[index]], dtype=float)
         return np.asarray(self.data[index + (Ellipsis,)], dtype=float).reshape(-1)
+
+    # =====================================================================
+    def fullRange(self):
+        """The lowest and highest finite values in the whole volume (every voxel and frame), as (low, high), worked out once.
+
+        Reads a few frames at a time. A compressed file (which is read from its
+        start for each part) is read once, unscaled, and the scaling applied to
+        its extremes.
+        """
+        if self._fullRange is not None: return self._fullRange
+        low, high = np.inf, -np.inf
+
+        def include(values):
+            nonlocal low, high
+            values = np.asarray(values)
+            if values.dtype.kind in "fc": values = values[np.isfinite(values)]
+            if values.size: low, high = min(low, float(values.min())), max(high, float(values.max()))
+
+        compressed = str(getattr(self.data, "file_like", "")).endswith(".gz") and hasattr(self.data, "get_unscaled")
+        if compressed:
+            include(self.data.get_unscaled())
+            slope, inter = float(getattr(self.data, "slope", 1.0)), float(getattr(self.data, "inter", 0.0))
+            if np.isfinite(low): low, high = sorted((low * slope + inter, high * slope + inter))
+        elif len(self.frameShape) == 1:
+            # about 64 million values at a time
+            step = max(1, (64 << 20) // max(int(np.prod(self.shape3)), 1))
+            for first in range(0, self.nFrames, step): include(self.data[..., first:first + step])
+        elif self.frameShape:
+            for frameIndex in range(self.nFrames): include(self.frame(frameIndex))
+        else:
+            include(self.data[...])
+        self._fullRange = (low, high) if np.isfinite(low) else (0.0, 1.0)
+        return self._fullRange
 
     # =====================================================================
     def autoWindow(self):
@@ -774,13 +808,26 @@ class _pglMontageView(QWidget):
 # Controls
 ###########################################################################
 class _pglTimeSeriesPanel(QWidget):
-    """The time series of one voxel: its value in every frame, with its place and statistics in the title above.
+    """The time series of one voxel, or its Fourier transform, with its place and statistics in the title above.
 
-    The frame shown in the views is marked (a dashed line); clicking the plot
-    shows that frame (frameChosen). The plot (matplotlib) is made the first
-    time a series is shown.
+    The dropdowns at the top right choose the plot and its vertical axis. A
+    time series is drawn from 0 to its max, from its min to its max, or over
+    the full range of the whole volume (every voxel and frame), which keeps
+    the axis still as the cursor moves. The Fourier transform shows the
+    amplitude (a sinusoid of amplitude A peaks at A) or power (amplitude
+    squared) at each temporal frequency up to the Nyquist frequency, without
+    the zero frequency term (the mean, given in the title). On a time series
+    the frame shown in the views is marked (a dashed line), and clicking the
+    plot shows that frame (frameChosen). The plot (matplotlib) is made the
+    first time a series is shown.
     """
     frameChosen = Signal(int)
+    fullRangeWanted = Signal()
+    PLOTS = (("Time series", "series"), ("Fourier transform", "fourier"))
+    RANGES = {"series": (("0 to max", "zero"), ("Min to max", "minMax"), ("Full range", "full")),
+              "fourier": (("Amplitude", "amplitude"), ("Power", "power"))}
+    RANGE_TIPS = {"series": "Vertical axis: from 0 to the voxel's max, from its min to its max, or the full range of the whole volume (so it stays still as the cursor moves)",
+                  "fourier": "Vertical axis: the amplitude at each temporal frequency, or the power (amplitude squared)"}
 
     # =====================================================================
     def __init__(self):
@@ -789,12 +836,82 @@ class _pglTimeSeriesPanel(QWidget):
         self.panelLayout = QVBoxLayout(self)
         self.panelLayout.setContentsMargins(12, 6, 12, 2)
         self.panelLayout.setSpacing(2)
+        top = QHBoxLayout()
+        top.setSpacing(8)
         self.title = QLabel(); self.title.setObjectName("seriesTitle")
         self.title.setWordWrap(True)
         self.title.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.panelLayout.addWidget(self.title)
+        top.addWidget(self.title, stretch=1)
+        self.plotSelector = self.selector("Plot", self.PLOTS, "Plot the voxel's time series, or its Fourier transform (amplitude or power at each temporal frequency)")
+        self.rangeSelector = self.selector("Vertical axis", (), "")
+        top.addWidget(self.plotSelector, alignment=Qt.AlignTop)
+        top.addWidget(self.rangeSelector, alignment=Qt.AlignTop)
+        self.panelLayout.addLayout(top)
         self.canvas, self.axes, self.frameLine = None, None, None
+        # the vertical axis chosen for each plot
+        self.choices = {"series": "minMax", "fourier": "amplitude"}
+        # what is plotted: the values (one per frame), the TR, the frame shown, and the whole volume's range (once known)
+        self.values, self.trSeconds, self.frame, self.fullRange = None, None, 0, None
         self.step = 1.0
+        self.fillRangeSelector()
+        self.plotSelector.currentIndexChanged.connect(self.plotChanged)
+        self.rangeSelector.currentIndexChanged.connect(self.rangeChanged)
+
+    # =====================================================================
+    @staticmethod
+    def selector(name, items, tooltip):
+        combo = CenteredComboBox()
+        combo.setObjectName("barSelector")
+        combo.setAccessibleName(name)
+        combo.displayFormat = "{}  ▾"
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        combo.setToolTip(tooltip)
+        for label, data in items: combo.addItem(label, data)
+        return combo
+
+    # =====================================================================
+    def plotMode(self):
+        return self.plotSelector.currentData()
+
+    # =====================================================================
+    def rangeMode(self):
+        return self.rangeSelector.currentData()
+
+    # =====================================================================
+    def wantsFullRange(self):
+        """Whether the plot needs the whole volume's range (a time series over the full range) and does not have it yet."""
+        return self.plotMode() == "series" and self.rangeMode() == "full" and self.fullRange is None
+
+    # =====================================================================
+    def setChoices(self, plot=None, seriesRange=None, fourierRange=None):
+        """Choose the plot and each plot's vertical axis (e.g. as saved last time); unknown values are ignored."""
+        for key, value in (("series", seriesRange), ("fourier", fourierRange)):
+            if value in [data for _, data in self.RANGES[key]]: self.choices[key] = value
+        with QSignalBlocker(self.plotSelector):
+            if self.plotSelector.findData(plot) >= 0: self.plotSelector.setCurrentIndex(self.plotSelector.findData(plot))
+        self.fillRangeSelector()
+
+    # =====================================================================
+    def fillRangeSelector(self):
+        """The vertical axis choices of the plot chosen, with its last choice selected."""
+        mode = self.plotMode()
+        with QSignalBlocker(self.rangeSelector):
+            self.rangeSelector.clear()
+            for label, data in self.RANGES[mode]: self.rangeSelector.addItem(label, data)
+            self.rangeSelector.setCurrentIndex(max(self.rangeSelector.findData(self.choices[mode]), 0))
+        self.rangeSelector.setToolTip(self.RANGE_TIPS[mode])
+
+    # =====================================================================
+    def plotChanged(self, index):
+        self.fillRangeSelector()
+        if self.wantsFullRange(): self.fullRangeWanted.emit()
+        self.redraw()
+
+    # =====================================================================
+    def rangeChanged(self, index):
+        self.choices[self.plotMode()] = self.rangeMode()
+        if self.wantsFullRange(): self.fullRangeWanted.emit()
+        self.redraw()
 
     # =====================================================================
     def ensureCanvas(self):
@@ -809,31 +926,88 @@ class _pglTimeSeriesPanel(QWidget):
         self.panelLayout.addWidget(self.canvas, stretch=1)
 
     # =====================================================================
-    def showSeries(self, values, *, trSeconds, title, frame):
-        """Plot values (one per frame) against time (trSeconds known) or frame number, marking frame."""
-        self.ensureCanvas()
+    def showSeries(self, values, *, trSeconds, title, frame, fullRange=None):
+        """Plot values (one per frame), with trSeconds (None: unknown) and the frame shown; fullRange: the whole volume's (low, high), if known."""
+        self.values, self.trSeconds, self.frame, self.fullRange = np.asarray(values, dtype=float), trSeconds, frame, fullRange
         self.title.setText(title)
+        self.redraw()
+
+    # =====================================================================
+    def setFullRange(self, fullRange):
+        """The whole volume's (low, high), once read: redraw a time series shown over the full range."""
+        self.fullRange = fullRange
+        if self.plotMode() == "series" and self.rangeMode() == "full": self.redraw()
+
+    # =====================================================================
+    def redraw(self):
+        """Draw the plot chosen of the values shown."""
+        if self.values is None: return
+        self.ensureCanvas()
         axes = self.axes
         axes.clear()
         axes.set_axis_on()
-        self.step = trSeconds or 1.0
-        times = np.arange(len(values)) * self.step
         axes.set_facecolor("#111214")
-        axes.plot(times, values, color="#4a8cff", linewidth=1.2, marker="o" if len(values) <= 40 else None, markersize=3)
-        self.frameLine = axes.axvline(frame * self.step, color="#f0c674", linewidth=1, linestyle="--")
-        axes.set_xlim(times[0], times[-1] if len(times) > 1 else self.step)
-        axes.set_xlabel("Time (s)" if trSeconds else "Frame (number)", color="#eaecef", fontsize=10)
-        axes.set_ylabel("Image intensity", color="#eaecef", fontsize=10)
+        if self.plotMode() == "fourier": self.drawFourier(axes)
+        else: self.drawSeries(axes)
         axes.tick_params(colors="#9aa0a6", labelsize=9)
         for spine in axes.spines.values(): spine.set_color("#6b7078")
         axes.grid(True, color="#3a3d42", linewidth=0.6)
         self.canvas.draw_idle()
 
     # =====================================================================
+    def drawSeries(self, axes):
+        """The values against time (TR known) or frame number, marking the frame shown, over the vertical range chosen."""
+        values = self.values
+        self.step = self.trSeconds or 1.0
+        times = np.arange(len(values)) * self.step
+        axes.plot(times, values, color="#4a8cff", linewidth=1.2, marker="o" if len(values) <= 40 else None, markersize=3)
+        self.frameLine = axes.axvline(self.frame * self.step, color="#f0c674", linewidth=1, linestyle="--")
+        axes.set_xlim(times[0], times[-1] if len(times) > 1 else self.step)
+        axes.set_xlabel("Time (s)" if self.trSeconds else "Frame (number)", color="#eaecef", fontsize=10)
+        axes.set_ylabel("Image intensity", color="#eaecef", fontsize=10)
+        finite = values[np.isfinite(values)]
+        if finite.size == 0: return
+        low, high = float(finite.min()), float(finite.max())
+        mode = self.rangeMode()
+        if mode == "full" and self.fullRange is not None:
+            low, high = self.fullRange
+            pad = 0.0
+        else:
+            pad = (high - low) * 0.05 or max(abs(high) * 0.05, 1.0)
+        if mode == "zero":
+            # from 0 (or below it, for negative values) to the max
+            low, high = min(0.0, low - pad if low < 0 else 0.0), max(0.0, high + pad)
+        else:
+            low, high = low - pad, high + pad
+        if high <= low: high = low + 1.0
+        axes.set_ylim(low, high)
+
+    # =====================================================================
+    def drawFourier(self, axes):
+        """The one-sided amplitude (or power) spectrum: frequencies from 1/(n TR) to the Nyquist frequency, without the zero frequency term."""
+        self.frameLine = None
+        values = self.values.copy()
+        finite = np.isfinite(values)
+        values[~finite] = values[finite].mean() if finite.any() else 0.0
+        count = len(values)
+        amplitude = np.abs(np.fft.rfft(values - values.mean())) / count
+        # one-sided: each frequency but 0 and (for an even count) the Nyquist frequency counts twice, so a sinusoid of amplitude A peaks at A
+        amplitude[1:] *= 2
+        if count % 2 == 0: amplitude[-1] /= 2
+        frequencies = np.fft.rfftfreq(count, d=self.trSeconds or 1.0)[1:]
+        amplitude = amplitude[1:]
+        shown = amplitude ** 2 if self.rangeMode() == "power" else amplitude
+        axes.plot(frequencies, shown, color="#4a8cff", linewidth=1.2, marker="o" if len(frequencies) <= 40 else None, markersize=3)
+        axes.set_xlim(0, frequencies[-1] if len(frequencies) else 1)
+        axes.set_ylim(0, float(shown.max()) * 1.05 if len(shown) and shown.max() > 0 else 1.0)
+        axes.set_xlabel("Temporal frequency (Hz)" if self.trSeconds else "Temporal frequency\n(cycles per frame)", color="#eaecef", fontsize=10)
+        axes.set_ylabel("Power\n(image intensity²)" if self.rangeMode() == "power" else "Amplitude\n(image intensity)", color="#eaecef", fontsize=10)
+
+    # =====================================================================
     def showMessage(self, text):
         """Text in place of a time series (e.g. a scan of one frame)."""
         self.title.setText(text)
-        self.frameLine = None
+        self.values, self.frameLine = None, None
         if self.axes is not None:
             self.axes.clear()
             self.axes.set_axis_off()
@@ -841,7 +1015,8 @@ class _pglTimeSeriesPanel(QWidget):
 
     # =====================================================================
     def setFrame(self, frame):
-        """Move the mark to the frame shown in the views."""
+        """Move the mark to the frame shown in the views (a time series only)."""
+        self.frame = frame
         if self.frameLine is None: return
         self.frameLine.set_xdata([frame * self.step] * 2)
         self.canvas.draw_idle()
@@ -978,10 +1153,15 @@ class pglVolumeViewer(QDialog):
         Time series: double click a point to show its voxel's value in every
             frame, in a panel that drops down from the top (the arrow on its
             divider closes and reopens it). While it is open it follows the
-            cursor; click the plot to show that frame. Double clicking a
-            scan of one frame (or beside the image) shows that view alone.
+            cursor; click the plot to show that frame. Its dropdowns show the
+            Fourier transform instead (amplitude or power at each temporal
+            frequency) and set the vertical axis of a time series (0 to max,
+            min to max, or the full range of the whole volume). Double
+            clicking a scan of one frame (or beside the image) shows that
+            view alone.
     """
     seriesRead = Signal(object, object, object)
+    fullRangeRead = Signal(int, object, object)
     VIEW_MODES = (("Three views", "three"), ("Three views + 3D", "multi"), ("3D", "3d"), ("Sagittal", "sagittal"), ("Coronal", "coronal"),
                   ("Axial", "axial"), ("All slices", "slices"), ("All frames", "frames"), ("All scans", "scans"))
     SINGLE_VIEWS = ("sagittal", "coronal", "axial")
@@ -1018,6 +1198,8 @@ class pglVolumeViewer(QDialog):
         self._frameSeries = {}
         # the time series panel: the (scan, voxel) shown, the one wanted, and whether a read is in progress (one at a time)
         self.seriesShown, self.seriesWanted, self.seriesReading = None, None, False
+        # scans whose full range (for the time series' Full range axis) is being read
+        self.rangeReading = set()
 
         self.buildInterface()
         # Enter in a field must not press a button
@@ -1333,6 +1515,8 @@ class pglVolumeViewer(QDialog):
         self.seriesSplitter.tab.clicked.connect(self.updateTimeSeries)
         self.seriesSplitter.splitterMoved.connect(self.updateTimeSeries)
         self.seriesRead.connect(self.receiveSeries, Qt.QueuedConnection)
+        self.timeSeries.fullRangeWanted.connect(lambda: self.seriesShown is not None and self.requestFullRange(self.seriesShown[0]))
+        self.fullRangeRead.connect(self.receiveFullRange, Qt.QueuedConnection)
         self.view3D.rotated.connect(self.view3DRotated)
         self.montage.tileClicked.connect(self.tileClicked)
         self.montage.tileActivated.connect(self.tileActivated)
@@ -1373,7 +1557,8 @@ class pglVolumeViewer(QDialog):
         with QSignalBlocker(self.orientationSelector): self.orientationSelector.setCurrentIndex(self.orientationSelector.findData(self.montageOrientation))
         self.splitter.restorePane(self.preferences)
         self.syncHeaderButton()
-        # the time series panel keeps its height, but opens only when a point is double clicked (or by its arrow)
+        # the time series panel keeps its height and its plot choices, but opens only when a point is double clicked (or by its arrow)
+        self.timeSeries.setChoices(self.preferences.value("timeSeries/plot"), self.preferences.value("timeSeries/seriesRange"), self.preferences.value("timeSeries/fourierRange"))
         self.seriesSplitter.restorePane(self.preferences)
         if self.seriesOpen(): self.seriesSplitter.togglePane()
 
@@ -1386,6 +1571,9 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("crosshair", self.crosshair)
         self.splitter.savePane(self.preferences)
         self.seriesSplitter.savePane(self.preferences)
+        self.preferences.setValue("timeSeries/plot", self.timeSeries.plotMode())
+        self.preferences.setValue("timeSeries/seriesRange", self.timeSeries.choices["series"])
+        self.preferences.setValue("timeSeries/fourierRange", self.timeSeries.choices["fourier"])
 
     # =====================================================================
     def closeEvent(self, event):
@@ -1687,7 +1875,40 @@ class pglVolumeViewer(QDialog):
             self.timeSeries.showMessage(f"Could not read the time series of voxel [{voxelText}]: {problem}")
             return
         volume = self.volumes[key[0]]
-        self.timeSeries.showSeries(values, trSeconds=volume.trSeconds, title=self.seriesTitle(volume, key[1], values), frame=self.frameIndex(volume))
+        self.timeSeries.showSeries(values, trSeconds=volume.trSeconds, title=self.seriesTitle(volume, key[1], values), frame=self.frameIndex(volume), fullRange=volume._fullRange)
+        if self.timeSeries.wantsFullRange(): self.requestFullRange(key[0])
+
+    # =====================================================================
+    def requestFullRange(self, index):
+        """Read a scan's full range (every voxel and frame) on a thread, for the time series' Full range axis; until then it shows min to max."""
+        volume = self.volumes[index]
+        if volume._fullRange is not None:
+            self.receiveFullRange(index, volume._fullRange, None)
+            return
+        if index in self.rangeReading: return
+        self.rangeReading.add(index)
+        Thread(target=self.readFullRangeJob, args=(index, volume), name="pglVolumeRange", daemon=True).start()
+
+    # =====================================================================
+    def readFullRangeJob(self, index, volume):
+        """Thread: the scan's lowest and highest values."""
+        try:
+            fullRange, problem = volume.fullRange(), None
+        except Exception as error:
+            fullRange, problem = None, pglMessages.formatError(error)
+        try:
+            self.fullRangeRead.emit(index, fullRange, problem)
+        except RuntimeError:
+            pass  # The viewer closed while the scan was being read.
+
+    # =====================================================================
+    def receiveFullRange(self, index, fullRange, problem):
+        """A scan's full range: use it if its time series is shown."""
+        self.rangeReading.discard(index)
+        if problem is not None:
+            pglMessages.warning(f"Could not read the full range of {self.volumes[index].name}, so its time series shows min to max: {problem}", level=1)
+            return
+        if self.seriesShown is not None and self.seriesShown[0] == index: self.timeSeries.setFullRange(fullRange)
 
     # =====================================================================
     def seriesTitle(self, volume, voxel, values):
