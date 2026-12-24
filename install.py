@@ -14,6 +14,7 @@ Already installed? Add --update:
 
 Only the PGL Database and PGL Launcher apps (Applications folder, Start menu or desktop menu):
     python install.py --apps
+PGL Launcher is installed on macOS only: runs need mglMetal, which is macOS only.
 
 macOS graphics and acquisition are omitted automatically on Linux and Windows.
 Native macOS builds require Apple's compiler tools:
@@ -23,7 +24,7 @@ After installation, activate the environment:
     conda activate pgl
 
 Open the database viewer with the PGL Database app or the pglDatabase command, and
-the pgl launcher (pgl.launcher()) with the PGL Launcher app or the pglLauncher command.
+the pgl launcher (pgl.launcher()) with the PGL Launcher app (macOS) or the pglLauncher command.
 
 No activation is needed before installation. Use python3 if needed.
 PGL is installed in editable mode; keep this repository folder in place.
@@ -93,8 +94,8 @@ def installApps(conda):
     try:
         run([conda, "run", "--no-capture-output", "--name", "pgl", "python", "-c", script])
     except subprocess.CalledProcessError:
-        print("\nThe PGL Database and PGL Launcher apps were not all installed (see above). "
-              "The pglDatabase and pglLauncher commands still open them.", file=sys.stderr)
+        apps = "The PGL Database and PGL Launcher apps were" if sys.platform == "darwin" else "The PGL Database app was"
+        print(f"\n{apps} not all installed (see above). The pglDatabase and pglLauncher commands still open them.", file=sys.stderr)
 
 
 # ========================================================================
@@ -151,7 +152,8 @@ def main():
     if "apps" not in omitted: installApps(conda)
 
     print("\nInstallation complete. Activate the environment with:\n    conda activate pgl")
-    print("Open the database viewer with the PGL Database app (or pglDatabase), and the pgl launcher with the PGL Launcher app (or pglLauncher).")
+    if sys.platform == "darwin": print("Open the database viewer with the PGL Database app (or pglDatabase), and the pgl launcher with the PGL Launcher app (or pglLauncher).")
+    else: print("Open the database viewer with the PGL Database app (or pglDatabase). PGL Launcher is installed on macOS only, since runs need mglMetal.")
 
 if __name__ == "__main__":
     try:

@@ -7469,7 +7469,8 @@ class _pglDesktopApp:
     The apps are DATABASE (PGL Database, the database viewer) and LAUNCHER
     (PGL Launcher, pgl.launcher()). Each is a command (pglDatabase, pglLauncher;
     see pyproject.toml), and installLaunchers() adds an application for each
-    to open from the Finder, Start menu or desktop (install.py runs it).
+    to open from the Finder, Start menu or desktop (install.py runs it); PGL
+    Launcher only on macOS, since runs need mglMetal (installableApps()).
 
     The icon shows on the app's windows, its Dock icon (macOS), taskbar
     button (Windows) and window list entry (Linux). The images in pgl/icons
@@ -7514,6 +7515,7 @@ class _pglDesktopApp:
         self.prepare()
         app = QApplication.instance() or QApplication(sys.argv)
         self.apply(app)
+        self.refreshLauncherIcon()
         return app
 
     ################################################################
@@ -7575,9 +7577,15 @@ class _pglDesktopApp:
     ################################################################
     # =====================================================================
     @classmethod
+    def installableApps(cls):
+        """The apps installLaunchers() adds: both on macOS; elsewhere only PGL Database, since runs need mglMetal (macOS only)."""
+        return cls.apps() if sys.platform == "darwin" else (cls.DATABASE,)
+
+    # =====================================================================
+    @classmethod
     def installLaunchers(cls):
-        """Add the PGL Database and PGL Launcher launchers for this user; returns True if both were installed."""
-        return all([app.installLauncher() is not None for app in cls.apps()])
+        """Add the launchers for this user (PGL Database, and PGL Launcher on macOS); returns True if all were installed."""
+        return all([app.installLauncher() is not None for app in cls.installableApps()])
 
     # =====================================================================
     def launchArguments(self):
@@ -7603,6 +7611,60 @@ class _pglDesktopApp:
             return None
         if where is not None: pglMessages.message(f"Installed {self.name}: {where}")
         return where
+
+    # =====================================================================
+    def refreshLauncherIcon(self):
+        """Give an installed launcher the icon pgl now has, if it has an older one; returns True if it was updated.
+
+        The launcher keeps a copy of the icon from when it was installed, which
+        the Dock (an app kept in it, while not running), Finder and the desktop
+        menus show; the app's windows use pgl/icons directly. Called as the app
+        starts (start()), so new icons reach the launcher without installing it
+        again. Updated in place, so an app kept in the Dock stays there.
+        Windows shortcuts use pgl/icons directly, so need nothing.
+        """
+        import filecmp
+        import shutil
+        try:
+            if sys.platform == "darwin":
+                import plistlib
+                app = Path.home() / "Applications" / f"{self.name}.app"
+                icns = app / "Contents" / "Resources" / f"{self.iconName}.icns"
+                source = self.ICON_DIRECTORY / f"{self.iconName}.icns"
+                if not icns.is_file() or not source.is_file() or filecmp.cmp(icns, source, shallow=False): return False
+                with open(app / "Contents" / "Info.plist", "rb") as handle:
+                    if plistlib.load(handle).get("CFBundleIdentifier") != self.identifier: return False
+                shutil.copy2(source, icns)
+                self._setMacIcon(app, icns)
+                return True
+            if sys.platform.startswith("linux"):
+                data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+                installed = data / "icons" / "hicolor" / "256x256" / "apps" / f"{self.iconName}.png"
+                entry = data / "applications" / f"{self.command}.desktop"
+                if not entry.is_file() or not installed.is_file() or filecmp.cmp(installed, self.ICON_DIRECTORY / f"{self.iconName}_256.png", shallow=False): return False
+                self._installDesktopEntry()
+                return True
+        except (OSError, ValueError) as error:
+            pglMessages.warning(f"Could not update the {self.name} launcher's icon ({error}). Installing the launchers again updates it.", level=1)
+        return False
+
+    # =====================================================================
+    @staticmethod
+    def _setMacIcon(app, icns):
+        """Show icns as the app's icon in the Finder and Dock, and tell Launch Services about it."""
+        # macOS 26 and later draw an app's own icon on a gray rounded plate unless it fills a rounded square;
+        # the same icon set as the bundle's custom icon (as Finder's Get Info does) shows as drawn, with its transparency
+        try:
+            from AppKit import NSImage, NSWorkspace
+            image = NSImage.alloc().initWithContentsOfFile_(str(icns))
+            if image is not None: NSWorkspace.sharedWorkspace().setIcon_forFile_options_(image, str(app), 0)
+        except ImportError:
+            pass  # without pyobjc the launcher keeps its own icon (on the plate)
+        # a newer modification time makes the Finder and Dock read the icon again
+        os.utime(app)
+        # tell Launch Services about it, so the Finder and Spotlight show its icon and name now
+        register = Path("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+        if register.exists(): subprocess.run([str(register), "-f", str(app)], capture_output=True)
 
     # =====================================================================
     def _installMacApp(self):
@@ -7633,17 +7695,7 @@ class _pglDesktopApp:
         program = contents / "MacOS" / self.command
         program.write_text(f'#!/bin/sh\nexec {shlex.join([sys.executable, *self.launchArguments()])} "$@"\n', encoding="utf-8")
         program.chmod(0o755)
-        # macOS 26 and later draw an app's own icon on a gray rounded plate unless it fills a rounded square;
-        # the same icon set as the bundle's custom icon (as Finder's Get Info does) shows as drawn, with its transparency
-        try:
-            from AppKit import NSImage, NSWorkspace
-            image = NSImage.alloc().initWithContentsOfFile_(str(icns))
-            if image is not None: NSWorkspace.sharedWorkspace().setIcon_forFile_options_(image, str(app), 0)
-        except ImportError:
-            pass  # without pyobjc the launcher keeps its own icon (on the plate)
-        # tell Launch Services about it, so the Finder and Spotlight show its icon and name now
-        register = Path("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
-        if register.exists(): subprocess.run([str(register), "-f", str(app)], capture_output=True)
+        self._setMacIcon(app, icns)
         return app
 
     # =====================================================================

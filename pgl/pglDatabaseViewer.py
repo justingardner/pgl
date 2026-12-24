@@ -4251,6 +4251,7 @@ def main():
     _pglDesktopApp.DATABASE.prepare()
     app = QApplication(sys.argv)
     _pglDesktopApp.DATABASE.apply(app)
+    _pglDesktopApp.DATABASE.refreshLauncherIcon()
     viewer = pglDatabaseViewer()
     viewer.finished.connect(app.quit)
     viewer.show()
