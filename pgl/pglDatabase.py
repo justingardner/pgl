@@ -1004,6 +1004,9 @@ class pglDatabase:
             session._checkpointBinding = pendingBinding
             session._checkpointPostgres = pendingPostgres
 
+            # configured actions the checkpoint was saved with, not run yet: queued again, so session.run() continues with them
+            if isinstance(checkpoint[4], dict) and checkpoint[4].get("pgl_pending"): session._restorePending(checkpoint[4]["pgl_pending"])
+
             # Keep overview failures inside the cleanup boundary too.
             cls._printLoadedSessionHeader(session, checkpoint[4])
             if replacedBy is not None:
@@ -1069,6 +1072,8 @@ class pglDatabase:
             return None
 
         cls._getCheckpointHistoryBoundary(session)
+        # configured actions not run yet are kept with the checkpoint (meta.pgl_pending), so loading it queues them again
+        pendingActions = session._pendingRecord()
         originalBaseline = deepcopy(session._checkpointBaseline)
         originalReference = cls._getBoundCheckpointReference(session)
         originalBinding = deepcopy(session._checkpointBinding)
@@ -1182,6 +1187,7 @@ class pglDatabase:
                             storageOptions=storageOptions,
                             progress=progress.section(0.05, 0.95),
                             matrixCache=cls._matrixSaveCache(resolvedSettings),
+                            pendingActions=pendingActions,
                         )
 
                         progress(0.96, "Preparing committed checkpoint baseline")
@@ -2456,6 +2462,114 @@ class pglDatabase:
         Does not reread or rewrite payloads.
         """
         return cls._changeSessionDeletionState(sessionID, deleted=False, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert)
+
+    # ++++++++++++++++++++++++++++ _discardCheckpoint +++++++++++++++++++++++++
+    # Direct callers: pglActionRunner (the checkpoint a pipeline run saved after its previous step, once it has saved
+    # the next, and a run's checkpoint when it is abandoned).
+    @classmethod
+    def _discardCheckpoint(cls, sessionID, *, settings=None, settingsName=None, sslRootCert=None, storageOptionsByBackend=None, lockWaitSeconds=5):
+        """Delete and remove a checkpoint that is no longer needed, quickly, so other database users are not held up.
+
+        One short transaction, which waits at most lockWaitSeconds for its locks (a save in progress elsewhere holds them):
+        deletes the checkpoint as deleteSession() does (refused if anything is derived from it or a dataset holds it), marks
+        it removed as cleanUp(removeDeleted=True) does, and unregisters the copies of its files no other checkpoint links.
+        Then, holding no lock, deletes those files from storage. Nothing lists storage, so this takes about as long as
+        a few small queries, plus deleting those files (usually only a few small ones: what the checkpoint shares with the
+        checkpoint saved after it stays, and its manifest and history always stay, as a record of what it was).
+
+        Returns True if it was removed, False if not (a level-1 warning says why; nothing changed then). A file that could
+        not be deleted is no longer registered, so cleanUp() deletes it later.
+        """
+        from psycopg.rows import tuple_row
+
+        from .pglPostgres import pglPostgres
+
+        resolvedSettings = cls.getSettings(settings=settings, settingsName=settingsName)
+        username = getattr(resolvedSettings, "username", None)
+        if resolvedSettings is None or not isinstance(username, str) or not username.strip():
+            pglMessages.warning(f"Checkpoint {sessionID} was not removed: the database settings, with a username, could not be read.", level=1)
+            return False
+        postgres = pglPostgres.fromSettings(settings=resolvedSettings)
+        if postgres is None: return False
+        table = lambda name: sql.Identifier(postgres.databaseSchema, name)
+        ownerPattern = cls._storageOwnerPattern()
+        settingsPattern = re.compile(r"runs/[0-9]+/experimentSettings[.]json")
+
+        try:
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return False
+                with connection.transaction():
+                    connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    connection.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(f"{int(lockWaitSeconds * 1000)}ms")))
+                    userID = cls.getOrCreateUser(connection, postgres, username)
+                    # deleted as deleteSession() deletes it (its deletion group, the checks against what derives from it), then removed
+                    cls._setSessionDeleted(connection, postgres, sessionID, deleted=True, deletedBy=userID)
+                    removed = connection.execute(sql.SQL("UPDATE {} SET removed_at = statement_timestamp(), removed_by = %s WHERE session_id = %s AND deleted_at IS NOT NULL AND removed_at IS NULL RETURNING session_id").format(table("session")),
+                                                 (userID, sessionID)).fetchone()
+                    if removed is None: raise cls._SessionLifecycleBlocked("it is not a deleted checkpoint that can be removed")
+                    with connection.cursor(row_factory=tuple_row) as cursor:
+                        # its own copies (in its folder) of files no checkpoint still in place links, except its record files
+                        cursor.execute(sql.SQL("""
+                            SELECT location.backend_id, location.object_key, link.name, link.role, backend.url_prefix
+                            FROM {locations} AS location
+                            JOIN {links} AS link ON link.file_id = location.file_id AND link.session_id = %(id)s
+                            JOIN {backends} AS backend ON backend.backend_id = location.backend_id
+                            WHERE NOT EXISTS (SELECT 1 FROM {links} AS other JOIN {sessions} AS holder ON holder.session_id = other.session_id
+                                              WHERE other.file_id = location.file_id AND other.session_id <> %(id)s AND holder.removed_at IS NULL)
+                        """).format(locations=table("storage_locations"), links=table("session_files"), backends=table("storage_backends"), sessions=table("session")), {"id": sessionID})
+                        doomed = []
+                        for backendID, objectKey, name, role, root in cursor.fetchall():
+                            match = ownerPattern.search(objectKey)
+                            if match is None or int(match.group(1)) != sessionID or role in ("manifest", "history") or settingsPattern.fullmatch(name): continue
+                            doomed.append((backendID, objectKey, root))
+                        if doomed:
+                            cursor.execute(sql.SQL("DELETE FROM {} AS location USING unnest(%s::bigint[], %s::text[]) AS doomed(backend_id, object_key) WHERE location.backend_id = doomed.backend_id AND location.object_key = doomed.object_key").format(table("storage_locations")),
+                                           ([backendID for backendID, _, _ in doomed], [objectKey for _, objectKey, _ in doomed]))
+                        # its matrices no checkpoint still in place or dataset links (their bundles are deleted; the revision records stay, as cleanUp leaves them)
+                        cursor.execute(sql.SQL("""
+                            SELECT revision.backend_id, revision.object_key, backend.url_prefix
+                            FROM {products} AS product
+                            JOIN {revisions} AS revision ON revision.matrix_revision_id = product.matrix_revision_id
+                            JOIN {backends} AS backend ON backend.backend_id = revision.backend_id
+                            WHERE product.session_id = %(id)s
+                              AND NOT EXISTS (SELECT 1 FROM {products} AS other JOIN {sessions} AS holder ON holder.session_id = other.session_id
+                                              WHERE other.matrix_revision_id = product.matrix_revision_id AND other.session_id <> %(id)s AND holder.removed_at IS NULL)
+                              AND NOT EXISTS (SELECT 1 FROM {datasetProducts} AS held WHERE held.matrix_revision_id = product.matrix_revision_id)
+                        """).format(products=table("session_products"), revisions=table("matrix_revisions"), backends=table("storage_backends"),
+                                    sessions=table("session"), datasetProducts=table("dataset_products")), {"id": sessionID})
+                        bundles = cursor.fetchall()
+        except (cls._UnknownLifecycleSession, cls._SessionLifecycleBlocked) as error:
+            pglMessages.warning(f"Checkpoint {sessionID} was not removed: {error}", level=1)
+            return False
+        except psycopg.errors.LockNotAvailable:
+            pglMessages.warning(f"Checkpoint {sessionID} was not removed: the database was busy (a save in progress elsewhere) for more than {lockWaitSeconds} s. Nothing changed.", level=1)
+            return False
+        except psycopg.Error as error:
+            pglMessages.warning(f"Checkpoint {sessionID} was not removed: {error}", level=1)
+            return False
+
+        # files no longer registered: deleted with no lock held (any left are deleted by a later cleanUp())
+        failures = []
+        if doomed or bundles:
+            try:
+                with pglDatabaseAccess(postgres, storageOptionsByBackend) as access:
+                    for backendID, objectKey, root in doomed:
+                        try:
+                            filesystem, filesystemRoot = access.resolve(backendID, root)
+                            filesystem.rm(posixpath.join(filesystemRoot, objectKey))
+                        except Exception as error:
+                            failures.append(f"{objectKey}: {pglMessages.formatError(error)}")
+                    for backendID, objectKey, root in bundles:
+                        try:
+                            filesystem, filesystemRoot = access.resolve(backendID, root)
+                            filesystem.rm(posixpath.join(filesystemRoot, objectKey.rstrip("/")), recursive=True)
+                        except Exception as error:
+                            failures.append(f"{objectKey}: {pglMessages.formatError(error)}")
+            except Exception as error:
+                failures.append(pglMessages.formatError(error))
+        if failures:
+            pglMessages.warning(f"Checkpoint {sessionID} was removed, but some of its files could not be deleted; cleanUp() deletes them later:\n  " + "\n  ".join(failures[:10]), level=1)
+        return True
 
 
     # -------------------------------------------------------------------------
@@ -5295,7 +5409,9 @@ class pglDatabase:
             origin ("raw" or "derived"), acquiredAt (when the raw session was
             acquired, in the acquiring machine's time zone, or None),
             createdAt, checkpointName, modalities, runs (number of behavioral
-            runs) and subjects (the raw session's subjectIDs). With
+            runs), subjects (the raw session's subjectIDs) and pending (for a
+            checkpoint saved with actions waiting to run, their summary: count,
+            next, stepCount, pipelineName; else None). With
             includeDeleted, also deleted, deletedAt, deletedBy (the username,
             None if unknown), deletionTop (the session whose undeleteSession
             restores it: its deletion group's top-level session, else itself;
@@ -5341,7 +5457,9 @@ class pglDatabase:
                         THEN (SELECT deletion.top_session_id FROM {members} AS member
                               JOIN {groups} AS deletion ON deletion.deletion_group_id = member.deletion_group_id
                               WHERE member.session_id = checkpoint.session_id AND member.restored_at IS NULL AND deletion.restored_at IS NULL
-                              LIMIT 1) END
+                              LIMIT 1) END,
+                   -- actions saved waiting to run (only their summary, not their recipe)
+                   checkpoint.meta -> 'pgl_pending' -> 'summary'
             FROM visible AS checkpoint
             JOIN roots ON roots.session_id = checkpoint.root_session_id
             JOIN {sessions} AS root ON root.session_id = checkpoint.root_session_id
@@ -5360,7 +5478,7 @@ class pglDatabase:
         records = []
         from datetime import datetime
         for (sessionID, parentID, rootID, origin, acquiredAt, acquisitionText, createdAt, checkpointName, modalities, labels, rootLabels,
-             replaced, hasChildren, hasActiveChildren, deletedAt, deletedBy, deletionTop) in rows:
+             replaced, hasChildren, hasActiveChildren, deletedAt, deletedBy, deletionTop, pending) in rows:
             # an earlier raw version is shown only if something derives from it
             if origin == "raw" and replaced and not hasChildren: continue
             # behavioral sessions record when they were acquired, with the rig's UTC offset
@@ -5373,6 +5491,7 @@ class pglDatabase:
                 "modalities": list(modalities or []),
                 "runs": sum(1 for label in labels if label.get("runIndex") is not None),
                 "subjects": sorted({label.get("subjectID") or "Unknown" for label in rootLabels} or {"Unknown"}),
+                "pending": pending if isinstance(pending, dict) else None,
             })
             if includeDeleted:
                 records[-1].update({"deleted": deletedAt is not None, "deletedAt": deletedAt, "deletedBy": deletedBy,
@@ -5491,6 +5610,8 @@ class pglDatabase:
             "runCount": sum(1 for label in labels if label.get("runIndex") is not None),
             "acquisitionDateTime": acquisitionDateTime, "hasMNE": "mne" in modalities, "hasMRI": "mri" in modalities,
             "publication": publication, "summaries": summaries,
+            # actions saved waiting to run (pglActionable._pendingRecord's summary), or None
+            "pending": (meta.get("pgl_pending") or {}).get("summary") if isinstance(meta, dict) else None,
         }
 
     # ++++++++++++++++++++++++++ _printSessionOverview ++++++++++++++++++++++++
@@ -5521,6 +5642,14 @@ class pglDatabase:
             "subjectIDs": list(dict.fromkeys(label.get("subjectID") for label in labels)),
             "nRuns": records["runCount"], "hasMNE": records["hasMNE"], "hasMRI": records["hasMRI"], "nScans": None,
         })
+
+        # a checkpoint saved part way (a pipeline run that is going on, failed or was cancelled): what waits to run in it
+        pending = records.get("pending")
+        if isinstance(pending, dict):
+            source = f" of pipeline {pending['pipelineName']!r}" if pending.get("pipelineName") and pending["pipelineName"] != "Configured actions" else ""
+            pglMessages.print()
+            pglMessages.print(f"  Waiting to run : {pending.get('count')} of {pending.get('stepCount')} steps{source}, next {pending.get('next')}")
+            pglMessages.print("  Load this checkpoint and run session.run() to run them.")
 
         # one line per run, from its recorded summary
         if records["runCount"]:
@@ -8426,8 +8555,9 @@ class pglDatabase:
         ("progressFraction", "progress_fraction"), ("progressText", "progress_text"), ("cancelRequested", "cancel_requested"),
         ("resultSessionID", "result_session_id"), ("error", "error"), ("dismissed", "dismissed"),
     )
-    # what a running runner may report (_reportActionRun), by field name
-    ACTION_RUN_REPORTED = ("stepCount", "stepIndex", "stepName", "stepStartedAt", "stepsJSON", "progressFraction", "progressText")
+    # what a running runner may report (_reportActionRun), by field name; resultSessionID is the checkpoint it saved last (one is
+    # saved after each step, with the steps still to run waiting in it)
+    ACTION_RUN_REPORTED = ("stepCount", "stepIndex", "stepName", "stepStartedAt", "stepsJSON", "progressFraction", "progressText", "resultSessionID")
 
     # ==============================================================
     @classmethod
@@ -8479,7 +8609,8 @@ class pglDatabase:
         """A run ends: 'succeeded' (with the checkpoint it saved), 'failed' (with why) or 'cancelled', with its last report (fields)."""
         if state not in ("succeeded", "failed", "cancelled"): raise ValueError(f"Not an ending state: {state!r}")
         names = dict(cls.ACTION_RUN_COLUMNS)
-        reported = [(names[name], value) for name, value in (fields or {}).items() if name in cls.ACTION_RUN_REPORTED]
+        # the ending says which checkpoint is its result, whatever was last reported
+        reported = [(names[name], value) for name, value in (fields or {}).items() if name in cls.ACTION_RUN_REPORTED and name != "resultSessionID"]
         assignments = [sql.SQL("state=%s"), sql.SQL("result_session_id=%s"), sql.SQL("error=%s"), sql.SQL("finished_at=statement_timestamp()"), sql.SQL("heartbeat_at=statement_timestamp()")]
         assignments += [sql.SQL("{}=%s").format(sql.Identifier(column)) for column, _ in reported]
         table = sql.Identifier(postgres.databaseSchema, "action_runs")
@@ -8512,15 +8643,29 @@ class pglDatabase:
 
     # ==============================================================
     @classmethod
-    def _requestActionRunCancel(cls, postgres, runID, *, sslRootCert=None):
-        """Ask a run to cancel (its runner reads this with its next heartbeat). Returns the run's state, None if there is no such run. Raises on errors."""
+    def _requestActionRunCancel(cls, postgres, runID, *, abandon=False, sslRootCert=None):
+        """Ask a run to cancel (its runner reads this with its next heartbeat). Returns the run's state, None if there is no such run. Raises on errors.
+
+        abandon: also drop what it has saved. The run is dismissed at once (no longer shown), and its runner, seeing a cancelled run
+        dismissed (_actionRunAbandoned), deletes and removes the checkpoint it saved. Otherwise that checkpoint is kept, with the
+        steps not run waiting in it."""
         table = sql.Identifier(postgres.databaseSchema, "action_runs")
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None: return None
             row = connection.execute(sql.SQL("""
-                UPDATE {} SET cancel_requested = (cancel_requested OR state IN ('starting', 'running')) WHERE run_id=%s RETURNING state
-            """).format(table), (runID,)).fetchone()
+                UPDATE {} SET cancel_requested = (cancel_requested OR state IN ('starting', 'running')),
+                    dismissed = (dismissed OR (%s AND state IN ('starting', 'running')))
+                WHERE run_id=%s RETURNING state
+            """).format(table), (bool(abandon), runID)).fetchone()
         return None if row is None else row[0]
+
+    # ==============================================================
+    @classmethod
+    def _actionRunAbandoned(cls, connection, postgres, runID):
+        """Whether a run was cancelled with Abandon (see _requestActionRunCancel): asked to cancel, and dismissed while it ran."""
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        row = connection.execute(sql.SQL("SELECT cancel_requested AND dismissed FROM {} WHERE run_id=%s").format(table), (runID,)).fetchone()
+        return bool(row and row[0])
 
     # ==============================================================
     @classmethod
@@ -9789,6 +9934,34 @@ class pglDatabase:
         table = sql.Identifier(postgres.databaseSchema, "session_files")
         statement = sql.SQL("INSERT INTO {} (session_id, name, file_id, role, subject_id) VALUES (%s, %s, %s, %s, %s)").format(table)
         connection.execute(statement, (sessionID, name, fileID, role, subjectID))
+
+    # ++++++++++++++++++++++++++ attachCheckpointFiles ++++++++++++++++++++++++
+    # Direct callers in this module: _registerSessionBundleFiles.
+    @classmethod
+    def attachCheckpointFiles(cls, connection, postgres, sessionID, links):
+        """Attach files to an in-progress checkpoint, as attachCheckpointFile does for each of links ((name, fileID, role,
+        subjectID) tuples), in one statement: one round trip however many there are. Checked as attachCheckpointFile checks
+        each; uses the caller's connection and transaction; does not commit."""
+        links = list(links)
+        if not links: return
+        if isinstance(sessionID, bool) or not isinstance(sessionID, int) or not 0 <= sessionID <= 9223372036854775807:
+            raise ValueError("sessionID must be a nonnegative PostgreSQL bigint.")
+        for name, fileID, role, subjectID in links:
+            if isinstance(fileID, bool) or not isinstance(fileID, int) or not 0 <= fileID <= 9223372036854775807:
+                raise ValueError("fileID must be a nonnegative PostgreSQL bigint.")
+            if not isinstance(name, str) or name.startswith("/") or "\\" in name or "\x00" in name or any(part in {"", ".", ".."} for part in name.split("/")):
+                raise ValueError("name must be a valid relative POSIX path.")
+            for label, value in (("role", role), ("subjectID", subjectID)):
+                if value is not None and (not isinstance(value, str) or not value.strip() or "\x00" in value):
+                    raise ValueError(f"{label} must be a nonempty string without NUL, or None.")
+        names, fileIDs, roles, subjectIDs = (list(column) for column in zip(*links))
+        table = sql.Identifier(postgres.databaseSchema, "session_files")
+        statement = sql.SQL("""
+            INSERT INTO {} (session_id, name, file_id, role, subject_id)
+            SELECT %s, link.name, link.file_id, link.role, link.subject_id
+            FROM unnest(%s::text[], %s::bigint[], %s::text[], %s::text[]) AS link(name, file_id, role, subject_id)
+        """).format(table)
+        connection.execute(statement, (sessionID, names, fileIDs, roles, subjectIDs))
 
 
     ################################################################
@@ -12476,7 +12649,7 @@ class pglDatabase:
 
     # ++++++++++++++++++++++++++ _saveDerivedSession ++++++++++++++++++++++++
     @classmethod
-    def _saveDerivedSession(cls, connection, postgres, session, createdBy, backendID, *, parentSessionID, checkpointName=None, description=None, ingestMethod="manual", storageOptions=None, progress=None, matrixCache=None):
+    def _saveDerivedSession(cls, connection, postgres, session, createdBy, backendID, *, parentSessionID, checkpointName=None, description=None, ingestMethod="manual", storageOptions=None, progress=None, matrixCache=None, pendingActions=None):
         """Publish a derived checkpoint using staged bytes and existing content.
 
         Requires the caller's explicit READ COMMITTED transaction and early
@@ -12624,7 +12797,7 @@ class pglDatabase:
             statement = sql.SQL("""
                 SELECT origin, status, contract_version, manifest_hash,
                        description, ingest_method, created_by, modalities,
-                       deleted_at, checkpoint_name
+                       deleted_at, checkpoint_name, meta -> 'pgl_pending'
                 FROM {}
                 WHERE session_id = %s
                 FOR SHARE
@@ -12705,6 +12878,7 @@ class pglDatabase:
                     and parent[6] == createdBy
                     and sorted(parent[7]) == sorted(modalities)
                     and parent[9] == checkpointName
+                    and parent[10] == pendingActions
                 )
 
                 if not products and sameParent and sameMetadata:
@@ -12775,6 +12949,10 @@ class pglDatabase:
                     contractVersion=contractVersion,
                     modalities=modalities,
                 )
+                # the configured actions not run yet (see pglActionable._pendingRecord); set while the checkpoint is in progress
+                if pendingActions is not None:
+                    statement = sql.SQL("UPDATE {} SET meta = COALESCE(meta, '{{}}'::jsonb) || jsonb_build_object('pgl_pending', %s::jsonb) WHERE session_id = %s AND status = 'in_progress'").format(sessions)
+                    connection.execute(statement, (json.dumps(pendingActions), sessionID))
 
                 objectPrefix = f"session{sessionID:06d}"
                 destination = posixpath.join(destinationRoot, objectPrefix)
@@ -12801,15 +12979,24 @@ class pglDatabase:
 
                 destinationFS.makedirs(destination, exist_ok=False)
 
-                # Preserve the directory layout, including empty directories.
-                # Reused scientific files themselves need no new physical path.
-                for directory in manifest["directories"]:
-                    destinationFS.makedirs(posixpath.join(destination, directory), exist_ok=True)
-
                 physicalRecords = [
                     record for record in manifest["files"]
                     if record["name"] not in reusedFiles
                 ]
+
+                # Make only the folders this checkpoint stores something in: those of its new files, and empty ones of
+                # its layout (kept as folders). A folder holding only reused files would stay empty here (those files
+                # live in the checkpoints that hold them), and on remote storage each folder made is a round trip.
+                def ancestors(path):
+                    parts = path.split("/")[:-1]
+                    return {"/".join(parts[:index]) for index in range(1, len(parts) + 1)}
+                holding = set().union(*(ancestors(record["name"]) for record in manifest["files"])) if manifest["files"] else set()
+                needed = {posixpath.dirname(record["name"]) for record in physicalRecords} - {""}
+                needed |= {directory for directory in manifest["directories"] if directory not in holding}
+                # the deepest of them: making one makes those above it
+                deepest = [directory for directory in needed if not any(other.startswith(directory + "/") for other in needed)]
+                for directory in sorted(deepest):
+                    destinationFS.makedirs(posixpath.join(destination, directory), exist_ok=True)
                 physicalRecords.append({
                     "name": "manifest.json",
                     "sha256": manifestHash,
@@ -12823,17 +13010,13 @@ class pglDatabase:
                 )
                 transferProgress = progress.section(0.60, 0.82) if progress is not None else None
 
-                for record, fileProgress in pglProgress.fileSections(physicalRecords, transferProgress):
-                    pglStorage.copyVerifiedFile(
-                        stagingFS,
-                        posixpath.join(stagingRoot, record["name"]),
-                        destinationFS,
-                        destinationRoot,
-                        record,
-                        objectKey=posixpath.join(objectPrefix, record["name"]),
-                        progress=fileProgress,
-                        verifyStored=False,  # registration below batch-verifies every uploaded file
-                    )
+                # all together (rsync over SSH where it is available, one batch hash check on the server), not a
+                # remote round trip or several per file
+                pglStorage.syncFiles(
+                    stagingFS, stagingRoot, destinationFS, destination,
+                    [{"key": record["name"], "sha256": record["sha256"], "size_bytes": record["size_bytes"]} for record in physicalRecords],
+                    progress=transferProgress,
+                )
 
                 ################################################################
                 # Register complete logical contents and finish publication
@@ -15596,6 +15779,9 @@ class pglDatabase:
                     for record in records
                 ]
                 fileRange = progress.section(0.5, 1) if progress is not None else None
+                # the links, attached together at the end: one statement, not a round trip per file (a session
+                # with many stimulus files has hundreds, and a round trip to a remote database takes 150-250 ms)
+                links = []
 
                 for item, fileProgress in pglProgress.fileSections(work, fileRange):
                     record = item["record"]
@@ -15603,7 +15789,6 @@ class pglDatabase:
                     role, subjectID = fileOwner(name)
 
                     if name in reusedFiles:
-                        if fileProgress is not None: fileProgress(0, "Attaching existing registered content")
                         fileID = reusedFiles[name]["fileID"]
                     else:
                         if fileProgress is not None: fileProgress(0, "Resolving content identity")
@@ -15616,8 +15801,10 @@ class pglDatabase:
                             storedIdentity=storedIdentities[objectKey],
                         )
 
-                    if fileProgress is not None: fileProgress(None, "Attaching checkpoint file")
-                    cls.attachCheckpointFile(connection, postgres, sessionID, name, fileID, role=role, subjectID=subjectID)
+                    links.append((name, fileID, role, subjectID))
+
+                if progress is not None: progress(None, f"Attaching {len(links)} checkpoint files")
+                cls.attachCheckpointFiles(connection, postgres, sessionID, links)
 
         return sessionID
 

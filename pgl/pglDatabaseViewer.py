@@ -292,10 +292,11 @@ class _pglBox(QGraphicsObject):
 
 
 class _pglCheckpointBox(_pglBox):
-    """A raw session (blue) or derived checkpoint (green).
+    """A raw session (blue) or derived checkpoint (green); dashed if it was saved with actions waiting to run (a pipeline
+    run part way: see pglActionRunner).
 
     record is one entry of pglDatabase._readExperimentSessions (sessionID,
-    origin, acquiredAt, createdAt, checkpointName, runs, ...).
+    origin, acquiredAt, createdAt, checkpointName, runs, pending, ...).
     """
     RAWCOLORS = ("#27354a", "#4a6fa5")
 
@@ -305,8 +306,19 @@ class _pglCheckpointBox(_pglBox):
         self.sessionID = record["sessionID"]
         if record["origin"] == "raw": self.COLORS = self.RAWCOLORS
         self.faded = bool(record.get("deleted"))
+        self.pending = bool(record.get("pending"))
         title, detail = self.describe(record)
         super().__init__(self.sessionID, title, detail, str(self.sessionID), self.tooltip(record))
+
+    # =====================================================================
+    def borderPen(self, border):
+        """Dashed if actions wait to run in it (a checkpoint in progress)."""
+        pen = super().borderPen(border)
+        if self.pending and not self.faded:
+            pen.setStyle(Qt.CustomDashLine)
+            pen.setDashPattern([4.0, 3.0])
+            pen.setWidthF(max(pen.widthF(), 1.8))
+        return pen
 
     # =====================================================================
     @classmethod
@@ -319,7 +331,18 @@ class _pglCheckpointBox(_pglBox):
             subjects = ", ".join(record["subjects"]) or "Unknown subject"
             return cls.formatTime(record["acquiredAt"]), f"{subjects} · {contents}"
         created = record["createdAt"].astimezone() if record["createdAt"] is not None else None
+        pending = record.get("pending")
+        if pending:
+            count, total = pending.get("count") or 0, pending.get("stepCount")
+            return record["checkpointName"] or "Checkpoint", f"{cls.formatTime(created)} · {count}/{total} left" if total else f"{cls.formatTime(created)} · {count} left"
         return record["checkpointName"] or "Checkpoint", f"{cls.formatTime(created)} · {contents}"
+
+    # =====================================================================
+    @staticmethod
+    def pendingText(pending):
+        """e.g. "2 of 6 steps to run": what a checkpoint saved with actions waiting to run has left."""
+        count, total = pending.get("count") or 0, pending.get("stepCount")
+        return f"{count} of {total} steps to run" if total else f"{count} step{'s' if count != 1 else ''} to run"
 
     # =====================================================================
     @classmethod
@@ -329,6 +352,10 @@ class _pglCheckpointBox(_pglBox):
         if record["origin"] == "derived" and record["checkpointName"]: lines.append(f"Name: {record['checkpointName']}")
         lines.append(f"Acquired: {cls.formatTime(record['acquiredAt'])}")
         if record["origin"] == "derived" and record["createdAt"] is not None: lines.append(f"Saved: {cls.formatTime(record['createdAt'].astimezone())}")
+        pending = record.get("pending")
+        if pending:
+            source = f" of pipeline {pending['pipelineName']!r}" if pending.get("pipelineName") and pending["pipelineName"] != "Configured actions" else ""
+            lines.append(f"In progress: {cls.pendingText(pending)}{source}, next {pending.get('next')}")
         if record.get("deleted"):
             lines[0] = "Deleted: " + lines[0][0].lower() + lines[0][1:]
             lines.append(cls.deletionText(record))
@@ -420,9 +447,11 @@ class _pglActionRunBox(_pglBox):
     def tooltip(cls, record):
         lines = [f"Run {record['runID']}: pipeline {record['pipelineName']!r} on checkpoint {record['inputSessionID']}",
                  f"Saves its result as checkpoint {record['checkpointName']!r}"]
+        if record.get("resultSessionID") is not None:
+            lines.append(f"Checkpoint {record['resultSessionID']} holds what is done" + (" so far" if record["condition"] in cls.ACTIVE else ", with the rest waiting to run"))
         if record["host"]: lines.append(f"Running on {record['host']} (process {record['pid']})")
         if record["error"]: lines.append(record["error"].splitlines()[0])
-        lines.append("Double-click for its steps" + (" and Cancel" if record["condition"] in cls.ACTIVE else ""))
+        lines.append("Click for the summary of its checkpoint; double-click for its steps" + (" and Cancel" if record["condition"] in cls.ACTIVE else ""))
         return "\n".join(lines)
 
     # =====================================================================
@@ -590,6 +619,8 @@ class _pglSessionGraph(QGraphicsView):
     """
     selectionChanged = Signal(list)
     sessionClicked = Signal(object)
+    # a pipeline run's box clicked: its record (the right pane shows the summary of the checkpoint it saved last)
+    actionRunClicked = Signal(object)
     sessionActivated = Signal(object)
     # a session's box right-clicked (or Control-clicked, or two-finger clicked): its record, and where to put its menu
     sessionMenuRequested = Signal(object, QPoint)
@@ -673,6 +704,7 @@ class _pglSessionGraph(QGraphicsView):
         elif isinstance(box, _pglScanBox): self.scanClicked.emit(box.scanIndex)
         # a plain click selects a session and shows its details; Cmd-click adds to the selection
         elif isinstance(box, _pglCheckpointBox) and event.modifiers() == Qt.NoModifier: self.sessionClicked.emit(box.sessionID)
+        elif isinstance(box, _pglActionRunBox) and event.modifiers() == Qt.NoModifier: self.actionRunClicked.emit(box.record)
 
     # =====================================================================
     def contextMenuEvent(self, event):
@@ -750,10 +782,11 @@ class _pglSessionGraph(QGraphicsView):
                 if record["parentID"] in byID: children[record["parentID"]].append(record["sessionID"])
                 else: roots.append(record["sessionID"])
 
-            # pipeline runs come after their input sessions' checkpoints, as if derived from them
+            # pipeline runs come after the checkpoint they saved last (else their input session), as if derived from it
             runsByInput = {}
             for run in self.actionRuns:
-                if run["inputSessionID"] in byID: runsByInput.setdefault(run["inputSessionID"], []).append(run)
+                anchor = self.runAnchor(run, byID)
+                if anchor is not None: runsByInput.setdefault(anchor, []).append(run)
             runRecords = {("run", run["runID"]): run for runs in runsByInput.values() for run in runs}
 
             # columns follow derivation; the first child stays on its parent's row
@@ -785,7 +818,7 @@ class _pglSessionGraph(QGraphicsView):
             # arrows from each checkpoint to those derived from it, behind the boxes; dotted and paler to a deleted one,
             # dashed to a pipeline run (in its box's color)
             links = [(parentID, childID) for parentID, childIDs in children.items() for childID in childIDs]
-            links += [(run["inputSessionID"], key) for key, run in runRecords.items()]
+            links += [(self.runAnchor(run, byID), key) for key, run in runRecords.items()]
             for parentID, childID in links:
                 if childID in runRecords:
                     color = QColor(self.boxes[childID].COLORS[1])
@@ -821,14 +854,22 @@ class _pglSessionGraph(QGraphicsView):
         drawn = {key: box for key, box in self.boxes.items() if isinstance(box, _pglActionRunBox)}
         self.actionRuns = list(runs)
         if self.shownRuns is not None or self.shownSessions is None: return
-        shownIDs = {record["sessionID"] for record in self.shownSessions}
-        wanted = {("run", run["runID"]): run for run in self.actionRuns if run["inputSessionID"] in shownIDs}
-        # a box's colors, and its arrow's, follow its condition: a change of condition redraws too
-        if set(wanted) != set(drawn) or any((drawn[key].record["inputSessionID"], drawn[key].record["condition"]) != (run["inputSessionID"], run["condition"]) for key, run in wanted.items()):
+        byID = {record["sessionID"]: record for record in self.shownSessions}
+        wanted = {("run", run["runID"]): run for run in self.actionRuns if self.runAnchor(run, byID) is not None}
+        # a box's colors, and its arrow's, follow its condition: a change of condition redraws too, as does a move to a newer checkpoint
+        if set(wanted) != set(drawn) or any((self.runAnchor(drawn[key].record, byID), drawn[key].record["condition"]) != (self.runAnchor(run, byID), run["condition"]) for key, run in wanted.items()):
             self.setSessions(self.shownSessions)
             return
         for key, run in wanted.items(): drawn[key].setRecord(run)
         self.animateWhileRunning()
+
+    # =====================================================================
+    @staticmethod
+    def runAnchor(run, byID):
+        """The shown session a run's box comes after: the checkpoint it saved last (pglActionRunner saves one after each step), else
+        its input session; None if neither is shown."""
+        if run.get("resultSessionID") in byID: return run["resultSessionID"]
+        return run["inputSessionID"] if run["inputSessionID"] in byID else None
 
     # =====================================================================
     def animateWhileRunning(self):
@@ -1060,6 +1101,28 @@ class _pglActionBox(_pglBox):
         return f"{hours} h {minutes} min"
 
 
+class _pglPendingActionBox(_pglBox):
+    """An action waiting to run in a checkpoint saved part way (a pipeline run that stopped, see pglActionRunner): grey,
+    dashed, after the actions that ran.
+
+    record is one entry of pglDatabaseViewer.historyEntries with pending (step, name, detail, tooltip).
+    """
+    WIDTH = 280
+    COLORS = ("#26282c", "#7d838c")
+
+    # =====================================================================
+    def __init__(self, record):
+        self.record, self.step = record, record["index"]
+        super().__init__(("pending", self.step), record["name"], record["detail"], f"step {self.step + 1}", record["tooltip"])
+
+    # =====================================================================
+    def borderPen(self, border):
+        pen = super().borderPen(border)
+        pen.setStyle(Qt.CustomDashLine)
+        pen.setDashPattern([4.0, 3.0])
+        return pen
+
+
 class _pglProductBox(_pglBox):
     """A product an action made (purple; dotted if it was not committed).
 
@@ -1118,7 +1181,7 @@ class _pglHistoryGraph(QGraphicsView):
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
         box = self.itemAt(event.position().toPoint())
-        if event.button() == Qt.LeftButton and isinstance(box, (_pglActionBox, _pglProductBox, _pglLogsBox)): self.boxClicked.emit(box.key)
+        if event.button() == Qt.LeftButton and isinstance(box, (_pglActionBox, _pglPendingActionBox, _pglProductBox, _pglLogsBox)): self.boxClicked.emit(box.key)
 
     # =====================================================================
     def mouseDoubleClickEvent(self, event):
@@ -1175,15 +1238,17 @@ class _pglHistoryGraph(QGraphicsView):
         left, right = self.MARGIN, self.MARGIN + _pglActionBox.WIDTH + self.HGAP
         y, previous = self.MARGIN, None
         for entry in entries:
-            action = _pglActionBox(entry)
+            # actions waiting to run (a checkpoint saved part way) come after those that ran
+            pending = bool(entry.get("pending"))
+            action = _pglPendingActionBox(entry) if pending else _pglActionBox(entry)
             action.setPos(left, y)
             self.scene().addItem(action)
             # down from the action before (time runs downward)
             if previous is not None:
                 x = left + _pglActionBox.WIDTH / 2
-                self.addArrow([QPointF(x, previous.y() + height), QPointF(x, y - 1)], QColor("#8b9099"))
-            boxes = [_pglProductBox(product, entry["index"]) for product in entry["products"]]
-            if entry["logs"]: boxes.append(_pglLogsBox(entry["logs"], entry["index"]))
+                self.addArrow([QPointF(x, previous.y() + height), QPointF(x, y - 1)], QColor("#6b7078" if pending else "#8b9099"))
+            boxes = [] if pending else [_pglProductBox(product, entry["index"]) for product in entry["products"]]
+            if not pending and entry["logs"]: boxes.append(_pglLogsBox(entry["logs"], entry["index"]))
             # its products to the right, one below the other, each joined to it
             start = QPointF(left + _pglActionBox.WIDTH, y + height / 2)
             for row, box in enumerate(boxes):
@@ -2821,6 +2886,7 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph.selectionChanged.connect(self.selectSessions)
         self.sessionGraph.sessionActivated.connect(self.openSession)
         self.sessionGraph.sessionClicked.connect(self.showSession)
+        self.sessionGraph.actionRunClicked.connect(self.showActionRunSession)
         self.sessionGraph.sessionMenuRequested.connect(self.sessionMenu)
         self.sessionGraph.actionRunActivated.connect(self.openActionRun)
         self.sessionGraph.actionRunMenuRequested.connect(self.actionRunMenu)
@@ -2933,6 +2999,8 @@ class pglDatabaseViewer(QDialog):
         # read is under way (and whether another was asked for meanwhile), the experiments whose sessions are to be read again because runs on
         # them ended, and each open run window by runID. They are read at most once a minute while runs are active (readActionRuns).
         self.actionRunRecords, self.activeRuns, self.staleExperiments, self.runDialogs = [], {}, set(), {}
+        # the checkpoint each run shown saved last (it saves one after each step), to read the sessions again when it changes
+        self.runResults = {}
         self.readingActionRuns, self.actionRunsReadAgain, self.actionRunDatabase = False, False, None
         self.actionRunTimer = QTimer(self)
         self.actionRunTimer.setSingleShot(True)
@@ -3223,7 +3291,7 @@ class pglDatabaseViewer(QDialog):
         self.forgetCatalogItems()
         self.sessionGeneration += 1
         # the pipeline runs are read again (now, if connected); windows on another database's runs close
-        self.actionRunRecords, self.activeRuns, self.staleExperiments = [], {}, set()
+        self.actionRunRecords, self.activeRuns, self.staleExperiments, self.runResults = [], {}, set(), {}
         self.readingActionRuns, self.actionRunsReadAgain = False, False
         self.actionRunTimer.stop()
         self.sessionGraph.setActionRuns([])
@@ -4069,6 +4137,24 @@ class pglDatabaseViewer(QDialog):
         self.showView(sessionID, None)
 
     # =====================================================================
+    def showActionRunSession(self, record):
+        """A run's box clicked: select the checkpoint it comes after (the one it saved last, else its input session) and show
+        its Summary in the right pane (the session view dropdown set to Summary), which says what waits to run in it."""
+        graph = self.sessionGraph
+        sessionID = graph.runAnchor(record, {box.sessionID: box.record for box in graph.boxes.values() if isinstance(box, _pglCheckpointBox)})
+        if sessionID is None: return
+        graph.scene().clearSelection()
+        box = graph.boxes.get(sessionID)
+        if box is not None: box.setSelected(True)
+        selector = self.sessionViewSelector
+        index = selector.findData("summary")
+        if index >= 0 and selector.currentIndex() != index:
+            # set without showing the session shown before that way (changeView), then remembered as changeView does
+            with QSignalBlocker(selector): selector.setCurrentIndex(index)
+            self.preferences.setValue("sessionView", "summary")
+        self.showView(sessionID, None)
+
+    # =====================================================================
     def showView(self, sessionID, runIndex):
         """Show a session (runIndex None), one of its runs, or one of its MRI scans (("scan", scanIndex)) in the right pane, as its dropdown selects.
 
@@ -4222,6 +4308,20 @@ class pglDatabaseViewer(QDialog):
                             "runAt": runAt, "duration": entry.runDuration if status == "SUCCESS" or entry.runDuration else None,
                             "printout": printout, "tooltip": tooltip(printout) + "Click for these details; double-click to show them with its products",
                             "logs": logs, "products": products})
+
+        # actions waiting to run (a checkpoint saved part way, e.g. a pipeline run that failed or was cancelled), after those that ran
+        pending = session._pendingActions()
+        if pending is not None:
+            from .pglPipeline import pglPipeline
+            queue, first = pending
+            source = f" of pipeline {queue.name!r}" if queue.name != "Configured actions" else ""
+            for step in range(first, len(queue.actions)):
+                action = queue.actions[step]
+                settings = {name: getattr(action, name) for name in pglPipeline._configurationNames(action)}
+                heading = f"Step {step + 1} of {len(queue.actions)}{source}: {action.name} (waiting to run)"
+                printout = printed(lambda settings=settings, heading=heading: (pglMessages.print(heading), pglMessages.print("Settings:"), session._printSettingsSummary(settings)))
+                entries.append({"pending": True, "index": step, "name": action.name, "heading": heading, "detail": "Waiting to run", "printout": printout,
+                                "tooltip": tooltip(printout) + "Click for these details. Load this checkpoint and run session.run() to run it and those after it."})
         return entries
 
     # =====================================================================
@@ -4239,7 +4339,8 @@ class pglDatabaseViewer(QDialog):
     def showHistoryDetails(self, key):
         """Show below the history the details of a clicked action (or of the action whose logs were clicked) or product: what hovering it shows, in full."""
         entries = self.historyData.get(self.historyShown) or []
-        entry = next((entry for entry in entries if entry["index"] == key[1]), None)
+        # an action waiting to run (("pending", step)) is numbered by its step, not by its place in history
+        entry = next((entry for entry in entries if bool(entry.get("pending")) == (key[0] == "pending") and entry["index"] == key[1]), None)
         if entry is None: return
         # a display still on its way (a double-click) then no longer replaces these details
         self.historyTarget = ("details", key)
@@ -4249,7 +4350,7 @@ class pglDatabaseViewer(QDialog):
             if product is None: return
             heading, printout = f"{product['name']} ({product['kind']}), made by #{entry['index']} {entry['name']}", product["printout"]
         else:
-            heading, printout = f"#{entry['index']} {entry['name']}", entry["printout"]
+            heading, printout = entry.get("heading") or f"#{entry['index']} {entry['name']}", entry["printout"]
         self.historyOutput.setWidget(self.viewPage({"heading": heading, "figures": [], "problem": "", "printed": printout}))
 
     # =====================================================================
@@ -6748,7 +6849,10 @@ class pglDatabaseViewer(QDialog):
             for record in records + others: record["readAt"] = now
             active = {record["runID"]: record["inputSessionID"] for record in records if record["condition"] in _pglActionRunBox.ACTIVE}
             ended = {inputID for runID, inputID in self.activeRuns.items() if runID not in active}
-            self.actionRunRecords, self.activeRuns = records, active
+            # a run that saved a newer checkpoint (one is saved after each step, and the one before removed): read its sessions again
+            results = {record["runID"]: record["resultSessionID"] for record in records}
+            ended |= {record["inputSessionID"] for record in records if record["runID"] in self.runResults and self.runResults[record["runID"]] != results[record["runID"]]}
+            self.actionRunRecords, self.activeRuns, self.runResults = records, active, results
             self.sessionGraph.setActionRuns(records)
             if ended: self.refreshAfterRuns(ended)
             byID = {record["runID"]: record for record in records + others}
@@ -6827,28 +6931,37 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def cancelActionRun(self, runID):
-        """Cancel run… (a run's window or menu): once confirmed, ask the run to stop (pglActionRunner.cancelRun, on a thread). A run on
-        this computer is interrupted at once; elsewhere it stops at its next report (within a minute). Nothing is saved."""
+        """Cancel run… (a run's window or menu): stop it, keeping what it has done (Save: the checkpoint it saved after its last step
+        done, with the rest waiting to run in it) or not (Abandon: that checkpoint is removed too), asked on a thread
+        (pglActionRunner.cancelRun). A run on this computer is interrupted at once (though not while it saves a checkpoint);
+        elsewhere it stops at its next report (within a minute)."""
         record, postgres = self.actionRunRecord(runID), self.connectedPostgres
         if record is None or postgres is None: return
+        kept = f"checkpoint {record['resultSessionID']}" if record.get("resultSessionID") is not None else "the checkpoint it has saved"
         confirm = QMessageBox(QMessageBox.Question, "Cancel run", f"Stop pipeline {record['pipelineName']!r} on session {record['inputSessionID']}?\n\n"
-                              "The step it is on is interrupted, and no checkpoint is saved.", QMessageBox.Cancel | QMessageBox.Ok, self.runDialogs.get(runID, self))
-        confirm.button(QMessageBox.Ok).setText("Stop the run")
-        confirm.button(QMessageBox.Cancel).setText("Keep running")
-        confirm.setDefaultButton(QMessageBox.Cancel)
-        if confirm.exec() != QMessageBox.Ok: return
-        generation = self.sessionGeneration
+                              f"The step it is on is interrupted. Save keeps {kept}, with what is done and the steps not done waiting to run in it. "
+                              "Abandon removes it too.", QMessageBox.NoButton, self.runDialogs.get(runID, self))
+        save = confirm.addButton("Stop and save", QMessageBox.AcceptRole)
+        abandon = confirm.addButton("Stop and abandon", QMessageBox.DestructiveRole)
+        keep = confirm.addButton("Keep running", QMessageBox.RejectRole)
+        confirm.setDefaultButton(keep)
+        confirm.exec()
+        if confirm.clickedButton() not in (save, abandon): return
+        abandoned = confirm.clickedButton() is abandon
+        generation, inputID = self.sessionGeneration, record["inputSessionID"]
 
         def cancel():
             from .pglActionRunner import pglActionRunner
             with pglMessages.collectWarnings() as warnings:
-                asked = pglActionRunner.cancelRun(runID, postgres=postgres)
+                asked = pglActionRunner.cancelRun(runID, abandon=abandoned, postgres=postgres)
             problem = "" if asked else "\n\n".join(warnings) or "It had already ended."
             try:
                 self.actionRunRequestDone.emit(generation, f"Run {runID} was not cancelled", problem)
             except RuntimeError:
                 pass  # The viewer closed meanwhile.
         Thread(target=cancel, name="pglCancelActionRun", daemon=True).start()
+        # an abandoned run is no longer shown, and removes its checkpoint as it stops: show the sessions without it once it has
+        if abandoned: QTimer.singleShot(self.ACTION_RUN_FOLLOWUP_MS, self, lambda: generation == self.sessionGeneration and self.refreshAfterRuns({inputID}))
 
     # =====================================================================
     def dismissActionRun(self, runID):

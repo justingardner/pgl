@@ -1060,6 +1060,12 @@ class pglActionable(pglTraitSettings):
             newSession = session.run()
             if newSession: session = newSession
         """
+        return self._runQueue(rerun=rerun, compatibility=compatibility)
+
+    # ==============================================================
+    def _runQueue(self, *, rerun=False, compatibility="loose", count=None):
+        """run(), running at most count steps (None: all that are left). pglActionRunner runs a pipeline one step at a
+        time with count=1, saving a checkpoint after each."""
         pipeline = getattr(self, "_configuredPipeline", None)
         if pipeline is None:
             pglMessages.message("No actions are configured. Use session.configure(Action, ...) to add an action.")
@@ -1073,15 +1079,74 @@ class pglActionable(pglTraitSettings):
         if start == len(pipeline.actions):
             pglMessages.message("All configured actions have already run. Configure another action or use run(rerun=True).")
             return working
+        end = None if count is None else min(start + count, len(pipeline.actions)) - 1
 
         pipeline._configuredRunInProgress = True
         try:
-            return pipeline._runConfigured(working, start, compatibility=compatibility)
+            return pipeline._runConfigured(working, start, compatibility=compatibility, end=end)
         except Exception as error:
             pglMessages.warning(f"Could not run the configured actions: {error}")
             return None
         finally:
             pipeline._configuredRunInProgress = False
+
+    ################################################################
+    # Actions waiting to run: kept with a saved checkpoint
+    ################################################################
+    # A checkpoint saved with configured actions that have not run yet keeps them (saveSession stores
+    # _pendingRecord() in the checkpoint's meta.pgl_pending, and loadSession restores it with
+    # _restorePending), so session.run() continues where it stopped: after a pipeline run that failed
+    # or was cancelled part way (pglActionRunner saves a checkpoint after each step), or one saved on purpose.
+
+    # ==============================================================
+    def _pendingActions(self):
+        """The configured actions that have not run on this object yet, as (queue, first): the queue (a pglPipeline)
+        and the index of its first step not run. None if there are none, or if they now run on another object (an
+        action returned a new working object, which holds them)."""
+        pipeline = getattr(self, "_configuredPipeline", None)
+        if pipeline is None or getattr(pipeline, "_configuredWorking", self) is not self: return None
+        first = getattr(pipeline, "_configuredCompleted", 0)
+        return (pipeline, first) if first < len(pipeline.actions) else None
+
+    # ==============================================================
+    def _pendingRecord(self):
+        """What a saved checkpoint keeps of the actions waiting to run (meta.pgl_pending), or None if there are none:
+        version, recipe (the queue's recipe JSON, all its steps), start (its first step not run), and summary (what
+        the database viewer reads without loading the session: count waiting, next (its name), stepCount, pipelineName)."""
+        pending = self._pendingActions()
+        if pending is None: return None
+        pipeline, first = pending
+        summary = {"count": len(pipeline.actions) - first, "next": pipeline.actions[first].name, "stepCount": len(pipeline.actions), "pipelineName": pipeline.name}
+        return {"version": 1, "recipe": pipeline.toJSON(strict=True), "start": first, "summary": summary}
+
+    # ==============================================================
+    def _restorePending(self, record):
+        """Queue again the actions a loaded checkpoint kept waiting to run (_pendingRecord), so run() continues with them.
+        A record that cannot be restored (e.g. an action no longer installed) warns and leaves nothing queued."""
+        if not record: return
+        try:
+            if not isinstance(record, dict) or record.get("version") != 1: raise ValueError("its record is not one this version of PGL reads")
+            pipeline = pglPipeline.fromJSON(record["recipe"], strict=True, compatibility="loose")
+            start = record.get("start")
+            if pipeline is None: raise ValueError("its recipe could not be read")
+            if type(start) is not int or not 0 <= start < len(pipeline.actions): raise ValueError(f"its first step waiting ({start!r}) is not one of its {len(pipeline.actions)} steps")
+        except Exception as error:
+            pglMessages.warning(f"The actions waiting to run on this checkpoint could not be restored ({error}), so none are queued. Configure them again with session.configure().", level=1)
+            return
+        pipeline._configuredCompleted = start
+        self._configuredPipeline = pipeline
+
+    # ==============================================================
+    def _printPendingActions(self):
+        """history(): the configured actions waiting to run, if any."""
+        pending = self._pendingActions()
+        if pending is None: return
+        pipeline, first = pending
+        source = "" if pipeline.name == "Configured actions" else f" (pipeline {pipeline.name!r})"
+        pglMessages.printHeader("waiting to run")
+        for index in range(first, len(pipeline.actions)):
+            pglMessages.print(f"step {index + 1} of {len(pipeline.actions)}{source}: {pipeline.actions[index].name}")
+        pglMessages.print("Run them with session.run().")
 
     # ==============================================================
     def _recordFailedAction(self, actionID):
@@ -1175,6 +1240,7 @@ class pglActionable(pglTraitSettings):
 
         if not self.actionHistory:
             pglMessages.message(f"{type(self).__name__} has no history")
+            if actionIndex is None: self._printPendingActions()
             return
 
         widths = self._productSummaryWidths() if showProducts else None
@@ -1184,6 +1250,7 @@ class pglActionable(pglTraitSettings):
                 pglMessages.print(self._historyActionLine(index, entry))
                 if showProducts: self._printProductRows(entry, widths=widths, verbose=verbose)
                 if verbose: self._printSettingsSummary(entry.actionSettings, emptyText="(No saved configuration parameters)")
+            self._printPendingActions()
             return
 
         # One action in detail. The output products section below covers
@@ -4834,10 +4901,10 @@ class pglPipeline(pglAction):
         return recipeJSON, recipe
 
     # ==============================================================
-    def _runConfigured(self, session, start, *, compatibility):
-        """Run session-queued steps as ordinary recorded actions."""
+    def _runConfigured(self, session, start, *, compatibility, end=None):
+        """Run session-queued steps as ordinary recorded actions (start through end, inclusive; end None runs to the last)."""
         self._validateCompatibility(compatibility)
-        first, last = self._resolveRunRange(start)
+        first, last = self._resolveRunRange(start, end)
         _, recipe = self._prepareExecutionRecipe(first, last, compatibility=compatibility, allowCodeMismatch=compatibility == "loose")
         self._configuredCompleted = first
         return self._runSteps(session, recipe, first, last, compatibility=compatibility, allowCodeMismatch=compatibility == "loose", configured=True)

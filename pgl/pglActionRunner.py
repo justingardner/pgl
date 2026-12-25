@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 from traitlets import HasTraits, Int, Unicode, Union
@@ -36,7 +37,12 @@ class _pglRunFailed(Exception):
 class pglActionRunner(HasTraits):
     """Run a saved pipeline on a session and save the result as a new checkpoint, with what the run
     is doing recorded in the database, so it can be followed and cancelled from anywhere (the
-    database viewer shows it as a box after its input session).
+    database viewer shows it as a box after the checkpoint it has saved so far).
+
+    A checkpoint is saved as the run starts and after each step, with the steps still to run waiting
+    in it, and the one saved before is then removed. So when a step fails, or the run is cancelled
+    or its process dies, the checkpoint saved last holds what was done: load it and session.run()
+    runs the rest. Cancel can instead abandon the run, removing that checkpoint too.
 
     The run is the same wherever it runs (run()). Subclasses say where its process runs:
     pglActionRunnerLocal on this computer. A subclass supplies _launch(), which starts
@@ -48,8 +54,8 @@ class pglActionRunner(HasTraits):
         runner = pglActionRunnerLocal(pipeline="GLM Pipeline", sessionID=31, settingsName="lagavulin")
         runner.start()            # in a process of its own, which goes on if this Python quits
         runner.status()           # its record: condition ("running", ...), step, progress, ...
-        runner.cancel()
-        runner.wait()             # the sessionID of the checkpoint it saved, or None
+        runner.cancel()           # keeps the checkpoint it saved last; cancel(abandon=True) removes it
+        runner.wait()             # the sessionID of the checkpoint it saved last, or None
 
         pglActionRunnerLocal(pipeline="GLM Pipeline", sessionID=31).run()   # here, until done
     """
@@ -117,12 +123,13 @@ class pglActionRunner(HasTraits):
         return records[0] if records else None
 
     # =====================================================================
-    def cancel(self):
-        """Ask the run to stop. It stops at once where it can be interrupted directly, else with its next heartbeat. Returns whether it was asked."""
+    def cancel(self, abandon=False):
+        """Ask the run to stop. It stops at once where it can be interrupted directly, else with its next heartbeat. Returns whether it was asked.
+        The checkpoint it saved last is kept (with the steps not run waiting in it), unless abandon, when it is removed."""
         if self.runID is None:
             pglMessages.warning("This runner has not started a run.", level=1)
             return False
-        return self.cancelRun(self.runID, settingsName=self.settingsName)
+        return self.cancelRun(self.runID, settingsName=self.settingsName, abandon=abandon)
 
     # =====================================================================
     def wait(self, timeout=None, interval=2.0):
@@ -168,14 +175,15 @@ class pglActionRunner(HasTraits):
 
     # =====================================================================
     @classmethod
-    def cancelRun(cls, runID, settingsName=None, *, postgres=None):
-        """Ask a recorded run to stop (see cancel()). Returns whether it was asked."""
+    def cancelRun(cls, runID, settingsName=None, *, abandon=False, postgres=None):
+        """Ask a recorded run to stop (see cancel()). Returns whether it was asked. The checkpoint it saved last (after its last
+        step done, with the rest waiting to run in it) is kept, unless abandon, when the run removes it as it stops."""
         from .pglDatabase import pglDatabase
         from .pglPostgres import pglPostgres
         try:
             if postgres is None: postgres = pglPostgres.fromSettings(settings=pglDatabase.getSettings(settingsName=settingsName))
             if postgres is None: return False
-            state = pglDatabase._requestActionRunCancel(postgres, runID)
+            state = pglDatabase._requestActionRunCancel(postgres, runID, abandon=abandon)
             if state is None:
                 pglMessages.warning(f"There is no action run {runID} in this database.", level=1)
                 return False
@@ -327,24 +335,62 @@ class pglActionRunner(HasTraits):
             return None
         pglMessages.message(f"Run {runID}: pipeline {record['pipelineName']!r} on checkpoint {record['inputSessionID']}, saved as {record['checkpointName']!r}.")
 
-        state, resultSessionID, error = "failed", None, None
+        # The pipeline's steps are queued on the input session (session.configure's queue) and run one at a time, each recorded as
+        # its own action. A checkpoint is saved at the start, with every step waiting to run in it, and again after each step, with
+        # those still to run; once one is saved, the one before it is deleted and removed (_discardCheckpoint). So if a step fails,
+        # the run is cancelled or its process dies, the last checkpoint saved holds what was done, with the rest waiting in it to
+        # run again (session.run()). A run abandoned when cancelled removes it too.
+        inputSessionID = record["inputSessionID"]
+        state, error = "failed", None
+        saved, leftover = [], []   # the checkpoint saved last (this run's result so far), and earlier ones not yet removed
+        previousHandler = reporter.holdInterrupts()
         try:
             with pglMessages.collectWarnings() as warnings:
                 def said(prefix):
                     return prefix + ("\n\n" + "\n\n".join(warnings[-3:]) if warnings else "")
+
+                def discard(sessionIDs):
+                    """Remove checkpoints this run saved that it no longer needs; those that cannot be removed now are tried again later."""
+                    for sessionID in sessionIDs:
+                        if sessionID == inputSessionID or sessionID in saved: continue
+                        if not pglDatabase._discardCheckpoint(sessionID, settings=profile) and sessionID not in leftover: leftover.append(sessionID)
+                        elif sessionID in leftover: leftover.remove(sessionID)
+
+                def save(working, last=False):
+                    """Save the working session (with the steps still to run waiting in it), then remove the checkpoint saved before."""
+                    with reporter.uninterrupted(actAfter=not last):
+                        reporter.stage(f"Saving checkpoint {checkpointName!r}")
+                        sessionID = pglDatabase.saveSession(working, parentSessionID=inputSessionID, checkpointName=checkpointName, settings=profile)
+                        if sessionID is None: raise _pglRunFailed(said(f"Checkpoint {checkpointName!r} could not be saved" + (f"; checkpoint {saved[-1]} holds what was done before." if saved else ".")))
+                        previous = saved[:] + leftover[:]
+                        saved[:] = [sessionID]
+                        reporter.send(resultSessionID=sessionID, urgent=True)
+                        discard(previous)
+
                 if reporter.cancelRequested: raise KeyboardInterrupt
                 reporter.stage(f"Loading pipeline {record['pipelineName']!r}")
                 pipeline = pglPipeline.loadPipeline(record["pipelineID"], settings=profile)
                 if pipeline is None: raise _pglRunFailed(said(f"Pipeline {record['pipelineName']!r} could not be loaded (it may have been deleted)."))
                 if pipeline._catalogReference["recipeHash"] != record["recipeHash"]:
                     raise _pglRunFailed(f"Pipeline {record['pipelineName']!r} was changed after this run was started. Start it again to run the pipeline as it is now.")
+                checkpointName = record["checkpointName"] or pipeline.name
                 reporter.begin(pipeline)
+                reporter.stage(f"Loading checkpoint {inputSessionID}")
+                session = pglDatabase.loadSession(inputSessionID, settings=profile)
+                if session is None: raise _pglRunFailed(said(f"Checkpoint {inputSessionID} could not be loaded."))
+                if session._pendingActions() is not None:
+                    pglMessages.warning(f"Checkpoint {inputSessionID} has actions waiting to run; this run runs pipeline {pipeline.name!r} instead, and its checkpoints do not keep them.", level=1)
+                # the pipeline's steps, queued on the session
+                session._configuredPipeline, pipeline._configuredCompleted = pipeline, 0
+                save(session)
+                working = session
                 with _pglRunActivity.listen(reporter.event):
-                    result = pipeline.run(sessionID=record["inputSessionID"], settings=profile)
-                if result is None: raise _pglRunFailed(said("The pipeline did not complete."))
-                reporter.stage(f"Saving checkpoint {record['checkpointName']!r}")
-                resultSessionID = pglDatabase.saveSession(result, checkpointName=record["checkpointName"], settings=profile)
-                if resultSessionID is None: raise _pglRunFailed(said("The pipeline ran, but its result was not saved as a checkpoint."))
+                    for index, action in enumerate(pipeline.actions):
+                        result = working._runQueue(count=1)
+                        if result is None or getattr(pipeline, "_configuredCompleted", 0) != index + 1:
+                            raise _pglRunFailed(said(f"Step {index + 1} ({action.name}) did not complete. Checkpoint {saved[-1]} holds the steps before it, with it and those after it waiting to run."))
+                        working = result
+                        save(working, last=index == len(pipeline.actions) - 1)
                 state = "succeeded"
         except KeyboardInterrupt:
             # cancelled if asked (Cancel can interrupt before the reporter has read the request: finish() asks the database), else stopped
@@ -354,17 +400,29 @@ class pglActionRunner(HasTraits):
         except BaseException as exception:
             error = f"{pglMessages.formatError(exception)}\n\n{''.join(traceback.format_exception(type(exception), exception, exception.__traceback__)[-4:])}"
         finally:
-            # a cancel that arrives as the run ends must not stop its ending from being recorded
+            # a cancel that arrives as the run ends must not stop its ending from being recorded, nor the removal of what was abandoned
             for _ in range(3):
                 try:
-                    reporter.finish(state, resultSessionID=resultSessionID, error=error)
+                    with reporter.uninterrupted(actAfter=False):
+                        if state == "interrupted" and saved and reporter.abandoned():
+                            pglMessages.message(f"Run {runID} was abandoned: removing checkpoint {saved[0]}.")
+                            abandoned, saved[:] = saved[:], []
+                            for sessionID in abandoned + leftover:
+                                if sessionID != inputSessionID: pglDatabase._discardCheckpoint(sessionID, settings=profile)
+                            leftover.clear()
+                        elif leftover:
+                            discard(leftover[:])
+                        reporter.finish(state, resultSessionID=saved[-1] if saved else None, error=error)
                     break
                 except KeyboardInterrupt:
                     continue
+            reporter.releaseInterrupts(previousHandler)
+        if leftover: pglMessages.warning(f"Run {runID} could not remove the checkpoints it saved before its last: {', '.join(map(str, leftover))}. Delete them with pglDatabase.deleteSession().", level=1)
+        resultSessionID = saved[-1] if saved else None
         if state == "interrupted": state = "cancelled" if reporter.cancelRequested else "failed"
         if error: pglMessages.warning(f"Run {runID} {state}: {error}")
-        else: pglMessages.message(f"Run {runID} {state}" + (f": saved checkpoint {resultSessionID}." if resultSessionID is not None else "."))
-        return resultSessionID
+        else: pglMessages.message(f"Run {runID} {state}" + (f": checkpoint {resultSessionID}" + (" holds what was done, with the rest waiting to run." if state != "succeeded" else " saved.") if resultSessionID is not None else "."))
+        return resultSessionID if state == "succeeded" else None
 
     # =====================================================================
     @staticmethod
@@ -556,6 +614,8 @@ class _pglRunReporter:
         self.thread, self.pipeline, self.steps, self.stepStarted = None, None, [], None
         self.cancelRequested = False
         self.interruptible = True
+        # interrupts held back while saving or removing a checkpoint (uninterrupted), and whether one came meanwhile
+        self.holding, self.heldInterrupt = 0, False
 
     # =====================================================================
     def connect(self):
@@ -605,7 +665,8 @@ class _pglRunReporter:
         kind = event.get("kind")
         if kind == "step":
             if event.get("owner") is not self.pipeline: return
-            position = event["index"] - event["first"]
+            # the step's place in the pipeline (its steps run one at a time, so not counted from the first run by this call)
+            position = event["index"]
             if not 0 <= position < len(self.steps): return
             step = self.steps[position]
             if event["state"] == "started":
@@ -658,9 +719,57 @@ class _pglRunReporter:
                 self.interruptMain()
 
     # =====================================================================
+    def holdInterrupts(self):
+        """In the main thread, take over interrupts (Ctrl-C, and Cancel, which arrives as one), so uninterrupted() can hold them back.
+        Returns what handled them before (for releaseInterrupts), or None if they were not taken over."""
+        if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGINT"): return None
+        def interrupted(signum, frame):
+            if self.holding:
+                self.heldInterrupt = True
+                return
+            raise KeyboardInterrupt
+        return signal.signal(signal.SIGINT, interrupted)
+
+    # =====================================================================
+    def releaseInterrupts(self, previous):
+        """Give interrupts back to what handled them before holdInterrupts()."""
+        if previous is not None: signal.signal(signal.SIGINT, previous)
+
+    # =====================================================================
+    @contextmanager
+    def uninterrupted(self, actAfter=True):
+        """Hold back interrupts (Cancel, Ctrl-C) while saving or removing a checkpoint, which must not stop half way. One that
+        came meanwhile (or a cancel request read meanwhile) interrupts as soon as it is done, if actAfter; else it is dropped."""
+        self.holding += 1
+        try:
+            yield
+        finally:
+            self.holding -= 1
+        if self.holding == 0 and self.heldInterrupt:
+            self.heldInterrupt = False
+            if actAfter: raise KeyboardInterrupt
+        if self.holding == 0 and actAfter and self.cancelRequested: raise KeyboardInterrupt
+
+    # =====================================================================
+    def abandoned(self):
+        """Whether the run was cancelled with Abandon (pglDatabase._actionRunAbandoned): what it saved is to be removed."""
+        from .pglDatabase import pglDatabase
+        for attempt in range(3):
+            try:
+                return pglDatabase._actionRunAbandoned(self.connect(), self.postgres, self.runID)
+            except Exception:
+                self.disconnect()
+                if attempt < 2: time.sleep(2)
+        return False
+
+    # =====================================================================
     def interruptMain(self):
-        """Stop the run's main thread as Ctrl-C does (its actions record the interruption)."""
+        """Stop the run's main thread as Ctrl-C does (its actions record the interruption); while a checkpoint is being saved or
+        removed, as soon as that is done (uninterrupted)."""
         if not self.interruptible: return
+        if self.holding:
+            self.heldInterrupt = True
+            return
         if os.name == "posix": os.kill(os.getpid(), signal.SIGINT)
         else:
             import _thread
