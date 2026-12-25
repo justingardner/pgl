@@ -364,9 +364,15 @@ class pglSettingsManager:
             log.start()
             e.addTask(taskClass(p, **kwargs))
             e.initScreen()
+            # initScreen explains why when it can't start (e.g. a display or device missing, eye tracker settings that don't fit the screen)
+            if not e.state.openScreen:
+                if log is not None: log.stop("Run not started (see the message above)")
+                return
             e.run()
             # clean up windows in case the screen did not close properly
             if e.state.runFinishedWithError: p.cleanUp()
+            # each task's display() (e.g. the calibration targets and where the gaze held) in the log
+            if log is not None: cls._displayTasksInLog(e, log)
             if log is not None: log.stop("Run finished with an error" if e.state.runFinishedWithError else "Run finished")
         except Exception as error:
             pglMessages.warning(f"Could not run {taskClass.__name__}: {pglMessages.formatError(error)}", wrapText=False)
@@ -376,6 +382,21 @@ class pglSettingsManager:
             # e.g. interrupting the kernel: put stdout back before passing it on
             if log is not None: log.stop("Run interrupted")
             raise
+
+    # ========================================================================
+    @classmethod
+    def _displayTasksInLog(cls, e, log):
+        """Draw each of the run's tasks (task.display) into the log window, without opening a figure window."""
+        from matplotlib.figure import Figure
+        for task in getattr(e, "tasks", None) or []:
+            taskName = getattr(task.settings, "taskName", type(task).__name__)
+            try:
+                figure = Figure(figsize=(6.5, 4.5))
+                task.display(ax=figure.add_subplot())
+                if not figure.axes[0].has_data(): continue
+                log.figure(figure)
+            except Exception as error:
+                pglMessages.warning(f"Could not show the display of task {taskName} in the log: {pglMessages.formatError(error)}", level=1)
 
     # ========================================================================
     @classmethod
@@ -411,8 +432,21 @@ class pglSettingsManager:
             return
         eyeTrackerSettings = pglDialogs.traitsDialog(eyeTrackerSettings)
         if eyeTrackerSettings is not None:
-            dataPath = cls.getEyeTrackersDir()
-            eyeTrackerSettings.save(filename=join(dataPath, 'eyelink.json'))
+            # each eye tracker's settings are saved in their own file (e.g. eyelink.json)
+            eyeTrackerSettings.save(filename=join(cls.getEyeTrackersDir(), cls._eyeTrackerSettingsFile(eyeTrackerSettings)))
+
+    # the settings class of each eye tracker with settings, by lower-case name, and the file they are saved in
+    @classmethod
+    def _eyeTrackerSettingsClasses(cls):
+        from .pglEyelink import pglEyelinkSettings
+        from .pglEyeTracker import pglTestEyeTrackerSettings
+        return {'eyelink': pglEyelinkSettings, 'testeyetracker': pglTestEyeTrackerSettings}
+
+    @classmethod
+    def _eyeTrackerSettingsFile(cls, eyeTrackerSettings):
+        for name, settingsClass in cls._eyeTrackerSettingsClasses().items():
+            if type(eyeTrackerSettings) is settingsClass: return f"{name}.json"
+        return f"{type(eyeTrackerSettings).__name__}.json"
         
     @classmethod
     def getEyeTrackerSettings(cls, eyeTracker=None, settings=None, settingsName=None):
@@ -427,8 +461,6 @@ class pglSettingsManager:
         Returns:
             pglEyeTrackerSettings
         '''
-        from .pglEyelink import pglEyelinkSettings
-
         # get eye tracker 
         if eyeTracker is None:
             settings = cls.getSettings(settingsName=settingsName, settings=settings)
@@ -436,13 +468,14 @@ class pglSettingsManager:
                 eyeTracker = settings.eyetracker[0]
         
         if eyeTracker is None:
-            pglMessages.message("No eye tracker to calibrte")
-        elif eyeTracker.lower() == 'eyelink':            
-            dataPath = join(cls.getEyeTrackersDir(), "eyelink.json")
-            if exists(dataPath):
-                return pglEyelinkSettings.load(filename=dataPath)
-            else:
-                return pglEyelinkSettings()
+            pglMessages.message("No eye tracker to calibrate")
+            return None
+        settingsClass = cls._eyeTrackerSettingsClasses().get(eyeTracker.lower())
+        if settingsClass is None: return None
+        # saved settings, or the defaults
+        dataPath = join(cls.getEyeTrackersDir(), f"{eyeTracker.lower()}.json")
+        if exists(dataPath): return settingsClass.load(filename=dataPath)
+        return settingsClass()
         
     # ========================================================================
     @classmethod
@@ -3512,7 +3545,7 @@ class pglSettings(pglTraitSettings):
     _digitalIO = List(Instance(pglItem),settingsListKey="name",multiSelect=True,style="dropdown",traitDisplayName="digitalIO",help="Select digital output devices and scanner-trigger acquisition.",visible=True)
     labJack = List(Instance(pglLabJackSettings),settingsListKey="name",highlightSelector=False,hideAll=True,traitDisplayName="LabJack preset",help="LabJack trigger-acquisition preset. Edit presets with pgl.labJackSettings(). Selecting a preset does not enable acquisition; select LabJack digital trigger under digitalIO.")        
     _devices = List(Instance(pglItem), settingsListKey="name", multiSelect=True, style="dropdown", traitDisplayName="devices", help="Select input devices for responses and scanner triggers", visible=True)
-    eyetracker = List(Unicode(), default_value=['None', 'Eyelink', 'TRACKPixx'], help="Eyetracker")
+    eyetracker = List(Unicode(), default_value=['None', 'Eyelink', 'TRACKPixx', 'TestEyeTracker'], help="Eyetracker (TestEyeTracker simulates one, with the gaze following the mouse, for running without an eye tracker)")
     
     def __init__(self, refreshDisplays=True):
         super().__init__()

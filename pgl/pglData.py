@@ -253,7 +253,7 @@ class pglDataMatrix(pglLazyLoad, pglActionable):
         return False
 
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from uuid import UUID
 
 

@@ -1216,6 +1216,9 @@ class pglExperiment(pglExperimentBase):
     class _DisplayUnavailable(RuntimeError):
         """The display is not connected (or was disconnected); screen initialization must abort."""
 
+    class _EyeTrackerSettingsUnusable(RuntimeError):
+        """The eye tracker settings can't work on this screen (e.g. calibration targets off the screen); screen initialization must abort."""
+
     def initScreen(self, backgroundColor=-1, recordFlush=True, recordCommands=False, estimatedDuration=600, startRecording=True):
         '''
         Initialize the screen, start recording, and configure tasks.
@@ -1427,9 +1430,11 @@ class pglExperiment(pglExperimentBase):
             self.pgl.flush()
             self.pgl.flush()
 
-            # Initialize eye tracker.
+            # Initialize eye tracker (settings that can't work on this screen stop the run).
             try:
                 self.initEyeTracker()
+            except self._EyeTrackerSettingsUnusable:
+                raise
             except Exception as error:
                 pglMessages.warning(f"Could not initialize eye tracker: {error}")
 
@@ -1501,6 +1506,9 @@ class pglExperiment(pglExperimentBase):
                     "pgl.settings(), then create the experiment again. Cleanup was attempted.",
                     level=2,
                 )
+                return None
+            if isinstance(error, self._EyeTrackerSettingsUnusable):
+                pglMessages.warning(f"The experiment was not started: {error} Cleanup was attempted.", level=2)
                 return None
             if isinstance(error, self._RequiredDeviceUnavailable):
                 pglMessages.warning(
@@ -2968,6 +2976,11 @@ class pglExperiment(pglExperimentBase):
         '''Initialize eye tracker if we have an eye tracker.'''
         # load eye tracker settings
         self.eyeTrackerSettings = self.pgl.getEyeTrackerSettings(settings=self.settings)
+
+        # calibration targets must be on the screen
+        if self.settings.eyetracker[0] != "None" and self.eyeTrackerSettings is not None:
+            problem = self.eyeTrackerSettings.calibrationProblem(self.pgl.screenWidth.deg, self.pgl.screenHeight.deg)
+            if problem is not None: raise self._EyeTrackerSettingsUnusable(problem)
         
         if self.settings.eyetracker[0] == "Eyelink":
             from .pglEyelink import pglEyelink
@@ -2989,6 +3002,11 @@ class pglExperiment(pglExperimentBase):
  
             if self.eyeTracker is not None:
                 self.eyeTracker.setCustomCalibrationPoints(margin=eyelinkCalibrationProportion, numPoints=nEyelinkCalibrationPoints)
+
+        elif self.settings.eyetracker[0] == "TestEyeTracker":
+            # a simulated eye tracker (gaze from the mouse), for running without one
+            from .pglEyeTracker import pglTestEyeTracker
+            self.eyeTracker = pglTestEyeTracker(pgl=self.pgl, settings=self.eyeTrackerSettings)
 
         elif self.settings.eyetracker[0] == "None":
             self.eyeTracker = None

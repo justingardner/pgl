@@ -4938,6 +4938,31 @@ class pglLogWindow:
         if self._queue is not None: self._queue.put(("info", dict(self._info)))
 
     # ================================================================
+    def image(self, png):
+        """
+        Show an image (PNG bytes, drawn at 2x for sharpness) in the window's output,
+        after what has been printed so far, e.g. a task's display() at the end of a run.
+        Does nothing when the window is not open.
+        """
+        import base64
+        if self._queue is not None: self._queue.put(("image", base64.b64encode(png).decode("ascii")))
+
+    # ================================================================
+    def figure(self, figure, dpi=200):
+        """
+        Show a matplotlib figure in the window's output (see image()).
+
+        Example:
+            from matplotlib.figure import Figure
+            figure = Figure(figsize=(6, 4)); task.display(ax=figure.add_subplot())
+            log.figure(figure)
+        """
+        import io
+        buffer = io.BytesIO()
+        figure.savefig(buffer, format="png", dpi=dpi, bbox_inches="tight", facecolor="white")
+        self.image(buffer.getvalue())
+
+    # ================================================================
     def _onStatus(self, msg, level, key, emphasize=False):
         """
         pglMessages.status listener: pass the message on to the info bar
@@ -5040,7 +5065,10 @@ import getpass, html, itertools, json, os, re, sys, threading, time
 from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontDatabase, QTextCharFormat, QTextCursor
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtGui import QImage, QTextDocument, QTextImageFormat
+from PySide6.QtCore import QUrl
+import base64
 
 title, avoidScreen = sys.argv[1], sys.argv[2]
 app = QApplication([sys.argv[0]])
@@ -5089,7 +5117,7 @@ window = LogWindow()
 window.setWindowTitle(title)
 window.setStyleSheet(
     "QWidget#logWindow { background-color: #1e1f22; }"
-    "QPlainTextEdit { background-color: #1e1f22; color: #eaecef; border: none; padding: 6px; }"
+    "QTextEdit { background-color: #1e1f22; color: #eaecef; border: none; padding: 6px; }"
     "QWidget#buttonBar { background-color: #26282c; border-top: 1px solid #3a3d42; }"
     "QWidget#infoBar { background-color: #26282c; border-bottom: 1px solid #3a3d42; }"
     "QLabel#infoLine { color: #ffffff; font-size: 17px; font-weight: bold; }"
@@ -5118,9 +5146,11 @@ for label in (infoLine, stateLine, messageLabel):
 infoBar.setVisible(False)
 layout.addWidget(infoBar)
 
-view = QPlainTextEdit()
+# a QTextEdit rather than a QPlainTextEdit, so it can show images (e.g. a task's display() after a run)
+view = QTextEdit()
 view.setReadOnly(True)
-view.setMaximumBlockCount(200000)
+view.setAcceptRichText(False)
+view.document().setMaximumBlockCount(200000)
 font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
 font.setPointSize(12)
 view.setFont(font)
@@ -5204,6 +5234,28 @@ def append(kind, text):
     if position < len(text): cursor.insertText(text[position:], ansiFormat(kind))
     if atBottom: bar.setValue(bar.maximum())
 
+imageCount = itertools.count()
+
+# an image (PNG drawn at 2x) on lines of its own, no wider than the view
+def appendImage(encoded):
+    image = QImage.fromData(base64.b64decode(encoded))
+    if image.isNull(): return
+    bar = view.verticalScrollBar()
+    atBottom = bar.value() >= bar.maximum() - 4
+    name = f"pgl-image-{next(imageCount)}"
+    view.document().addResource(QTextDocument.ImageResource, QUrl(name), image)
+    imageFormat = QTextImageFormat()
+    imageFormat.setName(name)
+    width = min(image.width() / 2, max(view.viewport().width() - 30, 200))
+    imageFormat.setWidth(width)
+    imageFormat.setHeight(image.height() * width / image.width())
+    cursor = QTextCursor(view.document())
+    cursor.movePosition(QTextCursor.End)
+    if not cursor.atBlockStart(): cursor.insertText("\n")
+    cursor.insertImage(imageFormat)
+    cursor.insertText("\n")
+    if atBottom: bar.setValue(bar.maximum())
+
 # info bar state
 levelColors = {0: "#eaecef", 1: "#f2cc60", 2: "#ff7b72"}
 run = {"info": {}, "state": ("", 0), "progress": "", "start": None, "elapsed": None}
@@ -5270,12 +5322,14 @@ clock.start(1000)
 
 class Reader(QObject):
     received = Signal(str, str)
+    image = Signal(str)
     info = Signal(dict)
     status = Signal(dict)
     closed = Signal()
 
 reader = Reader()
 reader.received.connect(append)
+reader.image.connect(appendImage)
 reader.info.connect(onInfo)
 reader.status.connect(onStatus)
 def onClosed():
@@ -5290,6 +5344,7 @@ def read():
             message = json.loads(line)
             if message["kind"] == "info": reader.info.emit(message["text"])
             elif message["kind"] == "status": reader.status.emit(message["text"])
+            elif message["kind"] == "image": reader.image.emit(message["text"])
             else: reader.received.emit(message["kind"], message["text"])
         except (ValueError, KeyError):
             pass

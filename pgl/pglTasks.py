@@ -511,16 +511,15 @@ class pglEyeTrackingCalibrationTask(pglTask):
         # has eye tracker
         self.settings.config.hasEyeTracker = True
         
-        # compute calibration Width and Height as percentage of screen
-        calibrationWidth = e.eyeTrackerSettings.calibrationWidth
-        calibrationHeight = e.eyeTrackerSettings.calibrationHeight
+        # calibration width and height in degrees (the settings give them in degrees or percent of the screen)
+        calibrationWidth, calibrationHeight = e.eyeTrackerSettings.calibrationSizeDeg(self.pgl.screenWidth.deg, self.pgl.screenHeight.deg)
 
         # calibration settings
         self.settings.config.calibrationPoints = self.makeCalibrationPoints(nCalibrationPoints=e.eyeTrackerSettings.nCalibrationPoints, calibrationWidth=calibrationWidth, calibrationHeight=calibrationHeight)
         if self.settings.config.calibrationPoints is None: return
         self.settings.config.nCalibrationPoints = e.eyeTrackerSettings.nCalibrationPoints
-        self.settings.config.calibrationWidth = e.eyeTrackerSettings.calibrationWidth
-        self.settings.config.calibrationHeight = e.eyeTrackerSettings.calibrationHeight
+        self.settings.config.calibrationWidth = calibrationWidth
+        self.settings.config.calibrationHeight = calibrationHeight
 
         # set parameters for stable fixation check. Duration is the time (in seconds) that
         # stable fixation must be held for, Fixation tolerance is how far one sample
@@ -561,10 +560,28 @@ class pglEyeTrackingCalibrationTask(pglTask):
         '''
         Start a segment.
         '''        
+        if self.state.currentSegment == 0:
+            # where the subject is asked to look (pglTestEyeTracker looks there while the mouse is still)
+            if self.e.eyeTracker is not None: self.e.eyeTracker.setGazeTarget(*self.currentParams['calibrationPoint'])
         if self.state.currentSegment == 1:
             # initialize stable fixation window
             self.state.stableFixationStart = startTime
             self.state.stableFixationSamples = []
+
+    ########################
+    # endTask
+    ########################
+    def endTask(self):
+        '''No target to look at once the task is done.'''
+        if self.e.eyeTracker is not None: self.e.eyeTracker.setGazeTarget(None)
+
+    ########################
+    # pointDescription
+    ########################
+    def pointDescription(self):
+        '''"Calibration point 3 of 17 at (12.5, 7.0) deg", for the current trial.'''
+        x, y = self.currentParams['calibrationPoint']
+        return f"Calibration point {self.state.currentTrial + 1} of {int(self.settings.nTrials)} at ({x:.1f}, {y:.1f}) deg"
             
 
     ########################
@@ -610,8 +627,10 @@ class pglEyeTrackingCalibrationTask(pglTask):
                     # passed fixation tolerance test, so check if we now have passed duration 
                     if self.pgl.getSecs() - self.state.stableFixationStart > self.settings.config.stableDuration:
                         # passed stable fixation test, so we now are done,
-                        self.data.trialVariables[-1]['eyePosition'] = pglEyePositionSample.median(self.state.stableFixationSamples)
-                        pglMessages.message(f"stable fixation for {calibrationPoint}: {self.data.trialVariables[-1]['eyePosition']}")
+                        eyePosition = pglEyePositionSample.median(self.state.stableFixationSamples)
+                        self.data.trialVariables[-1]['eyePosition'] = eyePosition
+                        error = np.hypot(eyePosition.x - calibrationPoint[0], eyePosition.y - calibrationPoint[1])
+                        pglMessages.message(f"{self.pointDescription()}: gaze held at ({eyePosition.x:.2f}, {eyePosition.y:.2f}), error {error:.2f} deg", messageType='experiment')
                         #  jump to next segment will move to next fixation point
                         self.jumpSegment()
                         return
@@ -623,6 +642,7 @@ class pglEyeTrackingCalibrationTask(pglTask):
         for event in events:
             if event.eventType == 'keydown' and event.keyChar == 'space':
                 # jump out of segment (can be used for aborting stable fixation check)
+                if self.state.currentSegment == 1: pglMessages.message(f"{self.pointDescription()}: skipped", messageType='experiment')
                 self.jumpSegment()
 
     ########################
