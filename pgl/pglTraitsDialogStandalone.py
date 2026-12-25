@@ -148,6 +148,8 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--read-only": return runReadOnly(*sys.argv[2:])
     # the keyboard access steps (pglDialogs.accessibilityDialog): exits 0 once given and continued, 1 if cancelled
     if len(sys.argv) > 1 and sys.argv[1] == "--accessibility": return runAccessibility(atStart="--at-start" in sys.argv[2:])
+    # an upload to the database in its own window (pglLauncher.startUpload): --upload argumentsFile
+    if len(sys.argv) > 2 and sys.argv[1] == "--upload": return runUpload(sys.argv[2])
 
     toolMode = len(sys.argv) > 1 and sys.argv[1] == "--tool-schema"
     arguments = sys.argv[2:] if toolMode else sys.argv[1:]
@@ -214,6 +216,33 @@ def runReadOnly(inFile, requestedWidth=None):
     window = readOnlyWindow(settings, int(requestedWidth) if requestedWidth else None)
     window.show()
     window.raise_()
+    app.exec()
+    return 0
+
+
+# =====================================================================
+def runUpload(argumentsFile):
+    """Upload runs to the database in a progress window (pglLauncher.startUpload), until the window is closed."""
+    import json
+    import os
+    import matplotlib
+    # loading sessions may draw: no windows of its own
+    matplotlib.use("Agg")
+    from pgl.pglDialog import _pglProgressWindow
+    from pgl.pglSettings import pglLauncher
+    with open(argumentsFile, encoding="utf-8") as file: arguments = json.load(file)
+    os.remove(argumentsFile)
+    desktopApp = _pglDesktopApp.current()
+    if desktopApp is not None: desktopApp.prepare()
+    app = QApplication.instance() or QApplication(sys.argv)
+    if desktopApp is not None: desktopApp.apply(app, secondary=True)
+    nSessions = len(arguments["sessionPaths"]) if arguments.get("sessionPaths") is not None else None
+    what = f"{nSessions} session{'s' if nSessions != 1 else ''}" if nSessions is not None else "new runs"
+    database = f" ({arguments['databaseName']})" if arguments.get("databaseName") else ""
+    window = _pglProgressWindow("Upload to database", f"Uploading {what} to the database{database}", pglLauncher.uploadWork(arguments))
+    window.show()
+    window.raise_()
+    window.start()
     app.exec()
     return 0
 

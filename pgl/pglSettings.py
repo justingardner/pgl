@@ -215,6 +215,8 @@ class pglSettingsManager:
 
         # results of the upload check, kept from one launcher to the next (cleared after Run and Upload)
         uploadChecks = {}
+        # an upload running in its own window: (process, the check's key), so its button waits for it
+        upload = None
         from .pglStorage import pglStorage
         taskSaveNames = {name: pglStorage.makeCamelCaseName(taskClass.getTaskName()) for name, taskClass in tasks.items()}
 
@@ -235,6 +237,12 @@ class pglSettingsManager:
             firstDatabase = chosenDatabase if chosenDatabase in databaseNames else next(iter(databaseNames), None)
             databaseNames = ([firstDatabase] if firstDatabase is not None else []) + [name for name in databaseNames if name != firstDatabase]
 
+            # while an upload runs, its button says so and follows it (checkUpload); once it has ended, check again
+            if upload is not None and upload[0].poll() is not None:
+                Path(upload[0].marker).unlink(missing_ok=True)
+                uploadChecks.clear()
+                upload = None
+
             launcher = pglLauncher()
             launcher.task = taskNames
             launcher.settingsName = settingsNames
@@ -244,6 +252,7 @@ class pglSettingsManager:
             launcher.dataPaths = {name: getattr(s, "dataPath", "") or "" for name, s in settingsByName.items()}
             launcher.taskSaveNames = taskSaveNames
             launcher.uploadChecks = dict(uploadChecks)
+            if upload is not None: launcher.uploadMarker, launcher.uploadKey = upload[0].marker, upload[1]
             choice = pglDialogs.traitsDialog(launcher, width=420)
             action = choice.getPressedButton() if isinstance(choice, pglLauncher) else None
             if action is None: return
@@ -293,7 +302,21 @@ class pglSettingsManager:
                 folder = choice.getUploadFolder()
                 if folder is None: pglMessages.warning("Choose a task and settings before uploading.")
                 elif selectedDatabase is None: pglMessages.warning("There are no database settings to upload with. Set them up with Database settings.")
-                else: pglLauncher.uploadRuns(folder, subjectID or None, databaseName=selectedDatabase)
+                else:
+                    # with sessions from earlier days not yet uploaded, ask which to upload (today's checked)
+                    sessions, nNew, label, details = pglLauncher.findRunsToUpload(folder, subjectID or None, databaseName=selectedDatabase)
+                    chosen = list(sessions)
+                    if not sessions:
+                        pglMessages.message(f"Nothing to upload: {details}")
+                        uploadChecks.clear()
+                        continue
+                    if any(not entry["today"] for entry in sessions.values()):
+                        chosen = pglLauncher.chooseSessionsToUpload(folder, sessions)
+                        if not chosen:
+                            if chosen is not None: pglMessages.message("No sessions were chosen, so nothing was uploaded.")
+                            continue
+                    process = pglLauncher.startUpload(folder, subjectID or None, databaseName=selectedDatabase, sessionPaths=chosen)
+                    if process is not None: upload = (process, f"{folder}|{subjectID}|{selectedDatabase}")
                 uploadChecks.clear()
                 continue
             method = getattr(cls, action, None)
@@ -4015,6 +4038,8 @@ class pglLauncher(pglTraitSettings):
     dataPaths = Dict(visible=False, help="Where each settings saves runs (dataPath), by settings name")
     taskSaveNames = Dict(visible=False, help="Folder each task's runs are saved in (its camelCase taskName), by task class name")
     uploadChecks = Dict(visible=False, help="Results of checkUpload by folder, subjectID and database, passed by pgl.launcher() from one launcher to the next, and cleared after Run and Upload")
+    uploadMarker = Unicode("", visible=False, help="Marker file of an upload running in its own window (see pglLauncher.startUpload); it is removed when the upload ends")
+    uploadKey = Unicode("", visible=False, help="The upload check (folder|subjectID|database) of the upload running, which waits for it")
 
     # ================================================================
     def getButtonNames(self):
@@ -4063,6 +4088,10 @@ class pglLauncher(pglTraitSettings):
         databaseName = self.databaseName[0] if self.databaseName else None
         if databaseName is None: return (False, "database not configured", "There are no database settings. Set them up with Database settings.")
         key = f"{folder}|{self.subjectID}|{databaseName}"
+        # while an upload of these runs is running, say so and look again shortly; once it ends, check the database again
+        if self.uploadMarker and key == self.uploadKey:
+            if pglLauncher.uploadRunning(self.uploadMarker): return (False, "uploading…", "An upload is running: see its window.", 2)
+            self.uploadChecks.pop(key, None)
         if key not in self.uploadChecks:
             try:
                 sessions, nNew, label, details = pglLauncher.findRunsToUpload(folder, self.subjectID or None, databaseName=databaseName)
@@ -4086,11 +4115,14 @@ class pglLauncher(pglTraitSettings):
         Returns:
             tuple: (sessions, nNew, label, details): sessions is {session folder:
             {"runs": all of its complete runs, "saved": {sessionID: number of its runs
-            in that raw checkpoint} for runs already saved}} for the sessions with runs
-            not yet in the database (empty if there are none or the database can't be
-            checked), nNew the
-            number of those runs, label a short summary ("3 new runs", "no new runs",
-            "database unavailable" or "database not configured") and details a longer one
+            in that raw checkpoint} for runs already saved, "nNew": number of its runs
+            not yet saved, "today": whether it is today's session (session_YYYY-MM-DD,
+            the name pglExperiment gives it)}} for the sessions with runs not yet in
+            the database (empty if there are none or the database can't be checked),
+            nNew the number of those runs, label a short summary for the Upload button
+            ("2 previous sessions, 3 runs from today", "add 2 new runs from today",
+            "no new runs", "database unavailable" or "database not configured", see
+            uploadLabel) and details a longer one
         """
         from .pglDatabase import pglDatabase
         required = ("experimentSettings.json", "settings.json", "data.json", "state.json", "pgl.json")
@@ -4113,53 +4145,203 @@ class pglLauncher(pglTraitSettings):
         if not isinstance(saved, dict): return ({}, 0, "database unavailable", f"Could not reach the database ({databaseSettings.name}: {databaseSettings.databasePath}), so the {nRuns} run{'s' if nRuns != 1 else ''} in {where} could not be checked. Choose another database with Database settings, or start this one (for a local database, pglDatabase.postgresStart()).")
 
         sessions = {}
+        # a new day starts a new session: pglExperiment names it session_YYYY-MM-DD
+        todayName = f"session_{datetime.now().strftime('%Y-%m-%d')}"
         for session, runs in runsBySession.items():
             if all(saved.get(run, None) is not None for run in runs): continue
             savedIn = [saved[run] for run in runs if saved.get(run, None) is not None]
-            sessions[session] = {"runs": runs, "saved": {sessionID: savedIn.count(sessionID) for sessionID in sorted(set(savedIn))}}
-        nNew = sum(saved.get(run, None) is None for session in sessions.values() for run in session["runs"])
+            sessions[session] = {"runs": runs, "saved": {sessionID: savedIn.count(sessionID) for sessionID in sorted(set(savedIn))},
+                                 "nNew": len(runs) - len(savedIn), "today": Path(session).name == todayName}
+        nNew = sum(session["nNew"] for session in sessions.values())
         if not nNew: return ({}, 0, "no new runs", f"All {nRuns} run{'s' if nRuns != 1 else ''} in {where} {'are' if nRuns != 1 else 'is'} in the database ({databaseSettings.name}).")
-        label = f"{nNew} new run{'s' if nNew != 1 else ''}"
-        return (sessions, nNew, label, f"{label} in {len(sessions)} session{'s' if len(sessions) != 1 else ''} of {where} to upload to the database ({databaseSettings.name}).")
+        label = pglLauncher.uploadLabel(sessions)
+        return (sessions, nNew, label, f"{nNew} new run{'s' if nNew != 1 else ''} in {len(sessions)} session{'s' if len(sessions) != 1 else ''} of {where} to upload to the database ({databaseSettings.name}).")
 
     # ================================================================
     @staticmethod
-    def uploadRuns(folder, subjectID=None, databaseName=None):
+    def uploadLabel(sessions):
+        """
+        The Upload button's summary of sessions (see findRunsToUpload): sessions from
+        earlier days not yet (fully) uploaded, then today's runs: "2 previous sessions,
+        3 runs from today", or "add 3 new runs from today" when today's session is
+        already in the database and has new runs since
+        """
+        previous = [entry for entry in sessions.values() if not entry["today"]]
+        today = [entry for entry in sessions.values() if entry["today"]]
+        parts = [f"{len(previous)} previous session{'s' if len(previous) != 1 else ''}"] if previous else []
+        if today:
+            nToday = sum(entry["nNew"] for entry in today)
+            runs = f"{nToday} {'new ' if all(entry['saved'] for entry in today) else ''}run{'s' if nToday != 1 else ''} from today"
+            parts.append(f"add {runs}" if all(entry["saved"] for entry in today) else runs)
+        return ", ".join(parts)
+
+    # ================================================================
+    @staticmethod
+    def uploadRuns(folder, subjectID=None, databaseName=None, sessionPaths=None, progress=None, stopRequested=None):
         """
         Save each session under folder (for subjectID, or every subject if None) that
         has runs not yet in the database (with settings databaseName, the default
         database if None) as a raw database checkpoint, with all of its runs (loaded
         with pglActions.loadSession), and print what was saved. A session some of
         whose runs are already in a raw checkpoint is saved as a new version of that
-        checkpoint (pglDatabase.updateRawSession), so the database lists it once
+        checkpoint (pglDatabase.updateRawSession), so the database lists it once.
+
+        sessionPaths: only these session folders (see chooseSessionsToUpload); all if None.
+        progress(start, end, status): called as each step begins (loading a session's
+        runs, then saving it), spanning start to end of the whole upload (0 to 1).
+        stopRequested(): True to stop at the next safe point: a session being loaded is
+        not saved, and one being saved is finished first, so no save is cut short.
+
+        Returns:
+            dict: {"results": [(sessionName, nRuns, replaces, sessionID or None if not
+            saved)], "stopped": whether it stopped early, "skipped": names of the
+            sessions not uploaded because it stopped}, or None if there was nothing to upload
         """
         from .pglActions import pglActions
+        progress = progress or (lambda start, end, status: None)
+        stopRequested = stopRequested or (lambda: False)
         sessions, nNew, label, details = pglLauncher.findRunsToUpload(folder, subjectID, databaseName=databaseName)
+        if sessionPaths is not None:
+            sessions = {path: entry for path, entry in sessions.items() if path in set(map(str, sessionPaths))}
+            nNew = sum(entry["nNew"] for entry in sessions.values())
+            details = f"{nNew} new run{'s' if nNew != 1 else ''} in the {len(sessions)} session{'s' if len(sessions) != 1 else ''} chosen."
         if not sessions:
             pglMessages.warning(f"Nothing uploaded: {details}", level=1)
-            return
+            return None
         pglMessages.printHeader("Upload to database")
         pglMessages.print(details)
-        results = []
-        for sessionPath, entry in sessions.items():
+        results, skipped, stopped = [], [], False
+        names = [str(Path(sessionPath).relative_to(Path(folder).expanduser())) for sessionPath in sessions]
+        # each session is two steps of the bar: loading its runs (a third), then saving it
+        for index, ((sessionPath, entry), sessionName) in enumerate(zip(sessions.items(), names)):
+            if stopRequested():
+                stopped, skipped = True, names[index:]
+                break
             runs, savedIn = entry["runs"], entry["saved"]
-            sessionName = str(Path(sessionPath).relative_to(Path(folder).expanduser()))
             # update the raw checkpoint holding most of the session's runs (the latest if tied)
             replaces = max(savedIn, key=lambda sessionID: (savedIn[sessionID], sessionID)) if savedIn else None
-            pglMessages.print(f"Uploading {sessionName} ({len(runs)} run{'s' if len(runs) != 1 else ''}" + (f", updating session {replaces})" if replaces is not None else ")"))
+            which = f"Session {index + 1} of {len(sessions)}: {sessionName.replace('/', ' · ')}"
+            runText = f"{len(runs)} run{'s' if len(runs) != 1 else ''}"
+            pglMessages.print(f"Uploading {sessionName} ({runText}" + (f", updating session {replaces})" if replaces is not None else ")"))
             if len(savedIn) > 1: pglMessages.warning(f"Runs of {sessionName} are in more than one raw checkpoint ({', '.join(map(str, savedIn))}); updating session {replaces}.", level=1)
+            progress(index / len(sessions), (index + 1 / 3) / len(sessions), f"{which}: loading its {runText}…")
             session = pglActions.loadSession.execute(fullDataPath=runs)
+            # stopping now saves nothing of this session
+            if stopRequested():
+                stopped, skipped = True, names[index:]
+                break
+            progress((index + 1 / 3) / len(sessions), (index + 1) / len(sessions), f"{which}: saving it to the database" + (f" (updating session {replaces})…" if replaces is not None else "…"))
             if session is None: sessionID = None
             elif replaces is None: sessionID = session.saveRawSession(settingsName=databaseName)
             else: sessionID = session.updateRawSession(replaces=replaces, settingsName=databaseName)
             results.append((sessionName, len(runs), replaces, sessionID))
         pglMessages.printHeader("Upload summary")
+        for line in pglLauncher.uploadSummary(results, skipped): pglMessages.print(f"  {line}")
+        pglMessages.printHeader()
+        return {"results": results, "stopped": stopped, "skipped": skipped}
+
+    # ================================================================
+    @staticmethod
+    def uploadSummary(results, skipped=()):
+        """Lines saying what happened to each session uploadRuns was given: saved (as which session), not saved, or not uploaded because it stopped."""
+        lines = []
         for sessionName, nRuns, replaces, sessionID in results:
-            if sessionID is None: outcome = "NOT saved (see the messages above)"
+            if sessionID is None: outcome = "NOT saved (see the details)"
             elif replaces is not None: outcome = f"saved as session {sessionID} (replaces session {replaces})"
             else: outcome = f"saved as session {sessionID}"
-            pglMessages.print(f"  {sessionName}: {nRuns} run{'s' if nRuns != 1 else ''} {outcome}")
-        pglMessages.printHeader()
+            lines.append(f"{sessionName.replace('/', ' · ')}: {nRuns} run{'s' if nRuns != 1 else ''} {outcome}")
+        lines += [f"{sessionName.replace('/', ' · ')}: not uploaded (stopped)" for sessionName in skipped]
+        return lines
+
+    # ================================================================
+    @staticmethod
+    def startUpload(folder, subjectID=None, databaseName=None, sessionPaths=None):
+        """
+        Upload (uploadRuns) in a window of its own, which shows the progress with a
+        Cancel button and a summary at the end, and doesn't block other windows (it
+        is a separate process). Returns the process (its marker attribute is the file
+        that exists while the upload runs, see uploadRunning), or None if the upload
+        ran here instead (over VS Code Remote SSH, or if the window could not start),
+        printing its progress.
+        """
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        from .pglDialog import pglRemoteDialog
+        arguments = {"folder": str(folder), "subjectID": subjectID, "databaseName": databaseName, "sessionPaths": None if sessionPaths is None else [str(path) for path in sessionPaths]}
+        if not pglRemoteDialog._isRemote():
+            try:
+                # removed by the upload when it ends (see uploadRunning), so the launcher's button can follow it
+                handle, marker = tempfile.mkstemp(prefix="pglUploadRunning_", suffix=".txt")
+                os.close(handle)
+                arguments["markerFile"] = marker
+                handle, argumentsFile = tempfile.mkstemp(prefix="pglUpload_", suffix=".json")
+                with os.fdopen(handle, "w", encoding="utf-8") as file: json.dump(arguments, file)
+                script = Path(__file__).parent / "pglTraitsDialogStandalone.py"
+                process = subprocess.Popen([sys.executable, str(script), "--upload", argumentsFile], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                Path(marker).write_text(str(process.pid), encoding="utf-8")
+                process.marker = marker
+                return process
+            except OSError as error:
+                pglMessages.warning(f"Could not open the upload window ({error}), so the upload runs here.", level=1)
+        pglLauncher.uploadRuns(folder, subjectID, databaseName=databaseName, sessionPaths=sessionPaths)
+        return None
+
+    # ================================================================
+    @staticmethod
+    def uploadRunning(marker):
+        """Whether the upload of startUpload whose marker file this is is still running: the file is there and its process (the id in it) is alive."""
+        import os
+        try: pid = int(Path(marker).read_text(encoding="utf-8").strip() or 0)
+        except (OSError, ValueError): return False
+        if pid <= 0: return True  # just started: its id is being written
+        try: os.kill(pid, 0)
+        except ProcessLookupError: return False
+        except OSError: return True
+        return True
+
+    # ================================================================
+    @staticmethod
+    def uploadWork(arguments):
+        """The work of the upload window (see startUpload and _pglProgressWindow): uploadRuns with its progress shown, returning the summary lines and outcome."""
+        def work(progress, stopRequested):
+            try:
+                outcome = pglLauncher.uploadRuns(arguments["folder"], arguments.get("subjectID"), databaseName=arguments.get("databaseName"),
+                                                 sessionPaths=arguments.get("sessionPaths"), progress=progress, stopRequested=stopRequested)
+            finally:
+                # the upload has ended (the window may stay open to show it): the launcher's button checks again
+                if arguments.get("markerFile"): Path(arguments["markerFile"]).unlink(missing_ok=True)
+            # uploadRuns has printed why (shown in the details)
+            if outcome is None: return (["Nothing was uploaded. The details say why."], "failed")
+            lines = pglLauncher.uploadSummary(outcome["results"], outcome["skipped"])
+            if any(sessionID is None for *_, sessionID in outcome["results"]): return (lines, "failed")
+            return (lines, "stopped" if outcome["stopped"] else "done")
+        return work
+
+    # ================================================================
+    @staticmethod
+    def chooseSessionsToUpload(folder, sessions):
+        """
+        Ask which sessions to upload (sessions from findRunsToUpload), in a list of
+        checkboxes with only today's session checked: older sessions not yet uploaded
+        are listed so they can be added. Returns the session folders chosen, or None
+        if cancelled.
+        """
+        chooser = pglUploadSessions()
+        items = []
+        # today's first (the list starts on it), then the earlier ones, newest first (session_YYYY-MM-DD folders sort by date)
+        for path, entry in sorted(sessions.items(), key=lambda item: (item[1]["today"], Path(item[0]).name), reverse=True):
+            item = pglUploadSessionItem()
+            item.path = path
+            item.name = pglUploadSessions.describe(path, entry)
+            item.isSelected = entry["today"]
+            items.append(item)
+        chooser.sessions = items
+        result = pglDialogs.traitsDialog(chooser, width=700)
+        if result is None: return None
+        return [item.path for item in result.sessions if item.isSelected]
 
     # ================================================================
     def getTaskLabels(self, traitName, taskNames):
@@ -4171,6 +4353,33 @@ class pglLauncher(pglTraitSettings):
         tasks = pglTask.getSubclasses()
         labels = [tasks[name].getTaskName() if name in tasks else name for name in taskNames]
         return [f"{label} ({name})" if labels.count(label) > 1 and label != name else label for name, label in zip(taskNames, labels)]
+
+
+################################################################
+# pglUploadSessions
+################################################################
+class pglUploadSessionItem(pglTraitSettings):
+    """A session in pglUploadSessions: its name (shown) and folder"""
+    path = Unicode("", visible=False, help="Folder of the session (dataPath/experiment/subjectID/session)")
+
+
+class pglUploadSessions(pglTraitSettings):
+    """
+    The sessions the Upload to database button of pgl.launcher() can upload, to
+    choose from when sessions from earlier days have not been uploaded yet (see
+    pglLauncher.chooseSessionsToUpload). Today's session starts checked.
+    """
+    dialogTitle = "Upload to database"
+    sessions = List(Instance(pglUploadSessionItem), default_value=[], settingsListKey="name", multiSelect=True, hideAll=True, maxRowsVisible=6, traitDisplayName="Sessions to upload", help="Sessions with runs not yet in the database. Today's session is checked; check earlier ones to upload them too")
+
+    # ================================================================
+    @staticmethod
+    def describe(path, entry):
+        """A session's line in the list: its subjectID and session (folder dataPath/experiment/subjectID/session), its new runs, and whether it adds to a session already in the database."""
+        nNew = entry["nNew"]
+        text = f"{Path(path).parent.name} · {Path(path).name}: {nNew} {'new ' if entry['saved'] else ''}run{'s' if nNew != 1 else ''}"
+        if entry["saved"]: text += f" (adds to session {max(entry['saved'], key=lambda sessionID: (entry['saved'][sessionID], sessionID))})"
+        return text + (" · today" if entry["today"] else "")
 
 
 ################################################################

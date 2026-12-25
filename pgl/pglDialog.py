@@ -399,7 +399,9 @@ class _pglTraitsDialog(QDialog):
     checkFunction="method" starts disabled (gray) while that method of the settings
     runs in a background thread, when the dialog opens and again whenever a trait
     named in checkOn (a list of trait names) changes. The method returns
-    (isReady, label) or (isReady, label, details): the button is enabled and
+    (isReady, label), (isReady, label, details) or (isReady, label, details,
+    recheckSeconds), the last to run it again (quietly) after that long, e.g.
+    while something it waits for is running: the button is enabled and
     highlighted (green) when isReady, the label is shown in the button with
     displayFormat (e.g. "Upload to database ({})"), so a gray button says why
     (e.g. "database unavailable"), and the details (or the label) are added to its
@@ -2162,12 +2164,14 @@ class _pglTraitsDialog(QDialog):
             self._runButtonCheck(entry)
 
     # ================================================================
-    def _runButtonCheck(self, entry):
+    def _runButtonCheck(self, entry, quiet=False):
         """
         Disable the button and run its check (a method of the settings returning
-        (isReady, label) or (isReady, label, details)) in a background thread; the result comes back to the
+        (isReady, label), (isReady, label, details) or (isReady, label, details,
+        recheckSeconds)) in a background thread; the result comes back to the
         main thread through a signal (_onButtonCheck). A newer check supersedes
-        any still running.
+        any still running. quiet: a recheck asked for by the last result, which
+        leaves the button as it is (not "checking...") until the result comes.
         """
         import threading
         try:
@@ -2181,10 +2185,11 @@ class _pglTraitsDialog(QDialog):
         if not isValid(button): return
         entry["generation"] += 1
         generation = entry["generation"]
-        button.setEnabled(False)
-        button.setText(entry["displayFormat"].format("checking..."))
-        _pglSetStyleProperty(button, "needsValue", False)
-        button.setToolTip(f"{entry['help']}\n\nChecking...")
+        if not quiet:
+            button.setEnabled(False)
+            button.setText(entry["displayFormat"].format("checking..."))
+            _pglSetStyleProperty(button, "needsValue", False)
+            button.setToolTip(f"{entry['help']}\n\nChecking...")
 
         method = getattr(entry["owner"], entry["checkFunction"], None)
         if not callable(method):
@@ -2217,6 +2222,17 @@ class _pglTraitsDialog(QDialog):
         # the label says what is ready, or why the button is gray
         button.setText(entry["displayFormat"].format(label) if label else entry["label"])
         button.setToolTip(f"{entry['help']}\n\n{details}" if details else entry["help"])
+        # run it again later, if asked (unless a newer check starts first, or the dialog closes)
+        recheck = result[3] if len(result) > 3 else None
+        if recheck:
+            def again():
+                try:
+                    import shiboken6
+                    if not shiboken6.isValid(button): return
+                except ImportError:
+                    pass
+                if generation == entry["generation"]: self._runButtonCheck(entry, quiet=True)
+            QTimer.singleShot(int(float(recheck) * 1000), again)
 
     # ================================================================
     def _refreshValueButtons(self):
@@ -5296,6 +5312,201 @@ os._exit(exitCode)
 # pglTraitsDialogStandalone which runs outside the jupyter notebook
 # to avoid crashy-conflicty behavior.
 #####################################################################
+class _pglProgressStream:
+    """sys.stdout or sys.stderr while a _pglProgressWindow's work runs: what is printed goes to the window (through its signal, so from any thread)."""
+    def __init__(self, signal, kind):
+        self.signal, self.kind = signal, kind
+
+    def write(self, text):
+        if text: self.signal.emit(self.kind, str(text))
+        return len(text or "")
+
+    def flush(self): pass
+
+    def isatty(self): return False
+
+
+class _pglProgressWindow(QWidget):
+    """A window that shows the progress of work running in a background thread, without blocking other windows.
+
+    A heading, a status line, a progress bar, the latest message printed, the
+    whole log (Show details), and Cancel. work(progress, stopRequested) does the
+    work: progress(start, end, status) begins a step spanning start to end of the
+    bar (0 to 1) and shows status; percentages it prints (pglProgress, tqdm) move
+    the bar within the step. stopRequested() is True once Cancel is pressed, and
+    work stops at its next safe point. work returns (lines, outcome): lines are
+    the summary shown when it ends, outcome "done", "stopped" or "failed".
+    Everything printed while it runs is kept in the log (shown at once if it
+    fails). Cancel becomes Close when the work ends.
+
+    Example:
+        window = _pglProgressWindow("Upload to database", "Uploading 2 sessions", work)
+        window.show()
+    """
+    output = Signal(str, str)
+    ended = Signal(object)
+    progressed = Signal(float, float, str)
+    # a progress bar printed by pglProgress ("  45% [####   ]") or tqdm (" 45%|####   |")
+    PERCENT = re.compile(r"(\d{1,3})%\s*[\[|]")
+    ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+    # =====================================================================
+    def __init__(self, title, heading, work, parent=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QProgressBar, QPlainTextEdit
+        self.work = work
+        self.step = (0.0, 1.0)
+        self.stopping, self.running = False, False
+        self.pending = ""
+        self.setWindowTitle(title)
+        self.setObjectName("progressWindow")
+        self.setStyleSheet("""
+            QWidget#progressWindow { background-color: #1e1f22; }
+            QLabel { color: #d6d9de; font-size: 13px; }
+            QLabel#progressHeading { color: #ffffff; font-size: 16px; font-weight: bold; }
+            QLabel#progressDetail { color: #9aa0a6; font-size: 12px; }
+            QLabel#progressDone { color: #7ee787; font-weight: bold; }
+            QLabel#progressStopped { color: #e3b341; font-weight: bold; }
+            QLabel#progressFailed { color: #ff7b72; font-weight: bold; }
+            QProgressBar { background-color: #2b2d31; border: 1px solid #3a3d42; border-radius: 5px; height: 12px; text-align: center; color: transparent; }
+            QProgressBar::chunk { background-color: #2f6fec; border-radius: 4px; }
+            QPlainTextEdit { background-color: #26282c; color: #d6d9de; border: 1px solid #3a3d42; font-family: Menlo, Monaco, monospace; font-size: 11px; }
+            QPushButton { background-color: #34373c; color: #eaecef; border: 1px solid #6b7078; border-radius: 6px; padding: 5px 14px; font-size: 13px; }
+            QPushButton:hover { background-color: #43464c; }
+            QPushButton:disabled { color: #6b7078; border-color: #44474d; }
+            QPushButton#progressLink { background: transparent; border: none; color: #79c0ff; padding: 0; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(8)
+        self.heading = QLabel(heading)
+        self.heading.setObjectName("progressHeading")
+        self.heading.setWordWrap(True)
+        layout.addWidget(self.heading)
+        self.status = QLabel("Starting…")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        layout.addWidget(self.bar)
+        self.detail = QLabel("")
+        self.detail.setObjectName("progressDetail")
+        self.detail.setMinimumWidth(10)
+        self.detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        layout.addWidget(self.detail)
+        self.summary = QLabel("")
+        self.summary.setWordWrap(True)
+        self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.summary.hide()
+        layout.addWidget(self.summary)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMinimumHeight(180)
+        self.log.hide()
+        layout.addWidget(self.log, stretch=1)
+        buttons = QHBoxLayout()
+        self.detailsButton = QPushButton("Show details")
+        self.detailsButton.setObjectName("progressLink")
+        self.detailsButton.setCursor(Qt.PointingHandCursor)
+        self.detailsButton.clicked.connect(lambda: self.showDetails(self.log.isHidden()))
+        buttons.addWidget(self.detailsButton)
+        buttons.addStretch()
+        self.cancelButton = QPushButton("Cancel")
+        self.cancelButton.clicked.connect(self.cancelOrClose)
+        buttons.addWidget(self.cancelButton)
+        layout.addLayout(buttons)
+        self.resize(560, 10)
+        self.output.connect(self.received)
+        self.ended.connect(self.finish)
+        self.progressed.connect(self.setStep)
+
+    # =====================================================================
+    def start(self):
+        """Run the work in a background thread, with what it prints shown here."""
+        import threading
+        self.running = True
+        sys.stdout, sys.stderr = _pglProgressStream(self.output, "out"), _pglProgressStream(self.output, "err")
+
+        def run():
+            try:
+                result = self.work(lambda start, end, status: self.progressed.emit(float(start), float(end), str(status)), lambda: self.stopping)
+            except Exception as error:
+                self.output.emit("err", "".join(traceback.format_exception(type(error), error, error.__traceback__)))
+                result = ([f"Stopped by an error: {type(error).__name__}: {error}"], "failed")
+            self.ended.emit(result)
+        threading.Thread(target=run, name="pglProgressWindow", daemon=True).start()
+
+    # =====================================================================
+    def setStep(self, start, end, status):
+        self.step = (start, end)
+        self.bar.setValue(int(round(1000 * start)))
+        self.status.setText(status + (" (stopping after this step)" if self.stopping else ""))
+
+    # =====================================================================
+    def received(self, kind, text):
+        """Printed text: whole lines go in the log (not progress bars), the latest is shown under the bar, and percentages move the bar."""
+        self.pending += self.ANSI.sub("", text)
+        lines = self.pending.split("\n")
+        self.pending = lines.pop()
+        # a line being redrawn (\r) shows only what it was last drawn as
+        for line in lines + [self.pending]:
+            shown = line.split("\r")[-1].rstrip()
+            if not shown.strip(): continue
+            percent = self.PERCENT.search(shown)
+            if percent:
+                start, end = self.step
+                self.bar.setValue(int(round(1000 * (start + (end - start) * min(int(percent.group(1)), 100) / 100))))
+            self.detail.setText(self.detail.fontMetrics().elidedText(shown.strip(), Qt.ElideRight, max(self.detail.width(), 100)))
+        for line in lines:
+            shown = line.split("\r")[-1].rstrip()
+            if shown.strip() and not self.PERCENT.search(shown): self.log.appendPlainText(shown)
+
+    # =====================================================================
+    def finish(self, result):
+        """The work has ended: show its outcome and summary; Cancel becomes Close."""
+        lines, outcome = result
+        self.running = False
+        sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+        if self.pending.strip(): self.log.appendPlainText(self.pending.split("\r")[-1])
+        self.pending = ""
+        if outcome == "done": self.bar.setValue(1000)
+        self.status.setObjectName({"done": "progressDone", "stopped": "progressStopped"}.get(outcome, "progressFailed"))
+        self.status.setText({"done": "Finished", "stopped": "Stopped"}.get(outcome, "Finished with errors"))
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+        self.detail.hide()
+        self.summary.setText("\n".join(lines))
+        self.summary.setVisible(bool(lines))
+        if outcome == "failed": self.showDetails(True)
+        self.cancelButton.setText("Close")
+        self.cancelButton.setEnabled(True)
+        self.cancelButton.setDefault(True)
+        self.raise_()
+
+    # =====================================================================
+    def showDetails(self, show):
+        self.log.setVisible(show)
+        self.detailsButton.setText("Hide details" if show else "Show details")
+        if not show: self.resize(self.width(), 10)
+
+    # =====================================================================
+    def cancelOrClose(self):
+        if not self.running: return self.close()
+        self.stopping = True
+        self.cancelButton.setText("Stopping…")
+        self.cancelButton.setEnabled(False)
+        self.status.setText(self.status.text() + " (stopping after this step)")
+
+    # =====================================================================
+    def closeEvent(self, event):
+        # closing while it works asks it to stop, keeping the window to show where it stopped
+        if self.running:
+            self.cancelOrClose()
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
 class _pglAccessibilityDialog(QDialog):
     """Explains that macOS has not given keyboard access, and walks the user through giving it (pglDialogs.accessibilityDialog).
 
