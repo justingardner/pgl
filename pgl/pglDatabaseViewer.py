@@ -2603,6 +2603,8 @@ class pglDatabaseViewer(QDialog):
     actionRunsRead = Signal(int, object, object, str)
     # a run started, cancelled or dismissed on a thread: generation, what did not happen, and why ("" if it did)
     actionRunRequestDone = Signal(int, str, str)
+    # Retry after the connection was lost (reconnect): status generation, the status summary ("" if not connected), why not
+    reconnectDone = Signal(int, str, str)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default.
     # Cache shows what the local cache keeps for the session and its lineage, with buttons to clear it;
     # Storage what the database stores for them, with buttons to delete those sessions
@@ -2739,7 +2741,7 @@ class pglDatabaseViewer(QDialog):
         self.retryButton = QPushButton("Retry")
         self.retryButton.setAutoDefault(False)
         self.retryButton.setToolTip("Check the database status again")
-        self.retryButton.clicked.connect(lambda: self.refreshStatus())
+        self.retryButton.clicked.connect(self.retry)
         infoLayout.addWidget(self.retryButton)
         self.retryButton.hide()
         topLayout.addWidget(infoBar)
@@ -2979,6 +2981,11 @@ class pglDatabaseViewer(QDialog):
 
         self.statusGeneration = 0
         self.statusReady.connect(self.showStatus, Qt.QueuedConnection)
+        self.reconnectDone.connect(self.receiveReconnect, Qt.QueuedConnection)
+        # a lost connection (connectionFailures): when the viewer connected (failures before it do not count), the server and
+        # why while it is lost (else None), the status bar's text while connected (to show again once it is back), and what
+        # the right pane last showed read from the database (sessionID, runIndex, mode), shown again when a read fails because the connection is lost
+        self.connectedAt, self.lostConnection, self.connectedStatus, self.displayedKey = None, None, ("", ""), None
         self.runsReady.connect(self.receiveRuns, Qt.QueuedConnection)
         self.runUpdated.connect(self.receiveRunUpdate, Qt.QueuedConnection)
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
@@ -3217,6 +3224,7 @@ class pglDatabaseViewer(QDialog):
         always comes last, so it stays at the far right whatever else is shown."""
         snapshot = _pglNetworkActivity.snapshot()
         formatBytes = _pglNetworkActivity.formatBytes
+        self.checkConnection(self.connectionFailures(snapshot))
         postgres = self.action[1] if self.action is not None and len(self.action) > 1 and isinstance(self.action[1], pglPostgres) else None
         host = postgres._networkHost if postgres is not None else None
         roundTrip = snapshot["roundTrips"].get(host) if host is not None else None
@@ -3271,6 +3279,9 @@ class pglDatabaseViewer(QDialog):
         kind = action[0] if action is not None else None
         self.startButton.setVisible(kind == "start")
         self.connectedPostgres = action[1] if kind == "connected" else None
+        self.connectedAt = time.time() if kind == "connected" else None
+        self.lostConnection, self.displayedKey = None, None
+        self.retryButton.setEnabled(True)
         self.sessionCache, self.sessionRecords = {}, {}
         self.runCache = {}
         self.loadingSessions = set()
@@ -3308,11 +3319,162 @@ class pglDatabaseViewer(QDialog):
             self.readActionRuns()
         self.updateSchemaButton.setVisible(kind == "migrate")
         self.retryButton.setVisible(failed and kind != "start")
-        state, separator, details = detail.splitlines()[0].partition(" · ")
-        stateText = '<span style="color: #7ee787">Connected</span>' if state == "Connected" and not failed else escape(state)
-        self.statusLabel.setText(stateText + separator + escape(details))
+        self.retryButton.setToolTip("Check the database status again")
+        self.statusLabel.setText(self.statusText(detail, failed))
         self.statusLabel.setToolTip(detail)
         self.statusLabel.setStyleSheet("color: #ff7b72;" if failed else "")
+        if kind == "connected": self.connectedStatus = (self.statusLabel.text(), detail)
+
+    # =====================================================================
+    @staticmethod
+    def statusText(detail, failed):
+        """The status bar's text for a status (its first line), with Connected in green."""
+        state, separator, details = detail.splitlines()[0].partition(" · ")
+        stateText = '<span style="color: #7ee787">Connected</span>' if state == "Connected" and not failed else escape(state)
+        return stateText + separator + escape(details)
+
+    ################################################################
+    # Lost connection: say so, keep what is shown, and reconnect
+    ################################################################
+    # =====================================================================
+    def connectionFailures(self, snapshot=None):
+        """The servers whose connection failed or dropped since the viewer connected and has not worked since
+        (_pglNetworkActivity.recordFailure): {host: {"error", "time"}}. Empty when not connected."""
+        if self.connectedPostgres is None or self.connectedAt is None: return {}
+        failures = (snapshot or _pglNetworkActivity.snapshot())["failures"]
+        return {host: failure for host, failure in failures.items() if failure["time"] >= self.connectedAt}
+
+    # =====================================================================
+    def checkConnection(self, failures=None):
+        """Whether the connection is lost (connectionFailures), saying so in the status bar with Retry, or that it is back.
+
+        Polled (updateNetwork), and asked by reads that failed: while the
+        connection is lost they keep what is shown instead of replacing it
+        with why they failed, and what they read is not remembered.
+        """
+        if failures is None: failures = self.connectionFailures()
+        if failures:
+            host, failure = max(failures.items(), key=lambda item: item[1]["time"])
+            if self.lostConnection != (host, failure["error"]): self.showConnectionLost(host, failure["error"], failure["time"])
+            return True
+        if self.lostConnection is not None: self.showConnectionBack()
+        return False
+
+    # =====================================================================
+    def showConnectionLost(self, host, error, when):
+        """The status bar says the connection to host was lost (and why), with Retry; what is shown stays."""
+        self.lostConnection = (host, error)
+        since = datetime.fromtimestamp(when).strftime("%H:%M:%S")
+        self.statusLabel.setText(escape(f"Connection lost · {host}: {error}" if host else f"Connection lost · {error}"))
+        self.statusLabel.setStyleSheet("color: #ff7b72;")
+        self.statusLabel.setToolTip(f"The connection to {host or 'the database'} failed at {since}:\n{error}\n\n"
+                                    "What is shown was read before and stays shown, but nothing new can be read until the connection is back.\n"
+                                    "The viewer notices when a later read works; click Retry to try now.")
+        self.retryButton.setToolTip("Connect to the database again, keeping what is shown")
+        self.retryButton.setVisible(True)
+
+    # =====================================================================
+    def showConnectionBack(self):
+        """The connection works again: the status bar as it was while connected, and what could not be read meanwhile read now."""
+        self.lostConnection = None
+        text, tooltip = self.connectedStatus
+        self.statusLabel.setText(text)
+        self.statusLabel.setToolTip(tooltip)
+        self.statusLabel.setStyleSheet("")
+        self.retryButton.hide()
+        self.retryButton.setToolTip("Check the database status again")
+        # the view asked for that could not be read (the pane went back to what it showed before, or says why)
+        if self.shownRun is not None and self.shownRun != self.displayedKey: self.showView(*self.shownRun[:2])
+        # sessions or runs that could not be read
+        experiment = self.experimentSelector.currentText()
+        if self.runSession is None and self.catalogView == "sessions" and experiment:
+            if experiment in self.staleExperiments: self.reloadSessions()
+            elif experiment not in self.sessionCache: self.loadSessions()
+        elif self.runSession is not None and self.runSession not in self.runCache and self.runSession not in self.loadingSessions:
+            self.loadRuns(self.runSession)
+        if self.catalogView != "sessions" and (self.planRecords if self.catalogView == "plans" else self.pipelineRecords) is None: self.loadCatalog(self.catalogShown)
+
+    # =====================================================================
+    def retry(self):
+        """Retry: reconnect, keeping what is shown, if the connection was lost; otherwise check the database status again."""
+        if self.lostConnection is not None and self.connectedPostgres is not None: self.reconnect()
+        else: self.refreshStatus()
+
+    # =====================================================================
+    def reconnect(self):
+        """Check the database status again on a thread (receiveReconnect), without forgetting what has been read or clearing what is shown."""
+        generation, postgres = self.statusGeneration, self.connectedPostgres
+        self.retryButton.setEnabled(False)
+        self.statusLabel.setText(escape("Reconnecting…"))
+        self.statusLabel.setStyleSheet("")
+
+        def check():
+            with pglMessages.collectWarnings() as warnings:
+                try:
+                    summary = pglDatabase._checkStatus(postgres=postgres)
+                except Exception as error:
+                    summary = None
+                    pglMessages.warning(f"Could not check database status: {pglMessages.formatError(error)}")
+            problem = "" if summary else (warnings[-1] if warnings else "The database did not respond.")
+            try:
+                self.reconnectDone.emit(generation, summary or "", problem)
+            except RuntimeError:
+                pass  # The viewer closed while the database was responding.
+        Thread(target=check, name="pglDatabaseReconnect", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, str, str)
+    def receiveReconnect(self, generation, summary, problem):
+        """The connection checked again (reconnect): connected, with what could not be read read now, or still lost and why."""
+        if generation != self.statusGeneration or self.connectedPostgres is None: return
+        self.retryButton.setEnabled(True)
+        if summary:
+            # failures before now no longer count (a server that still fails reports again when next used)
+            self.connectedAt = time.time()
+            self.connectedStatus = (self.statusText(summary, False), summary)
+            self.lostConnection = ("", "")  # so showConnectionBack runs even if the poll already saw no failure
+            self.checkConnection()
+            return
+        # recorded as the connection's failure, so the status bar (checkConnection, polled) says why
+        reason = next((line for line in problem.splitlines() if line.strip() and not line.startswith("Could not complete")), problem.strip())
+        _pglNetworkActivity.recordFailure(self.connectedPostgres._networkHost, reason)
+        self.checkConnection()
+
+    # =====================================================================
+    def keepShownView(self, key, problem):
+        """A read for the right pane (key: sessionID, runIndex, mode) failed while the connection is lost: show again what it showed before, if
+        that is at hand without reading the database, else say why it is not shown. Returns False (doing nothing) if the connection is not lost."""
+        if not self.checkConnection(): return False
+        if self.shownRun != key: return True
+        previous = self.displayedKey
+        if previous is not None and previous != key and self.viewAtHand(previous):
+            sessionID, runIndex, mode = previous
+            selector = self.viewSelector(runIndex)
+            index = selector.findData(mode)
+            if index >= 0 and selector.currentIndex() != index:
+                with QSignalBlocker(selector): selector.setCurrentIndex(index)
+                self.preferences.setValue(f"{self.viewKind(runIndex)}View", mode)
+            box = self.sessionGraph.boxes.get(sessionID if runIndex is None else runIndex)
+            if box is not None and (runIndex is None) == (self.runSession is None):
+                with QSignalBlocker(self.sessionGraph.scene()):
+                    self.sessionGraph.scene().clearSelection()
+                    box.setSelected(True)
+            self.showView(sessionID, runIndex)
+            return True
+        message = f"Not read: the connection to {self.lostConnection[0] or 'the database'} was lost. It is read when the connection is back (or click Retry)."
+        if key[2] == "historyGraph": self.historyGraph.showMessage(message)
+        elif key[2] == "storage": self.storagePage.text.setText(self.ansiToHtml(message))
+        else: self.showPaneMessage(message, self.viewTitle(key[0], key[1]), selector=self.viewSelector(key[1]))
+        return True
+
+    # =====================================================================
+    def viewAtHand(self, key):
+        """Whether a right-pane view (sessionID, runIndex, mode) can be shown without reading the database."""
+        sessionID, runIndex, mode = key
+        if mode == "historyGraph": return sessionID in self.historyData
+        if mode == "cache": return True
+        if mode == "storage": return False
+        return key in self.runViews
 
     # =====================================================================
     def fitTopPane(self):
@@ -3392,16 +3554,17 @@ class pglDatabaseViewer(QDialog):
         self.loadSessions()
 
     # =====================================================================
-    def loadSessions(self):
-        """Draw the sessions of the selected experiment and subject, reading the experiment once."""
+    def loadSessions(self, *, reload=False):
+        """Draw the sessions of the selected experiment and subject, reading the experiment once (again if reload)."""
         experiment = self.experimentSelector.currentText()
         if self.connectedPostgres is None or not experiment:
             self.sessionGraph.showMessage("")
             return
-        if experiment in self.sessionCache:
+        if experiment in self.sessionCache and not reload:
             self.drawSessions()
             return
-        self.sessionGraph.showMessage("Loading sessions…")
+        # read again (reload): the sessions read before stay drawn until the new ones arrive
+        if experiment not in self.sessionCache: self.sessionGraph.showMessage("Loading sessions…")
         generation, postgres = self.sessionGeneration, self.connectedPostgres
 
         # =================================================================
@@ -3426,11 +3589,29 @@ class pglDatabaseViewer(QDialog):
         # A slow read can finish after a database change or a new status check.
         if generation != self.sessionGeneration: return
         if records is None:
+            if self.checkConnection():
+                # the sessions read before stay drawn (reloadSessions keeps them until new ones arrive), and are read again when the connection is back
+                if experiment in self.sessionCache: self.staleExperiments.add(experiment)
+                elif experiment == self.experimentSelector.currentText():
+                    self.sessionGraph.showMessage(f"The sessions were not read: the connection to {self.lostConnection[0] or 'the database'} was lost. They are read when it is back (or click Retry).")
+                return
             if experiment == self.experimentSelector.currentText(): self.sessionGraph.showMessage(error)
             return
+        reread = experiment in self.sessionCache
         self.sessionRecords[experiment] = records
         self.sessionCache[experiment] = [record for record in records if not record.get("deleted") and not record.get("onlyWithDeleted")]
-        if experiment == self.experimentSelector.currentText(): self.drawSessions()
+        if experiment != self.experimentSelector.currentText(): return
+        if reread and self.runSession is None:
+            # read again (reloadSessions) while drawn: redrawn in place, the session shown in the right pane staying selected and shown
+            self.sessionGraph.setSessions(self.subjectSessions())
+            shown = self.shownRun[0] if self.shownRun is not None and self.shownRun[1] is None else None
+            box = self.sessionGraph.boxes.get(shown)
+            if box is not None: box.setSelected(True)
+            elif shown is not None:
+                # no longer drawn (e.g. a pipeline run's earlier checkpoint, removed when it saved the next)
+                self.shownRun = None
+                self.showPaneMessage("")
+        else: self.drawSessions()
 
     # =====================================================================
     def subjectSessions(self, *, includeDeleted=None):
@@ -3867,6 +4048,8 @@ class pglDatabaseViewer(QDialog):
         """A session's scans are read: keep them and redraw its runs if shown."""
         if generation != self.sessionGeneration: return
         self.loadingScans.discard(sessionID)
+        # not read because the connection is lost: not kept, so they are read again next time
+        if state.get("note") and not state.get("scans") and self.checkConnection(): return
         self.scanCache[sessionID] = state
         if state.get("resolved") and state["scans"]: self.receiveScanMatchState(generation, sessionID, bool(state["matches"]))
         if self.runSession == sessionID and sessionID in self.runCache: self.sessionGraph.setRuns(self.runCache[sessionID], state)
@@ -3879,6 +4062,12 @@ class pglDatabaseViewer(QDialog):
         self.loadingSessions.discard(sessionID)
         current = self.runSession == sessionID
         if records is None:
+            if self.checkConnection():
+                # the run boxes drawn so far stay; their details are read again when the connection is back (showConnectionBack)
+                shown = self.runCache.pop(sessionID, None)
+                if current and not shown:
+                    self.sessionGraph.showMessage(f"The session was not read: the connection to {self.lostConnection[0] or 'the database'} was lost. It is read when it is back (or click Retry).")
+                return
             if current: self.sessionGraph.showMessage(error)
             return
         # runs of a session left meanwhile are not read further, so do not keep them as if they were
@@ -4225,6 +4414,7 @@ class pglDatabaseViewer(QDialog):
         entries = self.historyData.get(sessionID)
         if entries is not None:
             self.historyGraph.setHistory(entries)
+            self.displayedKey = (sessionID, None, "historyGraph")
             return
         self.historyGraph.showMessage("Loading the history…")
         settingsName = self.databaseSelector.currentText() or None
@@ -4330,10 +4520,14 @@ class pglDatabaseViewer(QDialog):
         """A session's history is read: draw it if the History view still shows that session."""
         if generation != self.sessionGeneration: return
         entries, problem = result
+        key = (sessionID, None, "historyGraph")
+        if entries is None and self.keepShownView(key, problem): return
         if entries is not None: self.historyData[sessionID] = entries
-        if self.shownRun != (sessionID, None, "historyGraph"): return
+        if self.shownRun != key: return
         if entries is None: self.historyGraph.showMessage(problem)
-        else: self.historyGraph.setHistory(entries)
+        else:
+            self.historyGraph.setHistory(entries)
+            self.displayedKey = key
 
     # =====================================================================
     def showHistoryDetails(self, key):
@@ -4524,6 +4718,7 @@ class pglDatabaseViewer(QDialog):
         if summary is None:
             self.cacheText.setText(self.ansiToHtml(problem))
             return
+        self.displayedKey = self.shownRun
         limits = summary["limits"]
         def limitText(value): return "no limit" if value is None else _pglCache.formatBytes(value)
         self.wholeCacheNote.setText(f"Whole cache, all databases: {_pglCache.formatBytes(summary['diskBytes'])}")
@@ -4641,8 +4836,9 @@ class pglDatabaseViewer(QDialog):
         if generation != self.sessionGeneration or self.shownRun is None or self.shownRun[2] != "storage" or self.storageShown != sessionID: return
         page = self.storagePage
         if result is None:
-            page.text.setText(self.ansiToHtml(problem))
+            if not self.keepShownView(self.shownRun, problem): page.text.setText(self.ansiToHtml(problem))
             return
+        self.displayedKey = self.shownRun
         formatBytes = _pglCache.formatBytes
         files, newFiles, sizes, users = result["files"], result["newFiles"], result["sizes"], result["users"]
         raw, isRaw, downstream, lineage = self.sessionLineage(sessionID)
@@ -5393,6 +5589,8 @@ class pglDatabaseViewer(QDialog):
     def receiveView(self, generation, key, view):
         """A session's or run's view (key: sessionID, runIndex or None, mode) is ready: keep it and show it if it is still wanted."""
         if generation != self.sessionGeneration: return
+        # not read because the connection is lost: not kept (it is read again when asked for), and the pane keeps what it showed
+        if view.get("problem") and self.keepShownView(key, view["problem"]): return
         self.runViews[key] = view
         if self.shownRun == key: self.displayView(key, view)
 
@@ -5400,6 +5598,7 @@ class pglDatabaseViewer(QDialog):
     def displayView(self, key, view):
         """Put a session's or run's view (its plots, then what it printed) in the right pane."""
         sessionID, runIndex, _ = key
+        self.displayedKey = key
         page = self.viewPage(view)
         # settings dialogs need their width: the pane widens to fit them (if there is room), else they scroll sideways
         dialogs = bool(view.get("settings") or view.get("stimuli"))
@@ -5623,7 +5822,10 @@ class pglDatabaseViewer(QDialog):
             _, view, number, records, problem = result
             if number != self.catalogReads or view != self.catalogView: return
             if records is None:
-                self.catalogGraph.showMessage(f"Could not read the {'plans' if view == 'plans' else 'pipelines'}: {problem}")
+                # while the connection is lost, plans or pipelines already drawn stay
+                lost = self.checkConnection()
+                if not lost or (self.planRecords if view == "plans" else self.pipelineRecords) is None:
+                    self.catalogGraph.showMessage(f"Could not read the {'plans' if view == 'plans' else 'pipelines'}: " + (f"the connection to {self.lostConnection[0] or 'the database'} was lost. They are read when it is back (or click Retry)." if lost else problem))
                 return
             selected = self.catalogSelection
             if view == "plans":
@@ -5639,6 +5841,8 @@ class pglDatabaseViewer(QDialog):
         _, epoch, key, item, problem = result
         if epoch != self.catalogEpoch: return
         self.catalogLoading.discard(key)
+        # not loaded because the connection is lost: not kept, so it is loaded again when next shown
+        if item is None and self.checkConnection(): return
         self.catalogItems[key] = (item, problem)
         if key[0] == "pipeline" and key[1] == self.pipelineOpen and self.catalogView == "pipelines": self.drawCatalog(self.catalogShown)
         shown = self.catalogShown
@@ -6875,9 +7079,7 @@ class pglDatabaseViewer(QDialog):
         """Read the selected experiment's sessions again, and draw them."""
         experiment = self.experimentSelector.currentText()
         self.staleExperiments.discard(experiment)
-        self.sessionCache.pop(experiment, None)
-        self.sessionRecords.pop(experiment, None)
-        self.loadSessions()
+        self.loadSessions(reload=True)
 
     # =====================================================================
     @Slot(int, str, str)

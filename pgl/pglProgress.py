@@ -349,12 +349,17 @@ class _pglNetworkActivity:
     Speeds and round trips are kept per server (host name). A finished
     transfer updates its server's download or upload speed only when it was
     large enough to measure bandwidth rather than latency.
+
+    Connections that fail (a server that cannot be reached, or a link that
+    drops while in use) are kept per server too, until a later connection to
+    that server succeeds, so a display can say the connection was lost.
     """
     _lock = threading.Lock()
     _transfers = {}
     _nextToken = 0
     roundTrips = {}         # host: seconds
     speeds = {}             # (host, "download" or "upload"): bytes per second
+    failures = {}           # host: {"error": why, "time": when (time.time())}, until a connection to it succeeds
     # transfers smaller than this mostly measure latency, so they do not set the speed
     MEASURE_MIN_BYTES = 256 * 1024
     # the live speed is measured between pieces of data arriving over about this many recent seconds,
@@ -444,8 +449,23 @@ class _pglNetworkActivity:
 
     # =====================================================================
     @classmethod
+    def recordFailure(cls, host, error):
+        """A connection to a server that failed or dropped (error: the exception, or why), kept until recordConnected(host)."""
+        text = error if isinstance(error, str) else (str(error).strip().splitlines() or [type(error).__name__])[0]
+        with cls._lock:
+            cls.failures[host or ""] = {"error": text, "time": time.time()}
+
+    # =====================================================================
+    @classmethod
+    def recordConnected(cls, host):
+        """A connection to a server that succeeded, so an earlier failure no longer stands."""
+        with cls._lock:
+            cls.failures.pop(host or "", None)
+
+    # =====================================================================
+    @classmethod
     def snapshot(cls):
-        """Transfers in progress (oldest first, each with its live speed) and the recorded round trips and speeds."""
+        """Transfers in progress (oldest first, each with its live speed), the recorded round trips and speeds, and the servers whose last connection failed."""
         now = time.monotonic()
         with cls._lock:
             transfers = []
@@ -458,7 +478,8 @@ class _pglNetworkActivity:
                     if now - t1 > cls.STALL_SECONDS: rate = (d1 - d0) / (now - t0)
                     elif t1 - t0 >= cls.RATE_MIN_SECONDS: rate = (d1 - d0) / (t1 - t0)
                 transfers.append({key: transfer[key] for key in ("description", "host", "direction", "done", "total", "started")} | {"rate": rate})
-            return {"transfers": transfers, "roundTrips": dict(cls.roundTrips), "speeds": dict(cls.speeds)}
+            return {"transfers": transfers, "roundTrips": dict(cls.roundTrips), "speeds": dict(cls.speeds),
+                    "failures": {host: dict(failure) for host, failure in cls.failures.items()}}
 
     # =====================================================================
     @staticmethod

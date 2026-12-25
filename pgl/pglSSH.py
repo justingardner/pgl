@@ -705,9 +705,15 @@ class pglSSHFilesystem(SFTPFileSystem):
 
     # +++++++++++++++++++++++++++++ _connect ++++++++++++++++++++++++++++++++
     def _connect(self):
-        """Connect (see _connectNow), reported as network activity while it waits."""
-        with _pglNetworkActivity.waiting(f"Connecting to storage on {self._accessConfiguration['host']}", self._accessConfiguration["host"], self._accessConfiguration.get("connectTimeoutSeconds")):
-            self._connectNow()
+        """Connect (see _connectNow), reported as network activity while it waits, and as a failed connection if it cannot (for status displays)."""
+        host = self._accessConfiguration["host"]
+        with _pglNetworkActivity.waiting(f"Connecting to storage on {host}", host, self._accessConfiguration.get("connectTimeoutSeconds")):
+            try:
+                self._connectNow()
+            except (OSError, EOFError, paramiko.SSHException) as error:
+                _pglNetworkActivity.recordFailure(host, error)
+                raise
+        _pglNetworkActivity.recordConnected(host)
 
     # ++++++++++++++++++++++++++++ _connectNow ++++++++++++++++++++++++++++++
     def _connectNow(self):

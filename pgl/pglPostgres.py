@@ -63,6 +63,9 @@ class _pglReportingCursor(psycopg.Cursor):
             result = super().execute(query, params, **kwargs)
             _pglNetworkActivity.advance(token, self._resultBytes())
             return result
+        except (psycopg.OperationalError, psycopg.InterfaceError) as error:
+            self._noteDropped(error)
+            raise
         finally:
             _pglNetworkActivity.finish(token)
 
@@ -72,8 +75,17 @@ class _pglReportingCursor(psycopg.Cursor):
         token = _pglNetworkActivity.start(self._describe(query), getattr(self.connection, "_pglNetworkHost", ""))
         try:
             return super().executemany(query, paramsSeq, **kwargs)
+        except (psycopg.OperationalError, psycopg.InterfaceError) as error:
+            self._noteDropped(error)
+            raise
         finally:
             _pglNetworkActivity.finish(token)
+
+    # =====================================================================
+    def _noteDropped(self, error):
+        """A query that failed because the connection dropped: report the server's connection as failed (see _pglNetworkActivity.recordFailure)."""
+        if getattr(self.connection, "broken", False) or self.connection.closed:
+            _pglNetworkActivity.recordFailure(getattr(self.connection, "_pglNetworkHost", ""), error)
 
     # =====================================================================
     def _describe(self, query):
@@ -1976,12 +1988,16 @@ class pglPostgres(pglTraitSettings):
                             )
                         )
                     except psycopg.OperationalError as error:
+                        passwordRejected = error.sqlstate == "28P01" or "password authentication failed" in str(error).lower()
+
+                        # the server could not be reached (not a rejected password): report it for status displays
+                        if not passwordRejected:
+                            _pglNetworkActivity.recordFailure(self._networkHost, error)
+
                         # Explicit credentials get exactly one attempt.
                         # Do not delete an existing credential or prompt.
                         if explicitPassword:
                             raise
-
-                        passwordRejected = error.sqlstate == "28P01" or "password authentication failed" in str(error).lower()
 
                         if not passwordRejected:
                             raise
@@ -1999,6 +2015,10 @@ class pglPostgres(pglTraitSettings):
                         password = None
                         fromSavedPassword = False
                         continue
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                        # e.g. an SSH tunnel that could not be opened, or timed out
+                        _pglNetworkActivity.recordFailure(self._networkHost, error)
+                        raise
 
                     break
 
@@ -2006,13 +2026,18 @@ class pglPostgres(pglTraitSettings):
                 # one round trip (on a distant server each round trip is a noticeable wait).
                 # Timing it gives the link's round-trip time for status displays, at no extra cost
                 roundTripStart = time.monotonic()
-                cursor = connection.execute(sql.SQL(
-                    "SET search_path TO {schema}, pg_catalog; "
-                    "SELECT current_database(), current_user, EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = {name}), current_schema()"
-                ).format(schema=sql.Identifier(self.databaseSchema), name=sql.Literal(self.databaseSchema)))
-                cursor.nextset()
-                database, connectedUser, schemaExists, currentSchema = cursor.fetchone()
+                try:
+                    cursor = connection.execute(sql.SQL(
+                        "SET search_path TO {schema}, pg_catalog; "
+                        "SELECT current_database(), current_user, EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = {name}), current_schema()"
+                    ).format(schema=sql.Identifier(self.databaseSchema), name=sql.Literal(self.databaseSchema)))
+                    cursor.nextset()
+                    database, connectedUser, schemaExists, currentSchema = cursor.fetchone()
+                except (psycopg.OperationalError, psycopg.InterfaceError) as error:
+                    _pglNetworkActivity.recordFailure(self._networkHost, error)
+                    raise
                 _pglNetworkActivity.recordRoundTrip(self._networkHost, time.monotonic() - roundTripStart)
+                _pglNetworkActivity.recordConnected(self._networkHost)
                 # from here on, report this connection's queries as network activity
                 connection._pglNetworkHost = self._networkHost
                 connection.cursor_factory = _pglReportingCursor
