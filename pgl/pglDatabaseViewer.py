@@ -487,6 +487,8 @@ class _pglSessionGraph(QGraphicsView):
     selectionChanged = Signal(list)
     sessionClicked = Signal(object)
     sessionActivated = Signal(object)
+    # a session's box right-clicked (or Control-clicked, or two-finger clicked): its record, and where to put its menu
+    sessionMenuRequested = Signal(object, QPoint)
     backRequested = Signal()
     runClicked = Signal(int)
     scanClicked = Signal(int)
@@ -556,6 +558,16 @@ class _pglSessionGraph(QGraphicsView):
         elif isinstance(box, _pglScanBox): self.scanClicked.emit(box.scanIndex)
         # a plain click selects a session and shows its details; Cmd-click adds to the selection
         elif isinstance(box, _pglCheckpointBox) and event.modifiers() == Qt.NoModifier: self.sessionClicked.emit(box.sessionID)
+
+    # =====================================================================
+    def contextMenuEvent(self, event):
+        """A right-click (Control-click, two-finger click) on a session's box: ask for its menu (sessionMenuRequested)."""
+        box = self.itemAt(event.pos())
+        if isinstance(box, _pglCheckpointBox):
+            self.sessionMenuRequested.emit(box.record, event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     # =====================================================================
     def mouseDoubleClickEvent(self, event):
@@ -1280,6 +1292,9 @@ class _pglCatalogGraph(_pglHistoryGraph):
     below), to put it between them; a step dropped off the steps sends
     slotCleared(its index), to take it out. Save and Revert are as for a
     session plan.
+
+    A right-click (Control-click, two-finger click) on a saved pipeline's box
+    sends boxMenuRequested(its key, where), for its context menu.
     """
     boxClicked = Signal(object)
     boxActivated = Signal(object)
@@ -1290,6 +1305,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
     gapDropped = Signal(object, int)
     buttonPressed = Signal(str)
     menuChosen = Signal(object)
+    boxMenuRequested = Signal(object, QPoint)
     # a session plan's two columns (its run plans, and its run order): the width of their boxes, and the gap between them
     SESSIONWIDTH, COLUMNGAP = 240, 40
 
@@ -1301,6 +1317,16 @@ class _pglCatalogGraph(_pglHistoryGraph):
         self.dragSource, self.dragItem, self.dragStart, self.dragGhost, self.dragOffset, self.dropSlot = None, None, None, None, None, None
         # the kinds of box a drag can drop on (a session plan's runs; a pipeline's steps and the box after them)
         self.dropTypes = ()
+
+    # =====================================================================
+    def contextMenuEvent(self, event):
+        """A right-click on a saved pipeline's box (not during a drag): ask for its menu (boxMenuRequested)."""
+        box = self.itemAt(event.pos())
+        if isinstance(box, _pglPipelineBox) and self.dragSource is None:
+            self.boxMenuRequested.emit(box.key, event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     # =====================================================================
     def showMessage(self, text):
@@ -1867,15 +1893,17 @@ class _pglCacheLimitsDialog(QDialog):
 
 ###########################################################################
 class _pglNewPipelineDialog(QDialog):
-    """A new pipeline's name and description (OK once it has a name)."""
+    """A new pipeline's name and description (OK once it has a name), under a note saying what it is for."""
+    NOTE = "A pipeline is a recipe of configured actions, run on a session in order. Name it here, then drag actions into its steps."
+
     # =====================================================================
-    def __init__(self, parent=None, *, name="", description=""):
+    def __init__(self, parent=None, *, name="", description="", title="New pipeline", note=None):
         from PySide6.QtWidgets import QDialogButtonBox, QFormLayout, QPlainTextEdit
         super().__init__(parent)
-        self.setWindowTitle("New pipeline")
+        self.setWindowTitle(title)
         self.setMinimumWidth(440)
         layout = QVBoxLayout(self)
-        note = QLabel("A pipeline is a recipe of configured actions, run on a session in order. Name it here, then drag actions into its steps.")
+        note = QLabel(note or self.NOTE)
         note.setWordWrap(True)
         layout.addWidget(note)
         form = QFormLayout()
@@ -2105,6 +2133,8 @@ class pglDatabaseViewer(QDialog):
     storageDeleted = Signal(int, object, object)
     # plans or pipelines read for the catalog views: (generation, ("list", view, read number, records, problem) or ("item", key, plan or pipeline, problem))
     catalogRead = Signal(int, object)
+    # a session's recorded pipeline, extracted on its worker to save (Save pipeline… in its menu): generation, the request, the pipeline (None if not), why not
+    pipelineExtracted = Signal(int, object, object, str)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default.
     # Cache shows what the local cache keeps for the session and its lineage, with buttons to clear it;
     # Storage what the database stores for them, with buttons to delete those sessions
@@ -2385,6 +2415,8 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph.selectionChanged.connect(self.selectSessions)
         self.sessionGraph.sessionActivated.connect(self.openSession)
         self.sessionGraph.sessionClicked.connect(self.showSession)
+        self.sessionGraph.sessionMenuRequested.connect(self.sessionMenu)
+        self.pipelineExtracted.connect(self.receiveSessionPipeline)
         self.sessionGraph.backRequested.connect(lambda: self.showCheckpoint(None))
         self.sessionGraph.runClicked.connect(self.showRun)
         self.sessionGraph.scanClicked.connect(self.showScan)
@@ -2401,6 +2433,7 @@ class pglDatabaseViewer(QDialog):
         self.catalogGraph.buttonPressed.connect(self.orderButton)
         self.catalogGraph.menuChosen.connect(self.chooseCollection)
         self.catalogGraph.gapDropped.connect(self.pipelineInserted)
+        self.catalogGraph.boxMenuRequested.connect(self.catalogMenu)
         self.workspaceStack = QStackedWidget()
         self.workspaceStack.addWidget(self.sessionGraph)
         self.workspaceStack.addWidget(self.catalogGraph)
@@ -3526,14 +3559,10 @@ class pglDatabaseViewer(QDialog):
         names = [f"Scan {scanIndex}: {records[scanIndex]['name']}" for scanIndex in scanIndices]
         number = next(self.volumeRequestNumbers)
         what = f"MRI scan {scanIndices[0]}" if len(scanIndices) == 1 else f"{len(scanIndices)} MRI scans"
-        progress = QProgressDialog(f"Opening {what} of session {sessionID} in the volume viewer…\nRetrieving and unpacking the images", "Cancel", 0, 0, self)
+        progress = self.progressWindow(f"Opening {what} of session {sessionID} in the volume viewer…\nRetrieving and unpacking the images", "Volume viewer")
         progress.setProperty("baseText", progress.labelText())  # updateNetwork adds the download in progress below it
         progress.setProperty("openingText", f"Opening {what} of session {sessionID} in the volume viewer…")  # showVolumeScan adds the scan being retrieved
         progress.setProperty("scanCount", len(scanIndices))
-        progress.setWindowTitle("Volume viewer")
-        progress.setWindowModality(Qt.NonModal)
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False); progress.setAutoReset(False)
         progress.canceled.connect(lambda: self.volumeRequests.pop(number, None))
         self.volumeRequests[number] = (progress, sessionID)
         progress.show()
@@ -3732,7 +3761,8 @@ class pglDatabaseViewer(QDialog):
             try: runAt = datetime.fromisoformat(entry.runDateTime) if entry.runDateTime else None
             except ValueError: runAt = None
             status = getattr(entry.actionStatus, "name", str(entry.actionStatus))
-            logs = sum(1 for streams in (entry.actionLogs or {}).values() if isinstance(streams, dict) for stream in ("stdout", "stderr") if isinstance(streams.get(stream), dict))
+            # counted from history, without reading the file the external commands' log records may be in
+            logs = sum(counts["count"] for counts in entry._logTally().values()) if hasattr(entry, "_logTally") else 0
             products = []
             for record in entry.actionProducts:
                 committed = record.get("recordStatus") == "committed"
@@ -5785,6 +5815,19 @@ class pglDatabaseViewer(QDialog):
         return "discard" if clicked is box.button(QMessageBox.Discard) else None
 
     # =====================================================================
+    def progressWindow(self, text, title):
+        """A busy window for slow work the viewer goes on with meanwhile: Cancel, kept open until the caller closes it. It is a
+        tool window of the viewer, so it stays above the viewer when you click there (on macOS a floating panel, hidden while
+        another app is in front) rather than going behind it as a plain non-modal window does."""
+        progress = QProgressDialog(text, "Cancel", 0, 0, self)
+        progress.setWindowTitle(title)
+        progress.setWindowFlags((progress.windowFlags() & ~Qt.WindowType_Mask) | Qt.Tool)
+        progress.setWindowModality(Qt.NonModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False); progress.setAutoReset(False)
+        return progress
+
+    # =====================================================================
     def confirmLeaveSession(self):
         """Before leaving the session plan or pipeline open (back, another view or database, closing): if its run order (or steps) was changed here, ask to save it. Returns whether to go on."""
         if self.catalogView == "pipelines" and self.pipelineOpen in self.pipelineEdits:
@@ -6033,7 +6076,8 @@ class pglDatabaseViewer(QDialog):
         item = self.catalogItems.get(key)
         if item is None: self.loadCatalogItem(key)
         opened = self.pipelineOpen == key[1]
-        page, layout = self.catalogPage([] if opened else [("Edit steps", "Open it to edit its steps (or double-click it)", partial(self.catalogBoxActivated, key), True)])
+        remove = ("Remove pipeline…", "Delete the pipeline from the database (also in its right-click menu)", partial(self.removePipeline, key[1]), True)
+        page, layout = self.catalogPage([remove] if opened else [("Edit steps", "Open it to edit its steps (or double-click it)", partial(self.catalogBoxActivated, key), True), remove])
         if record["description"]: self.addPaneText(layout, record["description"], heading="Description")
         pipeline = self.workingPipeline() if opened else (item[0] if item is not None else None)
         if item is None and pipeline is None: self.addPaneText(layout, "Loading the pipeline…", heading="Steps")
@@ -6045,6 +6089,41 @@ class pglDatabaseViewer(QDialog):
             self.addPaneText(layout, text, heading="Steps")
         self.addPaneText(layout, self.catalogDates(record), heading="Saved")
         self.showCatalogPage(f"Pipeline: {record['name']}", page)
+
+    # =====================================================================
+    def catalogMenu(self, key, position):
+        """The right-click menu of a saved pipeline's box (key ("pipeline", pipelineID)), at position (global)."""
+        if key[0] != "pipeline" or self.pipelineRecord(key[1]) is None: return
+        menu = QMenu(self)
+        menu.addAction("Edit steps", partial(self.catalogBoxActivated, key)).setToolTip("Open it to edit its steps (or double-click it)")
+        menu.addSeparator()
+        menu.addAction("Remove pipeline…", partial(self.removePipeline, key[1])).setToolTip("Delete the pipeline from the database")
+        menu.setToolTipsVisible(True)
+        menu.exec(position)
+
+    # =====================================================================
+    def removePipeline(self, pipelineID):
+        """Delete a saved pipeline from the database, after asking. If it is open, it is closed (with any changes made here)."""
+        record = self.pipelineRecord(pipelineID)
+        if record is None: return
+        box = QMessageBox(QMessageBox.Warning, "Remove pipeline", f"Remove pipeline {record['name']!r} from the database?", QMessageBox.Yes | QMessageBox.Cancel, self)
+        unsaved = " The changes made to it here, not saved yet, are dropped too." if pipelineID in self.pipelineEdits else ""
+        box.setInformativeText("It is deleted for everyone using this database. Sessions run with it keep their own copy of its steps in their history." + unsaved)
+        box.button(QMessageBox.Yes).setText("Remove")
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() != QMessageBox.Yes: return
+        with self.busy(), pglMessages.collectWarnings() as warnings:
+            deleted = pglDatabase.deletePipeline(pipelineID, postgres=self.connectedPostgres)
+        if not deleted:
+            QMessageBox.warning(self, "Remove pipeline", "The pipeline was not removed.\n\n" + "\n\n".join(warnings))
+            return
+        self.pipelineEdits.pop(pipelineID, None)
+        if self.pipelineOpen == pipelineID: self.pipelineOpen = None
+        self.pipelineRecords = None
+        self.catalogShown = None
+        self.showPaneMessage("")
+        self.forgetCatalogItems()
+        self.loadCatalog()
 
     # =====================================================================
     @staticmethod
@@ -6148,6 +6227,94 @@ class pglDatabaseViewer(QDialog):
         except Exception as error:
             self.addPaneText(layout, f"Could not show its settings: {pglMessages.formatError(error)}", problem=True)
         self.showCatalogPage(f"Action: {collection}.{name}", page, dialogs=settings)
+
+    # =====================================================================
+    def sessionMenu(self, record, position):
+        """A session's menu (right-click on its box): what can be done with it."""
+        deleted = bool(record.get("deleted"))
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        savePipeline = menu.addAction("Save pipeline…")
+        savePipeline.setToolTip("Save the actions in the session's history as a pipeline, to run on other sessions" if not deleted else "Undelete the session first")
+        savePipeline.setEnabled(not deleted)
+        chosen = menu.exec(position)
+        if chosen is savePipeline: self.saveSessionPipeline(record)
+
+    # =====================================================================
+    def saveSessionPipeline(self, record):
+        """Save pipeline… (a session's menu): its name and description in a dialog, then the session's recorded pipeline (session.getPipeline), extracted on its worker, saved (receiveSessionPipeline)."""
+        sessionID = record["sessionID"]
+        dialog = _pglNewPipelineDialog(self, title="Save pipeline", note=f"Save the actions in the history of session {sessionID} as a pipeline: a recipe of the same actions, "
+                                       "with the same settings, to run on other sessions. It is saved in the database's Pipelines.")
+        if dialog.exec() != QDialog.Accepted: return
+        name, description = dialog.values()
+        generation, settingsName = self.sessionGeneration, self.databaseName()
+        request = dict(sessionID=sessionID, name=name, description=description, database=settingsName, notes=[])
+        # a window saying it is under way until it is done (loading the session and reading its history can take a minute
+        # from a distant database); Cancel drops the result. The viewer can be used meanwhile
+        progress = self.progressWindow(f"Saving pipeline {name!r} from session {sessionID}…\n\nLoading the session and reading its history. "
+                                       "From a distant database this can take a minute.", "Save pipeline")
+        progress.show()
+        request["progress"] = progress
+
+        def extract():
+            # the session as recorded (loaded once, as for its runs), then its history as a recipe
+            with pglMessages.collectWarnings() as warnings:
+                try:
+                    session = self.workerSession(generation, sessionID, settingsName)
+                    pipeline = session.getPipeline(name=name, settingsName=settingsName)
+                    problem = "" if pipeline is not None else "\n\n".join(warnings) or "Its history could not be read as a pipeline."
+                except _pglSessionLoadFailed as failure:
+                    pipeline, problem = None, str(failure)
+                except Exception as error:
+                    pipeline, problem = None, pglMessages.formatError(error)
+            # what was said meanwhile (e.g. that an action's code changed since it ran), to pass on
+            request["notes"] = list(warnings) if pipeline is not None else []
+            try:
+                self.pipelineExtracted.emit(generation, request, pipeline, problem)
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.LOAD, extract)
+
+    # =====================================================================
+    @Slot(int, object, object, str)
+    def receiveSessionPipeline(self, generation, request, pipeline, problem):
+        """A session's pipeline extracted (saveSessionPipeline): save it (a name already taken asks for another); say how it went."""
+        progress = request.pop("progress", None)
+        cancelled = progress is not None and progress.wasCanceled()
+        if progress is not None: progress.close()
+        if cancelled: return
+        sessionID = request["sessionID"]
+        if generation != self.sessionGeneration or self.databaseName() != request["database"]:
+            QMessageBox.warning(self, "Save pipeline", f"Pipeline {request['name']!r} from session {sessionID} was not saved: the database was changed or "
+                                "reconnected while its history was read. Save it again from the session's menu.")
+            return
+        if pipeline is None:
+            QMessageBox.warning(self, "Save pipeline", f"Session {sessionID}'s pipeline was not saved: its history could not be read as one.\n\n{problem}")
+            return
+        if not pipeline.actions:
+            QMessageBox.information(self, "Save pipeline", f"Session {sessionID} has no actions in its history, so there is no pipeline to save.")
+            return
+        pipeline.description = request["description"]
+        while True:
+            with self.busy(), pglMessages.collectWarnings() as warnings:
+                pipelineID = pipeline.savePipeline(settingsName=self.databaseName())
+            if pipelineID is not None: break
+            answer = QMessageBox.warning(self, "Save pipeline", "The pipeline was not saved.\n\n" + "\n\n".join(warnings) + "\n\nChange it?", QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
+            if answer != QMessageBox.Yes: return
+            dialog = _pglNewPipelineDialog(self, name=pipeline.name, description=pipeline.description or "", title="Save pipeline",
+                                           note=f"Save the actions in the history of session {sessionID} as a pipeline, under another name.")
+            if dialog.exec() != QDialog.Accepted: return
+            try:
+                pipeline.name, pipeline.description = dialog.values()
+            except Exception as error:
+                QMessageBox.warning(self, "Save pipeline", f"That name can't be used: {pglMessages.formatError(error)}")
+        # the pipelines are read again (now, if they are shown)
+        self.pipelineRecords = None
+        if self.catalogView == "pipelines" and self.pipelineOpen is None: self.loadCatalog(("pipeline", pipelineID))
+        nSteps = len(pipeline.actions)
+        notes = "\n\nNotes from reading its history:\n" + "\n".join(f"• {note}" for note in request["notes"]) if request["notes"] else ""
+        QMessageBox.information(self, "Save pipeline", f"Saved pipeline {pipeline.name!r} ({nSteps} step{'s' if nSteps != 1 else ''}) from session {sessionID}.\n\nIt is in the Pipelines view.{notes}")
 
     # =====================================================================
     def selectSessions(self, keys):

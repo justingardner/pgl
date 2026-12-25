@@ -5744,7 +5744,7 @@ class pglDatabase:
 
         dims = [int(size) for size in (summary.get("scanDims") or [])]
         fileName = " ".join((scan.name or "").split())
-        name = acquisition.get("label") or header.get("SeriesDescription") or re.sub(r"\.nii(\.gz)?$", "", fileName)
+        name = acquisition.get("label") or header.get("SeriesDescription") or sidecar.get("SeriesDescription") or re.sub(r"\.nii(\.gz)?$", "", fileName)
         acquiredAt = None
         if acquisition.get("timestamp"):
             try:
@@ -5752,7 +5752,7 @@ class pglDatabase:
                 if acquiredAt.utcoffset() is None: acquiredAt = None
             except ValueError:
                 acquiredAt = None
-        series = header.get("SeriesNumber")
+        series = header.get("SeriesNumber") if "SeriesNumber" in header else sidecar.get("SeriesNumber")
         trSeconds = summary.get("trSeconds")
         return {
             "name": " ".join(str(name).split()) or fileName or "Scan",
@@ -7695,7 +7695,13 @@ class pglDatabase:
     # ==============================================================
     @classmethod
     def savePipeline(cls, pipeline, name=None, *, settings=None, settingsName=None, sslRootCert=None):
-        """Create a named recipe, update the loaded entry, or save under a new name."""
+        """Create a named recipe, update the loaded entry, or save under a new name.
+
+        Only the recipe is saved (its steps and their settings). The provenance
+        of a pipeline extracted from a session's history (the original
+        executions, their source code, the checkpoint it came from) stays in
+        that session's history; the pipeline passed in keeps it.
+        """
         from .pglPipeline import pglPipeline
         from .pglPostgres import pglPostgres
 
@@ -7703,12 +7709,10 @@ class pglDatabase:
             if type(pipeline) is not pglPipeline: raise TypeError("Supply a pglPipeline.")
             name = pipeline.name if name is None else name
             pipeline._validatePipelineName(name)
-            recipe = pipeline.toJSON(strict=True)
-            if pipeline.name != name:
-                # Use the recipe serializer for save-as without changing the caller before commit.
-                renamed = pglPipeline.fromJSON(recipe)
-                renamed.name = name
-                recipe = renamed.toJSON(strict=True)
+            # a copy (so the caller is unchanged before commit) with the recipe only, under the name it is saved as
+            saved = pipeline._recipeOnly()
+            saved.name = name
+            recipe = saved.toJSON(strict=True)
             digest = hashlib.sha256(recipe.encode("utf-8")).hexdigest()
             reference = getattr(pipeline, "_catalogReference", None)
             profile = cls.getSettings(settings=settings, settingsName=settingsName)
@@ -7827,6 +7831,40 @@ class pglDatabase:
         except Exception as error:
             pglMessages.warning(f"Could not load the pipeline. {error}")
             return None
+
+    # ==============================================================
+    @classmethod
+    def deletePipeline(cls, selector, *, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Delete a saved pipeline, by name or ID. Sessions run with it keep
+        their own copy of its recipe in their history, so they are unchanged.
+
+        Returns:
+            bool: True if it was deleted
+
+        Example:
+            pglDatabase.deletePipeline("preprocessing")
+        """
+        try:
+            if type(selector) is int and selector > 0: column = "pipeline_id"
+            elif isinstance(selector, str) and selector.strip(): column = "name"
+            else: raise ValueError("Choose a pipeline by name or positive numeric ID.")
+            postgres = cls._printPostgres(postgres=postgres, settings=settings, settingsName=settingsName)
+            if postgres is None: return False
+            table = sql.Identifier(postgres.databaseSchema, "pipelines")
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return False
+                with connection.transaction():
+                    cls._requireStableDatabaseIdentity(connection, postgres)
+                    row = connection.execute(sql.SQL("DELETE FROM {} WHERE {}=%s RETURNING pipeline_id").format(table, sql.Identifier(column)), (selector,)).fetchone()
+            if row is None: raise ValueError(f"No saved pipeline matches {selector!r}.")
+            return True
+        except psycopg.errors.InsufficientPrivilege:
+            pglMessages.warning("Could not delete the pipeline: this database does not allow deleting pipelines yet. Apply its pending migrations (Update schema in the database viewer, or pglDatabase.applyMigrations()) and try again.")
+            return False
+        except Exception as error:
+            pglMessages.warning(f"Could not delete the pipeline. {error}")
+            return False
 
     # ==============================================================
     # Plans: run, session and experiment plans (pglPlan), named and
@@ -8423,6 +8461,9 @@ class pglDatabase:
 
         if postgres is None:
             return None
+        # the session cache (settings.cacheDir) holds verified copies of checkpoints' manifests and histories once a
+        # session is loaded; reading those instead of storage saves downloading megabytes of history per ancestor
+        resolvedSettings = cls.getSettings(settings=settings, settingsName=settingsName)
 
         if cls._checkpointDatabaseIdentity(postgres) != baseline["databaseIdentity"]:
             raise ValueError("Current PGL settings point to a different database than the session baseline.")
@@ -8464,7 +8505,8 @@ class pglDatabase:
                 checkpoints.reverse()
 
                 for checkpoint in checkpoints:
-                    history = cls._readReplayCheckpointHistory(connection, postgres, checkpoint, storageOptionsByBackend=storageOptionsByBackend)
+                    cacheTarget = cls._checkpointFileCache(postgres, checkpoint["sessionID"], settings=resolvedSettings) if resolvedSettings is not None else None
+                    history = cls._readReplayCheckpointHistory(connection, postgres, checkpoint, storageOptionsByBackend=storageOptionsByBackend, cacheTarget=cacheTarget)
                     checkpoint["historyHashes"] = history._checkpointHistoryHashes
 
                 inputRecord = cls._selectAncestralReplayInput(session, checkpoints, postgres, currentCheckpointOnly=currentCheckpointOnly)
@@ -19039,11 +19081,14 @@ class pglDatabase:
     # ++++++++++++++++++++++ _readReplayCheckpointHistory +++++++++++++++++++++
     # Direct callers in this module: getSessionPipeline.
     @classmethod
-    def _readReplayCheckpointHistory(cls, connection, postgres, checkpoint, *, storageOptionsByBackend=None):
+    def _readReplayCheckpointHistory(cls, connection, postgres, checkpoint, *, storageOptionsByBackend=None, cacheTarget=None):
         """Read history metadata without constructing runs or MNE objects.
 
         checkpoint is a validated ancestry record from getSessionPipeline().
         Reject contracts without a recorded session-history boundary.
+        cacheTarget is the checkpoint's session cache ((_pglCache, area), see
+        _checkpointFileCache) or None: verified copies there are read instead
+        of storage, and files read from remote storage are kept there.
 
         Derived v1/v2/v3 share the history-reading contract. Matrix products
         and derived-file payloads are not opened or replayed here.
@@ -19080,7 +19125,7 @@ class pglDatabase:
         manifestBytes, manifestIdentity = cls._readReplayMetadataFile(
             connection, postgres, sessionID, "manifest.json",
             storageOptionsByBackend=storageOptionsByBackend,
-            maxBytes=16 * 1024 * 1024,
+            maxBytes=16 * 1024 * 1024, cacheTarget=cacheTarget,
         )
 
         if manifestIdentity["sha256"] != checkpoint["manifestHash"]:
@@ -19098,7 +19143,7 @@ class pglDatabase:
 
         historyBytes, historyIdentity = cls._readReplayMetadataFile(
             connection, postgres, sessionID, "history.json",
-            storageOptionsByBackend=storageOptionsByBackend,
+            storageOptionsByBackend=storageOptionsByBackend, cacheTarget=cacheTarget,
         )
         expectedHistory = historyRecords[0]
 
@@ -19124,7 +19169,7 @@ class pglDatabase:
 
     # ++++++++++++++++++++++++ _readReplayMetadataFile +++++++++++++++++++++++
     @classmethod
-    def _readReplayMetadataFile(cls, connection, postgres, sessionID, name, *, storageOptionsByBackend=None, maxBytes=None):
+    def _readReplayMetadataFile(cls, connection, postgres, sessionID, name, *, storageOptionsByBackend=None, maxBytes=None, cacheTarget=None):
         """Read a verified checkpoint metadata file for replay inspection.
 
         Called by _readReplayCheckpointHistory().
@@ -19150,6 +19195,12 @@ class pglDatabase:
 
         Read/integrity failures may advance to another registered replica.
         Other connection and security errors propagate.
+
+        cacheTarget ((_pglCache, area) or None) is the checkpoint's session
+        cache, laid out as loadSession keeps it (<area>/manifest.json,
+        <area>/files/history.json): a copy there holding the registered bytes
+        is used without opening storage, and bytes read from remote storage
+        are kept there for next time.
         """
         if name not in ("manifest.json", "history.json"):
             raise ValueError("Replay inspection may read only manifest.json or history.json.")
@@ -19173,6 +19224,19 @@ class pglDatabase:
             raise ValueError(f"Checkpoint {sessionID}: {name} has an invalid registered size.")
         if size > maxBytes:
             raise ValueError(f"Checkpoint {sessionID}: {name} is {size:,} bytes and exceeds the replay metadata limit of {maxBytes:,} bytes.")
+
+        # the session cache's verified copy, if loading the session (or an earlier extraction) kept one
+        cachedName = None
+        if cacheTarget is not None:
+            cache, area = cacheTarget
+            cachedName = f"{area}/manifest.json" if name == "manifest.json" else f"{area}/files/{name}"
+            try:
+                cached = cache.verifiedPath(cachedName, digest, size, area=area)
+                if cached is not None:
+                    content = cached.read_bytes()
+                    if len(content) == size and hashlib.sha256(content).hexdigest() == digest: return content, {"sha256": digest, "size_bytes": size}
+            except OSError:
+                pass
 
         candidates = [
             (location["backend_id"], location["url_prefix"], location["object_key"])
@@ -19200,6 +19264,9 @@ class pglDatabase:
                     failures.append(f"backend {backendID}: {type(error).__name__}")
                     continue
 
+                # kept for remote storage only: storage on this computer is read in place
+                from fsspec.implementations.local import LocalFileSystem
+                if cachedName is not None and type(filesystem) is not LocalFileSystem: cache.publishBytes(content, cachedName, area=area, sha256=digest)
                 return content, {"sha256": digest, "size_bytes": size}
 
         reason = "; ".join(failures) or "no eligible storage locations"
@@ -20133,6 +20200,8 @@ class pglDatabase:
 
         pipelineTable = sql.Identifier(postgres.databaseSchema, "pipelines")
         connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE (description, recipe_json, recipe_hash, updated_by, updated_at) ON TABLE {} TO {}").format(pipelineTable, application))
+        # deletePipeline (migration 0026): runs keep their own copy of the recipe, so nothing refers to a catalog entry
+        connection.execute(sql.SQL("GRANT DELETE ON TABLE {} TO {}").format(pipelineTable, application))
 
         # Plans are mutable records (migration 0023): edited, renamed and deleted; their member lists replaced.
         for name in ("plans", "plan_members", "plan_order"):

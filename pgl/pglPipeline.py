@@ -250,6 +250,7 @@ class pglActionHistory(pglTraitSettings):
     actionEnvironment = Dict(default_value={}, help="Runtime environment captured for this execution; empty when not recorded")
     actionInvocations = List(Dict(), help="External-tool invocation attempts recorded during this execution")
     actionLogs = Dict(default_value={}, help="Archived command logs indexed by invocation ID and stdout/stderr")
+    actionInvocationFile = Dict(default_value={}, help="The attached file holding this execution's external-command records and their log references, with a summary of them; empty when they are inline (actionInvocations, actionLogs)")
     actionApplication = Dict(default_value={}, help="Preparation/application outcome for this execution; empty for ordinary or legacy actions")
     actionProducts = List(Dict(), help="Products recorded by this execution, with committed/uncommitted outcome")
     actionProductInputs = List(Dict(), help="Explicit product selectors and references to the exact committed products resolved during execution")
@@ -361,13 +362,13 @@ class pglActionHistory(pglTraitSettings):
         collectionFields = {
             "actionCode", "actionInput", "actionEnvironment",
             "actionInvocations", "actionApplication", "actionProducts",
-            "actionProductInputs", "actionLogs",
+            "actionProductInputs", "actionLogs", "actionInvocationFile",
         }
 
         for name in (
             "actionID", "parentActionID", "actionCode", "actionInput",
             "actionEnvironment", "actionInvocations", "actionApplication",
-            "actionProducts", "actionProductInputs", "actionLogs",
+            "actionProducts", "actionProductInputs", "actionLogs", "actionInvocationFile",
         ):
             value = data.get(name)
             empty = not value if name in collectionFields else value is None
@@ -655,6 +656,130 @@ class pglActionHistory(pglTraitSettings):
                     level=1,
                 )
 
+
+    ################################################################
+    # External-command records in an attached file, not in history
+    ################################################################
+    # +++++++++++++++++++++++ _archiveExecutionRecords +++++++++++++++++++++++
+    def _archiveExecutionRecords(self, owners, *, cacheDirectory=None):
+        """Move this execution's external-command records out of history, into an attached file.
+
+        Each command an action runs (an AFNI program, a version check, a header
+        lookup) is recorded in full: executable, arguments, input and output
+        identities, logs. Kept in history, they make it megabytes, read and
+        hashed whole whenever the history is. So once they are final (after
+        the console logs are attached), the invocations and command-log
+        references go to action.<actionID>.invocations.json, attached to each
+        owner that takes derived files (as the logs themselves are), and
+        history keeps actionInvocationFile: the file's identity and a summary
+        (programs run, failures, time, versions, log counts) for listings.
+        _executionRecords reads them back.
+
+        Nothing moves if there are no command records, or no owner takes
+        attachments, or attaching fails (with a warning): they stay inline.
+        """
+        import hashlib
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+
+        if self.actionInvocationFile or not self.actionInvocations: return
+        attachable = [owner for owner in owners if callable(getattr(owner, "addDerivedFile", None)) and hasattr(owner, "derivedFiles")]
+        if not attachable: return
+
+        consoleKey = f"action:{self.actionID}:console"
+        commandLogs = {key: value for key, value in self.actionLogs.items() if key != consoleKey}
+        document = {"version": 1, "actionID": self.actionID, "invocations": self.actionInvocations, "commandLogs": commandLogs}
+        content = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        digest = hashlib.sha256(content).hexdigest()
+        attachmentName = f"action.{self.actionID}.invocations.json"
+
+        # kept where the command logs are archived (see _preserveLogs), named by attachment and content
+        root = Path.home() / ".cache" / "pgl" / "actionLogs" if cacheDirectory is None else Path(os.fspath(cacheDirectory)).expanduser().absolute() / "actionLogs"
+        root.mkdir(parents=True, exist_ok=True)
+        destination = root / f"{hashlib.sha256(attachmentName.encode('utf-8')).hexdigest()}-{digest}.json"
+        if not destination.exists():
+            temporaryPath = None
+            try:
+                with tempfile.NamedTemporaryFile(prefix=".pgl-invocations-", dir=root, delete=False) as temporary:
+                    temporaryPath = Path(temporary.name)
+                    temporary.write(content)
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+                os.replace(temporaryPath, destination)
+            finally:
+                if temporaryPath is not None: temporaryPath.unlink(missing_ok=True)
+
+        for owner in attachable:
+            attachment = owner.derivedFiles.get(attachmentName)
+            if attachment is None:
+                owner.addDerivedFile(attachmentName, destination, mediaType="application/json")
+                attachment = owner.derivedFiles[attachmentName]
+            if attachment.get("sha256") != digest or attachment.get("size_bytes") != len(content):
+                raise ValueError(f"The attachment {attachmentName} has a different identity.")
+
+        summary = pglActionable._invocationGroups(self.actionInvocations)
+        self.actionInvocationFile = {
+            "version": 1, "attachmentName": attachmentName, "sha256": digest, "size_bytes": len(content), "localPath": str(destination),
+            "invocations": len(self.actionInvocations), "programs": summary["programs"], "directories": summary["directories"], "versions": summary["versions"],
+            "logs": self._tallyLogs(commandLogs),
+        }
+        self.actionInvocations = []
+        self.actionLogs = {key: value for key, value in self.actionLogs.items() if key == consoleKey}
+
+    # ++++++++++++++++++++++++++ _executionRecords +++++++++++++++++++++++++++
+    def _executionRecords(self, owner=None):
+        """This execution's external-command records in full: (invocations, logs by invocation ID).
+
+        Inline ones as they are; ones moved to an attached file
+        (_archiveExecutionRecords) read from owner's attachment (a session
+        whose history this is), or else from where it was archived on this
+        computer, checked against the identity recorded. If the file can't be
+        read here, invocations is None and logs holds only those in history.
+        """
+        import hashlib
+        import json
+        from pathlib import Path
+
+        record = self.actionInvocationFile
+        if not record: return list(self.actionInvocations), dict(self.actionLogs)
+        content = None
+        getFile = getattr(owner, "getDerivedFile", None)
+        if callable(getFile) and record.get("attachmentName") in getattr(owner, "derivedFiles", {}):
+            try: content = Path(getFile(record["attachmentName"])).read_bytes()
+            except Exception: content = None
+        if content is None and record.get("localPath"):
+            try: content = Path(record["localPath"]).read_bytes()
+            except OSError: content = None
+        if content is None or hashlib.sha256(content).hexdigest() != record.get("sha256"): return None, dict(self.actionLogs)
+        document = json.loads(content.decode("utf-8"))
+        return list(document["invocations"]), {**document["commandLogs"], **self.actionLogs}
+
+    # +++++++++++++++++++++++++++++ _tallyLogs ++++++++++++++++++++++++++++++
+    @staticmethod
+    def _tallyLogs(logs):
+        """For each stream (stdout, stderr): how many logs are referenced, how many were archived, and their bytes."""
+        tally = {}
+        for streams in logs.values():
+            if not isinstance(streams, dict): continue
+            for stream in ("stdout", "stderr"):
+                record = streams.get(stream)
+                if not isinstance(record, dict): continue
+                counts = tally.setdefault(stream, {"count": 0, "archived": 0, "bytes": 0})
+                counts["count"] += 1
+                counts["archived"] += record.get("archiveStatus") == "archived"
+                counts["bytes"] += record.get("size_bytes") or 0
+        return tally
+
+    # +++++++++++++++++++++++++++++ _logTally +++++++++++++++++++++++++++++++
+    def _logTally(self):
+        """The logs of this execution, counted by stream (_tallyLogs): those in history and those in its invocations file, without reading the file."""
+        tally = self._tallyLogs(self.actionLogs)
+        for stream, counts in (self.actionInvocationFile.get("logs") or {}).items():
+            total = tally.setdefault(stream, {"count": 0, "archived": 0, "bytes": 0})
+            for key in total: total[key] += counts.get(key, 0)
+        return tally
 
     @staticmethod
     def captureActionInputs(args, kwargs, *, replayInput=None):
@@ -1098,21 +1223,27 @@ class pglActionable(pglTraitSettings):
             pglMessages.print("(None)")
 
         pglMessages.printHeader("external commands")
-        if not entry.actionInvocations:
+        # kept in an attached file (actionInvocationFile) once the action finished; history has their summary
+        moved = entry.actionInvocationFile
+        invocations, logs = entry._executionRecords(self)
+        if not entry.actionInvocations and not moved:
             pglMessages.print("(None)")
-        elif verbose:
+        elif verbose and invocations is not None:
             # Every invocation with its full command. Invocation IDs remain
             # the authoritative association between commands and log files.
-            for invocation in entry.actionInvocations:
+            for invocation in invocations:
                 label, command = self._invocationCommand(invocation)
                 pglMessages.print(f"    {label} — {invocation.get('status', 'unknown')} | {invocation.get('invocationID', '(unknown)')}")
                 if command: pglMessages.print(f"        {command}")
+        elif invocations is None:
+            self._printInvocationSummary(moved)
+            pglMessages.print(f"    (Their full records and their logs, in {moved['attachmentName']}, can't be read here.)")
         else:
-            self._printInvocationSummary(entry.actionInvocations)
+            self._printInvocationSummary(self._invocationGroups(invocations))
             pglMessages.print(f"Every command in full: session.history({actionIndex}, verbose=True)")
 
         pglMessages.printHeader("log files")
-        records = list(self._historyLogRecords(entry))
+        records = list(self._historyLogRecords(entry, logs))
         if not records:
             pglMessages.print("(No archived logs; older history may contain only original paths in actionInvocations.)")
             return
@@ -1121,7 +1252,7 @@ class pglActionable(pglTraitSettings):
         getFile = getattr(self, "getDerivedFile", None)
 
         # Label each log by the program that wrote it; console logs first.
-        programs = {invocation.get("invocationID"): self._invocationCommand(invocation)[0] for invocation in entry.actionInvocations}
+        programs = {invocation.get("invocationID"): self._invocationCommand(invocation)[0] for invocation in invocations or []}
         def logSource(invocationID): return "console" if str(invocationID).endswith(":console") else programs.get(invocationID, str(invocationID))
         records.sort(key=lambda item: logSource(item[0]) != "console")
 
@@ -1266,38 +1397,47 @@ class pglActionable(pglTraitSettings):
         return label, command
 
     # ==============================================================
-    def _printInvocationSummary(self, invocations):
-        """Print one line per program or step: runs, failures, time, and an example."""
-        import re
+    @staticmethod
+    def _invocationGroups(invocations):
+        """The invocations summarized by program or step (label, see _invocationCommand): {"programs": {label: runs, failed,
+        seconds, example (one full command)}, "directories" the programs ran from, "versions" they reported}. Kept in
+        pglActionHistory.actionInvocationFile when the invocations themselves are moved to a file."""
         from pathlib import Path
 
-        groups = {}
+        programs, directories, versions = {}, set(), set()
         for invocation in invocations:
-            label, command = self._invocationCommand(invocation)
-            groups.setdefault(label, []).append((invocation, command))
+            label, command = pglActionable._invocationCommand(invocation)
+            group = programs.setdefault(label, {"runs": 0, "failed": 0, "seconds": 0.0, "example": None})
+            group["runs"] += 1
+            group["failed"] += invocation.get("status") != "success"
+            group["seconds"] += invocation.get("durationSeconds") or 0
+            if group["example"] is None and command: group["example"] = command
+            result = invocation.get("result") if isinstance(invocation.get("result"), dict) else {}
+            if result.get("resolvedExecutable"): directories.add(str(Path(result["resolvedExecutable"]).parent))
+            if result.get("reportedVersion"): versions.add(str(result["reportedVersion"]))
+        return {"programs": programs, "directories": sorted(directories), "versions": sorted(versions)}
 
-        labelWidth = max(len(label) for label in groups)
-        directories, versions = set(), set()
-        for label, items in groups.items():
-            failed = sum(1 for invocation, _ in items if invocation.get("status") != "success")
-            seconds = sum(invocation.get("durationSeconds") or 0 for invocation, _ in items)
+    # ==============================================================
+    def _printInvocationSummary(self, summary):
+        """Print one line per program or step: runs, failures, time, and an example (summary: _invocationGroups)."""
+        import re
+
+        programs = summary["programs"]
+        labelWidth = max(len(label) for label in programs)
+        for label, group in programs.items():
+            runs, failed = group["runs"], group["failed"]
             outcome = "all succeeded" if not failed else f"{failed} failed"
-            line = f"    {label:<{labelWidth}}  {len(items):>4} run{'s' if len(items) != 1 else ' '}  {outcome}, {pglTimestamp.formatDuration(seconds)}"
+            line = f"    {label:<{labelWidth}}  {runs:>4} run{'s' if runs != 1 else ' '}  {outcome}, {pglTimestamp.formatDuration(group['seconds'])}"
 
             # One example command, with paths shortened to their file names.
-            example = next((command for _, command in items if command), None)
+            example = group.get("example")
             if example:
                 example = re.sub(r"(?:/[^\s/']+)+/([^\s/']+)", r"\1", example)
                 line += f"  e.g. {self._productDisplayText(example, 90)}"
             pglMessages.print(line)
 
-            for invocation, _ in items:
-                result = invocation.get("result") if isinstance(invocation.get("result"), dict) else {}
-                if result.get("resolvedExecutable"): directories.add(str(Path(result["resolvedExecutable"]).parent))
-                if result.get("reportedVersion"): versions.add(str(result["reportedVersion"]))
-
-        if directories: pglMessages.print(f"    Programs from: {', '.join(sorted(directories))}")
-        if versions: pglMessages.print(f"    Reported version: {'; '.join(sorted(versions))}")
+        if summary["directories"]: pglMessages.print(f"    Programs from: {', '.join(summary['directories'])}")
+        if summary["versions"]: pglMessages.print(f"    Reported version: {'; '.join(summary['versions'])}")
 
     # ==============================================================
     def _printInputProduct(self, productInputs, *, verbose=False):
@@ -1600,9 +1740,10 @@ class pglActionable(pglTraitSettings):
         return text if len(text) <= limit else text[:limit - 3] + "..."
 
     @staticmethod
-    def _historyLogRecords(entry):
-        """Yield recorded log references without opening their files."""
-        for invocationID, streams in entry.actionLogs.items():
+    def _historyLogRecords(entry, logs=None):
+        """Yield recorded log references without opening their files: those in history (entry.actionLogs), or logs (all of
+        them, see pglActionHistory._executionRecords). Logs of external commands moved to an attached file are not in history."""
+        for invocationID, streams in (entry.actionLogs if logs is None else logs).items():
             for stream in ("stdout", "stderr"):
                 record = streams.get(stream)
                 if isinstance(record, dict): yield invocationID, stream, record
@@ -1670,10 +1811,11 @@ class pglActionable(pglTraitSettings):
     # +++++++++++++++++++++++++ _historyActionLine ++++++++++++++++++++++++++
     def _historyActionLine(self, index, entry):
         """Use exactly the same execution line in history and product views."""
-        records = list(self._historyLogRecords(entry))
-        archivedCount = sum(record.get("archiveStatus") == "archived" for _, _, record in records)
-        unavailableCount = len(records) - archivedCount
-        suffix = f" | {archivedCount} archived log(s)" if records else ""
+        tally = entry._logTally()
+        total = sum(counts["count"] for counts in tally.values())
+        archivedCount = sum(counts["archived"] for counts in tally.values())
+        unavailableCount = total - archivedCount
+        suffix = f" | {archivedCount} archived log(s)" if total else ""
         if unavailableCount: suffix += f", {unavailableCount} unavailable"
         catalog = entry.actionSettings.get("pipelineCatalog")
         if entry.actionSettings.get("pipelineExecutionVersion") == 2 and isinstance(catalog, dict):
@@ -1775,17 +1917,17 @@ class pglActionable(pglTraitSettings):
 
             rows.append((kind, len(products), "; ".join(details)))
 
-        logRecords = list(self._historyLogRecords(entry))
-        if logRecords:
-            streams = Counter(stream for _, stream, _ in logRecords)
-            archivedCount = sum(record.get("archiveStatus") == "archived" for _, _, record in logRecords)
-            unavailableCount = len(logRecords) - archivedCount
+        tally = entry._logTally()
+        total = sum(counts["count"] for counts in tally.values())
+        if total:
+            archivedCount = sum(counts["archived"] for counts in tally.values())
+            unavailableCount = total - archivedCount
 
-            details = [", ".join(f"{stream}={count}" for stream, count in streams.items())]
+            details = [", ".join(f"{stream}={counts['count']}" for stream, counts in tally.items())]
             if unavailableCount: details.append(f"unavailable={unavailableCount}")
             if verbose: details.append(f"archived={archivedCount}")
 
-            rows.append(("logs", len(logRecords), "; ".join(details)))
+            rows.append(("logs", total, "; ".join(details)))
 
         return rows
 
@@ -1893,7 +2035,8 @@ class pglActionable(pglTraitSettings):
                 if verbose: pglMessages.print(f"                UUID: {declaration.get('matrixUUID', '(not recorded)')}")
 
         # Log records retain their execution/invocation identities independently.
-        for invocationID, stream, record in self._historyLogRecords(entry):
+        # Those of external commands may be in an attached file (actionInvocationFile): read with them.
+        for invocationID, stream, record in self._historyLogRecords(entry, entry._executionRecords(self)[1]):
             attachmentName = record.get("attachmentName")
             status = self._productDisplayText(record.get("archiveStatus") or "unspecified")
             label = record.get("displayName") or attachmentName or f"{entry.actionName}_{stream}.log"
@@ -3314,6 +3457,12 @@ class pglAction(pglActionable):
                             f"Local transcripts remain at {capture.directory}.",
                             level=1,
                         )
+
+                    # the external-command records, now final, go to an attached file rather than history
+                    try:
+                        entry._archiveExecutionRecords(owners, cacheDirectory=getattr(self, "cacheDirectory", None))
+                    except Exception as error:
+                        pglMessages.warning(f"Could not move the external-command records of action {self.name} out of its history; they stay in it. {type(error).__name__}: {error}", level=1)
 
             finally:
                 if contextToken is not None:
@@ -5083,6 +5232,21 @@ class pglPipeline(pglAction):
             document["replayInput"] = deepcopy(self.replayInput)
 
         return document
+
+    # +++++++++++++++++++++++++++ _recipeOnly +++++++++++++++++++++++++++++++
+    def _recipeOnly(self):
+        """An independent copy with only the recipe (its steps and their settings): without the provenance a pipeline
+        extracted from a session's history carries (stepSources, the original executions and their source code; and
+        replayInput, the checkpoint it came from), in nested pipelines too. pglDatabase.savePipeline saves this: the
+        provenance stays in the session's history, where it was recorded."""
+        copied = type(self).fromJSON(self.toJSON(strict=True))
+
+        def strip(pipeline):
+            pipeline.stepSources, pipeline.replayInput = {}, {}
+            for action in pipeline.actions:
+                if isinstance(action, pglPipeline): strip(action)
+        strip(copied)
+        return copied
 
     # ++++++++++++++++++++++++++ fromJSONdict +++++++++++++++++++++++++++++++
     @classmethod

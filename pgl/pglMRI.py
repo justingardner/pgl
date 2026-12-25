@@ -2174,12 +2174,26 @@ class pglMRI(pglActionable, pglHelp):
     DICOM_PERSONAL_FIELDS = re.compile(r"Patient|Physician|Operator|Accession|EthnicGroup|Occupation|MedicalAlerts|Allergies|SmokingStatus|PregnancyStatus"
                                        r"|LastMenstrualDate|ResponsiblePerson|ResponsibleOrganization|CountryOfResidence|RegionOfResidence|MilitaryRank|BranchOfService|MedicalRecordLocator")
 
+    @classmethod
+    def _isPersonalField(cls, name):
+        """Whether a DICOM header field (or sidecar key) describes or names a person (DICOM_PERSONAL_FIELDS), not the acquisition."""
+        return name not in cls.DICOM_ACQUISITION_FIELDS and cls.DICOM_PERSONAL_FIELDS.search(name) is not None
+
+    @classmethod
+    def _withoutPersonalFields(cls, fields):
+        """A copy of a header or sidecar (nested fields and sequences too) without the fields that describe or name people."""
+        if isinstance(fields, dict): return {name: cls._withoutPersonalFields(value) for name, value in fields.items() if not cls._isPersonalField(name)}
+        if isinstance(fields, list): return [cls._withoutPersonalFields(value) for value in fields]
+        return fields
+
     def printDicom(self, scanNum=0):
         """Information: Print the DICOM header recorded for one scan, without patient information.
 
         Prints the header fields recorded when the scan was imported from
-        DICOM (e.g. by Flywheel), as an indented tree of fields and
-        sequences. It reads only the stored metadata, not the scan's files.
+        DICOM, as an indented tree of fields and sequences: those Flywheel
+        recorded (scans imported before loadFlywheel kept only the files it
+        pins), else the scan's sidecar, made from the header when converted.
+        It reads only the stored metadata, not the scan's files.
         Fields that describe or name people (the participant's name, ID,
         birth date, age, sex, size and weight; physicians; operators) are
         never printed; their names are listed at the end. Fields about the
@@ -2203,6 +2217,8 @@ class pglMRI(pglActionable, pglHelp):
         header = fileRecord.get("info") if isinstance(fileRecord.get("info"), dict) else {}
         # the importer's own record (e.g. Flywheel's reaper), not part of the DICOM header
         header = {name: value for name, value in header.items() if name != "reaper"}
+        # else the sidecar converted from the header (dcm2niix)
+        if not header and isinstance(scan.sidecar, dict) and scan.sourceMetadata.get("conversion"): header = dict(scan.sidecar)
         acquisition = source.get("acquisition") if isinstance(source.get("acquisition"), dict) else {}
         label = acquisition.get("label") or header.get("SeriesDescription") or scan.name
         if not header:
@@ -2210,7 +2226,7 @@ class pglMRI(pglActionable, pglHelp):
             return
 
         withheld = set()
-        def personal(name): return name not in self.DICOM_ACQUISITION_FIELDS and self.DICOM_PERSONAL_FIELDS.search(name) is not None
+        def personal(name): return self._isPersonalField(name)
 
         # ====================================================================
         def formatValue(value):
@@ -2442,7 +2458,8 @@ class pglMRI(pglActionable, pglHelp):
         if directory.is_absolute():
             yield directory
             return
-        for invocation in reversed(export.actionInvocations):
+        # its external-command records, in history or (once it finished) in an attached file
+        for invocation in reversed(export._executionRecords(session)[0] or []):
             working = invocation.get("specification", {}).get("workingDirectory")
             if invocation.get("status") == "success" and working and Path(working).name.startswith(".pgl-mrtools-"):
                 yield Path(working).parent / directory.name

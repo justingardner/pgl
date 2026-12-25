@@ -20,7 +20,7 @@ import numpy as np
 from numbers import Integral
 import matplotlib.pyplot as plt
 from fsspec import AbstractFileSystem
-from traitlets import Any, HasTraits, Enum, Float, Int, List, Tuple, TraitError, Unicode, Dict, default, link, Bool, TraitType, Instance
+from traitlets import Any, HasTraits, Enum, Float, Int, List, Tuple, TraitError, Unicode, Dict, default, link, Bool, TraitType, Instance, validate
 import pandas as pd
 from .pglExperiment import pglEventTrial, pglEventSegment
 import matplotlib
@@ -1463,9 +1463,15 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
         selection order. Supplying an existing session requires a single
         Flywheel session and an empty MRI attachment.
         
-        History stores the settings name, pinned metadata, and labels.
-        It never stores credentials, the SDK client, or caller-local cache
-        configuration. Source metadata may identify subjects.
+        Configuring records only which files to download: the settings name,
+        labels, and for each scan its pin (Flywheel IDs, file name, version,
+        size and hash). Running reads the acquisitions' and session's labels
+        and times from Flywheel; scan parameters come from the images and the
+        sidecars converted from their DICOM headers. Neither history nor the
+        scans keep Flywheel's records, DICOM headers, or the participant's
+        details (name, ID, birth date and the like: they are removed from
+        the sidecars too). It never stores credentials, the SDK client, or
+        caller-local cache configuration.
 
         Restored actions reconnect using their recorded import profile.
         Callers can also supply runtime access through
@@ -1473,7 +1479,7 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
         """
 
         settingsName = Unicode("", help="Resolved import-settings profile used to select Flywheel scans")
-        selectedScans = List(Dict(), help="Ordered scan names and pinned source metadata")
+        selectedScans = List(Dict(), help="Ordered scan names and the Flywheel file each pins (pglFlywheel._scanPin: IDs, file name, version, size, hash)")
         experimentName = Unicode("", help="Explicit PGL experiment label")
         subjectID = Unicode("", help="Session subject label")
         dicom = Bool(True, help="Select DICOM files and convert them to NIfTI")
@@ -1482,6 +1488,16 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
         # Runtime resources must not enter action history or pipeline recipes.
         _client = Any(default_value=None, allow_none=True).tag(serialize=False)
         _cacheDirectory = Unicode("").tag(serialize=False)
+
+        # ====================================================================
+        @validate("selectedScans")
+        def _keepOnlyPins(self, proposal):
+            """However they are set (configure, configureTraits, a recipe or history from before), the scans keep only their
+            pins (pglFlywheel._scanPin): older configurations kept Flywheel's whole records, with DICOM headers."""
+            from .pglFlywheel import pglFlywheel
+            return [{**record, "sourceMetadata": pglFlywheel._scanPin(record["sourceMetadata"])}
+                    if isinstance(record, dict) and isinstance(record.get("sourceMetadata"), dict) and isinstance(record["sourceMetadata"].get("selection"), dict) else record
+                    for record in proposal["value"]]
 
         # ====================================================================
         def _recipeDefaults(self, missing):
@@ -1524,7 +1540,6 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             from pathlib import Path
 
             from .pglFlywheel import pglFlywheel
-            from .pglMRI import pglMRIScan
             from .pglPipeline import pglActionStatus
             from .pglSession import pglSession
             from .pglSettings import pglSettingsManager
@@ -1615,9 +1630,9 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                     return
                 subjectLabel = next(iter(subjects))
 
-            # Retain portable metadata, not the temporary MRI collection.
-            # Every execution constructs independent working scans.
-            records = [{"name": scan.name, "sourceMetadata": pglMRIScan._copyMetadata(scan.sourceMetadata)} for scan in mri.scans]
+            # Retain which file each scan is (its pin), not the temporary MRI collection or anything read about it:
+            # running reads labels and times again, and every execution constructs independent working scans.
+            records = [{"name": scan.name, "sourceMetadata": pglFlywheel._scanPin(scan.sourceMetadata)} for scan in mri.scans]
 
             # Commit the resolved profile name and accepted scan configuration.
             self.settingsName = importSettings.name
@@ -1798,7 +1813,7 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                 if not self.selectedScans:
                     raise ValueError("No pinned scans are configured.")
 
-                # Work with independent metadata copies on every execution.
+                # Work with independent metadata copies on every execution (only pins: see _keepOnlyPins).
                 records = [pglMRIScan._copyMetadata(record) for record in self.selectedScans]
 
                 # Recheck persisted configuration, including recipes edited
@@ -1833,6 +1848,11 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                 # Each action execution attaches MRI from one source session.
                 if len(sessionKeys) != 1:
                     raise ValueError("Use run() to import multiple Flywheel sessions into separate PGL sessions.")
+
+                # what the pins don't hold, read from Flywheel now: the acquisitions' and the session's labels and times,
+                # and the files' classification (scan parameters come from the images and their sidecars)
+                if progress is not None: progress(0.01, "Reading Flywheel session and acquisition labels")
+                records = self._describeSources(records, client)
 
                 scanRange = progress.section(0.02, 0.95) if progress is not None else None
                 if self.dicom:
@@ -1884,7 +1904,7 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                             raise ValueError("A non-NIfTI source was configured for NIfTI loading.")
 
                         # Reconstruct the recorded source version without
-                        # requesting metadata or downloading NIfTI payloads.
+                        # downloading NIfTI payloads.
                         backing = pglFlywheelMRIBacking(
                             client,
                             selection["acquisitionID"],
@@ -1933,6 +1953,37 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             # session, or the new session created above.
             session.add(mri)
             return session
+
+        # ====================================================================
+        @staticmethod
+        def _describeSources(records, client):
+            """Each pinned scan record with its sourceMetadata (pglFlywheel._scanSource) from Flywheel as it is now: its
+            acquisition's and session's labels and times, and its file's classification. Each session and acquisition is
+            read once. A scan whose acquisition or session can't be read keeps just its pin (a warning says so)."""
+            from .pglFlywheel import pglFlywheel
+
+            sessions, acquisitions, unread, described = {}, {}, [], []
+
+            def read(cache, identifier, method):
+                if identifier not in cache:
+                    try: cache[identifier] = method(identifier)
+                    except Exception: cache[identifier] = None  # SDK errors can hold authenticated URLs: not shown
+                return cache[identifier]
+
+            for record in records:
+                pin = record["sourceMetadata"]
+                selection = pin["selection"]
+                session = read(sessions, selection["sessionID"], client.get_session)
+                acquisition = read(acquisitions, selection["acquisitionID"], client.get_acquisition)
+                if session is None or acquisition is None: unread.append(selection["fileName"])
+                file = dict(pin["file"])
+                match = next((candidate for candidate in (getattr(acquisition, "files", None) or []) if getattr(candidate, "name", None) == file["name"]), None)
+                if match is not None: file["classification"] = getattr(match, "classification", None)
+                source = pglFlywheel._scanSource(selection, file, acquisition=acquisition, session=session, versionPinnedAt=pin.get("versionPinnedAt") or "toMRI")
+                described.append({"name": record["name"], "sourceMetadata": source})
+            if unread:
+                pglMessages.warning(f"Could not read the Flywheel labels and acquisition times of {len(unread)} scan(s) ({', '.join(unread[:3])}{'…' if len(unread) > 3 else ''}). They are loaded without them; check the Flywheel connection to have them.", level=1)
+            return described
 
         # ====================================================================
         def _printMultiSessionSelection(self, selectedScans):
@@ -2169,6 +2220,9 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                     sidecarPath = pglMRIScan._sidecarPath(niftiPath)
                     if not sidecarPath.is_file():
                         raise ValueError(f"dcm2niix did not create the JSON sidecar for {niftiPath.name!r}.")
+                    # with -ba n, dcm2niix copies the participant's details from the DICOM header into the sidecar:
+                    # they are removed before anything reads it
+                    pglMRIScan._writeSidecar(niftiPath, pglMRI._withoutPersonalFields(pglMRIScan._readSidecar(niftiPath)))
 
                     scanProvenance = {
                         **provenance,

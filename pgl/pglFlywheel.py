@@ -1197,8 +1197,10 @@ class pglFlywheel:
     def toMRI(self, *, cacheDirectory, dicom=False):
         """Build deferred scan sources from the currently accepted selection.
 
-        Reads project/session/acquisition/file metadata, not NIfTI payloads.
-        Pins the file versions observed during this call.
+        Reads session/acquisition/file metadata, not NIfTI payloads.
+        Pins the file versions observed during this call. Each scan's
+        sourceMetadata is _scanSource: the pinned file and a few labels and
+        times, never Flywheel's whole records (see _scanSource).
 
         Requires exactly one selected Flywheel session.
         dicom=False accepts NIfTI files; dicom=True accepts DICOM files and
@@ -1208,7 +1210,8 @@ class pglFlywheel:
         Returns pglMRI, or None with a warning for expected refusals.
         Unsupported metadata serialization and unexpected errors propagate.
 
-        Source metadata contains no SDK client or authentication configuration.
+        Source metadata contains no SDK client, authentication configuration,
+        DICOM header or participant details.
         Backings retain the caller's runtime SDK client.
 
         Metadata requests are separate, not an atomic Flywheel snapshot.
@@ -1243,9 +1246,7 @@ class pglFlywheel:
     # ========================================================================
     def _pinSelectedMRI(self, selected, *, cacheDirectory, dicom):
         """Prepare pinned scan records, including selections from several sessions."""
-        import json
         import os
-        from datetime import date, datetime
         from pathlib import Path
 
         from .pglMRI import pglMRI, pglMRIScan
@@ -1268,17 +1269,6 @@ class pglFlywheel:
             pglMessages.warning(f"MRI scans were not attached: {error}", level=0)
             return None
 
-        def encodeValue(value):
-            if isinstance(value, (datetime, date)): return value.isoformat()
-            raise TypeError(f"Unsupported Flywheel metadata type: {type(value).__name__}")
-
-        def snapshot(value):
-            """Copy SDK metadata into strict JSON-compatible values."""
-            document = value.to_dict()
-            if not isinstance(document, dict):
-                raise TypeError("Flywheel metadata must be a dictionary.")
-            return json.loads(json.dumps(document, default=encodeValue, allow_nan=False))
-
         def fetch(method, identifier, kind):
             """Keep SDK exception text and authenticated URLs out of warnings."""
             try:
@@ -1291,7 +1281,6 @@ class pglFlywheel:
                 )
                 return None
 
-        projects = {}
         sessions = {}
         acquisitions = {}
         scans = []
@@ -1304,18 +1293,12 @@ class pglFlywheel:
                 filename = selectedScan["fileName"]
                 fileType = selectedScan.get("fileType", "")
 
-                if projectID not in projects:
-                    progress(index / len(selected), "Reading project metadata")
-                    project = fetch(self.fw.get_project, projectID, "project")
-                    if project is None: return None
-                    projects[projectID] = snapshot(project)
-
                 sessionKey = (projectID, sessionID)
                 if sessionKey not in sessions:
                     progress(index / len(selected), "Reading session metadata")
                     session = fetch(self.fw.get_session, sessionID, "session")
                     if session is None: return None
-                    sessions[sessionKey] = snapshot(session)
+                    sessions[sessionKey] = session
 
                 if dicom:
                     if not pglFlywheelSession._isDicomFile(fileType, filename):
@@ -1345,9 +1328,9 @@ class pglFlywheel:
                         self.fw.get_acquisition, acquisitionID, "acquisition"
                     )
                     if acquisition is None: return None
-                    acquisitions[acquisitionID] = (acquisition, snapshot(acquisition))
+                    acquisitions[acquisitionID] = acquisition
 
-                acquisition, acquisitionMetadata = acquisitions[acquisitionID]
+                acquisition = acquisitions[acquisitionID]
                 matches = [
                     file for file in acquisition.files or []
                     if file.name == filename
@@ -1362,7 +1345,8 @@ class pglFlywheel:
                     return None
 
                 file = matches[0]
-                fileMetadata = snapshot(file)
+                provenance = self._scanSource(selectedScan, file, acquisition=acquisition, session=sessions[sessionKey], versionPinnedAt="toMRI")
+                fileMetadata = provenance["file"]
 
                 # Pin the version observed now. Future reads request this
                 # version explicitly and verify its recorded size.
@@ -1384,16 +1368,6 @@ class pglFlywheel:
                     )
                     return None
 
-                provenance = pglMRIScan._copyMetadata({
-                    "provider": "flywheel",
-                    "selection": dict(selectedScan),
-                    "versionPinnedAt": "toMRI",
-                    "project": projects[projectID],
-                    "session": sessions[sessionKey],
-                    "acquisition": acquisitionMetadata,
-                    "file": fileMetadata,
-                })
-
                 scan = pglMRIScan(
                     name=selectedScan["name"],
                     sourceMetadata=provenance,
@@ -1409,3 +1383,55 @@ class pglFlywheel:
             progress.finish(f"Prepared {len(scans)} source(s); no payloads downloaded")
 
         return mri
+
+    # ========================================================================
+    # A scan's source: the pinned Flywheel file, not Flywheel's records
+    # ========================================================================
+    # the file fields that pin a version (and check its download), and the labels and times kept with them
+    PIN_FIELDS = ("name", "type", "version", "size", "hash")
+    PLACE_FIELDS = ("id", "label", "timestamp", "timezone")
+
+    @staticmethod
+    def _scanPin(sourceMetadata):
+        """Which Flywheel file a scan is, from its sourceMetadata (_scanSource, or an older record with Flywheel's whole
+        records): {provider, selection (the chooser's IDs and labels), versionPinnedAt, file: name, type, version, size,
+        hash}. All loadFlywheel needs to download it again; what it keeps when configured."""
+        file = sourceMetadata.get("file") if isinstance(sourceMetadata.get("file"), dict) else {}
+        pin = {"provider": sourceMetadata.get("provider", "flywheel"), "selection": dict(sourceMetadata["selection"]),
+               "versionPinnedAt": sourceMetadata.get("versionPinnedAt"), "file": {name: file.get(name) for name in pglFlywheel.PIN_FIELDS}}
+        if pin["versionPinnedAt"] is None: del pin["versionPinnedAt"]
+        return pin
+
+    @staticmethod
+    def _scanSource(selection, file, *, acquisition=None, session=None, versionPinnedAt):
+        """A scan's sourceMetadata: which Flywheel file it is, and a little about it, never Flywheel's whole records.
+
+        file, acquisition and session are SDK objects, or dicts with their
+        fields (e.g. an earlier record). Kept: selection (the chooser's IDs
+        and labels); file: name, type, version, size, hash (the pin) and
+        classification (e.g. Intent: Functional); acquisition and session:
+        id, label, timestamp, timezone. Left out is everything else in
+        Flywheel's records, notably the DICOM header Flywheel keeps for each
+        file (with the participant's name, ID, birth date, age, sex, size
+        and weight), the acquisition's other files, permissions, and the
+        project and subject records. Scan parameters come from the image and
+        its sidecar (made from the DICOM header when converted).
+        """
+        import json
+        from datetime import date, datetime
+
+        def field(record, name):
+            return record.get(name) if isinstance(record, dict) else getattr(record, name, None)
+
+        def plain(value):
+            # SDK values as JSON: times as ISO text, anything else not JSON is left out
+            try: return json.loads(json.dumps(value, default=lambda item: item.isoformat() if isinstance(item, (datetime, date)) else None, allow_nan=False))
+            except (TypeError, ValueError): return None
+
+        source = {"provider": "flywheel", "selection": dict(selection), "versionPinnedAt": versionPinnedAt,
+                  "file": {name: plain(field(file, name)) for name in pglFlywheel.PIN_FIELDS}}
+        classification = plain(field(file, "classification"))
+        if isinstance(classification, dict) and classification: source["file"]["classification"] = classification
+        for key, record in (("acquisition", acquisition), ("session", session)):
+            if record is not None: source[key] = {name: plain(field(record, name)) for name in pglFlywheel.PLACE_FIELDS if field(record, name) is not None}
+        return source
