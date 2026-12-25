@@ -1914,7 +1914,8 @@ class _pglTraitsDialog(QDialog):
         spin.setMinimum(trait.min)
         spin.setMaximum(trait.max)
         spin.setSingleStep(step)
-        spin.setValue(float(current))
+        toSpin, fromSpin = self._noneSpin(spin, trait, float)
+        spin.setValue(toSpin(current))
         spin.setToolTip(helpText)
 
         slider = QSlider(Qt.Horizontal)
@@ -1930,15 +1931,16 @@ class _pglTraitsDialog(QDialog):
         def fromSlider(v):
             return trait.min + (v / scale) * (trait.max - trait.min)
 
-        slider.setValue(toSlider(float(current)))
+        # None (allow_none) puts the slider at the trait's minimum; the spin box says None
+        slider.setValue(toSlider(trait.min if current is None else float(current)))
 
         def onSpin(v):
             if self._updatingWidget:
                 return
             self._updatingWidget = True
-            slider.setValue(toSlider(v))
+            slider.setValue(toSlider(max(v, trait.min)))
             self._updatingWidget = False
-            self._commit(settingsObject, traitName, v)
+            self._commit(settingsObject, traitName, fromSpin(v))
 
         def onSlider(v):
             if self._updatingWidget:
@@ -1959,8 +1961,8 @@ class _pglTraitsDialog(QDialog):
         h.addWidget(spin)
 
         def setter(value):
-            spin.setValue(float(value))
-            slider.setValue(toSlider(float(value)))
+            spin.setValue(toSpin(value))
+            slider.setValue(toSlider(trait.min if value is None else float(value)))
 
         self._register(traitName, trait, row, setter, layout, settingsKey)
 
@@ -1978,18 +1980,19 @@ class _pglTraitsDialog(QDialog):
             spin.setMinimum(-1e12)
         spin.setMaximum(1e12)
         spin.setSingleStep(getattr(trait, 'step', 0.1) or 0.1)
-        spin.setValue(float(current))
+        toSpin, fromSpin = self._noneSpin(spin, trait, float)
+        spin.setValue(toSpin(current))
         spin.setToolTip(helpText)
 
         def onChange(v):
             if not self._updatingWidget:
-                self._commit(settingsObject, traitName, v)
+                self._commit(settingsObject, traitName, fromSpin(v))
 
         spin.valueChanged.connect(onChange)
         
         # wrap with - and + buttons
         row = self._wrapSpinDoubleStep(spin, bigStep = 1.0)
-        self._register(traitName, trait, row, lambda v: spin.setValue(float(v)), layout, settingsKey)
+        self._register(traitName, trait, row, lambda v: spin.setValue(toSpin(v)), layout, settingsKey)
 
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- Int -----
@@ -2002,18 +2005,19 @@ class _pglTraitsDialog(QDialog):
         spin.setMinimum(trait.min if trait.min is not None else -2**53)
         spin.setMaximum(trait.max if trait.max is not None else 2**53)
         spin.setSingleStep(getattr(trait, 'step', 1) or 1)
-        spin.setValue(int(current))
+        toSpin, fromSpin = self._noneSpin(spin, trait, int)
+        spin.setValue(toSpin(current))
         spin.setToolTip(helpText)
 
         def onChange(v):
             if not self._updatingWidget:
-                self._commit(settingsObject, traitName, int(v))
+                self._commit(settingsObject, traitName, fromSpin(v))
 
         spin.valueChanged.connect(onChange)
         
         # wrap with - and + buttons
         row = self._wrapSpinSingleStep(spin)
-        self._register(traitName, trait, row, lambda v: spin.setValue(int(v)), layout, settingsKey)
+        self._register(traitName, trait, row, lambda v: spin.setValue(toSpin(v)), layout, settingsKey)
 
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- Tuple -----
@@ -3306,6 +3310,21 @@ class _pglTraitsDialog(QDialog):
             background-color: #4a6fa0;
         }        """
     # ================================================================
+    def _noneSpin(self, spin, trait, cast):
+        """A number field for a trait that allows None: None is the spin box's lowest value, shown as "None" (or the
+        trait's noneText metadata, e.g. noneText="No timeout"), one step below the trait's minimum, so stepping down
+        past the minimum reaches it. With no minimum it is the box's lowest value; typing None chooses it.
+
+        Call after setting the box's range and step. Returns (toSpin, fromSpin): the setting as the box's value, and
+        the box's value as the setting. Without allow_none they are plain conversions (cast).
+        """
+        if not getattr(trait, "allow_none", False): return cast, cast
+        if trait.min is not None: spin.setMinimum(trait.min - spin.singleStep())
+        spin.setSpecialValueText(str(trait.metadata.get("noneText", "None")))
+        noneValue = spin.minimum()
+        return (lambda value: noneValue if value is None else cast(value)), (lambda value: None if value <= noneValue else cast(value))
+
+    # =====================================================================
     def _hideSpinArrows(self, spin):
         """Hide a spin box's arrow buttons while keeping its text area visible.
 
