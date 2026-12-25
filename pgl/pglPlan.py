@@ -9,7 +9,7 @@
 # Import
 ##########
 from traitlets import Bool, Enum, Instance, Int, List, Unicode
-from .pglSettings import pglTraitSettings, pglTaskParameters
+from .pglSettings import pglTraitSettings, pglTaskParameters, pglItem
 from .pglMessages import pglMessages
 
 
@@ -45,20 +45,32 @@ class pglPlan(pglTraitSettings):
     what the launcher runs, saved in the database (pglDatabase.savePlan).
 
     A run plan says how to start one run: the task, its parameters and the
-    settings to use. A session plan lists run plans, in order, and an
-    experiment plan lists session plans. Plans are shared: one run plan can
-    be in several session plans, so editing it changes it in each of them
-    (clone() makes a copy to change on its own). A session plan lists the run
-    plans its runs are chosen from, and the order of its runs (which run plan
-    each run uses). Unlike sessions, plans can
-    be edited after they are saved. Every plan has a name, unique across all
-    the plans in the database.
+    settings to use (a block random run plan, pglBlockRandomRunPlan, lists
+    run plans for a scheduler to choose among instead). A session plan lists
+    the run plans its runs are chosen from, and the order of its runs (which
+    run plan each run uses); an experiment plan lists session plans, in
+    order.
+
+    Session and run plans live in an experiment plan (experimentPlan, its
+    name): each is made in one and stays in it, and its name is unique within
+    it (across its session and run plans), so other experiment plans can use
+    the same names. Experiment plans' names are unique among experiment
+    plans. Within an experiment plan, plans are shared: one run plan can be in
+    several of its session plans, so editing it changes it in each of them
+    (clone() makes a copy to change on its own). Plans of another experiment
+    plan are copied in to use them (pglExperimentPlan.importPlans), and the
+    copies are independent of the originals. Unlike sessions, plans can be
+    edited after they are saved.
 
     Example:
-        runPlan = pglRunPlan(name="bars left", taskName="pglBarTask", settingsName="jinro")
+        experimentPlan = pglExperimentPlan(name="vwfa")
+        experimentPlan.savePlan()
+        runPlan = pglRunPlan(name="bars left", experimentPlan="vwfa", taskName="pglBarTask", settingsName="jinro")
         runPlan.savePlan()
-        sessionPlan = pglSessionPlan(name="retinotopy", nRuns=2, runPlans=["bars left"], runOrder=["bars left", "bars left"])
+        sessionPlan = pglSessionPlan(name="retinotopy", experimentPlan="vwfa", nRuns=2, runPlans=["bars left"], runOrder=["bars left", "bars left"])
         sessionPlan.savePlan()
+        experimentPlan.sessionPlans = ["retinotopy"]
+        experimentPlan.savePlan()
     """
     # the kind of plan ("run", "session" or "experiment"), the trait listing the plans it holds, and their kind;
     # and the trait giving their order, if it is not memberTrait's (a session plan's runOrder, one per run)
@@ -70,7 +82,7 @@ class pglPlan(pglTraitSettings):
     # part of what the plan says (or of its JSON), and is not shown in its dialog
     planID = None
 
-    name = Unicode("", help="Name of the plan: unique across all the plans in the database (run, session and experiment plans)")
+    name = Unicode("", help="Name of the plan: unique within its experiment plan (a session or run plan), or among experiment plans")
     description = Unicode("", help="What the plan is for")
 
     # =====================================================================
@@ -83,7 +95,7 @@ class pglPlan(pglTraitSettings):
     def validateName(self):
         """The plan's name without surrounding spaces; raises ValueError if it is blank."""
         name = (self.name or "").strip()
-        if not name or "\x00" in name: raise ValueError(f"A {self.kind} plan needs a name (unique across all plans).")
+        if not name or "\x00" in name: raise ValueError(f"A {self.kind} plan needs a name.")
         self.name = name
         return name
 
@@ -111,29 +123,31 @@ class pglPlan(pglTraitSettings):
 
     # =====================================================================
     @classmethod
-    def loadPlan(cls, selector=None, *, settings=None, settingsName=None):
+    def loadPlan(cls, selector=None, *, experimentPlan=None, settings=None, settingsName=None):
         """
-        Load a plan of this kind from the database, by name or ID, or chosen
+        Load a plan of this kind from the database, by ID or name (a session
+        or run plan's name in its experiment plan, experimentPlan), or chosen
         from a list (selector None). See pglDatabase.loadPlan.
 
         Example:
-            sessionPlan = pglSessionPlan.loadPlan("retinotopy")
+            sessionPlan = pglSessionPlan.loadPlan("retinotopy", experimentPlan="vwfa")
         """
         from .pglDatabase import pglDatabase
-        return pglDatabase.loadPlan(selector, kind=cls.kind, settings=settings, settingsName=settingsName)
+        return pglDatabase.loadPlan(selector, kind=cls.kind, experimentPlan=experimentPlan, settings=settings, settingsName=settingsName)
 
     # =====================================================================
     def loadMembers(self, *, settings=None, settingsName=None):
         """The plans this plan holds, loaded from the database, in order (None for one that could not be loaded)."""
         from .pglDatabase import pglDatabase
-        return [pglDatabase.loadPlan(name, kind=self.memberKind, settings=settings, settingsName=settingsName) for name in self.getMembers()]
+        scope = (self.planID or self.name) if self.kind == "experiment" else self.experimentPlan
+        return [pglDatabase.loadPlan(name, kind=self.memberKind, experimentPlan=scope, settings=settings, settingsName=settingsName) for name in self.getMembers()]
 
     # =====================================================================
     def clone(self, name):
         """
         A copy of the plan under a new name, not yet saved: saving it makes a
-        new plan, so it can be changed without changing the plans that hold
-        this one.
+        new plan (in the same experiment plan), so it can be changed without
+        changing the plans that hold this one.
         """
         copy = type(self).fromJSON(self.toJSON())
         copy.name = name
@@ -144,8 +158,9 @@ class pglPlan(pglTraitSettings):
 
     # =====================================================================
     def _keepIdentity(self, edited):
-        """edited (a copy returned by a dialog) as this plan: its database ID, members and where it was loaded from."""
+        """edited (a copy returned by a dialog) as this plan: its database ID, experiment plan, members and where it was loaded from."""
         edited.planID = self.planID
+        if self.kind != "experiment": edited.experimentPlan = self.experimentPlan
         if self.memberTrait: setattr(edited, self.memberTrait, self.getMembers())
         if self.orderTrait: setattr(edited, self.orderTrait, list(getattr(self, self.orderTrait)))
         if hasattr(self, "_catalogReference"): edited._catalogReference = self._catalogReference
@@ -180,6 +195,7 @@ class pglRunPlan(pglPlan):
     """
     kind = "run"
 
+    experimentPlan = Unicode("", visible=False, help="The name of the experiment plan the run plan is in (set when it is made, then kept)")
     color = Enum(list(PLAN_COLORS), default_value="slate", itemColors=PLAN_COLORS, help="The color the run plan is shown in (e.g. its box in the database viewer)")
     taskName = Unicode("", help="The task to run: the name of its class, e.g. pglBarTask (see pglTask.getSubclasses)")
     settingsName = Unicode("", help="The pgl settings the run uses (display, eye tracker, devices and keys). Settings are saved on each computer: on one without these, running the plan asks for others")
@@ -235,8 +251,12 @@ class pglRunPlan(pglPlan):
         Returns:
             pglRunPlan: the edited plan (as this one, so savePlan updates it), or None if cancelled
         """
+        return self._editWith(pglRunPlanEditor.fromPlan(self))
+
+    # =====================================================================
+    def _editWith(self, editor):
+        """Edit the plan in editor's dialog (a pglRunPlanEditor), with its Task parameters button; returns the plan edited (as this one), or None if cancelled."""
         from .pglDialog import pglDialogs
-        editor = pglRunPlanEditor.fromPlan(self)
         while True:
             result = pglDialogs.traitsDialog(editor)
             if result is None: return None
@@ -250,7 +270,7 @@ class pglRunPlan(pglPlan):
                 continue
             parameters = pglDialogs.traitsDialog(parameters)
             if parameters is not None: editor.parameters = parameters
-        return self._keepIdentity(editor.toPlan())
+        return self._keepIdentity(editor.toPlan(self))
 
 
 #################################################################
@@ -261,7 +281,7 @@ class pglRunPlanEditor(pglTraitSettings):
     The dialog pglRunPlan.edit shows: the task and settings as dropdowns (the
     chosen one first, as in pgl.launcher()), and a Task parameters button.
     """
-    name = Unicode("", help="Name of the plan: unique across all the plans in the database (run, session and experiment plans)")
+    name = Unicode("", help="Name of the plan: unique within its experiment plan, across its session and run plans")
     description = Unicode("", help="What the plan is for")
     color = Enum(list(PLAN_COLORS), default_value="slate", itemColors=PLAN_COLORS, help="The color the run plan is shown in (e.g. its box in the database viewer)")
     task = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Task: {}", itemLabelsFunction="getTaskLabels", traitDisplayName="Task", help="The task to run: the tasks on this computer (the chosen one first)")
@@ -300,8 +320,8 @@ class pglRunPlanEditor(pglTraitSettings):
         return pglTaskParameters(taskClass)
 
     # =====================================================================
-    def toPlan(self):
-        """The run plan the dialog describes (the parameters only if they are the chosen task's)."""
+    def toPlan(self, plan=None):
+        """The run plan the dialog describes, edited from plan (the parameters only if they are the chosen task's)."""
         taskName = self.task[0] if self.task else ""
         parameters = self.parameters if self.parameters is not None and self.parameters.taskName == taskName else None
         return pglRunPlan(name=self.name, description=self.description, color=self.color, taskName=taskName, settingsName=self.settingsName[0] if self.settingsName else "", taskParameters=parameters)
@@ -323,6 +343,87 @@ class pglRunPlanEditor(pglTraitSettings):
 
 
 #################################################################
+# pglBlockRandomRunPlan: a block of run plans, for a scheduler to choose among
+#################################################################
+class pglBlockRandomRunPlan(pglRunPlan):
+    """
+    A block of a session's runs whose run plans are chosen at random from
+    the run plans it lists (runPlans: ordinary run plans of its experiment
+    plan, each listed once). A scheduler decides which of them each run of
+    the block uses. Otherwise it is a run plan, with a task, parameters and
+    settings. It has no color of its own: it is shown in its run plans'
+    colors.
+
+    Example:
+        block = pglBlockRandomRunPlan(name="bars or wedges", experimentPlan="vwfa", runPlans=["bars left", "wedges"])
+        block.savePlan()
+    """
+    memberTrait = "runPlans"
+    memberKind = "run"
+
+    color = Enum(list(PLAN_COLORS), default_value="slate", visible=False, help="Not used: a block is shown in the colors of its run plans")
+    runPlans = List(Unicode(), visible=False, help="The names of the run plans the block's runs are chosen from, each listed once")
+
+    # =====================================================================
+    @property
+    def dialogTitle(self):
+        return "Block random run plan" + (f": {self.name}" if self.name else "")
+
+    # =====================================================================
+    def edit(self, runPlanChoices=None):
+        """
+        Edit the block in a dialog: the run plans it chooses among (from
+        runPlanChoices, e.g. the run plans of the session plan it is in;
+        those it has now if None), and the settings every run plan has.
+
+        Returns:
+            pglBlockRandomRunPlan: the edited block (as this one, so savePlan updates it), or None if cancelled
+        """
+        return self._editWith(pglBlockRandomRunPlanEditor.fromPlan(self, runPlanChoices))
+
+    # =====================================================================
+    def _keepIdentity(self, edited):
+        # its run plans are the dialog's (chosen there), not this plan's
+        chosen = list(edited.runPlans) if isinstance(edited, pglBlockRandomRunPlan) else self.getMembers()
+        edited = super()._keepIdentity(edited)
+        edited.runPlans = chosen
+        return edited
+
+
+#################################################################
+# pglBlockRandomRunPlanEditor: the dialog for editing a block random run plan
+#################################################################
+class pglBlockRandomRunPlanEditor(pglRunPlanEditor):
+    """
+    The dialog pglBlockRandomRunPlan.edit shows: a run plan's, with the run
+    plans to choose among (checkboxes) and no color.
+    """
+    color = Enum(list(PLAN_COLORS), default_value="slate", visible=False, help="Not used: a block is shown in the colors of its run plans")
+    runPlans = List(Instance(pglItem), default_value=[], settingsListKey="name", multiSelect=True, maxRowsVisible=8, traitDisplayName="Run plans in the block", help="The run plans the block's runs are chosen from (a scheduler chooses which each run uses)")
+
+    # =====================================================================
+    @property
+    def dialogTitle(self):
+        return "Block random run plan" + (f": {self.name}" if self.name else "")
+
+    # =====================================================================
+    @classmethod
+    def fromPlan(cls, plan, runPlanChoices=None):
+        """The dialog's settings for a block: its run plan choices (runPlanChoices, then any it has that are not among them), those it has checked."""
+        editor = super().fromPlan(plan)
+        choices = list(dict.fromkeys(list(runPlanChoices if runPlanChoices is not None else []) + list(plan.runPlans)))
+        editor.runPlans = [pglItem(name=name, isSelected=name in plan.runPlans) for name in choices]
+        return editor
+
+    # =====================================================================
+    def toPlan(self, plan=None):
+        """The block the dialog describes, edited from plan."""
+        edited = super().toPlan(plan)
+        return pglBlockRandomRunPlan(name=edited.name, description=edited.description, taskName=edited.taskName, settingsName=edited.settingsName,
+                                     taskParameters=edited.taskParameters, runPlans=[item.name for item in self.runPlans if item.isSelected])
+
+
+#################################################################
 # pglSessionPlan: the run plans of a session
 #################################################################
 class pglSessionPlan(pglPlan):
@@ -341,6 +442,7 @@ class pglSessionPlan(pglPlan):
     memberKind = "run"
     orderTrait = "runOrder"
 
+    experimentPlan = Unicode("", visible=False, help="The name of the experiment plan the session plan is in (set when it is made, then kept)")
     color = Enum(list(PLAN_COLORS), default_value="blue", itemColors=PLAN_COLORS, help="The color the session plan is shown in (e.g. its box in the database viewer)")
     nRuns = Int(1, min=1, help="The number of runs in the session")
     runPlans = List(Unicode(), visible=False, help="The names of the run plans the session's runs are chosen from, each listed once (in no particular order; runOrder says which each run uses)")
@@ -371,4 +473,29 @@ class pglExperimentPlan(pglPlan):
     memberTrait = "sessionPlans"
     memberKind = "session"
 
-    sessionPlans = List(Unicode(), visible=False, help="The names of the experiment's session plans, in order")
+    sessionPlans = List(Unicode(), visible=False, help="The names of the experiment's session plans, in order (session plans made in it)")
+
+    # =====================================================================
+    def importPlans(self, plans, *, names=None, settings=None, settingsName=None):
+        """
+        Copy session and run plans of another experiment plan into this one
+        (saved), with the run plans the session plans hold: see
+        pglDatabase.copyPlans. The copies are independent of the originals.
+        Add them to sessionPlans (or a session plan's runPlans) to use them.
+
+        Args:
+            plans: the plans to copy: their IDs, getPlans records or loaded plans
+            names (dict): planID of an original: name of its copy (for one whose name this plan already has)
+
+        Returns:
+            dict: planID of each original copied: planID of its copy; None if they were not copied (with a warning)
+
+        Example:
+            vwfa = pglExperimentPlan.loadPlan("vwfa")
+            vwfa.importPlans(pglDatabase.getPlans("session", experimentPlan="pilot"))
+        """
+        from .pglDatabase import pglDatabase
+        if self.planID is None:
+            pglMessages.warning(f"Save experiment plan {self.name!r} first (savePlan), then import plans into it.")
+            return None
+        return pglDatabase.copyPlans(plans, self.planID, names=names, settings=settings, settingsName=settingsName)

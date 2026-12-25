@@ -197,6 +197,9 @@ class _pglBox(QGraphicsObject):
     COLORS = ("#273a2e", "#4f8a5b")  # (fill, border)
     # a deleted session's box: a dotted border, and the whole box paler
     faded = False
+    # a box filled in bands, left to right, of equal width: their (fill, border) colors (e.g. a block's run plans); None for one fill
+    stripes = None
+    STRIPEBORDER = "#c9ced6"
 
     # =====================================================================
     def __init__(self, key, title, detail, label, tooltip):
@@ -228,8 +231,24 @@ class _pglBox(QGraphicsObject):
         if self.faded: painter.setOpacity(0.6)
         pen = QPen(QColor("#4a8cff") if self.isSelected() else QColor(border), 2.5 if self.isSelected() else 1.2)
         if self.faded: pen.setStyle(Qt.DotLine); pen.setWidthF(pen.widthF() + 0.6)
-        painter.setPen(pen)
-        painter.setBrush(QBrush(fillColor))
+        if self.stripes:
+            # equal bands, each in its color (lighter when hovered or selected, as one fill is), inside one rounded border
+            outline = QPainterPath()
+            outline.addRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
+            painter.save()
+            painter.setClipPath(outline)
+            painter.setPen(Qt.NoPen)
+            for index, (stripeFill, _) in enumerate(self.stripes):
+                left, right = self.WIDTH * index / len(self.stripes), self.WIDTH * (index + 1) / len(self.stripes)
+                painter.setBrush(QBrush(QColor(stripeFill).lighter(150 if self.isSelected() else 125 if self.hovered else 100)))
+                painter.drawRect(QRectF(left, 0, right - left, self.HEIGHT))
+            painter.restore()
+            if not self.isSelected(): pen.setColor(QColor(self.STRIPEBORDER))
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+        else:
+            painter.setPen(pen)
+            painter.setBrush(QBrush(fillColor))
         painter.drawRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
 
         # title, details, and the label, dim at the right
@@ -372,7 +391,8 @@ class _pglBackBox(_pglBox):
 
         font = QFont(painter.font()); font.setPixelSize(13); font.setBold(True)
         painter.setFont(font); painter.setPen(color)
-        painter.drawText(QRectF(36, 0, self.WIDTH - 48, self.HEIGHT), Qt.AlignLeft | Qt.AlignVCenter, self.title)
+        title = QFontMetrics(font).elidedText(self.title, Qt.ElideRight, self.WIDTH - 48)
+        painter.drawText(QRectF(36, 0, self.WIDTH - 48, self.HEIGHT), Qt.AlignLeft | Qt.AlignVCenter, title)
 
 
 class _pglScanBox(_pglBox):
@@ -1011,21 +1031,39 @@ class _pglPlanBox(_pglBox):
         return fill.name(), border.name()
 
     # =====================================================================
-    def __init__(self, record, position=None, *, draggable=False):
+    @classmethod
+    def blockStripes(cls, record, colors):
+        """A block random run plan's bands: one per run plan, in its color (colors: the name of each of its run plans: its pglPlan.PLAN_COLORS name). None for other plans."""
+        if not record.get("block"): return None
+        return [cls.planColors(colors.get(name)) or cls.KINDCOLORS["run"] for name in record["members"]] or [cls.KINDCOLORS["run"]]
+
+    # =====================================================================
+    @staticmethod
+    def blockDetail(record):
+        """A block random run plan's detail line."""
+        nMembers = len(record["members"])
+        return f"Block random · {nMembers} run plan{'s' if nMembers != 1 else ''}" + (f": {', '.join(record['members'])}" if record["members"] else "")
+
+    # =====================================================================
+    def __init__(self, record, position=None, *, draggable=False, colors=None):
         # draggable: one of a session plan's run plans, to drag into its run order (they have no order of their own, so no number)
+        # colors: the color of each run plan, by name, for a block's bands
         self.record, self.position, self.draggable = record, position, draggable
         self.planID, kind = record["planID"], record["kind"]
-        # its color (a run or session plan's choice), else its kind's
+        # its color (a run or session plan's choice), else its kind's; a block's bands are its run plans' colors
         self.COLORS = self.planColors(record.get("color")) or self.KINDCOLORS[kind]
+        self.stripes = self.blockStripes(record, colors or {})
         members = record["members"]
-        if kind == "run": detail = f"{record['taskName'] or 'No task'} · {record['settingsName'] or 'no settings'}"
+        if record.get("block"): detail = self.blockDetail(record)
+        elif kind == "run": detail = f"{record['taskName'] or 'No task'} · {record['settingsName'] or 'no settings'}"
         else:
             memberKind = "session" if kind == "experiment" else "run"
             detail = f"{len(members)} {memberKind} plan{'s' if len(members) != 1 else ''}"
             if kind == "session": detail += f" · {record['nRuns']} run{'s' if record['nRuns'] != 1 else ''}"
             if record["description"]: detail += f" · {record['description']}"
-        lines = [f"{kind.capitalize()} plan {record['name']}"]
+        lines = [f"{'Block random run' if record.get('block') else kind.capitalize()} plan {record['name']}"]
         if record["description"]: lines.append(record["description"])
+        if record.get("block"): lines.append("Its runs are chosen from: " + (", ".join(members) or "none yet"))
         if kind == "run": lines += [f"Task: {record['taskName'] or 'none'}", f"Settings: {record['settingsName'] or 'none'}"]
         if record["usedBy"]: lines.append("Used in: " + ", ".join(record["usedBy"]))
         lines.append(f"Updated by {record['updatedBy']}, {self.formatTime(record['updatedAt'].astimezone() if record['updatedAt'] else None)}")
@@ -1068,14 +1106,16 @@ class _pglSlotBox(_pglBox):
     WIDTH = 320
 
     # =====================================================================
-    def __init__(self, index, record):
+    def __init__(self, index, record, *, colors=None):
+        # colors: the color of each run plan, by name, for a block's bands
         self.index, self.record, self.dropTarget = index, record, False
         label = f"run {index + 1}"
         if record is None:
             super().__init__(("slot", index), f"Run {index + 1}", "Not chosen yet", label, f"Run {index + 1}: not chosen yet\nDrag one of the run plans onto it")
             return
         self.COLORS = _pglPlanBox.planColors(record.get("color")) or _pglPlanBox.KINDCOLORS["run"]
-        detail = f"{record['taskName'] or 'No task'} · {record['settingsName'] or 'no settings'}"
+        self.stripes = _pglPlanBox.blockStripes(record, colors or {})
+        detail = _pglPlanBox.blockDetail(record) if record.get("block") else f"{record['taskName'] or 'No task'} · {record['settingsName'] or 'no settings'}"
         super().__init__(("slot", index), record["name"], detail, label,
                          f"Run {index + 1}: {record['name']}\nDrag it onto another run to swap them, or off the run order to clear it\nClick for its settings")
 
@@ -1099,6 +1139,37 @@ class _pglSlotBox(_pglBox):
         if self.dropTarget:
             painter.setPen(QPen(QColor("#4a8cff"), 3)); painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(rect, self.RADIUS, self.RADIUS)
+
+
+class _pglButtonBox(_pglBox):
+    """A button drawn with the boxes (e.g. a session plan's Save and Revert):
+    green when highlighted (something to do), dim and inert when not enabled.
+    action names it for _pglCatalogGraph.buttonPressed.
+    """
+    HEIGHT = 30
+    COLORS = ("#34373c", "#6b7078")
+    GREEN = ("#238636", "#2ea043")
+
+    # =====================================================================
+    def __init__(self, action, text, tooltip, width, *, enabled=True, highlighted=False):
+        self.action, self.enabled, self.highlighted, self.WIDTH = action, enabled, highlighted, width
+        super().__init__(None, text, "", "", tooltip)
+        # a button, not something to select and operate on
+        self.setFlags(QGraphicsItem.ItemIsFocusable)
+        if not enabled: self.setCursor(Qt.ArrowCursor)
+
+    # =====================================================================
+    def paint(self, painter, option, widget=None):
+        fill, border = self.GREEN if self.highlighted and self.enabled else self.COLORS
+        painter.setRenderHint(QPainter.Antialiasing)
+        if not self.enabled: painter.setOpacity(0.45)
+        hovered = self.hovered and self.enabled
+        painter.setPen(QPen(QColor(border).lighter(130 if hovered else 100), 1.2))
+        painter.setBrush(QBrush(QColor(fill).lighter(120 if hovered else 100)))
+        painter.drawRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), 6, 6)
+        font = QFont(painter.font()); font.setPixelSize(13); font.setBold(True)
+        painter.setFont(font); painter.setPen(QColor("#ffffff"))
+        painter.drawText(QRectF(0, 0, self.WIDTH, self.HEIGHT), Qt.AlignCenter, self.title)
 
 
 class _pglAddBox(_pglBox):
@@ -1144,7 +1215,8 @@ class _pglCatalogGraph(_pglHistoryGraph):
     run order, a box per run. Dragging a run plan onto a run sends
     slotDropped(("member", its name), run index); dragging a run onto
     another sends slotDropped(("slot", its index), the other's index), and
-    off the run order slotCleared(its index).
+    off the run order slotCleared(its index). Its Save and Revert buttons
+    above the runs send buttonPressed("save") and buttonPressed("revert").
     """
     boxClicked = Signal(object)
     boxActivated = Signal(object)
@@ -1152,8 +1224,9 @@ class _pglCatalogGraph(_pglHistoryGraph):
     addRequested = Signal()
     slotDropped = Signal(object, int)
     slotCleared = Signal(int)
+    buttonPressed = Signal(str)
     # a session plan's two columns (its run plans, and its run order): the width of their boxes, and the gap between them
-    SESSIONWIDTH, COLUMNGAP = 270, 50
+    SESSIONWIDTH, COLUMNGAP = 240, 40
 
     # =====================================================================
     def __init__(self):
@@ -1193,6 +1266,9 @@ class _pglCatalogGraph(_pglHistoryGraph):
             return
         if event.button() == Qt.LeftButton and isinstance(item, _pglAddBox):
             self.addRequested.emit()
+            return
+        if event.button() == Qt.LeftButton and isinstance(item, _pglButtonBox):
+            if item.enabled: self.buttonPressed.emit(item.action)
             return
         source = self.dragSourceOf(item) if event.button() == Qt.LeftButton else None
         self.dragSource, self.dragItem, self.dragStart = source, item if source else None, event.position().toPoint()
@@ -1245,18 +1321,29 @@ class _pglCatalogGraph(_pglHistoryGraph):
         else: QGraphicsView.mouseDoubleClickEvent(self, event)
 
     # =====================================================================
-    def setSessionPlan(self, members, slots, *, back, heading, add, membersHeading, orderHeading, selected=None):
+    def setSessionPlan(self, members, slots, *, back, heading, add, membersHeading, orderHeading, changed=False, selected=None):
         """A session plan: its run plans (members, _pglPlanBox to drag) in a column
         under the back box (back: (text, tooltip)) and heading, ending with the
         dashed box (add: (text, tooltip)); and beside them its run order, a box per
-        run (slots, _pglSlotBox), with arrows from each to the next. Selects the
-        box whose key is selected.
+        run (slots, _pglSlotBox), with arrows from each to the next. Save (green)
+        and Revert, beside the back box, are enabled once the run order is
+        changed (changed). Selects the box whose key is selected.
         """
         self.showMessage("")
         x, y = self.MARGIN, self.MARGIN
+        right = x + self.SESSIONWIDTH + self.COLUMNGAP
+        # the top row: the back box over the run plans, and Save and Revert (half as wide each) over the run order
         backBox = _pglBackBox(*back)
+        backBox.WIDTH = self.SESSIONWIDTH
         backBox.setPos(x, y)
         self.scene().addItem(backBox)
+        half = (self.SESSIONWIDTH - self.VGAP) / 2
+        buttons = (_pglButtonBox("save", "Save", "Save the run order in the database" if changed else "The run order is saved", half, enabled=changed, highlighted=changed),
+                   _pglButtonBox("revert", "Revert", "Go back to the run order as saved" if changed else "The run order is as saved", half, enabled=changed))
+        for index, button in enumerate(buttons):
+            button.HEIGHT = backBox.HEIGHT
+            button.setPos(right + index * (half + self.VGAP), y)
+            self.scene().addItem(button)
         y += backBox.HEIGHT + self.VGAP + 4
 
         def addText(text, color, left, top):
@@ -1267,7 +1354,6 @@ class _pglCatalogGraph(_pglHistoryGraph):
             return top + item.boundingRect().height() + self.VGAP
         y = addText(heading, "#eaecef", x, y)
         top = y
-        right = x + self.SESSIONWIDTH + self.COLUMNGAP
         # narrower boxes than elsewhere, so both columns fit beside the right pane
         for box in list(members) + list(slots): box.WIDTH = self.SESSIONWIDTH
 
@@ -1642,6 +1728,84 @@ class _pglCacheLimitsDialog(QDialog):
             self.problem.setText("Enter a positive number of GB, or leave it blank for no limit.")
             return
         super().accept()
+
+
+###########################################################################
+class _pglImportPlansDialog(QDialog):
+    """
+    Choose plans of another experiment plan to copy into one: the experiment
+    plan (a dropdown), then any number of its session plans, or of its run
+    plans (with blocks), as checkboxes. chosen() gives the planIDs checked.
+    """
+    # =====================================================================
+    def __init__(self, records, experimentID, kind, parent=None):
+        # records: pglDatabase.getPlans records; experimentID: the experiment plan to copy into; kind: "session" or "run"
+        from PySide6.QtWidgets import QDialogButtonBox, QListWidget
+        super().__init__(parent)
+        self.records, self.kind = records, kind
+        target = next(record for record in records if record["planID"] == experimentID)
+        self.setWindowTitle(f"Import {kind} plans")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        brought = "A session plan's run plans are copied with it." if kind == "session" else "A block's run plans are copied with it."
+        note = QLabel(f"Copy {kind} plans of another experiment plan into {target['name']!r}. The copies belong to {target['name']!r}: "
+                      f"changing them does not change the originals, nor the originals the copies. {brought}")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Experiment plan:"))
+        self.experiments = QComboBox()
+        for record in records:
+            if record["kind"] == "experiment" and record["planID"] != experimentID: self.experiments.addItem(record["name"], record["planID"])
+        row.addWidget(self.experiments, 1)
+        layout.addLayout(row)
+        layout.addWidget(QLabel(f"{kind.capitalize()} plans to import:"))
+        self.plans = QListWidget()
+        self.plans.setMinimumHeight(220)
+        layout.addWidget(self.plans, 1)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Import")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.experiments.currentIndexChanged.connect(self.fill)
+        self.plans.itemChanged.connect(self.updateButtons)
+        self.fill()
+
+    # =====================================================================
+    def fill(self):
+        """The chosen experiment plan's session or run plans, unchecked."""
+        from PySide6.QtWidgets import QListWidgetItem
+        from .pglPlan import PLAN_COLORS
+        self.plans.clear()
+        sourceID = self.experiments.currentData()
+        shown = [record for record in self.records if record["kind"] == self.kind and record["experimentPlanID"] == sourceID]
+        for record in shown:
+            if record["block"]: detail = _pglPlanBox.blockDetail(record)
+            elif self.kind == "run": detail = f"{record['taskName'] or 'no task'} · {record['settingsName'] or 'no settings'}"
+            else: detail = f"{record['nRuns']} run{'s' if record['nRuns'] != 1 else ''} · run plans: {', '.join(record['members']) or 'none'}"
+            item = QListWidgetItem(f"{record['name']}  —  {detail}")
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked)
+            item.setData(Qt.UserRole, record["planID"])
+            item.setToolTip(record["description"] or record["name"])
+            if record.get("color") in PLAN_COLORS: item.setIcon(_pglTraitsDialog._colorSwatch(PLAN_COLORS[record["color"]]))
+            self.plans.addItem(item)
+        if not shown:
+            item = QListWidgetItem(f"{self.experiments.currentText()!r} has no {self.kind} plans.")
+            item.setFlags(Qt.NoItemFlags)
+            self.plans.addItem(item)
+        self.updateButtons()
+
+    # =====================================================================
+    def chosen(self):
+        """The planIDs of the plans checked, in the order listed."""
+        return [self.plans.item(row).data(Qt.UserRole) for row in range(self.plans.count()) if self.plans.item(row).checkState() == Qt.Checked]
+
+    # =====================================================================
+    def updateButtons(self, *_):
+        from PySide6.QtWidgets import QDialogButtonBox
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(bool(self.chosen()))
 
 
 ###########################################################################
@@ -2059,6 +2223,7 @@ class pglDatabaseViewer(QDialog):
         self.catalogGraph.addRequested.connect(self.catalogAdd)
         self.catalogGraph.slotDropped.connect(self.orderDropped)
         self.catalogGraph.slotCleared.connect(self.orderCleared)
+        self.catalogGraph.buttonPressed.connect(self.orderButton)
         self.workspaceStack = QStackedWidget()
         self.workspaceStack.addWidget(self.sessionGraph)
         self.workspaceStack.addWidget(self.catalogGraph)
@@ -4745,8 +4910,21 @@ class pglDatabaseViewer(QDialog):
         return next((record for record in self.planRecords or [] if record["planID"] == planID), None)
 
     # =====================================================================
-    def planRecordNamed(self, name):
-        return next((record for record in self.planRecords or [] if record["name"] == name), None)
+    def openExperimentID(self):
+        """The planID of the experiment plan open (its session plans, or one of them), or None at the top level."""
+        return self.planPath[0][0] if self.planPath else None
+
+    # =====================================================================
+    def planRecordNamed(self, name, experimentID=None):
+        """The session or run plan named name in an experiment plan (experimentID; the one open if None): its record, or None."""
+        experimentID = self.openExperimentID() if experimentID is None else experimentID
+        return next((record for record in self.planRecords or [] if record["name"] == name and record["kind"] != "experiment" and record["experimentPlanID"] == experimentID), None)
+
+    # =====================================================================
+    def runColors(self, experimentID=None):
+        """The color of each run plan of an experiment plan (the one open if None), by name: for blocks' bands."""
+        experimentID = self.openExperimentID() if experimentID is None else experimentID
+        return {record["name"]: record["color"] for record in self.planRecords or [] if record["kind"] == "run" and record["experimentPlanID"] == experimentID}
 
     # =====================================================================
     def pipelineRecord(self, pipelineID):
@@ -4778,17 +4956,19 @@ class pglDatabaseViewer(QDialog):
         else: back = (f"Experiment plan {self.planRecord(self.planPath[0][0])['name']}", "Back to its session plans")
         if parent["kind"] == "session":
             # its run plans (to drag), and beside them its run order: a box per run
-            members = [_pglPlanBox(self.planRecordNamed(name), position, draggable=True) for position, name in enumerate(parent["members"])]
+            colors = self.runColors()
+            members = [_pglPlanBox(self.planRecordNamed(name), position, draggable=True, colors=colors) for position, name in enumerate(parent["members"])]
             order = self.sessionOrder(parent)
-            slots = [_pglSlotBox(index, self.planRecordNamed(name) if name else None) for index, name in enumerate(order)]
-            unsaved = "  (changed, not saved)" if parent["planID"] in self.orderEdits else ""
-            self.catalogGraph.setSessionPlan(members, slots, back=back, heading=f"Session plan {parent['name']}", selected=selected,
-                                             add=("Add run plan", "Add a run plan to choose runs from: a new one, or one already saved"),
+            slots = [_pglSlotBox(index, self.planRecordNamed(name) if name else None, colors=colors) for index, name in enumerate(order)]
+            changed = parent["planID"] in self.orderEdits
+            unsaved = "  (changed, not saved)" if changed else ""
+            self.catalogGraph.setSessionPlan(members, slots, back=back, heading=f"Session plan {parent['name']}", selected=selected, changed=changed,
+                                             add=("Add run plan", "Add a run plan to choose runs from: a new one, a block random one, one already saved, or one imported from another experiment plan"),
                                              membersHeading="Run plans: drag them onto the runs", orderHeading=f"Run order: {len(order)} run{'s' if len(order) != 1 else ''}{unsaved}")
             return
         boxes = [_pglPlanBox(self.planRecordNamed(name), position) for position, name in enumerate(parent["members"])]
         self.catalogGraph.setBoxes(boxes, back=back, heading=f"{parent['kind'].capitalize()} plan {parent['name']}: its {memberKind} plans, in order",
-                                   add=(f"Add {memberKind} plan", f"Add a {memberKind} plan at the end: a new one, or one already saved"), chained=True, selected=selected)
+                                   add=(f"Add {memberKind} plan", f"Add a {memberKind} plan at the end: a new one, one already saved, or one imported from another experiment plan"), chained=True, selected=selected)
 
     # =====================================================================
     def drawPipelines(self, selected=None):
@@ -4871,29 +5051,50 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def catalogAdd(self):
-        """The dashed box: make a new experiment plan, or add a session or run plan (new, or one saved already) at the end of the plan opened."""
+        """
+        The dashed box: make a new experiment plan; or add a session or run
+        plan at the end of the plan opened: a new one, one of its experiment
+        plan's already saved, or copies of plans imported from another
+        experiment plan. A session plan with run plans can also get a new
+        block random run plan.
+        """
+        from .pglPlan import pglBlockRandomRunPlan
         if self.catalogView != "plans": return
         if not self.planPath:
             plan = self.newPlan("experiment")
             if plan is not None: self.afterPlanChange(("plan", plan.planID, None))
             return
-        parentID = self.planPath[-1][0]
-        parentRecord = self.planRecord(parentID)
+        parentID, experimentID = self.planPath[-1][0], self.openExperimentID()
+        parentRecord, experiment = self.planRecord(parentID), self.planRecord(experimentID)
         memberKind = _pglPlanBox.MEMBERKINDS[parentRecord["kind"]]
-        newChoice = f"New {memberKind} plan…"
-        names = [record["name"] for record in self.planRecords or [] if record["kind"] == memberKind]
-        choice, accepted = QInputDialog.getItem(self, f"Add {memberKind} plan", f"Add to {parentRecord['kind']} plan {parentRecord['name']!r} (at the end):", [newChoice] + names, 0, False)
+        newChoice, blockChoice, importChoice = f"New {memberKind} plan…", "New block random run plan…", "Import from another experiment plan…"
+        choices = [newChoice]
+        # a block chooses among the session plan's ordinary run plans, so it needs some
+        ordinary = self.blockChoices(parentRecord)
+        if parentRecord["kind"] == "session" and ordinary: choices.append(blockChoice)
+        if any(record["kind"] == "experiment" and record["planID"] != experimentID for record in self.planRecords or []): choices.append(importChoice)
+        choices += [record["name"] for record in self.planRecords or [] if record["kind"] == memberKind and record["experimentPlanID"] == experimentID]
+        choice, accepted = QInputDialog.getItem(self, f"Add {memberKind} plan", f"Add to {parentRecord['kind']} plan {parentRecord['name']!r} (at the end):", choices, 0, False)
         if not accepted: return
+        if choice == importChoice:
+            self.importPlans(parentRecord, memberKind)
+            return
         if parentRecord["kind"] == "session" and choice in parentRecord["members"]:
             # a session plan's run plans are the runs' choices, each listed once
             QMessageBox.information(self, "Add run plan", f"{choice!r} is already one of the run plans of {parentRecord['name']!r}, so it was not added again.\n\n"
                                     "Each run plan is listed once, and can be used for any number of runs: drag it onto each run that uses it.")
             return
-        if choice == newChoice:
-            plan = self.newPlan(memberKind)
+        if choice in (newChoice, blockChoice):
+            if choice == blockChoice:
+                edit = lambda plan: plan.edit(ordinary)
+                plan = self.saveEditedPlan(edit(pglBlockRandomRunPlan(experimentPlan=experiment["name"])), "New block random run plan", edit=edit)
+            else: plan = self.newPlan(memberKind, experiment["name"])
             if plan is None: return
             choice, memberID = plan.name, plan.planID
-        else: memberID = self.planRecordNamed(choice)["planID"]
+        else:
+            chosen = self.planRecordNamed(choice)
+            if chosen is None: return
+            memberID = chosen["planID"]
         parent = self.loadPlanNow(parentID)
         if parent is None: return
         members = parent.getMembers() + [choice]
@@ -4901,10 +5102,107 @@ class pglDatabaseViewer(QDialog):
         if self.saveMembers(parent, f"Add {memberKind} plan"): self.afterPlanChange(("plan", memberID, len(members) - 1))
 
     # =====================================================================
-    def newPlan(self, kind):
-        """Make a plan of this kind in its dialog and save it (asking again while the save fails); returns it, or None."""
-        plan = pglDatabase._planClasses()[kind]().edit()
-        return self.saveEditedPlan(plan, f"New {kind} plan")
+    def blockChoices(self, parentRecord, record=None):
+        """The run plans a block can choose among: the ordinary run plans (not blocks) of the session plan it is in (parentRecord), or of its experiment plan (record's) if it is not in one shown."""
+        if parentRecord is not None and parentRecord["kind"] == "session": names, experimentID = parentRecord["members"], parentRecord["experimentPlanID"]
+        elif record is not None: names, experimentID = None, record["experimentPlanID"]
+        else: return []
+        runs = [plan for plan in self.planRecords or [] if plan["kind"] == "run" and not plan["block"] and plan["experimentPlanID"] == experimentID]
+        if names is None: return [plan["name"] for plan in runs]
+        ordinary = {plan["name"] for plan in runs}
+        return [name for name in names if name in ordinary]
+
+    # =====================================================================
+    def importPlans(self, parentRecord, kind):
+        """
+        Copy session plans (kind "session") or run plans ("run", blocks with
+        their run plans) of another experiment plan into the one open, chosen
+        in a dialog, and add the copies to parentRecord's plan. A copy whose
+        name the experiment plan has already asks for another name; Cancel
+        there leaves that plan out (and the plans that need it).
+        """
+        experimentID = self.openExperimentID()
+        experiment = self.planRecord(experimentID)
+        dialog = _pglImportPlansDialog(self.planRecords or [], experimentID, kind, self)
+        if dialog.exec() != QDialog.Accepted: return
+        chosen = dialog.chosen()
+        if not chosen: return
+        byID = {record["planID"]: record for record in self.planRecords or []}
+        sourceID = byID[chosen[0]]["experimentPlanID"]
+        source = self.planRecord(sourceID)["name"]
+        held = lambda record: [member for member in (self.planRecordNamed(name, sourceID) for name in record["members"]) if member is not None]
+        # the plans copied: those chosen and those they hold (a session plan's run plans, a block's), each after those it holds
+        copied, seen = [], set()
+        def visit(record):
+            if record["planID"] in seen: return
+            seen.add(record["planID"])
+            for member in held(record): visit(member)
+            copied.append(record)
+        for planID in chosen: visit(byID[planID])
+        # their names: one the experiment plan has already asks for another (Cancel leaves it out, and the plans that hold it)
+        taken = {record["name"] for record in self.planRecords or [] if record["kind"] != "experiment" and record["experimentPlanID"] == experimentID}
+        names, skipped, notes = {}, set(), []
+        for record in copied:
+            kindName = "block random run" if record["block"] else record["kind"]
+            missing = [member["name"] for member in held(record) if member["planID"] in skipped]
+            if missing:
+                skipped.add(record["planID"])
+                notes.append(f"The {kindName} plan {record['name']!r} was not imported: it needs {', '.join(repr(name) for name in missing)}, which {'was' if len(missing) == 1 else 'were'} not.")
+                continue
+            name = record["name"]
+            while name in taken:
+                answer, accepted = QInputDialog.getText(self, "Name taken", f"Experiment plan {experiment['name']!r} already has a plan named {name!r}.\n\n"
+                                                        f"Give the copy of the {kindName} plan {record['name']!r} (from {source!r}) another name, or Cancel to not import it:",
+                                                        QLineEdit.Normal, self.freeName(f"{record['name']} ({source})", taken))
+                if not accepted:
+                    name = None
+                    break
+                name = answer.strip() or name
+            if name is None:
+                skipped.add(record["planID"])
+                continue
+            taken.add(name)
+            names[record["planID"]] = name
+        chosen = [planID for planID in chosen if planID not in skipped]
+        if not chosen:
+            QMessageBox.information(self, f"Import {kind} plans", "Nothing was imported." + ("\n\n" + "\n".join(notes) if notes else ""))
+            return
+        with self.busy(), pglMessages.collectWarnings() as warnings:
+            copies = pglDatabase.copyPlans(chosen, experimentID, names={planID: name for planID, name in names.items() if name != byID[planID]["name"]},
+                                           settingsName=self.databaseName(), postgres=self.connectedPostgres)
+        if copies is None:
+            QMessageBox.warning(self, f"Import {kind} plans", "The plans were not imported.\n\n" + "\n\n".join(warnings))
+            self.afterPlanChange(None)
+            return
+        # the copies in the plan open: an experiment plan's session plans (at the end), or a session plan's run plans (a block's with it)
+        added = [names[planID] for planID in chosen]
+        if kind == "run":
+            for planID in chosen:
+                added += [names[member["planID"]] for member in held(byID[planID])]
+        parent = self.loadPlanNow(parentRecord["planID"])
+        if parent is not None:
+            members = parent.getMembers()
+            members += [name for name in dict.fromkeys(added) if kind == "session" or name not in members]
+            setattr(parent, parent.memberTrait, members)
+            self.saveMembers(parent, f"Import {kind} plans")
+        if notes: QMessageBox.information(self, f"Import {kind} plans", "\n\n".join(notes))
+        self.afterPlanChange(None)
+
+    # =====================================================================
+    @staticmethod
+    def freeName(name, taken):
+        """name, or with " 2" (then " 3", …) added, so it is not one of taken."""
+        candidate, number = name, 2
+        while candidate in taken:
+            candidate, number = f"{name} {number}", number + 1
+        return candidate
+
+    # =====================================================================
+    def newPlan(self, kind, experimentName=None):
+        """Make a plan of this kind (a session or run plan in the experiment plan named experimentName) in its dialog and save it (asking again while the save fails); returns it, or None."""
+        plan = pglDatabase._planClasses()[kind]()
+        if kind != "experiment": plan.experimentPlan = experimentName
+        return self.saveEditedPlan(plan.edit(), f"New {kind} plan")
 
     # =====================================================================
     def loadPlanNow(self, planID):
@@ -4915,15 +5213,15 @@ class pglDatabaseViewer(QDialog):
         return plan
 
     # =====================================================================
-    def saveEditedPlan(self, plan, title):
-        """Save an edited plan (None: cancelled). While the save fails (e.g. the name is taken), say why and offer to edit it again, keeping the edits. Returns the plan saved, or None."""
+    def saveEditedPlan(self, plan, title, *, edit=None):
+        """Save an edited plan (None: cancelled). While the save fails (e.g. the name is taken), say why and offer to edit it again (with edit(plan), default plan.edit()), keeping the edits. Returns the plan saved, or None."""
         while plan is not None:
             with self.busy(), pglMessages.collectWarnings() as warnings:
                 planID = pglDatabase.savePlan(plan, settingsName=self.databaseName(), postgres=self.connectedPostgres)
             if planID is not None: return plan
             answer = QMessageBox.warning(self, title, "The plan was not saved.\n\n" + "\n\n".join(warnings) + "\n\nEdit it again?", QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
             if answer != QMessageBox.Yes: return None
-            plan = plan.edit()
+            plan = edit(plan) if edit is not None else plan.edit()
         return None
 
     # =====================================================================
@@ -4941,14 +5239,17 @@ class pglDatabaseViewer(QDialog):
         self.loadCatalog(selected)
 
     # =====================================================================
-    def planUses(self, name):
-        """How many times plans hold the plan named name (twice in one session plan counts twice)."""
-        return sum(record["members"].count(name) for record in self.planRecords or [])
+    def planUses(self, record):
+        """How many times plans of its experiment plan hold the plan of record (twice in one experiment plan counts twice)."""
+        if record["kind"] == "experiment": return 0
+        scope = lambda plan: plan["planID"] if plan["kind"] == "experiment" else plan["experimentPlanID"]
+        return sum(plan["members"].count(record["name"]) for plan in self.planRecords or [] if scope(plan) == record["experimentPlanID"])
 
     # =====================================================================
-    def uniquePlanName(self, name):
-        """name with " copy" (then " copy 2", …) added, so no plan has it."""
-        names = {record["name"] for record in self.planRecords or []}
+    def uniquePlanName(self, name, experimentID=None):
+        """name with " copy" (then " copy 2", …) added, so no plan has it where names are unique: an experiment plan (experimentID), or among experiment plans (None)."""
+        if experimentID is None: names = {record["name"] for record in self.planRecords or [] if record["kind"] == "experiment"}
+        else: names = {record["name"] for record in self.planRecords or [] if record["kind"] != "experiment" and record["experimentPlanID"] == experimentID}
         candidate, number = f"{name} copy", 2
         while candidate in names:
             candidate, number = f"{name} copy {number}", number + 1
@@ -4972,13 +5273,15 @@ class pglDatabaseViewer(QDialog):
         record = self.planRecord(planID)
         plan = self.catalogItems.get(("plan", planID), (None, None))[0]
         if record is None or plan is None: return
-        uses, parentID = self.planUses(record["name"]), self.planParent(key)
+        uses, parentID = self.planUses(record), self.planParent(key)
         parentRecord = self.planRecord(parentID) if parentID is not None else None
         answer = self.askSharedEdit(record, uses, parentRecord) if uses > 1 else "ok"
         if answer is None: return
         cloning = answer == "clone"
-        if cloning: plan = plan.clone(self.uniquePlanName(plan.name))
-        saved = self.saveEditedPlan(plan.edit(), f"Clone {record['kind']} plan" if cloning else f"Edit {record['kind']} plan")
+        if cloning: plan = plan.clone(self.uniquePlanName(plan.name, record["experimentPlanID"]))
+        # a block chooses among the run plans there are now (of the session plan it was clicked in)
+        edit = (lambda edited: edited.edit(self.blockChoices(parentRecord, record))) if record["block"] else (lambda edited: edited.edit())
+        saved = self.saveEditedPlan(edit(plan), f"Clone {record['kind']} plan" if cloning else f"Edit {record['kind']} plan", edit=edit)
         if saved is None: return
         if cloning and parentRecord is not None:
             # the copy in place of this one, in the plan it was clicked in
@@ -5056,15 +5359,34 @@ class pglDatabaseViewer(QDialog):
         if record is None or record["planID"] not in self.orderEdits: return True
         answer = self.askSaveOrder(record)
         if answer is None: return False
-        if answer == "save":
-            plan = self.loadPlanNow(record["planID"])
-            if plan is None: return False
-            plan.runOrder = self.sessionOrder(record)
-            if not self.saveMembers(plan, "Save session plan"): return False
-            self.forgetCatalogItems()
-            self.loadCatalog()
+        if answer == "save": return self.saveSessionOrder(record)
         self.orderEdits.pop(record["planID"], None)
         return True
+
+    # =====================================================================
+    def saveSessionOrder(self, record):
+        """Save a session plan's run order as changed here; returns whether it was saved (if not, a warning box says why)."""
+        plan = self.loadPlanNow(record["planID"])
+        if plan is None: return False
+        plan.runOrder = self.sessionOrder(record)
+        if not self.saveMembers(plan, "Save session plan"): return False
+        self.orderEdits.pop(record["planID"], None)
+        # shown as saved at once; the plans are read again for the rest (who changed it, when)
+        record["order"] = plan.getRunOrder()
+        self.forgetCatalogItems()
+        self.loadCatalog()
+        return True
+
+    # =====================================================================
+    def orderButton(self, action):
+        """The run order's Save (save it, staying on the session plan) or Revert (drop the changes made here)."""
+        record = self.openSessionRecord()
+        if record is None or record["planID"] not in self.orderEdits: return
+        if action == "save":
+            if not self.saveSessionOrder(record): return
+        else: self.orderEdits.pop(record["planID"], None)
+        self.drawPlans(self.catalogShown)
+        if self.catalogShown is not None and self.catalogShown[0] == "plan" and self.catalogShown[1] == record["planID"]: self.showCatalogDetails(self.catalogShown)
 
     # =====================================================================
     def done(self, result):
@@ -5118,7 +5440,9 @@ class pglDatabaseViewer(QDialog):
         record = self.planRecord(key[1])
         if record is None: return
         box = QMessageBox(QMessageBox.Warning, "Delete plan", f"Delete the {record['kind']} plan {record['name']!r}?", QMessageBox.Yes | QMessageBox.Cancel, self)
-        box.setInformativeText("It is removed from the database. The plans it holds are kept." if record["members"] else "It is removed from the database.")
+        inside = sum(plan["kind"] != "experiment" and plan["experimentPlanID"] == record["planID"] for plan in self.planRecords or [])
+        if record["kind"] == "experiment" and inside: box.setInformativeText(f"It is removed from the database, with the {inside} session and run plan{'s' if inside != 1 else ''} in it.")
+        else: box.setInformativeText("It is removed from the database. The plans it holds are kept." if record["members"] else "It is removed from the database.")
         box.button(QMessageBox.Yes).setText("Delete")
         box.setDefaultButton(QMessageBox.Cancel)
         if box.exec() != QMessageBox.Yes: return
@@ -5201,6 +5525,7 @@ class pglDatabaseViewer(QDialog):
             self.showPaneMessage("")
             return
         kind = record["kind"]
+        kindName = "block random run" if record["block"] else kind
         item = self.catalogItems.get(("plan", planID))
         if item is None: self.loadCatalogItem(("plan", planID))
         plan, problem = item if item is not None else (None, None)
@@ -5229,19 +5554,24 @@ class pglDatabaseViewer(QDialog):
                 parameters = self.printedText(plan.taskParameters).strip("\n") if plan.taskParameters is not None else f"The defaults of {plan.taskName or 'its task'} (Edit… sets them)"
                 self.addPaneText(layout, parameters, heading="Task parameters")
         memberKind = _pglPlanBox.MEMBERKINDS.get(kind)
+        if record["block"]:
+            self.addPaneText(layout, "\n".join(record["members"]) or "None yet: Edit… chooses them.", heading="Run plans in the block")
         if kind == "session":
-            self.addPaneText(layout, "\n".join(record["members"]) or "None yet: double-click it, then Add run plan.", heading="Run plans")
+            blocks = {plan["name"]: plan["members"] for plan in self.planRecords or [] if plan["block"] and plan["experimentPlanID"] == record["experimentPlanID"]}
+            runPlans = [name + (f" (block random: {', '.join(blocks[name])})" if name in blocks else "") for name in record["members"]]
+            self.addPaneText(layout, "\n".join(runPlans) or "None yet: double-click it, then Add run plan.", heading="Run plans")
             order = "\n".join(f"{number}. {name or '(not chosen yet)'}" for number, name in enumerate(self.sessionOrder(record), 1))
             self.addPaneText(layout, order + ("\n\nChanged here, not saved yet: saving is offered on leaving the session plan." if planID in self.orderEdits else ""), heading="Run order")
         elif memberKind:
             members = "\n".join(f"{number}. {name}" for number, name in enumerate(record["members"], 1)) or f"None yet: double-click it, then Add {memberKind} plan."
             self.addPaneText(layout, members, heading=f"{memberKind.capitalize()} plans")
         if kind != "experiment":
-            uses = self.planUses(record["name"])
+            uses = self.planUses(record)
             usedIn = ", ".join(record["usedBy"]) + (f" ({uses} times)" if uses > len(record["usedBy"]) else "") if record["usedBy"] else f"Not in any {'session' if kind == 'run' else 'experiment'} plan."
             self.addPaneText(layout, usedIn, heading="Used in")
+            self.addPaneText(layout, record["experimentPlan"], heading="Experiment plan")
         self.addPaneText(layout, self.catalogDates(record), heading="Saved")
-        self.showCatalogPage(f"{kind.capitalize()} plan: {record['name']}", page, dialogs=plan is not None)
+        self.showCatalogPage(f"{kindName.capitalize()} plan: {record['name']}", page, dialogs=plan is not None)
 
     # =====================================================================
     @staticmethod
