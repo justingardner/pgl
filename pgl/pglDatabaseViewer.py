@@ -233,8 +233,7 @@ class _pglBox(QGraphicsObject):
         if self.isSelected(): fillColor = QColor(fill).lighter(150)
         painter.setRenderHint(QPainter.Antialiasing)
         if self.faded: painter.setOpacity(0.6)
-        pen = QPen(QColor("#4a8cff") if self.isSelected() else QColor(border), 2.5 if self.isSelected() else 1.2)
-        if self.faded: pen.setStyle(Qt.DotLine); pen.setWidthF(pen.widthF() + 0.6)
+        pen = self.borderPen(border)
         if self.stripes:
             # equal bands, each in its color (lighter when hovered or selected, as one fill is), inside one rounded border
             outline = QPainterPath()
@@ -268,6 +267,13 @@ class _pglBox(QGraphicsObject):
         painter.setPen(QColor("#7d838c"))
         painter.drawText(QRectF(12, 8, self.WIDTH - 24, 18), Qt.AlignRight | Qt.AlignVCenter, self.label)
         if self.dropTarget: self.paintDropTarget(painter)
+
+    # =====================================================================
+    def borderPen(self, border):
+        """The box's outline: its border color (blue and thicker when selected), dotted when faded."""
+        pen = QPen(QColor("#4a8cff") if self.isSelected() else QColor(border), 2.5 if self.isSelected() else 1.2)
+        if self.faded: pen.setStyle(Qt.DotLine); pen.setWidthF(pen.widthF() + 0.6)
+        return pen
 
     # =====================================================================
     def paintDropTarget(self, painter):
@@ -337,6 +343,102 @@ class _pglCheckpointBox(_pglBox):
         """e.g. "Deleted by jlg, Dec 23, 2026  14:02" (who, if recorded)."""
         when = cls.formatTime(record["deletedAt"].astimezone()) if record.get("deletedAt") is not None else "at an unknown time"
         return f"Deleted by {record['deletedBy']}, {when}" if record.get("deletedBy") else f"Deleted {when}"
+
+
+class _pglActionRunBox(_pglBox):
+    """A pipeline running on a session (pglActionRunner), after its input session: a dashed outline that moves while it
+    runs, with the step running and for how long; red if it failed or was lost, grey if cancelled.
+
+    record is one of pglActionRunner._readRuns's records, with readAt (time.monotonic() when it was read), so the
+    times shown count on between reads.
+    """
+    ACTIVECOLORS = ("#2f3036", "#e0b050")
+    FAILEDCOLORS = ("#3d2626", "#d0605a")
+    CANCELLEDCOLORS = ("#2c2e33", "#8b9099")
+    ACTIVE = ("starting", "running", "cancelling", "silent")
+    # how far the outline's dashes have moved (in pen widths), shared by every running box (_pglSessionGraph.animateRuns)
+    phase = 0.0
+
+    # =====================================================================
+    def __init__(self, record):
+        super().__init__(("run", record["runID"]), "", "", "", "")
+        # a run's box is not selected with the sessions: what is done with selected sessions does not apply to it
+        self.setFlag(QGraphicsItem.ItemIsSelectable, False)
+        self.setRecord(record)
+
+    # =====================================================================
+    def setRecord(self, record):
+        """Show newer details of the run."""
+        self.record, self.runID = record, record["runID"]
+        condition = record["condition"]
+        self.COLORS = self.ACTIVECOLORS if condition in self.ACTIVE else self.CANCELLEDCOLORS if condition == "cancelled" else self.FAILEDCOLORS
+        self.title = record["pipelineName"]
+        self.label = self.stepText(record) or condition
+        self.detail = self.describe(record)
+        self.setToolTip(self.tooltip(record))
+        self.update()
+
+    # =====================================================================
+    @property
+    def animating(self):
+        return self.record["condition"] in ("starting", "running", "cancelling")
+
+    # =====================================================================
+    @staticmethod
+    def stepText(record):
+        """e.g. "3/6": the step running (or where it stopped), of how many; "" before its first step."""
+        if record["stepIndex"] is None or not record["stepCount"]: return ""
+        return f"{record['stepIndex'] + 1}/{record['stepCount']}"
+
+    # =====================================================================
+    @staticmethod
+    def since(record, key):
+        """A duration from the record (runSeconds, stepSeconds, silenceSeconds), counted on since it was read while the run goes on."""
+        seconds = record.get(key)
+        if seconds is None: return None
+        if record["condition"] in _pglActionRunBox.ACTIVE: seconds += time.monotonic() - record.get("readAt", time.monotonic())
+        return seconds
+
+    # =====================================================================
+    @classmethod
+    def describe(cls, record):
+        """The box's detail line."""
+        condition, duration = record["condition"], _pglActionBox.shortDuration
+        step = record["stepName"]
+        if condition == "starting": return "Starting…"
+        if condition == "running":
+            if step is None: return f"{record['progressText'] or 'Running'} · {duration(cls.since(record, 'runSeconds'))}"
+            return f"{step} · {duration(cls.since(record, 'stepSeconds'))}"
+        if condition == "cancelling": return f"Cancelling… · {step or ''}".rstrip(" ·")
+        if condition == "silent": return f"Not responding · last heard {duration(cls.since(record, 'silenceSeconds'))} ago"
+        if condition == "cancelled": return f"Cancelled at {step}" if step else "Cancelled"
+        if condition == "lost": return "Lost: its process ended"
+        return f"Failed at {step}" if step else "Failed"
+
+    # =====================================================================
+    @classmethod
+    def tooltip(cls, record):
+        lines = [f"Run {record['runID']}: pipeline {record['pipelineName']!r} on checkpoint {record['inputSessionID']}",
+                 f"Saves its result as checkpoint {record['checkpointName']!r}"]
+        if record["host"]: lines.append(f"Running on {record['host']} (process {record['pid']})")
+        if record["error"]: lines.append(record["error"].splitlines()[0])
+        lines.append("Double-click for its steps" + (" and Cancel" if record["condition"] in cls.ACTIVE else ""))
+        return "\n".join(lines)
+
+    # =====================================================================
+    def borderPen(self, border):
+        """Dashed: moving round the box while the run goes on (phase), still once it has ended."""
+        pen = QPen(QColor(border), 1.8)
+        pen.setStyle(Qt.CustomDashLine)
+        pen.setDashPattern([4.0, 3.0])
+        if self.animating: pen.setDashOffset(-_pglActionRunBox.phase)
+        return pen
+
+    # =====================================================================
+    def paint(self, painter, option, widget=None):
+        # the times count on between reads
+        if self.record["condition"] in self.ACTIVE: self.detail = self.describe(self.record)
+        super().paint(painter, option, widget)
 
 
 class _pglRunBox(_pglBox):
@@ -491,12 +593,17 @@ class _pglSessionGraph(QGraphicsView):
     sessionActivated = Signal(object)
     # a session's box right-clicked (or Control-clicked, or two-finger clicked): its record, and where to put its menu
     sessionMenuRequested = Signal(object, QPoint)
+    # a pipeline run's box (pglActionRunner) double-clicked, or right-clicked: its record (and where to put its menu)
+    actionRunActivated = Signal(object)
+    actionRunMenuRequested = Signal(object, QPoint)
     backRequested = Signal()
     runClicked = Signal(int)
     scanClicked = Signal(int)
     scansActivated = Signal(list)
     scanModeChanged = Signal(str)
     HGAP, VGAP, ROOTGAP, MARGIN = 44, 10, 12, 18
+    # how often a running run's outline moves (its times count on with it)
+    RUN_ANIMATION_MS = 90
     # the scans column: (mode, header text)
     SCAN_MODES = (("all", "All scans"), ("matched", "Matched scans"))
 
@@ -513,6 +620,12 @@ class _pglSessionGraph(QGraphicsView):
         # which scans the run view shows ("all" or "matched"), and what it last drew, to redraw on a change
         self.scanMode = "all"
         self.shownRuns = None
+        # the sessions last drawn (setSessions), and the pipeline runs drawn after their input sessions (setActionRuns),
+        # whose running boxes' outlines move (animateRuns)
+        self.shownSessions, self.actionRuns = None, []
+        self.runAnimation = QTimer(self)
+        self.runAnimation.setInterval(self.RUN_ANIMATION_MS)
+        self.runAnimation.timeout.connect(self.animateRuns)
         # quiets selectionChanged while setSessions rebuilds the boxes; blocking all
         # scene signals instead would keep the scrollbars from following the scene size
         self.redrawing = False
@@ -569,12 +682,17 @@ class _pglSessionGraph(QGraphicsView):
             self.sessionMenuRequested.emit(box.record, event.globalPos())
             event.accept()
             return
+        if isinstance(box, _pglActionRunBox):
+            self.actionRunMenuRequested.emit(box.record, event.globalPos())
+            event.accept()
+            return
         super().contextMenuEvent(event)
 
     # =====================================================================
     def mouseDoubleClickEvent(self, event):
         box = self.itemAt(event.position().toPoint())
         if isinstance(box, _pglCheckpointBox): self.sessionActivated.emit(box.sessionID)
+        elif isinstance(box, _pglActionRunBox): self.actionRunActivated.emit(box.record)
         elif isinstance(box, _pglScanBox) and event.button() == Qt.LeftButton:
             # the double-clicked scan, with the others that were selected with it
             scans = self.scansAtPress if box.scanIndex in self.scansAtPress else [box.scanIndex]
@@ -599,6 +717,7 @@ class _pglSessionGraph(QGraphicsView):
         """Clear the boxes and show text instead (e.g. "Loading sessions…")."""
         self.scene().clear()
         self.boxes = {}
+        self.runAnimation.stop()
         if text:
             item = QGraphicsSimpleTextItem(text)
             item.setBrush(QColor("#9aa0a6"))
@@ -614,8 +733,10 @@ class _pglSessionGraph(QGraphicsView):
 
     # =====================================================================
     def setSessions(self, records):
-        """Draw records (from pglDatabase._readExperimentSessions), keeping the selection where possible."""
+        """Draw records (from pglDatabase._readExperimentSessions), keeping the selection where possible, with the
+        pipeline runs (setActionRuns) after their input sessions."""
         self.shownRuns = None
+        self.shownSessions = records
         selected = set(self.selectedSessionIDs())
         self.redrawing = True
         try:
@@ -629,50 +750,99 @@ class _pglSessionGraph(QGraphicsView):
                 if record["parentID"] in byID: children[record["parentID"]].append(record["sessionID"])
                 else: roots.append(record["sessionID"])
 
+            # pipeline runs come after their input sessions' checkpoints, as if derived from them
+            runsByInput = {}
+            for run in self.actionRuns:
+                if run["inputSessionID"] in byID: runsByInput.setdefault(run["inputSessionID"], []).append(run)
+            runRecords = {("run", run["runID"]): run for runs in runsByInput.values() for run in runs}
+
             # columns follow derivation; the first child stays on its parent's row
             positions = {}
             def place(sessionID, column, row, rootIndex):
                 positions[sessionID] = (column, row, rootIndex)
                 lastRow = row
-                for index, childID in enumerate(sorted(children[sessionID])):
-                    lastRow = place(childID, column + 1, row if index == 0 else lastRow + 1, rootIndex)
+                childKeys = sorted(children[sessionID]) + [("run", run["runID"]) for run in sorted(runsByInput.get(sessionID, []), key=lambda run: run["runID"])]
+                for index, childKey in enumerate(childKeys):
+                    childRow = row if index == 0 else lastRow + 1
+                    if childKey in runRecords:
+                        positions[childKey] = (column + 1, childRow, rootIndex)
+                        lastRow = childRow
+                    else:
+                        lastRow = place(childKey, column + 1, childRow, rootIndex)
                 return lastRow
             row = 0
             for rootIndex, rootID in enumerate(roots):
                 row = place(rootID, 0, row, rootIndex) + 1
 
             width, height = _pglCheckpointBox.WIDTH, _pglCheckpointBox.HEIGHT
-            for sessionID, (column, row, rootIndex) in positions.items():
-                box = _pglCheckpointBox(byID[sessionID])
+            for key, (column, row, rootIndex) in positions.items():
+                box = _pglActionRunBox(runRecords[key]) if key in runRecords else _pglCheckpointBox(byID[key])
                 box.setPos(self.MARGIN + column * (width + self.HGAP), self.MARGIN + row * (height + self.VGAP) + rootIndex * self.ROOTGAP)
-                box.setSelected(sessionID in selected)
+                if key not in runRecords: box.setSelected(key in selected)
                 self.scene().addItem(box)
-                self.boxes[sessionID] = box
+                self.boxes[key] = box
 
-            # arrows from each checkpoint to those derived from it, behind the boxes; dotted and paler to a deleted one
-            for parentID, childIDs in children.items():
-                for childID in childIDs:
+            # arrows from each checkpoint to those derived from it, behind the boxes; dotted and paler to a deleted one,
+            # dashed to a pipeline run (in its box's color)
+            links = [(parentID, childID) for parentID, childIDs in children.items() for childID in childIDs]
+            links += [(run["inputSessionID"], key) for key, run in runRecords.items()]
+            for parentID, childID in links:
+                if childID in runRecords:
+                    color = QColor(self.boxes[childID].COLORS[1])
+                    pen = QPen(color, 1.4, Qt.DashLine)
+                else:
                     deleted = bool(byID[childID].get("deleted"))
                     color = QColor("#8b9099") if not deleted else QColor("#5d6168")
                     pen = QPen(color, 1.4 if not deleted else 1.6, Qt.DotLine if deleted else Qt.SolidLine)
-                    parent, child = self.boxes[parentID].pos(), self.boxes[childID].pos()
-                    start = QPointF(parent.x() + width, parent.y() + height / 2)
-                    end = QPointF(child.x() - 2, child.y() + height / 2)
-                    path = QPainterPath(start)
-                    if abs(start.y() - end.y()) > 1:
-                        elbow = start.x() + self.HGAP / 2
-                        path.lineTo(elbow, start.y()); path.lineTo(elbow, end.y())
-                    path.lineTo(end.x() - 6, end.y())
-                    line = QGraphicsPathItem(path)
-                    line.setPen(pen); line.setZValue(-1)
-                    self.scene().addItem(line)
-                    head = QGraphicsPolygonItem(QPolygonF([end, QPointF(end.x() - 7, end.y() - 4), QPointF(end.x() - 7, end.y() + 4)]))
-                    head.setPen(QPen(Qt.NoPen)); head.setBrush(color); head.setZValue(-1)
-                    self.scene().addItem(head)
+                parent, child = self.boxes[parentID].pos(), self.boxes[childID].pos()
+                start = QPointF(parent.x() + width, parent.y() + height / 2)
+                end = QPointF(child.x() - 2, child.y() + height / 2)
+                path = QPainterPath(start)
+                if abs(start.y() - end.y()) > 1:
+                    elbow = start.x() + self.HGAP / 2
+                    path.lineTo(elbow, start.y()); path.lineTo(elbow, end.y())
+                path.lineTo(end.x() - 6, end.y())
+                line = QGraphicsPathItem(path)
+                line.setPen(pen); line.setZValue(-1)
+                self.scene().addItem(line)
+                head = QGraphicsPolygonItem(QPolygonF([end, QPointF(end.x() - 7, end.y() - 4), QPointF(end.x() - 7, end.y() + 4)]))
+                head.setPen(QPen(Qt.NoPen)); head.setBrush(color); head.setZValue(-1)
+                self.scene().addItem(head)
             self.fitScene()
+            self.animateWhileRunning()
         finally:
             self.redrawing = False
         self.selectionChanged.emit(self.selectedKeys())
+
+    # =====================================================================
+    def setActionRuns(self, runs):
+        """The pipeline runs to draw after their input sessions (pglActionRunner._readRuns records): redrawn if they come
+        or go (or move), else their boxes show the newer details."""
+        drawn = {key: box for key, box in self.boxes.items() if isinstance(box, _pglActionRunBox)}
+        self.actionRuns = list(runs)
+        if self.shownRuns is not None or self.shownSessions is None: return
+        shownIDs = {record["sessionID"] for record in self.shownSessions}
+        wanted = {("run", run["runID"]): run for run in self.actionRuns if run["inputSessionID"] in shownIDs}
+        # a box's colors, and its arrow's, follow its condition: a change of condition redraws too
+        if set(wanted) != set(drawn) or any((drawn[key].record["inputSessionID"], drawn[key].record["condition"]) != (run["inputSessionID"], run["condition"]) for key, run in wanted.items()):
+            self.setSessions(self.shownSessions)
+            return
+        for key, run in wanted.items(): drawn[key].setRecord(run)
+        self.animateWhileRunning()
+
+    # =====================================================================
+    def animateWhileRunning(self):
+        """Move the outlines of running runs' boxes (only while there are some)."""
+        running = any(isinstance(box, _pglActionRunBox) and box.animating for box in self.boxes.values())
+        if running and not self.runAnimation.isActive(): self.runAnimation.start()
+        elif not running: self.runAnimation.stop()
+
+    # =====================================================================
+    def animateRuns(self):
+        """One step of the running boxes' moving outlines (and their times)."""
+        _pglActionRunBox.phase = (_pglActionRunBox.phase + 0.35) % 7.0
+        for box in self.boxes.values():
+            if isinstance(box, _pglActionRunBox) and box.animating: box.update()
 
     # =====================================================================
     def updateRun(self, record):
@@ -2014,6 +2184,232 @@ class _pglImportPlansDialog(QDialog):
 
 
 ###########################################################################
+class _pglApplyPipelineDialog(QDialog):
+    """
+    Apply pipeline… (a session's menu): which saved pipeline to run on the
+    session, and the name of the checkpoint its result is saved as, filled in
+    with the pipeline's name whenever one is chosen (and editable). The
+    pipelines are read on a thread as it opens. values() gives
+    (pipelineID, pipeline name, checkpoint name).
+    """
+    pipelinesRead = Signal(object, str)
+
+    # =====================================================================
+    def __init__(self, parent, sessionID, postgres):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout, QListWidget
+        super().__init__(parent)
+        self.setWindowTitle("Apply pipeline")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        note = QLabel(f"Run a saved pipeline on session {sessionID}. It runs in a process of its own, which goes on if the viewer is closed, "
+                      f"and its result is saved as a new checkpoint after session {sessionID}. Meanwhile it shows as a box after the session; "
+                      "double-click that for its steps, or to cancel it.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addWidget(QLabel("Pipeline:"))
+        self.pipelines = QListWidget()
+        self.pipelines.setMinimumHeight(200)
+        self.pipelines.addItem("Loading the pipelines…")
+        self.pipelines.item(0).setFlags(Qt.NoItemFlags)
+        layout.addWidget(self.pipelines, 1)
+        form = QFormLayout()
+        self.nameField = QLineEdit()
+        self.nameField.setPlaceholderText("the new checkpoint's name")
+        form.addRow("Checkpoint name", self.nameField)
+        layout.addLayout(form)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Run")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.pipelines.currentItemChanged.connect(self.choosePipeline)
+        self.pipelines.itemDoubleClicked.connect(lambda item: self.accept() if self.buttons.button(QDialogButtonBox.Ok).isEnabled() else None)
+        self.nameField.textChanged.connect(self.updateButtons)
+        self.pipelinesRead.connect(self.fill)
+        self.updateButtons()
+
+        def read():
+            try:
+                records, problem = pglDatabase._readPipelines(postgres), ""
+            except Exception as error:
+                records, problem = None, pglMessages.formatError(error)
+            try:
+                self.pipelinesRead.emit(records, problem)
+            except RuntimeError:
+                pass  # The dialog closed meanwhile.
+        Thread(target=read, name="pglApplyPipelines", daemon=True).start()
+
+    # =====================================================================
+    @Slot(object, str)
+    def fill(self, records, problem):
+        """The saved pipelines, by name, with their descriptions."""
+        from PySide6.QtWidgets import QListWidgetItem
+        self.pipelines.clear()
+        if not records:
+            item = QListWidgetItem(f"Could not read the pipelines: {problem}" if records is None else "There are no saved pipelines. Save one from a session's menu, or make one in the Pipelines view.")
+            item.setFlags(Qt.NoItemFlags)
+            self.pipelines.addItem(item)
+            return
+        for record in records:
+            item = QListWidgetItem(f"{record['name']}  —  {record['description']}" if record["description"] else record["name"])
+            item.setData(Qt.UserRole, (record["pipelineID"], record["name"]))
+            item.setToolTip(f"Pipeline {record['pipelineID']}, updated by {record['updatedBy']}")
+            self.pipelines.addItem(item)
+
+    # =====================================================================
+    def choosePipeline(self, item, previous=None):
+        """A pipeline chosen: the checkpoint is named after it (the name can be changed)."""
+        chosen = item.data(Qt.UserRole) if item is not None else None
+        if chosen is not None: self.nameField.setText(chosen[1])
+        self.updateButtons()
+
+    # =====================================================================
+    def updateButtons(self, *_):
+        from PySide6.QtWidgets import QDialogButtonBox
+        item = self.pipelines.currentItem()
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(item is not None and item.data(Qt.UserRole) is not None and bool(self.nameField.text().strip()))
+
+    # =====================================================================
+    def values(self):
+        """(pipelineID, pipeline name, checkpoint name)."""
+        pipelineID, name = self.pipelines.currentItem().data(Qt.UserRole)
+        return pipelineID, name, self.nameField.text().strip()
+
+
+###########################################################################
+class _pglActionRunDialog(QDialog):
+    """
+    A pipeline run's details (double-click its box): where it runs, its steps
+    (done, running, still to do), what it is doing, how it ended, and the end
+    of its log when it runs on this computer; Cancel run… while it runs,
+    Dismiss once it has ended. It shows the run as the viewer last read it
+    (setRecord), with its times counting on in between. Closing it leaves the
+    run running.
+    """
+    cancelRequested = Signal(int)
+    dismissRequested = Signal(int)
+    STEPMARKS = {"pending": ("·", "#7d838c"), "running": ("▶", "#e0b050"), "SUCCESS": ("✓", "#7ee787"), "FAILED": ("✗", "#ff7b72"),
+                 "INTERRUPTED": ("■", "#8b9099"), "SKIPPED": ("–", "#8b9099")}
+    LOGLINES = 30
+
+    # =====================================================================
+    def __init__(self, parent, record):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout, QPlainTextEdit
+        super().__init__(parent)
+        # a tool window of the viewer: it stays above the viewer (see pglDatabaseViewer.progressWindow)
+        self.setWindowFlags((self.windowFlags() & ~Qt.WindowType_Mask) | Qt.Tool)
+        self.setWindowModality(Qt.NonModal)
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        self.heading = QLabel()
+        self.heading.setWordWrap(True)
+        layout.addWidget(self.heading)
+        form = QFormLayout()
+        self.stateLabel, self.whereLabel, self.timeLabel = QLabel(), QLabel(), QLabel()
+        for label in (self.stateLabel, self.whereLabel, self.timeLabel): label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        form.addRow("State", self.stateLabel)
+        form.addRow("Running on", self.whereLabel)
+        form.addRow("Time", self.timeLabel)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("Steps:"))
+        self.stepsLabel = QLabel()
+        self.stepsLabel.setTextFormat(Qt.RichText)
+        layout.addWidget(self.stepsLabel)
+        self.progressLabel = QLabel()
+        self.progressLabel.setWordWrap(True)
+        self.progressLabel.setStyleSheet("color: #b4b9c0;")
+        layout.addWidget(self.progressLabel)
+        self.errorText = QPlainTextEdit()
+        self.errorText.setReadOnly(True)
+        self.errorText.setFixedHeight(90)
+        layout.addWidget(self.errorText)
+        self.logHeading = QLabel()
+        layout.addWidget(self.logHeading)
+        self.logText = QPlainTextEdit()
+        self.logText.setReadOnly(True)
+        self.logText.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.logText.setStyleSheet("font-family: Menlo, monospace; font-size: 11px;")
+        self.logText.setMinimumHeight(140)
+        layout.addWidget(self.logText, 1)
+        self.buttons = QDialogButtonBox()
+        self.cancelButton = self.buttons.addButton("Cancel run…", QDialogButtonBox.ActionRole)
+        self.dismissButton = self.buttons.addButton("Dismiss", QDialogButtonBox.ActionRole)
+        self.dismissButton.setToolTip("Stop showing this run after its session (it stays recorded)")
+        closeButton = self.buttons.addButton(QDialogButtonBox.Close)
+        closeButton.setToolTip("Close this window; the run goes on")
+        self.cancelButton.clicked.connect(lambda: self.cancelRequested.emit(self.record["runID"]))
+        self.dismissButton.clicked.connect(lambda: self.dismissRequested.emit(self.record["runID"]))
+        closeButton.clicked.connect(self.close)
+        layout.addWidget(self.buttons)
+        # the times count on between reads
+        self.clock = QTimer(self)
+        self.clock.setInterval(1000)
+        self.clock.timeout.connect(self.showTimes)
+        self.clock.start()
+        self.setRecord(record)
+
+    # =====================================================================
+    def setRecord(self, record):
+        """Show the run as last read."""
+        self.record = record
+        condition = record["condition"]
+        self.setWindowTitle(f"Run {record['runID']}: {record['pipelineName']}")
+        self.heading.setText(f"<b>Pipeline {escape(record['pipelineName'])}</b> on checkpoint {record['inputSessionID']}, saved as "
+                             f"checkpoint {escape(repr(record['checkpointName']))}" + (f" ({record['resultSessionID']})" if record["resultSessionID"] is not None else ""))
+        states = {"starting": "Starting", "running": "Running", "cancelling": "Cancelling (it stops at its next report)", "silent": "Not responding",
+                  "succeeded": "Succeeded", "failed": "Failed", "cancelled": "Cancelled", "lost": "Lost: its process ended without saying how"}
+        self.stateLabel.setText(states.get(condition, condition))
+        self.whereLabel.setText(f"{record['host']}, process {record['pid']}" + (f" · pgl {record['pglVersion']}" if record["pglVersion"] else "") if record["host"] else "not started yet")
+        lines = []
+        for step in record["steps"]:
+            mark, color = self.STEPMARKS.get(step["state"], ("?", "#b4b9c0"))
+            seconds = _pglActionRunBox.since(record, "stepSeconds") if step["state"] == "running" else step.get("seconds")
+            time = f" — {_pglActionBox.shortDuration(seconds)}" if seconds is not None else ""
+            lines.append(f'<span style="color: {color}">{mark}</span>&nbsp;&nbsp;{step["index"] + 1}. {escape(step["name"])}<span style="color: #7d838c">{time}</span>')
+        self.stepsLabel.setText("<br>".join(lines) or '<span style="color: #7d838c">Not known yet: the run reports its steps once it has loaded its pipeline.</span>')
+        self.progressLabel.setText(record["progressText"] or "")
+        self.progressLabel.setVisible(bool(record["progressText"]) and condition in _pglActionRunBox.ACTIVE)
+        self.errorText.setPlainText(record["error"] or "")
+        self.errorText.setVisible(bool(record["error"]))
+        log = self.logTail(record)
+        self.logHeading.setText(f"End of its log ({os.path.basename(record['logPath'])}):" if log is not None else "")
+        self.logHeading.setToolTip(record["logPath"] or "")
+        self.logHeading.setVisible(log is not None)
+        self.logText.setVisible(log is not None)
+        if log is not None and log != self.logText.toPlainText():
+            self.logText.setPlainText(log)
+            self.logText.verticalScrollBar().setValue(self.logText.verticalScrollBar().maximum())
+        self.cancelButton.setEnabled(condition in ("starting", "running", "silent"))
+        self.dismissButton.setEnabled(condition in ("succeeded", "failed", "cancelled", "lost"))
+        self.showTimes()
+
+    # =====================================================================
+    def showTimes(self):
+        record = self.record
+        seconds = _pglActionRunBox.since(record, "runSeconds")
+        text = f"{_pglActionBox.shortDuration(seconds)} so far" if record["condition"] in _pglActionRunBox.ACTIVE else _pglActionBox.shortDuration(seconds)
+        if record["condition"] == "silent": text += f"; last heard from {_pglActionBox.shortDuration(_pglActionRunBox.since(record, 'silenceSeconds'))} ago"
+        self.timeLabel.setText(text or "–")
+
+    # =====================================================================
+    @classmethod
+    def logTail(cls, record):
+        """The last lines of the run's log, if it is on this computer; else None."""
+        import socket
+        if not record["logPath"] or record["host"] != socket.gethostname(): return None
+        try:
+            with open(record["logPath"], "rb") as log:
+                log.seek(0, os.SEEK_END)
+                log.seek(max(0, log.tell() - 16000))
+                text = log.read().decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        # progress bars rewrite their line: keep what each line ended as
+        lines = [line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n")]
+        return "\n".join(lines[-cls.LOGLINES:])
+
+
+###########################################################################
 class _pglLeftElidedLabel(QLabel):
     """A one-line label that, when its text is too long, cuts it at the left with "…", keeping the end (e.g. the round trip) in view."""
     # =====================================================================
@@ -2138,6 +2534,10 @@ class pglDatabaseViewer(QDialog):
     # a session's recorded pipeline, extracted and saved on its worker (Save pipeline… in its menu): generation, the request
     # (with the saved pipelineID, or why the save failed), the pipeline (None if not extracted), why it was not
     pipelineExtracted = Signal(int, object, object, str)
+    # pipeline runs read (readActionRuns): generation, the runs to show (None if not read), the other runs whose windows are open, why they were not read
+    actionRunsRead = Signal(int, object, object, str)
+    # a run started, cancelled or dismissed on a thread: generation, what did not happen, and why ("" if it did)
+    actionRunRequestDone = Signal(int, str, str)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default.
     # Cache shows what the local cache keeps for the session and its lineage, with buttons to clear it;
     # Storage what the database stores for them, with buttons to delete those sessions
@@ -2156,6 +2556,9 @@ class pglDatabaseViewer(QDialog):
     PRELOAD_DELAY_MS = 1000
     # how often the network activity at the right of the info bar updates
     NETWORK_POLL_MS = 250
+    # how often the pipeline runs are read (each read is a database query, so seldom): while runs are active, otherwise
+    # (to show runs started elsewhere), and once more a little after a run is started, cancelled or dismissed here
+    ACTION_RUN_POLL_MS, ACTION_RUN_IDLE_POLL_MS, ACTION_RUN_FOLLOWUP_MS = 60_000, 120_000, 8_000
     # the network activity pane's width when first shown (room for a download line)
     NETWORK_PANE_WIDTH = 560
 
@@ -2419,6 +2822,8 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph.sessionActivated.connect(self.openSession)
         self.sessionGraph.sessionClicked.connect(self.showSession)
         self.sessionGraph.sessionMenuRequested.connect(self.sessionMenu)
+        self.sessionGraph.actionRunActivated.connect(self.openActionRun)
+        self.sessionGraph.actionRunMenuRequested.connect(self.actionRunMenu)
         self.pipelineExtracted.connect(self.receiveSessionPipeline)
         self.sessionGraph.backRequested.connect(lambda: self.showCheckpoint(None))
         self.sessionGraph.runClicked.connect(self.showRun)
@@ -2524,6 +2929,16 @@ class pglDatabaseViewer(QDialog):
         self.volumeRequests = {}
         # pipelines being extracted from a session and saved (Save pipeline…): their requests, whose progress window shows the stage
         self.pipelineSaves = []
+        # pipeline runs (Apply pipeline…), drawn after their input sessions: those last read, the active ones (runID: input sessionID), whether a
+        # read is under way (and whether another was asked for meanwhile), the experiments whose sessions are to be read again because runs on
+        # them ended, and each open run window by runID. They are read at most once a minute while runs are active (readActionRuns).
+        self.actionRunRecords, self.activeRuns, self.staleExperiments, self.runDialogs = [], {}, set(), {}
+        self.readingActionRuns, self.actionRunsReadAgain, self.actionRunDatabase = False, False, None
+        self.actionRunTimer = QTimer(self)
+        self.actionRunTimer.setSingleShot(True)
+        self.actionRunTimer.timeout.connect(self.readActionRuns)
+        self.actionRunsRead.connect(self.receiveActionRuns, Qt.QueuedConnection)
+        self.actionRunRequestDone.connect(self.receiveActionRunRequest, Qt.QueuedConnection)
         self.volumeRequestNumbers = count()
         # poll the network activity recorder: transfers report their bytes without calling back here, so polling costs them nothing
         self.action = None
@@ -2807,12 +3222,22 @@ class pglDatabaseViewer(QDialog):
             self.catalogDatabase = self.databaseName()
         self.forgetCatalogItems()
         self.sessionGeneration += 1
+        # the pipeline runs are read again (now, if connected); windows on another database's runs close
+        self.actionRunRecords, self.activeRuns, self.staleExperiments = [], {}, set()
+        self.readingActionRuns, self.actionRunsReadAgain = False, False
+        self.actionRunTimer.stop()
+        self.sessionGraph.setActionRuns([])
+        if self.databaseName() != self.actionRunDatabase:
+            for dialog in list(self.runDialogs.values()): dialog.close()
+            self.actionRunDatabase = self.databaseName()
         self.showPaneMessage("")
         if kind != "connected":
             self.sessionGraph.showMessage("")
             self.catalogGraph.showMessage("")
         self.showExperiments(action[2] if kind == "connected" else None)
-        if kind == "connected": self.loadCatalog()
+        if kind == "connected":
+            self.loadCatalog()
+            self.readActionRuns()
         self.updateSchemaButton.setVisible(kind == "migrate")
         self.retryButton.setVisible(failed and kind != "start")
         state, separator, details = detail.splitlines()[0].partition(" · ")
@@ -2975,7 +3400,8 @@ class pglDatabaseViewer(QDialog):
             self.runCache.pop(previous, None)
             self.loadingSessions.discard(previous)
         if not keepDetails: self.showPaneMessage("" if sessionID is None else "Click a run to show it.")
-        if sessionID is None: self.sessionGraph.setSessions(self.subjectSessions())
+        if sessionID is None and self.experimentSelector.currentText() in self.staleExperiments: self.reloadSessions()
+        elif sessionID is None: self.sessionGraph.setSessions(self.subjectSessions())
         else: self.loadRuns(sessionID)
 
     # =====================================================================
@@ -6244,8 +6670,204 @@ class pglDatabaseViewer(QDialog):
         savePipeline = menu.addAction("Save pipeline…")
         savePipeline.setToolTip("Save the actions in the session's history as a pipeline, to run on other sessions" if not deleted else "Undelete the session first")
         savePipeline.setEnabled(not deleted)
+        applyPipeline = menu.addAction("Apply pipeline…")
+        applyPipeline.setToolTip("Run a saved pipeline on the session, saving the result as a new checkpoint" if not deleted else "Undelete the session first")
+        applyPipeline.setEnabled(not deleted and self.connectedPostgres is not None)
         chosen = menu.exec(position)
         if chosen is savePipeline: self.saveSessionPipeline(record)
+        elif chosen is applyPipeline: self.applyPipeline(record)
+
+    # =====================================================================
+    def applyPipeline(self, record):
+        """Apply pipeline… (a session's menu): the pipeline and the new checkpoint's name in a dialog, then the run started in a
+        process of its own (pglActionRunnerLocal.start, on a thread), which shows as a box after the session (readActionRuns)."""
+        sessionID, postgres = record["sessionID"], self.connectedPostgres
+        if postgres is None: return
+        dialog = _pglApplyPipelineDialog(self, sessionID, postgres)
+        if dialog.exec() != QDialog.Accepted: return
+        pipelineID, name, checkpointName = dialog.values()
+        generation, settingsName = self.sessionGeneration, self.databaseName()
+
+        def start():
+            from .pglActionRunner import pglActionRunnerLocal
+            with pglMessages.collectWarnings() as warnings:
+                try:
+                    runID = pglActionRunnerLocal(pipeline=pipelineID, sessionID=sessionID, checkpointName=checkpointName, settingsName=settingsName).start()
+                except Exception as error:
+                    runID = None
+                    pglMessages.warning(pglMessages.formatError(error))
+            problem = "" if runID is not None else "\n\n".join(warnings) or "The run could not be started."
+            try:
+                self.actionRunRequestDone.emit(generation, f"Pipeline {name!r} did not start on session {sessionID}", problem)
+            except RuntimeError:
+                pass  # The viewer closed meanwhile (the run, if it started, goes on).
+        Thread(target=start, name="pglApplyPipeline", daemon=True).start()
+
+    # =====================================================================
+    def readActionRuns(self):
+        """Read the pipeline runs to show (pglActionRunner._readRuns) on a thread, then draw them (receiveActionRuns): those not
+        dismissed that have not succeeded, and those whose windows are open. One read at a time: one query (two with a window
+        open on a run no longer shown), every ACTION_RUN_POLL_MS while runs are active, else every ACTION_RUN_IDLE_POLL_MS (runs
+        started elsewhere), and after a run is started, cancelled or dismissed here."""
+        postgres = self.connectedPostgres
+        if postgres is None: return
+        if self.readingActionRuns:
+            self.actionRunsReadAgain = True
+            return
+        self.readingActionRuns = True
+        self.actionRunTimer.stop()
+        generation, windowIDs = self.sessionGeneration, list(self.runDialogs)
+
+        def read():
+            from .pglActionRunner import pglActionRunner
+            others = []
+            try:
+                records, problem = pglActionRunner._readRuns(postgres), ""
+                if records is None: problem = "The connection was cancelled."
+                missing = [runID for runID in windowIDs if records is not None and runID not in {record["runID"] for record in records}]
+                if missing: others = pglActionRunner._readRuns(postgres, runIDs=missing, shown=False) or []
+            except Exception as error:
+                records, problem = None, pglMessages.formatError(error)
+            try:
+                self.actionRunsRead.emit(generation, records, others, problem)
+            except RuntimeError:
+                pass  # The viewer closed while the database was responding.
+        Thread(target=read, name="pglActionRuns", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, object, object, str)
+    def receiveActionRuns(self, generation, records, others, problem):
+        """Draw the runs read (readActionRuns), update their windows, read the sessions again where runs have ended
+        (to show the checkpoints they saved), and read the runs again in a while. Runs that could not be read are
+        read again then too (nothing is said: the next read may well work)."""
+        if generation != self.sessionGeneration: return
+        self.readingActionRuns = False
+        if records is not None:
+            # the times shown count on from now (_pglActionRunBox.since)
+            now = time.monotonic()
+            for record in records + others: record["readAt"] = now
+            active = {record["runID"]: record["inputSessionID"] for record in records if record["condition"] in _pglActionRunBox.ACTIVE}
+            ended = {inputID for runID, inputID in self.activeRuns.items() if runID not in active}
+            self.actionRunRecords, self.activeRuns = records, active
+            self.sessionGraph.setActionRuns(records)
+            if ended: self.refreshAfterRuns(ended)
+            byID = {record["runID"]: record for record in records + others}
+            for runID, dialog in list(self.runDialogs.items()):
+                if runID in byID: dialog.setRecord(byID[runID])
+        if self.actionRunsReadAgain:
+            self.actionRunsReadAgain = False
+            self.readActionRuns()
+            return
+        self.actionRunTimer.start(self.ACTION_RUN_POLL_MS if self.activeRuns else self.ACTION_RUN_IDLE_POLL_MS)
+
+    # =====================================================================
+    def refreshAfterRuns(self, inputIDs):
+        """Runs on these sessions ended: their experiments' sessions are read again, now if the sessions are drawn, else when they next are (showCheckpoint)."""
+        self.staleExperiments |= {experiment for experiment, records in self.sessionRecords.items() if any(record["sessionID"] in inputIDs for record in records)}
+        if self.runSession is None and self.catalogView == "sessions" and self.experimentSelector.currentText() in self.staleExperiments: self.reloadSessions()
+
+    # =====================================================================
+    def reloadSessions(self):
+        """Read the selected experiment's sessions again, and draw them."""
+        experiment = self.experimentSelector.currentText()
+        self.staleExperiments.discard(experiment)
+        self.sessionCache.pop(experiment, None)
+        self.sessionRecords.pop(experiment, None)
+        self.loadSessions()
+
+    # =====================================================================
+    @Slot(int, str, str)
+    def receiveActionRunRequest(self, generation, failure, problem):
+        """A run started, cancelled or dismissed (on a thread): say why if it was not, and show the runs as they are now, and again in a
+        little while (a started run has its process by then; a cancelled one has stopped)."""
+        if generation != self.sessionGeneration: return
+        if problem: QMessageBox.warning(self, "Pipeline run", f"{failure}.\n\n{problem}")
+        self.readActionRuns()
+        QTimer.singleShot(self.ACTION_RUN_FOLLOWUP_MS, self, self.readActionRuns)
+
+    # =====================================================================
+    def actionRunRecord(self, runID):
+        """A run as last read (shown, or in its window), or None."""
+        record = next((record for record in self.actionRunRecords if record["runID"] == runID), None)
+        if record is None and runID in self.runDialogs: record = self.runDialogs[runID].record
+        return record
+
+    # =====================================================================
+    def openActionRun(self, record):
+        """A run's window (double-click its box): its steps and what it is doing, with Cancel run… and Dismiss (one window per run, read again as it opens)."""
+        runID = record["runID"]
+        dialog = self.runDialogs.get(runID)
+        if dialog is None:
+            dialog = _pglActionRunDialog(self, record)
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            dialog.cancelRequested.connect(self.cancelActionRun)
+            dialog.dismissRequested.connect(self.dismissActionRun)
+            dialog.finished.connect(lambda *_, runID=runID: self.runDialogs.pop(runID, None))
+            self.runDialogs[runID] = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        self.readActionRuns()
+
+    # =====================================================================
+    def actionRunMenu(self, record, position):
+        """A run's menu (right-click its box)."""
+        condition = record["condition"]
+        menu = QMenu(self)
+        details = menu.addAction("Details…")
+        cancel = menu.addAction("Cancel run…")
+        cancel.setEnabled(condition in ("starting", "running", "silent"))
+        dismiss = menu.addAction("Dismiss")
+        dismiss.setToolTip("Stop showing this run after its session (it stays recorded)")
+        dismiss.setEnabled(condition in ("succeeded", "failed", "cancelled", "lost"))
+        chosen = menu.exec(position)
+        if chosen is details: self.openActionRun(record)
+        elif chosen is cancel: self.cancelActionRun(record["runID"])
+        elif chosen is dismiss: self.dismissActionRun(record["runID"])
+
+    # =====================================================================
+    def cancelActionRun(self, runID):
+        """Cancel run… (a run's window or menu): once confirmed, ask the run to stop (pglActionRunner.cancelRun, on a thread). A run on
+        this computer is interrupted at once; elsewhere it stops at its next report (within a minute). Nothing is saved."""
+        record, postgres = self.actionRunRecord(runID), self.connectedPostgres
+        if record is None or postgres is None: return
+        confirm = QMessageBox(QMessageBox.Question, "Cancel run", f"Stop pipeline {record['pipelineName']!r} on session {record['inputSessionID']}?\n\n"
+                              "The step it is on is interrupted, and no checkpoint is saved.", QMessageBox.Cancel | QMessageBox.Ok, self.runDialogs.get(runID, self))
+        confirm.button(QMessageBox.Ok).setText("Stop the run")
+        confirm.button(QMessageBox.Cancel).setText("Keep running")
+        confirm.setDefaultButton(QMessageBox.Cancel)
+        if confirm.exec() != QMessageBox.Ok: return
+        generation = self.sessionGeneration
+
+        def cancel():
+            from .pglActionRunner import pglActionRunner
+            with pglMessages.collectWarnings() as warnings:
+                asked = pglActionRunner.cancelRun(runID, postgres=postgres)
+            problem = "" if asked else "\n\n".join(warnings) or "It had already ended."
+            try:
+                self.actionRunRequestDone.emit(generation, f"Run {runID} was not cancelled", problem)
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        Thread(target=cancel, name="pglCancelActionRun", daemon=True).start()
+
+    # =====================================================================
+    def dismissActionRun(self, runID):
+        """Dismiss (an ended run's window or menu): stop showing it, for everyone (it stays recorded), and close its window."""
+        postgres = self.connectedPostgres
+        if postgres is None: return
+        if runID in self.runDialogs: self.runDialogs[runID].close()
+        generation = self.sessionGeneration
+
+        def dismiss():
+            try:
+                problem = "" if pglDatabase._dismissActionRun(postgres, runID) else "The connection was cancelled."
+            except Exception as error:
+                problem = pglMessages.formatError(error)
+            try:
+                self.actionRunRequestDone.emit(generation, f"Run {runID} was not dismissed", problem)
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        Thread(target=dismiss, name="pglDismissActionRun", daemon=True).start()
 
     # =====================================================================
     def saveSessionPipeline(self, record):

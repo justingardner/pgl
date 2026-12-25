@@ -185,6 +185,8 @@ class pglProgress:
         root._phaseKey = phaseKey
         root._description = text
         now = time.monotonic()
+        # a runner reporting what its run is doing (pglActionRunner) gets every update; it throttles them itself
+        _pglRunActivity.emit({"kind": "progress", "fraction": root._fraction, "text": text})
 
         if root._bar is None or (not phaseChanged and now - root._lastRendered < 0.2):
             return
@@ -504,3 +506,37 @@ class _pglStage:
                 callback(str(text))
             except Exception:
                 pass  # a display problem must never stop the work
+        _pglRunActivity.emit({"kind": "stage", "text": str(text)})
+
+
+# =========================================================================
+class _pglRunActivity:
+    """What a run is doing, for a runner that reports it (pglActionRunner): its pipeline's steps starting and
+    ending, progress (pglProgress updates) and stages (_pglStage).
+
+    Events are dicts with a "kind": "step" (owner, index, first, last, name and state: "started", or the step's
+    ending status, e.g. "SUCCESS"), "progress" (fraction, text) or "stage" (text). Listeners are for the whole
+    process, since a run's work can report from other threads; with none, emit() costs a check of an empty list.
+    """
+    _listeners = []
+    _lock = threading.Lock()
+
+    # =====================================================================
+    @classmethod
+    @contextmanager
+    def listen(cls, callback):
+        """While active, callback(event) gets every event this process emits."""
+        with cls._lock: cls._listeners = cls._listeners + [callback]
+        try: yield
+        finally:
+            with cls._lock: cls._listeners = [listener for listener in cls._listeners if listener is not callback]
+
+    # =====================================================================
+    @classmethod
+    def emit(cls, event):
+        """Pass an event to every listener."""
+        for callback in cls._listeners:
+            try:
+                callback(event)
+            except Exception:
+                pass  # reporting must never stop the work

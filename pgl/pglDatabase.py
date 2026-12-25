@@ -8411,6 +8411,138 @@ class pglDatabase:
         return [dict(pipelineID=ident, name=name, description=description or "", createdBy=creator, createdAt=created, updatedBy=editor, updatedAt=updated)
                 for ident, name, description, creator, created, editor, updated in rows]
 
+    # =========================================================================
+    # Action runs: pipelines run on sessions by a pglActionRunner (migration 0027)
+    # =========================================================================
+    # Direct callers: pglActionRunner, pglDatabaseViewer. A run's row says what to run, where it runs and what
+    # it is doing; the runner's process updates it, and anyone watching reads it (see 0027_action_runs.sql).
+    ACTION_RUN_COLUMNS = (
+        ("runID", "run_id"), ("kind", "kind"), ("runner", "runner"), ("inputSessionID", "input_session_id"), ("pipelineID", "pipeline_id"),
+        ("pipelineName", "pipeline_name"), ("recipeHash", "recipe_hash"), ("checkpointName", "checkpoint_name"), ("configurationJSON", "configuration_json"),
+        ("state", "state"), ("host", "host"), ("pid", "pid"), ("processStartedAt", "process_started_at"), ("pglVersion", "pgl_version"), ("logPath", "log_path"),
+        ("createdAt", "created_at"), ("startedAt", "started_at"), ("heartbeatAt", "heartbeat_at"), ("finishedAt", "finished_at"),
+        ("stepCount", "step_count"), ("stepIndex", "step_index"), ("stepName", "step_name"), ("stepStartedAt", "step_started_at"), ("stepsJSON", "steps_json"),
+        ("progressFraction", "progress_fraction"), ("progressText", "progress_text"), ("cancelRequested", "cancel_requested"),
+        ("resultSessionID", "result_session_id"), ("error", "error"), ("dismissed", "dismissed"),
+    )
+    # what a running runner may report (_reportActionRun), by field name
+    ACTION_RUN_REPORTED = ("stepCount", "stepIndex", "stepName", "stepStartedAt", "stepsJSON", "progressFraction", "progressText")
+
+    # ==============================================================
+    @classmethod
+    def _createActionRun(cls, postgres, *, kind, runner, inputSessionID, pipelineID, pipelineName, recipeHash, checkpointName, configurationJSON, username, sslRootCert=None):
+        """Record a run about to start (state 'starting'); returns its runID, or None if the connection was cancelled. Raises on errors."""
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            with connection.transaction():
+                cls._requireStableDatabaseIdentity(connection, postgres)
+                author = cls.getOrCreateUser(connection, postgres, username)
+                row = connection.execute(sql.SQL("""
+                    INSERT INTO {} (kind, runner, input_session_id, pipeline_id, pipeline_name, recipe_hash, checkpoint_name, configuration_json, created_by)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING run_id
+                """).format(table), (kind, runner, inputSessionID, pipelineID, pipelineName, recipeHash, checkpointName, configurationJSON, author)).fetchone()
+        return row[0]
+
+    # ==============================================================
+    @classmethod
+    def _claimActionRun(cls, connection, postgres, runID, *, host, pid, processStartedAt, pglVersion, logPath):
+        """The runner's process takes its run ('starting' to 'running', where it runs); returns the run's record, or None if it is not waiting to start."""
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        columns = sql.SQL(", ").join(sql.Identifier(column) for _, column in cls.ACTION_RUN_COLUMNS)
+        row = connection.execute(sql.SQL("""
+            UPDATE {} SET state='running', host=%s, pid=%s, process_started_at=%s, pgl_version=%s, log_path=%s,
+                started_at=statement_timestamp(), heartbeat_at=statement_timestamp()
+            WHERE run_id=%s AND state='starting' RETURNING {}
+        """).format(table, columns), (host, pid, processStartedAt, pglVersion, logPath, runID)).fetchone()
+        return None if row is None else dict(zip((name for name, _ in cls.ACTION_RUN_COLUMNS), row))
+
+    # ==============================================================
+    @classmethod
+    def _reportActionRun(cls, connection, postgres, runID, fields):
+        """A running run's heartbeat, with what it is doing now (fields: any of ACTION_RUN_REPORTED); returns whether it was asked to cancel.
+        stepStartedAt "now" is the database's time, so how long a step has run does not depend on the runner's clock."""
+        names = dict(cls.ACTION_RUN_COLUMNS)
+        reported = [(names[name], fields[name]) for name in cls.ACTION_RUN_REPORTED if name in fields]
+        assignments = [sql.SQL("heartbeat_at=statement_timestamp()")]
+        assignments += [sql.SQL("{}=statement_timestamp()").format(sql.Identifier(column)) if column == "step_started_at" and value == "now" else sql.SQL("{}=%s").format(sql.Identifier(column)) for column, value in reported]
+        reported = [(column, value) for column, value in reported if not (column == "step_started_at" and value == "now")]
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        row = connection.execute(sql.SQL("UPDATE {} SET {} WHERE run_id=%s RETURNING cancel_requested").format(table, sql.SQL(", ").join(assignments)),
+                                 [value for _, value in reported] + [runID]).fetchone()
+        return bool(row and row[0])
+
+    # ==============================================================
+    @classmethod
+    def _finishActionRun(cls, connection, postgres, runID, state, *, resultSessionID=None, error=None, fields=None):
+        """A run ends: 'succeeded' (with the checkpoint it saved), 'failed' (with why) or 'cancelled', with its last report (fields)."""
+        if state not in ("succeeded", "failed", "cancelled"): raise ValueError(f"Not an ending state: {state!r}")
+        names = dict(cls.ACTION_RUN_COLUMNS)
+        reported = [(names[name], value) for name, value in (fields or {}).items() if name in cls.ACTION_RUN_REPORTED]
+        assignments = [sql.SQL("state=%s"), sql.SQL("result_session_id=%s"), sql.SQL("error=%s"), sql.SQL("finished_at=statement_timestamp()"), sql.SQL("heartbeat_at=statement_timestamp()")]
+        assignments += [sql.SQL("{}=%s").format(sql.Identifier(column)) for column, _ in reported]
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        connection.execute(sql.SQL("UPDATE {} SET {} WHERE run_id=%s").format(table, sql.SQL(", ").join(assignments)),
+                           [state, resultSessionID, error] + [value for _, value in reported] + [runID])
+
+    # ==============================================================
+    @classmethod
+    def _readActionRuns(cls, postgres, *, runIDs=None, shown=True, sslRootCert=None):
+        """Action runs, newest first: those given (runIDs), else those to show (shown: not dismissed, and not succeeded). Returns
+        a list of records (ACTION_RUN_COLUMNS names, plus, by the database's clock: silenceSeconds since its last heartbeat, or since it
+        was created if it has none; runSeconds since it started, to its end if it ended; stepSeconds since its step started), or None if
+        the connection was cancelled. Raises on errors."""
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        columns = sql.SQL(", ").join(sql.Identifier(column) for _, column in cls.ACTION_RUN_COLUMNS)
+        if runIDs is not None: condition, parameters = sql.SQL("run_id = ANY(%s)"), [list(runIDs)]
+        elif shown: condition, parameters = sql.SQL("NOT dismissed AND state <> 'succeeded'"), []
+        else: condition, parameters = sql.SQL("true"), []
+        statement = sql.SQL("""
+            SELECT {}, extract(epoch FROM statement_timestamp() - coalesce(heartbeat_at, created_at)),
+                extract(epoch FROM coalesce(finished_at, statement_timestamp()) - coalesce(started_at, created_at)),
+                extract(epoch FROM statement_timestamp() - step_started_at)
+            FROM {} WHERE {} ORDER BY run_id DESC
+        """).format(columns, table, condition)
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            rows = connection.execute(statement, parameters).fetchall()
+        names = [name for name, _ in cls.ACTION_RUN_COLUMNS] + ["silenceSeconds", "runSeconds", "stepSeconds"]
+        return [dict(zip(names, row[:-3] + tuple(None if value is None else float(value) for value in row[-3:]))) for row in rows]
+
+    # ==============================================================
+    @classmethod
+    def _requestActionRunCancel(cls, postgres, runID, *, sslRootCert=None):
+        """Ask a run to cancel (its runner reads this with its next heartbeat). Returns the run's state, None if there is no such run. Raises on errors."""
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            row = connection.execute(sql.SQL("""
+                UPDATE {} SET cancel_requested = (cancel_requested OR state IN ('starting', 'running')) WHERE run_id=%s RETURNING state
+            """).format(table), (runID,)).fetchone()
+        return None if row is None else row[0]
+
+    # ==============================================================
+    @classmethod
+    def _endLostActionRun(cls, postgres, runID, error, *, sslRootCert=None):
+        """Record that a run ended without saying so (its process is gone): failed, with why. Only a run still 'starting' or 'running' changes."""
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            connection.execute(sql.SQL("""
+                UPDATE {} SET state='failed', error=%s, finished_at=statement_timestamp() WHERE run_id=%s AND state IN ('starting', 'running')
+            """).format(table), (error, runID))
+        return True
+
+    # ==============================================================
+    @classmethod
+    def _dismissActionRun(cls, postgres, runID, *, sslRootCert=None):
+        """Stop showing an ended run (it stays recorded)."""
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            connection.execute(sql.SQL("UPDATE {} SET dismissed=true WHERE run_id=%s AND state IN ('succeeded', 'failed', 'cancelled')").format(table), (runID,))
+        return True
+
     # +++++++++++++++++++++++++++ getSessionPipeline ++++++++++++++++++++++++++
     # User-facing database API. See the docstring for configuration, side effects, and return
     # conventions.
@@ -20213,6 +20345,10 @@ class pglDatabase:
         for name in ("plans", "plan_members", "plan_order"):
             table = sql.Identifier(postgres.databaseSchema, name)
             connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {} TO {}").format(table, application))
+
+        # Action runs (migration 0027): started, reported on and ended by pglActionRunner; kept as records (dismissed, not deleted).
+        actionRuns = sql.Identifier(postgres.databaseSchema, "action_runs")
+        connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON TABLE {} TO {}").format(actionRuns, application))
 
         # Published matrix records, export mappings, and run and scan summaries are append-only.
         # Triggers additionally reject row mutation by broader-permission callers.

@@ -10,7 +10,7 @@
 #############
 from .pglActionProgress import actionProgress, operationProgress, currentProgress, progressCall, statusOutput, noProgressBar, daskProgress
 from .pglMessages import pglMessages
-from .pglProgress import _pglStage
+from .pglProgress import _pglRunActivity, _pglStage
 from .pglSettings import pglTraitSettings
 from datetime import datetime
 from traitlets import HasTraits, Float, Int, List, Tuple, TraitError, Unicode, Dict, default, link, Bool, TraitType, Instance
@@ -4870,11 +4870,18 @@ class pglPipeline(pglAction):
         for index in range(first, last + 1):
             action = recipe.actions[index]
             pglMessages.message(f"{label}: [{index}] {action.name}")
+            # for a runner reporting what the run is doing (pglActionRunner): this step started, then how it ended
+            _pglRunActivity.emit({"kind": "step", "owner": self, "index": index, "first": first, "last": last, "name": action.name, "state": "started"})
 
-            if isinstance(action, pglPipeline):
-                result = action.run(session=working, compatibility=compatibility, allowCodeMismatch=allowCodeMismatch)
-            else:
-                result = action.run(session=working)
+            try:
+                if isinstance(action, pglPipeline):
+                    result = action.run(session=working, compatibility=compatibility, allowCodeMismatch=allowCodeMismatch)
+                else:
+                    result = action.run(session=working)
+            except BaseException as error:
+                _pglRunActivity.emit({"kind": "step", "owner": self, "index": index, "first": first, "last": last, "name": action.name, "state": "INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED"})
+                raise
+            _pglRunActivity.emit({"kind": "step", "owner": self, "index": index, "first": first, "last": last, "name": action.name, "state": action.status.name})
 
             if action.status == pglActionStatus.FAILED:
                 if isinstance(action.error, pglToolSetupError):

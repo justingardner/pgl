@@ -83,6 +83,8 @@ _EXPORTS = {
  'pglMessages': ('.pglMessages', 'pglMessages'),
  'pglActions': ('.pglActions', 'pglActions'),
  'pglPipeline': ('.pglPipeline', 'pglPipeline'),
+ 'pglActionRunner': ('.pglActionRunner', 'pglActionRunner'),
+ 'pglActionRunnerLocal': ('.pglActionRunner', 'pglActionRunnerLocal'),
  'pglPlan': ('.pglPlan', 'pglPlan'),
  'pglRunPlan': ('.pglPlan', 'pglRunPlan'),
  'pglRunPlanEditor': ('.pglPlan', 'pglRunPlanEditor'),
