@@ -2376,7 +2376,11 @@ class _pglCache:
         <cacheDir>/<database>/sessions/session000055/derived/mri/scans/000004/source.nii
 
     files/ holds exact copies of database files; derived/ holds files PGL
-    makes from them (e.g. the volume viewer's uncompressed scans). Other areas:
+    makes from them (e.g. the volume viewer's uncompressed scans); matrices/
+    holds the data matrices (Zarr bundles) saved from this computer with the
+    session, by revision (matrices/matrix-<revision>), so that reading them
+    later needs no download. A bundle is indexed, and removed by the limits,
+    as one item (kind "matrix"). Other areas:
     unsaved/<id>/ for files made for a session not yet saved (e.g. DICOM
     conversions), localFiles/ for files that are not from a database, and
     toolLogs/ for external tools' logs.
@@ -2570,8 +2574,13 @@ class _pglCache:
 
     # =====================================================================
     def _discard(self, relative):
-        try: os.unlink(self.path(relative))
-        except OSError: pass
+        import shutil
+        path = self.path(relative)
+        # a matrix bundle is a folder, removed whole
+        if path.is_dir() and not path.is_symlink(): shutil.rmtree(path, ignore_errors=True)
+        else:
+            try: os.unlink(path)
+            except OSError: pass
         self._forget(relative)
 
     # =====================================================================
@@ -2846,6 +2855,65 @@ class _pglCache:
             self._db().execute("UPDATE areas SET saved = 1 WHERE area = ?", (unsaved,))
         return target
 
+    # =====================================================================
+    def markSaved(self, area):
+        """Mark an unsaved area saved: it is removed once the process that made it has ended (its files linked elsewhere stay)."""
+        self._db().execute("UPDATE areas SET saved = 1 WHERE area = ?", (area,))
+
+    ################################################################
+    # Data matrices
+    ################################################################
+    # =====================================================================
+    @staticmethod
+    def matrixBundleRelative(area, revisionID):
+        """Where a session's area keeps a matrix revision's bundle: <area>/matrices/matrix-<revision>."""
+        return f"{area}/matrices/matrix-{revisionID}"
+
+    # =====================================================================
+    def addMatrixBundle(self, source, area, revisionID):
+        """Keep a matrix bundle (a local folder with matrix.json and data.zarr) in a session's area, by revision; returns its path.
+
+        Its files are hard linked (copied if on another disk). The bundle is
+        one index entry (kind "matrix"), so the limits remove it whole.
+        Already kept: nothing is done.
+        """
+        import shutil
+        import uuid
+        relative = self.matrixBundleRelative(area, revisionID)
+        target = self.path(relative)
+        if self._db().execute("SELECT 1 FROM files WHERE path = ?", (relative,)).fetchone() is not None and (target / "matrix.json").is_file(): return target
+        partial = target.parent / f".partial-{uuid.uuid4().hex}"
+        size = 0
+        try:
+            for directory, _, filenames in os.walk(source):
+                folder = partial / Path(directory).relative_to(source)
+                folder.mkdir(parents=True, exist_ok=True)
+                for filename in filenames:
+                    original = Path(directory) / filename
+                    try: os.link(original, folder / filename)
+                    except OSError: shutil.copy2(original, folder / filename)
+                    size += os.path.getsize(original)
+            if target.exists(): shutil.rmtree(target)
+            os.replace(partial, target)
+        except BaseException:
+            shutil.rmtree(partial, ignore_errors=True)
+            raise
+        self._record(relative, area, "matrix", None, size, source=f"matrix:{revisionID}")
+        self.background(lambda: self.enforceLimits(area, keep=relative))
+        return target
+
+    # =====================================================================
+    def findMatrixBundle(self, namespace, revisionID):
+        """A kept bundle of a matrix revision of the database whose folder is namespace (any of its sessions' areas), or None; its use is noted."""
+        rows = self._db().execute("SELECT path FROM files WHERE kind = 'matrix' AND source = ?", (f"matrix:{revisionID}",)).fetchall()
+        for (relative,) in rows:
+            if not relative.startswith(f"{namespace}/"): continue
+            if (self.path(relative) / "matrix.json").is_file():
+                self.touch(relative)
+                return self.path(relative)
+            self._discard(relative)
+        return None
+
     ################################################################
     # Limits
     ################################################################
@@ -2958,10 +3026,10 @@ class _pglCache:
                 entry = areas.setdefault(area, {"area": area, "kind": kind, "label": labels.get(area, {}), "bytes": 0, "categories": {}, "items": {}, "strays": [], "_groups": {}})
                 entry["bytes"] += info.st_size
                 inArea = relative[len(area) + 1:]
-                if filename.startswith(".partial-") and now - info.st_mtime < self.PARTIAL_SECONDS: category, group = "Files being added", relative
-                # a session's folder holds database files (files/, and mne/ for MNE bundles), derived/ and the manifest; anything else is unaccounted for.
+                if any(part.startswith(".partial-") for part in parts) and now - info.st_mtime < self.PARTIAL_SECONDS: category, group = "Files being added", relative
+                # a session's folder holds database files (files/, and mne/ for MNE bundles), derived/, matrices/ and the manifest; anything else is unaccounted for.
                 # Database files not indexed yet (e.g. copied in by hand) are checked against their SHA-256 when first used
-                elif kind == "session" and inArea.split("/")[0] not in ("files", "derived", "mne") and inArea != "manifest.json": entry["strays"].append([inArea, info.st_size]); continue
+                elif kind == "session" and inArea.split("/")[0] not in ("files", "derived", "mne", "matrices") and inArea != "manifest.json": entry["strays"].append([inArea, info.st_size]); continue
                 else: category, group = self._category(kind, inArea)
                 counts = entry["categories"].setdefault(category, [0, 0])
                 counts[1] += info.st_size
@@ -2985,6 +3053,7 @@ class _pglCache:
         parts = inArea.split("/")
         if kind != "session": return {"unsaved": "Unsaved session files", "localFiles": "Files not from a database", "toolLogs": "External tool logs"}[kind], "/".join(parts[:2])
         if parts[0] == "derived": return "Derived files", inArea
+        if parts[0] == "matrices" and len(parts) > 2: return "Data matrices", "/".join(parts[:2])
         if parts[:3] == ["files", "mri", "scans"] and len(parts) > 4: return "MRI scans", "/".join(parts[:4])
         if parts[:2] == ["files", "mne"] and len(parts) > 3: return "MEG/EEG recordings", "/".join(parts[:3])
         if parts[0] == "mne" and len(parts) > 2: return "MEG/EEG recordings", "/".join(parts[:2])
@@ -3169,7 +3238,14 @@ class _pglCache:
                     if now - folder.stat().st_mtime > self.TOOL_LOG_SECONDS: shutil.rmtree(folder, ignore_errors=True)
                 except OSError:
                     pass
-        for directory, _, filenames in os.walk(self.root):
+        for directory, subdirectories, filenames in os.walk(self.root):
+            # a folder being added (a matrix bundle, see addMatrixBundle) left by a process that ended
+            for name in [name for name in subdirectories if name.startswith(".partial-")]:
+                subdirectories.remove(name)
+                try:
+                    if now - (Path(directory) / name).stat().st_mtime > self.PARTIAL_SECONDS: shutil.rmtree(Path(directory) / name, ignore_errors=True)
+                except OSError:
+                    pass
             for filename in filenames:
                 if not filename.startswith(".partial-"): continue
                 path = Path(directory) / filename

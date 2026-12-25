@@ -1181,6 +1181,7 @@ class pglDatabase:
                             ingestMethod=ingestMethod,
                             storageOptions=storageOptions,
                             progress=progress.section(0.05, 0.95),
+                            matrixCache=cls._matrixSaveCache(resolvedSettings),
                         )
 
                         progress(0.96, "Preparing committed checkpoint baseline")
@@ -11137,6 +11138,7 @@ class pglDatabase:
             if cls._getBoundCheckpointReference(session) != reference:
                 raise ValueError("The working checkpoint changed while opening its readers.")
             cls._cacheSavedLocalFiles(session, saved)
+            cls._cacheSavedMatrices(session, saved)
             cls._adoptSavedSessionReaders(session, saved, acquisition=origin == "raw")
 
         except Exception as error:
@@ -11179,6 +11181,21 @@ class pglDatabase:
                 if record is not None: cache.adoptLocalFile(localPath, f"{area}/files/{logical}", area=area, sha256=record["sha256"], size=record["size_bytes"])
             except OSError as error:
                 pglMessages.warning(f"Could not keep {localPath} in the session cache ({error}); it will be downloaded when needed.", level=1)
+
+    # ++++++++++++++++++++++++++ _cacheSavedMatrices ++++++++++++++++++++++++++
+    @staticmethod
+    def _cacheSavedMatrices(session, saved):
+        """Keep the matrices just saved to storage on another computer (session._stagedMatrixBundles, see
+        _publishMatrixThroughCache) in the saved session's folder in the cache, so they are read without downloading them."""
+        staged = session.__dict__.pop("_stagedMatrixBundles", None) or {}
+        target = getattr(saved.filesystem, "_fileCache", None)
+        if not staged or target is None: return
+        cache, area = target
+        for revisionID, bundle in staged.items():
+            try:
+                cache.addMatrixBundle(bundle, area, revisionID)
+            except OSError as error:
+                pglMessages.warning(f"Could not keep matrix {revisionID} in the session cache ({error}); it will be read from storage.", level=1)
 
     # ++++++++++++++++++++++++ _adoptSavedSessionReaders ++++++++++++++++++++++++
     @staticmethod
@@ -12459,7 +12476,7 @@ class pglDatabase:
 
     # ++++++++++++++++++++++++++ _saveDerivedSession ++++++++++++++++++++++++
     @classmethod
-    def _saveDerivedSession(cls, connection, postgres, session, createdBy, backendID, *, parentSessionID, checkpointName=None, description=None, ingestMethod="manual", storageOptions=None, progress=None):
+    def _saveDerivedSession(cls, connection, postgres, session, createdBy, backendID, *, parentSessionID, checkpointName=None, description=None, ingestMethod="manual", storageOptions=None, progress=None, matrixCache=None):
         """Publish a derived checkpoint using staged bytes and existing content.
 
         Requires the caller's explicit READ COMMITTED transaction and early
@@ -12633,6 +12650,7 @@ class pglDatabase:
                 filesystem=destinationFS,
                 destinationRoot=destinationRoot,
                 progress=progress.section(0.03, matrixEnd) if progress is not None else None,
+                matrixCache=matrixCache,
             )
 
             with TemporaryDirectory(prefix="pgl-derived-session-") as temporary:
@@ -16046,7 +16064,7 @@ class pglDatabase:
     # ++++++++++++++++++++++++ _publishSessionMatrices ++++++++++++++++++++++++
     # Direct callers in this module: _saveDerivedSession.
     @classmethod
-    def _publishSessionMatrices(cls, connection, postgres, session, products, *, createdBy, backendID, filesystem, destinationRoot, progress=None):
+    def _publishSessionMatrices(cls, connection, postgres, session, products, *, createdBy, backendID, filesystem, destinationRoot, progress=None, matrixCache=None):
         """Publish working matrices and register revisions in caller transaction.
 
         products must be a snapshot from _snapshotSessionMatrices().
@@ -16063,6 +16081,12 @@ class pglDatabase:
         Zarr writes do not currently expose byte-level progress here.
         Does not mutate working matrix revision IDs or session attachments.
         Failed publication may leave unregistered matrix bundles.
+
+        matrixCache (a _pglCache): to storage on another computer, each matrix
+        is published through this computer's cache (_publishMatrixThroughCache),
+        so that once saved it is kept in the saved session's folder there
+        (_cacheSavedMatrices) and read without downloading it again. The bundles
+        are listed in session._stagedMatrixBundles ({revisionID: local folder}).
         """
 
         for label, value in (("createdBy", createdBy), ("backendID", backendID)):
@@ -16101,6 +16125,9 @@ class pglDatabase:
         productRoot = posixpath.join(destinationRoot, "matrices")
         records = []
         productCount = len(products)
+        # to storage on another computer, through this computer's cache (storage here is read in place)
+        throughCache = matrixCache is not None and cls._isRemoteStorage(filesystem)
+        session._stagedMatrixBundles = {}
 
         if progress is not None and reusedRevisions:
             progress(0, f"Reusing {len(reusedRevisions)} unchanged matrix revision(s); publishing {productCount - len(reusedRevisions)}")
@@ -16116,7 +16143,11 @@ class pglDatabase:
             if progress is not None:
                 progress(index / productCount, f"Publishing matrix {index + 1}/{productCount}: {productName}")
 
-            savedURL = pglStorage.saveDataMatrix(matrix, productRoot, filesystem=filesystem)
+            if throughCache:
+                section = progress.section(index / productCount, (index + 1) / productCount) if progress is not None else None
+                savedURL, stagedBundle = cls._publishMatrixThroughCache(matrix, productRoot, filesystem, matrixCache, progress=section)
+            else:
+                savedURL, stagedBundle = pglStorage.saveDataMatrix(matrix, productRoot, filesystem=filesystem), None
             savedPath = filesystem._strip_protocol(savedURL)
             descriptorPath = posixpath.join(savedPath, "matrix.json")
 
@@ -16146,6 +16177,7 @@ class pglDatabase:
 
             cls._insertMatrixRevision(connection, postgres, revisionID=revisionID, backendID=backendID, objectKey=objectKey, contractVersion="pgl.matrix.zarr.v1", descriptor=descriptor, createdBy=createdBy)
             records.append({"name": productName, "matrixRevisionID": revisionID})
+            if stagedBundle is not None: session._stagedMatrixBundles[revisionID] = stagedBundle
 
             if progress is not None:
                 progress((index + 1) / productCount, f"Matrix registered: {productName}")
@@ -16156,6 +16188,107 @@ class pglDatabase:
             pglStorage.requireSafeSave(matrix)
 
         return cls._publishedMatrixRecords(session, records)
+
+    # ++++++++++++++++++++++++++ _isRemoteStorage +++++++++++++++++++++++++++
+    @staticmethod
+    def _isRemoteStorage(filesystem):
+        """Whether a storage filesystem is on another computer (not a local path, which is read in place)."""
+        protocols = {filesystem.protocol} if isinstance(filesystem.protocol, str) else set(filesystem.protocol)
+        return not protocols.intersection({"file", "local"})
+
+    # ++++++++++++++++++++++++++ _matrixSaveCache +++++++++++++++++++++++++++
+    @classmethod
+    def _matrixSaveCache(cls, settings):
+        """The cache (settings.cacheDir) matrices saved to storage on another computer are kept in, or None."""
+        try:
+            return _pglCache.at(cls._resolveCacheDirectory(settings=settings))
+        except (ValueError, TypeError, OSError):
+            return None
+
+    # +++++++++++++++++++++++ _publishMatrixThroughCache ++++++++++++++++++++++
+    @classmethod
+    def _publishMatrixThroughCache(cls, matrix, productRoot, filesystem, cache, *, progress=None):
+        """Publish a matrix to storage on another computer from a bundle in this computer's cache; returns (its URL there, the local bundle).
+
+        A matrix that still is an unpublished bundle on this computer (e.g. a
+        corrected image an action wrote to the cache, see _localMatrixBundle)
+        is sent as it is, keeping its revision; any other is written to a
+        bundle here first (pglStorage.saveDataMatrix). The bundle is kept in an
+        unsaved area of the cache, linked into the saved session's folder once
+        the session is saved (_cacheSavedMatrices), and otherwise removed when
+        this process ends. Its files are sent with pglStorage.syncFiles (rsync
+        where it can, resuming an earlier attempt) and verified there by their
+        SHA-256, matrix.json last, as the bundle's publication descriptor.
+        """
+        from fsspec.implementations.local import LocalFileSystem
+        local = LocalFileSystem(skip_instance_cache=True)
+        area, staging = cache.newUnsavedArea("matrices being saved")
+        cache.markSaved(area)
+        source = cls._localMatrixBundle(matrix)
+        if source is not None:
+            bundle = cache.addMatrixBundle(source, area, matrix.matrixRevisionID)
+        else:
+            bundle = Path(local._strip_protocol(pglStorage.saveDataMatrix(matrix, str(staging), filesystem=local)))
+        entries = []
+        for directory, _, filenames in os.walk(bundle):
+            for filename in filenames:
+                path = Path(directory) / filename
+                sha256, size = _pglCache.hashFile(path)
+                entries.append({"key": path.relative_to(bundle).as_posix(), "sha256": sha256, "size_bytes": size})
+        remote = posixpath.join(productRoot, bundle.name)
+        payload = [entry for entry in entries if entry["key"] != "matrix.json"]
+        descriptor = [entry for entry in entries if entry["key"] == "matrix.json"]
+        if len(descriptor) != 1: raise ValueError(f"The matrix bundle {bundle} has no matrix.json.")
+        pglStorage.syncFiles(local, str(bundle), filesystem, remote, payload, progress=progress)
+        pglStorage.syncFiles(local, str(bundle), filesystem, remote, descriptor)
+        return filesystem.unstrip_protocol(remote), bundle
+
+    # ++++++++++++++++++++++++++ _localMatrixBundle +++++++++++++++++++++++++++
+    @staticmethod
+    def _localMatrixBundle(matrix):
+        """The bundle on this computer a matrix still is (restored from it, unchanged since: isUnchangedRestoredRevision), or None."""
+        reference = getattr(matrix, "_payloadReference", None)
+        if not isinstance(reference, dict) or reference.get("matrixRevisionID") != matrix.matrixRevisionID or not matrix.isUnchangedRestoredRevision(): return None
+        location = str(reference.get("path") or "")
+        if location.startswith("file://"): location = location[len("file://"):]
+        elif location.startswith("local://"): location = location[len("local://"):]
+        if not location or "://" in location or "::" in location: return None
+        bundle = Path(location)
+        if bundle.name != f"matrix-{matrix.matrixRevisionID}" or not (bundle / "data.zarr").is_dir(): return None
+        try:
+            descriptor = json.loads((bundle / "matrix.json").read_bytes())
+        except (OSError, ValueError):
+            return None
+        return bundle if isinstance(descriptor, dict) and descriptor.get("matrixRevisionID") == matrix.matrixRevisionID else None
+
+    # ++++++++++++++++++++++++++ _cachedMatrixBundle ++++++++++++++++++++++++++
+    @staticmethod
+    def _cachedMatrixBundle(matrixCache, revisionID, descriptor):
+        """A matrix revision opened from this computer's cache (kept when it was saved here, see _cacheSavedMatrices), or None.
+
+        matrixCache: (_pglCache, a session's area) of the database it belongs
+        to. The kept matrix.json must be the registered descriptor; one that is
+        not is removed. Any failure: None (it is read from storage instead).
+        """
+        from fsspec.implementations.local import LocalFileSystem
+        cache, area = matrixCache
+        namespace = area.split("/sessions/")[0]
+        try:
+            bundle = cache.findMatrixBundle(namespace, revisionID)
+            if bundle is None: return None
+            local = LocalFileSystem(skip_instance_cache=True)
+            stored = pglStorage._readMatrixDescriptor(local, str(bundle))
+            if pglDatabase.encodeRawManifest(stored) != pglDatabase.encodeRawManifest(descriptor):
+                cache._discard(bundle.relative_to(cache.root).as_posix())
+                return None
+            matrix = pglStorage._openMatrixPayload(local, str(bundle), stored)
+            if matrix.matrixRevisionID != revisionID:
+                matrix.close()
+                return None
+            return matrix
+        except Exception as error:
+            pglMessages.warning(f"Could not read matrix {revisionID} from the cache ({pglMessages.formatError(error)}); it is read from storage instead.", level=1)
+            return None
 
     # ++++++++++++++++++++++++ _insertMatrixRevision ++++++++++++++++++++++++
     @staticmethod
@@ -16295,7 +16428,7 @@ class pglDatabase:
 
     # +++++++++++++++++++++++++ _openRegisteredMatrix ++++++++++++++++++++++++
     @classmethod
-    def _openRegisteredMatrix(cls, postgres, *, revisionID, backendID, objectKey, contractVersion, descriptor, registeredRoot, storageOptionsByBackend=None, borrowAccess=None):
+    def _openRegisteredMatrix(cls, postgres, *, revisionID, backendID, objectKey, contractVersion, descriptor, registeredRoot, storageOptionsByBackend=None, borrowAccess=None, matrixCache=None):
         """Open a catalog-resolved matrix and retain its payload access.
 
         Called by database product loaders after querying the revision and
@@ -16320,6 +16453,10 @@ class pglDatabase:
         On failure, closes all resources created here.
         Call matrix.close() after its deferred readers are no longer needed.
         Derived xarray views must not outlive their source matrix's resources.
+
+        matrixCache: (_pglCache, a session's area). A copy kept there when the
+        matrix was saved from this computer (_cachedMatrixBundle) is read
+        instead of storage, with no backend access.
         """
         from contextlib import ExitStack
         from uuid import UUID
@@ -16347,6 +16484,10 @@ class pglDatabase:
 
         if not isinstance(objectKey, str) or objectKey.startswith("/") or "\\" in objectKey or "\x00" in objectKey or any(part in {"", ".", ".."} for part in objectKey.split("/")):
             raise ValueError("Registered matrix has an invalid relative object key.")
+
+        if matrixCache is not None:
+            cached = cls._cachedMatrixBundle(matrixCache, revisionID, descriptor)
+            if cached is not None: return cached
 
         resources = ExitStack()
         matrix = None
@@ -16441,6 +16582,8 @@ class pglDatabase:
         accessLock = RLock()
         sharedAccess = None
         readers = 0
+        # the session cache being loaded into (cachingTo): matrices saved from this computer are read from there (_cachedMatrixBundle)
+        matrixCache = pglCheckpointFilesystem._fileCacheTarget.get()
 
         # ================================================================
         @contextmanager
@@ -16476,7 +16619,7 @@ class pglDatabase:
             if matrix.matrixRevisionID != revisionID:
                 raise ValueError(f"Session product {productName!r} has the wrong descriptor revision.")
 
-            openMatrix = partial(cls._openRegisteredMatrix, postgres, revisionID=revisionID, backendID=backendID, objectKey=objectKey, contractVersion=contractVersion, descriptor=descriptor, registeredRoot=registeredRoot, borrowAccess=borrowAccess)
+            openMatrix = partial(cls._openRegisteredMatrix, postgres, revisionID=revisionID, backendID=backendID, objectKey=objectKey, contractVersion=contractVersion, descriptor=descriptor, registeredRoot=registeredRoot, borrowAccess=borrowAccess, matrixCache=matrixCache)
             matrix.lazyBind("data", openMatrix, replace=True)
             restored[productName] = matrix
 
