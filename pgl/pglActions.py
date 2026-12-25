@@ -1494,10 +1494,18 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
         def _keepOnlyPins(self, proposal):
             """However they are set (configure, configureTraits, a recipe or history from before), the scans keep only their
             pins (pglFlywheel._scanPin): older configurations kept Flywheel's whole records, with DICOM headers."""
+            return self._normalizedRecipeSettings({"selectedScans": proposal["value"]})[0]["selectedScans"]
+
+        # ====================================================================
+        def _normalizedRecipeSettings(self, settings):
+            """Recorded selectedScans as they are kept now (_keepOnlyPins): only each scan's pin."""
             from .pglFlywheel import pglFlywheel
-            return [{**record, "sourceMetadata": pglFlywheel._scanPin(record["sourceMetadata"])}
-                    if isinstance(record, dict) and isinstance(record.get("sourceMetadata"), dict) and isinstance(record["sourceMetadata"].get("selection"), dict) else record
-                    for record in proposal["value"]]
+            scans = settings.get("selectedScans")
+            if not isinstance(scans, list): return settings, None
+            pinned = [{**record, "sourceMetadata": pglFlywheel._scanPin(record["sourceMetadata"])}
+                      if isinstance(record, dict) and isinstance(record.get("sourceMetadata"), dict) and isinstance(record["sourceMetadata"].get("selection"), dict) else record
+                      for record in scans]
+            return {**settings, "selectedScans": pinned}, "selectedScans keep only the Flywheel file each scan loads (its pin); the Flywheel records recorded with them, with DICOM headers, are left out."
 
         # ====================================================================
         def _recipeDefaults(self, missing):

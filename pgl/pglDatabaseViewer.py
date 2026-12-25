@@ -14,9 +14,11 @@ import os
 from queue import PriorityQueue
 import re
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
+import traceback
 from threading import Event, Lock, Thread, local
 
 from datetime import datetime
@@ -34,7 +36,7 @@ from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglTraitsDialog
 from .pglMessages import pglMessages
 from .pglPostgres import pglPostgres
 from .pglSerialize import pglSerialize
-from .pglProgress import _pglNetworkActivity
+from .pglProgress import _pglNetworkActivity, _pglStage
 from .pglStorage import _pglCache
 
 
@@ -2133,7 +2135,8 @@ class pglDatabaseViewer(QDialog):
     storageDeleted = Signal(int, object, object)
     # plans or pipelines read for the catalog views: (generation, ("list", view, read number, records, problem) or ("item", key, plan or pipeline, problem))
     catalogRead = Signal(int, object)
-    # a session's recorded pipeline, extracted on its worker to save (Save pipeline… in its menu): generation, the request, the pipeline (None if not), why not
+    # a session's recorded pipeline, extracted and saved on its worker (Save pipeline… in its menu): generation, the request
+    # (with the saved pipelineID, or why the save failed), the pipeline (None if not extracted), why it was not
     pipelineExtracted = Signal(int, object, object, str)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default.
     # Cache shows what the local cache keeps for the session and its lineage, with buttons to clear it;
@@ -2519,6 +2522,8 @@ class pglDatabaseViewer(QDialog):
         self.catalogRead.connect(self.receiveCatalog, Qt.QueuedConnection)
         # scans being fetched for the volume viewer: request number: (progress dialog, sessionID); a canceled request is removed
         self.volumeRequests = {}
+        # pipelines being extracted from a session and saved (Save pipeline…): their requests, whose progress window shows the stage
+        self.pipelineSaves = []
         self.volumeRequestNumbers = count()
         # poll the network activity recorder: transfers report their bytes without calling back here, so polling costs them nothing
         self.action = None
@@ -2770,6 +2775,8 @@ class pglDatabaseViewer(QDialog):
                 progress.setValue(round(1000 * transfers[0]["done"] / transfers[0]["total"]))
             elif progress.maximum() != 0:
                 progress.setRange(0, 0)
+        # so do pipelines being saved, with what they are doing (and for how long): reading a history is not a transfer
+        for request in self.pipelineSaves: self.showPipelineSaveStage(request, activity)
 
     # =====================================================================
     def showStatus(self, generation, detail, failed, action=None):
@@ -6242,34 +6249,41 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def saveSessionPipeline(self, record):
-        """Save pipeline… (a session's menu): its name and description in a dialog, then the session's recorded pipeline (session.getPipeline), extracted on its worker, saved (receiveSessionPipeline)."""
+        """Save pipeline… (a session's menu): its name and description in a dialog, then the session's recorded pipeline (session.getPipeline), extracted and saved on its worker (receiveSessionPipeline)."""
         sessionID = record["sessionID"]
         dialog = _pglNewPipelineDialog(self, title="Save pipeline", note=f"Save the actions in the history of session {sessionID} as a pipeline: a recipe of the same actions, "
                                        "with the same settings, to run on other sessions. It is saved in the database's Pipelines.")
         if dialog.exec() != QDialog.Accepted: return
         name, description = dialog.values()
-        generation, settingsName = self.sessionGeneration, self.databaseName()
-        request = dict(sessionID=sessionID, name=name, description=description, database=settingsName, notes=[])
-        # a window saying it is under way until it is done (loading the session and reading its history can take a minute
-        # from a distant database); Cancel drops the result. The viewer can be used meanwhile
-        progress = self.progressWindow(f"Saving pipeline {name!r} from session {sessionID}…\n\nLoading the session and reading its history. "
-                                       "From a distant database this can take a minute.", "Save pipeline")
-        progress.show()
-        request["progress"] = progress
+        request = dict(sessionID=sessionID, name=name, description=description, database=self.databaseName(), notes=[])
+        self.startPipelineSave(request, f"Saving pipeline {name!r} from session {sessionID}…", f"Waiting for the other reads of session {sessionID} to finish")
+        generation, settingsName = self.sessionGeneration, request["database"]
 
         def extract():
-            # the session as recorded (loaded once, as for its runs), then its history as a recipe
-            with pglMessages.collectWarnings() as warnings:
-                try:
-                    session = self.workerSession(generation, sessionID, settingsName)
-                    pipeline = session.getPipeline(name=name, settingsName=settingsName)
-                    problem = "" if pipeline is not None else "\n\n".join(warnings) or "Its history could not be read as a pipeline."
-                except _pglSessionLoadFailed as failure:
-                    pipeline, problem = None, str(failure)
-                except Exception as error:
-                    pipeline, problem = None, pglMessages.formatError(error)
-            # what was said meanwhile (e.g. that an action's code changed since it ran), to pass on
-            request["notes"] = list(warnings) if pipeline is not None else []
+            # the session as recorded (loaded once, as for its runs), then its history as a recipe, saved
+            stage = partial(self.setPipelineSaveStage, request)
+            pipeline, problem = None, ""
+            try:
+                if not request["cancelled"]:
+                    with _pglStage.listen(stage), pglMessages.collectWarnings() as warnings:
+                        try:
+                            stage(f"Loading session {sessionID} from the database")
+                            session = self.workerSession(generation, sessionID, settingsName)
+                            stage(f"Reading the history of session {sessionID}")
+                            pipeline = session.getPipeline(name=name, settingsName=settingsName)
+                            problem = "" if pipeline is not None else "\n\n".join(warnings) or "Its history could not be read as a pipeline."
+                        except _pglSessionLoadFailed as failure:
+                            problem = str(failure)
+                    # what was said meanwhile (e.g. that an action's code changed since it ran), to pass on
+                    request["notes"] = list(warnings) if pipeline is not None else []
+                    # saved here too, so a distant database does not hold up the viewer (unless it was reconnected meanwhile)
+                    if pipeline is not None and pipeline.actions and generation == self.sessionGeneration:
+                        stage("Preparing the pipeline to save")
+                        pipeline.description = description
+                        self.savePipelineJob(request, pipeline)
+            except BaseException as error:
+                # whatever went wrong is said, with where, so the window never waits on a job that has ended
+                pipeline, problem = None, f"{pglMessages.formatError(error)}\n\n{''.join(traceback.format_exception(type(error), error, error.__traceback__)[-4:])}"
             try:
                 self.pipelineExtracted.emit(generation, request, pipeline, problem)
             except RuntimeError:
@@ -6277,14 +6291,72 @@ class pglDatabaseViewer(QDialog):
         self.sessionWorkers.submit(sessionID, _pglSessionWorker.LOAD, extract)
 
     # =====================================================================
+    def startPipelineSave(self, request, text, stage):
+        """A progress window for a pipeline being saved (Save pipeline…), showing its stage until receiveSessionPipeline; Cancel closes it and marks the request (showPipelineSaveStage)."""
+        request.update(cancelled=False, started=time.monotonic(), stage=(stage, time.monotonic()))
+        # a window saying it is under way until it is done (loading the session and reading its history can take a minute
+        # from a distant database); Cancel drops the result. The viewer can be used meanwhile
+        progress = self.progressWindow(text, "Save pipeline")
+        progress.setProperty("baseText", text)
+        request["progress"] = progress
+        progress.canceled.connect(partial(self.cancelPipelineSave, request, progress))
+        self.pipelineSaves.append(request)
+        self.showPipelineSaveStage(request, "")
+        progress.show()
+
+    # =====================================================================
+    @staticmethod
+    def setPipelineSaveStage(request, text):
+        """Worker: what a pipeline being saved is doing now (_pglStage); its progress window shows it on the next network poll."""
+        request["stage"] = (text, time.monotonic())
+
+    # =====================================================================
+    def showPipelineSaveStage(self, request, activity):
+        """A pipeline save's progress window: what it is doing and for how long, and any network transfer under way. Cancel
+        closes it at once; the worker sees request["cancelled"] and does not save, and receiveSessionPipeline says nothing."""
+        progress = request.get("progress")
+        if progress is None: return
+        if progress.wasCanceled(): return self.cancelPipelineSave(request, progress)
+        stage, since = request["stage"]
+        now = time.monotonic()
+        label = (f"{progress.property('baseText')}\n\n{stage} — {now - since:.0f} s\n"
+                 f"{activity or 'Working here (no database reads now)'}\n\nElapsed {now - request['started']:.0f} s")
+        if progress.labelText() != label: progress.setLabelText(label)
+
+    # =====================================================================
+    def cancelPipelineSave(self, request, progress):
+        """Cancel in a pipeline save's progress window: closed at once; the worker does not save, and nothing is said (receiveSessionPipeline)."""
+        # only while it is still the request's window (closing it when done also says canceled)
+        if request.get("progress") is not progress: return
+        request["cancelled"] = True
+        request.pop("progress", None)
+        progress.close()
+
+    # =====================================================================
+    def savePipelineJob(self, request, pipeline):
+        """Worker: save the pipeline extracted (receiveSessionPipeline says how it went); request gets its pipelineID, or why not."""
+        if request["cancelled"]: return
+        self.setPipelineSaveStage(request, f"Saving pipeline {pipeline.name!r} to the database")
+        with pglMessages.collectWarnings() as warnings:
+            try:
+                request["pipelineID"] = pipeline.savePipeline(settingsName=request["database"])
+            except Exception as error:
+                request["pipelineID"] = None
+                pglMessages.warning(f"Could not save the pipeline. {pglMessages.formatError(error)}", level=1)
+        request["saveProblem"] = "\n\n".join(warnings) or "The database did not say why."
+
+    # =====================================================================
     @Slot(int, object, object, str)
     def receiveSessionPipeline(self, generation, request, pipeline, problem):
-        """A session's pipeline extracted (saveSessionPipeline): save it (a name already taken asks for another); say how it went."""
+        """A session's pipeline extracted and saved (saveSessionPipeline): say how it went; a name already taken asks for another."""
         progress = request.pop("progress", None)
-        cancelled = progress is not None and progress.wasCanceled()
+        if request in self.pipelineSaves: self.pipelineSaves.remove(request)
+        # read before closing the window: closing a progress window counts as Cancel
+        cancelled = request["cancelled"] or (progress is not None and progress.wasCanceled())
         if progress is not None: progress.close()
-        if cancelled: return
         sessionID = request["sessionID"]
+        # a pipeline saved before Cancel was pressed is still said to be saved
+        if cancelled and request.get("pipelineID") is None: return
         if generation != self.sessionGeneration or self.databaseName() != request["database"]:
             QMessageBox.warning(self, "Save pipeline", f"Pipeline {request['name']!r} from session {sessionID} was not saved: the database was changed or "
                                 "reconnected while its history was read. Save it again from the session's menu.")
@@ -6295,26 +6367,38 @@ class pglDatabaseViewer(QDialog):
         if not pipeline.actions:
             QMessageBox.information(self, "Save pipeline", f"Session {sessionID} has no actions in its history, so there is no pipeline to save.")
             return
-        pipeline.description = request["description"]
-        while True:
-            with self.busy(), pglMessages.collectWarnings() as warnings:
-                pipelineID = pipeline.savePipeline(settingsName=self.databaseName())
-            if pipelineID is not None: break
-            answer = QMessageBox.warning(self, "Save pipeline", "The pipeline was not saved.\n\n" + "\n\n".join(warnings) + "\n\nChange it?", QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
+        pipelineID = request.get("pipelineID")
+        if pipelineID is None:
+            # e.g. the name is taken: another name, saved again (on a thread, as before)
+            answer = QMessageBox.warning(self, "Save pipeline", f"The pipeline was not saved.\n\n{request.get('saveProblem', '')}\n\nChange it?", QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
             if answer != QMessageBox.Yes: return
-            dialog = _pglNewPipelineDialog(self, name=pipeline.name, description=pipeline.description or "", title="Save pipeline",
-                                           note=f"Save the actions in the history of session {sessionID} as a pipeline, under another name.")
-            if dialog.exec() != QDialog.Accepted: return
-            try:
-                pipeline.name, pipeline.description = dialog.values()
-            except Exception as error:
-                QMessageBox.warning(self, "Save pipeline", f"That name can't be used: {pglMessages.formatError(error)}")
+            while True:
+                dialog = _pglNewPipelineDialog(self, name=pipeline.name, description=pipeline.description or "", title="Save pipeline",
+                                               note=f"Save the actions in the history of session {sessionID} as a pipeline, under another name.")
+                if dialog.exec() != QDialog.Accepted: return
+                try:
+                    pipeline.name, pipeline.description = dialog.values()
+                    break
+                except Exception as error:
+                    QMessageBox.warning(self, "Save pipeline", f"That name can't be used: {pglMessages.formatError(error)}")
+            request.update(name=pipeline.name, pipelineID=None)
+            self.startPipelineSave(request, f"Saving pipeline {pipeline.name!r} from session {sessionID}…", f"Saving pipeline {pipeline.name!r} to the database")
+
+            def save():
+                self.savePipelineJob(request, pipeline)
+                try:
+                    self.pipelineExtracted.emit(generation, request, pipeline, "")
+                except RuntimeError:
+                    pass  # The viewer closed meanwhile.
+            Thread(target=save, name="pglSavePipeline", daemon=True).start()
+            return
         # the pipelines are read again (now, if they are shown)
         self.pipelineRecords = None
         if self.catalogView == "pipelines" and self.pipelineOpen is None: self.loadCatalog(("pipeline", pipelineID))
         nSteps = len(pipeline.actions)
         notes = "\n\nNotes from reading its history:\n" + "\n".join(f"• {note}" for note in request["notes"]) if request["notes"] else ""
-        QMessageBox.information(self, "Save pipeline", f"Saved pipeline {pipeline.name!r} ({nSteps} step{'s' if nSteps != 1 else ''}) from session {sessionID}.\n\nIt is in the Pipelines view.{notes}")
+        QMessageBox.information(self, "Save pipeline", f"Saved pipeline {pipeline.name!r} ({nSteps} step{'s' if nSteps != 1 else ''}) from session {sessionID} "
+                                f"in {time.monotonic() - request['started']:.0f} s.\n\nIt is in the Pipelines view.{notes}")
 
     # =====================================================================
     def selectSessions(self, keys):
@@ -6353,6 +6437,15 @@ class pglDatabaseViewer(QDialog):
 
 ###########################################################################
 # =====================================================================
+def _pglDatabaseViewerStacksPath():
+    """Where a stuck viewer writes its threads' stacks (kill -USR1 <pid>, see main): ~/.cache/pgl/databaseViewerStacks.txt."""
+    try:
+        return Path.home() / ".cache" / "pgl" / "databaseViewerStacks.txt"
+    except RuntimeError:
+        return None
+
+
+# =========================================================================
 def main():
     """The pglDatabase command, the PGL Database app (and python -m pgl.pglDatabaseViewer): open the database viewer."""
     from .pglDialog import _pglDesktopApp
@@ -6363,6 +6456,14 @@ def main():
     # stderr, which openViewer includes in its warning
     import faulthandler
     faulthandler.enable()
+    # if the viewer seems stuck, `kill -USR1 <pid>` writes every thread's Python stack to this file (the viewer keeps running)
+    stacksPath = _pglDatabaseViewerStacksPath()
+    if stacksPath is not None and hasattr(faulthandler, "register") and hasattr(signal, "SIGUSR1"):
+        try:
+            stacksPath.parent.mkdir(parents=True, exist_ok=True)
+            faulthandler.register(signal.SIGUSR1, file=stacksPath.open("a", encoding="utf-8"), all_threads=True)
+        except OSError:
+            pass
     # The viewer has no terminal, so a terminal password prompt would wait
     # forever: cancel it instead (the viewer asks for passwords itself)
     pglPostgres._askPassword = staticmethod(lambda prompt, *, confirm=False: None)

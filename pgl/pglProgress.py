@@ -465,3 +465,42 @@ class _pglNetworkActivity:
         for unit, size in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
             if count >= size: return f"{count / size:.2f} {unit}" if unit == "GB" else f"{count / size:.1f} {unit}"
         return f"{int(count)} B"
+
+
+# =========================================================================
+class _pglStage:
+    """What slow work on this thread is doing now, for a window that shows it (e.g. the database viewer's Save pipeline).
+
+    Long steps that are not network transfers (rebuilding a history, checking
+    it, restoring actions) report a short phrase with report(); a caller that
+    shows progress wraps the work in listen(callback), and its callback gets
+    each phrase. Listeners are per thread, so work on other threads is not
+    shown. With no listener, report() costs a lookup and does nothing.
+    """
+    _listeners = threading.local()
+
+    # =====================================================================
+    @classmethod
+    @contextmanager
+    def listen(cls, callback):
+        """While active, callback(text) gets each stage this thread reports."""
+        stack = getattr(cls._listeners, "stack", None)
+        if stack is None: stack = cls._listeners.stack = []
+        stack.append(callback)
+        try: yield
+        finally:
+            # this listener, by identity (list.remove compares by value, as pglMessages.collectWarnings explains)
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index] is callback:
+                    del stack[index]
+                    break
+
+    # =====================================================================
+    @classmethod
+    def report(cls, text):
+        """Tell this thread's listeners what the work is doing now, e.g. "Reading the history of checkpoint 25 (2 of 4)"."""
+        for callback in list(getattr(cls._listeners, "stack", None) or []):
+            try:
+                callback(str(text))
+            except Exception:
+                pass  # a display problem must never stop the work

@@ -176,7 +176,13 @@ class pglMessages:
             warnings = []
             stack.append(warnings)
             try: yield warnings
-            finally: stack.remove(warnings)
+            finally:
+                # this collector's own list, by identity: nested collectors get the same warnings, so their lists are
+                # equal, and list.remove (which compares by value) would take out an outer collector instead
+                for index in range(len(stack) - 1, -1, -1):
+                    if stack[index] is warnings:
+                        del stack[index]
+                        break
         return collecting()
 
     @classmethod

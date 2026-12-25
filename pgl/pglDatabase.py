@@ -34,7 +34,7 @@ from .pglSettings import pglTraitSettings
 from traitlets import Instance, List, Unicode, default
 from .pglSettings import pglSettingsManager
 from .pglDialog import pglDialogs
-from .pglProgress import pglProgress
+from .pglProgress import pglProgress, _pglStage
 
 # -------------------------------------------------------------------------
 # Public read-only PostgreSQL availability handling
@@ -8444,6 +8444,8 @@ class pglDatabase:
         if name is not None:
             pglPipeline._validatePipelineName(name)
 
+        # what each slow step is doing, for a window showing progress (e.g. the database viewer's Save pipeline)
+        _pglStage.report("Checking the session's history against its saved checkpoint")
         boundary = cls._getCheckpointHistoryBoundary(session)
 
         if boundary is None:
@@ -8473,6 +8475,7 @@ class pglDatabase:
         seen = set()
         currentID = baseline["sessionID"]
 
+        _pglStage.report(f"Finding the checkpoints that checkpoint {currentID} was saved from")
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None:
                 return None
@@ -8504,15 +8507,18 @@ class pglDatabase:
 
                 checkpoints.reverse()
 
-                for checkpoint in checkpoints:
+                for number, checkpoint in enumerate(checkpoints, 1):
+                    _pglStage.report(f"Reading and checking the history of checkpoint {checkpoint['sessionID']} ({number} of {len(checkpoints)})")
                     cacheTarget = cls._checkpointFileCache(postgres, checkpoint["sessionID"], settings=resolvedSettings) if resolvedSettings is not None else None
                     history = cls._readReplayCheckpointHistory(connection, postgres, checkpoint, storageOptionsByBackend=storageOptionsByBackend, cacheTarget=cacheTarget)
                     checkpoint["historyHashes"] = history._checkpointHistoryHashes
 
+                _pglStage.report("Choosing the checkpoint the pipeline replays from")
                 inputRecord = cls._selectAncestralReplayInput(session, checkpoints, postgres, currentCheckpointOnly=currentCheckpointOnly)
 
         # Recheck the working prefix after metadata reads. Callers must not
         # concurrently modify the session while extraction is in progress.
+        _pglStage.report("Checking that the session's history did not change meanwhile")
         cls._getCheckpointHistoryBoundary(session)
 
         if session._checkpointBaseline != baseline:

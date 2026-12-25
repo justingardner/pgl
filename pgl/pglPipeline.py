@@ -10,6 +10,7 @@
 #############
 from .pglActionProgress import actionProgress, operationProgress, currentProgress, progressCall, statusOutput, noProgressBar, daskProgress
 from .pglMessages import pglMessages
+from .pglProgress import _pglStage
 from .pglSettings import pglTraitSettings
 from datetime import datetime
 from traitlets import HasTraits, Float, Int, List, Tuple, TraitError, Unicode, Dict, default, link, Bool, TraitType, Instance
@@ -3553,6 +3554,17 @@ class pglAction(pglActionable):
         """Provide values for settings added since a recipe was recorded."""
         return {name: getattr(self, name) for name in missing}
 
+    def _normalizedRecipeSettings(self, settings):
+        """Recorded settings as this action keeps them, for restoring a recipe or history: (settings, note or None).
+
+        An action whose installed version deliberately stores a setting
+        differently (e.g. leaving out data it no longer keeps) returns the
+        settings in that form and a note saying what changed; restoration then
+        accepts the difference and shows the note. Any other change made while
+        restoring is still refused. The default changes nothing.
+        """
+        return settings, None
+
     ################################################################
     # Discover public execution arguments
     ################################################################
@@ -4308,8 +4320,11 @@ class pglPipeline(pglAction):
         except Exception as error:
             raise ValueError(f"{path}: could not restore recorded settings: {error}") from error
         restored = {name: getattr(action, name) for name in settings}
-        if cls._metadataText(restored) != cls._metadataText(settings):
+        # as the installed action keeps them (e.g. loadFlywheel keeps only file pins): that difference is expected
+        normalized, note = action._normalizedRecipeSettings(deepcopy(settings))
+        if cls._metadataText(restored) != cls._metadataText(normalized):
             raise ValueError(f"{path}: installed action changed the supplied settings during restoration.")
+        if note and cls._metadataText(normalized) != cls._metadataText(settings): pglMessages.warning(f"{path}: {note}", level=1)
         if missing:
             defaults = ", ".join(f"{name}={getattr(action, name)!r}" for name in missing)
             pglMessages.warning(f"{path}: using current defaults for added settings ({defaults}).", level=1)
@@ -5783,13 +5798,15 @@ class pglPipeline(pglAction):
 
             # Only root executions become top-level recipe steps. Descendants are
             # incorporated by restorePipeline(), never appended a second time.
-            for index in roots:
+            for number, index in enumerate(roots, 1):
                 entry = history[index]
 
                 if entry.actionStatus != pglActionStatus.SUCCESS:
                     omitted.append((index, entry.actionName, entry.actionStatus.name))
                     continue
 
+                # for a window showing progress (e.g. the database viewer's Save pipeline)
+                _pglStage.report(f"Rebuilding step {number} of {len(roots)} from the history: {entry.actionName}")
                 action = restoreExecution(index)
                 if action is None:
                     continue
