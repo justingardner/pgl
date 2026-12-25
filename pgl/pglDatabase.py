@@ -7828,6 +7828,328 @@ class pglDatabase:
             pglMessages.warning(f"Could not load the pipeline. {error}")
             return None
 
+    # ==============================================================
+    # Plans: run, session and experiment plans (pglPlan), named and
+    # mutable records in the plans table, with the plans each holds in
+    # plan_members, in order (migration 0023)
+    # ==============================================================
+    @staticmethod
+    def _planClasses():
+        """The plan class of each kind."""
+        from .pglPlan import pglRunPlan, pglSessionPlan, pglExperimentPlan
+        return {"run": pglRunPlan, "session": pglSessionPlan, "experiment": pglExperimentPlan}
+
+    # ==============================================================
+    @staticmethod
+    def _planContent(plan, memberIDs, orderIDs=None):
+        """The JSON stored for a plan (without its members and their order, which are rows of plan_members and plan_order) and the hash of it, its members and their order (IDs, None for a run not chosen)."""
+        data = json.loads(plan.toJSON())
+        if plan.memberTrait: data[plan.memberTrait] = []
+        if plan.orderTrait: data[plan.orderTrait] = []
+        content = json.dumps(data, sort_keys=True)
+        hashed = content + "\n" + json.dumps([int(ident) for ident in memberIDs])
+        if orderIDs is not None: hashed += "\n" + json.dumps([None if ident is None else int(ident) for ident in orderIDs])
+        digest = hashlib.sha256(hashed.encode("utf-8")).hexdigest()
+        return content, digest
+
+    # ==============================================================
+    @classmethod
+    def savePlan(cls, plan, *, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Save a run, session or experiment plan (pglPlan) in the database: a new
+        plan, or the one it was loaded from (renamed if its name changed).
+        Its members (e.g. a session plan's runPlans) are saved too, by name,
+        and must already be saved plans of the right kind; so is a session
+        plan's run order (runOrder, each one of its runPlans). Names are unique
+        across all plans. An edit made to a plan that someone else changed
+        since it was loaded is refused (load it again, or save it under a new
+        name).
+
+        Returns:
+            int: the plan's ID, or None if it was not saved (with a warning)
+
+        Example:
+            plan = pglRunPlan(name="bars", taskName="pglBarTask", settingsName="jinro")
+            pglDatabase.savePlan(plan)
+        """
+        from .pglPlan import pglPlan
+        from .pglPostgres import pglPostgres
+
+        try:
+            if not isinstance(plan, pglPlan) or plan.kind is None: raise TypeError("Supply a pglRunPlan, pglSessionPlan or pglExperimentPlan.")
+            name = plan.validateName()
+            members = list(getattr(plan, plan.memberTrait)) if plan.memberTrait else []
+            order = plan.getOrder()
+            if order is not None:
+                # the run plans a session plan's runs are chosen from: each listed once (it can be used for any number of runs)
+                repeated = sorted({member for member in members if members.count(member) > 1})
+                if repeated: raise ValueError(f"{', '.join(repr(member) for member in repeated)} {'is' if len(repeated) == 1 else 'are'} listed more than once in the run plans of {name!r}. List each run plan once: it can be used for any number of runs (runOrder).")
+                for slot, member in enumerate(order):
+                    if member and member not in members: raise ValueError(f"Run {slot + 1} of {name!r} uses {member!r}, which is not one of its run plans. Add it to its run plans, or choose another for that run.")
+            profile = cls.getSettings(settings=settings, settingsName=settingsName)
+            if profile is None: return None
+            if postgres is None: postgres = pglPostgres.fromSettings(settings=profile)
+            if postgres is None: return None
+            schema = postgres.databaseSchema
+            plans, planMembers, planOrder = sql.Identifier(schema, "plans"), sql.Identifier(schema, "plan_members"), sql.Identifier(schema, "plan_order")
+            reference = getattr(plan, "_catalogReference", None)
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return None
+                with connection.transaction():
+                    databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
+                    # the members, by name: saved plans of the kind this plan holds
+                    memberIDs = []
+                    if members:
+                        found = {row[0]: (row[1], row[2]) for row in connection.execute(sql.SQL("SELECT name, plan_id, kind FROM {} WHERE name = ANY(%s)").format(plans), (list(set(members)),))}
+                        for member in members:
+                            if member not in found: raise ValueError(f"There is no plan named {member!r}. Save it first, then add it to {name!r}.")
+                            if found[member][1] != plan.memberKind: raise ValueError(f"{member!r} is {'an' if found[member][1] == 'experiment' else 'a'} {found[member][1]} plan; {'an' if plan.kind == 'experiment' else 'a'} {plan.kind} plan holds {plan.memberKind} plans.")
+                            memberIDs.append(found[member][0])
+                    orderIDs = None if order is None else [found[member][0] if member else None for member in order]
+                    content, digest = cls._planContent(plan, memberIDs, orderIDs)
+                    author = cls.getOrCreateUser(connection, postgres, profile.username)
+                    if reference:
+                        if databaseID != reference["databaseID"]:
+                            raise ValueError("This plan belongs to another database. Select its original database, or save it under a new name with clone().")
+                        planID = reference["planID"]
+                        row = connection.execute(sql.SQL("SELECT plan_hash, kind FROM {} WHERE plan_id=%s FOR UPDATE").format(plans), (planID,)).fetchone()
+                        if row is None: raise ValueError(f"The plan {reference['name']!r} has been deleted from the database. Save a copy with clone().")
+                        if row[0] not in (reference["planHash"], digest):
+                            raise ValueError(f"The plan {reference['name']!r} was changed in the database since it was loaded. Load it again and redo the edit, or save your version under a new name with clone().")
+                        if name != reference["name"] and connection.execute(sql.SQL("SELECT 1 FROM {} WHERE name=%s AND plan_id<>%s").format(plans), (name, planID)).fetchone():
+                            raise ValueError(f"A plan named {name!r} already exists. Plan names are unique across run, session and experiment plans; choose another.")
+                        if row[0] != digest or name != reference["name"]:
+                            connection.execute(sql.SQL("""
+                                UPDATE {} SET name=%s, description=%s, plan_json=%s, plan_hash=%s,
+                                    updated_by=%s, updated_at=statement_timestamp() WHERE plan_id=%s
+                            """).format(plans), (name, plan.description or None, content, digest, author, planID))
+                    else:
+                        row = connection.execute(sql.SQL("""
+                            INSERT INTO {} (kind, name, description, plan_json, plan_hash, created_by, updated_by)
+                            VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (name) DO NOTHING RETURNING plan_id
+                        """).format(plans), (plan.kind, name, plan.description or None, content, digest, author, author)).fetchone()
+                        if row is None:
+                            raise ValueError(f"A plan named {name!r} already exists. Plan names are unique across run, session and experiment plans; choose another.")
+                        planID = row[0]
+                    # its members, replaced in order, then their order (the order first out, as it refers to them)
+                    if plan.memberTrait:
+                        connection.execute(sql.SQL("DELETE FROM {} WHERE parent_plan_id=%s").format(planOrder), (planID,))
+                        connection.execute(sql.SQL("DELETE FROM {} WHERE parent_plan_id=%s").format(planMembers), (planID,))
+                        for position, memberID in enumerate(memberIDs):
+                            connection.execute(sql.SQL("INSERT INTO {} (parent_plan_id, position, member_plan_id) VALUES (%s,%s,%s)").format(planMembers), (planID, position, memberID))
+                        for slot, memberID in enumerate(orderIDs or []):
+                            if memberID is not None: connection.execute(sql.SQL("INSERT INTO {} (parent_plan_id, slot, member_plan_id) VALUES (%s,%s,%s)").format(planOrder), (planID, slot, memberID))
+            if order is not None: setattr(plan, plan.orderTrait, order)
+            plan.planID = planID
+            plan._catalogReference = dict(databaseID=databaseID, planID=planID, name=name, planHash=digest)
+            return planID
+        except Exception as error:
+            pglMessages.warning(f"Could not save the plan. {error}")
+            return None
+
+    # ==============================================================
+    @classmethod
+    def loadPlan(cls, selector=None, *, kind=None, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Load a plan from the database, by name or ID, or chosen from a list
+        (selector None; kind "run", "session" or "experiment" limits the
+        list). It can be edited and saved again with savePlan.
+
+        Returns:
+            pglPlan: a pglRunPlan, pglSessionPlan or pglExperimentPlan, or None (with a warning)
+
+        Example:
+            plan = pglDatabase.loadPlan("bar mapping")
+        """
+        from .pglChoose import pglChoose
+
+        try:
+            if kind is not None and kind not in cls._planClasses(): raise ValueError("kind must be 'run', 'session' or 'experiment'.")
+            postgres = cls._printPostgres(postgres=postgres, settings=settings, settingsName=settingsName)
+            if postgres is None: return None
+            if selector is None:
+                records = [record for record in cls._readPlans(postgres, sslRootCert=sslRootCert) if kind is None or record["kind"] == kind]
+                if not records:
+                    pglMessages.message("No plans have been saved." if kind is None else f"No {kind} plans have been saved.")
+                    return None
+                chosen = pglChoose.chooseItem([cls._planLabel(record) for record in records])
+                if chosen is None: return None
+                selector = next(record["planID"] for record in records if cls._planLabel(record) == chosen)
+            if type(selector) is int and selector > 0: column = "plan_id"
+            elif isinstance(selector, str) and selector.strip(): column = "name"
+            else: raise ValueError("Choose a plan by name or positive numeric ID.")
+            schema = postgres.databaseSchema
+            plans, planMembers, planOrder = sql.Identifier(schema, "plans"), sql.Identifier(schema, "plan_members"), sql.Identifier(schema, "plan_order")
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return None
+                with connection.transaction():
+                    databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
+                    row = connection.execute(sql.SQL("SELECT plan_id, kind, name, plan_json, plan_hash FROM {} WHERE {}=%s").format(plans, sql.Identifier(column)), (selector,)).fetchone()
+                    if row is None: raise ValueError(f"No saved plan matches {selector!r}.")
+                    planID, planKind, name, content, digest = row
+                    members = connection.execute(sql.SQL("""
+                        SELECT m.member_plan_id, p.name FROM {} m JOIN {} p ON p.plan_id=m.member_plan_id
+                        WHERE m.parent_plan_id=%s ORDER BY m.position
+                    """).format(planMembers, plans), (planID,)).fetchall()
+                    slots = connection.execute(sql.SQL("""
+                        SELECT o.slot, p.name FROM {} o JOIN {} p ON p.plan_id=o.member_plan_id WHERE o.parent_plan_id=%s
+                    """).format(planOrder, plans), (planID,)).fetchall()
+            if kind is not None and planKind != kind: raise ValueError(f"{name!r} is {'an' if planKind == 'experiment' else 'a'} {planKind} plan, not {'an' if kind == 'experiment' else 'a'} {kind} plan.")
+            planClass = cls._planClasses()[planKind]
+            plan = planClass.fromJSON(content)
+            if not isinstance(plan, planClass): raise ValueError(f"The saved plan {name!r} could not be read as a {planClass.__name__}.")
+            plan.name = name
+            if plan.memberTrait: setattr(plan, plan.memberTrait, [memberName for _, memberName in members])
+            if plan.orderTrait:
+                # a run without a row is not chosen yet; runs past nRuns are kept (getRunOrder leaves them off)
+                order = [""] * max([plan.nRuns] + [slot + 1 for slot, _ in slots])
+                for slot, memberName in slots: order[slot] = memberName
+                setattr(plan, plan.orderTrait, order)
+            # the stored hash: saving it back unchanged is not refused, even from another pgl version whose JSON differs
+            plan.planID = planID
+            plan._catalogReference = dict(databaseID=databaseID, planID=planID, name=name, planHash=digest)
+            return plan
+        except Exception as error:
+            pglMessages.warning(f"Could not load the plan. {error}")
+            return None
+
+    # ==============================================================
+    @classmethod
+    def getPlans(cls, kind=None, *, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        The plans saved in the database (kind "run", "session" or "experiment" for only those).
+
+        Returns:
+            list of dict: planID, kind, name, description, members (the names of
+            the plans it holds, in order), usedBy (the names of the plans that
+            hold it), createdBy, createdAt, updatedBy, updatedAt, taskName
+            and settingsName (a run plan's; "" for other plans), color (a
+            run or session plan's, see pglPlan.PLAN_COLORS; "" for experiment
+            plans), and nRuns and order (a session plan's number of runs and
+            the run plan of each, "" for a run not chosen yet; None for other
+            plans). None if they could not be read (with a warning).
+
+        Example:
+            for record in pglDatabase.getPlans("experiment"): print(record["name"], record["members"])
+        """
+        try:
+            postgres = cls._printPostgres(postgres=postgres, settings=settings, settingsName=settingsName)
+            if postgres is None: return None
+            return [record for record in cls._readPlans(postgres, sslRootCert=sslRootCert) if kind is None or record["kind"] == kind]
+        except Exception as error:
+            pglMessages.warning(f"Could not read the plans. {error}")
+            return None
+
+    # ==============================================================
+    @classmethod
+    def _readPlans(cls, postgres, *, sslRootCert=None):
+        """Every plan, with its members, their order and the plans that hold it (see getPlans), by name. Raises on errors."""
+        schema = postgres.databaseSchema
+        plans, planMembers, planOrder, users = sql.Identifier(schema, "plans"), sql.Identifier(schema, "plan_members"), sql.Identifier(schema, "plan_order"), sql.Identifier(schema, "users")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: raise RuntimeError("Could not connect to the database.")
+            with connection.transaction():
+                cls._requireStableDatabaseIdentity(connection, postgres)
+                rows = connection.execute(sql.SQL("""
+                    SELECT p.plan_id, p.kind, p.name, p.description, c.username, p.created_at, u.username, p.updated_at,
+                        CASE WHEN p.kind IN ('run', 'session') THEN p.plan_json END
+                    FROM {} p JOIN {} c ON c.user_id=p.created_by JOIN {} u ON u.user_id=p.updated_by
+                    ORDER BY lower(p.name), p.plan_id
+                """).format(plans, users, users)).fetchall()
+                memberRows = connection.execute(sql.SQL("SELECT parent_plan_id, member_plan_id FROM {} ORDER BY parent_plan_id, position").format(planMembers)).fetchall()
+                orderRows = connection.execute(sql.SQL("SELECT parent_plan_id, slot, member_plan_id FROM {}").format(planOrder)).fetchall()
+        names = {row[0]: row[2] for row in rows}
+        slots = {}
+        for parentID, slot, memberID in orderRows: slots.setdefault(parentID, {})[slot] = names[memberID]
+        members, usedBy = {}, {}
+        for parentID, memberID in memberRows:
+            members.setdefault(parentID, []).append(names[memberID])
+            if names[parentID] not in usedBy.setdefault(memberID, []): usedBy[memberID].append(names[parentID])
+        def savedFields(planID, kind, content):
+            """A run plan's task and settings names, a run or session plan's color ("" if they can't be read), and a session plan's number of runs and run order."""
+            try: fields = json.loads(content) if content else {}
+            except ValueError: fields = {}
+            fields = fields if isinstance(fields, dict) else {}
+            found = {name: fields.get(name) if isinstance(fields.get(name), str) else "" for name in ("taskName", "settingsName", "color")}
+            nRuns = fields.get("nRuns") if type(fields.get("nRuns")) is int else 1
+            found["nRuns"] = nRuns if kind == "session" else None
+            found["order"] = [slots.get(planID, {}).get(slot, "") for slot in range(nRuns)] if kind == "session" else None
+            return found
+        return [dict(planID=planID, kind=kind, name=name, description=description or "", members=members.get(planID, []), usedBy=usedBy.get(planID, []),
+                     createdBy=creator, createdAt=created, updatedBy=editor, updatedAt=updated, **savedFields(planID, kind, content))
+                for planID, kind, name, description, creator, created, editor, updated, content in rows]
+
+    # ==============================================================
+    @classmethod
+    def _planLabel(cls, record):
+        """One line about a plan (getPlans record), for lists."""
+        held = f", {len(record['members'])} {cls._planClasses()[record['kind']].memberKind} plan{'s' if len(record['members']) != 1 else ''}" if record["kind"] != "run" else ""
+        return f"[{record['planID']}] {record['name']} ({record['kind']} plan{held}) — {record['description']}  (updated by {record['updatedBy']}, {cls._formatLocalTime(record['updatedAt'])})"
+
+    # ==============================================================
+    @classmethod
+    def printPlans(cls, kind=None, *, settings=None, settingsName=None, sslRootCert=None):
+        """List the plans saved in the database (kind "run", "session" or "experiment" for only those)."""
+        records = cls.getPlans(kind, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert)
+        if records is None: return False
+        pglMessages.printHeader("Saved plans" if kind is None else f"Saved {kind} plans")
+        if not records: pglMessages.print("No plans have been saved.")
+        for record in records:
+            pglMessages.print(cls._planLabel(record))
+            if record["members"]: pglMessages.print(f"    holds: {', '.join(record['members'])}")
+        return True
+
+    # ==============================================================
+    @classmethod
+    def deletePlan(cls, selector, *, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Delete a plan (by name or ID). A plan another plan holds can't be
+        deleted: remove it from those first. The plans it holds are kept.
+
+        Returns:
+            bool: True if it was deleted
+        """
+        try:
+            if type(selector) is int and selector > 0: column = "plan_id"
+            elif isinstance(selector, str) and selector.strip(): column = "name"
+            else: raise ValueError("Choose a plan by name or positive numeric ID.")
+            postgres = cls._printPostgres(postgres=postgres, settings=settings, settingsName=settingsName)
+            if postgres is None: return False
+            schema = postgres.databaseSchema
+            plans, planMembers = sql.Identifier(schema, "plans"), sql.Identifier(schema, "plan_members")
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return False
+                with connection.transaction():
+                    cls._requireStableDatabaseIdentity(connection, postgres)
+                    row = connection.execute(sql.SQL("SELECT plan_id, name FROM {} WHERE {}=%s FOR UPDATE").format(plans, sql.Identifier(column)), (selector,)).fetchone()
+                    if row is None: raise ValueError(f"No saved plan matches {selector!r}.")
+                    holders = [name for (name,) in connection.execute(sql.SQL("""
+                        SELECT DISTINCT p.name FROM {} m JOIN {} p ON p.plan_id=m.parent_plan_id WHERE m.member_plan_id=%s ORDER BY p.name
+                    """).format(planMembers, plans), (row[0],))]
+                    if holders: raise ValueError(f"{row[1]!r} is held by {', '.join(repr(name) for name in holders)}. Remove it from those plans first.")
+                    connection.execute(sql.SQL("DELETE FROM {} WHERE plan_id=%s").format(plans), (row[0],))
+            return True
+        except Exception as error:
+            pglMessages.warning(f"Could not delete the plan. {error}")
+            return False
+
+    # ==============================================================
+    @classmethod
+    def _readPipelines(cls, postgres, *, sslRootCert=None):
+        """The saved pipelines, for listing (pipelineID, name, description, createdBy, createdAt, updatedBy, updatedAt). Raises on errors."""
+        users = sql.Identifier(postgres.databaseSchema, "users")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: raise RuntimeError("Could not connect to the database.")
+            with connection.transaction():
+                cls._requireStableDatabaseIdentity(connection, postgres)
+                rows = connection.execute(sql.SQL("""
+                    SELECT p.pipeline_id, p.name, p.description, c.username, p.created_at, u.username, p.updated_at
+                    FROM {} p JOIN {} c ON c.user_id=p.created_by JOIN {} u ON u.user_id=p.updated_by
+                    ORDER BY lower(p.name), p.pipeline_id
+                """).format(sql.Identifier(postgres.databaseSchema, "pipelines"), users, users)).fetchall()
+        return [dict(pipelineID=ident, name=name, description=description or "", createdBy=creator, createdAt=created, updatedBy=editor, updatedAt=updated)
+                for ident, name, description, creator, created, editor, updated in rows]
+
     # +++++++++++++++++++++++++++ getSessionPipeline ++++++++++++++++++++++++++
     # User-facing database API. See the docstring for configuration, side effects, and return
     # conventions.
@@ -19588,6 +19910,11 @@ class pglDatabase:
 
         pipelineTable = sql.Identifier(postgres.databaseSchema, "pipelines")
         connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE (description, recipe_json, recipe_hash, updated_by, updated_at) ON TABLE {} TO {}").format(pipelineTable, application))
+
+        # Plans are mutable records (migration 0023): edited, renamed and deleted; their member lists replaced.
+        for name in ("plans", "plan_members", "plan_order"):
+            table = sql.Identifier(postgres.databaseSchema, name)
+            connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {} TO {}").format(table, application))
 
         # Published matrix records, export mappings, and run and scan summaries are append-only.
         # Triggers additionally reject row mutation by broader-permission callers.

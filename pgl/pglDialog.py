@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal, QObject, QEvent, QSettings
 import html
-from PySide6.QtGui import QColor, QFontMetrics, QStandardItemModel
+from PySide6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPixmap, QStandardItemModel
 from PySide6.QtCore import QPoint, QPropertyAnimation, QEasingCurve
 
 from traitlets import (
@@ -407,7 +407,10 @@ class _pglTraitsDialog(QDialog):
     (e.g. "database unavailable"), and the details (or the label) are added to its
     tooltip. While the check runs the button shows "checking...". The method must
     not use Qt. disabledLabel is what a button shows while it is disabled (e.g. by
-    contingentOn), to say why, e.g. "Run (subjectID not set)".
+    contingentOn), to say why, e.g. "Run (subjectID not set)". itemColors
+    (a dict of each choice of an Enum or List dropdown to a color, e.g.
+    {"red": "#e5534b"}) shows a swatch of its color beside each choice, and
+    beside the one chosen.
 
     readOnly=True shows the settings for viewing only, as a widget to put in
     another window (e.g. the database viewer's view of a saved run): every
@@ -2448,6 +2451,7 @@ class _pglTraitsDialog(QDialog):
         enumValues = list(trait.values)   # fixed allowed values, preserve original types
 
         combo.addItems([str(o) for o in enumValues])
+        self._colorSwatches(combo, enumValues, trait)
 
         if current in enumValues:
             combo.setCurrentIndex(enumValues.index(current))
@@ -2515,6 +2519,30 @@ class _pglTraitsDialog(QDialog):
             if label != str(item): combo.setItemData(index, str(item), Qt.ToolTipRole)
 
     # ================================================================
+    @staticmethod
+    def _colorSwatch(color, size=14):
+        """A small rounded square of color (a CSS color, e.g. "#e5534b"), drawn sharp on high-resolution screens."""
+        scale = 2
+        pixmap = QPixmap(size * scale, size * scale)
+        pixmap.setDevicePixelRatio(scale)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QColor(color).lighter(140))
+        painter.setBrush(QColor(color))
+        painter.drawRoundedRect(1, 1, size - 2, size - 2, 3, 3)
+        painter.end()
+        return QIcon(pixmap)
+
+    # ================================================================
+    def _colorSwatches(self, combo, items, trait):
+        """With itemColors metadata (each choice: its color), a swatch of its color beside each choice of combo."""
+        colors = trait.metadata.get("itemColors")
+        if not colors: return
+        for index, item in enumerate(items):
+            if item in colors: combo.setItemIcon(index, self._colorSwatch(colors[item]))
+
+    # ================================================================
     def _addList(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
         combo = CenteredComboBox()
         combo.displayFormat = trait.metadata.get("displayFormat", "{}")
@@ -2523,6 +2551,7 @@ class _pglTraitsDialog(QDialog):
         comboValues = options.copy()   # preserve original types
 
         self._fillCombo(combo, comboValues, self._itemLabels(settingsObject, traitName, trait, comboValues))
+        self._colorSwatches(combo, comboValues, trait)
 
         if comboValues:
             combo.setCurrentIndex(0)
@@ -2560,6 +2589,7 @@ class _pglTraitsDialog(QDialog):
             comboValues = list(value) if value else []
 
             self._fillCombo(combo, comboValues, self._itemLabels(settingsObject, traitName, trait, comboValues))
+            self._colorSwatches(combo, comboValues, trait)
 
             if comboValues:
                 combo.setCurrentIndex(0)
@@ -4101,12 +4131,26 @@ class CenteredComboBox(QComboBox):
         opt = QStyleOptionComboBox()
         self.initStyleOption(opt)
         painter.drawComplexControl(QStyle.CC_ComboBox, opt)
-        opt.currentText = ""  # suppress default left-aligned text
+        # suppress the default left-aligned text and icon: both are drawn centered below
+        # (the icon is the item's: opt.currentIcon is cleared in place, so a reference to it would be too)
+        icon = self.itemIcon(self.currentIndex()) if self.currentIndex() >= 0 else QIcon()
+        opt.currentText = ""
+        opt.currentIcon = QIcon()
         painter.drawControl(QStyle.CE_ComboBoxLabel, opt)
         # a choice too long for the box is shortened with an ellipsis, keeping the rest of the format (e.g. its "  ▾")
         metrics = QFontMetrics(self.font())
-        room = self.width() - 12 - metrics.horizontalAdvance(self.displayFormat.format(""))
-        painter.drawText(self.rect(), Qt.AlignCenter, self.displayFormat.format(metrics.elidedText(self.currentText(), Qt.ElideRight, max(room, 0))))
+        iconSize = self.iconSize()
+        iconRoom = iconSize.width() + 6 if not icon.isNull() else 0
+        room = self.width() - 12 - iconRoom - metrics.horizontalAdvance(self.displayFormat.format(""))
+        text = self.displayFormat.format(metrics.elidedText(self.currentText(), Qt.ElideRight, max(room, 0)))
+        if icon.isNull():
+            painter.drawText(self.rect(), Qt.AlignCenter, text)
+            return
+        # the chosen item's icon (e.g. a color swatch, see itemColors) just left of the centered text
+        textWidth = metrics.horizontalAdvance(text)
+        left = max((self.width() - textWidth - iconRoom) // 2, 4)
+        icon.paint(painter, QRect(left, (self.height() - iconSize.height()) // 2, iconSize.width(), iconSize.height()))
+        painter.drawText(QRect(left + iconRoom, 0, textWidth + 2, self.height()), Qt.AlignLeft | Qt.AlignVCenter, text)
 
     def showPopup(self):
         # Qt (on macOS in particular) can size the list narrower than its items, cutting
