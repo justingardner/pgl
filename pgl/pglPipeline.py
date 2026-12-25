@@ -3902,21 +3902,11 @@ class pglDeferredAction(pglAction):
                     
 class pglActionCollection:
     """Container for nested action classes, with discoverable help."""
+    # ==============================================================
     @classmethod
-    def help(cls, *args, **kwargs):
-        """Alias for print(), forwarding all arguments unchanged."""
-        return cls.print(*args, **kwargs)
-    
-    @classmethod
-    def print(cls, actionName=None, verbose=False, alphabetical=False):
-        """Print grouped actions, or full information for one named action."""
+    def _actionGroups(cls):
+        """The collection's actions, in the order defined, grouped under their headers (_actionHeader_ markers): [(header or None, [(name, actionClass), ...]), ...]."""
         import inspect
-
-        if actionName is not None and not isinstance(actionName, str):
-            pglMessages.warning("actionName must be a string or None.", level=2)
-            return
-
-        frameworkTraits = set(pglAction.class_traits())
 
         # Collect inherited definitions first, then apply subclass overrides.
         members = {}
@@ -3942,6 +3932,42 @@ class pglActionCollection:
 
         if groupActions:
             groups.append((groupHeader, groupActions))
+        return groups
+
+    # ==============================================================
+    @staticmethod
+    def _collections():
+        """Every action collection: PGL's (its pglActions* modules, imported here) and any others already imported, by class name."""
+        import importlib
+
+        for path in sorted(Path(__file__).parent.glob("pglActions*.py")):
+            try:
+                importlib.import_module(f"{__package__}.{path.stem}")
+            except Exception as error:
+                pglMessages.warning(f"Could not load the actions in {path.stem}: {error}", level=1)
+        found, pending = {}, list(pglActionCollection.__subclasses__())
+        while pending:
+            collection = pending.pop()
+            found.setdefault(collection.__name__, collection)
+            pending.extend(collection.__subclasses__())
+        return dict(sorted(found.items(), key=lambda item: item[0].casefold()))
+
+    @classmethod
+    def help(cls, *args, **kwargs):
+        """Alias for print(), forwarding all arguments unchanged."""
+        return cls.print(*args, **kwargs)
+    
+    @classmethod
+    def print(cls, actionName=None, verbose=False, alphabetical=False):
+        """Print grouped actions, or full information for one named action."""
+        import inspect
+
+        if actionName is not None and not isinstance(actionName, str):
+            pglMessages.warning("actionName must be a string or None.", level=2)
+            return
+
+        frameworkTraits = set(pglAction.class_traits())
+        groups = cls._actionGroups()
 
         # Selecting an action always enables full information.
         if actionName is not None:

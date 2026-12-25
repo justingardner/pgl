@@ -200,6 +200,8 @@ class _pglBox(QGraphicsObject):
     # a box filled in bands, left to right, of equal width: their (fill, border) colors (e.g. a block's run plans); None for one fill
     stripes = None
     STRIPEBORDER = "#c9ced6"
+    # something being dragged would drop here (_pglCatalogGraph): a highlighted border
+    dropTarget = False
 
     # =====================================================================
     def __init__(self, key, title, detail, label, tooltip):
@@ -263,6 +265,14 @@ class _pglBox(QGraphicsObject):
         painter.drawText(QRectF(12, 29, self.WIDTH - 24, 17), Qt.AlignLeft | Qt.AlignVCenter, detail)
         painter.setPen(QColor("#7d838c"))
         painter.drawText(QRectF(12, 8, self.WIDTH - 24, 18), Qt.AlignRight | Qt.AlignVCenter, self.label)
+        if self.dropTarget: self.paintDropTarget(painter)
+
+    # =====================================================================
+    def paintDropTarget(self, painter):
+        """The highlighted border of a box something would drop on."""
+        painter.setOpacity(1)
+        painter.setPen(QPen(QColor("#4a8cff"), 3)); painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
 
     # =====================================================================
     def hoverEnterEvent(self, event):
@@ -1087,15 +1097,30 @@ class _pglPipelineBox(_pglBox):
 
 
 class _pglStepBox(_pglBox):
-    """One step of a pipeline (record: pglDatabaseViewer.pipelineSteps: index, name, className, detail)."""
+    """One step of a pipeline (record: pglDatabaseViewer.pipelineSteps: index, name, className, detail).
+    draggable: one of the steps of the pipeline being edited, to drag to another place in it.
+    """
     WIDTH = 320
     COLORS = ("#27354a", "#4a6fa5")
 
     # =====================================================================
+    def __init__(self, record, *, draggable=False):
+        self.record, self.index, self.draggable = record, record["index"], draggable
+        tooltip = f"Step {record['index']}: {record['name']} ({record['className']})\n{record['detail']}\nClick for its settings"
+        if draggable: tooltip += "; double-click to edit them\nDrag it onto another step to move it there"
+        super().__init__(("step", record["index"]), record["name"], record["detail"], f"step {record['index']}", tooltip)
+
+
+class _pglActionClassBox(_pglBox):
+    """An action of an action collection (record: collection, name, description, actionClass), to drag into a pipeline as a new step."""
+    WIDTH = 320
+    COLORS = ("#2f2b45", "#7d6bb0")
+
+    # =====================================================================
     def __init__(self, record):
         self.record = record
-        tooltip = f"Step {record['index']}: {record['name']} ({record['className']})\n{record['detail']}\nClick for its settings"
-        super().__init__(("step", record["index"]), record["name"], record["detail"], f"step {record['index']}", tooltip)
+        tooltip = f"{record['collection']}.{record['name']}\n{record['description']}\nClick for its settings; drag it into the pipeline's steps to add it"
+        super().__init__(("actionClass", record["collection"], record["name"]), record["name"], record["description"], "", tooltip)
 
 
 class _pglSlotBox(_pglBox):
@@ -1106,12 +1131,13 @@ class _pglSlotBox(_pglBox):
     WIDTH = 320
 
     # =====================================================================
-    def __init__(self, index, record, *, colors=None):
-        # colors: the color of each run plan, by name, for a block's bands
-        self.index, self.record, self.dropTarget = index, record, False
+    def __init__(self, index, record, *, colors=None, empty=None):
+        # colors: the color of each run plan, by name, for a block's bands; empty: (title, detail, label, tooltip) of an empty
+        # box that is not a run (e.g. the place for a pipeline's next step)
+        self.index, self.record = index, record
         label = f"run {index + 1}"
         if record is None:
-            super().__init__(("slot", index), f"Run {index + 1}", "Not chosen yet", label, f"Run {index + 1}: not chosen yet\nDrag one of the run plans onto it")
+            super().__init__(("slot", index), *(empty or (f"Run {index + 1}", "Not chosen yet", label, f"Run {index + 1}: not chosen yet\nDrag one of the run plans onto it")))
             return
         self.COLORS = _pglPlanBox.planColors(record.get("color")) or _pglPlanBox.KINDCOLORS["run"]
         self.stripes = _pglPlanBox.blockStripes(record, colors or {})
@@ -1136,9 +1162,7 @@ class _pglSlotBox(_pglBox):
             painter.drawText(QRectF(12, 8, self.WIDTH - 24, 18), Qt.AlignLeft | Qt.AlignVCenter, self.title)
             painter.setFont(detailFont); painter.setPen(QColor("#7d838c"))
             painter.drawText(QRectF(12, 29, self.WIDTH - 24, 17), Qt.AlignLeft | Qt.AlignVCenter, self.detail)
-        if self.dropTarget:
-            painter.setPen(QPen(QColor("#4a8cff"), 3)); painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(rect, self.RADIUS, self.RADIUS)
+            if self.dropTarget: self.paintDropTarget(painter)
 
 
 class _pglButtonBox(_pglBox):
@@ -1202,6 +1226,34 @@ class _pglAddBox(_pglBox):
         painter.drawText(QRectF(34, 0, self.WIDTH - 46, self.HEIGHT), Qt.AlignLeft | Qt.AlignVCenter, self.title)
 
 
+class _pglGapTarget(QGraphicsObject):
+    """The gap between two of a pipeline's steps (its arrow), to drop an action or step on: it goes in between,
+    at index (that of the step below). Invisible, except its arrow drawn highlighted while a drag would drop there."""
+    # =====================================================================
+    def __init__(self, index, width, height):
+        super().__init__()
+        self.index, self.width, self.height, self.dropTarget = index, width, height, False
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        # over the box being dragged (z 10), so its highlight shows through it
+        self.setZValue(11)
+
+    # =====================================================================
+    def boundingRect(self):
+        return QRectF(0, 0, self.width, self.height)
+
+    # =====================================================================
+    def paint(self, painter, option, widget=None):
+        if not self.dropTarget: return
+        # the arrow, blue and thicker, with a line across the column where the drop goes
+        painter.setRenderHint(QPainter.Antialiasing)
+        color, middle = QColor("#4a8cff"), self.width / 2
+        painter.setPen(QPen(color, 3, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPointF(middle, 1), QPointF(middle, self.height - 7))
+        painter.drawLine(QPointF(4, self.height / 2 - 2), QPointF(self.width - 4, self.height / 2 - 2))
+        painter.setPen(Qt.NoPen); painter.setBrush(color)
+        painter.drawPolygon(QPolygonF([QPointF(middle, self.height), QPointF(middle - 6, self.height - 9), QPointF(middle + 6, self.height - 9)]))
+
+
 class _pglCatalogGraph(_pglHistoryGraph):
     """Plans or pipelines as a column of boxes (setBoxes), or the members of
     one (a session plan's run plans, a pipeline's steps) with arrows down
@@ -1217,6 +1269,17 @@ class _pglCatalogGraph(_pglHistoryGraph):
     another sends slotDropped(("slot", its index), the other's index), and
     off the run order slotCleared(its index). Its Save and Revert buttons
     above the runs send buttonPressed("save") and buttonPressed("revert").
+
+    setPipeline draws a pipeline being edited: the actions of an action
+    collection (chosen in a dropdown, which sends menuChosen(its choice)),
+    and beside them the pipeline's steps, ending with a dashed box. Dragging
+    an action onto a step or the dashed box sends slotDropped(("action",
+    (collection, name)), that step's index), and a step onto another
+    slotDropped(("step", its index), the other's index). Dropping either on
+    the arrow between two steps sends gapDropped(source, the index of the step
+    below), to put it between them; a step dropped off the steps sends
+    slotCleared(its index), to take it out. Save and Revert are as for a
+    session plan.
     """
     boxClicked = Signal(object)
     boxActivated = Signal(object)
@@ -1224,7 +1287,9 @@ class _pglCatalogGraph(_pglHistoryGraph):
     addRequested = Signal()
     slotDropped = Signal(object, int)
     slotCleared = Signal(int)
+    gapDropped = Signal(object, int)
     buttonPressed = Signal(str)
+    menuChosen = Signal(object)
     # a session plan's two columns (its run plans, and its run order): the width of their boxes, and the gap between them
     SESSIONWIDTH, COLUMNGAP = 240, 40
 
@@ -1234,6 +1299,8 @@ class _pglCatalogGraph(_pglHistoryGraph):
         # a drag: what is dragged (("member", name) or ("slot", index)), its box, where the press was,
         # the copy of it following the mouse (once it moves far enough), and the run it would drop on
         self.dragSource, self.dragItem, self.dragStart, self.dragGhost, self.dragOffset, self.dropSlot = None, None, None, None, None, None
+        # the kinds of box a drag can drop on (a session plan's runs; a pipeline's steps and the box after them)
+        self.dropTypes = ()
 
     # =====================================================================
     def showMessage(self, text):
@@ -1245,10 +1312,21 @@ class _pglCatalogGraph(_pglHistoryGraph):
     # =====================================================================
     @staticmethod
     def dragSourceOf(item):
-        """What dragging item drags: ("member", name) for a session plan's run plan, ("slot", index) for a run that has one; else None."""
+        """What dragging item drags: ("member", name) for a session plan's run plan, ("slot", index) for a run that has one,
+        ("action", (collection, name)) for an action of a collection, ("step", index) for a step of a pipeline being edited; else None."""
         if isinstance(item, _pglPlanBox) and item.draggable: return ("member", item.record["name"])
         if isinstance(item, _pglSlotBox) and item.record is not None: return ("slot", item.index)
+        if isinstance(item, _pglActionClassBox): return ("action", (item.record["collection"], item.record["name"]))
+        if isinstance(item, _pglStepBox) and item.draggable: return ("step", item.index)
         return None
+
+    # =====================================================================
+    @staticmethod
+    def ghostOf(item):
+        """A copy of a box being dragged, to follow the mouse."""
+        ghost = type(item)(item.record) if isinstance(item, (_pglActionClassBox, _pglStepBox)) else _pglPlanBox(item.record)
+        ghost.WIDTH, ghost.stripes = item.WIDTH, item.stripes
+        return ghost
 
     # =====================================================================
     def setDropSlot(self, slot):
@@ -1270,6 +1348,9 @@ class _pglCatalogGraph(_pglHistoryGraph):
         if event.button() == Qt.LeftButton and isinstance(item, _pglButtonBox):
             if item.enabled: self.buttonPressed.emit(item.action)
             return
+        if event.button() == Qt.LeftButton and isinstance(item, _pglMenuBox):
+            self.chooseFromMenu(item)
+            return
         source = self.dragSourceOf(item) if event.button() == Qt.LeftButton else None
         self.dragSource, self.dragItem, self.dragStart = source, item if source else None, event.position().toPoint()
         QGraphicsView.mousePressEvent(self, event)
@@ -1282,7 +1363,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
             position = event.position().toPoint()
             if self.dragGhost is None and (position - self.dragStart).manhattanLength() >= QApplication.startDragDistance():
                 # a see-through copy of the box follows the mouse
-                self.dragGhost = _pglPlanBox(self.dragItem.record)
+                self.dragGhost = self.ghostOf(self.dragItem)
                 self.dragGhost.setFlag(QGraphicsItem.ItemIsSelectable, False)
                 self.dragGhost.setAcceptHoverEvents(False)
                 self.dragGhost.setOpacity(0.75)
@@ -1293,7 +1374,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
             if self.dragGhost is not None:
                 scenePosition = self.mapToScene(position)
                 self.dragGhost.setPos(scenePosition - self.dragOffset)
-                self.setDropSlot(next((item for item in self.scene().items(scenePosition) if isinstance(item, _pglSlotBox)), None))
+                self.setDropSlot(next((item for item in self.scene().items(scenePosition) if self.dropTypes and isinstance(item, self.dropTypes) and item is not self.dragGhost), None))
                 self.ensureVisible(QRectF(scenePosition, scenePosition), 20, 20)
                 return
         QGraphicsView.mouseMoveEvent(self, event)
@@ -1310,9 +1391,22 @@ class _pglCatalogGraph(_pglHistoryGraph):
         self.setDropSlot(None)
         self.scene().removeItem(ghost)
         QApplication.restoreOverrideCursor()
-        if target is not None:
-            if source != ("slot", target.index): self.slotDropped.emit(source, target.index)
-        elif source[0] == "slot": self.slotCleared.emit(source[1])
+        if isinstance(target, _pglGapTarget): self.gapDropped.emit(source, target.index)
+        elif target is not None:
+            if source not in (("slot", target.index), ("step", target.index)): self.slotDropped.emit(source, target.index)
+        elif source[0] in ("slot", "step"): self.slotCleared.emit(source[1])
+
+    # =====================================================================
+    def chooseFromMenu(self, box):
+        """A dropdown box (e.g. a pipeline's action collection): its choices (box.choices: (text, value)) in a menu below it; the one chosen is sent with menuChosen."""
+        menu = QMenu(self)
+        for text, value in box.choices:
+            action = menu.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(value == box.current)
+            action.setData(value)
+        chosen = menu.exec(self.mapToGlobal(self.mapFromScene(box.mapToScene(QPointF(0, box.HEIGHT)))))
+        if chosen is not None and chosen.data() != box.current: self.menuChosen.emit(chosen.data())
 
     # =====================================================================
     def mouseDoubleClickEvent(self, event):
@@ -1329,20 +1423,49 @@ class _pglCatalogGraph(_pglHistoryGraph):
         and Revert, beside the back box, are enabled once the run order is
         changed (changed). Selects the box whose key is selected.
         """
+        self.setColumns(members, slots, back=back, heading=heading, leftHeading=membersHeading, rightHeading=orderHeading, add=add,
+                        changed=changed, what="the run order", selected=selected)
+        self.dropTypes = (_pglSlotBox,)
+
+    # =====================================================================
+    def setPipeline(self, actions, steps, *, back, heading, menu, actionsHeading, stepsHeading, changed=False, selected=None):
+        """A pipeline being edited: a dropdown (menu: (text, tooltip, choices as
+        (text, value), the value chosen)) over the actions of the collection
+        chosen (actions: _pglActionClassBox, or text for a group's heading), to
+        drag beside them into its steps (steps: _pglStepBox, then a dashed
+        _pglSlotBox for the next), with arrows from each to the next. Back,
+        heading, Save and Revert are as for setSessionPlan.
+        """
+        menuBox = _pglMenuBox(self.SESSIONWIDTH, menu[0], menu[1])
+        menuBox.choices, menuBox.current = menu[2], menu[3]
+        self.setColumns([menuBox] + list(actions), steps, back=back, heading=heading, leftHeading=actionsHeading, rightHeading=stepsHeading,
+                        changed=changed, what="the pipeline", selected=selected, gaps=True)
+        self.dropTypes = (_pglSlotBox, _pglStepBox, _pglGapTarget)
+
+    # =====================================================================
+    def setColumns(self, left, right, *, back, heading, leftHeading, rightHeading, add=None, changed=False, what="the changes", selected=None, gaps=False):
+        """Two columns under a back box and heading: boxes to drag (left; text
+        there is a group's heading), ending with a dashed box (add: (text,
+        tooltip)) if given; and beside them the boxes they are dragged onto
+        (right), with arrows from each to the next (and, if gaps, a
+        _pglGapTarget over each arrow, at the index of the box below). Save
+        (green) and Revert, beside the back box, are enabled once what they
+        save is changed.
+        """
         self.showMessage("")
         x, y = self.MARGIN, self.MARGIN
-        right = x + self.SESSIONWIDTH + self.COLUMNGAP
-        # the top row: the back box over the run plans, and Save and Revert (half as wide each) over the run order
+        rightX = x + self.SESSIONWIDTH + self.COLUMNGAP
+        # the top row: the back box over the left column, and Save and Revert (half as wide each) over the right one
         backBox = _pglBackBox(*back)
         backBox.WIDTH = self.SESSIONWIDTH
         backBox.setPos(x, y)
         self.scene().addItem(backBox)
         half = (self.SESSIONWIDTH - self.VGAP) / 2
-        buttons = (_pglButtonBox("save", "Save", "Save the run order in the database" if changed else "The run order is saved", half, enabled=changed, highlighted=changed),
-                   _pglButtonBox("revert", "Revert", "Go back to the run order as saved" if changed else "The run order is as saved", half, enabled=changed))
+        buttons = (_pglButtonBox("save", "Save", f"Save {what} in the database" if changed else f"{what.capitalize()} is saved", half, enabled=changed, highlighted=changed),
+                   _pglButtonBox("revert", "Revert", f"Go back to {what} as saved" if changed else f"{what.capitalize()} is as saved", half, enabled=changed))
         for index, button in enumerate(buttons):
             button.HEIGHT = backBox.HEIGHT
-            button.setPos(right + index * (half + self.VGAP), y)
+            button.setPos(rightX + index * (half + self.VGAP), y)
             self.scene().addItem(button)
         y += backBox.HEIGHT + self.VGAP + 4
 
@@ -1355,27 +1478,38 @@ class _pglCatalogGraph(_pglHistoryGraph):
         y = addText(heading, "#eaecef", x, y)
         top = y
         # narrower boxes than elsewhere, so both columns fit beside the right pane
-        for box in list(members) + list(slots): box.WIDTH = self.SESSIONWIDTH
+        for box in list(left) + list(right):
+            if isinstance(box, _pglBox): box.WIDTH = self.SESSIONWIDTH
 
-        # the run plans: no order of their own, so no arrows
-        y = addText(membersHeading, "#9aa0a6", x, top)
-        addBox = _pglAddBox(*add)
-        addBox.WIDTH = self.SESSIONWIDTH
-        for box in list(members) + [addBox]:
+        # the left column: no order of its own, so no arrows
+        y = addText(leftHeading, "#9aa0a6", x, top)
+        sequence = list(left)
+        if add is not None:
+            addBox = _pglAddBox(*add)
+            addBox.WIDTH = self.SESSIONWIDTH
+            sequence.append(addBox)
+        for box in sequence:
+            if isinstance(box, str):
+                y = addText(box, "#9aa0a6", x, y + 2)
+                continue
             box.setPos(x, y)
             self.scene().addItem(box)
             if box.key is not None and box.key == selected: box.setSelected(True)
             y += box.HEIGHT + self.VGAP
 
-        # the run order: down from each run to the next
-        y, previous = addText(orderHeading, "#9aa0a6", right, top), None
-        for box in slots:
-            box.setPos(right, y)
+        # the right column: down from each box to the next
+        y, previous = addText(rightHeading, "#9aa0a6", rightX, top), None
+        for box in right:
+            box.setPos(rightX, y)
             self.scene().addItem(box)
             if box.key == selected: box.setSelected(True)
             if previous is not None:
-                middle = right + box.WIDTH / 2
+                middle = rightX + box.WIDTH / 2
                 self.addArrow([QPointF(middle, previous.y() + previous.HEIGHT), QPointF(middle, y - 1)], QColor("#8b9099"))
+                if gaps:
+                    gap = _pglGapTarget(box.index, box.WIDTH, y - previous.y() - previous.HEIGHT)
+                    gap.setPos(rightX, previous.y() + previous.HEIGHT)
+                    self.scene().addItem(gap)
             previous = box
             y += box.HEIGHT + self.STEP
         self.fitScene()
@@ -1388,6 +1522,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
         selected; message is shown where the boxes would be (e.g. "Loading…").
         """
         self.showMessage("")
+        self.dropTypes = ()
         x, y = self.MARGIN, self.MARGIN
         if back is not None:
             backBox = _pglBackBox(*back)
@@ -1728,6 +1863,46 @@ class _pglCacheLimitsDialog(QDialog):
             self.problem.setText("Enter a positive number of GB, or leave it blank for no limit.")
             return
         super().accept()
+
+
+###########################################################################
+class _pglNewPipelineDialog(QDialog):
+    """A new pipeline's name and description (OK once it has a name)."""
+    # =====================================================================
+    def __init__(self, parent=None, *, name="", description=""):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout, QPlainTextEdit
+        super().__init__(parent)
+        self.setWindowTitle("New pipeline")
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+        note = QLabel("A pipeline is a recipe of configured actions, run on a session in order. Name it here, then drag actions into its steps.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        form = QFormLayout()
+        self.nameField = QLineEdit(name)
+        self.nameField.setPlaceholderText("unique among the pipelines")
+        self.descriptionField = QPlainTextEdit(description)
+        self.descriptionField.setPlaceholderText("what it is for")
+        self.descriptionField.setFixedHeight(70)
+        form.addRow("Name", self.nameField)
+        form.addRow("Description", self.descriptionField)
+        layout.addLayout(form)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.nameField.textChanged.connect(self.updateButtons)
+        self.updateButtons()
+
+    # =====================================================================
+    def updateButtons(self, *_):
+        from PySide6.QtWidgets import QDialogButtonBox
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(bool(self.nameField.text().strip()))
+
+    # =====================================================================
+    def values(self):
+        """(name, description) as entered, without surrounding spaces (description None if blank)."""
+        return self.nameField.text().strip(), self.descriptionField.toPlainText().strip() or None
 
 
 ###########################################################################
@@ -2224,6 +2399,8 @@ class pglDatabaseViewer(QDialog):
         self.catalogGraph.slotDropped.connect(self.orderDropped)
         self.catalogGraph.slotCleared.connect(self.orderCleared)
         self.catalogGraph.buttonPressed.connect(self.orderButton)
+        self.catalogGraph.menuChosen.connect(self.chooseCollection)
+        self.catalogGraph.gapDropped.connect(self.pipelineInserted)
         self.workspaceStack = QStackedWidget()
         self.workspaceStack.addWidget(self.sessionGraph)
         self.workspaceStack.addWidget(self.catalogGraph)
@@ -2244,6 +2421,10 @@ class pglDatabaseViewer(QDialog):
         # none (IDs, so a rename meanwhile keeps them); saved, or not, on leaving the session plan (confirmLeaveSession);
         # the database they are of; and the database selector's choice, to go back to if leaving is cancelled
         self.orderEdits, self.catalogDatabase, self.databaseIndex = {}, None, -1
+        # pipelines changed here and not saved yet, by pipelineID: the changed copy; saved, or not, on leaving it (confirmLeaveSession)
+        self.pipelineEdits = {}
+        # the action collections (found once), and the one whose actions a pipeline shows to add (remembered)
+        self.actionCollectionsFound, self.actionCollection = None, "pglActions"
         # sessions of each experiment of the connected database, read once (cleared on each status check)
         self.connectedPostgres = None
         # sessionCache holds the sessions that are not deleted; sessionRecords every one read, deleted ones included (in the order to draw them)
@@ -2335,6 +2516,7 @@ class pglDatabaseViewer(QDialog):
         layout.addWidget(self.topSplitter, stretch=1)
         layout.addWidget(buttonBar)
         self.preferences = QSettings("pgl", "pglDatabaseViewer")
+        self.actionCollection = self.preferences.value("actionCollection", "pglActions") or "pglActions"
         geometry = self.preferences.value("geometry")
         if isinstance(geometry, QByteArray): self.restoreGeometry(geometry)
         self.topSplitter.restorePane(self.preferences)
@@ -2383,7 +2565,7 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     def databaseChanged(self, index):
         """Another database chosen: first offer to save a session plan's run order changed here (Cancel keeps the database shown)."""
-        if self.orderEdits:
+        if self.orderEdits or self.pipelineEdits:
             # ask (and save) with the database the changes are of selected
             with QSignalBlocker(self.databaseSelector): self.databaseSelector.setCurrentIndex(self.databaseIndex)
             if not self.confirmLeaveSession(): return
@@ -2581,7 +2763,7 @@ class pglDatabaseViewer(QDialog):
         # plans and pipelines are read again; what was opened stays open, unless it belonged to another database (its IDs could be another's)
         self.planRecords, self.pipelineRecords, self.catalogShown = None, None, None
         if self.databaseName() != self.catalogDatabase:
-            self.planPath, self.pipelineOpen, self.orderEdits = [], None, {}
+            self.planPath, self.pipelineOpen, self.orderEdits, self.pipelineEdits = [], None, {}, {}
             self.catalogDatabase = self.databaseName()
         self.forgetCatalogItems()
         self.sessionGeneration += 1
@@ -4972,25 +5154,242 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def drawPipelines(self, selected=None):
-        """The saved pipelines; or the steps of the one opened, in order (its pipeline loaded first)."""
+        """The saved pipelines, under a dashed New pipeline box; or the pipeline opened (loaded first), to edit: the actions of an action collection, and beside them its steps."""
         if self.pipelineOpen is None:
             boxes = [_pglPipelineBox(record) for record in self.pipelineRecords or []]
-            self.catalogGraph.setBoxes(boxes, message=None if boxes else "No pipelines have been saved (pipeline.savePipeline() saves one).", selected=selected)
+            self.catalogGraph.setBoxes(boxes, add=("New pipeline", "Make a new pipeline: name it, then drag actions into its steps"), addFirst=True, selected=selected)
             return
         record = self.pipelineRecord(self.pipelineOpen)
-        back, heading = ("All pipelines", "Back to all the pipelines"), f"Pipeline {record['name']}: its steps, in order"
-        item = self.catalogItems.get(("pipeline", self.pipelineOpen))
-        if item is None:
-            self.loadCatalogItem(("pipeline", self.pipelineOpen))
-            self.catalogGraph.setBoxes([], back=back, heading=heading, message="Loading the pipeline…")
-            return
-        pipeline, problem = item
+        back, heading = ("All pipelines", "Back to all the pipelines"), f"Pipeline {record['name']}"
+        pipeline = self.workingPipeline()
         if pipeline is None:
-            self.catalogGraph.setBoxes([], back=back, heading=heading, message=problem)
+            item = self.catalogItems.get(("pipeline", self.pipelineOpen))
+            if item is None: self.loadCatalogItem(("pipeline", self.pipelineOpen))
+            self.catalogGraph.setBoxes([], back=back, heading=heading, message="Loading the pipeline…" if item is None else item[1])
             return
         steps = self.pipelineSteps(pipeline)
-        self.catalogGraph.setBoxes([_pglStepBox(step) for step in steps], back=back, heading=heading, chained=True, selected=selected,
-                                   message=None if steps else "This pipeline has no steps.")
+        nextStep = _pglSlotBox(len(steps), None, empty=(f"Step {len(steps)}", "Drag an action here to add it", f"step {len(steps)}",
+                                                        "The pipeline's next step: drag an action onto it"))
+        collections = self.actionCollections()
+        collection = self.actionCollection if self.actionCollection in collections else next(iter(collections), None)
+        changed = self.pipelineOpen in self.pipelineEdits
+        unsaved = "  (changed, not saved)" if changed else ""
+        self.catalogGraph.setPipeline(self.collectionBoxes(collection), [_pglStepBox(step, draggable=True) for step in steps] + [nextStep], back=back, heading=heading,
+                                      menu=(collection or "No action collections", "Choose the action collection to add actions from", [(name, name) for name in collections], collection),
+                                      actionsHeading="Actions: drag them into the steps", stepsHeading=f"Steps: {len(steps)}{unsaved}", changed=changed, selected=selected)
+
+    # =====================================================================
+    def actionCollections(self):
+        """The action collections (pglActionCollection._collections), by name: found once."""
+        if self.actionCollectionsFound is None:
+            from .pglPipeline import pglActionCollection
+            with self.busy(): self.actionCollectionsFound = pglActionCollection._collections()
+        return self.actionCollectionsFound
+
+    # =====================================================================
+    def collectionActions(self, collection):
+        """The actions of a collection (by name), in its groups: [(group heading or None, [record: collection, name, description, actionClass])]."""
+        import inspect
+        collectionClass = self.actionCollections().get(collection)
+        if collectionClass is None: return []
+        groups = []
+        for header, actions in collectionClass._actionGroups():
+            records = []
+            for name, actionClass in actions:
+                description = " ".join(inspect.cleandoc(actionClass.__doc__ or "").split("\n\n", 1)[0].split()) or "No description"
+                records.append(dict(collection=collection, name=name, description=description, actionClass=actionClass))
+            groups.append((header, records))
+        return groups
+
+    # =====================================================================
+    def collectionBoxes(self, collection):
+        """A box per action of a collection, with its groups' headings (text) before their actions."""
+        items = []
+        for header, records in self.collectionActions(collection):
+            if header: items.append(header)
+            items += [_pglActionClassBox(record) for record in records]
+        return items
+
+    # =====================================================================
+    def collectionAction(self, collection, name):
+        """The record (collectionActions) of a collection's action, or None."""
+        return next((record for _, records in self.collectionActions(collection) for record in records if record["name"] == name), None)
+
+    # =====================================================================
+    def chooseCollection(self, collection):
+        """The action collection dropdown: show its actions (remembered for next time)."""
+        self.actionCollection = collection
+        self.preferences.setValue("actionCollection", collection)
+        if self.catalogView == "pipelines" and self.pipelineOpen is not None: self.drawPipelines(self.catalogShown)
+
+    # =====================================================================
+    def workingPipeline(self):
+        """The pipeline open as shown: with the changes made here (not saved yet), else as loaded; None if it is not loaded."""
+        if self.pipelineOpen is None: return None
+        edited = self.pipelineEdits.get(self.pipelineOpen)
+        if edited is not None: return edited
+        return self.catalogItems.get(("pipeline", self.pipelineOpen), (None, None))[0]
+
+    # =====================================================================
+    def editablePipeline(self):
+        """The pipeline open, to change: the copy with the changes made here (a copy of it as loaded, for the first change); None if it is not loaded."""
+        from .pglPipeline import pglPipeline
+        edited = self.pipelineEdits.get(self.pipelineOpen)
+        if edited is not None: return edited
+        loaded = self.catalogItems.get(("pipeline", self.pipelineOpen), (None, None))[0]
+        if loaded is None: return None
+        copy = pglPipeline.fromJSON(loaded.toJSON(strict=True))
+        # it saves as the pipeline loaded (refused if someone changed that meanwhile)
+        copy.pipelineID = loaded.pipelineID
+        if getattr(loaded, "_catalogReference", None) is not None: copy._catalogReference = dict(loaded._catalogReference)
+        return copy
+
+    # =====================================================================
+    def changePipeline(self, change, selected=None):
+        """Change the pipeline open (change(pipeline), which may raise to refuse it, with why), not saved until Save or leaving it; then redraw it, selecting and showing selected."""
+        pipeline = self.editablePipeline()
+        if pipeline is None: return False
+        try:
+            change(pipeline)
+        except Exception as error:
+            QMessageBox.warning(self, "Pipeline", f"The pipeline was not changed: {pglMessages.formatError(error)}")
+            return False
+        self.pipelineEdits[self.pipelineOpen] = pipeline
+        self.drawPipelines(selected)
+        if selected is not None: self.showCatalogDetails(selected)
+        elif self.catalogShown is not None: self.showCatalogDetails(self.catalogShown)
+        return True
+
+    # =====================================================================
+    def pipelineDropped(self, source, index):
+        """An action dropped on a step (source ("action", (collection, name))): a new step there, with the action's default settings; or on the box after the steps: the last step. A step dropped on another (("step", its index)): moved to its place."""
+        from .pglPipeline import pglActionStatus
+        pipeline = self.workingPipeline()
+        if pipeline is None: return
+        nSteps = len(pipeline.actions)
+        index = min(index, nSteps)
+        if source[0] == "action":
+            record = self.collectionAction(*source[1])
+            if record is None: return
+
+            def change(pipeline):
+                # a new step: the action as made, with its settings' defaults (its configure, which may ask for things, is not called)
+                step = record["actionClass"]()
+                step.status = pglActionStatus.CONFIGURED
+                if index < len(pipeline.actions): pipeline.insert(step, before=index)
+                else: pipeline.insert(step)
+            self.changePipeline(change, ("step", index))
+            return
+        moving = source[1]
+        if moving == index or (moving == nSteps - 1 and index == nSteps): return
+        target = min(index, nSteps - 1)
+
+        def change(pipeline):
+            # to the place of the step it was dropped on (or last)
+            if moving < target: pipeline.move(moving, after=target)
+            else: pipeline.move(moving, before=target)
+        self.changePipeline(change, ("step", target))
+
+    # =====================================================================
+    def pipelineInserted(self, source, position):
+        """An action (source ("action", (collection, name))) or step (("step", its index)) dropped on the arrow above step position (the number of steps: the box after them): put there, between the steps either side."""
+        from .pglPipeline import pglActionStatus
+        pipeline = self.workingPipeline()
+        if pipeline is None: return
+        nSteps = len(pipeline.actions)
+        position = min(position, nSteps)
+        if source[0] == "action":
+            record = self.collectionAction(*source[1])
+            if record is None: return
+
+            def change(pipeline):
+                step = record["actionClass"]()
+                step.status = pglActionStatus.CONFIGURED
+                if position < len(pipeline.actions): pipeline.insert(step, before=position)
+                else: pipeline.insert(step)
+            self.changePipeline(change, ("step", position))
+            return
+        moving = source[1]
+        # just above or below itself: where it is already
+        if position in (moving, moving + 1): return
+
+        def change(pipeline):
+            if position < len(pipeline.actions): pipeline.move(moving, before=position)
+            else: pipeline.move(moving, after=len(pipeline.actions) - 1)
+        self.changePipeline(change, ("step", position - 1 if moving < position else position))
+
+    # =====================================================================
+    def moveStep(self, index, offset):
+        """Move a step of the pipeline open up (offset -1) or down (+1)."""
+        pipeline = self.workingPipeline()
+        if pipeline is None or not 0 <= index + offset < len(pipeline.actions): return
+        self.changePipeline(lambda pipeline: pipeline.move(index, after=index + offset) if offset > 0 else pipeline.move(index, before=index + offset), ("step", index + offset))
+
+    # =====================================================================
+    def removeStep(self, index):
+        """Take a step out of the pipeline open (not saved until Save)."""
+        pipeline = self.workingPipeline()
+        if pipeline is None or not 0 <= index < len(pipeline.actions): return
+        remaining = len(pipeline.actions) - 1
+        self.changePipeline(lambda pipeline: pipeline.delete(index), ("step", min(index, remaining - 1)) if remaining else None)
+        if not remaining:
+            self.catalogShown = None
+            self.showPaneMessage("")
+
+    # =====================================================================
+    def savePipelineEdits(self):
+        """Save the pipeline open as changed here; returns whether it was saved (if not, a warning box says why)."""
+        pipeline = self.pipelineEdits.get(self.pipelineOpen)
+        if pipeline is None: return True
+        with self.busy(), pglMessages.collectWarnings() as warnings:
+            pipelineID = pipeline.savePipeline(settingsName=self.databaseName())
+        if pipelineID is None:
+            QMessageBox.warning(self, "Save pipeline", f"{pipeline.name!r} was not saved.\n\n" + "\n\n".join(warnings))
+            return False
+        # as saved now: what further changes start from; the list is read again (who changed it, when)
+        self.pipelineEdits.pop(self.pipelineOpen, None)
+        self.catalogItems[("pipeline", pipelineID)] = (pipeline, None)
+        self.loadCatalog(self.catalogShown)
+        return True
+
+    # =====================================================================
+    def pipelineButton(self, action):
+        """The pipeline's Save (save it, staying on it) or Revert (drop the changes made here)."""
+        if self.pipelineOpen not in self.pipelineEdits: return
+        if action == "save":
+            if not self.savePipelineEdits(): return
+        else: self.pipelineEdits.pop(self.pipelineOpen, None)
+        shown = self.catalogShown
+        pipeline = self.workingPipeline()
+        if shown is not None and shown[0] == "step" and (pipeline is None or shown[1] >= len(pipeline.actions)): shown = None
+        self.drawPipelines(shown)
+        if shown is not None: self.showCatalogDetails(shown)
+        else:
+            self.catalogShown = None
+            self.showPaneMessage("")
+
+    # =====================================================================
+    def newPipeline(self):
+        """The New pipeline box: its name and description in a dialog, then saved (with no steps) and opened, to drag actions into."""
+        from .pglPipeline import pglPipeline
+        name, description = "", None
+        while True:
+            dialog = _pglNewPipelineDialog(self, name=name, description=description or "")
+            if dialog.exec() != QDialog.Accepted: return
+            name, description = dialog.values()
+            with self.busy(), pglMessages.collectWarnings() as warnings:
+                try:
+                    pipeline = pglPipeline(name=name, description=description)
+                    pipelineID = pipeline.savePipeline(settingsName=self.databaseName())
+                except Exception as error:
+                    pipelineID = None
+                    pglMessages.warning(pglMessages.formatError(error))
+            if pipelineID is not None: break
+            answer = QMessageBox.warning(self, "New pipeline", "The pipeline was not saved.\n\n" + "\n\n".join(warnings) + "\n\nChange it?", QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
+            if answer != QMessageBox.Yes: return
+        self.catalogItems[("pipeline", pipelineID)] = (pipeline, None)
+        self.pipelineOpen = pipelineID
+        self.loadCatalog(("pipeline", pipelineID))
 
     # =====================================================================
     @staticmethod
@@ -5012,6 +5411,11 @@ class pglDatabaseViewer(QDialog):
         if key[0] != "slot":
             self.showCatalogDetails(key)
             return
+        if self.catalogView == "pipelines":
+            # the box after a pipeline's steps
+            self.catalogShown = None
+            self.showPaneMessage("Drag an action from the left onto this box to add it as the pipeline's next step, or onto a step to put it there.", f"Step {key[1]}")
+            return
         # a run of a session plan's run order: its run plan, if it has one
         record = self.planRecord(self.planPath[-1][0]) if self.planPath else None
         if record is None or record["kind"] != "session": return
@@ -5023,13 +5427,24 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def catalogBoxActivated(self, key):
-        """Double-click: open an experiment plan (its session plans), a session plan (its run plans) or a pipeline (its steps)."""
+        """Double-click: open an experiment plan (its session plans), a session plan (its run plans) or a pipeline (to edit it); edit a run plan (or a run's) or a pipeline's step."""
         if key[0] == "plan":
             record = self.planRecord(key[1])
-            if record is None or record["kind"] == "run": return
+            if record is None: return
+            if record["kind"] == "run":
+                self.editPlan(key)
+                return
             self.planPath.append((key[1], key[2]))
             self.drawPlans()
             self.showCatalogDetails(key)
+        elif key[0] == "slot" and self.catalogView == "plans":
+            # a run: its run plan, as one of the session plan's (so a clone takes its place there)
+            record = self.openSessionRecord()
+            name = self.sessionOrder(record)[key[1]] if record is not None else ""
+            runPlan = self.planRecordNamed(name) if name else None
+            if runPlan is not None and name in record["members"]: self.editPlan(("plan", runPlan["planID"], record["members"].index(name)))
+        elif key[0] == "step" and self.pipelineOpen is not None:
+            self.editStep(key[1])
         elif key[0] == "pipeline":
             self.pipelineOpen = key[1]
             self.drawPipelines()
@@ -5059,6 +5474,9 @@ class pglDatabaseViewer(QDialog):
         block random run plan.
         """
         from .pglPlan import pglBlockRandomRunPlan
+        if self.catalogView == "pipelines":
+            if self.pipelineOpen is None: self.newPipeline()
+            return
         if self.catalogView != "plans": return
         if not self.planPath:
             plan = self.newPlan("experiment")
@@ -5271,8 +5689,10 @@ class pglDatabaseViewer(QDialog):
         """Edit a plan in its dialog and save it. A plan used more than once asks first: OK edits it everywhere it is used; Clone edits a copy, put in place of this one."""
         _, planID, position = key
         record = self.planRecord(planID)
-        plan = self.catalogItems.get(("plan", planID), (None, None))[0]
-        if record is None or plan is None: return
+        if record is None: return
+        # loaded by the click before, unless it is still loading (then now)
+        plan = self.catalogItems.get(("plan", planID), (None, None))[0] or self.loadPlanNow(planID)
+        if plan is None: return
         uses, parentID = self.planUses(record), self.planParent(key)
         parentRecord = self.planRecord(parentID) if parentID is not None else None
         answer = self.askSharedEdit(record, uses, parentRecord) if uses > 1 else "ok"
@@ -5323,7 +5743,10 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def orderDropped(self, source, slot):
-        """A run plan dropped on a run (source ("member", name)), or a run on another (("slot", index)): put it there, or swap the two."""
+        """A run plan dropped on a run (source ("member", name)), or a run on another (("slot", index)): put it there, or swap the two. In a pipeline: pipelineDropped."""
+        if self.catalogView == "pipelines":
+            self.pipelineDropped(source, slot)
+            return
         record = self.openSessionRecord()
         if record is None: return
         order = self.sessionOrder(record)
@@ -5333,7 +5756,10 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def orderCleared(self, slot):
-        """A run dragged off the run order: it has no run plan now."""
+        """A run dragged off the run order: it has no run plan now. A pipeline's step dragged off its steps: taken out."""
+        if self.catalogView == "pipelines":
+            self.removeStep(slot)
+            return
         record = self.openSessionRecord()
         if record is None: return
         order = self.sessionOrder(record)
@@ -5343,8 +5769,14 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     def askSaveOrder(self, record):
         """Leaving a session plan whose run order was changed here: "save", "discard" (Don't Save) or None (Cancel: stay)."""
-        box = QMessageBox(QMessageBox.Question, "Save session plan", f"Save the run order of session plan {record['name']!r}?", QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, self)
-        box.setInformativeText("It was changed here and is not saved yet. Don't Save drops the changes; Cancel stays on the session plan.")
+        return self.askSave("Save session plan", f"Save the run order of session plan {record['name']!r}?",
+                            "It was changed here and is not saved yet. Don't Save drops the changes; Cancel stays on the session plan.")
+
+    # =====================================================================
+    def askSave(self, title, question, detail):
+        """Leaving something changed here and not saved: "save", "discard" (Don't Save) or None (Cancel: stay)."""
+        box = QMessageBox(QMessageBox.Question, title, question, QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, self)
+        box.setInformativeText(detail)
         box.button(QMessageBox.Discard).setText("Don't Save")
         box.setDefaultButton(QMessageBox.Save)
         box.exec()
@@ -5354,7 +5786,14 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def confirmLeaveSession(self):
-        """Before leaving the session plan open (back, another view or database, closing): if its run order was changed here, ask to save it. Returns whether to go on."""
+        """Before leaving the session plan or pipeline open (back, another view or database, closing): if its run order (or steps) was changed here, ask to save it. Returns whether to go on."""
+        if self.catalogView == "pipelines" and self.pipelineOpen in self.pipelineEdits:
+            answer = self.askSave("Save pipeline", f"Save the changes to pipeline {self.pipelineEdits[self.pipelineOpen].name!r}?",
+                                  "They were made here and are not saved yet. Don't Save drops them; Cancel stays on the pipeline.")
+            if answer is None: return False
+            if answer == "save": return self.savePipelineEdits()
+            self.pipelineEdits.pop(self.pipelineOpen, None)
+            return True
         record = self.openSessionRecord()
         if record is None or record["planID"] not in self.orderEdits: return True
         answer = self.askSaveOrder(record)
@@ -5379,7 +5818,10 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def orderButton(self, action):
-        """The run order's Save (save it, staying on the session plan) or Revert (drop the changes made here)."""
+        """The run order's Save (save it, staying on the session plan) or Revert (drop the changes made here); a pipeline's (pipelineButton)."""
+        if self.catalogView == "pipelines":
+            self.pipelineButton(action)
+            return
         record = self.openSessionRecord()
         if record is None or record["planID"] not in self.orderEdits: return
         if action == "save":
@@ -5515,6 +5957,7 @@ class pglDatabaseViewer(QDialog):
         if key[0] == "plan": self.showPlanDetails(key)
         elif key[0] == "pipeline": self.showPipelineDetails(key)
         elif key[0] == "step": self.showStepDetails(key)
+        elif key[0] == "actionClass": self.showActionClassDetails(key)
 
     # =====================================================================
     def showPlanDetails(self, key):
@@ -5589,13 +6032,17 @@ class pglDatabaseViewer(QDialog):
             return
         item = self.catalogItems.get(key)
         if item is None: self.loadCatalogItem(key)
-        page, layout = self.catalogPage([] if self.pipelineOpen == key[1] else [("Show steps", "Show its steps, each with its settings (or double-click it)", partial(self.catalogBoxActivated, key), True)])
+        opened = self.pipelineOpen == key[1]
+        page, layout = self.catalogPage([] if opened else [("Edit steps", "Open it to edit its steps (or double-click it)", partial(self.catalogBoxActivated, key), True)])
         if record["description"]: self.addPaneText(layout, record["description"], heading="Description")
-        if item is None: self.addPaneText(layout, "Loading the pipeline…", heading="Steps")
-        elif item[0] is None: self.addPaneText(layout, item[1], heading="Steps", problem=True)
+        pipeline = self.workingPipeline() if opened else (item[0] if item is not None else None)
+        if item is None and pipeline is None: self.addPaneText(layout, "Loading the pipeline…", heading="Steps")
+        elif pipeline is None: self.addPaneText(layout, item[1], heading="Steps", problem=True)
         else:
-            steps = self.pipelineSteps(item[0])
-            self.addPaneText(layout, "\n".join(f"{step['index']}. {step['name']}" + (f" ({step['className']})" if step["className"] != step["name"] else "") + f" · {step['detail']}" for step in steps) or "No steps.", heading="Steps")
+            steps = self.pipelineSteps(pipeline)
+            text = "\n".join(f"{step['index']}. {step['name']}" + (f" ({step['className']})" if step["className"] != step["name"] else "") + f" · {step['detail']}" for step in steps) or "No steps yet."
+            if opened and key[1] in self.pipelineEdits: text += "\n\nChanged here, not saved yet: Save saves it (saving is offered on leaving it too)."
+            self.addPaneText(layout, text, heading="Steps")
         self.addPaneText(layout, self.catalogDates(record), heading="Saved")
         self.showCatalogPage(f"Pipeline: {record['name']}", page)
 
@@ -5612,8 +6059,8 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def openPipelineStep(self, index):
-        """The opened pipeline and its step at index, or (None, None) if they are not loaded."""
-        pipeline = self.catalogItems.get(("pipeline", self.pipelineOpen), (None, None))[0]
+        """The opened pipeline (as changed here, if it was) and its step at index, or (None, None) if they are not loaded."""
+        pipeline = self.workingPipeline()
         if pipeline is None or not 0 <= index < len(pipeline.actions): return None, None
         return pipeline, pipeline.actions[index]
 
@@ -5629,7 +6076,11 @@ class pglDatabaseViewer(QDialog):
         name = action.name or type(action).__name__
         nested = isinstance(action, pglPipeline)
         settings = [] if nested else pglPipeline._configurationNames(action)
-        page, layout = self.catalogPage([("Edit…", "Change the step's settings (saved in the pipeline)", partial(self.editStep, index), bool(settings))])
+        last = len(pipeline.actions) - 1
+        page, layout = self.catalogPage([("Edit…", "Change the step's settings (or double-click it); Save saves them in the pipeline", partial(self.editStep, index), bool(settings)),
+                                         ("Move up", "Make it the step before", partial(self.moveStep, index, -1), index > 0),
+                                         ("Move down", "Make it the step after", partial(self.moveStep, index, 1), index < last),
+                                         ("Remove", "Take it out of the pipeline (Revert brings it back, until Save)", partial(self.removeStep, index), True)])
         self.addPaneText(layout, f"{type(action).__name__}" + (f" (version {action.version})" if action.version else ""), heading="Action")
         if nested: self.addPaneText(layout, "A pipeline of its own: change its steps in code with pipeline.get(step).configure(childStep, …).")
         elif not settings: self.addPaneText(layout, "This step has no settings.")
@@ -5651,7 +6102,7 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def editStep(self, index):
-        """Change a pipeline step's settings in its dialog, then save the pipeline (pipeline.configure, then savePipeline)."""
+        """Change a pipeline step's settings in its dialog (pipeline.configure), not saved until Save or leaving the pipeline."""
         from .pglPipeline import pglPipeline
         pipeline, action = self.openPipelineStep(index)
         if action is None: return
@@ -5667,17 +6118,36 @@ class pglDatabaseViewer(QDialog):
                 return True  # e.g. arrays, which do not compare to one truth value
         changes = {name: getattr(edited, name) for name in names if differs(getattr(edited, name), getattr(action, name))}
         if not changes: return
-        with self.busy(), pglMessages.collectWarnings() as warnings:
-            try:
-                pipeline.configure(index, **changes)
-                saved = pipeline.savePipeline(settingsName=self.databaseName())
-            except Exception as error:
-                saved = None
-                pglMessages.warning(f"Could not change step {index}: {pglMessages.formatError(error)}")
-        if saved is None: QMessageBox.warning(self, "Edit step", "The pipeline was not saved.\n\n" + "\n\n".join(warnings))
-        # read the pipeline (and the list, for its update time) again: as saved, or as it was if the save failed
-        self.forgetCatalogItems()
-        self.loadCatalog(("step", index))
+        self.changePipeline(lambda pipeline: pipeline.configure(index, **changes), ("step", index))
+
+    # =====================================================================
+    def showActionClassDetails(self, key):
+        """An action of a collection: what it does and its settings' defaults, with a button to add it as the pipeline's last step."""
+        import inspect
+        from .pglPipeline import pglPipeline
+        _, collection, name = key
+        record = self.collectionAction(collection, name)
+        if record is None:
+            self.showPaneMessage("")
+            return
+        pipeline = self.workingPipeline()
+        nSteps = len(pipeline.actions) if pipeline is not None else 0
+        page, layout = self.catalogPage([("Add as last step", "Add it at the end of the pipeline's steps (or drag it there, or onto a step)",
+                                          partial(self.pipelineDropped, ("action", (collection, name)), nSteps), pipeline is not None)])
+        self.addPaneText(layout, inspect.cleandoc(record["actionClass"].__doc__ or "") or "No description.", heading="What it does")
+        settings = False
+        try:
+            action = record["actionClass"]()
+            settings = bool(pglPipeline._configurationNames(action))
+            if settings:
+                self.addPaneText(layout, "A new step starts with these; Edit… on the step changes them.", heading="Settings (defaults)")
+                dialog = self.stepDialog(action, parent=page, title=name, readOnly=True)
+                dialog.setProperty("copyText", partial(self.stepText, action))
+                layout.addWidget(dialog)
+            else: self.addPaneText(layout, "It has no settings.", heading="Settings")
+        except Exception as error:
+            self.addPaneText(layout, f"Could not show its settings: {pglMessages.formatError(error)}", problem=True)
+        self.showCatalogPage(f"Action: {collection}.{name}", page, dialogs=settings)
 
     # =====================================================================
     def selectSessions(self, keys):
