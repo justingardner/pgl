@@ -239,7 +239,7 @@ def runUpload(argumentsFile):
     nSessions = len(arguments["sessionPaths"]) if arguments.get("sessionPaths") is not None else None
     what = f"{nSessions} session{'s' if nSessions != 1 else ''}" if nSessions is not None else "new runs"
     database = f" ({arguments['databaseName']})" if arguments.get("databaseName") else ""
-    window = _pglProgressWindow("Upload to database", f"Uploading {what} to the database{database}", pglLauncher.uploadWork(arguments))
+    window = _pglProgressWindow("Upload to database", f"Uploading {what} to the database{database}", pglLauncher.uploadWork(arguments), geometryKey="pglUploadWindow")
     window.show()
     window.raise_()
     window.start()

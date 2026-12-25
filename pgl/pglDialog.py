@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QStylePainter, QStyleOptionComboBox, QStyle, QMessageBox, QSizePolicy, QListView,
     QGraphicsDropShadowEffect, QToolTip, QButtonGroup, QFrame, QSplitter, QSplitterHandle, QToolButton
 )
-from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal, QObject, QEvent
+from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal, QObject, QEvent, QSettings
 import html
 from PySide6.QtGui import QColor, QFontMetrics, QStandardItemModel
 from PySide6.QtCore import QPoint, QPropertyAnimation, QEasingCurve
@@ -5339,8 +5339,12 @@ class _pglProgressWindow(QWidget):
     Everything printed while it runs is kept in the log (shown at once if it
     fails). Cancel becomes Close when the work ends.
 
+    geometryKey: where the window was moved and resized to, and whether its
+    details were shown, are remembered under this name (QSettings), and it
+    opens that way next time, unless that screen is gone.
+
     Example:
-        window = _pglProgressWindow("Upload to database", "Uploading 2 sessions", work)
+        window = _pglProgressWindow("Upload to database", "Uploading 2 sessions", work, geometryKey="pglUploadWindow")
         window.show()
     """
     output = Signal(str, str)
@@ -5351,7 +5355,7 @@ class _pglProgressWindow(QWidget):
     ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
     # =====================================================================
-    def __init__(self, title, heading, work, parent=None):
+    def __init__(self, title, heading, work, parent=None, geometryKey=None):
         super().__init__(parent)
         from PySide6.QtWidgets import QProgressBar, QPlainTextEdit
         self.work = work
@@ -5419,6 +5423,46 @@ class _pglProgressWindow(QWidget):
         self.output.connect(self.received)
         self.ended.connect(self.finish)
         self.progressed.connect(self.setStep)
+        # moves and resizes are saved half a second after they stop (and on close)
+        self.settings = QSettings("pgl", geometryKey) if geometryKey else None
+        self.saveTimer = QTimer(self)
+        self.saveTimer.setSingleShot(True)
+        self.saveTimer.setInterval(500)
+        self.saveTimer.timeout.connect(self.rememberGeometry)
+        self.restoreSavedGeometry()
+
+    # =====================================================================
+    def restoreSavedGeometry(self):
+        """Open where the window was last moved and resized to (geometryKey), with its details shown if they were."""
+        if self.settings is None: return
+        saved = self.settings.value("geometry")
+        if saved is None: return
+        details = str(self.settings.value("details", False)).lower() == "true"
+        before = self.saveGeometry()
+        if details: self.showDetails(True)
+        restored = self.restoreGeometry(saved)
+        # the screen it was on is gone: the default size and place
+        if not restored or QApplication.screenAt(self.geometry().center()) is None:
+            if details: self.showDetails(False)
+            self.restoreGeometry(before)
+
+    # =====================================================================
+    def rememberGeometry(self):
+        """Remember where the window is and its size, with whether its details are shown, for next time (geometryKey)."""
+        if self.settings is None or not self.isVisible() or self.isMinimized(): return
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("details", self.log.isVisible())
+        self.settings.sync()
+
+    # =====================================================================
+    def moveEvent(self, event):
+        if self.settings is not None: self.saveTimer.start()
+        super().moveEvent(event)
+
+    # =====================================================================
+    def resizeEvent(self, event):
+        if self.settings is not None: self.saveTimer.start()
+        super().resizeEvent(event)
 
     # =====================================================================
     def start(self):
@@ -5487,7 +5531,10 @@ class _pglProgressWindow(QWidget):
     def showDetails(self, show):
         self.log.setVisible(show)
         self.detailsButton.setText("Hide details" if show else "Show details")
-        if not show: self.resize(self.width(), 10)
+        # back to its compact height (the layout first takes the log out of its minimum size)
+        if not show:
+            self.layout().activate()
+            self.resize(self.width(), self.minimumSizeHint().height())
 
     # =====================================================================
     def cancelOrClose(self):
@@ -5504,6 +5551,8 @@ class _pglProgressWindow(QWidget):
             self.cancelOrClose()
             event.ignore()
             return
+        self.saveTimer.stop()
+        self.rememberGeometry()
         super().closeEvent(event)
 
 
