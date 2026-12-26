@@ -780,9 +780,13 @@ class pglFlywheel:
         Preserves original filenames and rejects case-insensitive filename
         collisions before writing output. The destination must not exist.
 
-        Records SDK metadata returned for selected projects, sessions,
-        acquisitions, and files. Does not separately fetch subjects, groups,
-        analyses, jobs, audit history, or unselected attachments/sidecars.
+        Records a little about each selected file and where it is, as
+        loadFlywheel keeps for a scan: the file's name, type, version, size,
+        hash and classification; its acquisition's and session's id, label,
+        timestamp and timezone; its project's id and label. Flywheel's whole
+        records are left out, notably the DICOM header it keeps for each file
+        (with the participant's name, ID, birth date, age, sex, size and
+        weight), the subject record, permissions and other files.
 
         Returns file records containing localPath, acquisitionTime, sha256,
         and size_bytes. Does not create or publish a PGL database session.
@@ -879,8 +883,8 @@ class pglFlywheel:
                 f"Unsupported Flywheel metadata type: {type(value).__name__}"
             )
 
-        def snapshotMetadata(value):
-            """Validate and copy SDK metadata before creating output."""
+        def snapshotMetadata(value, fields):
+            """Validate SDK metadata and copy only the named fields (never Flywheel's whole record) before creating output."""
             converter = getattr(value, "to_dict", None)
             if not callable(converter):
                 raise TypeError("Flywheel metadata object lacks to_dict().")
@@ -890,7 +894,7 @@ class pglFlywheel:
                 raise TypeError("Flywheel metadata must contain a dictionary.")
 
             return json.loads(json.dumps(
-                document,
+                {name: document[name] for name in fields if document.get(name) is not None},
                 default=encodeMetadataValue,
                 allow_nan=False,
             ))
@@ -937,14 +941,14 @@ class pglFlywheel:
                     project = fetchMetadata(
                         self.fw.get_project, projectID, "project"
                     )
-                    sourceMetadata["projects"][projectID] = snapshotMetadata(project)
+                    sourceMetadata["projects"][projectID] = snapshotMetadata(project, ("id", "label"))
 
                 if sessionID not in sourceMetadata["sessions"]:
                     progress(None, f"Reading session metadata: {scan['sessionName']}")
                     session = fetchMetadata(
                         self.fw.get_session, sessionID, "session"
                     )
-                    sourceMetadata["sessions"][sessionID] = snapshotMetadata(session)
+                    sourceMetadata["sessions"][sessionID] = snapshotMetadata(session, self.PLACE_FIELDS)
 
                 if acquisitionID not in acquisitions:
                     progress(None, f"Reading acquisition metadata: {scan['fileName']}")
@@ -953,7 +957,7 @@ class pglFlywheel:
                     )
                     acquisitions[acquisitionID] = acquisition
                     sourceMetadata["acquisitions"][acquisitionID] = (
-                        snapshotMetadata(acquisition)
+                        snapshotMetadata(acquisition, self.PLACE_FIELDS)
                     )
 
                 acquisition = acquisitions[acquisitionID]
@@ -987,7 +991,7 @@ class pglFlywheel:
                     "name": scan["fileName"],
                     "size_bytes": expectedSize,
                     "scan": scan,
-                    "metadata": snapshotMetadata(selectedFile),
+                    "metadata": snapshotMetadata(selectedFile, (*self.PIN_FIELDS, "classification")),
                 })
 
             destination.mkdir(parents=True, exist_ok=False)
@@ -1152,11 +1156,11 @@ class pglFlywheel:
 
             progress(0.98, "Saving Flywheel metadata")
 
-            # This portable document contains source metadata, not local
-            # absolute paths or SDK client/authentication configuration.
-            # Source metadata may contain identifying subject information.
+            # This portable document contains a little source metadata, not
+            # local absolute paths, SDK client/authentication configuration, or
+            # anything about the participant (v2 kept Flywheel's whole records).
             manifest = {
-                "contract": "pgl.flywheel.download.v2",
+                "contract": "pgl.flywheel.download.v3",
                 "files": manifestRecords,
                 "sourceMetadata": sourceMetadata,
             }
