@@ -12,7 +12,7 @@ from datetime import datetime
 import glob
 import inspect
 import json
-import platform, subprocess, random, string, os
+import platform, subprocess, random, string, os, time
 from pprint import pprint
 import sys
 import numpy as np
@@ -218,6 +218,11 @@ class pglBase:
             self.s = None
             return False
 
+        # stop if mglMetal sends command results in a format this pgl does not read
+        if not self.s.checkProtocolVersion():
+            self.close()
+            return False
+
         # set the window location and size
         self.setWindowFrameInDisplay(whichScreen, screenX, screenY, screenWidth, screenHeight)
 
@@ -412,7 +417,48 @@ class pglBase:
         # Reset line counter for pglDraw:text.
         self.currentLine = 1
         return self.commandResults.get("drawablePresented", None)
-    
+
+    ################################################################
+    # getPresentationTimes
+    ################################################################
+    def getPresentationTimes(self, frameNumbers, timeout=0.25):
+        """When frames were actually shown, from their measured presentation times.
+
+        A flush's reply comes before its frame is on screen, so it carries the frame's number
+        (commandResults["frameNumber"]) and the time the system intended to show it
+        (commandResults["presentationTarget"]). The measured time arrives with a later reply.
+        This collects the measured times of the given frames, pinging mglMetal until they have
+        all arrived or timeout seconds have passed (normally about one frame).
+
+        Args:
+            frameNumbers: Frame numbers from flush replies (0 means no presented frame).
+            timeout (float): Most seconds to wait for times that have not arrived yet.
+
+        Returns:
+            np.ndarray: Measured time of each frame in seconds, 0 when macOS did not show it,
+                NaN when it did not arrive in time (or the frame number is 0).
+        """
+        frameNumbers = np.atleast_1d(np.asarray(frameNumbers, dtype=np.int64))
+        if self.isOpen() is False:
+            pglMessages.warning("No screen is open", level=1)
+            return np.full(frameNumbers.shape, np.nan)
+
+        def lookUp():
+            known = self.s.measuredPresentations
+            return np.array([known.get(int(frame), np.nan) if frame > 0 else np.nan for frame in frameNumbers])
+
+        times = lookUp()
+        deadline = time.time() + timeout
+        while np.any(np.isnan(times) & (frameNumbers > 0)) and time.time() < deadline:
+            # wait about half a frame, then ping: its reply carries the times that arrived since
+            time.sleep(0.5 / self.frameRate if self.frameRate else 0.005)
+            if not self.s.writeCommand("mglPing"): break
+            ack = self.s.readAck()
+            if ack is None or self.s.read(np.uint16) is None: break
+            if self.s.readCommandResults(ack) is None: break
+            times = lookUp()
+        return times
+
     ################################################################
     # setDesiredFrameRate
     ################################################################
@@ -988,39 +1034,40 @@ class pglBase:
         """
         if commandResults is None: commandResults = self.commandResults
 
-        # fieldnames that have special printing
-        commandsInt = {'commandCode','success'}
-        commandsGPUTime = {'vertexStart','vertexEnd','fragmentStart','fragmentEnd','drawableAcquired','drawablePresented'}
-        commandsCPUTime = {'ack','processedTime'}
-        
+        # fieldnames that have special printing. All times are seconds on the mglSecs clock
+        # (detailed GPU stage times are converted by mglMetal); they print in ms.
+        commandsInt = {'commandCode','success','frameNumber'}
+        commandsTime = {'ack','processedTime','presentationTarget','presentationMeasured','drawablePresented',
+                        'drawableAcquired','vertexStart','vertexEnd','fragmentStart','fragmentEnd'}
+        # per-reply lists of measured times, not one value per command
+        commandsSkip = {'measuredFrameNumbers','measuredPresentedTimes'}
+
         # extract all valid values from the commandReults
         # that is, ones where the field has the indexed
         # value and put it into a new dict for easy access
         extractedValues = {}
         for field in commandResults.keys():
-            # get the field value
+            if field in commandsSkip: continue
+            # get the field value, ignoring None
             value = commandResults.get(field)
-            # convert to a float array
-            value = np.array([value], dtype=np.float32).flatten()
-            # if it is None, we will just ignore
-            if value is not None:
-                if isinstance(value, np.ndarray):
-                    if index < value.size:
-                        value = value[index]
-                    else:
-                        pglMessages.print(f"Index {index} out of bounds for {field} array")
-                        value = None
-                        continue
-                # get the value and save it to extractedValues
-                if value != 0: extractedValues[field] = value
+            if value is None: continue
+            # as a float64 array (float32 cannot resolve ms at seconds-since-boot values)
+            value = np.asarray(value, dtype=np.float64).flatten()
+            if index >= value.size:
+                pglMessages.print(f"Index {index} out of bounds for {field} array")
+                continue
+            value = value[index]
+            # get the value and save it to extractedValues
+            if value != 0 and np.isfinite(value): extractedValues[field] = value
         # get relativeTime if not set
         postfix = ''
         if relativeToTime is None:
             ack = extractedValues.get('ack',None)
             if ack is None:
                 postfix = '(absolute time)'
+                relativeToTime = 0.0
             else:
-                postfix = f"(relative to {ack})"
+                postfix = "(relative to ack)"
                 relativeToTime = ack
             
         # print everything that made it to extractedValues
@@ -1028,10 +1075,8 @@ class pglBase:
             value = extractedValues[field]
             if field in commandsInt:
                 pglMessages.print(f"{prefix} {field}: {int(value)}")
-            elif field in commandsCPUTime:
-                pglMessages.print(f"{prefix} {field}: {(value * 1000.0 - relativeToTime):0.3f} ms {postfix}")
-            elif field in commandsGPUTime:
-                pglMessages.print(f"{prefix} {field}: {((value / 1000000.0)-relativeToTime):.3f} ms")
+            elif field in commandsTime:
+                pglMessages.print(f"{prefix} {field}: {(value - relativeToTime) * 1000.0:0.3f} ms {postfix}")
             else:
                 pglMessages.print(f"{prefix} {field}: {value}")
 

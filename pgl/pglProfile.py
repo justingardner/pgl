@@ -70,6 +70,8 @@ class pglProfile:
 
         # Finish the existing session before switching to another mode.
         if self._profileMode > 0:
+            # detailed results (GPU stage times, drawableAcquired) are only for profileMode 2
+            if self._profileMode >= 2 and self.isOpen(): self.s.setResultsDetail(False)
             self._profileModeEnd()
             count = self.profileModeBufferIndex
 
@@ -79,7 +81,8 @@ class pglProfile:
 
             if self._profileMode >= 2:
                 results = self.profileModeCommandResults[:count]
-                fieldNames = {key for result in results for key in result}
+                # measured presentation times are per-reply lists (each flush has them matched in presentationMeasured)
+                fieldNames = {key for result in results for key in result} - {"measuredFrameNumbers", "measuredPresentedTimes"}
                 self.profileInfo["commandResults"] = {
                     key: np.asarray([
                         np.nan if result.get(key) is None else result[key]
@@ -96,6 +99,10 @@ class pglProfile:
             self._profileMode = level
             try:
                 self._profileModeStart()
+                # profileMode 2 asks mglMetal for detailed results: drawableAcquired and the GPU
+                # vertex and fragment stage times, in seconds on the same clock as the other times
+                if level >= 2 and not self.s.setResultsDetail(True):
+                    raise RuntimeError("mglMetal did not turn on detailed command results.")
             except BaseException:
                 # Do not leave profiling enabled after failed initialization.
                 self._profileMode = 0

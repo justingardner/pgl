@@ -1256,8 +1256,12 @@ class pglDisplayCalibration():
         data.digitalIOdeviceDescription = "Not required for calibrated-clock analysis"
         data.numRepeats = int(numRepeats)
         data.stimulusDurationFrames = [int(value) for value in durations]
+        # drawablePresented holds each frame's own measured presentation time, from its
+        # drawable's presented handler (mglProtocolVersion 2); presentationTarget holds when the
+        # system intended to show it.
         data.frameTimestampProvenance = {
             "field": "drawablePresented",
+            "source": "presentationMeasured",
             "method": "batchCommandResults" if useBatch else "flushCommandResults",
             "clockDomain": "assumedPGLHostClock",
             "absoluteUncertaintySeconds": None,
@@ -1357,6 +1361,17 @@ class pglDisplayCalibration():
 
         if failure is not None:
             raise failure
+
+        # Report the result (display() also shows it with the traces).
+        if data.analysisMethod == "photodiodeThresholdRelativeToDrawablePresented":
+            data.printTemporalTimingReport()
+            if data.analysisStatus != "complete":
+                pglMessages.warning(
+                    f"Temporal calibration found no usable photodiode onset ({data.analysisStatus}). "
+                    "See the excluded reasons above; check the photodiode position and dataChannel, "
+                    "and view the traces with display().",
+                    level=2,
+                )
         return data
     
     def _calibrateTemporal(
@@ -1452,7 +1467,9 @@ class pglDisplayCalibration():
                         "repeatIndex": repeatIndex,
                         "frameIndex": frameIndex,
                         "stimulusPhase": phase,
+                        "frameNumber": 0,
                         "drawablePresented": float("nan"),
+                        "presentationTarget": float("nan"),
                         "processedTime": float("nan"),
                         "success": float("nan"),
                         "drawablePresentedPresent": False,
@@ -1471,17 +1488,25 @@ class pglDisplayCalibration():
                     self.pgl.batchEnd()  # Return value may be processedTime; do not use it.
                     results = self.pgl.profileInfo["commandResults"]
 
-                    for field in ("drawablePresented", "processedTime", "success"):
-                        values = results.get(field)
+                    # mglMetal holds batch results until the frames' measured times are in,
+                    # so presentationMeasured is each frame's own presentation time (NaN if missing)
+                    for field, source in (
+                        ("drawablePresented", "presentationMeasured"),
+                        ("presentationTarget", "presentationTarget"),
+                        ("frameNumber", "frameNumber"),
+                        ("processedTime", "processedTime"),
+                        ("success", "success"),
+                    ):
+                        values = results.get(source)
                         if values is None:
                             continue
                         values = np.atleast_1d(values)
                         if len(values) != framesPerRepeat:
-                            raise ValueError(f"Batch {field} count differs from intended frames.")
+                            raise ValueError(f"Batch {source} count differs from intended frames.")
                         for row, value in zip(repeatRows, values):
-                            row[field] = scalar(value)
-                            if field == "drawablePresented":
-                                row["drawablePresentedPresent"] = True
+                            row[field] = int(value) if field == "frameNumber" else scalar(value)
+                    for row in repeatRows:
+                        row["drawablePresentedPresent"] = bool(np.isfinite(row["drawablePresented"]))
 
                 else:
                     for row in repeatRows:
@@ -1490,13 +1515,17 @@ class pglDisplayCalibration():
                         self.pgl.rect(0, 0, width, height, color)
                         returnedPresentation = self.pgl.flush()
                         results = self.pgl.commandResults or {}
-                        for field in ("drawablePresented", "processedTime", "success"):
+                        for field in ("presentationTarget", "processedTime", "success"):
                             row[field] = scalar(results.get(field))
-                        row["drawablePresentedPresent"] = (
-                            results.get("drawablePresented") is not None
-                        )
+                        row["frameNumber"] = int(results.get("frameNumber") or 0)
                         # Preserve the public flush return independently.
                         row["flushReturn"] = scalar(returnedPresentation)
+
+                    # Each frame's measured time arrives with a later reply: collect them.
+                    measured = self.pgl.getPresentationTimes([row["frameNumber"] for row in repeatRows])
+                    for row, value in zip(repeatRows, measured):
+                        row["drawablePresented"] = float(value)
+                        row["drawablePresentedPresent"] = bool(np.isfinite(value))
 
             # Retain trailing black samples from the same uninterrupted stream.
             beforeTail = device.getAnalogReadStatus()["samplesReturned"]
@@ -1556,14 +1585,14 @@ class pglDisplayCalibration():
             data.clockCalibrationEvents = device.getClockEvents()
 
         fieldNames = (
-            "repeatIndex", "frameIndex", "stimulusPhase",
-            "drawablePresented", "processedTime", "success",
+            "repeatIndex", "frameIndex", "stimulusPhase", "frameNumber",
+            "drawablePresented", "presentationTarget", "processedTime", "success",
             "drawablePresentedPresent",
         )
         data.frameRecords = {}
         for field in fieldNames:
             dtype = (
-                np.int64 if field in ("repeatIndex", "frameIndex", "stimulusPhase")
+                np.int64 if field in ("repeatIndex", "frameIndex", "stimulusPhase", "frameNumber")
                 else np.bool_ if field == "drawablePresentedPresent"
                 else np.float64
             )
@@ -4032,19 +4061,28 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
 
             presented = arrays["drawablePresented"][rows]
             success = arrays["success"][rows]
-            if (
-                presented.dtype.kind not in "iuf"
-                or success.dtype.kind not in "iuf"
-                or not np.all(np.isfinite(presented))
-                or np.any(presented <= 0)
-                or not np.all(success == 1)
-                or np.any(np.diff(presented) <= 0)
-            ):
+            if presented.dtype.kind not in "iuf" or success.dtype.kind not in "iuf":
                 exclude("unusablePresentationRecords")
                 continue
+            if not np.all(success == 1):
+                exclude("unsuccessfulFrames")
+                continue
 
+            # Only the first white and first black frames' times are used. Other frames may
+            # lack a time (NaN: it did not arrive; 0: macOS did not show the frame).
             frameOnset = float(presented[firstWhite])
             frameOffset = float(presented[firstBlack])
+            if not np.isfinite(frameOnset) or not np.isfinite(frameOffset):
+                exclude("missingPresentationTimeAtWhiteOrBlackFrame")
+                continue
+            if frameOnset <= 0 or frameOffset <= 0:
+                exclude("whiteOrBlackFrameNotShown")
+                continue
+            known = presented[np.isfinite(presented) & (presented > 0)]
+            if np.any(np.diff(known) <= 0):
+                exclude("nonIncreasingPresentationTimes")
+                continue
+
             result["framePresentationHostTime"] = frameOnset
             result["frameOffsetPresentationHostTime"] = frameOffset
 
@@ -4131,6 +4169,25 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
                 continue
 
             samplePosition = left + fraction
+
+            # Cross-check: the photodiode should go dark when the black frame is shown, about as
+            # long after its presentation time as it lit after the white frame's. A difference of
+            # two frames or more means the presentation times do not match what was on screen.
+            offsetDelay = None
+            offsetIndices = np.flatnonzero(
+                (hostTimes >= frameOffset - searchBefore)
+                & (hostTimes < frameOffset + searchAfter)
+                & (np.arange(len(hostTimes)) < validCount)
+            )
+            if len(offsetIndices) >= 3:
+                offsetValues = samples[offsetIndices, dataChannel]
+                falls = np.flatnonzero((offsetValues[:-1] >= threshold) & (offsetValues[1:] < threshold))
+                if len(falls):
+                    fallLeft = int(offsetIndices[falls[0]])
+                    drop = float(samples[fallLeft, dataChannel] - samples[fallLeft + 1, dataChannel])
+                    fallFraction = float((samples[fallLeft, dataChannel] - threshold) / drop) if drop > 0 else 0.0
+                    offsetDelay = float(hostTimes[fallLeft] + fallFraction * hostSpacing - frameOffset)
+
             selected = view.getSampleTiming(samplePosition, mappingId)
             live = view.getSampleTiming(samplePosition, liveMappingId)
             leftTime = view.getSampleTiming(left, mappingId)
@@ -4172,6 +4229,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
                 "partialClockAndSampleDelayIntervalSeconds": [
                     partialLower, partialUpper,
                 ],
+                "offsetDelaySeconds": offsetDelay,
                 "totalTimingBoundAvailable": False,
             })
 
@@ -4217,7 +4275,8 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         self.detectionConfiguration = config
         self.timingUncertainty = uncertainty
         self.analysisMethod = "photodiodeThresholdRelativeToDrawablePresented"
-        self.analysisVersion = "1"
+        # version 2: only the first white and first black frames need presentation times
+        self.analysisVersion = "2"
         self.analysisStatus = "complete" if valid else "noValidRepeats"
         self.timingEvidenceStatus = "conditionalCalibratedClock"
         return deepcopy(results)
@@ -4283,6 +4342,25 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
                 f"Analog sample spacing: {min(spacing):.2f}–"
                 f"{max(spacing):.2f} µs"
             )
+
+            # The photodiode should go dark about as long after the black frame's presentation
+            # time as it lit after the white frame's (recordings analyzed before version 2 lack this).
+            offsets = np.asarray([row["offsetDelaySeconds"] for row in valid if row.get("offsetDelaySeconds") is not None])
+            if len(offsets):
+                mismatch = np.mean(offsets) - np.mean(delays)
+                print(
+                    f"Photodiode offset relative to recorded black-frame presentation: "
+                    f"{np.mean(offsets) * 1000:+.3f} ms (mean, n={len(offsets)})"
+                )
+                # display rise and fall times alone can differ by a few ms, so warn from two frames
+                framePeriod = 1.0 / self.frameRate if self.frameRate else None
+                if framePeriod is not None and abs(mismatch) >= 2 * framePeriod:
+                    pglMessages.warning(
+                        f"The photodiode's white phase lasted {mismatch * 1000:+.1f} ms longer than the recorded "
+                        f"presentation times say (one frame is {framePeriod * 1000:.1f} ms). The presentation "
+                        "times may not match what was on screen; check that mglMetal is current.",
+                        level=1,
+                    )
         else:
             print("Photodiode-to-presentation delay: unavailable.")
 

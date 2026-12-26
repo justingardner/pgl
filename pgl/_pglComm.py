@@ -14,11 +14,19 @@ class _pglComm:
     s = None
     socketName = None
     verbose = 1
+    # command results format this code reads (mglProtocolVersion in mglCommandTypes.h)
+    protocolVersion = None
+    # whether mglMetal sends detailed results (drawableAcquired and GPU stage times), see setResultsDetail
+    resultsDetail = False
+    # measured presentation times by frame number, as they arrive with replies (bounded, newest kept)
+    measuredPresentations = None
+    measuredPresentationsLimit = 100000
 
     # Init Function
     def __init__(self, socketName, pgl=None, timeout=10):
         # keep pgl reference
         self.pgl = pgl
+        self.measuredPresentations = {}
 
         # initialize start time
         startTime = time.time()
@@ -409,21 +417,110 @@ class _pglComm:
                 commandResults['ack'] = self.read(np.double)
             else:
                 commandResults['ack'] = ack
-            # Read the rest of the command results
-            commandResults['commandCode'] = self.read(np.uint16, nCommands)
-            commandResults['success'] = self.read(np.uint32, nCommands)
-            commandResults['processedTime'] = self.read(np.double, nCommands)
-            commandResults['vertexStart'] = self.read(np.double, nCommands)
-            commandResults['vertexEnd'] = self.read(np.double, nCommands)
-            commandResults['fragmentStart'] = self.read(np.double, nCommands)
-            commandResults['fragmentEnd'] = self.read(np.double, nCommands)
-            commandResults['drawableAcquired'] = self.read(np.double, nCommands)
-            commandResults['drawablePresented'] = self.read(np.double, nCommands)
+
+            # Each field comes for all commands before the next field (mglProtocolVersion 2,
+            # see sendResults in mglCommandInterface.swift); read them in one receive.
+            fields = [
+                ('commandCode', np.uint16), ('success', np.uint32), ('processedTime', np.double),
+                ('frameNumber', np.uint32), ('presentationTarget', np.double),
+            ]
+            if self.resultsDetail:
+                fields += [(name, np.double) for name in ('drawableAcquired', 'vertexStart', 'vertexEnd', 'fragmentStart', 'fragmentEnd')]
+            packed = self.recvBlocking(sum(np.dtype(dataType).itemsize for _, dataType in fields) * nCommands)
+            offset = 0
+            for name, dataType in fields:
+                values = np.frombuffer(packed, dtype=dataType, count=nCommands, offset=offset)
+                offset += values.nbytes
+                commandResults[name] = values[0] if nCommands == 1 else values.copy()
+
+            # Then the measured presentation times that arrived since the last reply.
+            measuredCount = int(self.read(np.uint32))
+            measuredFrames = np.empty(0, dtype=np.uint32)
+            measuredTimes = np.empty(0, dtype=np.double)
+            if measuredCount > 0:
+                packed = self.recvBlocking(measuredCount * (4 + 8))
+                measuredFrames = np.frombuffer(packed, dtype=np.uint32, count=measuredCount).copy()
+                measuredTimes = np.frombuffer(packed, dtype=np.double, count=measuredCount, offset=4 * measuredCount).copy()
+                self._keepMeasuredPresentations(measuredFrames, measuredTimes)
+            commandResults['measuredFrameNumbers'] = measuredFrames
+            commandResults['measuredPresentedTimes'] = measuredTimes
+
+            # presentationMeasured: when each frame was shown, if that is known yet (NaN until it
+            # arrives with a later reply, 0 when macOS did not show it). drawablePresented: the
+            # best time known now, the measured time when known, otherwise the target.
+            frameNumbers = np.atleast_1d(commandResults['frameNumber'])
+            measured = np.array([self.measuredPresentations.get(int(frame), np.nan) if frame else np.nan for frame in frameNumbers])
+            target = np.atleast_1d(commandResults['presentationTarget']).astype(np.double)
+            best = np.where(np.isfinite(measured), measured, np.where(frameNumbers > 0, target, 0.0))
+            commandResults['presentationMeasured'] = measured[0] if nCommands == 1 else measured
+            commandResults['drawablePresented'] = best[0] if nCommands == 1 else best
             return(commandResults)
         
         except Exception as e:
             pglMessages.warning(f"Error reading results: {e}")
             return None
+
+    ################################################################
+    # Keep measured presentation times by frame number
+    ################################################################
+    def _keepMeasuredPresentations(self, frameNumbers, times):
+        """Remember measured presentation times as they arrive, keeping the newest ones."""
+        if self.measuredPresentations is None: self.measuredPresentations = {}
+        for frame, time_ in zip(frameNumbers, times): self.measuredPresentations[int(frame)] = float(time_)
+        excess = len(self.measuredPresentations) - self.measuredPresentationsLimit
+        if excess > 0:
+            for frame in sorted(self.measuredPresentations)[:excess]: del self.measuredPresentations[frame]
+
+    ################################################################
+    # Check the command results format
+    ################################################################
+    def checkProtocolVersion(self):
+        """
+        Ask mglMetal for its command results format and compare it with the one this code reads
+        (mglProtocolVersion in mglCommandTypes.h). An mglMetal that predates the question
+        acknowledges it but sends no answer, so wait for the answer with a timeout.
+
+        Returns:
+            bool: True if they match. Otherwise warns how to fix it and returns False.
+        """
+        fix = (
+            "Rebuild mglMetal from the mgl repository (mgl/metal/mglMetal.xcodeproj) together with "
+            "this pgl, or pass mglMetalPath= to pglBase.open() to use a matching mglMetal.app."
+        )
+        if self.protocolVersion is None:
+            pglMessages.warning(f"mglCommandTypes.h does not define mglProtocolVersion, so pgl cannot check that mglMetal sends results it can read. Update pgl/metal/mglCommandTypes.h from the mgl repository.")
+            return False
+        if not self.writeCommand("mglGetProtocolVersion"): return False
+        ack = self.readAck()
+        if ack is None: return False
+        if not self.waitForData(2.0):
+            pglMessages.warning(f"mglMetal ({self.pgl.metalAppName if self.pgl is not None else 'app'}) is older than this pgl and sends command results in a format pgl can no longer read. {fix}")
+            return False
+        appVersion = int(self.read(np.uint32))
+        if self.readCommandResults(ack) is None: return False
+        if appVersion != self.protocolVersion:
+            pglMessages.warning(f"mglMetal sends command results format {appVersion}, but this pgl reads format {self.protocolVersion}. {fix}")
+            return False
+        return True
+
+    ################################################################
+    # Turn detailed command results on or off
+    ################################################################
+    def setResultsDetail(self, detail):
+        """
+        Turn mglMetal's detailed command results on or off. They add drawableAcquired and the GPU
+        vertex and fragment stage times (in seconds) to every reply, starting with this command's
+        own reply. pgl turns them on for profileMode 2.
+
+        Returns:
+            bool: True if mglMetal confirmed the change.
+        """
+        if not self.writeCommandWithValue("mglSetResultsDetail", 1 if detail else 0): return False
+        ack = self.readAck()
+        if ack is None: return False
+        self.resultsDetail = bool(detail)
+        commandResults = self.readCommandResults(ack)
+        return commandResults is not None and bool(commandResults.get("success"))
 
 
 
@@ -474,6 +571,12 @@ class _pglComm:
                     self.commandValues[name] = value
         # now let's make a reverse lookup dictionary
         self.commandNames = {v: k for k, v in self.commandValues.items()}
+
+        # the command results format this pgl reads, checked against mglMetal by checkProtocolVersion
+        self.protocolVersion = None
+        for line in lines:
+            match = re.match(r"\s*#define\s+mglProtocolVersion\s+([0-9]+)", line)
+            if match: self.protocolVersion = int(match.group(1))
 
     def getPID(self):
         """Find the unique mglMetal process associated with this socket path.

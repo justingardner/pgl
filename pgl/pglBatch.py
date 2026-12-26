@@ -130,6 +130,11 @@ class pglBatch:
         self.profileInfo["commandResults"] = {}
 
         for key, value in commandResults.items():
+            # measured presentation times are one list per reply, already matched to each
+            # frame's presentationMeasured (mglMetal waits for the batch's frames before replying)
+            if key in ("measuredFrameNumbers", "measuredPresentedTimes"):
+                self.profileInfo[key] = np.asarray(value).copy()
+                continue
             if value is None:
                 self.profileInfo["commandResults"][key] = np.full(int(flushMask.sum()), np.nan)
             else:
