@@ -188,7 +188,7 @@ class pglParameter(pglStateDataSettings):
         self.state.currentTrialInBlock = 0
 
         # Default to verbose for older settings without this field.
-        if getattr(self.settings, "verbose", True): pglMessages.message(f"Block {self.state.blockNum + 1}: {len(parameterBlock)} trials randomized over: {paramNames}", messageType='parameter')
+        if getattr(self.settings, "verbose", True): pglMessages.message(f"Block {self.state.blockNum + 1}: {len(parameterBlock)} trials {'randomized' if self.settings.randomize else 'in order'} over: {paramNames}", messageType='parameter')
         
     def print(self):
         """
@@ -201,7 +201,7 @@ class pglParameter(pglStateDataSettings):
         
         #print values for each block
         for blockNum, (paramNames, parameterBlock) in enumerate(zip(self.data.parameterNames, self.data.parameterBlocks)):
-            print(f"Block {blockNum+1}: {len(parameterBlock)} trials randomized over: {paramNames}")
+            print(f"Block {blockNum+1}: {len(parameterBlock)} trials {'randomized' if self.settings.randomize else 'in order'} over: {paramNames}")
             
         if self.settings.catchTrialEvery:
             print(f"Catch trials: {self.data.catchTrials}")

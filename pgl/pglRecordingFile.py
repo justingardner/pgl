@@ -38,6 +38,12 @@ class pglRecordingFile:
         "commandCode",
         "commandIndices",
     )
+    # saved when the log has them (recordings made before measured presentation times do not)
+    optionalPresentationArrayNames = (
+        "frameNumber",
+        "presentationTarget",
+        "presentationMeasured",
+    )
     playbackArrayNames = (
         "presentedTimes",
         "movieTimes",
@@ -682,7 +688,7 @@ class pglRecordingFile:
         # Encode metadata before any destination file can be replaced.
         sessionMetadata = None if metadata is None else cls._encodeMetadata(metadata, ())
         commandMetadata = None if commands is None else cls._encodeMetadata(commands, (*cls.commandArrayNames, "commandData"))
-        presentationMetadata = None if presentations is None else cls._encodeMetadata(presentations, cls.presentationArrayNames)
+        presentationMetadata = None if presentations is None else cls._encodeMetadata(presentations, cls.presentationArrayNames + cls.optionalPresentationArrayNames)
         preparedPlaybacks, preparedDraws = cls._prepareMovies(moviePlaybacks, movieDraws)
 
         filename = Path(filename).expanduser()
@@ -707,6 +713,8 @@ class pglRecordingFile:
                     group = file.create_group("presentations")
                     cls._writeMetadata(group, presentationMetadata)
                     for name in cls.presentationArrayNames: group.create_dataset(name, data=presentations[name])
+                    for name in cls.optionalPresentationArrayNames:
+                        if name in presentations: group.create_dataset(name, data=presentations[name])
 
                 cls._writeMovies(file, preparedPlaybacks, preparedDraws)
 
@@ -889,6 +897,8 @@ class pglRecordingFile:
                 group = file["presentations"]
                 presentations = cls._readMetadata(group)
                 for name in cls.presentationArrayNames: presentations[name] = group[name][...]
+                for name in cls.optionalPresentationArrayNames:
+                    if name in group: presentations[name] = group[name][...]
 
             if version >= 2:
                 moviePlaybacks, movieDraws = cls._readMovies(file)
@@ -1115,12 +1125,34 @@ class pglRecordingFile:
     ################################################################
     # Select drawing frames using original reported presentation timing
     ################################################################
+    @staticmethod
+    def getDisplayDelay(recording, displayDelay=None):
+        """Seconds from a flush's presentation time to its frame appearing on the display.
+
+        The experiment records the median photodiode onset delay of the display's
+        temporal calibration in the recording metadata (metadata["displayDelay"]).
+        displayDelay overrides it; 0 is used when neither gives one (no calibration).
+        """
+        if displayDelay is not None:
+            value = float(displayDelay)
+            if not np.isfinite(value): raise ValueError("displayDelay must be finite.")
+            return value
+        record = ((recording or {}).get("metadata") or {}).get("displayDelay") or {}
+        value = record.get("seconds") if isinstance(record, dict) else None
+        return float(value) if value is not None and np.isfinite(value) else 0.0
+
+    ################################################################
+    # Select frames by time
+    ################################################################
     @classmethod
-    def selectFrames(cls, recording, time=None, startTime=None, stopTime=None):
+    def selectFrames(cls, recording, time=None, startTime=None, stopTime=None, displayDelay=None):
         """Select candidate drawing frames for a time or half-open range.
 
-        Specify either time, or both startTime and stopTime. Times use the
-        original recording clock; no offsets or timestamp repairs are applied.
+        Specify either time, or both startTime and stopTime. Times are display
+        times on the recording clock: when each frame appeared on the display,
+        its flush's presentation time plus the display delay (see getDisplayDelay;
+        displayDelay=0 selects by presentation time). No other offsets or
+        timestamp repairs are applied.
 
         Frame indices count recorded mglFlush commands, matching the drawing
         reconstruction API. This method does not execute or reconstruct them.
@@ -1183,6 +1215,10 @@ class pglRecordingFile:
         sessionStop = finiteScalar(metadata.get("stopTime"), "session stopTime")
         if sessionStop <= sessionStart:
             raise ValueError("Session stopTime must follow startTime.")
+
+        # select by display time: what was on the display lags each flush by the display delay
+        delay = cls.getDisplayDelay(recording, displayDelay)
+        sessionStart, sessionStop = sessionStart + delay, sessionStop + delay
 
         if query["type"] == "time":
             if not sessionStart <= queryTime < sessionStop:
@@ -1263,12 +1299,15 @@ class pglRecordingFile:
                 presented is not None and np.isfinite(presented) and presented > 0
                 and success is not None and np.isfinite(success) and success == 1
             )
+            # the frame's display time: when it appeared on the display
+            displayTime = presented + delay if usable else None
 
             frameRecords.append({
                 "frameIndex": frameIndex,
                 "commandIndex": commandIndex,
                 "presentationIndex": row,
                 "drawablePresented": presented,
+                "displayTime": displayTime,
                 "success": success,
                 "timingUsable": bool(usable),
             })
@@ -1277,22 +1316,22 @@ class pglRecordingFile:
                 untimedFrames.append(frameIndex)
                 continue
 
-            if not sessionStart <= presented < sessionStop:
+            if not sessionStart <= displayTime < sessionStop:
                 raise ValueError(
                     f"Frame {frameIndex} has a presentation time outside session bounds."
                 )
-            if groups and presented < groups[-1]["time"]:
+            if groups and displayTime < groups[-1]["time"]:
                 raise ValueError(
                     "Presentation times move backward in command order; "
                     "use frame-index reconstruction instead."
                 )
 
-            if groups and presented == groups[-1]["time"]:
+            if groups and displayTime == groups[-1]["time"]:
                 groups[-1]["frameIndices"].append(frameIndex)
             else:
                 groups.append({
                     "groupIndex": len(groups),
-                    "time": presented,
+                    "time": displayTime,
                     "frameIndices": [frameIndex],
                 })
 
@@ -1356,11 +1395,11 @@ class pglRecordingFile:
 
                 start = (
                     sessionStart if previousFrame is None
-                    else frameRecords[previousFrame]["drawablePresented"]
+                    else frameRecords[previousFrame]["displayTime"]
                 )
                 stop = (
                     sessionStop if nextFrame is None
-                    else frameRecords[nextFrame]["drawablePresented"]
+                    else frameRecords[nextFrame]["displayTime"]
                 )
 
                 # If an untimed flush falls between equal reported times,
@@ -1431,6 +1470,8 @@ class pglRecordingFile:
                 "startTime": sessionStart,
                 "stopTime": sessionStop,
             },
+            "displayDelay": delay,
+            "timeBasis": "displayTime (presentation time + displayDelay)",
             "selectionBasis": "reportedPresentationTimingWithConservativeCandidates",
             "physicalVisibilityVerified": False,
             "limitations": [
@@ -1502,9 +1543,12 @@ class pglRecordingFile:
             if frame.get("presentationIndex") is None or timing is None:
                 reasons.append("missingPresentationLink")
             else:
+                # the frame's display time when the plan gives one (presentation time + display delay)
                 timestamp = timing.get("drawablePresented")
                 if timestamp is None or not np.isfinite(timestamp) or timestamp <= 0:
                     reasons.append("unusablePresentationTime")
+                elif frame.get("displayTime") is not None:
+                    timestamp = frame["displayTime"]
                 if timing.get("success") != 1: reasons.append("unsuccessfulFlush")
 
             if reasons:

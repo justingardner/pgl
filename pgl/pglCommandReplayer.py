@@ -12,6 +12,7 @@
 # Import modules
 #############
 import numpy as np
+from .pglMessages import pglMessages
 
 #############
 # pglCommandReplayer class
@@ -325,7 +326,20 @@ class pglCommandReplayer:
     # Stop flush presentation recording
     ################################################################
     def flushRecordStop(self):
-        """Stop capture while retaining all recorded results."""
+        """Stop capture while retaining all recorded results.
+
+        First replaces each logged flush's predicted presentation time with its
+        measured one (see pglPresentationLog.resolveMeasured), asking mglMetal for
+        the last frames' times, which have not arrived yet, while the screen is open.
+        """
+        log = self._presentationLog
+        if self.flushRecording and log is not None:
+            try:
+                missing = log.missingMeasured()
+                if len(missing) and self.isOpen(): self.getPresentationTimes(missing)
+            except Exception as error:
+                pglMessages.warning(f"Could not get the measured presentation times of the last frames ({type(error).__name__}: {error}); they keep their predicted times.", level=1)
+            log.resolveMeasured()
         self.flushRecording = False
 
     ################################################################
@@ -731,8 +745,13 @@ class pglCommandReplayer:
     # Prepare drawing reconstruction without touching the renderer
     ################################################################
     @staticmethod
-    def _recordingReconstructionPlan(recording, frameIndices=None):
+    def _recordingReconstructionPlan(recording, frameIndices=None, displayDelay=None):
         """Validate a continuous drawing recording and select flush outputs.
+
+        Each frame's displayTime is when it appeared on the display: its flush's
+        presentation time plus the display delay (pglRecordingFile.getDisplayDelay,
+        the recorded temporal calibration delay unless displayDelay is given),
+        or None when the flush has no usable presentation time.
 
         Frame indices identify mglFlush commands in command order, not rows
         in the optional presentation log. Presentation rows are linked through
@@ -910,25 +929,31 @@ class pglCommandReplayer:
 
                 presentationByCommand[commandIndex] = row
 
+        delay = pglRecordingFile.getDisplayDelay(recording, displayDelay)
         frames = []
         for frameIndex, commandIndex in enumerate(flushCommandIndices):
             row = presentationByCommand.get(commandIndex)
             timing = None
+            displayTime = None
 
             if row is not None:
                 # Copy raw scalars without offsets, sentinel repair, or
                 # substitution of client/processing timestamps.
                 timing = {
                     name: presentations[name][row].item()
-                    for name in pglRecordingFile.presentationArrayNames
-                    if name != "commandIndices"
+                    for name in pglRecordingFile.presentationArrayNames + pglRecordingFile.optionalPresentationArrayNames
+                    if name != "commandIndices" and name in presentations
                 }
+                presented = timing.get("drawablePresented")
+                if presented is not None and np.isfinite(presented) and presented > 0 and timing.get("success") == 1:
+                    displayTime = float(presented) + delay
 
             frames.append({
                 "frameIndex": frameIndex,
                 "commandIndex": commandIndex,
                 "presentationIndex": row,
                 "timing": timing,
+                "displayTime": displayTime,
             })
 
         resources = {
@@ -967,6 +992,7 @@ class pglCommandReplayer:
             "executeStopIndex": executeStopIndex,
             "unlinkedPresentationRows": unlinkedPresentationRows,
             "initialStateBasis": "matchingVisualAngleExtent",
+            "displayDelay": delay,
         }
         
     ################################################################
@@ -1085,6 +1111,7 @@ class pglCommandReplayer:
                 screenWidth=setup["widthPixels"],
                 screenHeight=setup["heightPixels"],
                 backgroundColor=clearColor.tolist(),
+                hidden=True,
             )
             if not self.isOpen(): raise RuntimeError("Reconstruction renderer did not open.")
 
@@ -1235,10 +1262,12 @@ class pglCommandReplayer:
     def recordingReconstructTime(self, recording, time=None, startTime=None,
                                  stopTime=None, onFrame=None,
                                  allowAmbiguous=False,
-                                 maxMemoryBytes=256 * 1024 * 1024):
+                                 maxMemoryBytes=256 * 1024 * 1024, displayDelay=None):
         """Reconstruct candidate frames at a time or within [startTime, stopTime).
 
-        Times use the original recording/experiment clock, without offsets.
+        Times are display times on the recording/experiment clock: presentation
+        time plus the display delay (see pglRecordingFile.getDisplayDelay;
+        displayDelay=0 uses presentation times).
 
         By default, detected timing ambiguity raises before opening a renderer.
         With allowAmbiguous=True, reconstruct all selected candidates without
@@ -1262,6 +1291,7 @@ class pglCommandReplayer:
             time=time,
             startTime=startTime,
             stopTime=stopTime,
+            displayDelay=displayDelay,
         )
 
         if selection["ambiguous"] and not allowAmbiguous:
@@ -1277,6 +1307,7 @@ class pglCommandReplayer:
             frameIndices=selection["frameIndices"],
             onFrame=onFrame,
             maxMemoryBytes=maxMemoryBytes,
+            displayDelay=displayDelay,
         )
 
         return {
@@ -1288,7 +1319,7 @@ class pglCommandReplayer:
     # Reconstruct selected recorded drawing frames
     ################################################################
     def recordingReconstruct(self, recording, frameIndices=None, onFrame=None,
-                             maxMemoryBytes=256 * 1024 * 1024, progress=None):
+                             maxMemoryBytes=256 * 1024 * 1024, progress=None, displayDelay=None, scale=1.0):
         """Reconstruct drawing frames using a temporary renderer connection.
 
         frameIndices selects recorded flushes, not presentation-log rows.
@@ -1305,6 +1336,16 @@ class pglCommandReplayer:
             commandIndex: original recorded command index
             presentationIndex: linked timing row, or None
             timing: raw recorded flush results, or None
+            displayTime: when the frame appeared on the display (presentation
+                time + display delay), or None without a usable presentation time
+
+        displayDelay overrides the display delay recorded with the recording
+        (pglRecordingFile.getDisplayDelay); 0 gives presentation times.
+
+        scale reconstructs at a fraction of the recorded resolution (e.g. 0.1), which
+        makes readback much faster: a full-screen Retina frame is about 88 MB. Drawing
+        is in degrees, so the scene keeps its layout; sizes given in pixels (line
+        widths, dot sizes) are not scaled and look relatively larger.
 
         progress is an optional pglProgress-compatible callable or section.
         Its owner is responsible for finish() and close(). Progress advances
@@ -1341,10 +1382,14 @@ class pglCommandReplayer:
 
         # Complete offline command/resource validation before renderer work.
         if progress is not None: progress(0, "Validating reconstruction")
-        plan = self._recordingReconstructionPlan(recording, frameIndices)
+        plan = self._recordingReconstructionPlan(recording, frameIndices, displayDelay=displayDelay)
         selected = set(plan["selectedFrameIndices"])
         setup = plan["setup"]
-        bytesPerFrame = setup["widthPixels"] * setup["heightPixels"] * 4 * 4
+        if isinstance(scale, (bool, np.bool_)) or not np.isfinite(scale) or not 0 < scale <= 1:
+            raise ValueError("scale must be a number greater than 0 and at most 1.")
+        widthPixels = max(16, int(round(setup["widthPixels"] * scale)))
+        heightPixels = max(16, int(round(setup["heightPixels"] * scale)))
+        bytesPerFrame = widthPixels * heightPixels * 4 * 4
         estimatedImageBytes = len(selected) * bytesPerFrame
 
         if onFrame is None and estimatedImageBytes > maxMemoryBytes:
@@ -1370,6 +1415,10 @@ class pglCommandReplayer:
             "estimatedImageBytes": estimatedImageBytes,
             "initialStateBasis": plan["initialStateBasis"],
             "timingBasis": "originalRecordedFlushResults",
+            "displayDelay": plan["displayDelay"],
+            "scale": float(scale),
+            "widthPixels": widthPixels,
+            "heightPixels": heightPixels,
         }
         if not selected:
             if progress is not None: progress(1, "No frames selected")
@@ -1408,9 +1457,10 @@ class pglCommandReplayer:
             if progress is not None: progress(0.03, "Opening reconstruction renderer")
             self.open(
                 0,
-                screenWidth=setup["widthPixels"],
-                screenHeight=setup["heightPixels"],
+                screenWidth=widthPixels,
+                screenHeight=heightPixels,
                 backgroundColor=clearColor.tolist(),
+                hidden=True,
             )
             if not self.isOpen(): raise RuntimeError("Reconstruction renderer did not open.")
 
@@ -1575,7 +1625,7 @@ class pglCommandReplayer:
     # Export a timestamp-sampled reconstruction movie
     ################################################################
     def recordingMovie(self, recording, outputFilename, fps=None, sampling="nearest",
-                       allowAmbiguous=False, overwrite=False):
+                       allowAmbiguous=False, overwrite=False, displayDelay=None):
         """Stream a reconstructed recording to a timestamp-sampled MP4.
 
         fps=None infers the rate from median positive presentation intervals.
@@ -1592,6 +1642,9 @@ class pglCommandReplayer:
         Output is an 8-bit RGB-to-H.264 yuv420p preview, not a lossless archive.
         Alpha is discarded and RGB is clipped to [0, 1].
         The tested image orientation is preserved.
+
+        Frames are timed by display time (presentation time + the recorded
+        display delay, or displayDelay when given; see pglRecordingFile.getDisplayDelay).
 
         The destination is published only after encoding and renderer cleanup.
         Existing files are not replaced unless overwrite=True.
@@ -1624,7 +1677,7 @@ class pglCommandReplayer:
 
         with pglProgress("Exporting recording movie") as progress:
             progress(0, "Validating recording")
-            reconstructionPlan = self._recordingReconstructionPlan(recording)
+            reconstructionPlan = self._recordingReconstructionPlan(recording, displayDelay=displayDelay)
 
             if reconstructionPlan["unlinkedPresentationRows"]:
                 raise ValueError("Movie export requires presentation rows linked to recorded flushes.")
@@ -1764,6 +1817,7 @@ class pglCommandReplayer:
                             frameIndices=selectedIndices,
                             onFrame=encodeFrame,
                             progress=replayProgress,
+                            displayDelay=displayDelay,
                         )
 
                         if receivedCount != len(selectedIndices):

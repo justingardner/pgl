@@ -894,3 +894,45 @@ class pglMessageAckTask(pglTask):
 
 
         
+
+##############################################
+# Temporal validation task: flash the screen at stepped contrasts
+##############################################
+class pglTemporalValidationTask(pglTask):
+    """Flashes the whole screen white and black, for the temporal validation.
+
+    Each trial has nSegments segments of segmentLength seconds (rounded to frames
+    by the display), alternating white (even segments) and black (odd segments).
+    White is drawn at the trial's contrast, a parameter that steps through
+    contrasts in order, one per trial (not randomized). Used by
+    pglDisplayCalibration.validateTemporal, which records the screen with a
+    photodiode while it runs.
+    """
+
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
+    taskName = Unicode("Temporal Validation Task")
+
+    ########################
+    def __init__(self, pgl, contrasts=(0.2, 0.4, 0.6, 0.8, 1.0), nTrials=5, nSegments=10, segmentLength=0.1):
+        super().__init__(pgl)
+
+        contrasts = [float(value) for value in contrasts]
+        if not contrasts or any(not np.isfinite(value) or not 0 <= value <= 1 for value in contrasts): raise ValueError("contrasts must be values between 0 and 1.")
+        if int(nSegments) < 2: raise ValueError("nSegments must be at least 2, so each trial has a white and a black segment.")
+        if not np.isfinite(segmentLength) or segmentLength <= 0: raise ValueError("segmentLength must be a positive number of seconds.")
+
+        # set as main task for detecting aborted runs
+        self.settings.isMainTask = True
+
+        # segments of equal length, alternating white and black
+        self.settings.seglen = [float(segmentLength)] * int(nSegments)
+
+        # one contrast per trial, in the order given
+        self.addParameter(pglParameter("contrast", contrasts, randomize=False, description="Gray level of the white segments (normalized 0-1)"))
+        self.settings.nTrials = int(nTrials)
+
+    ########################
+    def updateScreen(self):
+        # white segments at the trial's contrast, black ones at 0, over the whole screen
+        level = self.currentParams["contrast"] if self.state.currentSegment % 2 == 0 else 0.0
+        self.pgl.rect(0, 0, self.pgl.screenWidth.deg, self.pgl.screenHeight.deg, [level, level, level])

@@ -1677,13 +1677,18 @@ class pglExperiment(pglExperimentBase):
     def _saveCalibrationsStrict(self, dataPath):
         '''
         Copy each calibration the display uses into the run folder as calibrations/<type>,
-        so it is archived with the run (and by pglDatabase.saveRawSession)
+        so it is archived with the run (and by pglDatabase.saveRawSession).
+        A calibration's validations folder is left out: validations are results, not
+        calibration inputs, and a validation run saves its own data inside it
         '''
         for calibrationType in self._calibrationTypes:
             source = self._getDisplayCalibrationDir(calibrationType)
             if source is None: continue
             if not source.is_dir(): raise FileNotFoundError(f"{calibrationType} calibration directory {source} no longer exists.")
-            shutil.copytree(source, Path(dataPath) / "calibrations" / calibrationType, dirs_exist_ok=True)
+            sourceRoot = Path(source).resolve()
+            def ignoreValidations(directory, names, sourceRoot=sourceRoot):
+                return ["validations"] if Path(directory).resolve() == sourceRoot and "validations" in names else []
+            shutil.copytree(source, Path(dataPath) / "calibrations" / calibrationType, dirs_exist_ok=True, ignore=ignoreValidations)
 
     ################################################################
     # Restore and close the screen with independent cleanup attempts
@@ -2028,10 +2033,24 @@ class pglExperiment(pglExperimentBase):
         # Stop capture and attempt local saving first
         ################################################################
 
+        # Measured presentation times of trial and segment starts, while the screen is open.
+        self._attemptRunAction(
+            "get measured presentation times",
+            self._resolveMeasuredTaskPresentations,
+            errors,
+        )
+
         # Stop before any save or cleanup command can enter the recording.
         self._attemptRunAction(
             "stop experiment recording",
             stopRecording,
+            errors,
+        )
+
+        # How the measured frame times compared with the predicted ones (saved with the data).
+        self._attemptRunAction(
+            "summarize presentation timing",
+            self._recordPresentationTiming,
             errors,
         )
 
@@ -3538,6 +3557,9 @@ class pglExperiment(pglExperimentBase):
         metadata = self.pgl._recordingMetadata
         self._recordingId = metadata["recordingId"]
 
+        # how long frames take to appear on the display, so reconstruction can time them
+        metadata["displayDelay"] = self._getDisplayDelayRecord()
+
         # Store identifiers, not a reference to the live experiment.
         metadata["experiment"] = {
             "experimentUUID": self.uuid,
@@ -4537,9 +4559,11 @@ class pglExperiment(pglExperimentBase):
             raise
 
         finally:
+            frameNumber = numericScalar(commandResults.get("frameNumber")) if isinstance(commandResults, dict) else None
             for task, pending in associations:
                 task._resolveTaskPresentation(
                     pending, presentedTime, status, flushIndex,
+                    frameNumber=frameNumber,
                 )
 
             # Count expected missing timestamps without copying a large
@@ -4555,6 +4579,115 @@ class pglExperiment(pglExperimentBase):
                     "returnedPresentation": deepcopy(returnedTime),
                     "commandResults": deepcopy(commandResults),
                 })
+
+    ################################################################
+    # Display delay from the display's temporal calibration
+    ################################################################
+    def _getDisplayDelayRecord(self):
+        """The display delay this run uses, from its selected temporal calibration (cached).
+
+        Returns {"seconds", "temporalCalibration", "source"}; seconds is None
+        without a temporal calibration that has a photodiode onset delay.
+        """
+        record = self.__dict__.get("_displayDelayRecord")
+        if record is not None: return dict(record)
+        names = getattr(self._getSavedState(), "calibrations", None) or {}
+        # a saved run uses the copy in its run folder; a live run, the display's selected one
+        temporal = self._getCalibration("temporal")
+        state = self._getSavedState()
+        display = getattr(state, "display", None)
+        if temporal is None and display is not None and names.get("temporal"):
+            temporal = display.getTemporalCalibration(names["temporal"])
+        delay = temporal.getDisplayDelay() if temporal is not None and hasattr(temporal, "getDisplayDelay") else None
+        record = {
+            "seconds": delay,
+            "temporalCalibration": names.get("temporal") if delay is not None else None,
+            "source": "medianPhotodiodeOnsetDelay" if delay is not None else "noTemporalCalibration",
+        }
+        self._displayDelayRecord = record
+        return dict(record)
+
+    ################################################################
+    # Replace predicted presentation times with measured ones
+    ################################################################
+    def _resolveMeasuredTaskPresentations(self):
+        """At the end of the run, give trial and segment starts their measured presentation times.
+
+        A flush reply gives the time the system intends to show the frame (kept as
+        the event's presentationTarget); its measured time arrives with a later reply.
+        Each start event that was presented keeps its frame number, so here (with the
+        screen still open) its presentationTimestamp becomes the measured time
+        (presentationSource "measured"). When macOS did not show its frame, the start
+        takes the measured time of the next frame that was shown, when its content first
+        appeared ("nextShownFrame"; a segment shorter than the dropped frames is then
+        given the following content's time), or keeps the predicted time if there is
+        none ("notShown"). One whose measured time never arrived keeps the predicted
+        time ("predicted"). Counts go in data.taskTiming["measuredPresentations"].
+        """
+        events = [
+            event for task in self.tasks for event in task.data.events
+            if getattr(event, "presentationFrameNumber", None)
+        ]
+        timing = self.data.taskTiming if isinstance(self.data.taskTiming, dict) else {}
+        counts = {"measured": 0, "nextShownFrame": 0, "notShown": 0, "predicted": 0, "noTime": 0}
+        timing["measuredPresentations"] = counts
+        if not events: return
+
+        frameNumbers = np.array([event.presentationFrameNumber for event in events], dtype=np.int64)
+        isOpen = self.pgl.isOpen()
+        measured = self.pgl.getPresentationTimes(frameNumbers) if isOpen else np.full(len(events), np.nan)
+
+        # for frames macOS did not show, the next frames (frame numbers count every presented flush)
+        laterFrames = 8
+        notShown = np.flatnonzero(measured == 0)
+        later = None
+        if len(notShown) and isOpen:
+            later = self.pgl.getPresentationTimes((frameNumbers[notShown, None] + np.arange(1, laterFrames + 1)).ravel(), timeout=0.05).reshape(len(notShown), laterFrames)
+        laterByEvent = {} if later is None else dict(zip(notShown, later))
+
+        for index, (event, measuredTime) in enumerate(zip(events, measured)):
+            source = "measured"
+            if measuredTime == 0 and index in laterByEvent:
+                shown = laterByEvent[index][laterByEvent[index] > 0]
+                if len(shown): measuredTime, source = shown[0], "nextShownFrame"
+            if np.isfinite(measuredTime) and measuredTime > 0:
+                event.presentationTimestamp = float(measuredTime)
+                event.presentationSource = source
+                if getattr(event, "scheduledTimestamp", None) is not None:
+                    event.presentationError = float(measuredTime - event.scheduledTimestamp)
+            elif measuredTime == 0 and event.presentationSource is not None:
+                event.presentationSource = "notShown"
+            counts[event.presentationSource or "noTime"] += 1
+        if counts["predicted"] or counts["noTime"]:
+            pglMessages.warning(f"{counts['predicted'] + counts['noTime']} of {len(events)} trial and segment starts did not get a measured presentation time ({counts['predicted']} keep the predicted one, {counts['noTime']} have no presentation time).", level=1)
+
+    ################################################################
+    # Summarize predicted against measured presentation times
+    ################################################################
+    def _recordPresentationTiming(self):
+        """Record and report how the run's measured frame times compared with the predicted ones.
+
+        Uses every recorded flush when the run recorded flushes, otherwise the trial
+        and segment starts. Goes in data.taskTiming["presentationTiming"]; see
+        pglPresentationLog.summarizeTiming (frame drops are frames macOS never showed and
+        frames shown later than macOS planned, both from measured times).
+        """
+        from .pglPresentationLog import pglPresentationLog
+        flushes = self.pgl.flushRecordData() if self._getExperimentRecording() is not None else None
+        if flushes is not None and "presentationTarget" in flushes:
+            summary, basis = flushes.get("presentationTiming") or pglPresentationLog.summarizeTiming(flushes["presentationTarget"], flushes["presentationMeasured"], self.pgl.frameRate), "allFlushes"
+        else:
+            events = [event for task in self.tasks for event in task.data.events if getattr(event, "presentationTarget", None) is not None]
+            predicted = [event.presentationTarget for event in events]
+            measured = [event.presentationTimestamp if event.presentationSource == "measured" else (0.0 if event.presentationSource == "notShown" else np.nan) for event in events]
+            summary, basis = pglPresentationLog.summarizeTiming(predicted, measured, self.pgl.frameRate, consecutive=False), "trialAndSegmentStarts"
+        summary["basis"] = basis
+        if isinstance(self.data.taskTiming, dict): self.data.taskTiming["presentationTiming"] = summary
+        if summary["frames"]:
+            pglMessages.message(f"Presentation timing: {pglPresentationLog.describeTiming(summary)}", messageType="experiment")
+            if summary.get("notShown") or summary.get("lateFrames"):
+                late = f" and {summary['lateFrames']} were shown later than planned, leaving the previous frame on screen too long" if summary.get("lateFrames") is not None else ""
+                pglMessages.warning(f"Frame drops: {summary['notShown']} frames were never shown{late}.", level=1)
 
     def _finishPendingTaskTiming(self):
         """Mark boundaries left without a flush; never manufacture presentation."""
@@ -6382,6 +6515,13 @@ class pglTask(pglTaskBase):
 
             event.predictedPresentationTime = predicted
             event.presentationTimestamp = None
+            # the flush's frame number, its predicted presentation time, and whether
+            # presentationTimestamp is the predicted or the measured presentation (the
+            # measured one replaces it at the end of the run, see
+            # pglExperiment._resolveMeasuredTaskPresentations)
+            event.presentationFrameNumber = None
+            event.presentationTarget = None
+            event.presentationSource = None
             event.presentationStatus = (
                 "pending" if trackPresentation else "notTracked"
             )
@@ -6412,11 +6552,15 @@ class pglTask(pglTaskBase):
 
         self.startSegment(updateTime)
 
-    def _resolveTaskPresentation(self, events, presentedTime, status, flushIndex):
+    def _resolveTaskPresentation(self, events, presentedTime, status, flushIndex, frameNumber=None):
         """Resolve boundary associations for their own flush attempt only.
 
         Actual presentation timestamps are optional. Missing values remain
         None; predictions and host-clock fallbacks are labeled separately.
+
+        presentedTime is the time the flush reply gives, which is when the system
+        intends to show the frame; frameNumber lets the end of the run replace it
+        with the measured time (pglExperiment._resolveMeasuredTaskPresentations).
 
         Only explicit schedule resets can establish a new timing origin.
         Ordinary timed boundaries retain the cumulative schedule.
@@ -6425,6 +6569,9 @@ class pglTask(pglTaskBase):
             event.presentationTimestamp = presentedTime
             event.presentationStatus = status
             event.presentationFlushIndex = flushIndex
+            event.presentationFrameNumber = int(frameNumber) if frameNumber else None
+            event.presentationTarget = presentedTime
+            event.presentationSource = "predicted" if presentedTime is not None else None
 
             if event.scheduleReset:
                 if presentedTime is not None:

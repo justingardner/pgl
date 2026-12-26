@@ -123,7 +123,7 @@ class pglBase:
     ################################################################
     # Open a screen
     ################################################################
-    def open(self, whichScreen=None, screenWidth=None, screenHeight=None, screenX=None, screenY=None, backgroundColor=None, shieldWindow=True, stable=False, mglMetalPath=None):
+    def open(self, whichScreen=None, screenWidth=None, screenHeight=None, screenX=None, screenY=None, backgroundColor=None, shieldWindow=True, stable=False, mglMetalPath=None, hidden=False):
         """
         Open a screen on the specified display.
 
@@ -138,6 +138,10 @@ class pglBase:
             shieldWindow (bool, optional): Keep the window above other apps' windows, dialogs and
                                      notifications, so a pop-up can't cover the stimulus (default True).
                                      See setWindowShield.
+            hidden (bool, optional): Open an invisible window that does not take focus, for offscreen
+                                     work such as reconstructing a recording or grabbing frames
+                                     (default False). It never opens full screen or shields, and
+                                     mglMetal draws on a timer, so it is not for showing stimuli.
 
             Advanced arguments for debugging:
             stable (bool, optional): If True, forces the use of a stable version of the mglMetal application,
@@ -166,6 +170,8 @@ class pglBase:
             fullScreen = True
         else:
             fullScreen = False
+        # a hidden window is never full screen or shielded
+        if hidden: fullScreen, shieldWindow = False, False
 
         # Set ddefault values
         screenWidth = screenWidth if screenWidth is not None else 800
@@ -194,10 +200,11 @@ class pglBase:
                 pglMessages.message(f"Using socket with address: {socketName}")
             try:
                 # start the mglMetal application
-                result = subprocess.run([
-                    "open", "-n", self.metalAppName,
-                    "--args", "-mglConnectionAddress", socketName
-                    ], check=True)
+                # hidden: -g launches in the background, and -mglHidden makes mglMetal's window invisible
+                result = subprocess.run(
+                    ["open", "-n"] + (["-g"] if hidden else []) + [self.metalAppName,
+                    "--args", "-mglConnectionAddress", socketName] + (["-mglHidden"] if hidden else []),
+                    check=True)
             except Exception as e:
                 pglMessages.warning(f"Error starting mglMetal application: {e}")
                 return False
@@ -445,18 +452,29 @@ class pglBase:
 
         def lookUp():
             known = self.s.measuredPresentations
-            return np.array([known.get(int(frame), np.nan) if frame > 0 else np.nan for frame in frameNumbers])
+            times = np.array([known.get(int(frame), np.nan) if frame > 0 else np.nan for frame in frameNumbers])
+            # a flush recording keeps the measured times of the whole run
+            log = getattr(self, "_presentationLog", None)
+            if log is not None and np.any(np.isnan(times)):
+                missing = np.isnan(times)
+                times[missing] = log.getMeasured(frameNumbers[missing])
+            return times
 
         times = lookUp()
         deadline = time.time() + timeout
-        while np.any(np.isnan(times) & (frameNumbers > 0)) and time.time() < deadline:
-            # wait about half a frame, then ping: its reply carries the times that arrived since
-            time.sleep(0.5 / self.frameRate if self.frameRate else 0.005)
-            if not self.s.writeCommand("mglPing"): break
-            ack = self.s.readAck()
-            if ack is None or self.s.read(np.uint16) is None: break
-            if self.s.readCommandResults(ack) is None: break
-            times = lookUp()
+        # the pings ask for times; they draw nothing, so keep them out of a command recording
+        commandRecording, self.commandRecording = self.commandRecording, False
+        try:
+            while np.any(np.isnan(times) & (frameNumbers > 0)) and time.time() < deadline:
+                # wait about half a frame, then ping: its reply carries the times that arrived since
+                time.sleep(0.5 / self.frameRate if self.frameRate else 0.005)
+                if not self.s.writeCommand("mglPing"): break
+                ack = self.s.readAck()
+                if ack is None or self.s.read(np.uint16) is None: break
+                if self.s.readCommandResults(ack) is None: break
+                times = lookUp()
+        finally:
+            self.commandRecording = commandRecording
         return times
 
     ################################################################

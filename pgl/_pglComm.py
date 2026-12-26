@@ -447,11 +447,12 @@ class _pglComm:
 
             # presentationMeasured: when each frame was shown, if that is known yet (NaN until it
             # arrives with a later reply, 0 when macOS did not show it). drawablePresented: the
-            # best time known now, the measured time when known, otherwise the target.
+            # best time known now, the measured time when known, otherwise the target (also for
+            # a frame reported not shown, which presentationMeasured marks with 0).
             frameNumbers = np.atleast_1d(commandResults['frameNumber'])
             measured = np.array([self.measuredPresentations.get(int(frame), np.nan) if frame else np.nan for frame in frameNumbers])
             target = np.atleast_1d(commandResults['presentationTarget']).astype(np.double)
-            best = np.where(np.isfinite(measured), measured, np.where(frameNumbers > 0, target, 0.0))
+            best = np.where(np.isfinite(measured) & (measured > 0), measured, np.where(frameNumbers > 0, target, 0.0))
             commandResults['presentationMeasured'] = measured[0] if nCommands == 1 else measured
             commandResults['drawablePresented'] = best[0] if nCommands == 1 else best
             return(commandResults)
@@ -467,6 +468,9 @@ class _pglComm:
         """Remember measured presentation times as they arrive, keeping the newest ones."""
         if self.measuredPresentations is None: self.measuredPresentations = {}
         for frame, time_ in zip(frameNumbers, times): self.measuredPresentations[int(frame)] = float(time_)
+        # a flush recording keeps every measured time for the whole run (this dictionary keeps only the newest)
+        if getattr(self.pgl, "flushRecording", False) and getattr(self.pgl, "_presentationLog", None) is not None:
+            self.pgl._presentationLog.addMeasured(frameNumbers, times)
         excess = len(self.measuredPresentations) - self.measuredPresentationsLimit
         if excess > 0:
             for frame in sorted(self.measuredPresentations)[:excess]: del self.measuredPresentations[frame]

@@ -463,6 +463,42 @@ class pglBehavior:
 
         return int(value)
 
+    # trial and segment starts are timed by the presentation of the frame that showed them
+    boundaryTimeReference = (
+        "presentation time of the frame that showed it (eventPresentationTimestamp: measured, or "
+        "predicted when the measured time did not arrive; see eventPresentationSource) when the "
+        "run recorded one, otherwise the recorded timestamp. Not adjusted for the display delay."
+    )
+    presentationSources = ("measured", "nextShownFrame", "predicted", "notShown")
+
+    @classmethod
+    def _boundaryTime(cls, fields):
+        """Most accurate time of a trial or segment start: the presentation of its frame.
+
+        Runs that measure presentation times mark each start's presentationSource;
+        its presentationTimestamp is then the measured presentation time of the frame
+        that showed it (or the predicted time when the measured one did not arrive).
+        Otherwise this is the recorded timestamp, when the experiment started the
+        segment, before drawing it. Neither includes the display's own delay (see
+        the temporal calibration's getDisplayDelay()).
+        """
+        presented = fields.get("presentationTimestamp")
+        if fields.get("presentationSource") in cls.presentationSources and isinstance(presented, Real) and not isinstance(presented, (bool, np.bool_)) and math.isfinite(presented):
+            return float(presented)
+        return fields.get("timestamp")
+
+    @classmethod
+    def _behaviorEventTimes(cls, data):
+        """Event times for latencies: trial and segment starts at their frame's presentation, others at their timestamp."""
+        eventTimes = cls._behaviorValues(data, "eventTime")
+        if "eventPresentationTimestamp" not in data or "eventPresentationSource" not in data: return eventTimes
+        presented = cls._behaviorValues(data, "eventPresentationTimestamp")
+        sources = cls._behaviorValues(data, "eventPresentationSource")
+        return [
+            float(time) if source in cls.presentationSources and isinstance(time, Real) and not isinstance(time, (bool, np.bool_)) and math.isfinite(time) else recorded
+            for time, source, recorded in zip(presented, sources, eventTimes)
+        ]
+
     @staticmethod
     def _trialTime(value, context):
         if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) or not math.isfinite(float(value)):
@@ -591,7 +627,7 @@ class pglBehavior:
 
                     if isTrial and boundary == "start":
                         trialNum = cls._trialNumber(fields.get("trialNum"), f"{context}, event {sourceIndex}")
-                        trialTime = cls._trialTime(fields.get("timestamp"), f"{context}, event {sourceIndex}")
+                        trialTime = cls._trialTime(cls._boundaryTime(fields), f"{context}, event {sourceIndex}")
 
                         if trialNum != trialPosition:
                             raise ValueError(f"{context}: START trialNum {trialNum} does not match parameter position {trialPosition}.")
@@ -679,6 +715,7 @@ class pglBehavior:
                 "clockScope": "source run acquisition clock",
                 "reference": "original recorded timestamp",
             })
+        dataset["trialStartTime"].attrs["reference"] = cls.boundaryTimeReference
 
         dataset["eventTrialIndex"].attrs.update({"referencesDimension": "trial", "missingRelationship": -1})
         dataset["trialStartEventIndex"].attrs.update({"referencesDimension": "event"})
@@ -965,7 +1002,7 @@ class pglBehavior:
         eventTypes = cls._behaviorValues(data, "eventType")
         eventScopes = cls._behaviorValues(data, "eventScope")
         eventTrials = cls._behaviorValues(data, "eventTrialIndex")
-        eventTimes = cls._behaviorValues(data, "eventTime")
+        eventTimes = cls._behaviorEventTimes(data)
         eventIDs = data.coords["event"].values.tolist()
 
         responses = cls._behaviorValues(data, "eventResponse")
@@ -2503,7 +2540,7 @@ class pglBehavior:
         eventTrials = cls._behaviorValues(data, "eventTrialIndex")
         eventSubtypes = cls._behaviorValues(data, "eventSubtype")
         eventSegments = cls._behaviorValues(data, "eventSegmentNum")
-        eventTimes = cls._behaviorValues(data, "eventTime")
+        eventTimes = cls._behaviorEventTimes(data)
         eventIDs = data.coords["event"].values.tolist()
 
         startsBySegment = {}
@@ -2578,6 +2615,7 @@ class pglBehavior:
                 "extractionStatus": "supported",
                 "units": "seconds",
                 "reference": "trialStartTime",
+                "timeBasis": cls.boundaryTimeReference,
                 "segmentNum": segmentNumber,
                 "segmentBoundary": "start",
                 "referenceMatching": "Exactly one task-scoped start associated with this trial",
