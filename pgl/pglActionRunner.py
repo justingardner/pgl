@@ -472,6 +472,8 @@ class pglActionRunner(HasTraits):
             pglMessages.warning(f"Run {runID} could not run: the database settings {settingsName!r} could not be read.")
             return None
         reporter = _pglRunReporter(postgres, runID, stepInterval=cls.STEP_SECONDS, heartbeat=cls.HEARTBEAT_SECONDS)
+        # the run's saves record it (pglDatabase._saveOrigin), so one that never finishes names its run
+        os.environ["PGL_ACTION_RUN_ID"] = str(runID)
         try:
             claim = lambda: reporter.claim(host=socket.gethostname(), pid=os.getpid(), processStartedAt=cls._processStartTime(os.getpid()), pglVersion=cls._pglVersion(), logPath=logPath)
             record = reporter.persist("starting", claim, isFailure=lambda record: False)

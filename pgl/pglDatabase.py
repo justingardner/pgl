@@ -6358,6 +6358,186 @@ class pglDatabase(pglAccounts):
         pglMessages.printHeader()
         return summary
 
+    # ++++++++++++++++++++++++++ cleanUpOrphanedSave ++++++++++++++++++++++++++
+    # User-facing database API.
+    @staticmethod
+    def cleanUpOrphanedSave(sessionID, *, settings=None, settingsName=None, sslRootCert=None, storageOptionsByBackend=None):
+        """Delete what a save that never finished uploaded, and stop listing it as orphaned.
+
+        sessionID is the checkpoint ID the save reserved. A save is orphaned
+        when it went silent while uploading (its process was killed, or its
+        computer lost power or its network; saves report every 30 s while
+        they upload) or stopped itself, and its files are not cleaned up yet.
+        Show orphaned saves in the database viewer lists them. Needs the
+        remove permission (Admins and Managers), as deleting checkpoints does.
+
+        1. Stops the save in the database, unless it reported within the
+           last ORPHAN_SILENT_SECONDS (10 min), when it may still be at work.
+           If its process does somehow still run, it can no longer register
+           the checkpoint: that save fails, and nothing refers to its files.
+        2. Deletes the files in its folder, keeping any the catalog
+           registers, then the folder. No database lock is held meanwhile.
+        3. Records that it was cleaned up (by whom, when, and how much).
+        Each step commits on its own: stopped part way, the save is still
+        listed as orphaned, and running this again finishes it. Its reserved
+        checkpoint ID is not reused.
+
+        New matrices a derived save uploaded are in matrices/, outside its
+        folder; cleanUp() deletes those once they are a day old (nothing
+        registers them).
+
+        Returns {"sessionID", "folder", "removedFiles", "removedBytes"}, or
+        None when it was not cleaned up (a warning says why).
+        """
+        if isinstance(sessionID, bool) or not isinstance(sessionID, int) or sessionID < 0:
+            pglMessages.warning(f"sessionID must be the checkpoint ID the save reserved (a whole number), not {sessionID!r}.")
+            return None
+        resolvedSettings = pglDatabase.getSettings(settings=settings, settingsName=settingsName)
+        if resolvedSettings is None: return None
+        username = resolvedSettings.username
+        if not isinstance(username, str) or not username.strip() or "\x00" in username:
+            pglMessages.warning("Cannot clean up the save: set a valid username in PGL settings. It is recorded as who cleaned it up.")
+            return None
+        postgres = pglDatabase._printPostgres(None, settings=resolvedSettings)
+        if postgres is None: return None
+        schema = postgres.databaseSchema
+
+        def refused(error, doing):
+            message = getattr(getattr(error, "diag", None), "message_primary", None) or pglMessages.formatError(error)
+            pglMessages.warning(f"The save of checkpoint {sessionID} was not cleaned up: {doing} failed: {message}")
+            return None
+
+        # ---- what is orphaned (read) ----
+        try:
+            orphans = pglDatabase._readOrphanedSaves(postgres, sessionIDs=[sessionID], sslRootCert=sslRootCert)
+        except Exception as error:
+            return refused(error, "reading it")
+        if orphans is None:
+            pglMessages.warning("This database keeps no record of cleaned-up saves yet: update its schema (migration 0031_orphaned_saves; Update schema in the database viewer), then clean it up.")
+            return None
+        if not orphans:
+            pglMessages.warning(f"Checkpoint {sessionID} has no orphaned save: its save finished, was cleaned up already, or reported within the last {pglDatabase.ORPHAN_SILENT_SECONDS // 60} min (it may still be at work).")
+            return None
+        orphan = orphans[0]
+
+        # ---- 1. stop it (one short transaction) ----
+        try:
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return None
+                with connection.transaction():
+                    prefix = connection.execute(sql.SQL("SELECT {}.pgl_abandon_save(%s, %s, %s)").format(sql.Identifier(schema)), (sessionID, float(pglDatabase.ORPHAN_SILENT_SECONDS), username)).fetchone()[0]
+        except Exception as error:
+            return refused(error, "stopping it")
+
+        # ---- 2. delete its files (no transaction open): first what the catalog registers there, to keep ----
+        try:
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return None
+                registered = {key for (key,) in connection.execute(sql.SQL("SELECT object_key FROM {} WHERE backend_id = %s AND left(object_key, length(%s)) = %s").format(sql.Identifier(schema, "storage_locations")), (orphan["backendID"], prefix + "/", prefix + "/")).fetchall()}
+                bundles = [key.rstrip("/") for (key,) in connection.execute(sql.SQL("SELECT object_key FROM {} WHERE backend_id = %s AND left(object_key, length(%s)) = %s").format(sql.Identifier(schema, "matrix_revisions")), (orphan["backendID"], prefix + "/", prefix + "/")).fetchall()]
+        except Exception as error:
+            return refused(error, "reading what is registered in its folder")
+        def kept(key):
+            return key in registered or any(key == bundle or key.startswith(bundle + "/") for bundle in bundles)
+        removedFiles = removedBytes = 0
+        failures = []
+        with pglProgress(f"Cleaning up the save of checkpoint {sessionID}"):
+            try:
+                with pglDatabaseAccess(postgres, storageOptionsByBackend) as access:
+                    filesystem, filesystemRoot = access.resolve(orphan["backendID"], orphan["root"])
+                    base = filesystem._strip_protocol(filesystemRoot).rstrip("/")
+                    folder = posixpath.join(filesystemRoot, prefix)
+                    if filesystem.exists(folder):
+                        found = filesystem.find(folder, withdirs=True, detail=True)
+                        folders = {filesystem._strip_protocol(folder)}
+                        for path, information in sorted(found.items()):
+                            path = filesystem._strip_protocol(path)
+                            if information.get("type", "file") == "directory":
+                                folders.add(path)
+                                continue
+                            key = posixpath.relpath(path, base)
+                            if kept(key): continue
+                            try:
+                                filesystem.rm(path)
+                            except Exception as error:
+                                failures.append(f"{key}: {type(error).__name__}: {error}")
+                                continue
+                            removedFiles += 1
+                            removedBytes += information.get("size") or 0
+                            _pglStage.report(f"Deleted {removedFiles:,} files ({pglDatabase._formatBytes(removedBytes)})")
+                        # then its folders left empty, deepest first, and the checkpoint's folder above it if that is empty too
+                        # (never the top folder, database-<id>, which other checkpoints share)
+                        parts = prefix.split("/")
+                        for depth in range(len(parts) - 1, 1, -1): folders.add(posixpath.join(base, *parts[:depth]))
+                        for path in sorted(folders, key=lambda value: -value.count("/")):
+                            try:
+                                if filesystem.isdir(path) and not filesystem.ls(path, detail=False): filesystem.rmdir(path)
+                            except Exception as error:
+                                failures.append(f"{posixpath.relpath(path, base)}/: {type(error).__name__}: {error}")
+            except Exception as error:
+                failures.append(f"{orphan['root']}: {type(error).__name__}: {error}")
+        if failures:
+            details = "\n".join(f"  {failure}" for failure in failures[:20])
+            pglMessages.warning(f"The save of checkpoint {sessionID} is stopped, but {len(failures)} of its files or folders could not be deleted ({removedFiles:,} were):\n{details}\nIt stays listed as orphaned; fix access to its storage and clean it up again.")
+            return None
+
+        # ---- 3. record it cleaned up (one short transaction) ----
+        try:
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: return None
+                with connection.transaction():
+                    connection.execute(sql.SQL("SELECT {}.pgl_record_save_cleanup(%s, %s, %s)").format(sql.Identifier(schema)), (sessionID, removedFiles, removedBytes))
+        except Exception as error:
+            return refused(error, f"recording it cleaned up (its {removedFiles:,} files are deleted; clean it up again to record it)")
+        pglMessages.print(f"Cleaned up the save of checkpoint {sessionID}: deleted {removedFiles:,} files ({pglDatabase._formatBytes(removedBytes)}) in {orphan['root'].rstrip('/')}/{prefix}.")
+        return {"sessionID": sessionID, "folder": prefix, "removedFiles": removedFiles, "removedBytes": removedBytes}
+
+    # +++++++++++++++++++++++++++ _readOrphanedSaves ++++++++++++++++++++++++++
+    # Callers: cleanUpOrphanedSave; the database viewer (Show orphaned saves).
+    @classmethod
+    def _readOrphanedSaves(cls, postgres, *, sessionIDs=None, silentSeconds=None, sslRootCert=None):
+        """Saves that reserved a checkpoint and never finished, with files not yet cleaned up (cleanUpOrphanedSave): those
+        silent for silentSeconds (ORPHAN_SILENT_SECONDS) while uploading, and those that stopped themselves (interrupted).
+        Newest first, each a record: sessionID (the checkpoint ID it reserved), operation (derived, raw_mri, raw_behavior,
+        raw_mne), parentSessionID (derived saves), origin (_saveOrigin: username, host, pid, runID, experiment, subjects,
+        checkpointName; {} for saves made before it was recorded), startedBy, startedAt, state ("silent" or "interrupted"),
+        failureCode, silenceSeconds, lastHeardAt, folder (its object prefix), backendID, root, abandonedBy and abandonedAt
+        (once its cleanup started). sessionIDs: only these. None if the database keeps no record of cleanups (its schema is
+        before migration 0031) or the connection was cancelled. Raises on errors."""
+        silent = float(cls.ORPHAN_SILENT_SECONDS if silentSeconds is None else silentSeconds)
+        schema = postgres.databaseSchema
+        def table(name): return sql.Identifier(schema, name)
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            if connection.execute("SELECT to_regclass(%s)", (f"{schema}.publication_cleanups",)).fetchone()[0] is None: return None
+            only, parameters = sql.SQL(""), [silent]
+            if sessionIDs is not None: only, parameters = sql.SQL("AND reservation.session_id = ANY(%s)"), [silent, [int(value) for value in sessionIDs]]
+            rows = connection.execute(sql.SQL("""
+                SELECT reservation.session_id, reservation.request->'plan', starter.username, reservation.created_at, attempt.state, attempt.failure_code,
+                       extract(epoch FROM clock_timestamp() - COALESCE(attempt.last_heartbeat_at, attempt.created_at)), COALESCE(attempt.last_heartbeat_at, attempt.created_at),
+                       attempt.object_prefix, reservation.backend_id, backend.url_prefix, cleaner.username, cleanup.abandoned_at
+                FROM {reservations} AS reservation
+                JOIN {attempts} AS attempt USING (reservation_id)
+                JOIN {backends} AS backend ON backend.backend_id = reservation.backend_id
+                LEFT JOIN {users} AS starter ON starter.user_id = reservation.created_by
+                LEFT JOIN {cleanups} AS cleanup ON cleanup.attempt_id = attempt.attempt_id
+                LEFT JOIN {users} AS cleaner ON cleaner.user_id = cleanup.abandoned_by
+                WHERE reservation.state = 'reserved' AND cleanup.cleaned_at IS NULL
+                  AND (attempt.state = 'interrupted' OR (attempt.state IN ('reserved', 'transferring')
+                       AND clock_timestamp() - COALESCE(attempt.last_heartbeat_at, attempt.created_at) >= make_interval(secs => %s)))
+                  {only}
+                ORDER BY reservation.session_id DESC
+            """).format(reservations=table("publication_reservations"), attempts=table("publication_attempts"), backends=table("storage_backends"),
+                        users=table("users"), cleanups=table("publication_cleanups"), only=only), parameters).fetchall()
+        records = []
+        for sessionID, plan, startedBy, startedAt, state, failureCode, silence, lastHeard, prefix, backendID, root, abandonedBy, abandonedAt in rows:
+            plan = plan if isinstance(plan, dict) else {}
+            origin = plan.get("origin") if isinstance(plan.get("origin"), dict) else {}
+            records.append(dict(sessionID=sessionID, operation=plan.get("operation"), parentSessionID=plan.get("parentSessionID"), origin=origin, startedBy=startedBy,
+                                startedAt=startedAt, state="interrupted" if state == "interrupted" else "silent", failureCode=failureCode, silenceSeconds=float(silence),
+                                lastHeardAt=lastHeard, folder=prefix, backendID=backendID, root=root, abandonedBy=abandonedBy, abandonedAt=abandonedAt))
+        return records
+
     # +++++++++++++++++++++++++ _planStorageCleanup +++++++++++++++++++++++++++
     # Direct callers in this module: cleanUp.
     @staticmethod
@@ -12593,7 +12773,7 @@ class pglDatabase(pglAccounts):
             # ---- 2. reserve the checkpoint's ID and folder, then upload with no transaction open ----
             report(0.40 if bundle is not None else 0.02, "Reserving the checkpoint")
             request = cls._makePublicationRequest(database_id=databaseID, reservation_id=str(uuid.uuid4()), attempt_id=str(uuid.uuid4()), backend_id=backendID, created_by=createdBy,
-                                                  plan={"version": 1, "operation": "derived", "parentSessionID": parentSessionID})
+                                                  plan={"version": 1, "operation": "derived", "parentSessionID": parentSessionID, "origin": cls._saveOrigin(session, username, checkpointName=checkpointName)})
             credential = cls._issuePublicationWriterCredential(request["attempt_id"])
             state = tracker["state"] = cls._PublicationProgress()
             pendingRevisions, pending = [], {}
@@ -12732,6 +12912,8 @@ class pglDatabase(pglAccounts):
             with connectionFactory() as connection:
                 connection.execute(sql.SQL("SELECT {}.pgl_writer_operation(%s, %s, 'interrupt')").format(sql.Identifier(postgres.databaseSchema)), (credential.attempt_id, credential.secret))
         except Exception as error:
+            # already stopped by cleanUpOrphanedSave (its upload was taken for abandoned): nothing to say
+            if getattr(getattr(error, "diag", None), "message_primary", None) == "Attempt cannot be interrupted": return
             pglMessages.warning(f"Could not mark the unfinished save's upload ({state.object_prefix}) as interrupted ({type(error).__name__}); cleanup keeps it until it is inspected.", level=1)
 
     ################################################################
@@ -20464,6 +20646,8 @@ class pglDatabase(pglAccounts):
             "account_group_members",
             "session_qa",
             "session_qa_current",
+            # orphaned saves cleaned up (migration 0031): changed only through pgl_abandon_save and pgl_record_save_cleanup
+            "publication_cleanups",
         ]
 
         for name in readOnlyTables:
@@ -29030,7 +29214,9 @@ class pglDatabase(pglAccounts):
             progress.start_commit_confirmed = True
             progress.phase = 'closing_start_connection'
         progress.phase = 'exporting'
-        artifact = export(dict(record))
+        # the upload reports while it goes on, so a save whose process died is told from a slow one (orphaned saves: migration 0031)
+        with pglDatabase._publicationHeartbeat(connection_factory, schema, credential):
+            artifact = export(dict(record))
         progress.phase = 'preparing_publication'
         with connection_factory() as connection:
             pglDatabase._requireIdlePublicationConnection(connection)
@@ -29061,6 +29247,62 @@ class pglDatabase(pglAccounts):
             progress.phase = 'closing_publication_connection'
         progress.phase = 'complete'
         return decision
+
+    # ++++++++++++++++++++++++++++ _saveOrigin +++++++++++++++++++++++++++++
+    @staticmethod
+    def _saveOrigin(session, username, *, checkpointName=None):
+        """Who is saving, from where, and what, kept in a reserved save's plan (publication_reservations.request), so a save
+        that never finishes can be told apart and placed (Show orphaned saves in the database viewer): username, host, pid,
+        runID (when a pipeline run saves: PGL_ACTION_RUN_ID), the session's experiment and subjects, and checkpointName.
+        Best effort: what cannot be read is left out."""
+        import socket
+        origin = {"username": username, "host": socket.gethostname(), "pid": os.getpid()}
+        runID = os.environ.get("PGL_ACTION_RUN_ID", "")
+        if runID.isdigit(): origin["runID"] = int(runID)
+        try:
+            labels = session.getSessionLabels(acquisition=True)
+            experiments = sorted({record["experimentName"] for record in labels if record.get("experimentName")})
+            subjects = sorted({record["subjectID"] for record in labels if record.get("subjectID")})
+            if experiments: origin["experiment"] = experiments[0]
+            if subjects: origin["subjects"] = subjects
+        except Exception:
+            pass
+        if checkpointName: origin["checkpointName"] = str(checkpointName)
+        return origin
+
+    # ++++++++++++++++++++++++ _publicationHeartbeat ++++++++++++++++++++++++
+    # Seconds between a save's reports while it uploads (publication_attempts.last_heartbeat_at); an attempt silent for
+    # ORPHAN_SILENT_SECONDS is taken to be abandoned (its process killed, or its computer lost power or its network).
+    PUBLICATION_HEARTBEAT_SECONDS = 30
+    ORPHAN_SILENT_SECONDS = 600
+
+    @staticmethod
+    @contextmanager
+    def _publicationHeartbeat(connection_factory, schema, credential, intervalSeconds=None):
+        """While the block runs (a save's upload, with no transaction open), report the attempt alive every intervalSeconds
+        (PUBLICATION_HEARTBEAT_SECONDS) from a thread of its own: one statement over a connection of its own each time, which
+        holds no lock beyond its two rows for that statement. A report that fails (e.g. the network is down for a while) is
+        tried again next time; the upload goes on regardless."""
+        import threading
+        interval = pglDatabase.PUBLICATION_HEARTBEAT_SECONDS if intervalSeconds is None else intervalSeconds
+        stop = threading.Event()
+        statement = sql.SQL("SELECT {}.pgl_writer_operation(%s, %s, 'heartbeat')").format(sql.Identifier(schema))
+
+        def beat():
+            while not stop.wait(interval):
+                try:
+                    with connection_factory() as connection:
+                        with connection.transaction(): connection.execute(statement, (credential.attempt_id, credential.secret))
+                except Exception:
+                    pass  # tried again at the next interval; a save silent for ORPHAN_SILENT_SECONDS shows as orphaned
+        thread = threading.Thread(target=beat, name="pglSaveHeartbeat", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            # a report under way finishes first, so it never overlaps the save's final transaction
+            thread.join(timeout=30)
 
     # ++++++++++++++++++ _acquirePublicationReservationLock +++++++++++++++++++
     @staticmethod
@@ -29253,8 +29495,8 @@ class pglDatabase(pglAccounts):
                 if deleted:
                     pglMessages.message(f"Found matching deleted raw checkpoint(s) {', '.join(str(value) for value in deleted)}; leaving them unchanged and saving a new checkpoint.")
                 return None
-            request = pglDatabase._makePublicationRequest(database_id=database_id, reservation_id=str(uuid.uuid4()), attempt_id=str(uuid.uuid4()), backend_id=backendID, created_by=creator, plan={'version': 1, 'operation': 'raw_mri', 'scanUUIDs': [scan.uuid for scan in session.mri.scans], 'behaviorRunCount': len(session.runs or [])} if isMRI else
-                                                           {'version': 1, 'operation': 'raw_behavior' if isBehavior else 'raw_mne', 'behaviorRunCount': len(session.runs or [])})
+            request = pglDatabase._makePublicationRequest(database_id=database_id, reservation_id=str(uuid.uuid4()), attempt_id=str(uuid.uuid4()), backend_id=backendID, created_by=creator, plan={'version': 1, 'operation': 'raw_mri', 'scanUUIDs': [scan.uuid for scan in session.mri.scans], 'behaviorRunCount': len(session.runs or []), 'origin': cls._saveOrigin(session, username)} if isMRI else
+                                                           {'version': 1, 'operation': 'raw_behavior' if isBehavior else 'raw_mne', 'behaviorRunCount': len(session.runs or []), 'origin': cls._saveOrigin(session, username)})
             credential = pglDatabase._issuePublicationWriterCredential(request['attempt_id'])
             with pglDatabaseAccess(postgres, {backendID: storageOptions or {}}) as access:
                 destination_fs, destination_root = access.resolve(backendID, registered_root)

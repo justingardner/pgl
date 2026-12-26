@@ -524,6 +524,78 @@ class _pglActionRunBox(_pglBox):
         super().paint(painter, option, widget)
 
 
+class _pglOrphanBox(_pglBox):
+    """An orphaned save (Show orphaned saves): one that reserved a checkpoint and uploaded into its folder, then never finished
+    (pglDatabase._readOrphanedSaves). Drawn after the checkpoint it was saving from (a derived save), else as a row of its own;
+    dashed, orange, titled e.g. "Orphaned: preprocessed". Clicking it shows its details (_pglOrphanView), with Clean up….
+
+    record is one of pglDatabase._readOrphanedSaves's records.
+    """
+    COLORS = ("#33291f", "#d08a4a")
+    KINDS = {"derived": "checkpoint", "raw_mri": "raw MRI session", "raw_behavior": "raw behavioral session", "raw_mne": "raw MEG/EEG session"}
+
+    # =====================================================================
+    def __init__(self, record):
+        self.record, self.sessionID = record, record["sessionID"]
+        super().__init__(("orphan", record["sessionID"]), self.title(record), self.describe(record), str(record["sessionID"]), self.tooltip(record))
+        # not selected with the sessions: what is done with selected sessions does not apply to it
+        self.setFlag(QGraphicsItem.ItemIsSelectable, False)
+
+    # =====================================================================
+    @classmethod
+    def what(cls, record):
+        """What it was saving: its checkpoint's name, else its kind (e.g. "raw MRI session")."""
+        return record["origin"].get("checkpointName") or cls.KINDS.get(record["operation"], "checkpoint")
+
+    # =====================================================================
+    @classmethod
+    def title(cls, record):
+        return f"Orphaned: {cls.what(record)}"
+
+    # =====================================================================
+    @staticmethod
+    def since(seconds):
+        """e.g. "41 min 37 s", "2 h 55 min", "19 days"."""
+        if seconds is not None and seconds >= 2 * 86400: return f"{seconds / 86400:.0f} days"
+        return _pglActionBox.shortDuration(seconds)
+
+    # =====================================================================
+    @classmethod
+    def stateText(cls, record):
+        """e.g. "Silent 3 h 2 min", or "Stopped" (it stopped itself, or its cleanup was started)."""
+        if record["state"] == "silent": return f"Silent {cls.since(record['silenceSeconds'])}"
+        return "Stopped"
+
+    # =====================================================================
+    @classmethod
+    def describe(cls, record):
+        who = record["origin"].get("username") or record["startedBy"]
+        return " · ".join(part for part in (cls.stateText(record), who) if part)
+
+    # =====================================================================
+    @classmethod
+    def tooltip(cls, record):
+        lines = [f"An unfinished save of checkpoint {record['sessionID']} ({cls.what(record)})"]
+        if record["operation"] == "derived" and record["parentSessionID"] is not None: lines.append(f"Saving from checkpoint {record['parentSessionID']}")
+        origin = record["origin"]
+        if origin.get("host"): lines.append(f"Started by {origin.get('username') or record['startedBy']} on {origin['host']}" + (f" (run {origin['runID']})" if origin.get("runID") else ""))
+        if record["state"] == "silent": lines.append(f"No word from it for {cls.since(record['silenceSeconds'])}: its process was stopped, or its computer lost power or its network")
+        else: lines.append("It stopped before it finished" + (" (its cleanup was started)" if record.get("abandonedAt") else ""))
+        if not origin: lines.append("Saved before saves recorded their experiment, so it shows with every experiment")
+        lines.append("Click for its details and Clean up…")
+        return "\n".join(lines)
+
+    # =====================================================================
+    def borderPen(self, border):
+        """Dashed, still (an upload that stopped)."""
+        pen = super().borderPen(border)
+        if not self.isSelected():
+            pen.setStyle(Qt.CustomDashLine)
+            pen.setDashPattern([3.0, 3.0])
+            pen.setWidthF(1.8)
+        return pen
+
+
 class _pglRunBox(_pglBox):
     """One behavioral run of a loaded session.
 
@@ -681,6 +753,9 @@ class _pglSessionGraph(QGraphicsView):
     # a pipeline run's box (pglActionRunner) double-clicked, or right-clicked: its record (and where to put its menu)
     actionRunActivated = Signal(object)
     actionRunMenuRequested = Signal(object, QPoint)
+    # an orphaned save's box clicked (or double-clicked), or right-clicked: its record (and where to put its menu)
+    orphanClicked = Signal(object)
+    orphanMenuRequested = Signal(object, QPoint)
     backRequested = Signal()
     runClicked = Signal(int)
     scanClicked = Signal(int)
@@ -710,6 +785,8 @@ class _pglSessionGraph(QGraphicsView):
         self.shownSessions, self.actionRuns = None, []
         # whether the runs have been read (until then no checkpoint is drawn as stopped)
         self.actionRunsRead = False
+        # the orphaned saves to draw with the sessions shown: orphanProvider(records) gives them (Show orphaned saves), else none
+        self.orphanProvider, self.orphans = None, []
         self.runAnimation = QTimer(self)
         self.runAnimation.setInterval(self.RUN_ANIMATION_MS)
         self.runAnimation.timeout.connect(self.animateRuns)
@@ -761,6 +838,7 @@ class _pglSessionGraph(QGraphicsView):
         # a plain click selects a session and shows its details; Cmd-click adds to the selection
         elif isinstance(box, _pglCheckpointBox) and event.modifiers() == Qt.NoModifier: self.sessionClicked.emit(box.sessionID)
         elif isinstance(box, _pglActionRunBox) and event.modifiers() == Qt.NoModifier: self.actionRunClicked.emit(box.record)
+        elif isinstance(box, _pglOrphanBox) and event.modifiers() == Qt.NoModifier: self.orphanClicked.emit(box.record)
 
     # =====================================================================
     def contextMenuEvent(self, event):
@@ -774,6 +852,10 @@ class _pglSessionGraph(QGraphicsView):
             self.actionRunMenuRequested.emit(box.record, event.globalPos())
             event.accept()
             return
+        if isinstance(box, _pglOrphanBox):
+            self.orphanMenuRequested.emit(box.record, event.globalPos())
+            event.accept()
+            return
         super().contextMenuEvent(event)
 
     # =====================================================================
@@ -781,6 +863,7 @@ class _pglSessionGraph(QGraphicsView):
         box = self.itemAt(event.position().toPoint())
         if isinstance(box, _pglCheckpointBox): self.sessionActivated.emit(box.sessionID)
         elif isinstance(box, _pglActionRunBox): self.actionRunActivated.emit(box.record)
+        elif isinstance(box, _pglOrphanBox): self.orphanClicked.emit(box.record)
         elif isinstance(box, _pglScanBox) and event.button() == Qt.LeftButton:
             # the double-clicked scan, with the others that were selected with it
             scans = self.scansAtPress if box.scanIndex in self.scansAtPress else [box.scanIndex]
@@ -828,8 +911,10 @@ class _pglSessionGraph(QGraphicsView):
         selected = set(self.selectedSessionIDs())
         self.redrawing = True
         try:
-            self.showMessage("" if records else "No sessions")
-            if not records: return
+            # orphaned saves (Show orphaned saves): after the checkpoint each saves from, else rows of their own below the sessions
+            self.orphans = list(self.orphanProvider(records)) if self.orphanProvider is not None else []
+            self.showMessage("" if records or self.orphans else "No sessions")
+            if not records and not self.orphans: return
             byID = {record["sessionID"]: record for record in records}
             children = {sessionID: [] for sessionID in byID}
             # a checkpoint whose parent is not shown starts its own row
@@ -844,6 +929,11 @@ class _pglSessionGraph(QGraphicsView):
                 anchor = self.runAnchor(run, byID)
                 if anchor is not None: runsByInput.setdefault(anchor, []).append(run)
             runRecords = {("run", run["runID"]): run for runs in runsByInput.values() for run in runs}
+            orphansByParent, orphanRoots = {}, []
+            for orphan in self.orphans:
+                if orphan.get("parentSessionID") in byID: orphansByParent.setdefault(orphan["parentSessionID"], []).append(orphan)
+                else: orphanRoots.append(orphan)
+            orphanRecords = {("orphan", orphan["sessionID"]): orphan for orphan in self.orphans}
 
             # columns follow derivation; the first child stays on its parent's row
             positions = {}
@@ -851,9 +941,10 @@ class _pglSessionGraph(QGraphicsView):
                 positions[sessionID] = (column, row, rootIndex)
                 lastRow = row
                 childKeys = sorted(children[sessionID]) + [("run", run["runID"]) for run in sorted(runsByInput.get(sessionID, []), key=lambda run: run["runID"])]
+                childKeys += [("orphan", orphan["sessionID"]) for orphan in sorted(orphansByParent.get(sessionID, []), key=lambda orphan: orphan["sessionID"])]
                 for index, childKey in enumerate(childKeys):
                     childRow = row if index == 0 else lastRow + 1
-                    if childKey in runRecords:
+                    if childKey in runRecords or childKey in orphanRecords:
                         positions[childKey] = (column + 1, childRow, rootIndex)
                         lastRow = childRow
                     else:
@@ -862,12 +953,16 @@ class _pglSessionGraph(QGraphicsView):
             row = 0
             for rootIndex, rootID in enumerate(roots):
                 row = place(rootID, 0, row, rootIndex) + 1
+            for index, orphan in enumerate(sorted(orphanRoots, key=lambda orphan: orphan["sessionID"])):
+                positions[("orphan", orphan["sessionID"])] = (0, row + index, len(roots))
 
             width, height = _pglCheckpointBox.WIDTH, _pglCheckpointBox.HEIGHT
             for key, (column, row, rootIndex) in positions.items():
-                box = _pglActionRunBox(runRecords[key]) if key in runRecords else _pglCheckpointBox(byID[key], stopped=self.isStopped(byID[key]), ending=self.endingOf(byID[key]), endedRun=self.endedRun(byID[key]))
+                if key in orphanRecords: box = _pglOrphanBox(orphanRecords[key])
+                elif key in runRecords: box = _pglActionRunBox(runRecords[key])
+                else: box = _pglCheckpointBox(byID[key], stopped=self.isStopped(byID[key]), ending=self.endingOf(byID[key]), endedRun=self.endedRun(byID[key]))
                 box.setPos(self.MARGIN + column * (width + self.HGAP), self.MARGIN + row * (height + self.VGAP) + rootIndex * self.ROOTGAP)
-                if key not in runRecords: box.setSelected(key in selected)
+                if key not in runRecords and key not in orphanRecords: box.setSelected(key in selected)
                 self.scene().addItem(box)
                 self.boxes[key] = box
 
@@ -875,8 +970,9 @@ class _pglSessionGraph(QGraphicsView):
             # dashed to a pipeline run (in its box's color)
             links = [(parentID, childID) for parentID, childIDs in children.items() for childID in childIDs]
             links += [(self.runAnchor(run, byID), key) for key, run in runRecords.items()]
+            links += [(orphan["parentSessionID"], ("orphan", orphan["sessionID"])) for orphans in orphansByParent.values() for orphan in orphans]
             for parentID, childID in links:
-                if childID in runRecords:
+                if childID in runRecords or childID in orphanRecords:
                     color = QColor(self.boxes[childID].COLORS[1])
                     pen = QPen(color, 1.4, Qt.DashLine)
                 else:
@@ -902,6 +998,11 @@ class _pglSessionGraph(QGraphicsView):
         finally:
             self.redrawing = False
         self.selectionChanged.emit(self.selectedKeys())
+
+    # =====================================================================
+    def redrawOrphans(self):
+        """Draw the sessions again with the orphaned saves as they are now (orphanProvider), if the sessions are drawn."""
+        if self.shownRuns is None and self.shownSessions is not None: self.setSessions(self.shownSessions)
 
     # =====================================================================
     def setActionRuns(self, runs):
@@ -3192,6 +3293,80 @@ class _pglActionRunView(QWidget):
 
 
 ###########################################################################
+class _pglOrphanView(QWidget):
+    """
+    An orphaned save's details, shown in the right pane when its box is
+    clicked: what it was saving and from where, who started it, on which
+    computer and in which run, when it was last heard from, and its folder;
+    with Clean up… (pglDatabase.cleanUpOrphanedSave: stop it, delete its
+    files, record that).
+    """
+    cleanUpRequested = Signal(int)
+
+    # =====================================================================
+    def __init__(self, parent=None):
+        from PySide6.QtWidgets import QFormLayout
+        super().__init__(parent)
+        self.record = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.heading = QLabel()
+        self.heading.setWordWrap(True)
+        layout.addWidget(self.heading)
+        form = QFormLayout()
+        self.labels = {}
+        for name in ("State", "Saving", "Started", "On", "Last heard", "Folder", "Cleanup"):
+            label = QLabel()
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            self.labels[name] = label
+            form.addRow(name, label)
+        layout.addLayout(form)
+        self.explanation = QLabel()
+        self.explanation.setWordWrap(True)
+        self.explanation.setStyleSheet("color: #b4b9c0;")
+        layout.addWidget(self.explanation)
+        layout.addStretch(1)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.cleanUpButton = QPushButton("Clean up…")
+        self.cleanUpButton.setToolTip("Stop this save and delete the files it uploaded (needs the remove permission)")
+        self.cleanUpButton.setAutoDefault(False)
+        self.cleanUpButton.setMinimumWidth(self.cleanUpButton.fontMetrics().horizontalAdvance(self.cleanUpButton.text()) + 40)
+        self.cleanUpButton.clicked.connect(lambda: self.record is not None and self.cleanUpRequested.emit(self.record["sessionID"]))
+        buttons.addWidget(self.cleanUpButton)
+        layout.addLayout(buttons)
+
+    # =====================================================================
+    def setRecord(self, record, *, cleaning=False):
+        """Show the orphaned save as last read; cleaning: its cleanup is under way (Clean up… is off meanwhile)."""
+        self.record = record
+        origin, since, formatTime = record["origin"], _pglOrphanBox.since, _pglBox.formatTime
+        self.heading.setText(f"<b>An unfinished save of checkpoint {record['sessionID']}</b> ({escape(_pglOrphanBox.what(record))})")
+        if record["state"] == "silent": state = "Silent: no word from it while it uploaded"
+        elif record.get("abandonedAt") is not None: state = f"Stopped for cleanup by {record['abandonedBy']}, {formatTime(record['abandonedAt'].astimezone())}; its files are not all deleted yet"
+        else: state = "Stopped: it ended before it finished" + (f" ({record['failureCode'].replace('_', ' ')})" if record.get("failureCode") else "")
+        self.labels["State"].setText(state)
+        kind = _pglOrphanBox.KINDS.get(record["operation"], record["operation"] or "a checkpoint")
+        saving = f"A {kind} derived from checkpoint {record['parentSessionID']}" if record["operation"] == "derived" else f"A {kind}"
+        if origin.get("experiment"): saving += f" · {origin['experiment']}" + (f" / {', '.join(origin['subjects'])}" if origin.get("subjects") else "")
+        self.labels["Saving"].setText(saving)
+        self.labels["Started"].setText(f"{formatTime(record['startedAt'].astimezone()) if record.get('startedAt') is not None else 'Unknown date'} by {origin.get('username') or record['startedBy'] or 'unknown'}")
+        where = f"{origin['host']}, process {origin['pid']}" if origin.get("host") else "Not recorded (saved before saves recorded it)"
+        if origin.get("runID"): where += f" · pipeline run {origin['runID']}"
+        self.labels["On"].setText(where)
+        self.labels["Last heard"].setText(f"{since(record['silenceSeconds'])} ago ({formatTime(record['lastHeardAt'].astimezone())})" if record.get("lastHeardAt") is not None else "–")
+        self.labels["Folder"].setText(f"{record['root'].rstrip('/')}/{record['folder']}")
+        self.labels["Cleanup"].setText("Under way…" if cleaning else "Not started" if record.get("abandonedAt") is None else "Started; Clean up… finishes it")
+        self.explanation.setText(
+            "It reserved this checkpoint and uploaded into its folder, but never registered it, so nothing refers to these files. "
+            "Saves report every 30 s while they upload: one silent for 10 minutes or more was stopped (its process killed, or its "
+            "computer lost power or its network). Clean up… deletes its files; if it does somehow still run, its save then fails. "
+            "The checkpoint ID is not used again. New matrices a derived save uploaded (in matrices/) are deleted by storage "
+            "cleanup, pglDatabase.cleanUp().")
+        self.cleanUpButton.setEnabled(not cleaning)
+
+
 class _pglLeftElidedLabel(QLabel):
     """A one-line label that, when its text is too long, cuts it at the left with "…", keeping the end (e.g. the round trip) in view."""
     # =====================================================================
@@ -3298,6 +3473,10 @@ class pglDatabaseViewer(QDialog):
     experimentsRead = Signal(int, object)
     # a deletion group restored: (generation, its top-level session, whether it changed, problems)
     sessionsUndeleted = Signal(int, int, object, object)
+    # orphaned saves read (readOrphanedSaves): generation, their records (None if the database keeps none), what went wrong ("" if nothing)
+    orphansRead = Signal(int, object, str)
+    # an orphaned save cleaned up (cleanUpOrphan, on a thread): generation, its sessionID, the summary (None if not), warnings
+    orphanCleaned = Signal(int, int, object, object)
     runsReady = Signal(int, object, object, str)
     runUpdated = Signal(int, object, object)
     runShown = Signal(int, object, object)
@@ -3500,6 +3679,14 @@ class pglDatabaseViewer(QDialog):
         self.showDeletedBox.setToolTip("Also show deleted sessions, drawn with dotted borders; double-click one to undelete it")
         self.showDeletedBox.toggled.connect(self.showDeletedChanged)
         sessionLayout.addWidget(self.showDeletedBox)
+        # saves that never finished, to clean up (for accounts with the remove permission: updateOrphanControls)
+        self.showOrphanedBox = QCheckBox("Show orphaned saves")
+        self.showOrphanedBox.setObjectName("showDeleted")
+        self.showOrphanedBox.setToolTip("Also show saves that never finished (their process was stopped, or their computer lost power or its network), "
+                                        "drawn dashed in orange; click one for its details and Clean up…")
+        self.showOrphanedBox.toggled.connect(self.showOrphanedChanged)
+        self.showOrphanedBox.hide()
+        sessionLayout.addWidget(self.showOrphanedBox)
         experimentLayout.addWidget(self.sessionControls, 1)
         # keeps the view dropdown at the right while the session controls are hidden
         experimentLayout.addStretch(0)
@@ -3604,7 +3791,11 @@ class pglDatabaseViewer(QDialog):
         self.actionRunPage.setContentsMargins(8, 8, 8, 8)
         self.actionRunPage.cancelRequested.connect(self.cancelActionRun)
         self.actionRunPage.dismissRequested.connect(self.dismissActionRun)
-        for widget in (self.paneMessage, self.runDisplay, self.cachePage, self.storagePage, self.historyPage, self.actionRunPage): self.paneStack.addWidget(widget)
+        # an orphaned save's details (its box clicked), with Clean up…
+        self.orphanPage = _pglOrphanView()
+        self.orphanPage.setContentsMargins(8, 8, 8, 8)
+        self.orphanPage.cleanUpRequested.connect(self.cleanUpOrphan)
+        for widget in (self.paneMessage, self.runDisplay, self.cachePage, self.storagePage, self.historyPage, self.actionRunPage, self.orphanPage): self.paneStack.addWidget(widget)
         paneLayout.addLayout(titleRow)
         paneLayout.addWidget(self.paneStack, stretch=1)
         self.showPaneMessage("")
@@ -3621,6 +3812,9 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph.sessionMenuRequested.connect(self.sessionMenu)
         self.sessionGraph.actionRunActivated.connect(self.showActionRunSession)
         self.sessionGraph.actionRunMenuRequested.connect(self.actionRunMenu)
+        self.sessionGraph.orphanClicked.connect(self.showOrphan)
+        self.sessionGraph.orphanMenuRequested.connect(self.orphanMenu)
+        self.sessionGraph.orphanProvider = self.graphOrphans
         self.pipelineExtracted.connect(self.receiveSessionPipeline)
         self.sessionGraph.backRequested.connect(lambda: self.showCheckpoint(None))
         self.sessionGraph.runClicked.connect(self.showRun)
@@ -3767,6 +3961,10 @@ class pglDatabaseViewer(QDialog):
         self.sessionsReady.connect(self.receiveSessions, Qt.QueuedConnection)
         self.experimentsRead.connect(self.receiveExperiments, Qt.QueuedConnection)
         self.sessionsUndeleted.connect(self.sessionsRestored, Qt.QueuedConnection)
+        self.orphansRead.connect(self.receiveOrphanedSaves, Qt.QueuedConnection)
+        self.orphanCleaned.connect(self.orphanCleanedUp, Qt.QueuedConnection)
+        # the orphaned saves as last read (None: not read, or the database keeps none), when, whether a read is under way, and those being cleaned up
+        self.orphanedSaves, self.orphansReadAt, self.readingOrphans, self.cleaningOrphans = None, 0.0, False, set()
         self.databaseSelector.currentIndexChanged.connect(self.databaseChanged)
         settingsButton = QPushButton("Settings")
         settingsButton.clicked.connect(self.editSettings)
@@ -3797,6 +3995,7 @@ class pglDatabaseViewer(QDialog):
         # the scans shown beside the runs (all, or only those matched to runs), and the session and run views, chosen last time
         if self.preferences.value("scanMode") in dict(_pglSessionGraph.SCAN_MODES): self.sessionGraph.scanMode = self.preferences.value("scanMode")
         with QSignalBlocker(self.showDeletedBox): self.showDeletedBox.setChecked(self.preferences.value("showDeleted") in (True, "true"))
+        with QSignalBlocker(self.showOrphanedBox): self.showOrphanedBox.setChecked(self.preferences.value("showOrphaned") in (True, "true"))
         # the catalog view chosen last time
         catalogIndex = self.catalogSelector.findData(self.preferences.value("catalogView"))
         if catalogIndex >= 0: self.catalogSelector.setCurrentIndex(catalogIndex)
@@ -4080,6 +4279,9 @@ class pglDatabaseViewer(QDialog):
         self.readingActionRuns, self.actionRunsReadAgain = False, False
         self.actionRunTimer.stop()
         self.sessionGraph.setActionRuns([])
+        # the orphaned saves are read again (now, if connected and shown)
+        self.orphanedSaves, self.orphansReadAt, self.readingOrphans, self.cleaningOrphans = None, 0.0, False, set()
+        self.updateOrphanControls()
         if self.databaseName() != self.actionRunDatabase:
             self.actionRunPage.record = None
             self.actionRunDatabase = self.databaseName()
@@ -4091,6 +4293,7 @@ class pglDatabaseViewer(QDialog):
         if kind == "connected":
             self.loadCatalog()
             self.readActionRuns()
+            if self.orphansShown(): self.readOrphanedSaves()
             if self.catalogView == "accounts": self.loadAccounts()
             # an admin chose this account's password: choose one's own now
             if self.myAccount is not None and self.myAccount["mustChangePassword"] and not self.myAccount["runLogin"]: QTimer.singleShot(300, self.askNewPassword)
@@ -4512,6 +4715,164 @@ class pglDatabaseViewer(QDialog):
             self.shownRun = None
             self.showPaneMessage("")
         self.sessionGraph.setSessions(self.subjectSessions())
+
+    # =====================================================================
+    # Orphaned saves (Show orphaned saves): saves that never finished, to clean up
+    # =====================================================================
+    ORPHAN_POLL_SECONDS = 60
+
+    # =====================================================================
+    def mayCleanUpOrphans(self):
+        """Whether this login may clean up orphaned saves (the remove permission), so Show orphaned saves is offered."""
+        return self.connectedPostgres is not None and self.myAccount is not None and "remove" in (self.myAccount.get("permissions") or [])
+
+    # =====================================================================
+    def orphansShown(self):
+        """Whether orphaned saves are drawn: Show orphaned saves is set, and offered."""
+        return self.showOrphanedBox.isChecked() and self.mayCleanUpOrphans()
+
+    # =====================================================================
+    def updateOrphanControls(self):
+        """Offer Show orphaned saves to logins with the remove permission (hidden for others), and say if the database keeps no record of them."""
+        self.showOrphanedBox.setVisible(self.mayCleanUpOrphans())
+        available = self.orphanedSaves is not None or self.orphansReadAt == 0.0
+        self.showOrphanedBox.setEnabled(available)
+        if not available: self.showOrphanedBox.setToolTip("This database keeps no record of orphaned saves yet: update its schema (migration 0031_orphaned_saves)")
+
+    # =====================================================================
+    def showOrphanedChanged(self, checked):
+        """Show or hide the orphaned saves; remembered for next time."""
+        self.preferences.setValue("showOrphaned", bool(checked))
+        if checked and self.mayCleanUpOrphans(): self.readOrphanedSaves()
+        else:
+            if self.paneStack.currentWidget() is self.orphanPage: self.showPaneMessage("")
+            self.sessionGraph.redrawOrphans()
+
+    # =====================================================================
+    def readOrphanedSaves(self):
+        """Read the orphaned saves on a thread (pglDatabase._readOrphanedSaves), then draw them (receiveOrphanedSaves). One read at a time."""
+        postgres = self.connectedPostgres
+        if postgres is None or self.readingOrphans: return
+        self.readingOrphans, generation = True, self.sessionGeneration
+
+        def read():
+            try:
+                records, problem = pglDatabase._readOrphanedSaves(postgres), ""
+            except Exception as error:
+                records, problem = None, pglMessages.formatError(error)
+            try:
+                self.orphansRead.emit(generation, records, problem)
+            except RuntimeError:
+                pass  # The viewer closed while the database was responding.
+        Thread(target=read, name="pglOrphanedSaves", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, object, str)
+    def receiveOrphanedSaves(self, generation, records, problem):
+        """Draw the orphaned saves read, and update the one whose details are shown. A read that failed is tried again with the runs' next."""
+        if generation != self.sessionGeneration: return
+        self.readingOrphans = False
+        if problem: return
+        self.orphanedSaves, self.orphansReadAt = records, time.time()
+        self.updateOrphanControls()
+        shown = self.orphanPage.record if self.paneStack.currentWidget() is self.orphanPage else None
+        if shown is not None:
+            current = next((record for record in records or [] if record["sessionID"] == shown["sessionID"]), None)
+            if current is not None: self.orphanPage.setRecord(current, cleaning=current["sessionID"] in self.cleaningOrphans)
+            elif shown["sessionID"] not in self.cleaningOrphans: self.showPaneMessage(f"The save of checkpoint {shown['sessionID']} is no longer orphaned (it was cleaned up, or it finished).")
+        self.sessionGraph.redrawOrphans()
+
+    # =====================================================================
+    def graphOrphans(self, records):
+        """The orphaned saves to draw with records (the sessions drawn): a derived save after a checkpoint of this experiment it saves from
+        (for the subject shown), a raw one with this experiment (and subject), and one whose experiment is not known (saved before saves
+        recorded it) with every experiment. None while Show orphaned saves is off."""
+        if not self.orphansShown() or not self.orphanedSaves: return []
+        experiment, subject = self.experimentSelector.currentText(), self.subjectSelector.currentData()
+        known = {record["sessionID"]: record for record in self.sessionRecords.get(experiment, [])}
+        shown = []
+        for orphan in self.orphanedSaves:
+            origin, parent = orphan["origin"], known.get(orphan.get("parentSessionID"))
+            # saving from a checkpoint of this experiment: with it, for its subjects
+            if parent is not None:
+                if subject is None or subject in parent["subjects"]: shown.append(orphan)
+            # else where it said it was saving, if it said
+            elif origin.get("experiment"):
+                if origin["experiment"] == experiment and (subject is None or subject in (origin.get("subjects") or [])): shown.append(orphan)
+            else: shown.append(orphan)
+        return shown
+
+    # =====================================================================
+    def showOrphan(self, record):
+        """An orphaned save's box clicked: its details in the right pane (_pglOrphanView), with Clean up…."""
+        if self.pendingEdits and not self.confirmLeavePending():
+            self.returnToPendingEdits()
+            return
+        self.sessionGraph.scene().clearSelection()
+        self.rightSplitter.showPane(minimumSize=620)
+        self.shownRun = None
+        self.orphanPage.setRecord(record, cleaning=record["sessionID"] in self.cleaningOrphans)
+        self.setPaneTitle(f"Orphaned save {record['sessionID']}")
+        self.paneStack.setCurrentWidget(self.orphanPage)
+
+    # =====================================================================
+    def orphanMenu(self, record, position):
+        """An orphaned save's menu (right-click its box)."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        details = menu.addAction("Show details")
+        cleanUp = menu.addAction("Clean up…")
+        cleanUp.setToolTip("Stop this save and delete the files it uploaded")
+        cleanUp.setEnabled(record["sessionID"] not in self.cleaningOrphans)
+        chosen = menu.exec(position)
+        if chosen is details: self.showOrphan(record)
+        elif chosen is not None and chosen is cleanUp: self.cleanUpOrphan(record["sessionID"])
+
+    # =====================================================================
+    def cleanUpOrphan(self, sessionID):
+        """Clean up… (an orphaned save's details or menu): after asking, stop it and delete what it uploaded, on a thread
+        (pglDatabase.cleanUpOrphanedSave), then say how it went (orphanCleanedUp)."""
+        record = next((orphan for orphan in self.orphanedSaves or [] if orphan["sessionID"] == sessionID), None)
+        if record is None or sessionID in self.cleaningOrphans: return
+        where = f"{record['root'].rstrip('/')}/{record['folder']}"
+        text = [f"Its files in {where} are deleted. Nothing refers to them: it never registered the checkpoint."]
+        if record["state"] == "silent": text.append(f"It has not been heard from for {_pglOrphanBox.since(record['silenceSeconds'])}. If it does somehow still run, its save fails.")
+        text.append(f"Checkpoint ID {sessionID} is not used again.")
+        box = QMessageBox(QMessageBox.Question, "Clean up orphaned save", f"Clean up the unfinished save of checkpoint {sessionID} ({_pglOrphanBox.what(record)})?", QMessageBox.Yes | QMessageBox.Cancel, self)
+        box.setInformativeText("\n\n".join(text))
+        button = box.button(QMessageBox.Yes)
+        button.setText("Clean up")
+        button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + 40)
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() != QMessageBox.Yes: return
+        settingsName, generation = self.databaseSelector.currentText() or None, self.sessionGeneration
+        self.cleaningOrphans.add(sessionID)
+        if self.paneStack.currentWidget() is self.orphanPage and self.orphanPage.record is not None and self.orphanPage.record["sessionID"] == sessionID: self.orphanPage.setRecord(record, cleaning=True)
+
+        def job():
+            with pglMessages.collectWarnings() as warnings:
+                try:
+                    summary = pglDatabase.cleanUpOrphanedSave(sessionID, settingsName=settingsName)
+                except Exception as error:
+                    summary = None
+                    pglMessages.warning(f"Could not clean up the save of checkpoint {sessionID}: {pglMessages.formatError(error)}")
+            try:
+                self.orphanCleaned.emit(generation, sessionID, summary, list(warnings))
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        Thread(target=job, name="pglCleanUpOrphanedSave", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, int, object, object)
+    def orphanCleanedUp(self, generation, sessionID, summary, problems):
+        """An orphaned save cleaned up (cleanUpOrphan): say how it went, and read the orphaned saves again."""
+        if generation != self.sessionGeneration: return
+        self.cleaningOrphans.discard(sessionID)
+        if summary is None:
+            QMessageBox.warning(self, "Clean up orphaned save", f"The save of checkpoint {sessionID} was not cleaned up.\n\n" + "\n\n".join(re.sub(r"^\(.*?\)\s*", "", problem) for problem in problems))
+        elif self.paneStack.currentWidget() is self.orphanPage and self.orphanPage.record is not None and self.orphanPage.record["sessionID"] == sessionID:
+            self.showPaneMessage(f"Cleaned up the save of checkpoint {sessionID}: deleted {summary['removedFiles']:,} files ({pglDatabase._formatBytes(summary['removedBytes'])}).")
+        self.readOrphanedSaves()
 
     # =====================================================================
     def askUndelete(self, record):
@@ -6858,6 +7219,7 @@ class pglDatabaseViewer(QDialog):
             return
         self.myAccount = myAccount
         self.accountsPage.setContents(accounts, groups, myAccount)
+        self.updateOrphanControls()
 
     # =====================================================================
     def accountsAdminPassword(self):
@@ -8333,6 +8695,8 @@ class pglDatabaseViewer(QDialog):
             if self.paneStack.currentWidget() is self.actionRunPage and shown is not None and shown["runID"] in byID:
                 self.actionRunPage.setRecord(byID[shown["runID"]])
                 self.showActionRunTitle()
+        # orphaned saves change seldom: read again with the runs about once a minute while shown
+        if self.orphansShown() and time.time() - self.orphansReadAt > self.ORPHAN_POLL_SECONDS: self.readOrphanedSaves()
         if self.actionRunsReadAgain:
             self.actionRunsReadAgain = False
             self.readActionRuns()
