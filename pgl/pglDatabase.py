@@ -8689,6 +8689,60 @@ class pglDatabase:
             connection.execute(sql.SQL("UPDATE {} SET dismissed=true WHERE run_id=%s AND state IN ('succeeded', 'failed', 'cancelled')").format(table), (runID,))
         return True
 
+    # =========================================================================
+    # Actions waiting to run on a checkpoint (meta.pgl_pending; changeable once complete, migration 0028)
+    # =========================================================================
+    # Direct callers: pglActionRunner (Continue running), pglDatabaseViewer (editing them in the History view).
+
+    # ==============================================================
+    @staticmethod
+    def _pendingHash(pending):
+        """The sha256 of a checkpoint's meta.pgl_pending as JSON with sorted keys (as jsonb returns it, so the same for every reader); None for none."""
+        if pending is None: return None
+        return hashlib.sha256(json.dumps(pending, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    # ==============================================================
+    @classmethod
+    def _readPendingCheckpoint(cls, postgres, sessionID, *, sslRootCert=None):
+        """A checkpoint and the actions waiting to run on it: {sessionID, parentSessionID, checkpointName, complete, deleted,
+        pending (its meta.pgl_pending, or None), pendingHash (_pendingHash)}, or None if there is no such checkpoint. Raises on errors."""
+        table = sql.Identifier(postgres.databaseSchema, "session")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            row = connection.execute(sql.SQL("SELECT parent_session_id, checkpoint_name, status, deleted_at IS NOT NULL, meta -> 'pgl_pending' FROM {} WHERE session_id = %s").format(table),
+                                     (sessionID,)).fetchone()
+        if row is None: return None
+        pending = row[4] if isinstance(row[4], dict) else None
+        return {"sessionID": sessionID, "parentSessionID": row[0], "checkpointName": row[1], "complete": row[2] == "complete", "deleted": bool(row[3]),
+                "pending": pending, "pendingHash": cls._pendingHash(pending)}
+
+    # ==============================================================
+    @classmethod
+    def _setPendingActions(cls, postgres, sessionID, pending, *, expectedHash, activeSeconds, sslRootCert=None):
+        """Change the actions waiting to run on a completed checkpoint (meta.pgl_pending, a pglActionable._pendingRecord; None removes
+        them, leaving a plain checkpoint), as the database viewer's History view edits them. One short transaction. Raises ValueError,
+        saying why, if the checkpoint is not a complete one that is not deleted, its actions waiting changed since they were read
+        (expectedHash, their _pendingHash then), or a run is at work on it: starting or running, with a heartbeat within activeSeconds,
+        saving into it (its result) or running its steps (its input)."""
+        sessions, runs = sql.Identifier(postgres.databaseSchema, "session"), sql.Identifier(postgres.databaseSchema, "action_runs")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            with connection.transaction():
+                row = connection.execute(sql.SQL("SELECT status, deleted_at IS NOT NULL, meta -> 'pgl_pending' FROM {} WHERE session_id = %s FOR UPDATE").format(sessions), (sessionID,)).fetchone()
+                if row is None: raise ValueError(f"there is no checkpoint {sessionID}")
+                if row[0] != "complete" or row[1]: raise ValueError(f"checkpoint {sessionID} is {'deleted' if row[1] else 'not complete'}")
+                if cls._pendingHash(row[2] if isinstance(row[2], dict) else None) != expectedHash:
+                    raise ValueError(f"the actions waiting to run on checkpoint {sessionID} were changed elsewhere after they were read here")
+                busy = connection.execute(sql.SQL("""
+                    SELECT run_id FROM {} WHERE state IN ('starting', 'running') AND (result_session_id = %s OR input_session_id = %s)
+                        AND statement_timestamp() - coalesce(heartbeat_at, created_at) < make_interval(secs => %s) LIMIT 1
+                """).format(runs), (sessionID, sessionID, float(activeSeconds))).fetchone()
+                if busy is not None: raise ValueError(f"run {busy[0]} is at work on checkpoint {sessionID}")
+                if pending is None: statement, parameters = sql.SQL("UPDATE {} SET meta = meta - 'pgl_pending' WHERE session_id = %s").format(sessions), (sessionID,)
+                else: statement, parameters = sql.SQL("UPDATE {} SET meta = COALESCE(meta, '{{}}'::jsonb) || jsonb_build_object('pgl_pending', %s::jsonb) WHERE session_id = %s").format(sessions), (json.dumps(pending), sessionID)
+                connection.execute(statement, parameters)
+        return True
+
     # +++++++++++++++++++++++++++ getSessionPipeline ++++++++++++++++++++++++++
     # User-facing database API. See the docstring for configuration, side effects, and return
     # conventions.

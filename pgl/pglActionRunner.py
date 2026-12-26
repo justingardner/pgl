@@ -9,6 +9,7 @@
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -23,7 +24,7 @@ from pathlib import Path
 
 from types import SimpleNamespace
 
-from traitlets import HasTraits, Int, Unicode, Union
+from traitlets import Bool, HasTraits, Int, Unicode, Union
 
 from .pglMessages import pglMessages
 from .pglProgress import _pglNetworkActivity, _pglRunActivity
@@ -46,7 +47,9 @@ class pglActionRunner(HasTraits):
     A checkpoint is saved as the run starts and after each step, with the steps still to run waiting
     in it, and the one saved before is then removed. So when a step fails, or the run is cancelled
     or its process dies, the checkpoint saved last holds what was done: load it and session.run()
-    runs the rest. Cancel can instead abandon the run, removing that checkpoint too.
+    runs the rest, or continue the run (resume=True, Continue running in the database viewer),
+    which runs the steps waiting in it and, once it has saved a checkpoint of its own, removes it.
+    Cancel can instead abandon the run, removing the checkpoints it saved too.
 
     The run is the same wherever it runs (run()). Subclasses say where its process runs:
     pglActionRunnerLocal on this computer, pglActionRunnerSSH on another one reached over SSH
@@ -70,10 +73,12 @@ class pglActionRunner(HasTraits):
         runner.wait()             # the sessionID of the checkpoint it saved last, or None
 
         pglActionRunnerLocal(pipeline="GLM Pipeline", sessionID=31).run()   # here, until done
+        pglActionRunnerLocal(sessionID=58, resume=True).start()             # the steps waiting on checkpoint 58
     """
     pipeline = Union([Int(min=0), Unicode()], default_value=None, allow_none=True, help="The saved pipeline to run: its name or ID")
     sessionID = Int(default_value=None, allow_none=True, min=0, help="The checkpoint to run it on")
-    checkpointName = Unicode(default_value=None, allow_none=True, help="Name of the checkpoint the result is saved as; None uses the pipeline's name")
+    checkpointName = Unicode(default_value=None, allow_none=True, help="Name of the checkpoint the result is saved as; None uses the pipeline's name (resuming: the checkpoint's)")
+    resume = Bool(False, help="Run the steps waiting to run on the checkpoint (sessionID), from a run that stopped part way, instead of a pipeline")
     settingsName = Unicode(default_value=None, allow_none=True, help="Database settings to use; None uses the default")
     runID = Int(default_value=None, allow_none=True, help="The run, once started (its row in action_runs)")
 
@@ -88,6 +93,8 @@ class pglActionRunner(HasTraits):
     SILENT_SECONDS = 3 * HEARTBEAT_SECONDS + 15
     START_SECONDS = 240.0
     ENDED = ("succeeded", "failed", "cancelled")
+    # conditions of a run still at work (see _condition): a silent one may yet report again
+    ACTIVE = ("starting", "running", "cancelling", "silent")
     # runner kinds: their classes (filled in as subclasses are defined)
     _runners = {}
 
@@ -182,7 +189,7 @@ class pglActionRunner(HasTraits):
         record = records[0]
         runnerClass = cls._runners.get(record["runner"], pglActionRunner)
         configuration = json.loads(record["configurationJSON"] or "{}")
-        return runnerClass(pipeline=record["pipelineID"], sessionID=record["inputSessionID"], checkpointName=record["checkpointName"],
+        return runnerClass(pipeline=record["pipelineID"], sessionID=record["inputSessionID"], checkpointName=record["checkpointName"], resume=bool(configuration.get("resume")),
                            settingsName=configuration.get("settingsName", settingsName), runID=runID)
 
     # =====================================================================
@@ -294,8 +301,8 @@ class pglActionRunner(HasTraits):
         if self.runID is not None:
             pglMessages.warning(f"This runner already started run {self.runID}. Make another runner to run again.")
             return None
-        if self.pipeline is None or self.sessionID is None:
-            pglMessages.warning("Supply the pipeline to run (its name or ID) and the sessionID to run it on.")
+        if self.sessionID is None or (self.pipeline is None) != self.resume:
+            pglMessages.warning("Supply the pipeline to run (its name or ID) and the sessionID to run it on, or the sessionID of a checkpoint with steps waiting to run and resume=True.")
             return None
         if not self.RUNNER:
             pglMessages.warning(f"{type(self).__name__} is not a kind of runner that can run. Use pglActionRunnerLocal.")
@@ -305,16 +312,32 @@ class pglActionRunner(HasTraits):
             if profile is None: return None
             postgres = pglPostgres.fromSettings(settings=profile)
             if postgres is None: return None
-            with pglMessages.collectWarnings() as warnings:
-                pipeline = pglDatabase.loadPipeline(self.pipeline, settings=profile)
-            if pipeline is None:
-                pglMessages.warning(f"The run did not start: pipeline {self.pipeline!r} could not be loaded. " + (warnings[-1] if warnings else ""))
-                return None
-            reference = pipeline._catalogReference
+            if self.resume:
+                # the steps waiting on the checkpoint, as they are now (the run refuses them if they change before it starts)
+                checkpoint = pglDatabase._readPendingCheckpoint(postgres, self.sessionID)
+                if checkpoint is None or checkpoint["pending"] is None or checkpoint["deleted"] or not checkpoint["complete"]:
+                    pglMessages.warning(f"The run did not start: checkpoint {self.sessionID} has no steps waiting to run.")
+                    return None
+                busy = self._workingOn(postgres, self.sessionID)
+                if busy is not None:
+                    pglMessages.warning(f"The run did not start: run {busy} is at work on checkpoint {self.sessionID}. Wait for it to end, or cancel it first.")
+                    return None
+                summary = checkpoint["pending"].get("summary") or {}
+                pipelineID, pipelineName, recipeHash = None, summary.get("pipelineName") or "Configured actions", checkpoint["pendingHash"]
+                checkpointName = self.checkpointName or checkpoint["checkpointName"] or pipelineName
+            else:
+                with pglMessages.collectWarnings() as warnings:
+                    pipeline = pglDatabase.loadPipeline(self.pipeline, settings=profile)
+                if pipeline is None:
+                    pglMessages.warning(f"The run did not start: pipeline {self.pipeline!r} could not be loaded. " + (warnings[-1] if warnings else ""))
+                    return None
+                reference = pipeline._catalogReference
+                pipelineID, pipelineName, recipeHash = reference["pipelineID"], pipeline.name, reference["recipeHash"]
+                checkpointName = self.checkpointName or pipeline.name
             # the run's own settings: what its process needs, and where it runs (lightweight, JSON)
             configuration = json.dumps(self._configuration(profile))
-            runID = pglDatabase._createActionRun(postgres, kind="pipeline", runner=self.RUNNER, inputSessionID=self.sessionID, pipelineID=reference["pipelineID"],
-                                                 pipelineName=pipeline.name, recipeHash=reference["recipeHash"], checkpointName=self.checkpointName or pipeline.name,
+            runID = pglDatabase._createActionRun(postgres, kind="pipeline", runner=self.RUNNER, inputSessionID=self.sessionID, pipelineID=pipelineID,
+                                                 pipelineName=pipelineName, recipeHash=recipeHash, checkpointName=checkpointName,
                                                  configurationJSON=configuration, username=profile.username)
         except Exception as error:
             pglMessages.warning(f"The run did not start: {pglMessages.formatError(error)}")
@@ -326,7 +349,17 @@ class pglActionRunner(HasTraits):
     # =====================================================================
     def _configuration(self, profile):
         """What is recorded about how and where the run runs (action_runs.configuration_json); subclasses add theirs."""
-        return {"version": 1, "runner": self.RUNNER, "settingsName": profile.name}
+        configuration = {"version": 1, "runner": self.RUNNER, "settingsName": profile.name}
+        if self.resume: configuration["resume"] = True
+        return configuration
+
+    # =====================================================================
+    @classmethod
+    def _workingOn(cls, postgres, sessionID):
+        """The runID of a run at work on a checkpoint (not ended or lost: saving into it, or running the steps waiting on it), or None."""
+        for record in cls._readRuns(postgres) or []:
+            if record["condition"] in cls.ACTIVE and sessionID in (record["resultSessionID"], record["inputSessionID"]): return record["runID"]
+        return None
 
     # =====================================================================
     @staticmethod
@@ -381,7 +414,12 @@ class pglActionRunner(HasTraits):
         # those still to run; once one is saved, the one before it is deleted and removed (_discardCheckpoint). So if a step fails,
         # the run is cancelled or its process dies, the last checkpoint saved holds what was done, with the rest waiting in it to
         # run again (session.run()). A run abandoned when cancelled removes it too.
+        # Resumed (Continue running): the steps waiting on the input checkpoint are run instead, from the first not run, saved as
+        # its siblings (with its parent as theirs, like the run that saved it); once the run ends having saved one of its own, which
+        # holds all it held, the input is removed too. Abandoned, it keeps the input, as it was.
         inputSessionID = record["inputSessionID"]
+        resume = bool(cls._recordConfiguration(record).get("resume"))
+        parentSessionID, replaced = inputSessionID, [inputSessionID] if resume else []
         state, error = "failed", None
         saved, leftover = [], []   # the checkpoint saved last (this run's result so far), and earlier ones not yet removed
         previousHandler = reporter.holdInterrupts()
@@ -399,50 +437,74 @@ class pglActionRunner(HasTraits):
                         if not removed and sessionID not in leftover: leftover.append(sessionID)
                         elif sessionID in leftover: leftover.remove(sessionID)
 
+                def latest():
+                    """The checkpoint holding what is done so far: the one saved last, else (resumed) the input."""
+                    return saved[-1] if saved else inputSessionID
+
                 def save(working, last=False):
                     """Save the working session (with the steps still to run waiting in it), then remove the checkpoint saved before."""
                     with reporter.uninterrupted(actAfter=not last):
                         reporter.stage(f"Saving checkpoint {checkpointName!r}")
-                        sessionID = reporter.persist(f"saving checkpoint {checkpointName!r}", lambda: pglDatabase.saveSession(working, parentSessionID=inputSessionID, checkpointName=checkpointName, settings=profile))
-                        if sessionID is None: raise _pglRunFailed(said(f"Checkpoint {checkpointName!r} could not be saved" + (f"; checkpoint {saved[-1]} holds what was done before." if saved else ".")))
+                        sessionID = reporter.persist(f"saving checkpoint {checkpointName!r}", lambda: pglDatabase.saveSession(working, parentSessionID=parentSessionID, checkpointName=checkpointName, settings=profile))
+                        if sessionID is None: raise _pglRunFailed(said(f"Checkpoint {checkpointName!r} could not be saved" + (f"; checkpoint {latest()} holds what was done before." if saved or resume else ".")))
                         previous = saved[:] + leftover[:]
                         saved[:] = [sessionID]
                         reporter.send(resultSessionID=sessionID, urgent=True)
                         discard(previous)
 
                 if reporter.cancelRequested: raise KeyboardInterrupt
-                reporter.stage(f"Loading pipeline {record['pipelineName']!r}")
-                pipeline = reporter.persist(f"loading pipeline {record['pipelineName']!r}", lambda: pglPipeline.loadPipeline(record["pipelineID"], settings=profile))
-                if pipeline is None: raise _pglRunFailed(said(f"Pipeline {record['pipelineName']!r} could not be loaded (it may have been deleted)."))
-                if pipeline._catalogReference["recipeHash"] != record["recipeHash"]:
-                    raise _pglRunFailed(f"Pipeline {record['pipelineName']!r} was changed after this run was started. Start it again to run the pipeline as it is now.")
-                checkpointName = record["checkpointName"] or pipeline.name
-                reporter.begin(pipeline)
-                reporter.stage(f"Loading checkpoint {inputSessionID}")
-                session = reporter.persist(f"loading checkpoint {inputSessionID}", lambda: pglDatabase.loadSession(inputSessionID, settings=profile))
-                if session is None: raise _pglRunFailed(said(f"Checkpoint {inputSessionID} could not be loaded."))
-                if session._pendingActions() is not None:
-                    pglMessages.warning(f"Checkpoint {inputSessionID} has actions waiting to run; this run runs pipeline {pipeline.name!r} instead, and its checkpoints do not keep them.", level=1)
-                # the pipeline's steps, queued on the session
-                session._configuredPipeline, pipeline._configuredCompleted = pipeline, 0
-                save(session)
+                if resume:
+                    # the steps waiting on the input checkpoint, as they were when the run was started
+                    reporter.stage(f"Reading checkpoint {inputSessionID}")
+                    checkpoint = reporter.persist(f"reading checkpoint {inputSessionID}", lambda: pglDatabase._readPendingCheckpoint(postgres, inputSessionID))
+                    if checkpoint is None or checkpoint["pending"] is None or checkpoint["deleted"]:
+                        raise _pglRunFailed(said(f"Checkpoint {inputSessionID} has no steps waiting to run (they were run or removed, or it was deleted)."))
+                    if checkpoint["pendingHash"] != record["recipeHash"]:
+                        raise _pglRunFailed(f"The steps waiting to run on checkpoint {inputSessionID} were changed after this run was started. Continue running it again to run them as they are now.")
+                    parentSessionID = checkpoint["parentSessionID"]
+                reporter.stage(f"Loading checkpoint {inputSessionID}" if resume else f"Loading pipeline {record['pipelineName']!r}")
+                if resume:
+                    session = reporter.persist(f"loading checkpoint {inputSessionID}", lambda: pglDatabase.loadSession(inputSessionID, settings=profile))
+                    if session is None: raise _pglRunFailed(said(f"Checkpoint {inputSessionID} could not be loaded."))
+                    pending = session._pendingActions()
+                    if pending is None: raise _pglRunFailed(said(f"The steps waiting to run on checkpoint {inputSessionID} could not be restored."))
+                    pipeline, first = pending
+                    checkpointName = record["checkpointName"] or checkpoint["checkpointName"] or pipeline.name
+                    reporter.begin(pipeline, done=first)
+                else:
+                    pipeline = reporter.persist(f"loading pipeline {record['pipelineName']!r}", lambda: pglPipeline.loadPipeline(record["pipelineID"], settings=profile))
+                    if pipeline is None: raise _pglRunFailed(said(f"Pipeline {record['pipelineName']!r} could not be loaded (it may have been deleted)."))
+                    if pipeline._catalogReference["recipeHash"] != record["recipeHash"]:
+                        raise _pglRunFailed(f"Pipeline {record['pipelineName']!r} was changed after this run was started. Start it again to run the pipeline as it is now.")
+                    checkpointName = record["checkpointName"] or pipeline.name
+                    reporter.begin(pipeline)
+                    reporter.stage(f"Loading checkpoint {inputSessionID}")
+                    session = reporter.persist(f"loading checkpoint {inputSessionID}", lambda: pglDatabase.loadSession(inputSessionID, settings=profile))
+                    if session is None: raise _pglRunFailed(said(f"Checkpoint {inputSessionID} could not be loaded."))
+                    if session._pendingActions() is not None:
+                        pglMessages.warning(f"Checkpoint {inputSessionID} has actions waiting to run; this run runs pipeline {pipeline.name!r} instead, and its checkpoints do not keep them.", level=1)
+                    # the pipeline's steps, queued on the session
+                    session._configuredPipeline, pipeline._configuredCompleted, first = pipeline, 0, 0
+                    save(session)
                 working = session
                 with _pglRunActivity.listen(reporter.event):
-                    for index, action in enumerate(pipeline.actions):
+                    for index in range(first, len(pipeline.actions)):
+                        action = pipeline.actions[index]
                         attempts = 0
                         while True:
                             mark = _pglNetworkActivity.failureMark()
                             result = working._runQueue(count=1)
                             if result is not None and getattr(pipeline, "_configuredCompleted", 0) == index + 1: break
                             if not _pglNetworkActivity.failedSince(mark):
-                                raise _pglRunFailed(said(f"Step {index + 1} ({action.name}) did not complete. Checkpoint {saved[-1]} holds the steps before it, with it and those after it waiting to run."))
+                                raise _pglRunFailed(said(f"Step {index + 1} ({action.name}) did not complete. Checkpoint {latest()} holds the steps before it, with it and those after it waiting to run."))
                             # failed while the network did: once it is back, run the step again on the checkpoint saved before it
                             # (a step that failed part way may have changed the session)
                             attempts += 1
                             what = f"running step {index + 1} ({action.name})"
                             reporter.awaitNetwork(what, attempts)
-                            working = reporter.persist(f"loading checkpoint {saved[-1]}", lambda: pglDatabase.loadSession(saved[-1], settings=profile))
-                            if working is None: raise _pglRunFailed(said(f"Checkpoint {saved[-1]} could not be loaded to run step {index + 1} ({action.name}) again after the network failed."))
+                            before = latest()
+                            working = reporter.persist(f"loading checkpoint {before}", lambda: pglDatabase.loadSession(before, settings=profile))
+                            if working is None: raise _pglRunFailed(said(f"Checkpoint {before} could not be loaded to run step {index + 1} ({action.name}) again after the network failed."))
                             working._configuredPipeline, pipeline._configuredCompleted, pipeline._configuredWorking = pipeline, index, working
                         working = result
                         save(working, last=index == len(pipeline.actions) - 1)
@@ -465,8 +527,13 @@ class pglActionRunner(HasTraits):
                             for sessionID in abandoned + leftover:
                                 if sessionID != inputSessionID: reporter.persist(f"removing checkpoint {sessionID}", lambda: pglDatabase._discardCheckpoint(sessionID, settings=profile), isFailure=lambda removed: not removed, ending=True)
                             leftover.clear()
-                        elif leftover:
-                            discard(leftover[:])
+                        else:
+                            if leftover: discard(leftover[:])
+                            # resumed: the input is replaced by the checkpoint saved last, which holds all it held (once only)
+                            if saved and replaced:
+                                removed = reporter.persist(f"removing checkpoint {inputSessionID}", lambda: pglDatabase._discardCheckpoint(inputSessionID, settings=profile), isFailure=lambda removed: not removed, ending=True)
+                                replaced.clear()
+                                if not removed: leftover.append(inputSessionID)
                         reporter.finish(state, resultSessionID=saved[-1] if saved else None, error=error)
                     break
                 except KeyboardInterrupt:
@@ -1305,8 +1372,14 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" "$runner/env/bin/python" -c "$2"
         checks = []
         database = found.get("database", {})
         where = (" (local: this is the database's server)" if database.get("local") else " (over the network)") if database.get("ok") else ""
-        checks.append((bool(database.get("ok")), f"Database (profile {settingsName!r})", (database.get("detail") or "").splitlines()[0] + where if database.get("detail") else "not checked",
-                       None if database.get("ok") else f"Make a settings profile named {settingsName!r} on {host} (pglDatabase settings there) that reaches the database, with its password saved in that computer's keychain."))
+        detail = database.get("detail") or ""
+        if database.get("ok"): advice = None
+        elif re.search(r"migration|schema is not up to date", detail, re.IGNORECASE):
+            # reached, but the runner's commit and the database's schema differ: one of them is behind the other
+            advice = ("Apply the database's pending migrations (Update schema in the database viewer)" if "not up to date" in detail.lower() else
+                      "Commit the PGL with the database's migrations here and run setup() again, so the runner's checkout has them")
+        else: advice = f"Make a settings profile named {settingsName!r} on {host} (pglDatabase settings there) that reaches the database, with its password saved in that computer's keychain."
+        checks.append((bool(database.get("ok")), f"Database (profile {settingsName!r})", detail.splitlines()[0] + where if detail else "not checked", advice))
         if found.get("toolsProblem"): checks.append((False, "External tools", found["toolsProblem"], None))
         for tool in found.get("tools", []):
             name = tool["label"] + (f" ({tool['installation']})" if tool.get("installation") not in (None, "default") else "")
@@ -1377,10 +1450,10 @@ class _pglRunReporter:
         return record
 
     # =====================================================================
-    def begin(self, pipeline):
-        """The pipeline about to run: its steps, all to do."""
+    def begin(self, pipeline, done=0):
+        """The pipeline about to run: its steps, all to do but the first done (resumed: those an earlier run did)."""
         self.pipeline = pipeline
-        self.steps = [{"index": index, "name": action.name, "state": "pending", "seconds": None} for index, action in enumerate(pipeline.actions)]
+        self.steps = [{"index": index, "name": action.name, "state": "SUCCESS" if index < done else "pending", "seconds": None} for index, action in enumerate(pipeline.actions)]
         self.send(stepCount=len(self.steps), stepsJSON=json.dumps(self.steps), urgent=True)
 
     # =====================================================================

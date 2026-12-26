@@ -1114,8 +1114,14 @@ class pglActionable(pglTraitSettings):
         version, recipe (the queue's recipe JSON, all its steps), start (its first step not run), and summary (what
         the database viewer reads without loading the session: count waiting, next (its name), stepCount, pipelineName)."""
         pending = self._pendingActions()
-        if pending is None: return None
-        pipeline, first = pending
+        return None if pending is None else self._pendingRecordOf(*pending)
+
+    # ==============================================================
+    @staticmethod
+    def _pendingRecordOf(pipeline, first):
+        """_pendingRecord for a queue (a pglPipeline) whose steps from first have not run, or None if there are none (e.g. the database
+        viewer's History view, saving the steps waiting on a checkpoint as changed there)."""
+        if first >= len(pipeline.actions): return None
         summary = {"count": len(pipeline.actions) - first, "next": pipeline.actions[first].name, "stepCount": len(pipeline.actions), "pipelineName": pipeline.name}
         return {"version": 1, "recipe": pipeline.toJSON(strict=True), "start": first, "summary": summary}
 

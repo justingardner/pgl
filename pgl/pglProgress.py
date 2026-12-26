@@ -353,6 +353,12 @@ class _pglNetworkActivity:
     Connections that fail (a server that cannot be reached, or a link that
     drops while in use) are kept per server too, until a later connection to
     that server succeeds, so a display can say the connection was lost.
+
+    So are database problems that are not the network's (recordProblem): the
+    server reached, but refusing what PGL asks of it, e.g. a schema older than
+    this PGL (a table or column missing) or a password rejected. A connection
+    working does not clear them; a display that has checked the database's
+    status since a problem's time knows what to say about it.
     """
     _lock = threading.Lock()
     _transfers = {}
@@ -361,6 +367,7 @@ class _pglNetworkActivity:
     speeds = {}             # (host, "download" or "upload"): bytes per second
     failures = {}           # host: {"error": why, "time": when (time.time())}, until a connection to it succeeds
     failureCount = 0        # failures recorded so far (failureMark), so work can tell whether one happened while it ran
+    problems = {}           # host: {"kind": "schema" or "password", "error": why, "time": when (time.time())}, the latest of each server
     # transfers smaller than this mostly measure latency, so they do not set the speed
     MEASURE_MIN_BYTES = 256 * 1024
     # the live speed is measured between pieces of data arriving over about this many recent seconds,
@@ -459,6 +466,15 @@ class _pglNetworkActivity:
 
     # =====================================================================
     @classmethod
+    def recordProblem(cls, host, kind, error):
+        """A database server reached but refusing what was asked (kind: "schema" for a table, column or function missing or access
+        refused, as when its schema is older than this PGL's; "password" for a rejected password); error: the exception, or why."""
+        text = error if isinstance(error, str) else (str(error).strip().splitlines() or [type(error).__name__])[0]
+        with cls._lock:
+            cls.problems[host or ""] = {"kind": kind, "error": text, "time": time.time()}
+
+    # =====================================================================
+    @classmethod
     def failureMark(cls):
         """A mark to compare with later (failedSince): whether a connection failed after it, even if a later one worked."""
         with cls._lock: return cls.failureCount
@@ -502,7 +518,8 @@ class _pglNetworkActivity:
                     elif t1 - t0 >= cls.RATE_MIN_SECONDS: rate = (d1 - d0) / (t1 - t0)
                 transfers.append({key: transfer[key] for key in ("description", "host", "direction", "done", "total", "started")} | {"rate": rate})
             return {"transfers": transfers, "roundTrips": dict(cls.roundTrips), "speeds": dict(cls.speeds),
-                    "failures": {host: dict(failure) for host, failure in cls.failures.items()}}
+                    "failures": {host: dict(failure) for host, failure in cls.failures.items()},
+                    "problems": {host: dict(problem) for host, problem in cls.problems.items()}}
 
     # =====================================================================
     @staticmethod

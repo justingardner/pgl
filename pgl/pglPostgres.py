@@ -66,6 +66,9 @@ class _pglReportingCursor(psycopg.Cursor):
         except (psycopg.OperationalError, psycopg.InterfaceError) as error:
             self._noteDropped(error)
             raise
+        except self.SCHEMA_ERRORS as error:
+            _pglNetworkActivity.recordProblem(getattr(self.connection, "_pglNetworkHost", ""), "schema", error)
+            raise
         finally:
             _pglNetworkActivity.finish(token)
 
@@ -78,8 +81,14 @@ class _pglReportingCursor(psycopg.Cursor):
         except (psycopg.OperationalError, psycopg.InterfaceError) as error:
             self._noteDropped(error)
             raise
+        except self.SCHEMA_ERRORS as error:
+            _pglNetworkActivity.recordProblem(getattr(self.connection, "_pglNetworkHost", ""), "schema", error)
+            raise
         finally:
             _pglNetworkActivity.finish(token)
+
+    # errors that say the database's schema (or its grants) is not what this PGL expects, e.g. it is older: reported for status displays
+    SCHEMA_ERRORS = (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn, psycopg.errors.UndefinedFunction, psycopg.errors.InsufficientPrivilege)
 
     # =====================================================================
     def _noteDropped(self, error):
@@ -1990,9 +1999,11 @@ class pglPostgres(pglTraitSettings):
                     except psycopg.OperationalError as error:
                         passwordRejected = error.sqlstate == "28P01" or "password authentication failed" in str(error).lower()
 
-                        # the server could not be reached (not a rejected password): report it for status displays
+                        # the server could not be reached, or it rejected the password: report it for status displays
                         if not passwordRejected:
                             _pglNetworkActivity.recordFailure(self._networkHost, error)
+                        else:
+                            _pglNetworkActivity.recordProblem(self._networkHost, "password", error)
 
                         # Explicit credentials get exactly one attempt.
                         # Do not delete an existing credential or prompt.
