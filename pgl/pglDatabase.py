@@ -85,6 +85,7 @@ class pglDatabaseSettings(pglTraitSettings):
     cacheDir = Unicode("~/data/pgl/cache", help="Local directory for files downloaded from database (e.g. raw mne files). Cached files are not automatically deleted.", isPath=True)
     username = Unicode(help="Creator username for data-store provenance. Defaults to the OS login username; editable to use a consistent identity across machines.")
     password = Unicode("", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, help="Enter the existing PostgreSQL login password, then click Store in keychain to verify and save it securely. This does not change the server password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    sshPassword = Unicode("", traitDisplayName="SSH password", hasSetButton=True, buttonFunction="storeSSHPassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, help="For a database reached over SSH (databasePath ssh://[user@]host/...) whose server you log in to with a password rather than an SSH key: enter that login's password, then click Store in keychain to log in with it and, once that works, save it securely. Leave it empty when SSH keys let you log in without a password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
     
     # +++++++++++++++++++++++++++ _default_username +++++++++++++++++++++++++++
     @default("username")
@@ -114,6 +115,22 @@ class pglDatabaseSettings(pglTraitSettings):
     def saveDir(self):
         return pglDatabase.getSettingsDir() / f"{pglStorage.makeValidFilename(self.name)}.json"
     
+    # +++++++++++++++++++++++++++ storeSSHPassword ++++++++++++++++++++++++++++
+    def storeSSHPassword(self, password):
+        """Log in to the database's server over SSH with password and, once that works, save it in the keychain for that login
+        (user@host, from databasePath), where the database's connections (its SSH tunnel and reading files over SFTP) and runs on that
+        server find it (see _pglSSHLogin). Called by the dialog with what was typed; returns "" to clear it. Raises if it fails."""
+        from urllib.parse import urlsplit
+        from .pglPostgres import _pglSSHLogin
+        location = urlsplit(str(self.databasePath).strip())
+        if location.scheme not in ("ssh", "sftp") or not location.hostname:
+            raise ValueError(f"This database is not reached over SSH (its databasePath is {self.databasePath!r}, not ssh://host/...), so it needs no SSH password.")
+        try:
+            _pglSSHLogin.storePassword(_pglSSHLogin.login(location.hostname, location.username), password, port=location.port)
+        finally:
+            password = None
+        return ""
+
     # +++++++++++++++++++++++++++++ storePassword +++++++++++++++++++++++++++++
     def storePassword(self, password):
         """Test and securely store the selected profile's PostgreSQL password.
@@ -10423,7 +10440,8 @@ class pglDatabase:
             protocol = parsed.scheme.lower()
 
             if protocol in {"ssh", "sftp"}:
-                return openSSHStorage(url_to_fs, registeredRoot, **options)
+                from .pglPostgres import _pglSSHLogin
+                return openSSHStorage(url_to_fs, registeredRoot, **_pglSSHLogin.withPassword(registeredRoot, options))
 
             if protocol not in {"file", "local"}:
                 return url_to_fs(registeredRoot, **options)
@@ -30692,7 +30710,8 @@ class pglCheckpointFilesystem(AbstractFileSystem):
 
         # Compatibility path for existing local/explicit-URL reconstruction.
         # Remote database loaders must supply their access context.
-        options = self._storageOptionsByBackend.get(backendID, {})
+        from .pglPostgres import _pglSSHLogin
+        options = _pglSSHLogin.withPassword(registeredRoot, self._storageOptionsByBackend.get(backendID, {}))
         return url_to_fs(registeredRoot, **options)
 
     ################################################################

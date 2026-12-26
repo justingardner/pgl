@@ -18,6 +18,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -125,6 +126,231 @@ class _pglReportingCursor(psycopg.Cursor):
             return round(valueBytes * nRows / sampled) + nRows * (7 + 4 * nFields)
         except Exception:
             return 0  # only a report: never let measuring fail a query
+
+
+###########################################################################
+# SSH logins with a password saved in the keychain
+###########################################################################
+class _pglSSHLogin:
+    """
+    Logins over SSH with a password saved in the keychain, for computers reached without an SSH key: the database's
+    server (pglPostgresTransport, and reading files over SFTP) and the computers runs run on (pglActionRunnerSSH).
+
+    A login is "user@host" (this computer's user name when the host names none), which is also its keychain entry
+    (service SERVICE). storePassword() logs in with the password and saves it only once that works. A login then makes one
+    shared OpenSSH connection (a control socket in /tmp/pgl-ssh-<uid>, private to this user) that every program here uses
+    for PERSIST, so the password (and Duo, where the computer asks for it) is needed once in that time. ssh reads the
+    password through a small program (SSH_ASKPASS) that takes it from the keychain, so it is never in a file, a command
+    line or the environment. Duo's prompt is answered DUO_ANSWER (1: a push to your phone).
+    """
+    SERVICE = "pgl.ssh.v1"
+    PERSIST = "12h"
+    LOGIN_SECONDS = 120
+    CONNECT_SECONDS = 30
+    RECHECK_SECONDS = 60
+    DUO_ANSWER = "1"
+    _known = {}
+    _lock = threading.Lock()
+
+    # =====================================================================
+    @staticmethod
+    def login(host, user=None):
+        """user@host for host (which may name its user, else user, else this computer's user name)."""
+        named, _, name = str(host).rpartition("@")
+        return f"{named or user or getpass.getuser()}@{name}"
+
+    # =====================================================================
+    @staticmethod
+    def store():
+        """The keychain (the OS credential store database passwords are kept in), or None."""
+        return pglPostgres._passwordStore()
+
+    # =====================================================================
+    @classmethod
+    def hasPassword(cls, login):
+        """Whether a password is saved in the keychain for login, remembered for RECHECK_SECONDS."""
+        known = cls._known.get(login)
+        if known is not None and time.monotonic() - known[1] < cls.RECHECK_SECONDS: return known[0]
+        saved = cls.password(login) is not None
+        cls._known[login] = (saved, time.monotonic())
+        return saved
+
+    # =====================================================================
+    @classmethod
+    def password(cls, login):
+        """The password saved for login, or None (for an SFTP connection, which cannot use the shared OpenSSH connection)."""
+        store = cls.store()
+        try:
+            return (store.get_password(cls.SERVICE, login) or None) if store is not None else None
+        except Exception:
+            return None
+
+    # =====================================================================
+    @classmethod
+    def withPassword(cls, url, options):
+        """SFTP options (fsspec, paramiko) for url (ssh:// or sftp://), with the password saved for its login added when there is
+        one and options give none. paramiko cannot use the shared OpenSSH connection, so it logs in with the password itself."""
+        options = dict(options or {})
+        if "password" in options: return options
+        parts = urlsplit(str(url))
+        if parts.scheme not in ("ssh", "sftp") or not parts.hostname: return options
+        login = cls.login(parts.hostname, parts.username or options.get("username"))
+        if not cls.hasPassword(login): return options
+        password = cls.password(login)
+        if password is not None: options["password"] = password
+        return options
+
+    # =====================================================================
+    @classmethod
+    def storePassword(cls, login, password, *, port=None, duo=False):
+        """Log in as login with password (and Duo if duo: a push, approve it on your phone) and, once that works, save the password in
+        the keychain for that login. The connection made stays open for PERSIST. Raises (saving nothing) if the login fails."""
+        if not isinstance(password, str) or not password: raise ValueError("Enter a nonempty password.")
+        if any(character in password for character in ("\n", "\r", "\x00")): raise ValueError("Passwords must contain no newline or NUL characters.")
+        store = cls.store()
+        if store is None: raise RuntimeError("Secure password storage (the keychain) is unavailable here, so the password cannot be saved.")
+        pending = login + "#pending"
+        store.set_password(cls.SERVICE, pending, password)
+        try:
+            # the connection open now was made with the password saved before (if any): log in afresh with this one
+            cls.stop(login, port=port)
+            cls.start(login, port=port, account=pending, duo=duo)
+            store.set_password(cls.SERVICE, login, password)
+        finally:
+            password = None
+            try:
+                store.delete_password(cls.SERVICE, pending)
+            except Exception:
+                pass
+        cls._known[login] = (True, time.monotonic())
+        pglMessages.print(f"Logged in to {login}: its password is saved in the keychain.", emphasize=2)
+
+    # =====================================================================
+    @classmethod
+    def connection(cls, login, *, port=None, required=False, duo=False, interactive=True, where="the database settings"):
+        """The control socket of login's shared connection, made (with the saved password, and Duo if duo) if it is not open and
+        interactive; None if the login does not use a password (none is saved, and required is False). Raises if a connection is
+        needed and cannot be made (or, not interactive, is not open). where: where to store the password, for the message."""
+        # shared connections need Unix control sockets (macOS, Linux)
+        if os.name != "posix":
+            if required: raise RuntimeError(f"Logging in to {login} with a password needs macOS or Linux here.")
+            return None
+        controlPath = cls.controlPath(login, port=port)
+        if cls.isOpen(login, controlPath): return controlPath
+        if not required and not cls.hasPassword(login): return None
+        if not interactive: raise RuntimeError(f"There is no SSH connection to {login} open, and making one needs its password" + (" and Duo." if duo else "."))
+        cls.start(login, port=port, duo=duo, where=where)
+        return controlPath
+
+    # =====================================================================
+    @staticmethod
+    def controlPath(login, *, port=None):
+        """Where the control socket of login's shared connection is: short (Unix socket paths are limited), private to this user, the same for every program here."""
+        import hashlib
+        directory = Path("/tmp" if Path("/tmp").is_dir() else tempfile.gettempdir()) / f"pgl-ssh-{os.getuid()}"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+            raise RuntimeError(f"{directory} must belong to this user only (mode 700). Remove it, and it is made again.")
+        key = login if port in (None, 22) else f"{login}:{port}"
+        return str(directory / hashlib.sha256(key.encode("utf-8")).hexdigest()[:16])
+
+    # =====================================================================
+    @staticmethod
+    def isOpen(login, controlPath):
+        """Whether login's shared connection is open (ssh -O check)."""
+        if not os.path.exists(controlPath): return False
+        ssh = shutil.which("ssh")
+        if ssh is None: return False
+        try:
+            return subprocess.run([ssh, "-S", controlPath, "-O", "check", login.rpartition("@")[2]], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    # =====================================================================
+    @classmethod
+    def stop(cls, login, *, port=None):
+        """Close login's shared connection, if it is open."""
+        controlPath, ssh = cls.controlPath(login, port=port), shutil.which("ssh")
+        if ssh is None or not os.path.exists(controlPath): return
+        try:
+            subprocess.run([ssh, "-S", controlPath, "-O", "exit", login.rpartition("@")[2]], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    # =====================================================================
+    @classmethod
+    def start(cls, login, *, port=None, account=None, duo=False, where="the database settings"):
+        """Log in as login with the password saved for it (account: its keychain entry, login's by default), answering Duo with a push
+        if duo, making the shared connection the others use (open for PERSIST). One login at a time for each login, here and in other
+        programs (so they do not each send a Duo push). Raises if it fails, saying why."""
+        import fcntl
+        ssh = shutil.which("ssh")
+        if ssh is None: raise RuntimeError("OpenSSH (ssh) was not found on this computer.")
+        user, _, name = login.rpartition("@")
+        controlPath = cls.controlPath(login, port=port)
+        if account is None and cls.password(login) is None:
+            raise RuntimeError(f"No password is saved for {login}. Store it in {where} (Password, Store in keychain).")
+        with cls._lock, open(controlPath + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if account is None and cls.isOpen(login, controlPath): return
+            environment = dict(os.environ, SSH_ASKPASS=str(cls.askPassProgram()), SSH_ASKPASS_REQUIRE="force", DISPLAY=os.environ.get("DISPLAY", ":0"),
+                               PGL_ASKPASS_SERVICE=cls.SERVICE, PGL_ASKPASS_ACCOUNT=account or login, PGL_ASKPASS_DUO=cls.DUO_ANSWER)
+            # -f: into the background once logged in, to stay as the shared connection (ControlPersist); one password prompt, so a wrong
+            # password is not tried again (which could lock the account)
+            command = [ssh, "-f", "-N", "-M", "-S", controlPath, "-o", f"ControlPersist={cls.PERSIST}", "-o", "NumberOfPasswordPrompts=1",
+                       "-o", "StrictHostKeyChecking=accept-new", "-o", f"ConnectTimeout={cls.CONNECT_SECONDS}", "-o", "ServerAliveInterval=60",
+                       *(["-p", str(port)] if port not in (None, 22) else []), "-l", user, name]
+            pglMessages.print(f"Logging in to {login} with the password saved for it" + (": approve the Duo push on your phone" if duo else "") + " …")
+            with tempfile.TemporaryFile(mode="w+b") as diagnostic, _pglNetworkActivity.waiting(f"Logging in to {name}" + (" (approve the Duo push)" if duo else ""), name, cls.LOGIN_SECONDS):
+                try:
+                    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic, env=environment, timeout=cls.LOGIN_SECONDS, check=False)
+                    code = result.returncode
+                except subprocess.TimeoutExpired:
+                    code = None
+                diagnostic.seek(0)
+                detail = diagnostic.read().decode("utf-8", errors="replace").strip()
+        # what ssh said, without Duo's menu (its devices) or warnings about known hosts
+        detail = "; ".join(line.strip() for line in detail.splitlines() if line.strip() and not re.match(r"\s*(\d\.|Duo|Enter a passcode|Warning: Permanently added)", line))
+        if code is None:
+            raise RuntimeError(f"Logging in to {login} took longer than {cls.LOGIN_SECONDS:.0f} s" + (" (was the Duo push approved?)" if duo else "") + ". Try again.")
+        if code != 0 or not cls.isOpen(login, controlPath):
+            refused = "permission denied" in detail.lower()
+            raise RuntimeError(f"Logging in to {login} failed: " + (("the password was refused" + (", or Duo was declined" if duo else "")) if refused else (detail or f"ssh exited with status {code}")) + ".")
+
+    # =====================================================================
+    @classmethod
+    def askPassProgram(cls):
+        """The program ssh asks for the password and Duo with (SSH_ASKPASS): it answers a password prompt with the password saved in the
+        keychain (PGL_ASKPASS_SERVICE, PGL_ASKPASS_ACCOUNT), and Duo's prompt with PGL_ASKPASS_DUO (1: a push), and refuses others (a new
+        host key, say). Made in ~/.cache/pgl/askpass as needed, run with this Python (which can read what it saved in the keychain)."""
+        directory = Path.home() / ".cache" / "pgl" / "askpass"
+        program, script = directory / "pglAskPass", directory / "pglAskPass.py"
+        source = """# PGL: answers ssh's password and Duo prompts for a login with a password saved in the keychain (pglActionRunnerSSH)
+import os, re, sys
+prompt = sys.argv[1] if len(sys.argv) > 1 else ""
+if re.search(r"passcode|option \\(|duo", prompt, re.IGNORECASE):
+    print(os.environ.get("PGL_ASKPASS_DUO", "1"))
+    sys.exit(0)
+if re.search(r"password", prompt, re.IGNORECASE) and os.environ.get("PGL_ASKPASS_SERVICE"):
+    import keyring
+    secret = keyring.get_password(os.environ["PGL_ASKPASS_SERVICE"], os.environ.get("PGL_ASKPASS_ACCOUNT", ""))
+    if secret:
+        print(secret)
+        sys.exit(0)
+sys.exit(1)
+"""
+        wrapper = f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(str(script))} \"$@\"\n"
+        try:
+            current = script.read_text(encoding="utf-8") == source and program.read_text(encoding="utf-8") == wrapper and os.access(program, os.X_OK)
+        except OSError:
+            current = False
+        if not current:
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o700)
+            script.write_text(source, encoding="utf-8")
+            program.write_text(wrapper, encoding="utf-8")
+            program.chmod(0o700)
+        return program
 
 
 class pglPostgresTransport:
@@ -255,6 +481,7 @@ class pglPostgresTransport:
     @staticmethod
     def _masterAlive(ssh, master):
         """Whether a master is running and answering on its control socket (local, no network)."""
+        if master.get("shared"): return _pglSSHLogin.isOpen(master["shared"], master["controlPath"])
         if master["process"].poll() is not None or not Path(master["controlPath"]).exists(): return False
         try:
             check = subprocess.run([ssh, "-S", master["controlPath"], "-O", "check", master["host"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
@@ -265,7 +492,8 @@ class pglPostgresTransport:
     # +++++++++++++++++++++++++++++ _stopMaster +++++++++++++++++++++++++++++++
     @staticmethod
     def _stopMaster(master):
-        """End a master's SSH connection and remove its control directory."""
+        """End a master's SSH connection and remove its control directory (a password login's shared connection is left open, for the other programs using it)."""
+        if master.get("shared"): return
         process = master["process"]
         if process.poll() is None:
             process.terminate()
@@ -289,16 +517,26 @@ class pglPostgresTransport:
     # +++++++++++++++++++++++++++++ _sshMaster ++++++++++++++++++++++++++++++++
     @classmethod
     def _sshMaster(cls, ssh, postgres):
-        """A running master for postgres's SSH server, started (and authenticated) if needed."""
+        """A running master for postgres's SSH server, started (and authenticated) if needed. With a password saved in the keychain for
+        its login (user@host, see _pglSSHLogin), the master is that login's shared connection, made with the password if it is not open."""
         key = (os.getpid(), postgres.sshHost, postgres.sshPort, postgres.sshUser or "")
         with cls._mastersLock:
             master = cls._masters.get(key)
-            if master is not None and master["process"].poll() is None and time.monotonic() - master.get("checked", 0) < cls.MASTER_CHECK_SECONDS: return master
+            if master is not None and (master.get("shared") or master["process"].poll() is None) and time.monotonic() - master.get("checked", 0) < cls.MASTER_CHECK_SECONDS: return master
             if master is not None and cls._masterAlive(ssh, master):
                 master["checked"] = time.monotonic()
                 return master
             if master is not None: cls._stopMaster(master)
             cls._masters.pop(key, None)
+
+            # a login with a password saved for it: its shared connection (logging in with the password if it is not open)
+            login = _pglSSHLogin.login(postgres.sshHost, postgres.sshUser or None)
+            if _pglSSHLogin.hasPassword(login):
+                controlPath = _pglSSHLogin.connection(login, port=postgres.sshPort)
+                if controlPath is not None:
+                    master = {"shared": login, "controlPath": controlPath, "host": postgres.sshHost, "checked": time.monotonic()}
+                    cls._masters[key] = master
+                    return master
 
             # A short private directory avoids Unix control-socket path limits.
             temporaryRoot = "/tmp" if os.name == "posix" and Path("/tmp").is_dir() else None
@@ -846,7 +1084,7 @@ class pglPostgres(pglTraitSettings):
                 with waiting:
                     ownedFilesystem, path, isLocal = cls._resolveConfigurationFile(
                         location,
-                        storageOptions=options,
+                        storageOptions=_pglSSHLogin.withPassword(location, options),
                     )
 
                 protocols = ownedFilesystem.protocol
@@ -1555,8 +1793,14 @@ class pglPostgres(pglTraitSettings):
 
         return service, databaseUser
 
+    # passwords this process was handed (database user: password), e.g. by the program that started a run on another computer
+    # (pglActionRunnerSSH), which has no keychain of its own there: used before the keychain, held in memory only
+    _suppliedPasswords = {}
+
     def _readSavedPassword(self, user, *, local=False):
-        """Read a saved credential, or return None without blocking a prompt."""
+        """Read a saved credential (one handed to this process first, see _suppliedPasswords), or return None without blocking a prompt."""
+        supplied = pglPostgres._suppliedPasswords.get(self.databaseUser if user is None else user)
+        if supplied: return supplied
         service, databaseUser = self._passwordStoreIdentity(user=user, local=local)
         store = self._passwordStore()
 

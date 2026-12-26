@@ -456,7 +456,8 @@ class _pglActionRunBox(_pglBox):
         """The box's detail line."""
         condition, duration = record["condition"], _pglActionBox.shortDuration
         step = record["stepName"]
-        if condition == "starting": return "Starting…"
+        # starting: what is being done to start it, if anything is said (e.g. a computer prepared for its first run there)
+        if condition == "starting": return record.get("progressText") or "Starting…"
         if condition == "running":
             if step is None: return f"{record['progressText'] or 'Running'} · {duration(cls.since(record, 'runSeconds'))}"
             return f"{step} · {duration(cls.since(record, 'stepSeconds'))}"
@@ -2425,27 +2426,37 @@ class _pglApplyPipelineDialog(QDialog):
     # =====================================================================
     @staticmethod
     def runOnChoice(postgres):
-        """Where a run runs, as a dropdown of the action runner settings (pgl.actionRunnerSettings(), the default first); its data:
-        those settings (pglActionRunnerSettings)."""
+        """Where a run runs, as a dropdown; its data: action runner settings (pglActionRunnerSettings). Always this computer and, for a
+        database reached over SSH, its server (needing no settings: runs there use this database's settings and SSH login), then the
+        other places saved with pgl.actionRunnerSettings() (e.g. Sherlock). The default saved there is chosen first."""
         from .pglSettings import pglSettingsManager
+        from .pglActionRunner import pglActionRunnerSettings
         runOn = QComboBox()
         try:
-            choices = pglSettingsManager.getActionRunnerSettings(returnSettingsList=True)
+            saved = pglSettingsManager.getActionRunnerSettings(returnSettingsList=True) or []
         except Exception as error:
-            pglMessages.warning(f"Could not read the action runner settings: {pglMessages.formatError(error)}. Runs run on this computer.", level=1)
-            choices = []
+            pglMessages.warning(f"Could not read the action runner settings: {pglMessages.formatError(error)}. Runs run on this computer or the database's server.", level=1)
+            saved = []
         server = postgres.sshHost if postgres.connectionTransport == "ssh" and postgres.sshHost else None
+        # this computer, and the database's server: from the database's own settings, so saved ones of those kinds are not listed again
+        isAutomatic = lambda choice: choice.runsOn == choice.LOCAL or (choice.runsOn == choice.SSH and not choice.host.strip())
+        choices = [pglActionRunnerSettings(name="This computer", runsOn=pglActionRunnerSettings.LOCAL)]
+        if server: choices.append(pglActionRunnerSettings(name=f"{server} (the database's server)", runsOn=pglActionRunnerSettings.SSH))
+        choices += [choice for choice in saved if not isAutomatic(choice)]
         for choice in choices:
             if choice.runsOn == choice.LOCAL: where = "On this computer, in a process of its own (it goes on if the viewer is closed, not if this computer sleeps)."
             elif choice.runsOn == choice.SHERLOCK: where = f"On Sherlock ({choice.runnerHost()}), as a Slurm batch job (partition {choice.partition}, up to {choice.timeLimit})."
-            else:
-                host = choice.runnerHost() or (f"{server}, the database's server" if server else "the database's server (but this database is not reached over SSH)")
-                where = f"On {host}, over SSH: it goes on even if this computer sleeps or is closed."
+            elif not choice.host.strip(): where = f"On {server}, the database's server, over SSH with this database's login: it goes on even if this computer sleeps or is closed."
+            else: where = f"On {choice.runnerHost()}, over SSH: it goes on even if this computer sleeps or is closed."
             runOn.addItem(choice.name, choice)
             runOn.setItemData(runOn.count() - 1, where, Qt.ToolTipRole)
-        if not choices: runOn.addItem("This computer", None)
-        runOn.setToolTip("Where the run runs: edit these, and Verify that one is ready, with pgl.actionRunnerSettings(). A run elsewhere runs this "
-                         "computer's latest commit of PGL (not changes that are not committed).")
+        # the default saved: the database's server when that is it (and there is one), else that place when it is listed, else this computer
+        default = saved[0] if saved else None
+        if default is not None and isAutomatic(default): runOn.setCurrentIndex(1 if server and default.runsOn == default.SSH else 0)
+        elif default is not None: runOn.setCurrentIndex(next((index for index, choice in enumerate(choices) if choice is default), 0))
+        runOn.setToolTip("Where the run runs: this computer, the database's server (for a database reached over SSH), or other places saved with "
+                         "pgl.actionRunnerSettings() (which also has Verify and Setup for each). A run elsewhere runs this computer's latest commit "
+                         "of PGL (not changes that are not committed).")
         return runOn
 
     # =====================================================================

@@ -400,7 +400,10 @@ class _pglRunOutputDialog(QDialog):
         self.closeButton.clicked.connect(self.close)
         row.addWidget(self.closeButton)
         layout.addLayout(row)
-        self.title, self.running = title, True
+        self.title, self.running, self.placed = title, True, False
+        # a settings dialog stays on top of other windows, so this window must too, or it opens hidden behind it
+        self.onTop = parent is not None and bool(parent.window().windowFlags() & Qt.WindowStaysOnTopHint)
+        if self.onTop: self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
         self.printed.connect(self._append)
         self.asked.connect(self._ask)
         self.finished.connect(self._done)
@@ -417,6 +420,39 @@ class _pglRunOutputDialog(QDialog):
             self._emit(self.finished, result, problem)
 
         threading.Thread(target=work, name=f"pglRunOutput:{title}", daemon=True).start()
+
+    # ================================================================
+    def showEvent(self, event):
+        """The first time it shows: beside the window it was opened from (not over it), and in front."""
+        super().showEvent(event)
+        if not self.placed:
+            self.placed = True
+            self._placeBeside(self.parentWidget())
+        self.raise_()
+        self.activateWindow()
+
+    # ================================================================
+    def _placeBeside(self, parent):
+        """Move to the right of parent, else to its left, else just below and right of its corner, on parent's screen."""
+        if parent is None: return
+        parent = parent.window()
+        screen = (parent.screen() or self.screen())
+        if screen is None: return
+        available, there, size, gap = screen.availableGeometry(), parent.frameGeometry(), self.frameGeometry().size(), 12
+        top = min(max(there.top(), available.top()), max(available.top(), available.bottom() - size.height()))
+        if there.right() + gap + size.width() <= available.right(): place = QPoint(there.right() + gap, top)
+        elif there.left() - gap - size.width() >= available.left(): place = QPoint(there.left() - gap - size.width(), top)
+        else: place = QPoint(min(there.left() + 40, max(available.left(), available.right() - size.width())), min(there.top() + 40, top + 40))
+        self.move(place)
+
+    # ================================================================
+    def _question(self, text):
+        """Ask a yes or no question in a message box in front of this window (kept on top like it). Returns whether the answer was yes."""
+        box = QMessageBox(QMessageBox.Icon.Question, self.title, text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if self.onTop: box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.raise_()
+        return box.exec() == QMessageBox.StandardButton.Yes
 
     # ================================================================
     def _emit(self, signal, *values):
@@ -462,8 +498,7 @@ class _pglRunOutputDialog(QDialog):
     # ================================================================
     def _ask(self, question, answer):
         try:
-            reply = QMessageBox.question(self, self.title, question, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-            answer["yes"] = reply == QMessageBox.StandardButton.Yes
+            answer["yes"] = self._question(question)
         finally:
             answer["event"].set()
 
@@ -482,9 +517,7 @@ class _pglRunOutputDialog(QDialog):
     # ================================================================
     def closeEvent(self, event):
         if self.running:
-            reply = QMessageBox.question(self, self.title, f"{self.title} is still running. Close the window anyway? It goes on, but its output is no longer shown.",
-                                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-            if reply != QMessageBox.StandardButton.Yes:
+            if not self._question(f"{self.title} is still running. Close the window anyway? It goes on, but its output is no longer shown."):
                 event.ignore()
                 return
         super().closeEvent(event)
