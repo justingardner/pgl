@@ -52,6 +52,14 @@
   hashes needed to understand an execution. Store large derived outputs and
   configuration inputs separately as lazily loaded artifacts. Later actions
   should reference the same artifact instead of storing another copy.
+- Hold database locks and transactions as briefly as possible, so other
+  saves, deletions, cleanup and schema updates are not queued behind them.
+  Do slow work such as uploads, copies, hashing and computation before the
+  transaction opens, then register the result in one short transaction that
+  rechecks what the earlier work assumed. Give every lock wait a timeout.
+  Make each step safe to kill at any point: an interrupted transaction must
+  roll back cleanly, and files written outside it must stay unregistered
+  until that transaction commits, so cleanup can remove them.
 - Write each action's `configure()` knowing that earlier actions in the
   queue may not have run yet. A queued action can change the session before
   this one runs; for example, `mriRemoveSteadyStateVolumes` changes each

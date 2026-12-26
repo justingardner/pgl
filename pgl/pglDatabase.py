@@ -1055,9 +1055,12 @@ class pglDatabase(pglAccounts):
         Materialized mutable contents are serialized conservatively.
         MNE and working matrices retain their existing full-export paths.
 
-        Acquires a session publication/lifecycle lock before database writes.
-        Ordinary SELECT reports remain available; competing publication and
-        dependency/lifecycle operations may wait.
+        Files and matrices upload first, with no database lock or transaction
+        held (the checkpoint's ID and folder are reserved, and cleanup keeps
+        them meanwhile). Only then is the session publication/lifecycle lock
+        taken, briefly, to check the parent and reused files again and
+        register the checkpoint, so a long upload holds up no one else's
+        saves, deletions, cleanup or schema updates.
 
         Updates the working identity, annotations, history baseline, and
         deferred file readers after commit and connection cleanup.
@@ -1169,67 +1172,55 @@ class pglDatabase(pglAccounts):
                 databasePath = resolvedSettings.databasePath.strip()
                 progress(0.02, "Connecting to PostgreSQL")
 
-                with postgres.connect(sslRootCert=sslRootCert) as connection:
-                    if connection is None:
-                        progress(None, "Connection cancelled")
-                        return None
+                # =========================================================
+                def beforeCommit(savedID, databaseID):
+                    """Just before the checkpoint commits: the working session must be as it was, and its new baseline and binding are prepared."""
+                    pglStorage.requireSafeSave(session)
+                    cls._getCheckpointHistoryBoundary(session)
+                    if session.sessionID != originalSessionID or session._checkpointBaseline != originalBaseline:
+                        raise ValueError("Working checkpoint identity changed while saving.")
+                    if session.checkpointName != originalCheckpointName or session.description != originalDescription:
+                        raise ValueError("Working checkpoint annotations changed while saving.")
+                    if session._checkpointBinding != originalBinding:
+                        raise ValueError("Working saved-checkpoint binding changed while saving.")
+                    return (cls._prepareCheckpointBaseline(session, savedID, postgres),
+                            cls._prepareCheckpointBinding(savedID, postgres, databaseID=databaseID, databaseName=resolvedSettings.name), postgres.withTimeouts())
 
-                    with connection.transaction():
-                        connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                        databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
-                        if originalReference is not None and originalReference["databaseID"] != databaseID:
-                            raise ValueError("The database UUID differs from this session's saved-checkpoint identity.")
-
-                        # Acquire before backend registration, user creation,
-                        # matrix publication, or checkpoint row locks.
-                        progress(0.03, "Acquiring checkpoint publication/lifecycle lock")
-                        cls._acquireCheckpointPublicationLock(connection, postgres, progress=progress)
-
-                        if backendID is None:
-                            progress(0.035, "Resolving checkpoint storage destination")
-                            backendID = cls._getConfiguredStorageBackend(connection, postgres, storageOptions=storageOptions)
-
-                        progress(0.04, "Resolving checkpoint owner")
-                        createdBy = cls.getOrCreateUser(connection, postgres, username)
-
-                        progress(0.05, "Preparing selective derived checkpoint")
-                        sessionID = cls._saveDerivedSession(
-                            connection,
-                            postgres,
-                            session,
-                            createdBy,
-                            backendID,
-                            parentSessionID=resolvedParentID,
-                            checkpointName=resolvedCheckpointName,
-                            description=resolvedDescription,
-                            ingestMethod=ingestMethod,
-                            storageOptions=storageOptions,
-                            progress=progress.section(0.05, 0.95),
-                            matrixCache=cls._matrixSaveCache(resolvedSettings),
-                            pendingActions=pendingActions,
-                        )
-
-                        progress(0.96, "Preparing committed checkpoint baseline")
-                        pglStorage.requireSafeSave(session)
-                        cls._getCheckpointHistoryBoundary(session)
-
-                        if session.sessionID != originalSessionID or session._checkpointBaseline != originalBaseline:
-                            raise ValueError("Working checkpoint identity changed while saving.")
-                        if session.checkpointName != originalCheckpointName or session.description != originalDescription:
-                            raise ValueError("Working checkpoint annotations changed while saving.")
-
-                        if session._checkpointBinding != originalBinding:
-                            raise ValueError("Working saved-checkpoint binding changed while saving.")
-
-                        pendingBaseline = cls._prepareCheckpointBaseline(session, sessionID, postgres)
-                        pendingBinding = cls._prepareCheckpointBinding(sessionID, postgres, databaseID=databaseID, databaseName=resolvedSettings.name)
-                        pendingPostgres = postgres.withTimeouts()
-
-                        progress(0.98, "Committing checkpoint transaction")
-                        commitAttempted = True
-
-                    commitConfirmed = True
-                    progress(0.99, "Closing PostgreSQL connection and tunnel")
+                # files upload with no database lock or transaction held; the checkpoint is registered at the end, briefly
+                # (see _saveDerivedSession)
+                tracker = {}
+                try:
+                    sessionID, databaseID, backendID, (pendingBaseline, pendingBinding, pendingPostgres) = cls._saveDerivedSession(
+                        postgres,
+                        session,
+                        username=username,
+                        backendID=backendID,
+                        parentSessionID=resolvedParentID,
+                        checkpointName=resolvedCheckpointName,
+                        description=resolvedDescription,
+                        ingestMethod=ingestMethod,
+                        storageOptions=storageOptions,
+                        sslRootCert=sslRootCert,
+                        progress=progress.section(0.02, 0.99),
+                        matrixCache=cls._matrixSaveCache(resolvedSettings),
+                        pendingActions=pendingActions,
+                        originalReference=originalReference,
+                        lockTimeoutSeconds=lockTimeoutSeconds,
+                        beforeCommit=beforeCommit,
+                        tracker=tracker,
+                    )
+                except cls._PublicationConnectionCancelled:
+                    progress(None, "Connection cancelled")
+                    return None
+                finally:
+                    state = tracker.get("state")
+                    if state is not None:
+                        sessionID = state.result_session_id or state.reserved_session_id
+                        commitAttempted, commitConfirmed = state.publication_commit_attempted, state.publication_commit_confirmed
+                    backendID = tracker.get("backendID", backendID)
+                # a reused parent commits nothing new
+                commitConfirmed = True
+                progress(0.99, "Closing PostgreSQL connection and tunnel")
 
                 session.sessionID = sessionID
                 session.checkpointName = resolvedCheckpointName
@@ -1338,8 +1329,10 @@ class pglDatabase(pglAccounts):
                 )
                 return None
         
-        if getattr(session, 'mri', None) is not None:
-            return cls._saveReservedRawMRISession(session, settings=settings, settingsName=settingsName, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds, replacesSessionID=_replacesSessionID)
+        # MRI and MNE sessions upload before anything is registered (no database lock or transaction held meanwhile); behavioral
+        # sessions, whose payloads are small and deduplicated against stored ones as they are staged, are saved in one transaction
+        if getattr(session, 'mri', None) is not None or getattr(session, 'mne', None) is not None:
+            return cls._saveReservedRawSession(session, settings=settings, settingsName=settingsName, backendID=backendID, storageOptions=storageOptions, sslRootCert=sslRootCert, allowMissingMetadata=allowMissingMetadata, lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds, replacesSessionID=_replacesSessionID)
 
         originalReference = cls._getBoundCheckpointReference(session)
         originalBinding = deepcopy(session._checkpointBinding)
@@ -7153,7 +7146,13 @@ class pglDatabase(pglAccounts):
         # Durable publication attempts still running own their object prefix.
         cursor.execute("SELECT to_regclass(%s)", (f"{schema}.publication_attempts",))
         if cursor.fetchone()[0] is not None:
-            catalog["liveAttemptPrefixes"] = [prefix for (prefix,) in rows("SELECT object_prefix FROM {} WHERE state IN ('reserved', 'transferring', 'interrupted', 'cleanup_pending')", "publication_attempts")]
+            # attempts whose writer may still be at work (or is to be inspected); an interrupted one was stopped by its own writer before
+            # its checkpoint committed (a save that failed or was cancelled), so its files are ordinary orphans
+            catalog["liveAttemptPrefixes"] = [prefix for (prefix,) in rows("SELECT object_prefix FROM {} WHERE state IN ('reserved', 'transferring', 'cleanup_pending')", "publication_attempts")]
+            # a save uploads new matrices to matrices/matrix-<revision> before its checkpoint registers them: while one may
+            # still be at work (an attempt live for under 7 days), unregistered matrix bundles are kept too
+            if rows("SELECT 1 FROM {} WHERE state IN ('reserved', 'transferring') AND created_at > now() - interval '7 days' LIMIT 1", "publication_attempts"):
+                catalog["liveAttemptPrefixes"].append("matrices")
             # Reservations reference their backend, so such a root cannot be retired.
             catalog["reservedBackends"] = sorted({backendID for (backendID,) in rows("SELECT DISTINCT backend_id FROM {}", "publication_reservations")})
         return catalog
@@ -9111,7 +9110,7 @@ class pglDatabase(pglAccounts):
     ################################################################
     # ++++++++++++++++++++++++ createDerivedCheckpoint ++++++++++++++++++++++++
     @staticmethod
-    def createDerivedCheckpoint(connection, postgres, createdBy, parentSessionID, description=None, ingestMethod="manual", *, checkpointName=None, contractVersion="pgl.derived.behavior.v1", modalities=None):
+    def createDerivedCheckpoint(connection, postgres, createdBy, parentSessionID, description=None, ingestMethod="manual", *, checkpointName=None, contractVersion="pgl.derived.behavior.v1", modalities=None, _sessionID=None):
         """Create an unpublished derived checkpoint in the caller's transaction.
 
         Supports:
@@ -9124,7 +9123,12 @@ class pglDatabase(pglAccounts):
 
         Does not write payloads, complete or commit the checkpoint, or modify
         the working session.
+
+        _sessionID (private): insert this reserved identifier (a publication
+        reservation's, OVERRIDING SYSTEM VALUE) rather than allocating one.
         """
+        if _sessionID is not None and (type(_sessionID) is not int or not 0 < _sessionID <= 9223372036854775807):
+            raise ValueError("_sessionID must be a positive PostgreSQL bigint, or None.")
         for label, value in (("createdBy", createdBy), ("parentSessionID", parentSessionID)):
             if type(value) is not int or not 0 <= value <= 9223372036854775807:
                 raise ValueError(f"{label} must be a nonnegative PostgreSQL bigint.")
@@ -9179,22 +9183,25 @@ class pglDatabase(pglAccounts):
             raise ValueError("Behavioral checkpoints require only the behavior category.")
 
         table = sql.Identifier(postgres.databaseSchema, "session")
+        reserved = _sessionID is not None
         statement = sql.SQL("""
             INSERT INTO {} (
-                origin, kind, parent_session_id, ingest_method,
+                {}origin, kind, parent_session_id, ingest_method,
                 modalities, status, checkpoint_name, description,
                 contract_version, created_by, started_at
             )
+            {}
             VALUES (
-                'derived', 'processed', %s, %s, %s::text[], 'in_progress',
+                {}'derived', 'processed', %s, %s, %s::text[], 'in_progress',
                 %s, %s, %s, %s, now()
             )
             RETURNING session_id
-        """).format(table)
+        """).format(table, sql.SQL("session_id, " if reserved else ""), sql.SQL("OVERRIDING SYSTEM VALUE" if reserved else ""), sql.SQL("%s, " if reserved else ""))
 
         return connection.execute(
             statement,
             (
+                *((_sessionID,) if reserved else ()),
                 parentSessionID,
                 ingestMethod,
                 list(modalities),
@@ -12726,53 +12733,43 @@ class pglDatabase(pglAccounts):
 
     # ++++++++++++++++++++++++++ _saveDerivedSession ++++++++++++++++++++++++
     @classmethod
-    def _saveDerivedSession(cls, connection, postgres, session, createdBy, backendID, *, parentSessionID, checkpointName=None, description=None, ingestMethod="manual", storageOptions=None, progress=None, matrixCache=None, pendingActions=None):
-        """Publish a derived checkpoint using staged bytes and existing content.
+    def _saveDerivedSession(cls, postgres, session, *, username, backendID, parentSessionID, checkpointName=None, description=None, ingestMethod="manual", storageOptions=None, sslRootCert=None, progress=None, matrixCache=None, pendingActions=None, originalReference=None, lockTimeoutSeconds=30.0, beforeCommit=None, tracker=None):
+        """Publish a derived checkpoint (saveSession), holding no database lock or transaction while its files upload.
 
-        Requires the caller's explicit READ COMMITTED transaction and early
-        checkpoint publication lock. Public saveSession() owns that protocol.
+        1. A short transaction checks the database, the destination, the
+           owner and the parent. With no matrices to publish, the contents are
+           staged and compared with the parent's, which is reused (its ID
+           returned) if they match.
+        2. The checkpoint's ID and folder are reserved (_publishReservedCheckpoint:
+           cleanup keeps the folder while the upload is live). Its new
+           matrices, then its new files, are uploaded and verified, with no
+           transaction open (connections only read, outside transactions).
+        3. One short transaction takes the session publication lock, checks
+           again that the parent, the destination and the files it reuses
+           are as they were, then registers the matrices, the checkpoint and
+           its files (using the verification made after the upload, not a
+           second hash) and completes it.
 
-        Stages:
-            Current metadata/history.
-            Materialized mutable contents requiring serialization.
-            New/local scientific files.
+        If it fails or is interrupted before step 3 commits, the attempt is
+        marked interrupted, so cleanup may remove its files.
 
-        Reuses:
-            Eligible untouched checkpoint-backed payloads.
-            Existing file IDs and storage locations, without payload reads.
-
-        Keeps complete manifest/file links for the new checkpoint.
-        Does not update working identity, annotations, or history baseline.
-
-        MNE and working matrices retain their existing full-export behavior.
-        Matching parent reuse remains available when no matrices are attached.
-
-        Payload writes are not transactional. Failed saves may leave
-        unregistered files or matrix bundles.
+        beforeCommit(sessionID, databaseID) runs just before the final commit
+        (or before returning a reused parent); what it returns is returned
+        with the checkpoint's ID: (sessionID, databaseID, backendID, pending).
+        tracker (a dict) gets the publication state ("state", a
+        _PublicationProgress) as it goes, for the caller's failure report.
         """
+        import uuid
+        from contextlib import ExitStack, contextmanager
         from tempfile import TemporaryDirectory
 
         from fsspec.implementations.local import LocalFileSystem
-        from psycopg.pq import TransactionStatus
-
-        for label, value in (("createdBy", createdBy), ("backendID", backendID), ("parentSessionID", parentSessionID)):
-            if type(value) is not int or not 0 <= value <= 9223372036854775807:
-                raise ValueError(f"{label} must be a nonnegative PostgreSQL bigint.")
-
-        for label, value in (("checkpointName", checkpointName), ("description", description)):
-            if value is not None and (not isinstance(value, str) or "\x00" in value):
-                raise ValueError(f"{label} must be a string without NUL, or None.")
 
         if not isinstance(ingestMethod, str) or ingestMethod not in {"manual", "automated"}:
             raise ValueError("ingestMethod must be manual or automated.")
         if storageOptions is not None and not isinstance(storageOptions, dict):
             raise TypeError("storageOptions must be a dictionary or None.")
-        if connection.info.transaction_status != TransactionStatus.INTRANS:
-            raise ValueError("Derived publication requires an active outer transaction.")
-
-        # Reentrant for the public coordinator, which acquired this before
-        # writes. Advanced callers must follow that same early-lock protocol.
-        cls._acquireCheckpointPublicationLock(connection, postgres, progress=progress)
+        tracker = {} if tracker is None else tracker
 
         pglStorage.requireSafeSave(session)
         products = cls._snapshotSessionMatrices(session)
@@ -12859,18 +12856,15 @@ class pglDatabase(pglAccounts):
         files = sql.Identifier(postgres.databaseSchema, "files")
         locations = sql.Identifier(postgres.databaseSchema, "storage_locations")
 
-        with connection.transaction(), pglDatabaseAccess(postgres, {backendID: storageOptions or {}}) as access:
-            report(0, "Validating checkpoint owner, destination, and parent")
+        # =================================================================
+        @contextmanager
+        def connectionFactory():
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: raise cls._PublicationConnectionCancelled()
+                yield connection
 
-            statement = sql.SQL("SELECT 1 FROM {} WHERE user_id = %s FOR SHARE").format(users)
-            if connection.execute(statement, (createdBy,)).fetchone() is None:
-                raise ValueError("Unknown checkpoint creator.")
-
-            statement = sql.SQL("SELECT url_prefix, is_active FROM {} WHERE backend_id = %s FOR SHARE").format(backends)
-            backend = connection.execute(statement, (backendID,)).fetchone()
-            if backend is None or not backend[1]:
-                raise ValueError("Destination backend is missing or inactive.")
-
+        # =================================================================
+        def readParent(connection):
             statement = sql.SQL("""
                 SELECT origin, status, contract_version, manifest_hash,
                        description, ingest_method, created_by, modalities,
@@ -12880,127 +12874,154 @@ class pglDatabase(pglAccounts):
                 FOR SHARE
             """).format(sessions)
             parent = connection.execute(statement, (parentSessionID,)).fetchone()
-
             if parent is None or parent[1] != "complete" or parent[8] is not None:
                 raise ValueError("Parent must be a completed active checkpoint.")
+            return parent
 
-            report(0.02, "Opening destination storage")
-            destinationFS, destinationRoot = access.resolve(backendID, backend[0])
+        # =================================================================
+        def readBackend(connection):
+            statement = sql.SQL("SELECT url_prefix, is_active FROM {} WHERE backend_id = %s FOR SHARE").format(backends)
+            backend = connection.execute(statement, (backendID,)).fetchone()
+            if backend is None or not backend[1]:
+                raise ValueError("Destination backend is missing or inactive.")
+            return backend
+
+        # =================================================================
+        def requireUser(connection):
+            statement = sql.SQL("SELECT 1 FROM {} WHERE user_id = %s FOR SHARE").format(users)
+            if connection.execute(statement, (createdBy,)).fetchone() is None:
+                raise ValueError("Unknown checkpoint creator.")
+
+        # ---- 1. the database, destination, owner and parent (one short transaction) ----
+        report(0, "Checking the database, destination and parent checkpoint")
+        with connectionFactory() as connection:
+            with connection.transaction():
+                connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
+                if originalReference is not None and originalReference["databaseID"] != databaseID:
+                    raise ValueError("The database UUID differs from this session's saved-checkpoint identity.")
+                if backendID is None: backendID = cls._getConfiguredStorageBackend(connection, postgres, storageOptions=storageOptions)
+                createdBy = cls.getOrCreateUser(connection, postgres, username)
+                registeredRoot = readBackend(connection)[0]
+                parent = readParent(connection)
+        tracker["backendID"] = backendID
+
+        # =================================================================
+        def validateConnection(connection):
+            if cls._requireStableDatabaseIdentity(connection, postgres) != databaseID:
+                raise ValueError("Database UUID changed while saving.")
+
+        # =================================================================
+        def describe(staged, productRecords):
+            """The staged bundle's manifest and identity (after its checks against the working session)."""
+            stagingRoot = staged["destination"]
+            manifest = staged["manifest"]
+            references = staged["reusedFiles"]
+            requireUnchanged()
+
+            if manifest["products"] != productRecords:
+                raise ValueError("Staged matrix references differ from published revisions.")
+
+            if [record["name"] for record in manifest.get("derivedFiles", [])] != sorted(derivedSnapshot):
+                raise ValueError("Staged attachment names differ from the working collection.")
+
+            fileIdentities = {record["name"]: record for record in manifest["files"]}
+
+            for record in manifest.get("derivedFiles", []):
+                attachment = derivedSnapshot[record["name"]]
+                for field in ("runIndex", "filename", "mediaType"):
+                    if record[field] != attachment[field]:
+                        raise ValueError("Staged attachment metadata differs from its working record.")
+
+                identity = fileIdentities[record["path"]]
+                if any(identity[field] != attachment[field] for field in ("sha256", "size_bytes")):
+                    raise ValueError("Staged attachment identity differs from its working record.")
+
+            manifestBytes = cls.encodeRawManifest(manifest)
+            modalities = (["behavior"] if manifest["runs"] else []) + (["mne"] if "mne" in manifest else []) + (["mri"] if "mri" in manifest else [])
+            return dict(staged=staged, root=stagingRoot, manifest=manifest, references=references, manifestBytes=manifestBytes,
+                        manifestHash=hashlib.sha256(manifestBytes).hexdigest(), contractVersion=manifest["contract_version"], modalities=modalities, productRecords=productRecords)
+
+        # =================================================================
+        def resolveReuse(bundle):
+            """The earlier checkpoints' files this one reuses, which it need not upload (read in a short transaction of its own, under the
+            publication lock its reading requires, released as it commits; checked again as the checkpoint registers)."""
+            if not bundle["references"]: return {}
+            with connectionFactory() as connection, connection.transaction():
+                connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                validateConnection(connection)
+                cls._acquireCheckpointPublicationLock(connection, postgres)
+                return cls._resolveCheckpointFileReuse(connection, postgres, bundle["references"])
+
+        with ExitStack() as resources:
+            access = resources.enter_context(pglDatabaseAccess(postgres, {backendID: storageOptions or {}}))
+            report(0.01, "Opening destination storage")
+            destinationFS, destinationRoot = access.resolve(backendID, registeredRoot)
             stagingFS = LocalFileSystem(skip_instance_cache=True)
+            temporary = resources.enter_context(TemporaryDirectory(prefix="pgl-derived-session-"))
 
-            # Matrix publication retains its existing separate Zarr path.
-            matrixEnd = 0.25 if products else 0.04
-            productRecords = cls._publishSessionMatrices(
-                connection,
-                postgres,
-                session,
-                products,
-                createdBy=createdBy,
-                backendID=backendID,
-                filesystem=destinationFS,
-                destinationRoot=destinationRoot,
-                progress=progress.section(0.03, matrixEnd) if progress is not None else None,
-                matrixCache=matrixCache,
-            )
+            # =============================================================
+            def stage(productRecords, section):
+                staged = cls._stageDerivedSessionCheckpoint(session, stagingFS, str(Path(temporary) / "bundle"), productRecords=productRecords, progress=section)
+                return describe(staged, productRecords)
 
-            with TemporaryDirectory(prefix="pgl-derived-session-") as temporary:
-                report(matrixEnd, "Staging current contents and reusable references")
-
-                staged = cls._stageDerivedSessionCheckpoint(
-                    session,
-                    stagingFS,
-                    str(Path(temporary) / "bundle"),
-                    productRecords=productRecords,
-                    progress=progress.section(matrixEnd, 0.55) if progress is not None else None,
-                )
-
-                stagingRoot = staged["destination"]
-                manifest = staged["manifest"]
-                references = staged["reusedFiles"]
-                requireUnchanged()
-
-                if manifest["products"] != productRecords:
-                    raise ValueError("Staged matrix references differ from published revisions.")
-
-                if [record["name"] for record in manifest.get("derivedFiles", [])] != sorted(derivedSnapshot):
-                    raise ValueError("Staged attachment names differ from the working collection.")
-
-                fileIdentities = {record["name"]: record for record in manifest["files"]}
-
-                for record in manifest.get("derivedFiles", []):
-                    attachment = derivedSnapshot[record["name"]]
-                    for field in ("runIndex", "filename", "mediaType"):
-                        if record[field] != attachment[field]:
-                            raise ValueError("Staged attachment metadata differs from its working record.")
-
-                    identity = fileIdentities[record["path"]]
-                    if any(identity[field] != attachment[field] for field in ("sha256", "size_bytes")):
-                        raise ValueError("Staged attachment identity differs from its working record.")
-
-                report(0.55, "Resolving reused file identities in the database")
-                reusedFiles = cls._resolveCheckpointFileReuse(connection, postgres, references)
-
-                manifestBytes = cls.encodeRawManifest(manifest)
-                manifestHash = hashlib.sha256(manifestBytes).hexdigest()
-                contractVersion = manifest["contract_version"]
-                modalities = (["behavior"] if manifest["runs"] else []) + (["mne"] if "mne" in manifest else []) + (["mri"] if "mri" in manifest else [])
-
-                ################################################################
-                # Preserve existing identical-parent reuse
-                ################################################################
-                sameParent = parent[0] == "derived" and parent[2] == contractVersion and parent[3] == manifestHash
+            # with no matrices to publish, the contents are known now: the parent is reused if they match it
+            bundle = None
+            if not products:
+                bundle = stage([], progress.section(0.02, 0.40) if progress is not None else None)
+                sameParent = parent[0] == "derived" and parent[2] == bundle["contractVersion"] and parent[3] == bundle["manifestHash"]
                 sameMetadata = (
                     parent[4] == description
                     and parent[5] == ingestMethod
                     and parent[6] == createdBy
-                    and sorted(parent[7]) == sorted(modalities)
+                    and sorted(parent[7]) == sorted(bundle["modalities"])
                     and parent[9] == checkpointName
                     and parent[10] == pendingActions
                 )
+                if sameParent and sameMetadata:
+                    manifest, manifestBytes, manifestHash = bundle["manifest"], bundle["manifestBytes"], bundle["manifestHash"]
+                    with connectionFactory() as connection, connection.transaction():
+                        validateConnection(connection)
+                        readParent(connection)
+                        cls._verifySessionProducts(connection, postgres, parentSessionID, [])
+                        expected = {
+                            record["name"]: (
+                                record["sha256"],
+                                record["size_bytes"],
+                                "history" if record["name"] == "history.json" else "derived",
+                            )
+                            for record in manifest["files"]
+                        }
+                        expected["manifest.json"] = (manifestHash, len(manifestBytes), "manifest")
 
-                if not products and sameParent and sameMetadata:
-                    cls._verifySessionProducts(connection, postgres, parentSessionID, [])
+                        statement = sql.SQL("""
+                            SELECT link.name, content.sha256, content.size_bytes,
+                                   link.role,
+                                   (
+                                       link.deleted_at IS NULL
+                                       AND content.deleted_at IS NULL
+                                       AND EXISTS (
+                                           SELECT 1
+                                           FROM {locations} AS location
+                                           JOIN {backends} AS backend
+                                             ON backend.backend_id = location.backend_id
+                                           WHERE location.file_id = content.file_id
+                                             AND location.deleted_at IS NULL
+                                             AND location.status = 'present'
+                                             AND location.verified_at IS NOT NULL
+                                             AND backend.is_active
+                                       )
+                                   ) AS available
+                            FROM {links} AS link
+                            JOIN {files} AS content ON content.file_id = link.file_id
+                            WHERE link.session_id = %s
+                            ORDER BY link.name
+                        """).format(locations=locations, backends=backends, links=links, files=files)
 
-                    expected = {
-                        record["name"]: (
-                            record["sha256"],
-                            record["size_bytes"],
-                            "history" if record["name"] == "history.json" else "derived",
-                        )
-                        for record in manifest["files"]
-                    }
-                    expected["manifest.json"] = (manifestHash, len(manifestBytes), "manifest")
-
-                    statement = sql.SQL("""
-                        SELECT link.name, content.sha256, content.size_bytes,
-                               link.role,
-                               (
-                                   link.deleted_at IS NULL
-                                   AND content.deleted_at IS NULL
-                                   AND EXISTS (
-                                       SELECT 1
-                                       FROM {locations} AS location
-                                       JOIN {backends} AS backend
-                                         ON backend.backend_id = location.backend_id
-                                       WHERE location.file_id = content.file_id
-                                         AND location.deleted_at IS NULL
-                                         AND location.status = 'present'
-                                         AND location.verified_at IS NOT NULL
-                                         AND backend.is_active
-                                   )
-                               ) AS available
-                        FROM {links} AS link
-                        JOIN {files} AS content ON content.file_id = link.file_id
-                        WHERE link.session_id = %s
-                        ORDER BY link.name
-                    """).format(locations=locations, backends=backends, links=links, files=files)
-
-                    rows = connection.execute(statement, (parentSessionID,)).fetchall()
+                        rows = connection.execute(statement, (parentSessionID,)).fetchall()
                     actual = {name: (digest, size, role) for name, digest, size, role, available in rows}
-
                     if actual != expected:
                         raise ValueError("Matching parent has inconsistent file links.")
-
                     if all(available for _, _, _, _, available in rows):
                         requireUnchanged()
                         pglMessages.warning(
@@ -13009,30 +13030,33 @@ class pglDatabase(pglAccounts):
                             level=2,
                         )
                         report(1, f"Reusing checkpoint {parentSessionID}; cleaning up staging")
-                        return parentSessionID
+                        return parentSessionID, databaseID, backendID, beforeCommit(parentSessionID, databaseID) if beforeCommit is not None else None
 
-                ################################################################
-                # Allocate and upload only physical staging files
-                ################################################################
-                report(0.58, "Allocating derived checkpoint")
-                sessionID = cls.createDerivedCheckpoint(
-                    connection,
-                    postgres,
-                    createdBy,
-                    parentSessionID,
-                    checkpointName=checkpointName,
-                    description=description,
-                    ingestMethod=ingestMethod,
-                    contractVersion=contractVersion,
-                    modalities=modalities,
-                )
-                # the configured actions not run yet (see pglActionable._pendingRecord); set while the checkpoint is in progress
-                if pendingActions is not None:
-                    statement = sql.SQL("UPDATE {} SET meta = COALESCE(meta, '{{}}'::jsonb) || jsonb_build_object('pgl_pending', %s::jsonb) WHERE session_id = %s AND status = 'in_progress'").format(sessions)
-                    connection.execute(statement, (json.dumps(pendingActions), sessionID))
+            # ---- 2. reserve the checkpoint's ID and folder, then upload with no transaction open ----
+            report(0.40 if bundle is not None else 0.02, "Reserving the checkpoint")
+            request = cls._makePublicationRequest(database_id=databaseID, reservation_id=str(uuid.uuid4()), attempt_id=str(uuid.uuid4()), backend_id=backendID, created_by=createdBy,
+                                                  plan={"version": 1, "operation": "derived", "parentSessionID": parentSessionID})
+            credential = cls._issuePublicationWriterCredential(request["attempt_id"])
+            state = tracker["state"] = cls._PublicationProgress()
+            pendingRevisions, pending = [], {}
 
-                objectPrefix = f"session{sessionID:06d}"
+            # =============================================================
+            def export(record):
+                nonlocal bundle
+                requireUnchanged()
+                objectPrefix = record["object_prefix"]
                 destination = posixpath.join(destinationRoot, objectPrefix)
+                if bundle is None:
+                    # new matrices first (the staged manifest names their revisions); this connection only reads, outside transactions
+                    report(0.03, f"Uploading {len(products)} matrices")
+                    with connectionFactory() as connection:
+                        with connection.transaction(): validateConnection(connection)
+                        productRecords = cls._publishSessionMatrices(connection, postgres, session, products, createdBy=createdBy, backendID=backendID, filesystem=destinationFS, destinationRoot=destinationRoot,
+                                                                     progress=progress.section(0.03, 0.30) if progress is not None else None, matrixCache=matrixCache, pendingRevisions=pendingRevisions)
+                    bundle = stage(productRecords, progress.section(0.30, 0.50) if progress is not None else None)
+                report(0.50, "Resolving reused file identities in the database")
+                bundle["reusedFiles"] = resolveReuse(bundle)
+                manifest, manifestBytes, manifestHash, stagingRoot, reusedFiles = bundle["manifest"], bundle["manifestBytes"], bundle["manifestHash"], bundle["root"], bundle["reusedFiles"]
 
                 # Retain source/destination overlap protection.
                 for run in runs:
@@ -13053,7 +13077,6 @@ class pglDatabase(pglAccounts):
 
                 if destinationFS.exists(destination):
                     raise FileExistsError(destination)
-
                 destinationFS.makedirs(destination, exist_ok=False)
 
                 physicalRecords = [
@@ -13080,49 +13103,78 @@ class pglDatabase(pglAccounts):
                     "size_bytes": len(manifestBytes),
                 })
 
-                report(
-                    0.60,
-                    f"Uploading {len(physicalRecords)} files; "
-                    f"reusing {len(reusedFiles)} existing payload references",
-                )
-                transferProgress = progress.section(0.60, 0.82) if progress is not None else None
-
+                report(0.52, f"Uploading {len(physicalRecords)} files; reusing {len(reusedFiles)} existing payload references")
                 # all together (rsync over SSH where it is available, one batch hash check on the server), not a
                 # remote round trip or several per file
-                pglStorage.syncFiles(
+                synced = pglStorage.syncFiles(
                     stagingFS, stagingRoot, destinationFS, destination,
                     [{"key": record["name"], "sha256": record["sha256"], "size_bytes": record["size_bytes"]} for record in physicalRecords],
-                    progress=transferProgress,
+                    progress=progress.section(0.52, 0.88) if progress is not None else None,
                 )
+                # what was verified on the destination, by backend-relative key: registration does not hash it again
+                bundle["verified"] = {posixpath.join(objectPrefix, key): identity for key, identity in synced["verified"].items()}
+                return bundle
 
-                ################################################################
-                # Register complete logical contents and finish publication
-                ################################################################
-                cls._registerSessionBundleFiles(
-                    connection,
-                    postgres,
-                    sessionID,
-                    backendID,
-                    manifest,
-                    objectPrefix=objectPrefix,
-                    origin="derived",
-                    accessContext=access,
-                    reusedFiles=reusedFiles,
-                    requireLabelHistory=True,
-                    progress=progress.section(0.82, 0.95) if progress is not None else None,
-                )
-
+            # ---- 3. register it (one short transaction, under the session publication lock) ----
+            # =============================================================
+            def preparePublication(connection, record, artifact):
+                requireUnchanged()
+                report(0.88, "Acquiring checkpoint publication/lifecycle lock")
+                cls._acquireCheckpointPublicationLock(connection, postgres)
+                requireUser(connection)
+                if readBackend(connection)[0] != registeredRoot:
+                    raise ValueError("The destination storage changed while the checkpoint uploaded.")
+                readParent(connection)
+                report(0.89, "Checking reused files")
+                reusedFiles = cls._resolveCheckpointFileReuse(connection, postgres, artifact["references"]) if artifact["references"] else {}
+                if reusedFiles != artifact["reusedFiles"]:
+                    raise ValueError("Files this checkpoint reuses from earlier checkpoints changed while it uploaded (a checkpoint holding them may have been removed). Save it again.")
+                manifest, sessionID = artifact["manifest"], record["session_id"]
+                cls._registerPublishedMatrices(connection, postgres, pendingRevisions)
+                report(0.90, "Registering derived checkpoint")
+                cls.createDerivedCheckpoint(connection, postgres, createdBy, parentSessionID, checkpointName=checkpointName, description=description, ingestMethod=ingestMethod,
+                                            contractVersion=artifact["contractVersion"], modalities=artifact["modalities"], _sessionID=sessionID)
+                # the configured actions not run yet (see pglActionable._pendingRecord); set while the checkpoint is in progress
+                if pendingActions is not None:
+                    statement = sql.SQL("UPDATE {} SET meta = COALESCE(meta, '{{}}'::jsonb) || jsonb_build_object('pgl_pending', %s::jsonb) WHERE session_id = %s AND status = 'in_progress'").format(sessions)
+                    connection.execute(statement, (json.dumps(pendingActions), sessionID))
+                cls._registerSessionBundleFiles(connection, postgres, sessionID, backendID, manifest, objectPrefix=record["object_prefix"], origin="derived", accessContext=access, reusedFiles=reusedFiles,
+                                                requireLabelHistory=True, progress=progress.section(0.90, 0.96) if progress is not None else None, storedIdentities=artifact["verified"])
                 report(0.96, "Registering checkpoint matrix links")
-                cls._registerSessionProducts(connection, postgres, sessionID, productRecords)
-
+                cls._registerSessionProducts(connection, postgres, sessionID, artifact["productRecords"])
                 requireUnchanged()
                 for matrix in products.values(): pglStorage.requireSafeSave(matrix)
-
-                report(0.98, "Validating complete checkpoint inventory")
+                report(0.97, "Validating complete checkpoint inventory")
                 cls.completeDerivedCheckpoint(connection, postgres, sessionID, manifest)
+                return cls._PublicationDecision("published", sessionID, artifact["manifestHash"])
 
-                report(1, "Closing temporary staging and publication payload access")
-                return sessionID
+            # =============================================================
+            def beforeCommitHook(connection, decision):
+                pending["value"] = beforeCommit(decision.session_id, databaseID) if beforeCommit is not None else None
+                report(0.98, "Committing checkpoint transaction")
+
+            try:
+                decision = cls._publishReservedCheckpoint(connection_factory=connectionFactory, schema=postgres.databaseSchema, request=request, credential=credential, export=export,
+                                                          prepare_publication=preparePublication, before_commit=beforeCommitHook, validate_connection=validateConnection,
+                                                          lock_timeout_seconds=lockTimeoutSeconds, progress=state)
+            except BaseException:
+                cls._interruptPublicationAttempt(connectionFactory, postgres, credential, state)
+                raise
+            report(1, "Closing temporary staging and publication payload access")
+            return decision.session_id, databaseID, backendID, pending.get("value")
+
+    # ======================= _interruptPublicationAttempt ======================
+    @classmethod
+    def _interruptPublicationAttempt(cls, connectionFactory, postgres, credential, state):
+        """After a reserved save failed or was stopped before its final commit was attempted: mark its attempt interrupted, so that
+        cleanup may remove what it uploaded. Nothing if the final commit was attempted (its outcome may be uncertain) or nothing was
+        reserved. Best effort: if it cannot be marked, the folder stays protected until inspected."""
+        if not state.reservation_commit_confirmed or state.publication_commit_attempted: return
+        try:
+            with connectionFactory() as connection:
+                connection.execute(sql.SQL("SELECT {}.pgl_writer_operation(%s, %s, 'interrupt')").format(sql.Identifier(postgres.databaseSchema)), (credential.attempt_id, credential.secret))
+        except Exception as error:
+            pglMessages.warning(f"Could not mark the unfinished save's upload ({state.object_prefix}) as interrupted ({type(error).__name__}); cleanup keeps it until it is inspected.", level=1)
 
     ################################################################
     # Restore unopened derived-file references
@@ -15640,7 +15692,7 @@ class pglDatabase(pglAccounts):
     # MRI publication, and export. Changes to file roles, label verification,
     # or location registration belong here.
     @classmethod
-    def _registerSessionBundleFiles(cls, connection, postgres, sessionID, backendID, manifest, *, objectPrefix=None, objectKeys=None, storageOptions=None, origin="derived", accessContext=None, reusedFiles=None, requireLabelHistory=False, progress=None):
+    def _registerSessionBundleFiles(cls, connection, postgres, sessionID, backendID, manifest, *, objectPrefix=None, objectKeys=None, storageOptions=None, origin="derived", accessContext=None, reusedFiles=None, requireLabelHistory=False, progress=None, storedIdentities=None):
         """Register a staged raw/derived bundle and its verified labels.
 
         Verifies the manifest, modality descriptors, history, acquisition
@@ -15666,6 +15718,12 @@ class pglDatabase(pglAccounts):
             at objectKeys[name] (backend-relative; manifest.json included).
             Export uses objectKeys to register files at their mirrored source
             keys, where one stored object may back several logical names.
+
+        storedIdentities:
+            Optional {objectKey: {"sha256", "size_bytes"}} the caller measured
+            on the destination after uploading (pglStorage.syncFiles' verified),
+            for every newly stored file, so they are not hashed again here,
+            in the caller's transaction. Otherwise they are hashed in one batch.
 
         requireLabelHistory:
             True for new derived saves: history must carry label metadata that
@@ -15844,11 +15902,17 @@ class pglDatabase(pglAccounts):
                 # Verify every newly stored file in one batch before registering.
                 # Hash each stored object once, even when several names share it.
                 uploaded = {storedKey(record["name"]): record["size_bytes"] for record in records if record["name"] not in reusedFiles}
-                storedIdentities = cls._hashStoredObjects(
-                    connection, postgres, access, backendID, list(uploaded),
-                    progress=progress.section(0.05, 0.5) if progress is not None else None,
-                    expectedSizes=list(uploaded.values()),
-                )
+                if storedIdentities is not None:
+                    # measured after the upload, before this transaction (see the docstring)
+                    missing = [key for key in uploaded if key not in storedIdentities]
+                    if missing: raise ValueError(f"No stored identity was measured for {len(missing)} uploaded file(s), e.g. {missing[0]}.")
+                    storedIdentities = {key: storedIdentities[key] for key in uploaded}
+                else:
+                    storedIdentities = cls._hashStoredObjects(
+                        connection, postgres, access, backendID, list(uploaded),
+                        progress=progress.section(0.05, 0.5) if progress is not None else None,
+                        expectedSizes=list(uploaded.values()),
+                    )
 
                 # Reused links are metadata-only, so they get minimal weight.
                 work = [
@@ -16328,7 +16392,7 @@ class pglDatabase(pglAccounts):
     # ++++++++++++++++++++++++ _publishSessionMatrices ++++++++++++++++++++++++
     # Direct callers in this module: _saveDerivedSession.
     @classmethod
-    def _publishSessionMatrices(cls, connection, postgres, session, products, *, createdBy, backendID, filesystem, destinationRoot, progress=None, matrixCache=None):
+    def _publishSessionMatrices(cls, connection, postgres, session, products, *, createdBy, backendID, filesystem, destinationRoot, progress=None, matrixCache=None, pendingRevisions=None):
         """Publish working matrices and register revisions in caller transaction.
 
         products must be a snapshot from _snapshotSessionMatrices().
@@ -16351,6 +16415,12 @@ class pglDatabase(pglAccounts):
         so that once saved it is kept in the saved session's folder there
         (_cacheSavedMatrices) and read without downloading it again. The bundles
         are listed in session._stagedMatrixBundles ({revisionID: local folder}).
+
+        pendingRevisions (a list): upload only. Each new revision's row is
+        appended to it rather than inserted, for _registerPublishedMatrices in
+        the checkpoint's final transaction, so that no transaction is held
+        open while matrices upload. connection then only reads (it may be an
+        idle autocommit connection).
         """
 
         for label, value in (("createdBy", createdBy), ("backendID", backendID)):
@@ -16439,7 +16509,9 @@ class pglDatabase(pglAccounts):
             if progress is not None:
                 progress(None, f"Registering matrix revision: {productName}")
 
-            cls._insertMatrixRevision(connection, postgres, revisionID=revisionID, backendID=backendID, objectKey=objectKey, contractVersion="pgl.matrix.zarr.v1", descriptor=descriptor, createdBy=createdBy)
+            revision = dict(revisionID=revisionID, backendID=backendID, objectKey=objectKey, contractVersion="pgl.matrix.zarr.v1", descriptor=descriptor, createdBy=createdBy)
+            if pendingRevisions is not None: pendingRevisions.append(revision)
+            else: cls._insertMatrixRevision(connection, postgres, **revision)
             records.append({"name": productName, "matrixRevisionID": revisionID})
             if stagedBundle is not None: session._stagedMatrixBundles[revisionID] = stagedBundle
 
@@ -16452,6 +16524,17 @@ class pglDatabase(pglAccounts):
             pglStorage.requireSafeSave(matrix)
 
         return cls._publishedMatrixRecords(session, records)
+
+    # ======================== _registerPublishedMatrices =====================
+    @classmethod
+    def _registerPublishedMatrices(cls, connection, postgres, pendingRevisions):
+        """Insert the matrix revisions _publishSessionMatrices uploaded (its pendingRevisions), in the caller's transaction, once their
+        checkpoint is registered. Checks that each bundle's backend is still active. Does not commit."""
+        backends = sql.Identifier(postgres.databaseSchema, "storage_backends")
+        for revision in pendingRevisions:
+            active = connection.execute(sql.SQL("SELECT is_active FROM {} WHERE backend_id = %s FOR SHARE").format(backends), (revision["backendID"],)).fetchone()
+            if active != (True,): raise ValueError("The matrices' storage backend became missing or inactive while they were uploaded.")
+            cls._insertMatrixRevision(connection, postgres, **revision)
 
     # ++++++++++++++++++++++++++ _isRemoteStorage +++++++++++++++++++++++++++
     @staticmethod
@@ -18466,6 +18549,8 @@ class pglDatabase(pglAccounts):
 
                 with connection.transaction():
                     connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    # wait a bounded time for the lifecycle locks: an unbounded wait queues every later save, cleanup and schema update behind it
+                    connection.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(f"{int(postgres.lockTimeoutSeconds * 1000)}ms")))
                     deletedBy = cls.getOrCreateUser(connection, postgres, username) if deleted else None
                     changed = cls._setSessionDeleted(connection, postgres, sessionID, deleted=deleted, approvedSessionIDs=approvedSessionIDs, deletedBy=deletedBy)
 
@@ -18475,6 +18560,10 @@ class pglDatabase(pglAccounts):
 
         except cls._SessionLifecycleBlocked as error:
             pglMessages.warning(str(error), level=2)
+            return False
+
+        except psycopg.errors.LockNotAvailable:
+            pglMessages.warning(f"Could not {action} session {sessionID}: the database was busy (another change in progress elsewhere) for more than {postgres.lockTimeoutSeconds:g} s. Nothing changed; try again shortly.", level=2)
             return False
 
         except psycopg.Error as error:
@@ -29683,9 +29772,13 @@ class pglDatabase(pglAccounts):
     class _PublicationConnectionCancelled(Exception):
         pass
 
-    # ++++++++++++++++++++++ _saveReservedRawMRISession +++++++++++++++++++++++
+    # ++++++++++++++++++++++ _saveReservedRawSession +++++++++++++++++++++++
     @classmethod
-    def _saveReservedRawMRISession(cls, session, *, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10, replacesSessionID=None):
+    def _saveReservedRawSession(cls, session, *, settings=None, settingsName=None, backendID=None, storageOptions=None, sslRootCert=None, allowMissingMetadata=False, lockTimeoutSeconds=30.0, ioTimeoutSeconds=60, connectTimeoutSeconds=10, replacesSessionID=None):
+        """Save a raw MRI or MNE session (saveRawSession): its checkpoint ID and folder are reserved, its files uploaded and verified
+        with no database transaction open, then the checkpoint is registered in one short transaction under the session
+        publication lock (_publishReservedCheckpoint). A save that fails before that commit marks its attempt interrupted,
+        so that cleanup may remove what it uploaded."""
         from contextlib import contextmanager
         from copy import deepcopy
         from pathlib import PurePosixPath
@@ -29700,6 +29793,9 @@ class pglDatabase(pglAccounts):
         from .pglStorage import pglStorage
         from .pglDatabase import pglDatabaseAccess
         state = pglDatabase._PublicationProgress()
+        isMRI = getattr(session, 'mri', None) is not None
+        # each kind's raw contract (MNE: its files staged here first, then uploaded)
+        expectedContract = 'pgl.raw.session.v2' if isMRI else 'pgl.raw.session.v1'
         reference = cls._getBoundCheckpointReference(session)
         original_id = session.sessionID
         original_binding = deepcopy(session._checkpointBinding)
@@ -29766,7 +29862,8 @@ class pglDatabase(pglAccounts):
                 observed = cls._requireStableDatabaseIdentity(connection, postgres)
                 if observed != database_id:
                     raise ValueError('Database UUID changed during publication.')
-            request = pglDatabase._makePublicationRequest(database_id=database_id, reservation_id=str(uuid.uuid4()), attempt_id=str(uuid.uuid4()), backend_id=backendID, created_by=creator, plan={'version': 1, 'operation': 'raw_mri', 'scanUUIDs': [scan.uuid for scan in session.mri.scans], 'behaviorRunCount': len(session.runs or [])})
+            request = pglDatabase._makePublicationRequest(database_id=database_id, reservation_id=str(uuid.uuid4()), attempt_id=str(uuid.uuid4()), backend_id=backendID, created_by=creator, plan={'version': 1, 'operation': 'raw_mri', 'scanUUIDs': [scan.uuid for scan in session.mri.scans], 'behaviorRunCount': len(session.runs or [])} if isMRI else
+                                                           {'version': 1, 'operation': 'raw_mne', 'behaviorRunCount': len(session.runs or [])})
             credential = pglDatabase._issuePublicationWriterCredential(request['attempt_id'])
             with pglDatabaseAccess(postgres, {backendID: storageOptions or {}}) as access:
                 destination_fs, destination_root = access.resolve(backendID, registered_root)
@@ -29774,12 +29871,38 @@ class pglDatabase(pglAccounts):
                 def export(record):
                     require_unchanged()
                     destination = str(PurePosixPath(destination_root) / record['object_prefix'])
+                    if not isMRI: return exportMNE(record, destination)
                     result = cls.saveRawMRISessionFiles(session, destination, filesystem=destination_fs)
                     if result is None:
                         raise cls._PublicationRefused(f"MRI export was refused; see the exporter warning. Reserved session: {record['session_id']}.")
                     if result[0] != destination:
                         raise ValueError('Exporter returned a different destination.')
                     return result[1]
+
+                def exportMNE(record, destination):
+                    """MNE and behavioral contents exported to temporary staging here, then uploaded together and verified; returns the manifest."""
+                    from fsspec.implementations.local import LocalFileSystem
+                    from .pglProgress import pglProgress
+                    for run in session.runs or []:
+                        if run.filesystem is None:
+                            raise ValueError('Source run has no filesystem.')
+                        if run.filesystem == destination_fs and (posixpath.normpath(destination) == posixpath.normpath(run.fullDataPath) or posixpath.normpath(destination).startswith(posixpath.normpath(run.fullDataPath).rstrip('/') + '/')):
+                            raise ValueError('Checkpoint destination must be outside source run directories.')
+                    stagingFS = LocalFileSystem(skip_instance_cache=True)
+                    with TemporaryDirectory(prefix='pgl-raw-session-') as temporary, pglProgress('Saving raw session') as progress:
+                        progress(0, 'Exporting current MNE and behavioral contents to temporary staging')
+                        stagingRoot, manifest = cls.saveRawSessionFiles(session, Path(temporary) / 'bundle', filesystem=stagingFS, progress=progress.section(0, 0.2))
+                        manifestBytes = cls.encodeRawManifest(manifest)
+                        records = [*manifest['files'], {'name': 'manifest.json', 'sha256': hashlib.sha256(manifestBytes).hexdigest(), 'size_bytes': len(manifestBytes)}]
+                        destination_fs.makedirs(destination, exist_ok=False)
+                        for directory in manifest['directories']: destination_fs.makedirs(posixpath.join(destination, directory), exist_ok=True)
+                        progress(0.2, f'Uploading {len(records)} files')
+                        synced = pglStorage.syncFiles(stagingFS, stagingRoot, destination_fs, destination, [{'key': item['name'], 'sha256': item['sha256'], 'size_bytes': item['size_bytes']} for item in records], progress=progress.section(0.2, 1))
+                    # what was verified on the destination: registration does not hash it again
+                    verified[record['object_prefix']] = {posixpath.join(record['object_prefix'], key): identity for key, identity in synced['verified'].items()}
+                    return manifest
+
+                verified = {}
 
                 def prepare_publication(connection, record, manifest):
                     require_unchanged()
@@ -29793,7 +29916,7 @@ class pglDatabase(pglAccounts):
                     existing = connection.execute(sql.SQL("\n                        SELECT session_id, status, contract_version\n                        FROM {}\n                        WHERE origin = 'raw' AND manifest_hash = %s\n                          AND deleted_at IS NULL\n                        FOR SHARE\n                    ").format(sessions), (digest,)).fetchone()
                     if existing is not None:
                         existing_id, status, contract = existing
-                        if (status, contract) != ('complete', 'pgl.raw.session.v2'):
+                        if (status, contract) != ('complete', expectedContract):
                             raise ValueError('Matching checkpoint is incomplete or unsupported.')
                         inspected = None
                         with TemporaryDirectory(prefix='pgl-mri-duplicate-check-') as temporary:
@@ -29808,9 +29931,9 @@ class pglDatabase(pglAccounts):
                                         inspected.filesystem.close()
                         return pglDatabase._PublicationDecision('superseded', existing_id, digest)
                     session_id = record['session_id']
-                    modalities = (['behavior'] if session.runs else []) + ['mri']
-                    cls.createRawCheckpoint(connection, postgres, creator, modalities=modalities, contractVersion='pgl.raw.session.v2', sessionID=session_id, replacesSessionID=replacesSessionID)
-                    cls._registerSessionBundleFiles(connection, postgres, session_id, backendID, manifest, objectPrefix=record['object_prefix'], origin='raw', accessContext=access)
+                    modalities = (['behavior'] if (manifest['runs'] if not isMRI else session.runs) else []) + (['mri'] if isMRI else ['mne'])
+                    cls.createRawCheckpoint(connection, postgres, creator, modalities=modalities, contractVersion=expectedContract, sessionID=session_id, replacesSessionID=replacesSessionID)
+                    cls._registerSessionBundleFiles(connection, postgres, session_id, backendID, manifest, objectPrefix=record['object_prefix'], origin='raw', accessContext=access, storedIdentities=verified.get(record['object_prefix']))
                     verified_digest = cls._completeSessionBundleCheckpoint(connection, postgres, session_id, manifest, origin='raw')
                     if verified_digest != digest:
                         raise ValueError('Completion manifest identity changed.')
@@ -29821,7 +29944,12 @@ class pglDatabase(pglAccounts):
                     pending['binding'] = cls._prepareCheckpointBinding(decision.session_id, postgres, databaseID=database_id, databaseName=resolved.name)
                     pending['postgres'] = postgres.withTimeouts()
                 state = pglDatabase._PublicationProgress()
-                decision = pglDatabase._publishReservedCheckpoint(connection_factory=connection_factory, schema=postgres.databaseSchema, request=request, credential=credential, export=export, prepare_publication=prepare_publication, before_commit=before_commit, validate_connection=validate_connection, lock_timeout_seconds=lockTimeoutSeconds, progress=state)
+                try:
+                    decision = pglDatabase._publishReservedCheckpoint(connection_factory=connection_factory, schema=postgres.databaseSchema, request=request, credential=credential, export=export, prepare_publication=prepare_publication, before_commit=before_commit, validate_connection=validate_connection, lock_timeout_seconds=lockTimeoutSeconds, progress=state)
+                except BaseException:
+                    # failed or stopped before its final commit: what it uploaded may be cleaned up
+                    cls._interruptPublicationAttempt(connection_factory, postgres, credential, state)
+                    raise
             require_unchanged()
             session.sessionID = decision.session_id
             session._checkpointBinding = pending['binding']

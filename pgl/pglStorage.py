@@ -1567,8 +1567,11 @@ class pglStorage:
         (on the server over SSH). Mismatches are deleted and copied again
         with source and stored verification. A remaining mismatch raises.
 
-        Returns {"files", "bytes", "method", "repaired"}. Does not delete
-        destination files outside entries or register database records.
+        Returns {"files", "bytes", "method", "repaired", "verified"}: verified
+        maps each key to the identity found on the destination ({"sha256",
+        "size_bytes"}, equal to its entry's), so registration need not hash
+        the files again. Does not delete destination files outside entries or
+        register database records.
         """
         from fsspec.implementations.local import LocalFileSystem
         from .pglProgress import pglProgress
@@ -1583,7 +1586,7 @@ class pglStorage:
                 raise ValueError(f"One file key has two content identities: {key}")
 
         keys = sorted(identities)
-        result = {"files": len(keys), "bytes": sum(identity["size_bytes"] for identity in identities.values()), "method": None, "repaired": []}
+        result = {"files": len(keys), "bytes": sum(identity["size_bytes"] for identity in identities.values()), "method": None, "repaired": [], "verified": {}}
         if not keys: return result
 
         sourceRoot = sourceRoot.rstrip("/")
@@ -1624,6 +1627,8 @@ class pglStorage:
             destinationFilesystem.rm(posixpath.join(destinationRoot, key))
             copyOne(key, verifyStored=True)
             result["repaired"].append(key)
+        # every key now holds its expected identity (a repaired copy is verified as it is stored, or raises)
+        result["verified"] = {key: dict(identities[key]) for key in keys}
 
         if progress is not None: progress(1, f"{len(keys)} file(s) transferred and verified")
         return result
