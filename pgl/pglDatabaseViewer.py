@@ -2252,10 +2252,12 @@ class _pglImportPlansDialog(QDialog):
 class _pglApplyPipelineDialog(QDialog):
     """
     Apply pipeline… (a session's menu): which saved pipeline to run on the
-    session, and the name of the checkpoint its result is saved as, filled in
-    with the pipeline's name whenever one is chosen (and editable). The
-    pipelines are read on a thread as it opens. values() gives
-    (pipelineID, pipeline name, checkpoint name).
+    session, the name of the checkpoint its result is saved as, filled in
+    with the pipeline's name whenever one is chosen (and editable), and where
+    it runs: this computer, or the database's server when the database is
+    reached over SSH (pglActionRunnerSSH, with this computer's latest commit).
+    The pipelines are read on a thread as it opens. values() gives
+    (pipelineID, pipeline name, checkpoint name, host: None for this computer).
     """
     pipelinesRead = Signal(object, str)
 
@@ -2281,6 +2283,18 @@ class _pglApplyPipelineDialog(QDialog):
         self.nameField = QLineEdit()
         self.nameField.setPlaceholderText("the new checkpoint's name")
         form.addRow("Checkpoint name", self.nameField)
+        # where it runs: here, or on the database's server (it then goes on whatever happens to this computer)
+        self.runOn = QComboBox()
+        self.runOn.addItem("This computer", None)
+        server = postgres.sshHost if postgres.connectionTransport == "ssh" and postgres.sshHost else None
+        if server:
+            self.runOn.addItem(f"{server} (the database's server)", f"{postgres.sshUser}@{server}" if postgres.sshUser else server)
+            self.runOn.setToolTip(f"On {server}, the run goes on even if this computer sleeps or is closed. It runs this computer's latest commit of PGL "
+                                  f"(not changes that are not committed), in an environment made for runs there: check it with pglActionRunnerSSH.verify().")
+        else:
+            self.runOn.setToolTip("Runs on another computer need a database reached over SSH (its server runs them)")
+        self.runOn.setEnabled(server is not None)
+        form.addRow("Run on", self.runOn)
         layout.addLayout(form)
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.buttons.button(QDialogButtonBox.Ok).setText("Run")
@@ -2336,9 +2350,9 @@ class _pglApplyPipelineDialog(QDialog):
 
     # =====================================================================
     def values(self):
-        """(pipelineID, pipeline name, checkpoint name)."""
+        """(pipelineID, pipeline name, checkpoint name, host to run on or None for this computer)."""
         pipelineID, name = self.pipelines.currentItem().data(Qt.UserRole)
-        return pipelineID, name, self.nameField.text().strip()
+        return pipelineID, name, self.nameField.text().strip(), self.runOn.currentData()
 
 
 ###########################################################################
@@ -2353,6 +2367,8 @@ class _pglActionRunDialog(QDialog):
     """
     cancelRequested = Signal(int)
     dismissRequested = Signal(int)
+    # the end of a run's log, read on a thread (it may be on another computer): runID, text (None if it could not be read)
+    logRead = Signal(int, object)
     STEPMARKS = {"pending": ("·", "#7d838c"), "running": ("▶", "#e0b050"), "SUCCESS": ("✓", "#7ee787"), "FAILED": ("✗", "#ff7b72"),
                  "INTERRUPTED": ("■", "#8b9099"), "SKIPPED": ("–", "#8b9099")}
     LOGLINES = 30
@@ -2411,6 +2427,8 @@ class _pglActionRunDialog(QDialog):
         self.clock.setInterval(1000)
         self.clock.timeout.connect(self.showTimes)
         self.clock.start()
+        self.readingLog = False
+        self.logRead.connect(self.showLog)
         self.setRecord(record)
 
     # =====================================================================
@@ -2436,14 +2454,7 @@ class _pglActionRunDialog(QDialog):
         self.progressLabel.setVisible(bool(record["progressText"]) and condition in _pglActionRunBox.ACTIVE)
         self.errorText.setPlainText(record["error"] or "")
         self.errorText.setVisible(bool(record["error"]))
-        log = self.logTail(record)
-        self.logHeading.setText(f"End of its log ({os.path.basename(record['logPath'])}):" if log is not None else "")
-        self.logHeading.setToolTip(record["logPath"] or "")
-        self.logHeading.setVisible(log is not None)
-        self.logText.setVisible(log is not None)
-        if log is not None and log != self.logText.toPlainText():
-            self.logText.setPlainText(log)
-            self.logText.verticalScrollBar().setValue(self.logText.verticalScrollBar().maximum())
+        self.readLog(record)
         self.cancelButton.setEnabled(condition in ("starting", "running", "silent"))
         self.dismissButton.setEnabled(condition in ("succeeded", "failed", "cancelled", "lost"))
         self.showTimes()
@@ -2457,18 +2468,44 @@ class _pglActionRunDialog(QDialog):
         self.timeLabel.setText(text or "–")
 
     # =====================================================================
+    def readLog(self, record):
+        """Read the end of the run's log on a thread (showLog): on this computer, or on the one it runs on (pglActionRunnerSSH, over SSH). One read at a time."""
+        if self.readingLog or not record["logPath"]: return
+        self.readingLog = True
+        runID = record["runID"]
+
+        def read():
+            from .pglActionRunner import pglActionRunner
+            try:
+                text = pglActionRunner._runners.get(record["runner"], pglActionRunner)._readLog(record)
+            except Exception:
+                text = None
+            try:
+                self.logRead.emit(runID, text)
+            except RuntimeError:
+                pass  # The window closed meanwhile.
+        Thread(target=read, name="pglActionRunLog", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, object)
+    def showLog(self, runID, text):
+        """The end of the run's log (readLog), shown if it could be read."""
+        self.readingLog = False
+        if runID != self.record["runID"]: return
+        log = self.logTail(text)
+        self.logHeading.setText(f"End of its log ({os.path.basename(self.record['logPath'])}" + (f" on {self.record['host']}" if self.record["runner"] != "local" else "") + "):" if log is not None else "")
+        self.logHeading.setToolTip(self.record["logPath"] or "")
+        self.logHeading.setVisible(log is not None)
+        self.logText.setVisible(log is not None)
+        if log is not None and log != self.logText.toPlainText():
+            self.logText.setPlainText(log)
+            self.logText.verticalScrollBar().setValue(self.logText.verticalScrollBar().maximum())
+
+    # =====================================================================
     @classmethod
-    def logTail(cls, record):
-        """The last lines of the run's log, if it is on this computer; else None."""
-        import socket
-        if not record["logPath"] or record["host"] != socket.gethostname(): return None
-        try:
-            with open(record["logPath"], "rb") as log:
-                log.seek(0, os.SEEK_END)
-                log.seek(max(0, log.tell() - 16000))
-                text = log.read().decode("utf-8", errors="replace")
-        except OSError:
-            return None
+    def logTail(cls, text):
+        """The last lines of a log's end (as _readLog gives it), or None."""
+        if text is None: return None
         # progress bars rewrite their line: keep what each line ended as
         lines = [line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n")]
         return "\n".join(lines[-cls.LOGLINES:])
@@ -6990,20 +7027,26 @@ class pglDatabaseViewer(QDialog):
         if postgres is None: return
         dialog = _pglApplyPipelineDialog(self, sessionID, postgres)
         if dialog.exec() != QDialog.Accepted: return
-        pipelineID, name, checkpointName = dialog.values()
+        pipelineID, name, checkpointName, host = dialog.values()
         generation, settingsName = self.sessionGeneration, self.databaseName()
 
         def start():
-            from .pglActionRunner import pglActionRunnerLocal
+            from .pglActionRunner import pglActionRunnerLocal, pglActionRunnerSSH
             with pglMessages.collectWarnings() as warnings:
                 try:
-                    runID = pglActionRunnerLocal(pipeline=pipelineID, sessionID=sessionID, checkpointName=checkpointName, settingsName=settingsName).start()
+                    if host is None: runID = pglActionRunnerLocal(pipeline=pipelineID, sessionID=sessionID, checkpointName=checkpointName, settingsName=settingsName).start()
+                    else: runID = pglActionRunnerSSH(pipeline=pipelineID, sessionID=sessionID, checkpointName=checkpointName, settingsName=settingsName, host=host).start()
                 except Exception as error:
                     runID = None
                     pglMessages.warning(pglMessages.formatError(error))
-            problem = "" if runID is not None else "\n\n".join(warnings) or "The run could not be started."
+            if runID is None:
+                failure, problem = f"Pipeline {name!r} did not start on session {sessionID}", "\n\n".join(warnings) or "The run could not be started."
+            else:
+                # started, but without code changed here and not committed: say so
+                notes = [warning for warning in warnings if "not committed" in warning]
+                failure, problem = f"Pipeline {name!r} started on {host}", "\n\n".join(notes)
             try:
-                self.actionRunRequestDone.emit(generation, f"Pipeline {name!r} did not start on session {sessionID}", problem)
+                self.actionRunRequestDone.emit(generation, failure, problem)
             except RuntimeError:
                 pass  # The viewer closed meanwhile (the run, if it started, goes on).
         Thread(target=start, name="pglApplyPipeline", daemon=True).start()

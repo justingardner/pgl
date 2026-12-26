@@ -360,6 +360,7 @@ class _pglNetworkActivity:
     roundTrips = {}         # host: seconds
     speeds = {}             # (host, "download" or "upload"): bytes per second
     failures = {}           # host: {"error": why, "time": when (time.time())}, until a connection to it succeeds
+    failureCount = 0        # failures recorded so far (failureMark), so work can tell whether one happened while it ran
     # transfers smaller than this mostly measure latency, so they do not set the speed
     MEASURE_MIN_BYTES = 256 * 1024
     # the live speed is measured between pieces of data arriving over about this many recent seconds,
@@ -454,6 +455,28 @@ class _pglNetworkActivity:
         text = error if isinstance(error, str) else (str(error).strip().splitlines() or [type(error).__name__])[0]
         with cls._lock:
             cls.failures[host or ""] = {"error": text, "time": time.time()}
+            cls.failureCount += 1
+
+    # =====================================================================
+    @classmethod
+    def failureMark(cls):
+        """A mark to compare with later (failedSince): whether a connection failed after it, even if a later one worked."""
+        with cls._lock: return cls.failureCount
+
+    # =====================================================================
+    @classmethod
+    def failedSince(cls, mark):
+        """Whether a connection failed or dropped after failureMark() returned mark."""
+        with cls._lock: return cls.failureCount > mark
+
+    # =====================================================================
+    @classmethod
+    def lastFailure(cls):
+        """The most recent failure still standing, as (host, error), or None."""
+        with cls._lock:
+            if not cls.failures: return None
+            host, failure = max(cls.failures.items(), key=lambda item: item[1]["time"])
+            return host, failure["error"]
 
     # =====================================================================
     @classmethod

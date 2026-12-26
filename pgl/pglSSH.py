@@ -7,12 +7,14 @@
 ################################################################
 
 import atexit
+import functools
 import io
 import os
 import posixpath
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,34 @@ from fsspec.mapping import FSMap
 
 from .pglMessages import pglMessages
 from .pglProgress import _pglNetworkActivity
+
+
+# =========================================================================
+# DROPPED CONNECTIONS, REPORTED AS NETWORK ACTIVITY
+# =========================================================================
+
+# +++++++++++++++++++++++++++ _droppedConnection ++++++++++++++++++++++++++++
+def _droppedConnection(error):
+    """Whether an SFTP or SSH error means the connection failed (it dropped, timed out or closed), not that the request
+    was refused (e.g. a missing file, which raises an OSError with an errno)."""
+    if isinstance(error, (EOFError, paramiko.SSHException, ConnectionError, TimeoutError, socket.timeout)): return True
+    return isinstance(error, OSError) and getattr(error, "errno", None) is None and "closed" in str(error).lower()
+
+
+# +++++++++++++++++++++++++++++ _reportsDrops +++++++++++++++++++++++++++++++
+def _reportsDrops(method):
+    """Decorate a method that talks to the server: a dropped connection is reported (_pglNetworkActivity.recordFailure, for status
+    displays and for runs that wait for the network to come back), then raised as before."""
+    @functools.wraps(method)
+    def reporting(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except Exception as error:
+            if _droppedConnection(error):
+                host = getattr(self, "_host", None) or getattr(self, "_accessConfiguration", {}).get("host", "")
+                _pglNetworkActivity.recordFailure(host, error)
+            raise
+    return reporting
 
 
 # =========================================================================
@@ -95,6 +125,7 @@ class _pglSFTPFile(io.BufferedIOBase):
         return True
 
     # +++++++++++++++++++++++++++++++ read ++++++++++++++++++++++++++++++++++
+    @_reportsDrops
     def read(self, size=-1):
         """Read bytes while holding the shared SFTP lock.
 
@@ -160,6 +191,7 @@ class _pglSFTPFile(io.BufferedIOBase):
         return len(content)
 
     # +++++++++++++++++++++++++++++++ write +++++++++++++++++++++++++++++++++
+    @_reportsDrops
     def write(self, content):
         """Write bytes under the shared lock and return an ordinary byte count.
 
@@ -295,6 +327,7 @@ class _pglSFTPClient:
         self._host = host
 
     # +++++++++++++++++++++++++++++++ open ++++++++++++++++++++++++++++++++++
+    @_reportsDrops
     def open(self, filename, mode="rb", bufsize=-1):
         """Open a file with exclusive-mode and write-count compatibility.
 
@@ -315,6 +348,7 @@ class _pglSFTPClient:
         return self.open(filename, mode=mode, bufsize=bufsize)
 
     # +++++++++++++++++++++++++++ listdir_iter ++++++++++++++++++++++++++++++
+    @_reportsDrops
     def listdir_iter(self, path=".", read_aheads=50):
         """Return a local iterator after synchronously collecting the listing.
 
@@ -363,7 +397,11 @@ class _pglSFTPClient:
                 args = tuple(arguments)
 
             with self._ioLock:
-                return target(*args, **kwargs)
+                try:
+                    return target(*args, **kwargs)
+                except Exception as error:
+                    if _droppedConnection(error): _pglNetworkActivity.recordFailure(self._host, error)
+                    raise
 
         return invoke
 
@@ -825,6 +863,7 @@ class pglSSHFilesystem(SFTPFileSystem):
         self.ftp = _pglSFTPClient(sftp, self._ioLock, host=self._accessConfiguration["host"])
 
     # +++++++++++++++++++++++++++++++ _open +++++++++++++++++++++++++++++++++
+    @_reportsDrops
     def _open(self, path, mode="rb", block_size=None, **kwargs):
         """Open a binary file protected by the shared SFTP operation lock.
 
@@ -855,6 +894,7 @@ class pglSSHFilesystem(SFTPFileSystem):
             return self.ftp.open(path, mode, bufsize=0)
 
     # +++++++++++++++++++++++++++++ makedirs +++++++++++++++++++++++++++++++
+    @_reportsDrops
     def makedirs(self, path, exist_ok=False, mode=511):
         """Create a directory and any missing parents.
 
@@ -884,12 +924,14 @@ class pglSSHFilesystem(SFTPFileSystem):
             if not (exist_ok and self.isdir(path)): raise
 
     # +++++++++++++++++++++++++++ serverSHA256 ++++++++++++++++++++++++++++++
+    @_reportsDrops
     def serverSHA256(self, path):
         """Hash one stored file on the server; see serverSHA256Many."""
         identities = self.serverSHA256Many([path])
         return None if identities is None else identities[0]
 
     # +++++++++++++++++++++++++ serverSHA256Many ++++++++++++++++++++++++++++
+    @_reportsDrops
     def serverSHA256Many(self, paths, *, batchSize=200, batchBytes=256 * 1024 * 1024, parallel=4):
         """Hash stored files on the server instead of downloading them.
 
@@ -949,6 +991,7 @@ class pglSSHFilesystem(SFTPFileSystem):
         return [{"sha256": digest, "size_bytes": sizes[path]} for path, digest in zip(paths, digests)]
 
     # +++++++++++++++++++++++++++++ readMany ++++++++++++++++++++++++++++++++
+    @_reportsDrops
     def readMany(self, paths, sizes):
         """Read several whole files with one remote command; returns their bytes or None.
 

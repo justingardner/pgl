@@ -14,6 +14,11 @@ Already installed? Add --update:
 
 Only the PGL Database and PGL Launcher apps (Applications folder, Start menu or desktop menu):
     python install.py --apps
+
+An environment at a folder of its own, with PGL's dependencies but not PGL itself (as
+pglActionRunnerSSH.setup() makes for runs on another computer, which run PGL from a
+checkout of the run's commit):
+    python install.py --prefix ~/.pgl/runner/env --no-editable
 PGL Launcher is installed on macOS only: runs need mglMetal, which is macOS only.
 
 macOS graphics and acquisition are omitted automatically on Linux and Windows.
@@ -119,6 +124,17 @@ def main():
         action="store_true",
         help="Install only the PGL Database and PGL Launcher apps, for an existing pgl environment.",
     )
+    parser.add_argument(
+        "--prefix",
+        default=None,
+        metavar="PATH",
+        help="Make (or update) the environment at this folder instead of the environment named pgl. The apps are not installed.",
+    )
+    parser.add_argument(
+        "--no-editable",
+        action="store_true",
+        help="Install PGL's dependencies only, not PGL itself (run PGL from a checkout on PYTHONPATH).",
+    )
     args = parser.parse_args()
 
     if args.apps:
@@ -131,9 +147,12 @@ def main():
         parser.error(f"unknown --omit feature(s): {', '.join(repr(feature) for feature in sorted(unknown))}. Choose mri, mne, macos, or apps.")
 
     if sys.platform != "darwin": omitted.add("macos")
-    buildNative = "macos" not in omitted
+    # an environment at a folder (e.g. the action runner's) gets no apps: they would start the pgl environment's PGL
+    if args.prefix is not None: omitted.add("apps")
+    buildNative = "macos" not in omitted and not args.no_editable
     conda = findConda()
     if buildNative: checkNativeRequirements()
+    environment = ["--prefix", str(Path(args.prefix).expanduser())] if args.prefix is not None else ["--name", "pgl"]
 
     # Override any inherited setting in the editable-install subprocess.
     buildEnv = os.environ.copy()
@@ -142,15 +161,19 @@ def main():
     with TemporaryDirectory(prefix="pgl-environments-") as temporaryDir:
         yamlPath = Path(temporaryDir) / "environment.yml"
         yamlPath.write_text(renderEnvironment(omit=omitted - {"apps"}), encoding="utf-8")
-        print("\nInstalling PGL in pgl", flush=True)
-        run([conda, "env", "update" if args.update else "create", "--name", "pgl", "--file", str(yamlPath)])
-        run([
-            conda, "run", "--no-capture-output", "--name", "pgl", "python",
-            "-m", "pip", "install", "--no-deps", "--no-build-isolation", "-e", str(ROOT),
-        ], env=buildEnv)
+        print(f"\nInstalling PGL in {environment[1]}", flush=True)
+        run([conda, "env", "update" if args.update else "create", *environment, "--file", str(yamlPath)])
+        if not args.no_editable:
+            run([
+                conda, "run", "--no-capture-output", *environment, "python",
+                "-m", "pip", "install", "--no-deps", "--no-build-isolation", "-e", str(ROOT),
+            ], env=buildEnv)
 
     if "apps" not in omitted: installApps(conda)
 
+    if args.prefix is not None:
+        print(f"\nInstallation complete: {environment[1]}")
+        return
     print("\nInstallation complete. Activate the environment with:\n    conda activate pgl")
     if sys.platform == "darwin": print("Open the database viewer with the PGL Database app (or pglDatabase), and the pgl launcher with the PGL Launcher app (or pglLauncher).")
     else: print("Open the database viewer with the PGL Database app (or pglDatabase). PGL Launcher is installed on macOS only, since runs need mglMetal.")
