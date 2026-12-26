@@ -390,6 +390,11 @@ class pglPostgresTransport:
             "sslmode": postgres.databaseSSLMode,
             "autocommit": True,
             "application_name": f"pgl:{getpass.getuser()}@{socket.gethostname()}:pid={os.getpid()}"[:63],
+            # every lock wait is bounded (lockTimeoutSeconds), so nothing queues behind a wait that never ends (waits meant to
+            # last longer retry in steps and say so: pglPostgres.lockTables, lockWaitReporter); keepalives, so a lost client's
+            # locks are released within about a minute (sessionOptions)
+            "options": postgres.sessionOptions,
+            **pglPostgres.KEEPALIVE_OPTIONS,
         }
 
         if sslRootCert:
@@ -799,6 +804,16 @@ class pglPostgres(pglTraitSettings):
     @property
     def lockTimeoutSeconds(self):
         return getattr(self, "_lockTimeoutSeconds", 30.0)
+
+    @property
+    def sessionOptions(self):
+        """Server settings for each connection (libpq options): every lock wait bounded to lockTimeoutSeconds, and TCP
+        keepalives, so a server notices within about a minute that a client lost power or network, rolling back its
+        transaction and releasing its locks (by default it waits about two hours)."""
+        return f"-c lock_timeout={int(self.lockTimeoutSeconds * 1000)} -c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3"
+
+    # libpq keepalives: a client notices a lost server within about a minute too
+    KEEPALIVE_OPTIONS = {"keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3}
 
     @property
     def ioTimeoutSeconds(self):
@@ -1658,7 +1673,7 @@ class pglPostgres(pglTraitSettings):
                         if databaseUser == self.adminUser:
                             connection = self._adminConnect(password, database)
                         else:
-                            connection = psycopg.connect(host=self.postgresHost, port=self.postgresPort, dbname=database, user=databaseUser, password=password, connect_timeout=self.connectTimeoutSeconds, sslmode="prefer", autocommit=True)
+                            connection = psycopg.connect(host=self.postgresHost, port=self.postgresPort, dbname=database, user=databaseUser, password=password, connect_timeout=self.connectTimeoutSeconds, sslmode="prefer", autocommit=True, options=self.sessionOptions, **self.KEEPALIVE_OPTIONS)
 
                     except psycopg.OperationalError as error:
                         passwordRejected = error.sqlstate == "28P01" or "password authentication failed" in str(error).lower()
@@ -2533,6 +2548,8 @@ class pglPostgres(pglTraitSettings):
         started = time.monotonic()
         deadline = started + timeoutSeconds
         reportedWait = False
+        # what is waited for, and who holds it, for the status while it lasts
+        reportWait = pglPostgres.lockWaitReporter(connection, description, advisoryName=lockName)
 
         while True:
             if reportedWait and time.monotonic() >= deadline:
@@ -2555,6 +2572,7 @@ class pglPostgres(pglTraitSettings):
                 pglMessages.message(f"Waiting for {description}: another database session holds a conflicting lock (timeout: {timeoutSeconds:g} s)...")
                 reportedWait = True
                 reportLockOwners()
+            reportWait()
 
             remaining = deadline - time.monotonic()
 
@@ -2594,7 +2612,7 @@ class pglPostgres(pglTraitSettings):
         self._requireLocalConfiguration()
         self._validateValues()
 
-        connection = psycopg.connect(host=self.postgresHost, port=self.postgresPort, dbname=database, user=self.adminUser, password=password, connect_timeout=self.connectTimeoutSeconds, sslmode="prefer", autocommit=True)
+        connection = psycopg.connect(host=self.postgresHost, port=self.postgresPort, dbname=database, user=self.adminUser, password=password, connect_timeout=self.connectTimeoutSeconds, sslmode="prefer", autocommit=True, options=self.sessionOptions, **self.KEEPALIVE_OPTIONS)
 
         try:
             self._verifyServerConnection(connection)
@@ -3498,6 +3516,9 @@ fi
             for record in records:
                 pglMessages.message(f"Table-lock holder: {pglDatabase._formatPostgresLock(record)} | table lock: {record['tableLockMode']}", wrapText=False)
 
+        # what is waited for, and who holds it, for the status while it lasts
+        reportWait = self.lockWaitReporter(connection, description, schema=self.databaseSchema, progress=progress, tables=[tableName])
+
         while True:
             if reportedWait and time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out after {timeoutSeconds:g} s waiting for {description}.")
@@ -3515,6 +3536,8 @@ fi
                     pglMessages.message(f"Waiting for {description} (timeout: {timeoutSeconds:g} s)...")
                     reportOwners()
 
+                reportWait()
+
                 remaining = deadline - time.monotonic()
 
                 if remaining > 0:
@@ -3524,3 +3547,121 @@ fi
                     pglMessages.message(f"Acquired {description} after {time.monotonic() - started:.1f} s.")
 
                 return
+
+    # =====================================================================
+    # Waiting for locks: brief, bounded, and said so while it lasts
+    # =====================================================================
+    @staticmethod
+    def _formatWait(seconds):
+        """A wait or age in words for a status: 12 s, 4 min, 3 h 57 min."""
+        seconds = max(0, int(seconds))
+        if seconds < 60: return f"{seconds} s"
+        if seconds < 3600: return f"{seconds // 60} min"
+        return f"{seconds // 3600} h {seconds % 3600 // 60} min"
+
+    # =====================================================================
+    @classmethod
+    def describeLockHolders(cls, connection, *, schema=None, tables=None, advisoryName=None, advisoryKey=None):
+        """Who holds what this connection waits for, as a phrase for a status, e.g. "action run 7 on Clunker-3.local (in a
+        transaction for 3 h 57 min)", or None if no holder is visible. tables: the tables (names in this schema) waited for;
+        advisoryName or advisoryKey: an advisory lock's name (acquireTransactionLock) or bigint key; none of these: the oldest other open transaction in this
+        database. schema: the PGL schema (its action_runs name the runs; None: the first schema that has them). Runs in a savepoint, so a failed lookup never disturbs the caller's transaction."""
+        from psycopg.rows import tuple_row
+        columns = "a.pid, a.application_name, extract(epoch FROM clock_timestamp() - a.xact_start)"
+        if tables:
+            statement, parameters = f"""
+                SELECT DISTINCT {columns}, a.xact_start FROM pg_locks AS l JOIN pg_stat_activity AS a ON a.pid = l.pid
+                JOIN pg_class AS c ON c.oid = l.relation JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                WHERE l.locktype = 'relation' AND l.granted AND l.pid <> pg_backend_pid() AND n.nspname = %s AND c.relname = ANY(%s)
+                ORDER BY a.xact_start NULLS LAST""", (schema, list(tables))
+        elif advisoryName is not None or advisoryKey is not None:
+            statement, parameters = f"""
+                SELECT DISTINCT {columns}, a.xact_start FROM pg_locks AS l JOIN pg_stat_activity AS a ON a.pid = l.pid
+                CROSS JOIN (SELECT {'hashtextextended(%s, 0)' if advisoryName is not None else '%s::bigint'} AS lock_key) AS requested
+                WHERE l.locktype = 'advisory' AND l.granted AND l.pid <> pg_backend_pid()
+                  AND l.classid::bigint = ((requested.lock_key >> 32) & 4294967295::bigint) AND l.objid::bigint = (requested.lock_key & 4294967295::bigint)
+                ORDER BY a.xact_start NULLS LAST""", (advisoryName if advisoryName is not None else advisoryKey,)
+        else:
+            statement, parameters = f"""
+                SELECT {columns}, a.xact_start FROM pg_stat_activity AS a
+                WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() AND (a.xact_start IS NOT NULL OR a.state IS NULL)
+                ORDER BY a.xact_start NULLS LAST""", ()
+        try:
+            with connection.transaction():
+                with connection.cursor(row_factory=tuple_row) as cursor:
+                    rows = cursor.execute(statement, parameters).fetchall()
+                    if not rows: return None
+                    pid, client, age, _ = rows[0]
+                    # a pgl client names its host and process (connect): an action run, when that process is one
+                    who = f"database process {pid}"
+                    match = re.fullmatch(r"pgl:[^@]*@(.+):pid=([0-9]+)", client or "")
+                    if match:
+                        who = f"a pgl process on {match.group(1)} (pid {match.group(2)})"
+                        try:
+                            with connection.transaction():
+                                runsSchema = schema or (cursor.execute("SELECT n.nspname FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace WHERE c.relname = 'action_runs' AND c.relkind = 'r' ORDER BY n.nspname LIMIT 1").fetchone() or [None])[0]
+                                if runsSchema is None: raise psycopg.errors.UndefinedTable("no action runs")
+                                runs = sql.Identifier(runsSchema, "action_runs")
+                                run = cursor.execute(sql.SQL("SELECT run_id FROM {} WHERE state IN ('starting', 'running') AND host = %s AND pid = %s ORDER BY run_id DESC LIMIT 1").format(runs),
+                                                     (match.group(1), int(match.group(2)))).fetchone()
+                            if run is not None: who = f"action run {run[0]} on {match.group(1)}"
+                        except psycopg.Error:
+                            pass  # an older schema, or no permission to read runs
+                    elif client:
+                        who = f"{client} (database process {pid})"
+                    if age is not None: who += f" (in a transaction for {cls._formatWait(age)})"
+                    if len(rows) > 1: who += f" and {len(rows) - 1} other{'s' if len(rows) > 2 else ''}"
+                    return who
+        except psycopg.Error:
+            return None
+
+    # =====================================================================
+    @classmethod
+    def lockWaitReporter(cls, connection, description, *, schema=None, progress=None, tables=None, advisoryName=None, advisoryKey=None, intervalSeconds=1.0):
+        """A function to call after each try that found a lock held: it says, at most once per intervalSeconds, what is
+        waited for, who holds it and for how long so far ("Waiting for a database lock (checkpoint publication), held by
+        action run 7 on Clunker-3.local (in a transaction for 3 h 57 min): 12 s so far"), to progress (a pglProgress) and to
+        _pglStage (the viewer's status, a run's activity), so a status never names work that is still waiting to start."""
+        from .pglProgress import _pglStage
+        started = time.monotonic()
+        state = {"next": started, "holder": None, "lookedUp": None}
+
+        def report():
+            now = time.monotonic()
+            if now < state["next"]: return
+            state["next"] = now + intervalSeconds
+            # who holds it, looked up again every few seconds (holders change)
+            if state["lookedUp"] is None or now - state["lookedUp"] >= 5 * intervalSeconds:
+                state["holder"], state["lookedUp"] = cls.describeLockHolders(connection, schema=schema, tables=tables, advisoryName=advisoryName, advisoryKey=advisoryKey), now
+            text = f"Waiting for a database lock ({description})" + (f", held by {state['holder']}" if state["holder"] else "") + f": {cls._formatWait(now - started)} so far"
+            if progress is not None:
+                try: progress(None, text)
+                except Exception: pass  # a display problem must never stop the work
+            _pglStage.report(text)
+        return report
+
+    # =====================================================================
+    def lockTables(self, connection, tables, mode="EXCLUSIVE", *, description=None, timeoutSeconds=None, progress=None, pollSeconds=0.25):
+        """Lock tables (names in this schema; views too) in mode for the rest of the caller's transaction, waiting at most
+        timeoutSeconds (default lockTimeoutSeconds; math.inf: until they are free) while others hold them. Each try is NOWAIT
+        in a savepoint, so a wait never queues later requests behind this one, and while it waits it says so, with who holds
+        them (lockWaitReporter). Raises psycopg.errors.LockNotAvailable when the time is up."""
+        from psycopg.pq import TransactionStatus
+        if connection.info.transaction_status != TransactionStatus.INTRANS:
+            raise RuntimeError("lockTables() requires an active explicit transaction.")
+        if mode not in ("ACCESS SHARE", "ROW SHARE", "ROW EXCLUSIVE", "SHARE UPDATE EXCLUSIVE", "SHARE", "SHARE ROW EXCLUSIVE", "EXCLUSIVE", "ACCESS EXCLUSIVE"):
+            raise ValueError(f"Unknown lock mode: {mode}")
+        tables = list(tables)
+        timeoutSeconds = self.lockTimeoutSeconds if timeoutSeconds is None else timeoutSeconds
+        statement = sql.SQL("LOCK TABLE {} IN " + mode + " MODE NOWAIT").format(sql.SQL(", ").join(sql.Identifier(self.databaseSchema, name) for name in tables))
+        report = self.lockWaitReporter(connection, description or f"{', '.join(tables)} tables", schema=self.databaseSchema, progress=progress, tables=tables)
+        deadline = time.monotonic() + timeoutSeconds
+        while True:
+            try:
+                with connection.transaction():
+                    connection.execute(statement)
+                return
+            except psycopg.errors.LockNotAvailable:
+                if time.monotonic() >= deadline: raise
+                report()
+                time.sleep(min(pollSeconds, max(0.0, deadline - time.monotonic())))

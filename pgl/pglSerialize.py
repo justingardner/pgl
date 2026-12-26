@@ -285,8 +285,28 @@ class pglSerialize:
                 posixpath.splitext(fileName)[0] + ".json",
             )
 
-            with filesystem.open(filename, "w", encoding="utf-8") as file:
-                file.write(self.toJSON(filename=filename))
+            text = self.toJSON(filename=filename)
+            from fsspec.implementations.local import LocalFileSystem
+            if isinstance(filesystem, LocalFileSystem):
+                # written beside it, then moved over it in one step, so a write stopped part way (a crash, a full disk)
+                # never leaves a truncated settings file
+                import os
+                import tempfile
+                localName = filesystem._strip_protocol(filename)
+                handle, temporary = tempfile.mkstemp(dir=os.path.dirname(localName) or ".", prefix=".pgl-", suffix=".json.tmp")
+                try:
+                    with os.fdopen(handle, "w", encoding="utf-8") as file:
+                        file.write(text)
+                    try: os.chmod(temporary, os.stat(localName).st_mode & 0o777)
+                    except FileNotFoundError: os.chmod(temporary, 0o644)
+                    os.replace(temporary, localName)
+                except BaseException:
+                    try: os.unlink(temporary)
+                    except OSError: pass
+                    raise
+            else:
+                with filesystem.open(filename, "w", encoding="utf-8") as file:
+                    file.write(text)
 
             return True
 

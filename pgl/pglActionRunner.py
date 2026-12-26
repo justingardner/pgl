@@ -523,7 +523,9 @@ class pglActionRunner(HasTraits):
                         if sessionID is None: raise _pglRunFailed(said(f"Checkpoint {checkpointName!r} could not be saved" + (f"; checkpoint {latest()} holds what was done before." if saved or resume else ".")))
                         previous = saved[:] + leftover[:]
                         saved[:] = [sessionID]
-                        reporter.send(resultSessionID=sessionID, urgent=True)
+                        # the run's record names the new checkpoint before the one it replaces is removed, so a run stopped
+                        # in between never names a removed checkpoint
+                        reporter.persist(f"recording checkpoint {sessionID}", lambda: reporter.report(resultSessionID=sessionID), isFailure=lambda done: not done, ending=True)
                         discard(previous)
 
                 if reporter.cancelRequested: raise KeyboardInterrupt
@@ -1399,10 +1401,11 @@ pgl_trylock() {
     def _remote(cls, host, script, arguments=(), *, timeout=None, interactive=True):
         """Run a shell script on host (/bin/sh, whatever the login shell), with arguments ($1, $2, ...), over a shared SSH connection
         (see _sshCommand). interactive False: never log in with a password (and Duo) for it, raising instead when that is needed
-        (for checks made in the background, e.g. whether a run is alive). Returns the subprocess.CompletedProcess (text)."""
+        (for checks made in the background, e.g. whether a run is alive). Returns the subprocess.CompletedProcess (text; bytes that
+        are not UTF-8, e.g. a character cut in two by tail -c, read as \ufffd rather than failing the whole read)."""
         command, name = cls._sshCommand(host, interactive=interactive)
         command += [name, "/bin/sh -s -- " + shlex.join(arguments)]
-        return subprocess.run(command, input=script, capture_output=True, text=True, timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
+        return subprocess.run(command, input=script, capture_output=True, text=True, errors="replace", timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
 
     # =====================================================================
     @classmethod
@@ -2212,6 +2215,19 @@ class _pglRunReporter:
             self.send(progressText=event.get("text"), **({"progressFraction": min(1.0, max(0.0, float(fraction)))} if fraction is not None else {}))
         elif kind == "stage":
             self.send(progressText=event.get("text"))
+
+    # =====================================================================
+    def report(self, **fields):
+        """Write fields to the run's record now, over a short connection of its own (the reporting thread keeps its own);
+        True once written. For what must be recorded before the run goes on, e.g. the checkpoint that now holds its work,
+        before the one it replaces is removed. Raises if the database cannot be reached (persist tries again)."""
+        from .pglDatabase import pglDatabase
+        with self.postgres.connect() as connection:
+            if connection is None: raise RuntimeError("The database connection was refused (no saved password?).")
+            pglDatabase._reportActionRun(connection, self.postgres, self.runID, fields)
+        with self.lock:
+            for key in fields: self.pending.pop(key, None)
+        return True
 
     # =====================================================================
     def send(self, urgent=False, **fields):

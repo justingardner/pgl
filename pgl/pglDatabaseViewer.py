@@ -302,6 +302,7 @@ class _pglCheckpointBox(_pglBox):
     origin, acquiredAt, createdAt, checkpointName, runs, pending, ...).
     stopped: whether its actions waiting to run have no run at work on them.
     ending: how the run that saved it ended ("cancelled", "failed"), or None.
+    endedRun: that run's record (its error goes in the tooltip), or None.
     """
     RAWCOLORS = ("#27354a", "#4a6fa5")
     STOPPEDCOLORS = ("#3d2626", "#d0605a")
@@ -312,7 +313,7 @@ class _pglCheckpointBox(_pglBox):
     QA_WIDTH = 6
 
     # =====================================================================
-    def __init__(self, record, stopped=False, ending=None):
+    def __init__(self, record, stopped=False, ending=None, endedRun=None):
         self.record = record
         self.sessionID = record["sessionID"]
         if record["origin"] == "raw": self.COLORS = self.RAWCOLORS
@@ -323,7 +324,10 @@ class _pglCheckpointBox(_pglBox):
         self.ending = ending if self.stopped else None
         title, detail = self.describe(record, self.ending)
         tooltip = self.tooltip(record)
-        if self.stopped: tooltip += "\nStopped: no run is at work on it. Right-click it to continue running it; its History view edits the steps waiting."
+        if self.stopped and self.ending and endedRun is not None:
+            error = (endedRun.get("error") or "").strip()
+            tooltip += f"\nRun {endedRun['runID']} {self.ending}" + (f": {error.splitlines()[0]}" if error else "")
+        if self.stopped: tooltip += "\nStopped: no run is at work on it. Right-click it to continue running it (or show the run that stopped); its History view edits the steps waiting."
         qa = record.get("qa")
         if qa and qa["state"] != "cleared":
             when = self.formatTime(qa["setAt"].astimezone()) if qa.get("setAt") is not None else "?"
@@ -861,7 +865,7 @@ class _pglSessionGraph(QGraphicsView):
 
             width, height = _pglCheckpointBox.WIDTH, _pglCheckpointBox.HEIGHT
             for key, (column, row, rootIndex) in positions.items():
-                box = _pglActionRunBox(runRecords[key]) if key in runRecords else _pglCheckpointBox(byID[key], stopped=self.isStopped(byID[key]), ending=self.endingOf(byID[key]))
+                box = _pglActionRunBox(runRecords[key]) if key in runRecords else _pglCheckpointBox(byID[key], stopped=self.isStopped(byID[key]), ending=self.endingOf(byID[key]), endedRun=self.endedRun(byID[key]))
                 box.setPos(self.MARGIN + column * (width + self.HGAP), self.MARGIN + row * (height + self.VGAP) + rootIndex * self.ROOTGAP)
                 if key not in runRecords: box.setSelected(key in selected)
                 self.scene().addItem(box)
@@ -931,27 +935,34 @@ class _pglSessionGraph(QGraphicsView):
 
     # =====================================================================
     def drawnRuns(self, byID):
-        """The runs drawn as boxes (byID: the sessions shown, by sessionID): all but those cancelled (the checkpoint a cancelled run saved
-        last says so instead), and those that failed (or were lost) on a checkpoint no longer there (continued, so replaced, or deleted).
-        A run that failed before saving anything stays, until removed (Remove running)."""
+        """The runs drawn as boxes (byID: the sessions shown, by sessionID): those at work, and those that ended with nothing else
+        to say so. Not those cancelled, failed or lost on a checkpoint with steps waiting: it says how they ended instead (red, "Failed:
+        <name>"; its tooltip has the error, its menu Show run), and Continue running goes on from it. A run that failed before saving
+        anything (or with nothing waiting on its checkpoint) stays, until removed (Remove running)."""
         def drawn(run):
             if run["condition"] == "cancelled": return False
             if run["condition"] not in ("failed", "lost"): return True
             home = run.get("resultSessionID") if run.get("resultSessionID") is not None else (run["inputSessionID"] if self.resumed(run) else None)
-            return home is None or (home in byID and not byID[home].get("deleted"))
+            return home is None or (home in byID and not byID[home].get("deleted") and not byID[home].get("pending"))
         return [run for run in self.actionRuns if drawn(run)]
 
     # =====================================================================
     def endingOf(self, record):
-        """How the newest run that ended on a checkpoint (that saved it last, or ran the steps waiting on it without saving another)
-        ended: "cancelled", "failed" (or lost), or None."""
+        """How the newest run that ended on a checkpoint (endedRun) ended: "cancelled", "failed" (or lost), or None."""
+        run = self.endedRun(record)
+        if run is None: return None
+        return "cancelled" if run["condition"] == "cancelled" else "failed"
+
+    # =====================================================================
+    def endedRun(self, record):
+        """The newest run that ended on a checkpoint (that saved it last, or ran the steps waiting on it without saving another):
+        cancelled, failed or lost; None if there is none (or it was removed)."""
         sessionID, newest = record["sessionID"], None
         for run in self.actionRuns:
             if run["condition"] not in ("cancelled", "failed", "lost"): continue
             if run.get("resultSessionID") == sessionID or (run.get("resultSessionID") is None and run["inputSessionID"] == sessionID and _pglSessionGraph.resumed(run)):
                 if newest is None or run["runID"] > newest["runID"]: newest = run
-        if newest is None: return None
-        return "cancelled" if newest["condition"] == "cancelled" else "failed"
+        return newest
 
     # =====================================================================
     @staticmethod
@@ -3280,6 +3291,8 @@ class _pglLineagePage(QWidget):
 ###########################################################################
 class pglDatabaseViewer(QDialog):
     statusReady = Signal(int, str, bool, object)
+    # what a slow status step (a schema update) is doing now, e.g. waiting for a database lock: (its status generation, text)
+    statusStage = Signal(int, str)
     sessionsReady = Signal(int, str, object, str)
     # the experiments read again after sessions were deleted or undeleted: (its read's number, (session generation, _readExperimentSummaries or None))
     experimentsRead = Signal(int, object)
@@ -3703,6 +3716,7 @@ class pglDatabaseViewer(QDialog):
 
         self.statusGeneration = 0
         self.statusReady.connect(self.showStatus, Qt.QueuedConnection)
+        self.statusStage.connect(self.showStatusStage, Qt.QueuedConnection)
         self.reconnectDone.connect(self.receiveReconnect, Qt.QueuedConnection)
         # a lost connection (connectionFailures): when the viewer connected (failures before it do not count), the server and
         # why while it is lost (else None), the status bar's text while connected (to show again once it is back), and what
@@ -3846,9 +3860,13 @@ class pglDatabaseViewer(QDialog):
 
         # =================================================================
         def check():
+            def stage(text):
+                """What the schema update is doing now (_pglStage), for the status bar."""
+                try: self.statusStage.emit(generation, f"Updating schema: {text}")
+                except RuntimeError: pass  # the viewer closed meanwhile
             try:
                 if migrateTarget is not None:
-                    detail, failed, action = self.updatePostgresSchema(name, migrateTarget, password)
+                    with _pglStage.listen(stage): detail, failed, action = self.updatePostgresSchema(name, migrateTarget, password)
                 else:
                     detail, failed, action = self.checkPostgres(name, startTarget)
             except Exception as error:
@@ -4012,6 +4030,13 @@ class pglDatabaseViewer(QDialog):
                 progress.setRange(0, 0)
         # so do pipelines being saved, with what they are doing (and for how long): reading a history is not a transfer
         for request in self.pipelineSaves: self.showPipelineSaveStage(request, activity)
+
+    # =====================================================================
+    def showStatusStage(self, generation, text):
+        """The status bar's text while a status step is under way (statusStage): what it is doing, or what it waits for."""
+        if generation != self.statusGeneration: return
+        self.statusLabel.setText(self.statusText(text, False))
+        self.statusLabel.setToolTip(text)
 
     # =====================================================================
     def showStatus(self, generation, detail, failed, action=None):
@@ -8168,6 +8193,12 @@ class pglDatabaseViewer(QDialog):
             continueRun.setToolTip(f"Run the {_pglCheckpointBox.pendingText(record['pending'])} waiting on it, from {record['pending'].get('next')}" if stopped
                                    else "Undelete the session first" if deleted else "A run is at work on it")
             continueRun.setEnabled(stopped and self.connectedPostgres is not None)
+        # the run that stopped on it (its box is not drawn: this checkpoint says how it ended), for its error and log
+        endedRun = self.sessionGraph.endedRun(record) if record.get("pending") and self.sessionGraph.isStopped(record) else None
+        showRun = None
+        if endedRun is not None:
+            showRun = menu.addAction(f"Show run {endedRun['runID']}")
+            showRun.setToolTip(f"How run {endedRun['runID']} ended, with its error and log")
         # QA flags (pglAccounts.py), as this login's permissions allow
         menu.addSeparator()
         qaMenu = menu.addMenu("QA")
@@ -8189,6 +8220,7 @@ class pglDatabaseViewer(QDialog):
         if chosen is savePipeline: self.saveSessionPipeline(record)
         elif chosen is applyPipeline: self.applyPipeline(record)
         elif chosen is not None and chosen is continueRun: self.continueRun(record)
+        elif chosen is not None and chosen is showRun: self.showActionRunSession(endedRun)
         elif chosen in qaActions: self.setSessionQA(record, qaActions[chosen])
         elif chosen is qaColors: self.editQAColors()
 
