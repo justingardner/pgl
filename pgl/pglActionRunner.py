@@ -668,7 +668,8 @@ class pglActionRunner(HasTraits):
         runCommand.add_argument("runID", type=int)
         runCommand.add_argument("--settingsName", default=None)
         runCommand.add_argument("--log", default=None, help="where this process's output goes (recorded with the run)")
-        connectionHelp = "-: read how to reach the database from standard input (one line of JSON, see pglActionRunner._connectionFor), instead of a settings profile here"
+        connectionHelp = ("-: read how to reach the database from standard input (one line of JSON, see pglActionRunner._connectionFor), instead of a settings profile here; "
+                          "or a file it is in (read, then deleted: a Sherlock batch job's)")
         runCommand.add_argument("--connection", default=None, help=connectionHelp)
         launchCommand = commands.add_parser("launch", help="start a recorded run in a process of its own on this computer, as pglActionRunnerLocal.start() does (pglActionRunnerSSH starts runs this way)")
         launchCommand.add_argument("runID", type=int)
@@ -680,7 +681,7 @@ class pglActionRunner(HasTraits):
         checkCommand.add_argument("--out", required=True, help="where to write what was found (JSON)")
         checkCommand.add_argument("--detach", action="store_true", help="check in a process of its own (on macOS, in the desktop session, where the keychain is)")
         arguments = parser.parse_args(argv)
-        connection = sys.stdin.readline() if arguments.connection == "-" else None
+        connection = sys.stdin.readline() if arguments.connection == "-" else cls._takeConnectionFile(arguments.connection) if arguments.connection else None
         if arguments.command == "launch":
             return 0 if pglActionRunnerLocal._startHere(arguments.runID, arguments.settingsName, connection=connection) else 1
         if arguments.command == "check" and arguments.detach:
@@ -714,7 +715,25 @@ class pglActionRunner(HasTraits):
             if mark is not None:
                 try: mark.unlink()
                 except OSError: pass
+            # the run's own login ends with it
+            if pglPostgres._suppliedLogin and settings is not None:
+                from .pglDatabase import pglDatabase
+                postgres = pglPostgres.fromSettings(settings=settings)
+                if postgres is not None: pglDatabase._endRunLogin(postgres)
         return 0 if resultSessionID is not None else 1
+
+    # =====================================================================
+    @staticmethod
+    def _takeConnectionFile(path):
+        """How to reach the database, from a file a batch job was given (see pglActionRunnerSherlock._launch), which is then deleted. None if it is not there."""
+        try:
+            file = Path(path)
+            text = file.read_text(encoding="utf-8").splitlines()[0]
+        except (OSError, IndexError):
+            return None
+        try: file.unlink()
+        except OSError: pass
+        return text
 
     # =====================================================================
     @staticmethod
@@ -733,11 +752,13 @@ class pglActionRunner(HasTraits):
 
     # =====================================================================
     @classmethod
-    def _connectionFor(cls, host, settingsName):
+    def _connectionFor(cls, host, settingsName, *, runID=None, requireRunLogin=False):
         """How a run (or check) on host reaches the database, handed to it (one line of JSON, read with _receiveConnection), so that
         it needs no settings profile, keychain or desktop login there: this computer's settings profile settingsName (with the user
         name of whoever started it), its databasePath made local when host is the database's server (which then reaches the database
-        and its files directly), and the database password saved here, if any. Raises if the profile cannot be read."""
+        and its files directly), and a login. For run runID that is a login of its own (pglAccounts._createRunLogin), acting as the
+        account that started it, which ends with the run; for a check, or on a database without run logins (requireRunLogin: raise
+        instead), the database password saved here, if any. Raises if the profile cannot be read."""
         from urllib.parse import unquote, urlsplit
         from .pglDatabase import pglDatabase
         from .pglPostgres import pglPostgres
@@ -749,7 +770,13 @@ class pglActionRunner(HasTraits):
         location, name = urlsplit(str(profile.databasePath).strip()), str(host).rpartition("@")[2].lower()
         servers = {(location.hostname or "").lower(), (postgres.sshHost or "").lower() if postgres.connectionTransport == "ssh" else ""} - {""}
         if location.scheme in ("ssh", "sftp") and name in servers: data["databasePath"] = unquote(location.path)
-        return json.dumps({"settings": data, "user": postgres.databaseUser, "password": postgres._readSavedPassword(postgres.databaseUser)})
+        login = pglDatabase._createRunLogin(postgres, runID) if runID is not None else None
+        if login is not None:
+            return json.dumps({"settings": data, "user": login[0], "password": login[1], "login": login[0]})
+        if requireRunLogin:
+            raise RuntimeError("this database has no run logins yet, which a run that waits in a queue needs (it is given a login of its own rather than your password): "
+                               "apply its pending migrations (Update schema in the database viewer) and start the run again")
+        return json.dumps({"settings": data, "user": postgres.loginUser, "password": postgres._readSavedPassword(postgres.loginUser)})
 
     # =====================================================================
     @classmethod
@@ -759,6 +786,8 @@ class pglActionRunner(HasTraits):
         from .pglPostgres import pglPostgres
         data = json.loads(text)
         if data.get("user") and data.get("password"): pglPostgres._suppliedPasswords[data["user"]] = data["password"]
+        # a run's own login (see pglAccounts._createRunLogin), used instead of the settings' account
+        if data.get("login"): pglPostgres._suppliedLogin = data["login"]
         return pglDatabaseSettings.fromJSONdict(data["settings"])
 
     # =====================================================================
@@ -1100,7 +1129,7 @@ class pglActionRunnerSSH(pglActionRunner):
 cd "$runner/code/$1" || exit 3
 touch "$runner/code/$1" "$env"
 export PGL_RUNNER_INUSE="$runner/inuse" PGL_RUNNER_COMMIT="$1" PGL_RUNNER_ENVIRONMENT="$envName"
-connection={shlex.quote(self._connectionFor(self.host, self.settingsName))}
+connection={shlex.quote(self._connectionFor(self.host, self.settingsName, runID=runID))}
 printf '%s\\n' "$connection" | PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -m pgl.pglActionRunner launch "$2" --connection -
 '''
         else:
@@ -1815,9 +1844,11 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     a compute node once Slurm starts it; until then the run is starting, for up to START_SECONDS. Cancel cancels a job still
     waiting, and interrupts one running. Its output goes to ~/.pgl/runner/logs there.
 
-    The run reads the database with Sherlock's settings profile of the same name, on a compute node, where no one can answer a
-    prompt: that profile must reach the database without one (verify() checks it). Sherlock is not approved for high-risk data
-    (PHI): run only on de-identified data.
+    The run needs no settings profile or saved password on Sherlock. As it is submitted, it is handed this computer's settings
+    settingsName and a login of its own for the run (pglAccounts._createRunLogin: it acts as your database account, so what it saves
+    is recorded as yours, and it ends with the run), in a file in ~/.pgl/runner/logins that only you can read, which the job reads
+    and deletes as it starts. The database must accept connections from Sherlock's compute nodes (verify() checks it from a login
+    node). Sherlock is not approved for high-risk data (PHI): run only on de-identified data.
 
     Example:
         pglActionRunnerSherlock.verify("jdoe@login.sherlock.stanford.edu", settingsName="lagavulin", partition="normal")
@@ -1828,9 +1859,9 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     HOST = "login.sherlock.stanford.edu"
     PASSWORD_REQUIRED = True
     DUO = True
-    # a batch job starts when Slurm starts it, perhaps days on, long after whatever started it could hand it how to reach the database:
-    # it uses a settings profile of the same name on Sherlock (until runs get logins of their own)
-    HANDS_CONNECTION = False
+    # a batch job starts when Slurm starts it, perhaps days on: it is handed how to reach the database in a file only its owner can read,
+    # with a login of its own (pglAccounts._createRunLogin) that ends with the run, never the password of whoever started it
+    HANDS_CONNECTION = True
     # environments are made with Setup (on a login node), not by the first run
     AUTO_ENVIRONMENT = False
     # a batch job can wait in Slurm's queue for a long time before it starts
@@ -1873,25 +1904,32 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     # =====================================================================
     def _launch(self, runID):
         """Submit the run as a batch job (sbatch): its script runs python -m pgl.pglActionRunner run there, from the commit's checkout,
-        with the runs' environment, its output to ~/.pgl/runner/logs/run<runID>-<token>.log."""
-        script = self._codePrelude(self._commit) + r'''
+        with the runs' environment, its output to ~/.pgl/runner/logs/run<runID>-<token>.log. How it reaches the database, with the run's
+        own login, is in ~/.pgl/runner/logins/run<runID>-<token>.json (only its owner can read it), which the job deletes as it starts."""
+        connection = self._connectionFor(self.host, self.settingsName, runID=runID, requireRunLogin=True)
+        script = self._codePrelude(self._commit) + f"\nconnection={shlex.quote(connection)}\n" + r'''
 commit="$1"; runID="$2"; job="pgl-run$2-$3"
 cd "$runner/code/$commit" || exit 3
 touch "$runner/code/$commit" "$env"
 mkdir -p "$runner/logs"
+# the run's login (sent in this script over SSH, never on a command line); files of jobs that never started are deleted after their logins expire
+mkdir -p "$runner/logins" && chmod 700 "$runner/logins"
+find "$runner/logins" -type f -mtime +15 -delete 2>/dev/null
+login="$runner/logins/run$runID-$3.json"
+(umask 077 && printf '%s\n' "$connection" > "$login") || exit 4
 # the batch script (the same for every run: written whole, then moved into place, as others may submit meanwhile)
 cat > "$runner/sherlockRun.sh.$$" <<'PGL_RUN_END'
 #!/bin/sh
-# a pipeline run on Sherlock (pglActionRunnerSherlock), as a batch job: runner commit runID log settingsName environment
+# a pipeline run on Sherlock (pglActionRunnerSherlock), as a batch job: runner commit runID log settingsName environment connectionFile
 cd "$1/code/$2" || exit 3
 export PYTHONPATH="$PWD" PATH="$1/envs/$6/bin:$PATH" PYTHONUNBUFFERED=1 MPLBACKEND=Agg
 export PGL_RUNNER_INUSE="$1/inuse" PGL_RUNNER_COMMIT="$2" PGL_RUNNER_ENVIRONMENT="$6"
-exec "$1/envs/$6/bin/python" -m pgl.pglActionRunner run "$3" --log "$4" ${5:+--settingsName "$5"}
+exec "$1/envs/$6/bin/python" -m pgl.pglActionRunner run "$3" --log "$4" ${5:+--settingsName "$5"} ${7:+--connection "$7"}
 PGL_RUN_END
 chmod +x "$runner/sherlockRun.sh.$$" && mv -f "$runner/sherlockRun.sh.$$" "$runner/sherlockRun.sh"
 log="$runner/logs/run$runID-$3.log"
 sbatch --parsable --job-name="$job" --partition="$4" --time="$5" --cpus-per-task="$6" --mem="$7" --output="$log" --open-mode=append --chdir="$HOME" \
-    "$runner/sherlockRun.sh" "$runner" "$commit" "$runID" "$log" "$8" "$envName"
+    "$runner/sherlockRun.sh" "$runner" "$commit" "$runID" "$log" "$8" "$envName" "$login" || { rm -f "$login"; exit 5; }
 '''
         result = self._remote(self.host, script, [self._commit, str(runID), self._jobToken, self.partition, self.timeLimit, str(self.cpus), self.memory, self.settingsName or ""], timeout=120)
         if result.returncode != 0:

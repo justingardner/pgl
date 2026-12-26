@@ -1250,7 +1250,11 @@ class pglPostgres(pglTraitSettings):
         filename = posixpath.join(directory.rstrip("/") + "/", cls.CONFIGURATION_FILENAME)
 
         try:
-            return cls.load(filename, filesystem=filesystem, storageOptions=storageOptions)
+            postgres = cls.load(filename, filesystem=filesystem, storageOptions=storageOptions)
+            # the settings' account (pglAccounts.py), or a run's login (handed to it, see pglActionRunner._receiveConnection)
+            from .pglAccounts import _pglAccountRoles
+            postgres._loginUser = cls._suppliedLogin or _pglAccountRoles.accountRole(postgres, getattr(resolvedSettings, "account", ""))
+            return postgres
         except FileNotFoundError:
             pglMessages.warning(
                 f"No PostgreSQL configuration was found in the configured databasePath: {filename}\n"
@@ -1768,7 +1772,7 @@ class pglPostgres(pglTraitSettings):
         """
         import hashlib
 
-        databaseUser = self.databaseUser if user is None else user
+        databaseUser = self.loginUser if user is None else user
 
         if not isinstance(databaseUser, str) or not databaseUser.strip() or "\x00" in databaseUser:
             raise ValueError("Database username must be a nonempty string without NUL.")
@@ -1796,10 +1800,18 @@ class pglPostgres(pglTraitSettings):
     # passwords this process was handed (database user: password), e.g. by the program that started a run on another computer
     # (pglActionRunnerSSH), which has no keychain of its own there: used before the keychain, held in memory only
     _suppliedPasswords = {}
+    # the login this process was handed (a run's, see pglAccounts._createRunLogin): used instead of the settings' account
+    _suppliedLogin = ""
+
+    # +++++++++++++++++++++++++++++++ loginUser +++++++++++++++++++++++++++++++
+    @property
+    def loginUser(self):
+        """The PostgreSQL login of ordinary connections: the settings' account (pglAccounts.py), else the shared login databaseUser."""
+        return getattr(self, "_loginUser", "") or self.databaseUser
 
     def _readSavedPassword(self, user, *, local=False):
         """Read a saved credential (one handed to this process first, see _suppliedPasswords), or return None without blocking a prompt."""
-        supplied = pglPostgres._suppliedPasswords.get(self.databaseUser if user is None else user)
+        supplied = pglPostgres._suppliedPasswords.get(self.loginUser if user is None else user)
         if supplied: return supplied
         service, databaseUser = self._passwordStoreIdentity(user=user, local=local)
         store = self._passwordStore()
@@ -2202,7 +2214,7 @@ class pglPostgres(pglTraitSettings):
         if self.connectionTransport == "ssh" and not self.sshHost:
             raise RuntimeError("No SSH hostname is available. Load configuration from an ssh:// URL or specify sshHost.")
 
-        databaseUser = self.databaseUser if user is None else user
+        databaseUser = self.loginUser if user is None else user
         service, databaseUser = self._passwordStoreIdentity(user=databaseUser)
 
         if getattr(self, "_configurationLoadedRemotely", False):
@@ -2211,8 +2223,12 @@ class pglPostgres(pglTraitSettings):
 
         store = self._passwordStore() if rememberPassword or (useSavedPassword and not explicitPassword) else None
         fromSavedPassword = False
+        # a password this process was handed (a run's, see _suppliedPasswords): used first, never saved or removed from the keychain
+        fromSupplied = False
 
-        if not explicitPassword and store is not None and useSavedPassword:
+        if not explicitPassword and useSavedPassword and pglPostgres._suppliedPasswords.get(databaseUser):
+            password, fromSupplied = pglPostgres._suppliedPasswords[databaseUser], True
+        elif not explicitPassword and store is not None and useSavedPassword:
             try:
                 password = store.get_password(service, databaseUser)
                 fromSavedPassword = bool(password)
@@ -2257,7 +2273,10 @@ class pglPostgres(pglTraitSettings):
                         if not passwordRejected:
                             raise
 
-                        if fromSavedPassword:
+                        if fromSupplied:
+                            pglPostgres._suppliedPasswords.pop(databaseUser, None)
+                            pglMessages.warning(f"PostgreSQL rejected the password this process was given for {databaseUser!r}.", level=0)
+                        elif fromSavedPassword:
                             try:
                                 store.delete_password(service, databaseUser)
                             except Exception as deleteError:
@@ -2268,7 +2287,7 @@ class pglPostgres(pglTraitSettings):
                             pglMessages.warning(f"PostgreSQL rejected the password for {databaseUser!r}. Try again, or press Enter without typing to cancel.", level=0)
 
                         password = None
-                        fromSavedPassword = False
+                        fromSavedPassword = fromSupplied = False
                         continue
                     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                         # e.g. an SSH tunnel that could not be opened, or timed out
@@ -2306,7 +2325,7 @@ class pglPostgres(pglTraitSettings):
                 if currentSchema != self.databaseSchema:
                     raise RuntimeError(f"Cannot access configured schema: {self.databaseSchema}")
 
-                if rememberPassword and store is not None and not fromSavedPassword:
+                if rememberPassword and store is not None and not fromSavedPassword and not fromSupplied:
                     try:
                         store.set_password(service, databaseUser, password)
                     except Exception as error:
@@ -3029,12 +3048,15 @@ fi
                 role = connection.execute("SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolcanlogin FROM pg_roles WHERE rolname = %s", (self.databaseUser,)).fetchone()
 
                 if role is not None:
-                    if any(role[:5]) or not role[5]:
-                        raise RuntimeError("Application role has unexpected privileges or cannot log in.")
+                    # it cannot log in when an admin turned the shared login off (pglAccounts.setSharedLogin)
+                    if any(role[:5]):
+                        raise RuntimeError("Application role has unexpected privileges.")
 
-                    memberships = connection.execute("SELECT parent.rolname FROM pg_auth_members membership JOIN pg_roles member ON member.oid = membership.member JOIN pg_roles parent ON parent.oid = membership.roleid WHERE member.rolname = %s", (self.databaseUser,)).fetchall()
+                    # it is a member of its account's login and group roles (pglAccounts.py), and of nothing else
+                    from .pglAccounts import _pglAccountRoles
+                    memberships = [name for (name,) in connection.execute("SELECT parent.rolname FROM pg_auth_members membership JOIN pg_roles member ON member.oid = membership.member JOIN pg_roles parent ON parent.oid = membership.roleid WHERE member.rolname = %s", (self.databaseUser,)).fetchall()]
 
-                    if memberships:
+                    if any(not _pglAccountRoles.isAccountsRole(self, name) for name in memberships):
                         raise RuntimeError(f"Application role has memberships requiring review: {memberships}")
 
                 owner = connection.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (self.databaseName,)).fetchone()
@@ -3099,9 +3121,13 @@ fi
 
             # Verifies and saves a new password, or retrieves/retries an
             # existing one. No setup SQL is rerun on authentication failure.
-            with self._localConnect(user=self.databaseUser, database=self.databaseName, password=applicationPassword) as connection:
-                if connection is None:
-                    return False
+            # The shared login can't be checked when it is turned off.
+            if role is not None and not role[5]:
+                pglMessages.message(f"The shared login {self.databaseUser} is turned off (Accounts in the database viewer), so it was not checked.")
+            else:
+                with self._localConnect(user=self.databaseUser, database=self.databaseName, password=applicationPassword) as connection:
+                    if connection is None:
+                        return False
 
         finally:
             applicationPassword = None
@@ -3367,6 +3393,7 @@ fi
 
         copied = type(self).fromJSONdict(self.toJSONdict())
         copied._configurationLoadedRemotely = getattr(self, "_configurationLoadedRemotely", False)
+        copied._loginUser = getattr(self, "_loginUser", "")
         copied._lockTimeoutSeconds = float(lockTimeoutSeconds)
         copied._ioTimeoutSeconds = ioTimeoutSeconds
         copied._connectTimeoutSeconds = connectTimeoutSeconds

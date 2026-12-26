@@ -3554,6 +3554,41 @@ class pglSession(pglActionable, pglHelp):
 
         return pglActions.saveNotebook.execute(session=self, checkpointName=checkpointName or "", notebookFile=notebookFile, outputName=outputName, confirm=bool(confirm), saveSession=saveSession, cacheDirectory=cacheDirectory)
 
+    # +++++++++++++++++++++++++++++++++ setQA +++++++++++++++++++++++++++++++++
+    def setQA(self, state, comment=""):
+        """Flag this session's quality assurance (QA) in its database.
+
+        state is "done" (QA was done) or "issue" (a problem, said in
+        comment), which need the qa permission, or "passed" or "cleared"
+        (earlier flags no longer apply), which need qaManage. Flags are kept
+        as history and belong to the session, so every checkpoint of it
+        shares them; the database viewer colors sessions by their latest.
+        Returns True if it was flagged.
+
+        Example:
+            session.setQA("issue", "Run 3 has no eye data")
+            session.setQA("passed")
+        """
+        from .pglDatabase import pglDatabase
+        return pglDatabase._setQA(self, state, comment)
+
+    # +++++++++++++++++++++++++++++++++ getQA +++++++++++++++++++++++++++++++++
+    def getQA(self):
+        """This session's QA flags (see setQA).
+
+        Returns:
+            dict: state (the latest flag's: "done", "issue", "passed",
+            "cleared", or None if it has none), comment, setBy, setAt, and
+            history (every flag, oldest first: dicts of state, comment,
+            setBy, setAt and sessionID, the checkpoint flagged). None if they
+            could not be read (with a warning).
+
+        Example:
+            print(session.getQA()["state"])
+        """
+        from .pglDatabase import pglDatabase
+        return pglDatabase._getQA(self)
+
     # +++++++++++++++++++++++++++++ exportBIDS +++++++++++++++++++++++++++++++
     def exportBIDS(self, destination, *, subjectLabel=None, sessionLabel=None, anatomy=True, fieldMaps=True, derivatives=False, authors=None, license=None, scanIndices=None, segmentNum=0, cacheDirectory=None):
         """Save #4: Export this session's MRI scans and trial events as a BIDS dataset.

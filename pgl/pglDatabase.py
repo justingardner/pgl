@@ -35,6 +35,7 @@ from traitlets import Instance, List, Unicode, default
 from .pglSettings import pglSettingsManager
 from .pglDialog import pglDialogs
 from .pglProgress import pglProgress, _pglStage
+from .pglAccounts import pglAccounts, _pglAccountRoles
 
 # -------------------------------------------------------------------------
 # Public read-only PostgreSQL availability handling
@@ -83,7 +84,8 @@ class pglDatabaseSettings(pglTraitSettings):
     name = Unicode("default", help="Display name for these settings")
     databasePath = Unicode("~/data/pgl", isPath=True, help="Directory containing the PostgreSQL configuration, server log, and database files. Supports ~ for the home directory.")
     cacheDir = Unicode("~/data/pgl/cache", help="Local directory for files downloaded from database (e.g. raw mne files). Cached files are not automatically deleted.", isPath=True)
-    username = Unicode(help="Creator username for data-store provenance. Defaults to the OS login username; editable to use a consistent identity across machines.")
+    username = Unicode(help="Creator username for data-store provenance. Defaults to the account, if one is set, else the OS login username; editable to use a consistent identity across machines. Saves made with an account are recorded as that account's whatever this says.")
+    account = Unicode("", help="The database account to log in with, e.g. your SUNet ID. Leave it empty to use the database's shared login (pgl_app). An admin creates accounts (Accounts in the database viewer); put the password you were given in the password field below.")
     password = Unicode("", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, help="Enter the existing PostgreSQL login password, then click Store in keychain to verify and save it securely. This does not change the server password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
     sshPassword = Unicode("", traitDisplayName="SSH password", hasSetButton=True, buttonFunction="storeSSHPassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, help="For a database reached over SSH (databasePath ssh://[user@]host/...) whose server you log in to with a password rather than an SSH key: enter that login's password, then click Store in keychain to log in with it and, once that works, save it securely. Leave it empty when SSH keys let you log in without a password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
     
@@ -91,7 +93,7 @@ class pglDatabaseSettings(pglTraitSettings):
     @default("username")
     def _default_username(self):
         import getpass
-        return getpass.getuser()
+        return self.account.strip() or getpass.getuser()
 
     # +++++++++++++++++++++++++++++++++ save ++++++++++++++++++++++++++++++++++
     def save(self, filename=None, filesystem=None, filesystemPrefix=None):
@@ -173,7 +175,7 @@ class pglDatabaseSettings(pglTraitSettings):
             pglMessages.print("Password verified",emphasize=2)
             # Connection and tunnel cleanup succeeded. Store using exactly
             # the identity used by ordinary client authentication.
-            if not postgres._saveVerifiedPassword(postgres.databaseUser, password):
+            if not postgres._saveVerifiedPassword(postgres.loginUser, password):
                 raise RuntimeError("Could not save the password securely.")
 
             return ""
@@ -209,7 +211,7 @@ class pglDatabaseSettingsList(pglTraitSettings):
 from dataclasses import dataclass as _publicationDataclass
 from dataclasses import field as _publicationField
 
-class pglDatabase:
+class pglDatabase(pglAccounts):
     """Coordinate PostgreSQL-backed scientific checkpoints.
 
     Main entry points:
@@ -8006,8 +8008,11 @@ class pglDatabase:
                     row = connection.execute(sql.SQL("DELETE FROM {} WHERE {}=%s RETURNING pipeline_id").format(table, sql.Identifier(column)), (selector,)).fetchone()
             if row is None: raise ValueError(f"No saved pipeline matches {selector!r}.")
             return True
-        except psycopg.errors.InsufficientPrivilege:
-            pglMessages.warning("Could not delete the pipeline: this database does not allow deleting pipelines yet. Apply its pending migrations (Update schema in the database viewer, or pglDatabase.applyMigrations()) and try again.")
+        except psycopg.errors.InsufficientPrivilege as error:
+            # the account lacks the remove permission (pglAccounts.py: what is missing, and who to ask), or a database from before
+            # pipelines could be deleted (the table itself refused)
+            if error.diag.message_hint: pglMessages.warning(f"Could not delete the pipeline. {cls._problem(error)}")
+            else: pglMessages.warning("Could not delete the pipeline: this database does not allow deleting pipelines yet. Apply its pending migrations (Update schema in the database viewer, or pglDatabase.applyMigrations()) and try again.")
             return False
         except Exception as error:
             pglMessages.warning(f"Could not delete the pipeline. {error}")
@@ -19949,7 +19954,10 @@ class pglDatabase:
                     connection.execute("SELECT pg_advisory_xact_lock(%s)", (cls.MIGRATION_LOCK,))
                     cls._prepareSchema(connection, postgres)
                     applied = cls._applyMigrations(connection, postgres, migrations)
+                    # accounts (pglAccounts.py): their roles, then the table grants to them, then the shared login's account
+                    _pglAccountRoles.prepareRoles(connection, postgres)
                     cls._grantApplicationAccess(connection, postgres)
+                    _pglAccountRoles.prepareAccounts(connection, postgres)
 
         except psycopg.OperationalError as error:
             if overSSH and (error.sqlstate == "28P01" or "password authentication failed" in str(error).lower()):
@@ -20296,13 +20304,15 @@ class pglDatabase:
         if role is None:
             raise RuntimeError("Application role is missing. Run postgres.createDatabase() first.")
 
-        if any(role[:5]) or not role[5]:
+        # it cannot log in when an admin turned the shared login off (pglAccounts.setSharedLogin)
+        if any(role[:5]) or (not role[5] and not _pglAccountRoles.sharedLoginDisabled(connection, postgres)):
             raise RuntimeError("Application role has unexpected privileges or cannot log in.")
 
-        memberships = connection.execute("SELECT 1 FROM pg_auth_members WHERE member = (SELECT oid FROM pg_roles WHERE rolname = %s) LIMIT 1", (postgres.databaseUser,)).fetchone()
+        # it is a member of its account's login and group roles, and of nothing else
+        memberships = [name for (name,) in connection.execute("SELECT parent.rolname FROM pg_auth_members membership JOIN pg_roles parent ON parent.oid = membership.roleid WHERE membership.member = (SELECT oid FROM pg_roles WHERE rolname = %s)", (postgres.databaseUser,)).fetchall()]
 
-        if memberships is not None:
-            raise RuntimeError("Application role has role memberships requiring review.")
+        if any(not _pglAccountRoles.isAccountsRole(postgres, name) for name in memberships):
+            raise RuntimeError(f"Application role has role memberships requiring review: {memberships}")
 
         schema = sql.Identifier(postgres.databaseSchema)
         admin = sql.Identifier(postgres.adminUser)
@@ -20497,7 +20507,7 @@ class pglDatabase:
         password = None
 
         try:
-            service, databaseUser = postgres._passwordStoreIdentity(user=postgres.databaseUser)
+            service, databaseUser = postgres._passwordStoreIdentity(user=postgres.loginUser)
 
             try:
                 store = postgres._passwordStore()
@@ -20597,7 +20607,7 @@ class pglDatabase:
 
             if passwordRejected:
                 pglMessages.warning(
-                    f"PostgreSQL rejected the application password for {postgres.databaseUser!r}.\n{error}\n"
+                    f"PostgreSQL rejected the password for {postgres.loginUser!r}.\n{error}\n"
                     "Correct the application password in the OS credential store, or have the administrator reset "
                     "the application role password and update your saved credential to match.\n"
                     f"Then rerun {retryCall}. This status check did not change stored credentials."
@@ -20706,6 +20716,12 @@ class pglDatabase:
     def _grantApplicationAccess(cls, connection, postgres):
         """Grant application access after pending migrations are applied.
 
+        Access is granted to the permission roles of accounts (pglAccounts.py,
+        migration 0029): reading to <db>_can_view, changing to <db>_can_edit.
+        Accounts, the shared login (databaseUser) among them, have what their
+        groups' permissions give; its own grants from before accounts are
+        revoked. Removal (the remove permission) is checked by triggers.
+
         Dataset products and membership are protected by publication guards.
         Matrix revision records permit registration and reads, not mutation.
         Reporting views, migration history, and schema identity are read-only.
@@ -20715,8 +20731,20 @@ class pglDatabase:
         """
         schema = sql.Identifier(postgres.databaseSchema)
         application = sql.Identifier(postgres.databaseUser)
+        view = sql.Identifier(_pglAccountRoles.roleName(postgres, "can", "view"))
+        edit = sql.Identifier(_pglAccountRoles.roleName(postgres, "can", "edit"))
 
-        connection.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, application))
+        # what the shared login was granted itself before accounts
+        connection.execute(sql.SQL("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA {} FROM {}").format(schema, application))
+        connection.execute(sql.SQL("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA {} FROM {}").format(schema, application))
+        connection.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}, {}").format(schema, view, edit))
+
+        def grant(name, reading, changing=None):
+            """Grant reading to view and changing to edit on table name, after revoking what they had."""
+            table = sql.Identifier(postgres.databaseSchema, name)
+            connection.execute(sql.SQL("REVOKE ALL PRIVILEGES ON TABLE {} FROM {}, {}").format(table, view, edit))
+            if reading: connection.execute(sql.SQL("GRANT {} ON TABLE {} TO {}").format(sql.SQL(reading), table, view))
+            if changing: connection.execute(sql.SQL("GRANT {} ON TABLE {} TO {}").format(sql.SQL(changing), table, edit))
 
         applicationTables = [
             "users",
@@ -20735,29 +20763,22 @@ class pglDatabase:
         ]
 
         for name in applicationTables:
-            table = sql.Identifier(postgres.databaseSchema, name)
-            connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {} TO {}").format(table, application))
+            grant(name, "SELECT", "INSERT, UPDATE, DELETE")
 
-        pipelineTable = sql.Identifier(postgres.databaseSchema, "pipelines")
-        connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE (description, recipe_json, recipe_hash, updated_by, updated_at) ON TABLE {} TO {}").format(pipelineTable, application))
         # deletePipeline (migration 0026): runs keep their own copy of the recipe, so nothing refers to a catalog entry
-        connection.execute(sql.SQL("GRANT DELETE ON TABLE {} TO {}").format(pipelineTable, application))
+        grant("pipelines", "SELECT", "INSERT, UPDATE (description, recipe_json, recipe_hash, updated_by, updated_at), DELETE")
 
         # Plans are mutable records (migration 0023): edited, renamed and deleted; their member lists replaced.
         for name in ("plans", "plan_members", "plan_order"):
-            table = sql.Identifier(postgres.databaseSchema, name)
-            connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {} TO {}").format(table, application))
+            grant(name, "SELECT", "INSERT, UPDATE, DELETE")
 
         # Action runs (migration 0027): started, reported on and ended by pglActionRunner; kept as records (dismissed, not deleted).
-        actionRuns = sql.Identifier(postgres.databaseSchema, "action_runs")
-        connection.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON TABLE {} TO {}").format(actionRuns, application))
+        grant("action_runs", "SELECT", "INSERT, UPDATE")
 
         # Published matrix records, export mappings, and run and scan summaries are append-only.
         # Triggers additionally reject row mutation by broader-permission callers.
         for name in ("matrix_revisions", "session_export_mappings", "session_run_summary", "session_scan_summary"):
-            table = sql.Identifier(postgres.databaseSchema, name)
-            connection.execute(sql.SQL("REVOKE ALL PRIVILEGES ON TABLE {} FROM {}").format(table, application))
-            connection.execute(sql.SQL("GRANT SELECT, INSERT ON TABLE {} TO {}").format(table, application))
+            grant(name, "SELECT", "INSERT")
 
         readOnlyTables = [
             "schema_migrations",
@@ -20766,47 +20787,33 @@ class pglDatabase:
             "raw_sessions",
             "session_subjects_including_deleted",
             "raw_sessions_including_deleted",
+            # accounts and QA flags (migrations 0029, 0030): changed only through their functions
+            "account_list",
+            "account_group_list",
+            "account_group_members",
+            "session_qa",
+            "session_qa_current",
         ]
 
         for name in readOnlyTables:
-            table = sql.Identifier(postgres.databaseSchema, name)
-            connection.execute(sql.SQL("REVOKE ALL PRIVILEGES ON TABLE {} FROM {}").format(table, application))
-            connection.execute(sql.SQL("GRANT SELECT ON TABLE {} TO {}").format(table, application))
+            grant(name, "SELECT")
 
-        connection.execute(sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}").format(schema, application))
+        connection.execute(sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}").format(schema, edit))
 
         # Reserved publication: no application DML on protocol/private tables.
-        publication_tables = (
-            "publication_reservations", "publication_attempts",
-            "publication_writer_credentials", "publication_finalization_authority",
-            "publication_reuse_results",
-        )
-        for name in publication_tables:
-            table = sql.Identifier(postgres.databaseSchema, name)
-            connection.execute(
-                sql.SQL("REVOKE ALL ON TABLE {} FROM {}").format(table, application)
-            )
-        for name in (
-            "publication_reservations", "publication_attempts",
-            "publication_reuse_results",
-        ):
-            connection.execute(
-                sql.SQL("GRANT SELECT ON TABLE {} TO {}").format(
-                    sql.Identifier(postgres.databaseSchema, name), application
-                )
-            )
+        for name in ("publication_writer_credentials", "publication_finalization_authority"):
+            grant(name, None)
+        for name in ("publication_reservations", "publication_attempts", "publication_reuse_results"):
+            grant(name, "SELECT")
         for name, signature in (
             ("pgl_reserve_writer", "jsonb, text"),
             ("pgl_writer_operation", "uuid, text, text"),
             ("pgl_finalize_writer", "uuid, text, text"),
             ("pgl_supersede_writer", "uuid, text, bigint, text"),
         ):
-            connection.execute(
-                sql.SQL("GRANT EXECUTE ON FUNCTION {}({}) TO {}").format(
-                    sql.Identifier(postgres.databaseSchema, name),
-                    sql.SQL(signature), application,
-                )
-            )
+            function = sql.SQL("{}({})").format(sql.Identifier(postgres.databaseSchema, name), sql.SQL(signature))
+            connection.execute(sql.SQL("REVOKE EXECUTE ON FUNCTION {} FROM {}").format(function, application))
+            connection.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}").format(function, edit))
 
     # -------------------------------------------------------------------------
     # Session export

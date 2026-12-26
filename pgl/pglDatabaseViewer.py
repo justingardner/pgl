@@ -305,6 +305,11 @@ class _pglCheckpointBox(_pglBox):
     """
     RAWCOLORS = ("#27354a", "#4a6fa5")
     STOPPEDCOLORS = ("#3d2626", "#d0605a")
+    # the mark at the left of the box for its session's latest QA flag (record["qa"]; cleared flags show none): each person's own colors
+    # (the viewer's QA colors…), these to start with
+    QA_DEFAULT_COLORS = {"done": "#d29922", "issue": "#f85149", "passed": "#3fb950"}
+    QA_COLORS = dict(QA_DEFAULT_COLORS)
+    QA_WIDTH = 6
 
     # =====================================================================
     def __init__(self, record, stopped=False, ending=None):
@@ -319,7 +324,27 @@ class _pglCheckpointBox(_pglBox):
         title, detail = self.describe(record, self.ending)
         tooltip = self.tooltip(record)
         if self.stopped: tooltip += "\nStopped: no run is at work on it. Right-click it to continue running it; its History view edits the steps waiting."
+        qa = record.get("qa")
+        if qa and qa["state"] != "cleared":
+            when = self.formatTime(qa["setAt"].astimezone()) if qa.get("setAt") is not None else "?"
+            tooltip += f"\nQA: {qa['state']}" + (f" — {qa['comment']}" if qa.get("comment") else "") + f" ({qa.get('setBy')}, {when})"
         super().__init__(self.sessionID, title, detail, str(self.sessionID), tooltip)
+
+    # =====================================================================
+    def paint(self, painter, option, widget=None):
+        """The box, with a mark at its left in the color of its session's latest QA flag."""
+        super().paint(painter, option, widget)
+        qa = self.record.get("qa")
+        color = self.QA_COLORS.get(qa["state"]) if qa else None
+        if color is None: return
+        outline = QPainterPath()
+        outline.addRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
+        painter.save()
+        painter.setClipPath(outline)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(color)))
+        painter.drawRect(QRectF(0, 0, self.QA_WIDTH, self.HEIGHT))
+        painter.restore()
 
     # =====================================================================
     def borderPen(self, border):
@@ -2286,6 +2311,454 @@ class _pglNewPipelineDialog(QDialog):
 
 
 ###########################################################################
+# Accounts (pglAccounts.py): the Accounts page and its dialogs
+###########################################################################
+class _pglAccountDialog(QDialog):
+    """A new account's name, display name, email and groups, or an existing one's (its name fixed)."""
+
+    # =====================================================================
+    def __init__(self, parent, groups, *, account=None, defaultGroups=()):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout
+        super().__init__(parent)
+        self.setWindowTitle("New account" if account is None else f"Account {account['name']}")
+        self.setMinimumWidth(440)
+        layout = QVBoxLayout(self)
+        shared = account is not None and account["shared"]
+        note = QLabel("The account name is what its owner puts in the account field of their database settings: a SUNet ID, for example "
+                      "(1 to 30 lower-case letters, digits, dots, dashes or underscores, starting with a letter). It gets a temporary password "
+                      "to pass on, and is asked to choose its own when it first logs in." if account is None else
+                      "The shared login: everyone who leaves the account field of their database settings empty. Its groups say what they may do." if shared else
+                      "What the account is called, and the groups that say what it may do.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        form = QFormLayout()
+        self.nameField = QLineEdit("" if account is None else account["name"])
+        self.nameField.setPlaceholderText("e.g. jdoe")
+        self.nameField.setReadOnly(account is not None)
+        self.displayField = QLineEdit("" if account is None else account["displayName"])
+        self.displayField.setPlaceholderText("e.g. Jane Doe")
+        self.emailField = QLineEdit("" if account is None else account["email"])
+        self.emailField.setPlaceholderText("e.g. jdoe@stanford.edu")
+        form.addRow("Account", self.nameField)
+        if not shared:
+            form.addRow("Name", self.displayField)
+            form.addRow("Email", self.emailField)
+        groupBox = QWidget()
+        groupLayout = QVBoxLayout(groupBox)
+        groupLayout.setContentsMargins(0, 0, 0, 0)
+        chosen = set(account["groups"]) if account is not None else set(defaultGroups)
+        self.groupBoxes = []
+        for group in groups:
+            box = QCheckBox(group["name"])
+            box.setChecked(group["name"] in chosen)
+            box.setToolTip(group["description"] + (": " if group["description"] else "") + (", ".join(group["permissions"]) or "no permissions"))
+            groupLayout.addWidget(box)
+            self.groupBoxes.append(box)
+        form.addRow("Groups", groupBox)
+        layout.addLayout(form)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.nameField.textChanged.connect(self.updateButtons)
+        self.updateButtons()
+
+    # =====================================================================
+    def updateButtons(self, *_):
+        from PySide6.QtWidgets import QDialogButtonBox
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(bool(re.fullmatch(r"[a-z][a-z0-9_.-]{0,29}", self.nameField.text().strip())) or self.nameField.isReadOnly())
+
+    # =====================================================================
+    def values(self):
+        """(name, displayName, email, groups) as entered (displayName and email None if blank)."""
+        return (self.nameField.text().strip(), self.displayField.text().strip() or None, self.emailField.text().strip() or None,
+                [box.text() for box in self.groupBoxes if box.isChecked()])
+
+
+###########################################################################
+class _pglNewPasswordDialog(QDialog):
+    """A new password, entered twice (OK once both match)."""
+
+    # =====================================================================
+    def __init__(self, parent, note, *, title="Choose your password"):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(420)
+        layout = QVBoxLayout(self)
+        label = QLabel(note)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        form = QFormLayout()
+        self.passwordField, self.confirmField = QLineEdit(), QLineEdit()
+        for field in (self.passwordField, self.confirmField): field.setEchoMode(QLineEdit.Password)
+        form.addRow("New password", self.passwordField)
+        form.addRow("Again", self.confirmField)
+        layout.addLayout(form)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        for field in (self.passwordField, self.confirmField): field.textChanged.connect(self.updateButtons)
+        self.updateButtons()
+
+    # =====================================================================
+    def updateButtons(self, *_):
+        from PySide6.QtWidgets import QDialogButtonBox
+        password = self.passwordField.text()
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(bool(password) and password == self.confirmField.text() and not any(character in password for character in "\r\n\x00"))
+
+    # =====================================================================
+    def password(self):
+        return self.passwordField.text()
+
+
+###########################################################################
+class _pglQAColorsDialog(QDialog):
+    """The colors of the QA marks on session boxes (each person's own, kept in the viewer's preferences)."""
+    LABELS = (("done", "QA done"), ("issue", "Issue"), ("passed", "Passed"))
+
+    # =====================================================================
+    def __init__(self, parent, colors):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout
+        super().__init__(parent)
+        self.setWindowTitle("QA colors")
+        self.colors = dict(colors)
+        layout = QVBoxLayout(self)
+        note = QLabel("The mark at the left of a session's box shows its latest QA flag. Cleared flags show no mark.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        form = QFormLayout()
+        self.buttonsByState = {}
+        for state, label in self.LABELS:
+            button = QPushButton()
+            button.clicked.connect(partial(self.choose, state))
+            self.buttonsByState[state] = button
+            form.addRow(label, button)
+        layout.addLayout(form)
+        defaults = QPushButton("Defaults")
+        defaults.clicked.connect(self.useDefaults)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.addButton(defaults, QDialogButtonBox.ResetRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.showColors()
+
+    # =====================================================================
+    def showColors(self):
+        for state, button in self.buttonsByState.items():
+            button.setText(self.colors[state])
+            button.setStyleSheet(f"background-color: {self.colors[state]}; color: #ffffff; min-width: 90px;")
+
+    # =====================================================================
+    def choose(self, state):
+        from PySide6.QtWidgets import QColorDialog
+        color = QColorDialog.getColor(QColor(self.colors[state]), self, f"Color for {dict(self.LABELS)[state]}")
+        if color.isValid():
+            self.colors[state] = color.name()
+            self.showColors()
+
+    # =====================================================================
+    def useDefaults(self):
+        self.colors = dict(_pglCheckpointBox.QA_DEFAULT_COLORS)
+        self.showColors()
+
+
+###########################################################################
+class _pglAccountsPage(QWidget):
+    """Accounts (in the workspace, Accounts in the view dropdown): who is logged in, the database's accounts and its groups,
+    with buttons to change them (pglAccounts.py). Changes are made by the viewer (pglDatabaseViewer.accountsChange), with this
+    login if it has the accounts permission, else with the database administrator login."""
+    ACCOUNT_COLUMNS = ("Account", "Name", "Email", "Groups", "Status", "Last seen")
+
+    # =====================================================================
+    def __init__(self, viewer):
+        from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget
+        super().__init__()
+        self.viewer = viewer
+        self.accounts, self.groups, self.myAccount = [], [], None
+        # while the tables are filled, their check boxes changing is not a change made here
+        self.filling = False
+        self.setObjectName("accountsPage")
+        self.setStyleSheet("""
+            QWidget#accountsPage { background-color: #1e1f22; }
+            QLabel#accountsHeading { color: #ffffff; font-weight: bold; font-size: 14px; }
+            QLabel#accountsNote { color: #9aa0a6; }
+            QTableWidget { background-color: #1e1f22; alternate-background-color: #24262a; color: #eaecef; gridline-color: #3a3d42; border: 1px solid #3a3d42; }
+            QTableWidget::item:selected { background-color: #2f4a7a; }
+            QHeaderView::section { background-color: #26282c; color: #b4b9c0; border: none; border-right: 1px solid #3a3d42; padding: 4px; }
+            QPushButton { min-width: 0px; padding: 5px 12px; }
+        """)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 12, 14, 12)
+        self.stack = QStackedWidget()
+        outer.addWidget(self.stack)
+        self.message = QLabel()
+        self.message.setObjectName("accountsNote")
+        self.message.setWordWrap(True)
+        self.message.setAlignment(Qt.AlignCenter)
+        self.stack.addWidget(self.message)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.stack.addWidget(content)
+
+        # who is logged in
+        meRow = QHBoxLayout()
+        self.meLabel = QLabel()
+        self.meLabel.setTextFormat(Qt.RichText)
+        self.meLabel.setWordWrap(True)
+        meRow.addWidget(self.meLabel, 1)
+        self.passwordButton = QPushButton("Change my password…")
+        self.passwordButton.setToolTip("Choose a new password for the account you are logged in with (saved in the keychain)")
+        self.passwordButton.clicked.connect(viewer.changeMyPassword)
+        meRow.addWidget(self.passwordButton)
+        layout.addLayout(meRow)
+        self.adminNote = QLabel("This login cannot change accounts (it does not have the accounts permission): changes here use the database administrator login, and ask for its password.")
+        self.adminNote.setObjectName("accountsNote")
+        self.adminNote.setWordWrap(True)
+        layout.addWidget(self.adminNote)
+
+        # accounts
+        heading = QLabel("Accounts")
+        heading.setObjectName("accountsHeading")
+        layout.addWidget(heading)
+        self.accountTable = QTableWidget(0, len(self.ACCOUNT_COLUMNS))
+        self.accountTable.setHorizontalHeaderLabels(self.ACCOUNT_COLUMNS)
+        self.groupTable = QTableWidget(0, 0)
+        for table in (self.accountTable, self.groupTable):
+            table.setSelectionBehavior(QAbstractItemView.SelectRows)
+            table.setSelectionMode(QAbstractItemView.SingleSelection)
+            table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            table.setAlternatingRowColors(True)
+            table.verticalHeader().setVisible(False)
+            table.horizontalHeader().setStretchLastSection(True)
+            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+            table.itemSelectionChanged.connect(self.updateButtons)
+        self.accountTable.itemDoubleClicked.connect(lambda *_: self.editAccount())
+        layout.addWidget(self.accountTable, 3)
+        accountButtons = QHBoxLayout()
+        self.newAccountButton = QPushButton("New account…")
+        self.newAccountButton.clicked.connect(self.newAccount)
+        self.editAccountButton = QPushButton("Edit…")
+        self.editAccountButton.setToolTip("Change the account's name, email and groups (or double-click it)")
+        self.editAccountButton.clicked.connect(self.editAccount)
+        self.resetButton = QPushButton("Reset password…")
+        self.resetButton.setToolTip("Give the account a new temporary password to pass on; it is asked to choose its own when it next logs in")
+        self.resetButton.clicked.connect(self.resetPassword)
+        self.enableButton = QPushButton("Disable")
+        self.enableButton.clicked.connect(self.toggleEnabled)
+        for button in (self.newAccountButton, self.editAccountButton, self.resetButton, self.enableButton): accountButtons.addWidget(button)
+        accountButtons.addStretch(1)
+        layout.addLayout(accountButtons)
+
+        # groups
+        heading = QLabel("Groups")
+        heading.setObjectName("accountsHeading")
+        layout.addWidget(heading)
+        groupNote = QLabel("A group's accounts may do what its permissions allow (hover over a permission to see what). Check or uncheck one to change it.")
+        groupNote.setObjectName("accountsNote")
+        groupNote.setWordWrap(True)
+        layout.addWidget(groupNote)
+        self.groupColumns = ["Group", "Description", *pglDatabase.PERMISSIONS, "Accounts", "New accounts"]
+        self.groupTable.setColumnCount(len(self.groupColumns))
+        self.groupTable.setHorizontalHeaderLabels(self.groupColumns)
+        for column, permission in enumerate(pglDatabase.PERMISSIONS, start=2):
+            self.groupTable.horizontalHeaderItem(column).setToolTip(pglDatabase.PERMISSION_DESCRIPTIONS[permission])
+        self.groupTable.itemChanged.connect(self.permissionToggled)
+        layout.addWidget(self.groupTable, 2)
+        groupButtons = QHBoxLayout()
+        self.newGroupButton = QPushButton("New group…")
+        self.newGroupButton.clicked.connect(self.newGroup)
+        self.deleteGroupButton = QPushButton("Delete group…")
+        self.deleteGroupButton.clicked.connect(self.deleteGroup)
+        self.defaultGroupButton = QPushButton("New accounts join it")
+        self.defaultGroupButton.setToolTip("Make the selected group the one new accounts join when none is chosen")
+        self.defaultGroupButton.clicked.connect(self.makeDefault)
+        for button in (self.newGroupButton, self.deleteGroupButton, self.defaultGroupButton): groupButtons.addWidget(button)
+        groupButtons.addStretch(1)
+        layout.addLayout(groupButtons)
+        self.showMessage("")
+
+    # =====================================================================
+    def showMessage(self, text):
+        """Show text in place of the tables (e.g. while they are read)."""
+        self.message.setText(text)
+        self.stack.setCurrentWidget(self.message)
+
+    # =====================================================================
+    def setContents(self, accounts, groups, myAccount):
+        """Fill the page: the accounts and groups read (pglDatabase.getAccounts, getGroups), and the login's account (or None)."""
+        from PySide6.QtWidgets import QTableWidgetItem
+        self.accounts, self.groups, self.myAccount = accounts, groups, myAccount
+        selectedAccount, selectedGroup = self.selectedAccount(), self.selectedGroup()
+        self.filling = True
+        try:
+            # who is logged in
+            if myAccount is None:
+                self.meLabel.setText("Logged in with a login that is not an account here (e.g. the database administrator's).")
+            else:
+                who = "the shared login" if myAccount["shared"] else f"<b>{escape(myAccount['name'])}</b>" + (f" ({escape(myAccount['displayName'])})" if myAccount["displayName"] else "")
+                myGroups = ", ".join(myAccount["groups"]) or "no groups"
+                self.meLabel.setText(f"Logged in as {who} · {escape(myGroups)} · may: {escape(', '.join(myAccount['permissions']) or 'nothing')}")
+            self.passwordButton.setVisible(myAccount is not None and not myAccount["runLogin"] and (not myAccount["shared"] or "accounts" in myAccount["permissions"]))
+            self.adminNote.setVisible(not self.canManage())
+
+            self.accountTable.setRowCount(len(accounts))
+            for row, account in enumerate(accounts):
+                if account["shared"]: status = "Shared login · " + ("on" if account["enabled"] else "off")
+                else: status = ("Active" if account["enabled"] else "Disabled") + (" · temporary password" if account["mustChangePassword"] and account["enabled"] else "")
+                lastSeen = _pglBox.formatTime(account["lastSeen"].astimezone()) if account["lastSeen"] is not None else ""
+                values = (account["name"], "Shared login" if account["shared"] else account["displayName"], account["email"], ", ".join(account["groups"]), status, lastSeen)
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if not account["enabled"]: item.setForeground(QColor("#7d838c"))
+                    item.setToolTip(f"{account['name']}: may {', '.join(account['permissions']) or 'nothing'}" + (f"\nCreated by {account['createdBy']}" if account["createdBy"] else ""))
+                    self.accountTable.setItem(row, column, item)
+                if account["name"] == selectedAccount: self.accountTable.selectRow(row)
+
+            self.groupTable.setRowCount(len(groups))
+            for row, group in enumerate(groups):
+                for column, name in enumerate(self.groupColumns):
+                    if name in pglDatabase.PERMISSIONS:
+                        item = QTableWidgetItem()
+                        item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                        item.setCheckState(Qt.Checked if name in group["permissions"] else Qt.Unchecked)
+                        item.setToolTip(pglDatabase.PERMISSION_DESCRIPTIONS[name])
+                        item.setData(Qt.UserRole, (group["name"], name))
+                    else:
+                        value = {"Group": group["name"], "Description": group["description"], "Accounts": str(len(group["members"])), "New accounts": "✓" if group["isDefault"] else ""}[name]
+                        item = QTableWidgetItem(value)
+                        if name == "Accounts": item.setToolTip(", ".join(group["members"]) or "No accounts")
+                        if name == "New accounts" and group["isDefault"]: item.setToolTip("New accounts join this group when none is chosen")
+                    self.groupTable.setItem(row, column, item)
+                if group["name"] == selectedGroup: self.groupTable.selectRow(row)
+        finally:
+            self.filling = False
+        self.stack.setCurrentIndex(1)
+        self.updateButtons()
+
+    # =====================================================================
+    def canManage(self):
+        """Whether this login has the accounts permission (else changes use the database administrator login)."""
+        return self.myAccount is not None and "accounts" in self.myAccount["permissions"]
+
+    # =====================================================================
+    def selectedAccount(self):
+        row = self.accountTable.currentRow() if self.accountTable.selectedItems() else -1
+        return self.accounts[row]["name"] if 0 <= row < len(self.accounts) else None
+
+    # =====================================================================
+    def selectedGroup(self):
+        row = self.groupTable.currentRow() if self.groupTable.selectedItems() else -1
+        return self.groups[row]["name"] if 0 <= row < len(self.groups) else None
+
+    # =====================================================================
+    def account(self, name):
+        return next((account for account in self.accounts if account["name"] == name), None)
+
+    # =====================================================================
+    def updateButtons(self):
+        account = self.account(self.selectedAccount())
+        for button in (self.editAccountButton, self.resetButton, self.enableButton): button.setEnabled(account is not None)
+        if account is not None and account["shared"]: self.enableButton.setText("Turn off shared login…" if account["enabled"] else "Turn on shared login")
+        else: self.enableButton.setText("Enable" if account is not None and not account["enabled"] else "Disable…")
+        group = next((group for group in self.groups if group["name"] == self.selectedGroup()), None)
+        self.deleteGroupButton.setEnabled(group is not None and not group["isDefault"])
+        self.defaultGroupButton.setEnabled(group is not None and not group["isDefault"])
+
+    # =====================================================================
+    def defaultGroups(self):
+        return [group["name"] for group in self.groups if group["isDefault"]]
+
+    # =====================================================================
+    def newAccount(self):
+        dialog = _pglAccountDialog(self, self.groups, defaultGroups=self.defaultGroups())
+        if dialog.exec() != QDialog.Accepted: return
+        name, displayName, email, groups = dialog.values()
+        password = self.viewer.accountsChange(lambda postgres, admin: pglDatabase._createAccount(name, displayName=displayName, email=email, groups=groups, postgres=postgres, adminPassword=admin, askAdministrator=False))
+        if password: self.viewer.showTemporaryPassword(f"Account {name} created", f"Pass this temporary password on to the owner of {name}. They put {name} in the account field of their database settings and this password in its password field, then choose their own when they first log in.", password)
+
+    # =====================================================================
+    def editAccount(self):
+        account = self.account(self.selectedAccount())
+        if account is None: return
+        dialog = _pglAccountDialog(self, self.groups, account=account)
+        if dialog.exec() != QDialog.Accepted: return
+        name, displayName, email, groups = dialog.values()
+        def change(postgres, admin):
+            if not account["shared"] and (displayName or "", email or "") != (account["displayName"], account["email"]):
+                if not pglDatabase._updateAccount(name, displayName=displayName, email=email, postgres=postgres, adminPassword=admin, askAdministrator=False): return False
+            if sorted(groups) != sorted(account["groups"]):
+                return pglDatabase._setAccountGroups(name, groups, postgres=postgres, adminPassword=admin, askAdministrator=False)
+            return True
+        self.viewer.accountsChange(change)
+
+    # =====================================================================
+    def resetPassword(self):
+        account = self.account(self.selectedAccount())
+        if account is None: return
+        text = (f"Give the shared login {account['name']} a new password? Everyone using it then needs the new one." if account["shared"] else
+                f"Give {account['name']} a new temporary password? Their present one stops working; they choose their own when they next log in.")
+        if QMessageBox.question(self, "Reset password", text, QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Ok: return
+        password = self.viewer.accountsChange(lambda postgres, admin: pglDatabase._resetAccountPassword(account["name"], postgres=postgres, adminPassword=admin, askAdministrator=False))
+        if password: self.viewer.showTemporaryPassword(f"New password for {account['name']}", "Pass this password on: everyone using the shared login needs it." if account["shared"] else
+                                                      f"Pass this temporary password on to the owner of {account['name']}; they choose their own when they next log in.", password)
+
+    # =====================================================================
+    def toggleEnabled(self):
+        account = self.account(self.selectedAccount())
+        if account is None: return
+        enable = not account["enabled"]
+        if not enable:
+            text = (f"Turn off the shared login {account['name']}? Everyone then logs in with their own account; those using it are disconnected." if account["shared"] else
+                    f"Disable {account['name']}? It can no longer log in, and its open connections and runs' logins end now. What it saved stays.")
+            if QMessageBox.question(self, "Disable", text, QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Ok: return
+        self.viewer.accountsChange(lambda postgres, admin: pglDatabase._setAccountEnabled(account["name"], enable, postgres=postgres, adminPassword=admin, askAdministrator=False))
+
+    # =====================================================================
+    def newGroup(self):
+        dialog = _pglNewPipelineDialog(self, title="New group", note="A group gives its accounts permissions: check them in the group's row once it is made.")
+        dialog.nameField.setPlaceholderText("unique among the groups")
+        if dialog.exec() != QDialog.Accepted: return
+        name, description = dialog.values()
+        self.viewer.accountsChange(lambda postgres, admin: pglDatabase._createGroup(name, ["view"], description=description, postgres=postgres, adminPassword=admin, askAdministrator=False))
+
+    # =====================================================================
+    def deleteGroup(self):
+        name = self.selectedGroup()
+        if name is None: return
+        if QMessageBox.question(self, "Delete group", f"Delete the group {name}? Its accounts leave it.", QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Ok: return
+        self.viewer.accountsChange(lambda postgres, admin: pglDatabase._deleteGroup(name, postgres=postgres, adminPassword=admin, askAdministrator=False))
+
+    # =====================================================================
+    def makeDefault(self):
+        name = self.selectedGroup()
+        if name is None: return
+        self.viewer.accountsChange(lambda postgres, admin: pglDatabase._setDefaultGroup(name, postgres=postgres, adminPassword=admin, askAdministrator=False))
+
+    # =====================================================================
+    def permissionToggled(self, item):
+        """A permission's check box in a group's row: give the group that permission, or take it away."""
+        if self.filling: return
+        found = item.data(Qt.UserRole)
+        if not found: return
+        name, permission = found
+        group = next((group for group in self.groups if group["name"] == name), None)
+        if group is None: return
+        permissions = set(group["permissions"])
+        if item.checkState() == Qt.Checked: permissions.add(permission)
+        else: permissions.discard(permission)
+        if not self.viewer.accountsChange(lambda postgres, admin: pglDatabase._setGroupPermissions(name, sorted(permissions), postgres=postgres, adminPassword=admin, askAdministrator=False)):
+            # not changed: back as it was
+            self.filling = True
+            try: item.setCheckState(Qt.Checked if permission in group["permissions"] else Qt.Unchecked)
+            finally: self.filling = False
+
+
+###########################################################################
 class _pglImportPlansDialog(QDialog):
     """
     Choose plans of another experiment plan to copy into one: the experiment
@@ -2829,6 +3302,8 @@ class pglDatabaseViewer(QDialog):
     storageDeleted = Signal(int, object, object)
     # plans or pipelines read for the catalog views: (generation, ("list", view, read number, records, problem) or ("item", key, plan or pipeline, problem))
     catalogRead = Signal(int, object)
+    # the accounts and groups read for the Accounts page: (generation, (accounts, groups, myAccount, problem))
+    accountsRead = Signal(int, object)
     # a session's recorded pipeline, extracted and saved on its worker (Save pipeline… in its menu): generation, the request
     # (with the saved pipelineID, or why the save failed), the pipeline (None if not extracted), why it was not
     pipelineExtracted = Signal(int, object, object, str)
@@ -2851,7 +3326,7 @@ class pglDatabaseViewer(QDialog):
     RUN_VIEWS = (("Summary", "summary"), ("Settings", "settings"), ("Task code", "code"), ("Stimuli", "stimuli"), ("Calibrations", "calibrations"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
     SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # what the workspace shows, chosen at the right of the second line: (label, view)
-    CATALOG_VIEWS = (("Sessions", "sessions"), ("Pipelines", "pipelines"), ("Experiment plans", "plans"))
+    CATALOG_VIEWS = (("Sessions", "sessions"), ("Pipelines", "pipelines"), ("Experiment plans", "plans"), ("Accounts", "accounts"))
     # how long a session's summary must stay shown before the session loads in the background
     PRELOAD_DELAY_MS = 1000
     # how often the network activity at the right of the info bar updates
@@ -3154,6 +3629,9 @@ class pglDatabaseViewer(QDialog):
         self.workspaceStack = QStackedWidget()
         self.workspaceStack.addWidget(self.sessionGraph)
         self.workspaceStack.addWidget(self.catalogGraph)
+        # the database's accounts and groups (Accounts in the view dropdown)
+        self.accountsPage = _pglAccountsPage(self)
+        self.workspaceStack.addWidget(self.accountsPage)
         workspaceLayout.addWidget(self.workspaceStack)
         # the catalog view shown ("sessions", "pipelines" or "plans"); the plans and pipelines read (lists of records, None until read);
         # the experiment and session plans opened (planIDs, outermost first), and the pipeline opened (its ID, or None);
@@ -3244,6 +3722,10 @@ class pglDatabaseViewer(QDialog):
         self.storageRead.connect(self.receiveStorage, Qt.QueuedConnection)
         self.storageDeleted.connect(self.storageSessionsDeleted, Qt.QueuedConnection)
         self.catalogRead.connect(self.receiveCatalog, Qt.QueuedConnection)
+        self.accountsRead.connect(self.receiveAccounts, Qt.QueuedConnection)
+        # the connected login's account (pglDatabase._myAccount; None for a login that is not an account, or a database without accounts),
+        # and the database administrator's password once entered here for changing accounts (this login lacking the accounts permission)
+        self.myAccount, self.accountsAdmin = None, None
         # scans being fetched for the volume viewer: request number: (progress dialog, sessionID); a canceled request is removed
         self.volumeRequests = {}
         # pipelines being extracted from a session and saved (Save pipeline…): their requests, whose progress window shows the stage
@@ -3291,6 +3773,8 @@ class pglDatabaseViewer(QDialog):
         layout.addWidget(buttonBar)
         self.preferences = QSettings("pgl", "pglDatabaseViewer")
         self.actionCollection = self.preferences.value("actionCollection", "pglActions") or "pglActions"
+        # the colors of the QA marks on session boxes, chosen here (QA colors…)
+        _pglCheckpointBox.QA_COLORS = self.qaColors()
         geometry = self.preferences.value("geometry")
         if isinstance(geometry, QByteArray): self.restoreGeometry(geometry)
         self.topSplitter.restorePane(self.preferences)
@@ -3407,7 +3891,20 @@ class pglDatabaseViewer(QDialog):
                 except Exception as error:
                     pglMessages.warning(f"Could not read the experiments: {pglMessages.formatError(error)}")
                     experiments = None
-                return summary, False, ("connected", postgres, experiments)
+                # who is logged in (and that they use the database, for the Accounts page's last seen)
+                account = None
+                try:
+                    with postgres.connect() as connection:
+                        if connection is not None:
+                            account = pglDatabase._myAccount(connection, postgres)
+                            pglDatabase._noteSeen(connection, postgres)
+                except Exception:
+                    pass
+                if account is not None:
+                    first, newline, rest = summary.partition("\n")
+                    who = "shared login" if account["shared"] else account["name"]
+                    summary = f"{first} · {who} ({', '.join(account['groups']) or 'no groups'}){newline}{rest}"
+                return summary, False, ("connected", postgres, experiments, account)
             detail = startError or (warnings[-1] if warnings else "Database status could not be verified.")
             # pending migrations can be applied from here (Update schema)
             if detail.startswith("Schema is not up to date"):
@@ -3527,6 +4024,8 @@ class pglDatabaseViewer(QDialog):
         self.startButton.setVisible(kind == "start")
         self.connectedPostgres = action[1] if kind == "connected" else None
         self.connectedAt = time.time() if kind == "connected" else None
+        self.myAccount = action[3] if kind == "connected" and len(action) > 3 else None
+        if self.databaseName() != getattr(self, "accountsDatabase", None): self.accountsAdmin, self.accountsDatabase = None, self.databaseName()
         self.lostConnection, self.displayedKey = None, None
         # a database problem found while connected (showDatabaseProblem), and when the status was last checked (problems before then are known)
         self.databaseProblem, self.statusCheckedAt = None, time.time()
@@ -3567,6 +4066,9 @@ class pglDatabaseViewer(QDialog):
         if kind == "connected":
             self.loadCatalog()
             self.readActionRuns()
+            if self.catalogView == "accounts": self.loadAccounts()
+            # an admin chose this account's password: choose one's own now
+            if self.myAccount is not None and self.myAccount["mustChangePassword"] and not self.myAccount["runLogin"]: QTimer.singleShot(300, self.askNewPassword)
         self.updateSchemaButton.setVisible(kind == "migrate")
         self.retryButton.setVisible(failed and kind != "start")
         self.retryButton.setToolTip("Check the database status again")
@@ -3868,6 +4370,11 @@ class pglDatabaseViewer(QDialog):
                 try:
                     records, error = pglDatabase._readExperimentSessions(postgres, experiment, includeDeleted=True), ""
                     if records is None: error = warnings[-1] if warnings else "The connection was cancelled."
+                    else:
+                        # each session's latest QA flag, for its box's mark
+                        try: states = pglDatabase._readQAStates(postgres)
+                        except Exception: states = {}
+                        for record in records: record["qa"] = states.get(record["sessionID"])
                 except Exception as exception:
                     records, error = None, f"Could not read the sessions: {pglMessages.formatError(exception)}"
                     pglMessages.warning(error)
@@ -5637,6 +6144,7 @@ class pglDatabaseViewer(QDialog):
                     if not printed and not warnings: problem = f"Scan {runIndex[1]} of session {sessionID} has no summary yet."
                 else:
                     printed = postgres is not None and (pglDatabase._printSessionOverview(postgres, sessionID) if runIndex is None else pglDatabase._printRunOverview(postgres, sessionID, runIndex))
+                    if printed and runIndex is None: pglDatabase._printQA(postgres, sessionID)
                 if not printed and not problem: problem = warnings[-1] if warnings else f"Could not read session {sessionID} from the database."
         except Exception as error:
             problem = f"Could not read session {sessionID}: {pglMessages.formatError(error)}"
@@ -6271,19 +6779,176 @@ class pglDatabaseViewer(QDialog):
         if remember: self.preferences.setValue("catalogView", view)
         sessions = view == "sessions"
         self.sessionControls.setVisible(sessions)
-        self.workspaceStack.setCurrentWidget(self.sessionGraph if sessions else self.catalogGraph)
+        self.workspaceStack.setCurrentWidget(self.sessionGraph if sessions else self.accountsPage if view == "accounts" else self.catalogGraph)
         # the right pane starts empty: what it showed belongs to the other view
         self.shownRun, self.catalogShown = None, None
         self.showPaneMessage("")
         if sessions: return
+        if view == "accounts":
+            self.showPaneMessage("\n\n".join(f"{permission}: {text}." for permission, text in pglDatabase.PERMISSION_DESCRIPTIONS.items()), "Permissions")
+            self.loadAccounts()
+            return
         self.planPath, self.pipelineOpen = [], None
         self.loadCatalog()
+
+    ################################################################
+    # Accounts (the Accounts page, pglAccounts.py)
+    ################################################################
+    # =====================================================================
+    def loadAccounts(self):
+        """Read the accounts and groups on a thread, then show them on the Accounts page (receiveAccounts)."""
+        postgres = self.connectedPostgres
+        if postgres is None:
+            self.accountsPage.showMessage("Not connected to a database.")
+            return
+        if not self.accountsPage.accounts: self.accountsPage.showMessage("Loading the accounts…")
+        generation = self.sessionGeneration
+
+        def read():
+            with pglMessages.collectWarnings() as warnings:
+                try:
+                    accounts, groups = pglDatabase.getAccounts(postgres=postgres), pglDatabase.getGroups(postgres=postgres)
+                    myAccount = None
+                    with postgres.connect() as connection:
+                        if connection is not None: myAccount = pglDatabase._myAccount(connection, postgres)
+                except Exception as error:
+                    accounts, groups, myAccount = None, None, None
+                    pglMessages.warning(f"Could not read the accounts: {pglMessages.formatError(error)}")
+            problem = None if accounts is not None and groups is not None else (warnings[-1] if warnings else "Could not read the accounts.")
+            try:
+                self.accountsRead.emit(generation, (accounts, groups, myAccount, problem))
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        Thread(target=read, name="pglDatabaseAccounts", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, object)
+    def receiveAccounts(self, generation, result):
+        if generation != self.sessionGeneration: return
+        accounts, groups, myAccount, problem = result
+        if problem is not None:
+            # while the connection is lost, what is shown stays
+            if self.checkConnection() and self.accountsPage.accounts: return
+            self.accountsPage.showMessage(re.sub(r"^\(.*?\)\s*", "", problem))
+            return
+        self.myAccount = myAccount
+        self.accountsPage.setContents(accounts, groups, myAccount)
+
+    # =====================================================================
+    def accountsAdminPassword(self):
+        """The database administrator's password, for changes this login may not make: entered here once (for this database), else saved, else asked for. None if cancelled."""
+        postgres = self.connectedPostgres
+        if self.accountsAdmin is not None: return self.accountsAdmin
+        overSSH = postgres.connectionTransport == "ssh"
+        password = postgres._readSavedPassword(postgres.adminUser, local=not overSSH)
+        if password is None:
+            password, accepted = QInputDialog.getText(self, "Administrator password", "This login cannot change accounts. To change them with the database administrator login, enter the "
+                                                      f"PostgreSQL password for {postgres.adminUser}" + (f" on {postgres.sshHost}" if overSSH else "") + ":", QLineEdit.Password)
+            if not accepted or not password: return None
+        self.accountsAdmin = password
+        return password
+
+    # =====================================================================
+    def accountsChange(self, change):
+        """Make a change to accounts or groups: change(postgres, adminPassword) (adminPassword None: with this login), on the GUI thread with a
+        wait cursor; then read them again. Says why if it failed. Returns what change returns."""
+        postgres = self.connectedPostgres
+        if postgres is None: return None
+        admin = None
+        if not self.accountsPage.canManage():
+            admin = self.accountsAdminPassword()
+            if admin is None: return None
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            try: result = change(postgres, admin)
+            except Exception as error:
+                result = None
+                pglMessages.warning(pglMessages.formatError(error))
+        if not result:
+            if admin is not None and any("password authentication failed" in warning.lower() for warning in warnings): self.accountsAdmin = None
+            if warnings: QMessageBox.warning(self, "Accounts", "\n\n".join(re.sub(r"^\(.*?\)\s*", "", warning) for warning in warnings))
+        self.loadAccounts()
+        return result
+
+    # =====================================================================
+    def showTemporaryPassword(self, title, text, password):
+        """Show a password to pass on, selectable, with a button that copies it."""
+        box = QMessageBox(QMessageBox.Information, title, text, QMessageBox.Ok, self)
+        box.setInformativeText(password)
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        copy = box.addButton("Copy password", QMessageBox.ActionRole)
+        copy.clicked.disconnect()
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(password))
+        box.exec()
+
+    # =====================================================================
+    def changeMyPassword(self, *, note=None):
+        """Change my password… (the Accounts page), or after logging in with a temporary one: a new password for this login's account, saved in the keychain."""
+        postgres = self.connectedPostgres
+        if postgres is None: return False
+        dialog = _pglNewPasswordDialog(self, note or f"A new password for the account you are logged in with ({postgres.loginUser}). It is saved in this computer's keychain.")
+        if dialog.exec() != QDialog.Accepted: return False
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            changed = pglDatabase._changePassword(dialog.password(), postgres=postgres)
+        if not changed:
+            QMessageBox.warning(self, "Password", "\n\n".join(re.sub(r"^\(.*?\)\s*", "", warning) for warning in warnings) or "The password was not changed.")
+            return False
+        QMessageBox.information(self, "Password", "Your password was changed, and saved in this computer's keychain.")
+        if self.myAccount is not None: self.myAccount["mustChangePassword"] = False
+        if self.catalogView == "accounts": self.loadAccounts()
+        return True
+
+    # =====================================================================
+    def askNewPassword(self):
+        """After logging in with a password an admin chose: choose one's own."""
+        if self.myAccount is None or not self.myAccount["mustChangePassword"]: return
+        self.changeMyPassword(note=f"You logged in to the account {self.myAccount['name']} with a temporary password an admin gave you. Choose your own now (it is saved in this computer's keychain).")
+
+    # =====================================================================
+    def qaColors(self):
+        """The QA marks' colors chosen here (QA colors…), else the defaults."""
+        colors = dict(_pglCheckpointBox.QA_DEFAULT_COLORS)
+        try:
+            saved = json.loads(self.preferences.value("qaColors") or "{}")
+            colors.update({state: color for state, color in saved.items() if state in colors and QColor(color).isValid()})
+        except (TypeError, ValueError, AttributeError):
+            pass
+        return colors
+
+    # =====================================================================
+    def editQAColors(self):
+        dialog = _pglQAColorsDialog(self, _pglCheckpointBox.QA_COLORS)
+        if dialog.exec() != QDialog.Accepted: return
+        _pglCheckpointBox.QA_COLORS = dict(dialog.colors)
+        self.preferences.setValue("qaColors", json.dumps(dialog.colors))
+        self.sessionGraph.viewport().update()
+        for item in self.sessionGraph.scene().items(): item.update()
+
+    # =====================================================================
+    def setSessionQA(self, record, state):
+        """A QA choice in a session's menu: its comment (needed for an issue), then the flag set (on the GUI thread), and the sessions read again."""
+        postgres = self.connectedPostgres
+        if postgres is None: return
+        titles = {"done": "Mark QA done", "issue": "Report an issue", "passed": "Pass QA", "cleared": "Clear QA flags"}
+        prompts = {"done": "A comment (optional):", "issue": "What is the issue?", "passed": "A comment (optional):", "cleared": "Why (optional):"}
+        while True:
+            comment, accepted = QInputDialog.getMultiLineText(self, titles[state], f"Session {record['sessionID']}. {prompts[state]}")
+            if not accepted: return
+            if state != "issue" or comment.strip(): break
+            QMessageBox.information(self, titles[state], "Say what the issue is.")
+        settings = pglDatabase.getSettings(settingsName=self.databaseName())
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            flagged = pglDatabase._setQAFor(postgres, record["sessionID"], state, comment.strip(), settings.username if settings is not None else "")
+        if not flagged:
+            QMessageBox.warning(self, titles[state], "\n\n".join(re.sub(r"^\(.*?\)\s*", "", warning) for warning in warnings) or "The QA flag was not set.")
+            return
+        self.reloadSessions()
+        if self.shownRun is not None and self.shownRun[0] == record["sessionID"] and self.shownRun[1] is None: self.showView(record["sessionID"], None)
 
     # =====================================================================
     def loadCatalog(self, selected=None):
         """Read the plans or pipelines (whichever the view shows) on a thread, then draw them (receiveCatalog), selecting selected (a box's key) and showing it in the right pane."""
         postgres = self.connectedPostgres
-        if postgres is None or self.catalogView == "sessions": return
+        if postgres is None or self.catalogView not in ("plans", "pipelines"): return
         self.catalogReads += 1
         generation, number, view = self.sessionGeneration, self.catalogReads, self.catalogView
         self.catalogSelection = selected
@@ -7503,10 +8168,29 @@ class pglDatabaseViewer(QDialog):
             continueRun.setToolTip(f"Run the {_pglCheckpointBox.pendingText(record['pending'])} waiting on it, from {record['pending'].get('next')}" if stopped
                                    else "Undelete the session first" if deleted else "A run is at work on it")
             continueRun.setEnabled(stopped and self.connectedPostgres is not None)
+        # QA flags (pglAccounts.py), as this login's permissions allow
+        menu.addSeparator()
+        qaMenu = menu.addMenu("QA")
+        qaMenu.setToolTipsVisible(True)
+        permissions = self.myAccount["permissions"] if self.myAccount is not None else None
+        qaActions = {}
+        for state, label, permission in (("done", "Mark QA done…", "qa"), ("issue", "Report an issue…", "qa"), ("passed", "Pass QA…", "qaManage"), ("cleared", "Clear QA flags…", "qaManage")):
+            action = qaMenu.addAction(label)
+            allowed = permissions is not None and permission in permissions
+            action.setEnabled(allowed and not deleted and self.connectedPostgres is not None)
+            if permissions is None: action.setToolTip("This database has no QA flags yet: update its schema")
+            elif not allowed: action.setToolTip(f"Needs the {permission} permission (Accounts)")
+            elif deleted: action.setToolTip("Undelete the session first")
+            qaActions[action] = state
+        qaMenu.addSeparator()
+        qaColors = qaMenu.addAction("QA colors…")
+        qaColors.setToolTip("The colors of the QA marks on session boxes (your own)")
         chosen = menu.exec(position)
         if chosen is savePipeline: self.saveSessionPipeline(record)
         elif chosen is applyPipeline: self.applyPipeline(record)
         elif chosen is not None and chosen is continueRun: self.continueRun(record)
+        elif chosen in qaActions: self.setSessionQA(record, qaActions[chosen])
+        elif chosen is qaColors: self.editQAColors()
 
     # =====================================================================
     def applyPipeline(self, record):
