@@ -1124,13 +1124,16 @@ class pglDisplayCalibration():
     def calibrateTemporal(
         self, settingsName=None, settings=None, displayName=None,
         displaySettings=None, waitToStart=None, *,
-        dataChannel=0, minimumAmplitude=0.01, useBatch=True,
+        photodiodeChannel="AIN0", scanRate=5000.0, minimumAmplitude=0.01, useBatch=True,
         numRepeats=30, stimulusDurationFrames=(2, 3, 8, 0),
     ):
         """
         Record and analyze photodiode onset relative to drawablePresented.
 
-        dataChannel is the photodiode column in the selected analog scan order.
+        photodiodeChannel is the LabJack analog input the photodiode amplifier is
+        connected to (default "AIN0"). Only that channel is recorded, at scanRate
+        samples/s (default 5000) on the +/-10 V range, whatever the analog channels
+        of the settings' LabJack preset are.
         minimumAmplitude is an explicit detector acceptance threshold in volts.
         Digital output is not required to establish the analog clock origin.
 
@@ -1164,11 +1167,13 @@ class pglDisplayCalibration():
             or not isinstance(numRepeats, Integral) or numRepeats < 1
         ):
             raise ValueError("numRepeats must be a positive integer.")
+        if not isinstance(photodiodeChannel, str) or re.fullmatch(r"AIN[0-9]+", photodiodeChannel) is None:
+            raise ValueError('photodiodeChannel must be a LabJack analog input name such as "AIN0".')
         if (
-            isinstance(dataChannel, (bool, np.bool_))
-            or not isinstance(dataChannel, Integral) or dataChannel < 0
+            isinstance(scanRate, (bool, np.bool_)) or not isinstance(scanRate, Real)
+            or not np.isfinite(scanRate) or not 0 < scanRate <= 100000
         ):
-            raise ValueError("dataChannel must be a nonnegative column index.")
+            raise ValueError("scanRate must be between 0 and 100000 samples/s.")
         if (
             isinstance(minimumAmplitude, (bool, np.bool_))
             or not isinstance(minimumAmplitude, Real)
@@ -1232,10 +1237,15 @@ class pglDisplayCalibration():
         if localSettings is None:
             raise ValueError("Display settings could not be resolved.")
 
-        preset = localSettings.getLabJackPreset()
-        analogConfig = preset.getAnalogReadConfig()
-        if dataChannel >= len(analogConfig["channels"]):
-            raise ValueError("Photodiode dataChannel exceeds the selected analog scan order.")
+        # record only the photodiode, so it is column 0 of the recording; reads
+        # are 1 s long, and +/-10 V covers the photodiode amplifier's output
+        dataChannel = 0
+        analogConfig = {
+            "channels": [photodiodeChannel],
+            "scanRate": float(scanRate),
+            "scansPerRead": max(1, int(round(scanRate))),
+            "voltageRange": 10.0,
+        }
 
         # Explicit calibration-only settings copy: do not initialize a second
         # connection, a digital stream, other experiment inputs, or an eye tracker.
@@ -1269,19 +1279,14 @@ class pglDisplayCalibration():
         }
         data.acquisitionMetadata = {
             "analogRequested": deepcopy(analogConfig),
-            "presetName": preset.name,
-            "presetUUID": preset.uuid,
             "useBatch": useBatch,
             "digitalSyncUsedForTimeOrigin": False,
             "measurementPosition": "notRecorded",
             "detectorDescription": "notRecorded",
         }
 
-        print(f"Temporal calibration analog preset: {preset.name!r}")
-        print(f"Analog configuration: {analogConfig}")
         print(
-            f"Photodiode column: {dataChannel} "
-            f"({analogConfig['channels'][dataChannel]}); "
+            f"Photodiode input: {photodiodeChannel} at {scanRate:g} samples/s (+/-10 V); "
             f"minimum excursion: {minimumAmplitude:g} V; "
             f"presentation mode: {'batch' if useBatch else 'non-batch'}."
         )
@@ -1368,7 +1373,7 @@ class pglDisplayCalibration():
             if data.analysisStatus != "complete":
                 pglMessages.warning(
                     f"Temporal calibration found no usable photodiode onset ({data.analysisStatus}). "
-                    "See the excluded reasons above; check the photodiode position and dataChannel, "
+                    "See the excluded reasons above; check the photodiode position and photodiodeChannel, "
                     "and view the traces with display().",
                     level=2,
                 )
@@ -3875,7 +3880,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
 
     def analyzePhotodiodeOnsets(
         self, *, dataChannel, mappingId, minimumAmplitude,
-        thresholdFraction=0.20, baselineDuration=0.020,
+        thresholdFraction=0.50, baselineDuration=0.020,
         searchBefore=0.005, searchAfter=0.050,
     ):
         """
@@ -3883,7 +3888,9 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
 
         All times are seconds. Channels are explicit array-column indices.
         Baseline is the median over the pre-search baseline window.
-        Threshold is baseline + thresholdFraction * (search maximum - baseline).
+        Threshold is baseline + thresholdFraction * (search maximum - baseline). The
+        default is halfway up the rise, so short light pulses as the white comes in
+        (seen on the MacBook Pro display, up to about 20% of the rise) do not count as onset.
 
         Interpolate only between an actual below/above sample pair. Preserve
         that pair as the sample-localization interval; interpolation is not
@@ -4393,10 +4400,12 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
 
     def plotPresentationLatency(self, fig=None):
         """
-        Plot retained onset results and original analog samples.
+        Plot the photodiode recording and the onset results.
 
-        Trace alignment uses recorded presentation times and the selected
-        clock mapping. No nominal-period alignment or new onset fit is applied.
+        Rows: the whole photodiode trace; each repeat's trace aligned to its recorded
+        white-frame presentation, with their mean and the detected onsets; and each
+        repeat's onset delay. Alignment uses the recorded presentation times and the
+        selected clock mapping. No nominal-period alignment or new onset fit is applied.
         """
         import numpy as np
         import matplotlib.pyplot as plt
@@ -4405,36 +4414,71 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
             raise ValueError("This recording has no presentation-relative analysis.")
 
         if fig is None:
-            fig, axes = plt.subplots(2, 1, figsize=(12, 9), constrained_layout=True)
+            fig, axes = plt.subplots(3, 1, figsize=(12, 13), constrained_layout=True)
         else:
             fig.clear()
-            axes = fig.subplots(2, 1)
+            axes = fig.subplots(3, 1)
 
+        traceColor = "tab:blue"
         valid = [row for row in self.onsetResults if row.get("status") == "valid"]
         trace = self.analogTraceData
-        if not valid or trace is None:
-            axes[0].text(
-                0.5, 0.5, "No valid presentation-relative onset results",
-                transform=axes[0].transAxes, ha="center", va="center",
-            )
-            axes[1].text(
-                0.5, 0.5, "Review the retained per-repeat exclusion reasons",
-                transform=axes[1].transAxes, ha="center", va="center",
-            )
+        channel = self.detectionConfiguration.get("dataChannel", 0)
+
+        # ================================================================
+        # Row 1: the whole photodiode trace
+        samples = None if trace is None else np.asarray(trace.data)
+        if samples is not None and samples.ndim == 1:
+            samples = samples.reshape(-1, 1)
+        if samples is None or not len(samples) or not 0 <= channel < samples.shape[1]:
+            axes[0].text(0.5, 0.5, "No photodiode recording", transform=axes[0].transAxes, ha="center", va="center")
+        else:
+            validCount = trace.timing.get("validSampleCount", len(samples)) if trace.timing else len(samples)
+            count = min(len(samples), validCount)
+            values = samples[:count, channel].astype(float, copy=True)
+            values[(values == -9999) | ~np.isfinite(values)] = np.nan
+            times = np.asarray(trace.time[:count], dtype=float)
+            axes[0].plot(times, values, color=traceColor, linewidth=0.8)
+            # mark each analyzed repeat's recorded white-frame presentation
+            scanRate = 1.0 / (times[1] - times[0]) if count > 1 else None
+            if scanRate and valid:
+                frameTimes = [
+                    (row["samplePosition"] - row["onsetDelaySeconds"] / row["sampleSpacingSeconds"]) / scanRate
+                    for row in valid
+                ]
+                # one vertical line per repeat, drawn behind the trace; only the first is labeled for the legend
+                for index, frameTime in enumerate(frameTimes):
+                    axes[0].axvline(frameTime, color="black", linewidth=0.6, alpha=0.5, zorder=0,
+                                    label="Recorded white-frame presentation" if index == 0 else None)
+                axes[0].legend(fontsize=8, loc="upper right")
+        channelName = trace.channelNames[channel] if trace is not None and channel < len(trace.channelNames) else ""
+        axes[0].set(
+            title=f"Photodiode recording ({channelName})",
+            xlabel="Time from recording start (s)",
+            ylabel="Photodiode signal (V)",
+        )
+
+        if not valid or samples is None:
+            for axis in axes[1:]:
+                axis.text(0.5, 0.5, "No valid presentation-relative onset results;\nsee the excluded reasons in the report",
+                          transform=axis.transAxes, ha="center", va="center")
             return fig
 
-        samples = np.asarray(trace.data)
-        if samples.ndim == 1:
-            samples = samples.reshape(-1, 1)
-        channel = self.detectionConfiguration["dataChannel"]
-        if not 0 <= channel < samples.shape[1]:
-            raise ValueError("Recorded photodiode channel is outside the trace.")
-
+        # ================================================================
+        # Row 2: each repeat aligned to its recorded white-frame presentation
         validCount = trace.timing["validSampleCount"]
         indices = np.arange(min(len(samples), validCount))
         searchBefore = self.detectionConfiguration["searchBeforeSeconds"]
         searchAfter = self.detectionConfiguration["searchAfterSeconds"]
-
+        # show the whole white phase and the fall after it
+        offsets = [row.get("offsetDelaySeconds") for row in valid]
+        falls = [
+            row["frameOffsetPresentationHostTime"] - row["framePresentationHostTime"] + (delay if delay is not None else 0.0)
+            for row, delay in zip(valid, offsets)
+        ]
+        windowStart = -searchBefore - 0.01
+        windowEnd = max(searchAfter, max(falls) + 0.015)
+        grid = np.arange(windowStart, windowEnd, 1e-4)
+        aligned = []
         for index, row in enumerate(valid):
             # The retained affine mapping makes spacing constant. Center around
             # the saved crossing rather than materializing another host-time array.
@@ -4442,76 +4486,53 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
                 row["photodiodeOnsetHostTime"] - row["framePresentationHostTime"]
                 + (indices - row["samplePosition"]) * row["sampleSpacingSeconds"]
             )
-            offset = (
-                row["frameOffsetPresentationHostTime"]
-                - row["framePresentationHostTime"]
-            )
-            windowEnd = max(searchAfter, offset + 0.01)
-            mask = (times >= -searchBefore - 0.01) & (times <= windowEnd)
+            mask = (times >= windowStart) & (times <= windowEnd)
             values = samples[indices[mask], channel].astype(float, copy=True)
             values[(values == -9999) | ~np.isfinite(values)] = np.nan
-
-            axes[0].plot(
-                times[mask] * 1000, values,
-                alpha=0.45, linewidth=0.9,
-                label=f"Repeat {row['repeatIndex'] + 1}" if len(valid) <= 8 else None,
-            )
-            axes[0].plot(
-                row["onsetDelaySeconds"] * 1000,
-                row["thresholdVolts"], "o", color="tab:green", markersize=3,
-            )
-            axes[0].axvline(
-                offset * 1000, color="tab:red", alpha=0.15, linewidth=0.8,
-                label="Recorded black-frame presentation" if index == 0 else None,
-            )
-
-        axes[0].axvline(
-            0, color="black", linestyle="--",
-            label="Recorded white-frame presentation",
+            axes[1].plot(times[mask] * 1000, values, color=traceColor, alpha=0.25, linewidth=0.8,
+                         label="Each repeat" if index == 0 else None)
+            aligned.append(np.interp(grid, times[mask], values, left=np.nan, right=np.nan))
+        # at the window edges some times have no repeat's samples: leave those NaN without warning
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            meanTrace = np.nanmean(aligned, axis=0)
+        axes[1].plot(grid * 1000, meanTrace, color="black", linewidth=1.8, label=f"Mean of {len(valid)} repeats")
+        axes[1].plot(
+            [row["onsetDelaySeconds"] * 1000 for row in valid], [row["thresholdVolts"] for row in valid],
+            "o", color="tab:green", markersize=4, label="Detected onset",
         )
-        axes[0].plot(
-            [], [], "o", color="tab:green", markersize=4,
-            label="Detected threshold crossing",
-        )
-        axes[0].set(
-            title="Raw photodiode traces relative to recorded presentation",
+        axes[1].axvline(0, color="black", linestyle="--", linewidth=1, label="Recorded white-frame presentation")
+        axes[1].set(
+            title="Photodiode traces aligned to the recorded white-frame presentation",
             xlabel="Time relative to white-frame presentation\n(ms)",
             ylabel="Photodiode signal (V)",
         )
 
+        # ================================================================
+        # Row 3: each repeat's onset delay
         repeatNumbers = np.asarray([row["repeatIndex"] + 1 for row in valid])
         delays = np.asarray([row["onsetDelaySeconds"] for row in valid])
-        liveDelays = np.asarray([row["liveOnsetDelaySeconds"] for row in valid])
-        clockLower = np.asarray([
-            row["clockErrorIntervalSeconds"][0] for row in valid
-        ])
-        clockUpper = np.asarray([
-            row["clockErrorIntervalSeconds"][1] for row in valid
-        ])
-
-        axes[1].errorbar(
-            repeatNumbers, delays * 1000,
-            yerr=np.vstack([-clockLower, clockUpper]) * 1000,
-            fmt="o", capsize=3, color="tab:blue",
-            label="Selected mapping ± conditional clock interval",
-        )
-        axes[1].plot(
-            repeatNumbers, liveDelays * 1000, "x",
-            color="tab:orange", label="Original live-mapping delay",
-        )
+        clockLower = np.asarray([row["clockErrorIntervalSeconds"][0] for row in valid])
+        clockUpper = np.asarray([row["clockErrorIntervalSeconds"][1] for row in valid])
         for index, row in enumerate(valid):
             lower, upper = row["sampleBracketDelaySeconds"]
-            axes[1].vlines(
+            axes[2].vlines(
                 repeatNumbers[index], lower * 1000, upper * 1000,
                 color="gray", linewidth=4, alpha=0.35,
-                label="Threshold-crossing sample bracket" if index == 0 else None,
+                label="Samples either side of the onset" if index == 0 else None,
             )
-
+        axes[2].errorbar(
+            repeatNumbers, delays * 1000,
+            yerr=np.vstack([-clockLower, clockUpper]) * 1000,
+            fmt="o", capsize=3, color=traceColor,
+            label="Onset delay ± clock alignment uncertainty",
+        )
         stdText = (
             f"{np.std(delays, ddof=1) * 1000:.3f} ms"
             if len(delays) > 1 else "unavailable"
         )
-        axes[1].set(
+        axes[2].set(
             title=(
                 f"Mean onset delay: {np.mean(delays) * 1000:+.3f} ms | "
                 f"Across-repeat SD: {stdText} | n={len(valid)}"
@@ -4521,12 +4542,9 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         )
         for axis in axes:
             axis.grid(True, alpha=0.2)
+        for axis in axes[1:]:
             axis.legend(fontsize=8)
-        fig.suptitle(
-            "Presentation-relative photodiode timing\n"
-            "Clock intervals are shared-model uncertainty, not total latency error bars",
-            fontsize=11,
-        )
+        fig.suptitle("Display temporal calibration: photodiode onset after frame presentation", fontsize=11)
         return fig
 
     # ================================================================
