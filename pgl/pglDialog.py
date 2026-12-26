@@ -28,7 +28,7 @@ from traitlets import (
 )
 
 from .pglSerialize import pglSerialize
-import os, sys, subprocess, tempfile
+import os, sys, subprocess, tempfile, threading
 from pathlib import Path
 from IPython.display import HTML, display
 from collections import OrderedDict
@@ -320,6 +320,176 @@ class _pglButtonCheckSignal(QObject):
     finished = Signal(object, int, object)
 
 
+#####################################################################
+# A window showing what a settings method (an action button's runFunction) prints
+#####################################################################
+class _pglThreadOutput:
+    """Stands in for sys.stdout or sys.stderr: what a thread registered with route() writes goes to
+    its function; what other threads write goes where it went before. Installed once (see install)."""
+    _lock = threading.Lock()
+    _routes = {}
+
+    # ================================================================
+    def __init__(self, original):
+        self.original = original
+
+    # ================================================================
+    def write(self, text):
+        route = self._routes.get(threading.get_ident())
+        if route is None: return self.original.write(text)
+        route(text)
+        return len(text)
+
+    # ================================================================
+    def flush(self):
+        if self._routes.get(threading.get_ident()) is None: self.original.flush()
+
+    # ================================================================
+    def __getattr__(self, name):
+        return getattr(self.original, name)
+
+    # ================================================================
+    @classmethod
+    def install(cls):
+        with cls._lock:
+            if not isinstance(sys.stdout, cls): sys.stdout = cls(sys.stdout)
+            if not isinstance(sys.stderr, cls): sys.stderr = cls(sys.stderr)
+
+    # ================================================================
+    @classmethod
+    def route(cls, function):
+        """Send what this thread prints to function (None: as before)."""
+        if function is None: cls._routes.pop(threading.get_ident(), None)
+        else: cls._routes[threading.get_ident()] = function
+
+
+class _pglRunOutputDialog(QDialog):
+    """
+    Runs function(ask=...) in a background thread and shows what it prints as it goes (what an
+    action button with runFunction metadata runs, e.g. a runner's Verify or Setup). ask(question)
+    asks a yes/no question in a message box (from the thread, which waits for the answer). The
+    line at the bottom says when it is done: a True result is "done", False "did not succeed";
+    an exception is shown with its traceback. Closing the window while it runs stops showing
+    its output only (the thread goes on until the program ends).
+    """
+    printed = Signal(str)
+    asked = Signal(str, object)
+    finished = Signal(object, str)
+
+    # ================================================================
+    def __init__(self, parent, title, function):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QPlainTextEdit
+        from PySide6.QtGui import QFontDatabase
+        self.setWindowTitle(title)
+        self.resize(760, 480)
+        self.setStyleSheet(parent.styleSheet() if parent is not None else "")
+        layout = QVBoxLayout(self)
+        self.output = QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.output.setStyleSheet("QPlainTextEdit { background-color: #26282c; color: #d6d9de; border: 1px solid #3a3d42; }")
+        layout.addWidget(self.output, 1)
+        row = QHBoxLayout()
+        self.status = QLabel(f"{title} …")
+        self.status.setWordWrap(True)
+        row.addWidget(self.status, 1)
+        self.closeButton = QPushButton("Close")
+        self.closeButton.setAutoDefault(False)
+        self.closeButton.clicked.connect(self.close)
+        row.addWidget(self.closeButton)
+        layout.addLayout(row)
+        self.title, self.running = title, True
+        self.printed.connect(self._append)
+        self.asked.connect(self._ask)
+        self.finished.connect(self._done)
+        _pglThreadOutput.install()
+
+        def work():
+            _pglThreadOutput.route(self._emitPrinted)
+            try:
+                result, problem = function(ask=self._askFromThread), ""
+            except Exception:
+                result, problem = None, traceback.format_exc()
+            finally:
+                _pglThreadOutput.route(None)
+            self._emit(self.finished, result, problem)
+
+        threading.Thread(target=work, name=f"pglRunOutput:{title}", daemon=True).start()
+
+    # ================================================================
+    def _emit(self, signal, *values):
+        """Emit from the thread, unless the window is gone."""
+        try:
+            import shiboken6
+            if not shiboken6.isValid(self): return False
+        except ImportError:
+            pass
+        try:
+            signal.emit(*values)
+            return True
+        except RuntimeError:
+            return False
+
+    # ================================================================
+    def _emitPrinted(self, text):
+        self._emit(self.printed, text)
+
+    # ================================================================
+    def _append(self, text):
+        from PySide6.QtGui import QTextCursor
+        cursor = self.output.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
+        self.output.setTextCursor(cursor)
+        self.output.ensureCursorVisible()
+
+    # ================================================================
+    def _askFromThread(self, question):
+        """Ask question in the window and wait for the answer (False if the window is gone)."""
+        answer = {"event": threading.Event(), "yes": False}
+        if not self._emit(self.asked, question, answer): return False
+        while not answer["event"].wait(0.5):
+            try:
+                import shiboken6
+                if not shiboken6.isValid(self) or not self.isVisible(): return False
+            except ImportError:
+                pass
+        print(f"{question} {'yes' if answer['yes'] else 'no'}")
+        return answer["yes"]
+
+    # ================================================================
+    def _ask(self, question, answer):
+        try:
+            reply = QMessageBox.question(self, self.title, question, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            answer["yes"] = reply == QMessageBox.StandardButton.Yes
+        finally:
+            answer["event"].set()
+
+    # ================================================================
+    def _done(self, result, problem):
+        self.running = False
+        if problem:
+            self._append("\n" + problem)
+            self.status.setText(f"{self.title} failed: see above.")
+        elif result is False:
+            self.status.setText(f"{self.title}: not ready (see above).")
+        else:
+            self.status.setText(f"{self.title}: done.")
+        self.closeButton.setDefault(True)
+
+    # ================================================================
+    def closeEvent(self, event):
+        if self.running:
+            reply = QMessageBox.question(self, self.title, f"{self.title} is still running. Close the window anyway? It goes on, but its output is no longer shown.",
+                                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+        super().closeEvent(event)
+
+
 class _pglEnabledMirror(QObject):
     """Keep a label's enabled state equal to its control's, e.g. under contingentOn."""
     # ================================================================
@@ -389,7 +559,8 @@ class _pglTraitsDialog(QDialog):
     expression the whole text must match, with patternHint shown when it is
     empty) refuses characters that can't lead to a match and keeps the dialog
     from closing with OK until it matches. contingentOn="name" enables a control
-    while that trait is True (Bool) or not empty (text or list). displayFormat
+    while that trait is True (Bool) or not empty (text or list), or, for a choice
+    (Enum), while it is one of the control's contingentValues (a list). displayFormat
     (e.g. "Task: {}") is how a dropdown shows its choice (the list of choices is
     plain) and how a valueTrait button shows its value. section="Title" on a trait
     starts a section: a header with the title and a thin line above it (an empty
@@ -407,7 +578,10 @@ class _pglTraitsDialog(QDialog):
     (e.g. "database unavailable"), and the details (or the label) are added to its
     tooltip. While the check runs the button shows "checking...". The method must
     not use Qt. disabledLabel is what a button shows while it is disabled (e.g. by
-    contingentOn), to say why, e.g. "Run (subjectID not set)". itemColors
+    contingentOn), to say why, e.g. "Run (subjectID not set)". An action button
+    with runFunction="method" runs that method of the settings as method(ask=...)
+    in a window showing what it prints, leaving the dialog open; ask(question) asks
+    yes or no there, and a False result is shown as not ready. itemColors
     (a dict of each choice of an Enum or List dropdown to a color, e.g.
     {"red": "#e5534b"}) shows a swatch of its color beside each choice, and
     beside the one chosen.
@@ -2122,7 +2296,10 @@ class _pglTraitsDialog(QDialog):
         green one). Clicking sets the trait True and closes
         the dialog as if OK were pressed, so the caller (in its own process) can see
         which button was pressed and act on it, e.g. open another dialog and then
-        reopen this one (see pglLauncher).
+        reopen this one (see pglLauncher). With runFunction="method" it instead runs
+        that method of the settings (of the profile shown, in a settings list) as
+        method(ask=...), in a window that shows what it prints (_pglRunOutputDialog),
+        and the dialog stays open.
         """
         button = QPushButton(trait.metadata.get("traitDisplayName", traitName))
         # buttonStyle "run": a double height green button for starting things
@@ -2133,7 +2310,20 @@ class _pglTraitsDialog(QDialog):
         button.setAutoDefault(False)
         button.setDefault(False)
 
+        # runFunction: run that method of the settings (the profile shown) in a window showing its output, leaving the dialog open
+        runFunction = trait.metadata.get("runFunction")
+
         def onClick():
+            if runFunction:
+                owner = object.__getattribute__(settingsObject, "_target") if isinstance(settingsObject, _RetargetableProxy) else settingsObject
+                method = getattr(owner, runFunction, None)
+                if not callable(method):
+                    pglMessages.warning(f"Button {traitName}: runFunction {runFunction} is not a method of {type(owner).__name__}. Add that method, or remove runFunction.")
+                    return
+                window = _pglRunOutputDialog(self, button.text(), method)
+                window.setAttribute(Qt.WA_DeleteOnClose)
+                window.show()
+                return
             self._commit(settingsObject, traitName, True)
             self._onOk()
 
@@ -3443,7 +3633,8 @@ class _pglTraitsDialog(QDialog):
         Apply contingentOn metadata to registered fields.
 
         The controlling trait must be on the same settings object: a Boolean (enabled
-        while True), or text or a list (enabled while not empty).
+        while True), text or a list (enabled while not empty), or a choice (an Enum:
+        enabled while it is one of the field's contingentValues).
         Missing or invalid dependencies warn once per object/field and are
         ignored. Explicit enabled=False metadata always takes precedence.
         A dependent settings list also gates the editors for its selected item.
@@ -3478,8 +3669,11 @@ class _pglTraitsDialog(QDialog):
                     elif isinstance(controller, (Unicode, List)):
                         # text or a list: enabled once it is not empty
                         enabled = enabled and len(getattr(owner, controllerName) or "") > 0
+                    elif isinstance(controller, Enum) and trait.metadata.get("contingentValues") is not None:
+                        # a choice: enabled while it is one of contingentValues
+                        enabled = enabled and getattr(owner, controllerName) in trait.metadata["contingentValues"]
                     else:
-                        problem = f"controlling trait '{controllerName}' is not Boolean, text or a list."
+                        problem = f"controlling trait '{controllerName}' is not Boolean, text, a list or a choice (Enum, with contingentValues)."
 
             if problem is not None:
                 # Ignore the invalid dependency, preserving ordinary behavior.

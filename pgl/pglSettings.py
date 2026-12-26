@@ -1722,6 +1722,99 @@ class pglSettingsManager:
             settings.save()
 
 
+    ################################################################
+    # Action runner settings: where pipeline runs run
+    ################################################################
+    # ================================================================
+    @classmethod
+    def getActionRunnerSettingsDir(cls):
+        """Get the directory containing action runner settings (~/.pgl/actionRunners)."""
+        settingsDir = cls.getPGLSettingsDir() / "actionRunners"
+        settingsDir.mkdir(parents=True, exist_ok=True)
+        return settingsDir
+
+    # ================================================================
+    @classmethod
+    def getActionRunnerSettings(cls, settingsName=None, returnSettingsList=False):
+        """
+        Get action runner settings (pglActionRunnerSettings): where pipeline runs run.
+
+        Args:
+            settingsName: the name of the settings (ignoring case). None returns the default.
+            returnSettingsList: return all of them, the default first
+
+        Before any are saved, these are this computer (the default) and the
+        database's server over SSH (pglActionRunnerSettings.starters), not saved
+        until pgl.actionRunnerSettings() saves them.
+
+        Returns:
+            pglActionRunnerSettings (or a list), or None if there are none of that name.
+        """
+        from .pglActionRunner import pglActionRunnerSettings
+        settingsList = []
+        for settingsPath in sorted(cls.getActionRunnerSettingsDir().glob("*.json")):
+            try:
+                loaded = pglActionRunnerSettings.load(filename=settingsPath)
+            except Exception as error:
+                pglMessages.warning(f"Could not read action runner settings {settingsPath} ({error}). They are left out.", level=1)
+                continue
+            if isinstance(loaded, pglActionRunnerSettings): settingsList.append(loaded)
+        if not settingsList: settingsList = pglActionRunnerSettings.starters()
+
+        # exactly one default, first
+        defaults = [settings for settings in settingsList if settings.isDefault]
+        for settings in defaults[1:]: settings.isDefault = False
+        if not defaults: settingsList[0].isDefault = True
+        settingsList.sort(key=lambda settings: not settings.isDefault)
+
+        if returnSettingsList: return settingsList
+        if settingsName is None: return settingsList[0]
+        for settings in settingsList:
+            if settings.name.casefold() == str(settingsName).casefold(): return settings
+        names = ", ".join(settings.name for settings in settingsList)
+        pglMessages.warning(f"There are no action runner settings named {settingsName!r}. There are: {names}. Make them with pgl.actionRunnerSettings().")
+        return None
+
+    # ================================================================
+    @classmethod
+    def actionRunnerSettings(cls, settingsName=None):
+        """
+        Edit where pipeline runs run (action runners: this computer, another computer
+        over SSH, or Sherlock), with Verify and Setup for each. Add, copy and remove
+        them, and choose the default (the one the database viewer's Run on chooses
+        first). Saved in ~/.pgl/actionRunners; Cancel saves nothing (but a password
+        stored in the keychain stays stored).
+
+        Args:
+            settingsName (str, optional): the settings shown first
+        """
+        from .pglActionRunner import pglActionRunnerSettingsList
+        savedSettings = cls.getActionRunnerSettings(returnSettingsList=True)
+        if settingsName is not None: cls._moveToTop(savedSettings, name=settingsName)
+        original = pglActionRunnerSettingsList(savedSettings)
+        modified = pglDialogs.traitsDialog(original)
+        if modified is None: return
+        if not isinstance(modified, pglActionRunnerSettingsList):
+            raise TypeError("Action runner editor returned an unexpected settings type")
+        if not modified.settingsList:
+            pglMessages.warning("At least one action runner is needed. No action runner settings were saved.")
+            return
+
+        # names must make different files
+        filenames = set()
+        for settings in modified.settingsList:
+            fileName = pglStorage.makeValidFilename(settings.name).casefold()
+            if not fileName or fileName in filenames:
+                pglMessages.warning(f"Action runner names must be different, and usable as file names ({settings.name!r} is not). No action runner settings were saved.")
+                return
+            filenames.add(fileName)
+        if sum(settings.isDefault for settings in modified.settingsList) != 1:
+            for settings in modified.settingsList: settings.isDefault = settings is modified.settingsList[0]
+
+        # the starters are new until saved, even if accepted unchanged
+        if not any(cls.getActionRunnerSettingsDir().glob("*.json")): original.settingsList = []
+        cls._saveModifiedSettings(modified, original)
+
 ##################################################
 # used for inheritence
 ##################################################

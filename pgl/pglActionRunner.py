@@ -16,6 +16,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -24,9 +25,10 @@ from pathlib import Path
 
 from types import SimpleNamespace
 
-from traitlets import Bool, HasTraits, Int, Unicode, Union
+from traitlets import Bool, Enum, HasTraits, Instance, Int, List, Unicode, Union
 
 from .pglMessages import pglMessages
+from .pglSettings import pglTraitSettings
 from .pglProgress import _pglNetworkActivity, _pglRunActivity
 
 
@@ -89,7 +91,7 @@ class pglActionRunner(HasTraits):
     # STEP_SECONDS). A cancel request is read with each report (a run here is interrupted at once, see _interrupt).
     HEARTBEAT_SECONDS = 60.0
     STEP_SECONDS = 10.0
-    # a running run silent for this long (three missed heartbeats) is not responding; one not started by START_SECONDS is lost
+    # a running run silent for this long (three missed heartbeats) is not responding; one not started by START_SECONDS (its kind's) is lost
     SILENT_SECONDS = 3 * HEARTBEAT_SECONDS + 15
     START_SECONDS = 240.0
     ENDED = ("succeeded", "failed", "cancelled")
@@ -245,17 +247,20 @@ class pglActionRunner(HasTraits):
         """What a run is doing, from its record and, where it can be checked, its process."""
         state = record["state"]
         if state in cls.ENDED: return state
-        alive = cls._runners.get(record["runner"], pglActionRunner)._alive(record)
+        runnerClass = cls._runners.get(record["runner"], pglActionRunner)
+        alive = runnerClass._alive(record)
         if alive is False: return "lost"
         silence = record["silenceSeconds"] or 0
-        if state == "starting": return "lost" if silence > cls.START_SECONDS else "starting"
+        # not started yet: its process alive (e.g. a batch job waiting in its queue), or within its kind's START_SECONDS
+        if state == "starting": return "starting" if alive or silence <= runnerClass.START_SECONDS else "lost"
         if silence > cls.SILENT_SECONDS: return "silent"
         return "cancelling" if record["cancelRequested"] else "running"
 
     # =====================================================================
     @classmethod
     def _lostReason(cls, record):
-        if record["state"] == "starting": return f"Its process did not start within {cls.START_SECONDS:.0f} s."
+        if record["state"] == "starting" and record.get("cancelRequested"): return "It was cancelled before it started."
+        if record["state"] == "starting": return f"Its process did not start within {cls._runners.get(record['runner'], pglActionRunner).START_SECONDS:.0f} s."
         return "Its process ended without saying how the run ended (it may have crashed, or been stopped)."
 
     # =====================================================================
@@ -805,6 +810,47 @@ class pglActionRunnerLocal(pglActionRunner):
             return False
 
 
+    # =====================================================================
+    # Checking and setting up this computer
+    # =====================================================================
+    @classmethod
+    def verify(cls, settingsName=None):
+        """Check this computer is ready for runs and print what was found, with what to do about anything missing: its settings
+        profile (settingsName, None: the default) and the database it reaches, and the external tools runs use (AFNI, MATLAB,
+        GLMsingle, dcm2niix). Returns whether it is ready."""
+        settingsName = pglActionRunnerSSH._profileName(settingsName)
+        pglMessages.print(f"Checking this computer for runs (settings {settingsName!r}; external tools can take a minute) …")
+        checks = pglActionRunnerSSH._foundChecks("this computer", settingsName, {}, cls._checkHere(settingsName))
+        for check in checks: pglActionRunnerSSH._printCheck(*check)
+        ready = all(ok is not False for ok, *_ in checks)
+        pglMessages.print("This computer is ready for runs." if ready else "This computer is not ready for runs: see above. Setup installs the tools it can.")
+        return ready
+
+    # =====================================================================
+    @classmethod
+    def setup(cls, settingsName=None, *, ask=True):
+        """Install, into this Python's environment, the external tools runs use that are missing and can be installed without anyone's
+        help (dcm2niix, GLMsingle, the MATLAB Engine; AFNI from conda-forge), asking before each (unless ask=False; ask can be a function
+        asking ask(question)). Then verify(). Returns whether it is ready."""
+        settingsName = pglActionRunnerSSH._profileName(settingsName)
+        pglMessages.print("Checking the tools on this computer …")
+        found = cls._checkHere(settingsName)
+        conda = os.environ.get("CONDA_EXE") or shutil.which("conda") or shutil.which("mamba")
+        for tool in found.get("tools", []):
+            if tool.get("available") or not tool.get("isDefault"): continue
+            install = pglActionRunnerSSH._toolInstaller(tool["toolName"], {})
+            if install is None:
+                pglMessages.print(f"  {tool['label']} is not available: {tool.get('diagnostic') or tool.get('status')}. {pglActionRunnerSSH._toolAdvice(tool['toolName'], {})}")
+                continue
+            if not pglActionRunnerSSH._confirm(ask, f"{tool['label']} is not available here. Install it into this Python's environment ({sys.prefix})?"): continue
+            environment = dict(os.environ, PYTHONUNBUFFERED="1", **({"CONDA_EXE": conda} if conda else {}))
+            process = subprocess.Popen([sys.executable, "-c", install[1]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment)
+            for line in process.stdout: pglMessages.print(f"  {line.rstrip()}")
+            code = process.wait()
+            pglMessages.print(f"Installing {tool['label']}: " + ("done." if code == 0 else f"failed (exit status {code}); see the output above."))
+        return cls.verify(settingsName)
+
+
 ###########################################################################
 # A run on another computer, over SSH
 ###########################################################################
@@ -838,6 +884,18 @@ class pglActionRunnerSSH(pglActionRunner):
     KEEP_CHECKOUTS = 8
     KEEP_DAYS = 7
     SSH_TIMEOUT_SECONDS = 30
+    # logins with a password: the keychain entries their passwords are saved in (account: user@host), how long their shared connection
+    # stays open once made, how long a login (with Duo) may take, whether this kind of runner always needs one and has Duo (answered
+    # DUO_ANSWER: 1, a push), and how long whether a password is saved is remembered
+    PASSWORD_SERVICE = "pgl.ssh.v1"
+    PASSWORD_PERSIST = "12h"
+    LOGIN_SECONDS = 120
+    PASSWORD_REQUIRED = False
+    DUO = False
+    DUO_ANSWER = "1"
+    PASSWORD_RECHECK_SECONDS = 60
+    _passwordsKnown = {}
+    _loginLock = threading.Lock()
     # how long verify() waits for the check in the desktop session (it validates external tools, which can take a while)
     CHECK_SECONDS = 300
     # files whose uncommitted changes start() warns about: code the run would use (not notebooks or documents)
@@ -908,7 +966,7 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
         host = cls._recordConfiguration(record).get("host")
         if not host or record.get("pid") is None: return None
         try:
-            result = cls._remote(host, 'ps -p "$1" -o command= || true', [str(record["pid"])], timeout=20)
+            result = cls._remote(host, 'ps -p "$1" -o command= || true', [str(record["pid"])], timeout=20, interactive=False)
         except Exception:
             return None
         if result.returncode != 0: return None
@@ -936,7 +994,7 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
         host = cls._recordConfiguration(record).get("host")
         if not host or not record.get("logPath"): return None
         try:
-            result = cls._remote(host, 'tail -c "$1" "$2"', [str(int(maxBytes)), record["logPath"]], timeout=20)
+            result = cls._remote(host, 'tail -c "$1" "$2"', [str(int(maxBytes)), record["logPath"]], timeout=20, interactive=False)
         except Exception:
             return None
         return result.stdout if result.returncode == 0 else None
@@ -945,11 +1003,12 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
     # Checking and setting up the other computer
     # =====================================================================
     @classmethod
-    def verify(cls, host=None, settingsName=None):
+    def verify(cls, host=None, settingsName=None, **options):
         """Check the other computer is ready for runs and print what was found, with what to do about anything missing:
         SSH, the desktop login (macOS), conda, this computer's latest commit and its checkout there, the runs' environment,
         and, checked there in the desktop session: the settings profile of the same name, the database, and external
-        tools (AFNI, MATLAB, GLMsingle, dcm2niix). Returns whether it is ready."""
+        tools (AFNI, MATLAB, GLMsingle, dcm2niix). options: what a kind of runner also checks (pglActionRunnerSherlock:
+        partition). Returns whether it is ready."""
         host = cls._resolveHost(host, settingsName)
         if host is None: return False
         commit = cls._localCommit(warn=True)
@@ -959,9 +1018,9 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
         try:
             facts = cls._remoteFacts(host, commit)
         except Exception as error:
-            cls._printCheck(False, "SSH", f"{host} could not be reached: {pglMessages.formatError(error)}", "Check that `ssh " + host + "` works from a terminal without a password prompt (an SSH key).")
+            cls._printCheck(False, "SSH", f"{host} could not be reached: {pglMessages.formatError(error)}", cls._sshAdvice(host))
             return False
-        checks = cls._shellChecks(host, commit, facts)
+        checks = cls._shellChecks(host, commit, facts, **options)
         found = None
         if all(ok for ok, *_ in checks if ok is not None) and facts.get("env") and facts.get("checkout"):
             pglMessages.print(f"  … checking the database and tools on {host}" + (" in the desktop session" if facts.get("os") == "Darwin" else "") + " (external tools can take a minute)")
@@ -969,17 +1028,27 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
         checks += cls._foundChecks(host, settingsName, facts, found)
         for check in checks: cls._printCheck(*check)
         ready = all(ok is not False for ok, *_ in checks) and found is not None
-        pglMessages.print(f"{host} is ready for runs." if ready else f"{host} is not ready for runs: see above. pglActionRunnerSSH.setup({host!r}, settingsName={settingsName!r}) fixes what it can.")
+        pglMessages.print(f"{host} is ready for runs." if ready else f"{host} is not ready for runs: see above. Setup (in the runner's settings, or {cls.__name__}.setup({host!r}, settingsName={settingsName!r})) fixes what it can.")
         return ready
 
     # =====================================================================
     @classmethod
-    def setup(cls, host=None, settingsName=None, *, ask=True):
-        """Make or update, on the other computer, what runs need, asking before each change (unless ask=False): the
+    def _sshAdvice(cls, host):
+        """What to do when host cannot be reached over SSH."""
+        login = cls._login(host)
+        if cls.PASSWORD_REQUIRED or cls._hasPassword(login):
+            return f"Check the password saved for {login} (the runner's settings: Password, Store in keychain)" + (" and approve the Duo push" if cls.DUO else "") + ", and that " + host.rpartition("@")[2] + " can be reached from here."
+        return f"Check that `ssh {host}` works from a terminal without a password prompt (an SSH key), or store its password in the runner's settings (pgl.actionRunnerSettings())."
+
+    # =====================================================================
+    @classmethod
+    def setup(cls, host=None, settingsName=None, *, ask=True, **options):
+        """Make or update, on the other computer, what runs need, asking before each change (unless ask=False; ask can be a function
+        asking ask(question), returning whether to go ahead): the
         repository and this computer's latest commit (sent over SSH) with its checkout, the runs' environment (made, or
         updated when the commit's environment definition changed: python install.py --prefix ~/.pgl/runner/env
         --no-editable there, which takes a while), and missing external tools that can be installed without anyone at
-        that computer (dcm2niix, GLMsingle, the MATLAB Engine; AFNI from conda-forge). Then verify(). Returns whether it is ready."""
+        that computer (dcm2niix, GLMsingle, the MATLAB Engine; AFNI from conda-forge). Then verify(), with options. Returns whether it is ready."""
         host = cls._resolveHost(host, settingsName)
         if host is None: return False
         commit = cls._localCommit(warn=True)
@@ -988,14 +1057,14 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
         try:
             facts = cls._remoteFacts(host, commit)
         except Exception as error:
-            pglMessages.warning(f"{host} could not be reached over SSH: {pglMessages.formatError(error)}. Check that `ssh {host}` works from a terminal without a password prompt (an SSH key).")
+            pglMessages.warning(f"{host} could not be reached over SSH: {pglMessages.formatError(error)}. {cls._sshAdvice(host)}")
             return False
         if not facts.get("conda"):
-            if not cls._confirm(ask, f"{host} has no conda. Install Miniforge in ~/miniforge3 there (no administrator password needed)?"): return cls.verify(host, settingsName)
+            if not cls._confirm(ask, f"{host} has no conda. Install Miniforge in ~/miniforge3 there (no administrator password needed)?"): return cls.verify(host, settingsName, **options)
             if cls._remoteJob(host, cls._miniforgeScript(), [], "Installing Miniforge") != 0: return False
             facts = cls._remoteFacts(host, commit)
         if not (facts.get("commit") and facts.get("checkout")):
-            if not cls._confirm(ask, f"Send commit {commit[:7]} to {host} and make its checkout in ~/{cls.REMOTE_HOME}/code?"): return cls.verify(host, settingsName)
+            if not cls._confirm(ask, f"Send commit {commit[:7]} to {host} and make its checkout in ~/{cls.REMOTE_HOME}/code?"): return cls.verify(host, settingsName, **options)
             problem = cls._readyCommit(host, commit, facts)
             if problem is not None:
                 pglMessages.warning(problem)
@@ -1006,7 +1075,7 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
             update = bool(facts.get("env"))
             question = (f"Update the runs' environment on {host} (commit {commit[:7]} changed its definition)?" if update else
                         f"Make the runs' environment on {host} (~/{cls.REMOTE_HOME}/env, a few GB; this takes 10-30 minutes)?")
-            if not cls._confirm(ask, question): return cls.verify(host, settingsName)
+            if not cls._confirm(ask, question): return cls.verify(host, settingsName, **options)
             if cls._remoteJob(host, cls._environmentScript(), [commit, wanted, "update" if update else "create"], "Updating the environment" if update else "Making the environment") != 0: return False
             # the checkout's native extensions (macOS) are built with the environment's Python
             cls._readyCommit(host, commit, cls._remoteFacts(host, commit), rebuild=True)
@@ -1021,7 +1090,7 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
             description, code = install
             if not cls._confirm(ask, f"{tool['label']} is not available on {host}. {description}?"): continue
             cls._remoteJob(host, cls._toolScript(), [commit, code], f"Installing {tool['label']}")
-        return cls.verify(host, settingsName)
+        return cls.verify(host, settingsName, **options)
 
     # =====================================================================
     # This computer's commit
@@ -1059,9 +1128,9 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
     def _environmentProblem(cls, commit, facts):
         """Why the runs' environment there cannot run commit (with what to do), or None."""
         host = facts["host"]
-        if not facts.get("env"): return f"there is no environment for runs on {host} yet. Make it with pglActionRunnerSSH.setup({host!r})."
+        if not facts.get("env"): return f"there is no environment for runs on {host} yet. Make it with Setup (in the runner's settings, or {cls.__name__}.setup({host!r}))."
         if facts.get("envStamp") != cls._environmentStamp(commit):
-            return f"commit {commit[:7]} changed the environment runs need, so the one on {host} needs updating first. Update it with pglActionRunnerSSH.setup({host!r})."
+            return f"commit {commit[:7]} changed the environment runs need, so the one on {host} needs updating first. Update it with Setup (in the runner's settings, or {cls.__name__}.setup({host!r}))."
         return None
 
     # =====================================================================
@@ -1094,18 +1163,228 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" exec "$runner/env/bin/python" -m 
 
     # =====================================================================
     @classmethod
-    def _remote(cls, host, script, arguments=(), *, timeout=None):
-        """Run a shell script on host (/bin/sh, whatever the login shell), with arguments ($1, $2, ...), over the SSH connection shared with
-        the database's (pglPostgresTransport._sshMaster). Returns the subprocess.CompletedProcess (text)."""
+    def _remote(cls, host, script, arguments=(), *, timeout=None, interactive=True):
+        """Run a shell script on host (/bin/sh, whatever the login shell), with arguments ($1, $2, ...), over a shared SSH connection
+        (see _sshCommand). interactive False: never log in with a password (and Duo) for it, raising instead when that is needed
+        (for checks made in the background, e.g. whether a run is alive). Returns the subprocess.CompletedProcess (text)."""
+        command, name = cls._sshCommand(host, interactive=interactive)
+        command += [name, "/bin/sh -s -- " + shlex.join(arguments)]
+        return subprocess.run(command, input=script, capture_output=True, text=True, timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
+
+    # =====================================================================
+    @classmethod
+    def _sshCommand(cls, host, *, interactive=True):
+        """ssh and its options to reach host, and the host name to give it: (command, name). A login with a password (saved in the
+        keychain, see storePassword; always, for a kind of runner that needs one) goes through its shared connection (_passwordConnection);
+        others (SSH keys) through the connection shared with the database's (pglPostgresTransport._sshMaster)."""
         from .pglPostgres import pglPostgresTransport
         ssh = shutil.which("ssh")
         if ssh is None: raise RuntimeError("OpenSSH (ssh) was not found on this computer.")
         user, _, name = host.rpartition("@")
+        controlPath = cls._passwordConnection(host, interactive=interactive)
+        if controlPath is not None: return [ssh, "-S", controlPath, "-o", "ControlMaster=no"] + (["-l", user] if user else []), name
         server = SimpleNamespace(sshHost=name, sshPort=22, sshUser=user, connectTimeoutSeconds=cls.SSH_TIMEOUT_SECONDS)
         master = pglPostgresTransport._sshMaster(ssh, server) if pglPostgresTransport._sshControlMasterSupported() else None
-        command = [ssh] + (["-S", master["controlPath"]] if master else ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={cls.SSH_TIMEOUT_SECONDS}"]) + (["-l", user] if user else [])
-        command += [name, "/bin/sh -s -- " + shlex.join(arguments)]
-        return subprocess.run(command, input=script, capture_output=True, text=True, timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
+        return [ssh] + (["-S", master["controlPath"]] if master else ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={cls.SSH_TIMEOUT_SECONDS}"]) + (["-l", user] if user else []), name
+
+    # =====================================================================
+    @classmethod
+    def _gitSSHCommand(cls, host):
+        """The ssh command git uses to send commits to host (GIT_SSH_COMMAND): through its password login's shared connection, else with keys."""
+        controlPath = cls._passwordConnection(host)
+        if controlPath is None: return "ssh -o BatchMode=yes"
+        return shlex.join([shutil.which("ssh") or "ssh", "-S", controlPath, "-o", "ControlMaster=no"])
+
+    # =====================================================================
+    # Logging in with a password (and Duo)
+    # =====================================================================
+    @staticmethod
+    def _login(host):
+        """user@host for host (this computer's user name when it names none): who logs in, and how its password is found in the keychain."""
+        import getpass
+        user, _, name = host.rpartition("@")
+        return f"{user or getpass.getuser()}@{name}"
+
+    # =====================================================================
+    @classmethod
+    def _passwordStore(cls):
+        """The keychain (the OS credential store pglPostgres uses), or None."""
+        from .pglPostgres import pglPostgres
+        return pglPostgres._passwordStore()
+
+    # =====================================================================
+    @classmethod
+    def _hasPassword(cls, login):
+        """Whether a password is saved in the keychain for login (user@host), remembered for PASSWORD_RECHECK_SECONDS."""
+        known = cls._passwordsKnown.get(login)
+        if known is not None and time.monotonic() - known[1] < cls.PASSWORD_RECHECK_SECONDS: return known[0]
+        store = cls._passwordStore()
+        try:
+            saved = store is not None and bool(store.get_password(cls.PASSWORD_SERVICE, login))
+        except Exception:
+            saved = False
+        cls._passwordsKnown[login] = (saved, time.monotonic())
+        return saved
+
+    # =====================================================================
+    @classmethod
+    def storePassword(cls, host, password):
+        """Log in to host (user@host) with password, and Duo if it asks (a push: approve it on your phone), and once that works save the
+        password in the keychain for that login, where logins from runs started here find it. The connection made stays open for
+        PASSWORD_PERSIST (shared by every program here), so it needs no second login meanwhile. Raises (saving nothing) if the login fails."""
+        if not isinstance(password, str) or not password: raise ValueError("Enter a nonempty password.")
+        if any(character in password for character in ("\n", "\r", "\x00")): raise ValueError("Passwords must contain no newline or NUL characters.")
+        store = cls._passwordStore()
+        if store is None: raise RuntimeError("Secure password storage (the keychain) is unavailable here, so the password cannot be saved.")
+        login = cls._login(host)
+        pending = login + "#pending"
+        store.set_password(cls.PASSWORD_SERVICE, pending, password)
+        try:
+            # the connection open now was made with the password saved before (if any): log in afresh with this one
+            cls._stopPasswordConnection(login)
+            cls._startPasswordConnection(login, account=pending)
+            store.set_password(cls.PASSWORD_SERVICE, login, password)
+        finally:
+            password = None
+            try:
+                store.delete_password(cls.PASSWORD_SERVICE, pending)
+            except Exception:
+                pass
+        cls._passwordsKnown[login] = (True, time.monotonic())
+        pglMessages.print(f"Logged in to {login}: its password is saved in the keychain.", emphasize=2)
+
+    # =====================================================================
+    @classmethod
+    def _passwordConnection(cls, host, *, interactive=True):
+        """The control socket of the shared SSH connection of host's login, made (with the saved password, and Duo) if it is not open
+        and interactive; None if the login does not use a password (no password saved, and this kind of runner needs none). Raises if a
+        connection is needed and cannot be made (or, not interactive, is not open)."""
+        login = cls._login(host)
+        # shared connections need Unix control sockets (macOS, Linux)
+        if os.name != "posix":
+            if cls.PASSWORD_REQUIRED: raise RuntimeError(f"Logging in to {login} with a password needs macOS or Linux here.")
+            return None
+        controlPath = cls._controlPath(login)
+        if cls._connectionOpen(login, controlPath): return controlPath
+        if not cls.PASSWORD_REQUIRED and not cls._hasPassword(login): return None
+        if not interactive: raise RuntimeError(f"There is no SSH connection to {login} open, and making one needs its password" + (" and Duo." if cls.DUO else "."))
+        cls._startPasswordConnection(login)
+        return controlPath
+
+    # =====================================================================
+    @staticmethod
+    def _controlPath(login):
+        """Where the control socket of login's shared connection is: short (Unix socket paths are limited), private to this user, the same for every program here."""
+        import hashlib
+        directory = Path("/tmp" if Path("/tmp").is_dir() else tempfile.gettempdir()) / f"pgl-ssh-{os.getuid()}"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+            raise RuntimeError(f"{directory} must belong to this user only (mode 700). Remove it, and it is made again.")
+        return str(directory / hashlib.sha256(login.encode("utf-8")).hexdigest()[:16])
+
+    # =====================================================================
+    @classmethod
+    def _connectionOpen(cls, login, controlPath):
+        """Whether login's shared connection is open (ssh -O check)."""
+        if not os.path.exists(controlPath): return False
+        ssh = shutil.which("ssh")
+        if ssh is None: return False
+        try:
+            return subprocess.run([ssh, "-S", controlPath, "-O", "check", login.rpartition("@")[2]], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    # =====================================================================
+    @classmethod
+    def _stopPasswordConnection(cls, login):
+        """Close login's shared connection, if it is open."""
+        controlPath, ssh = cls._controlPath(login), shutil.which("ssh")
+        if ssh is None or not os.path.exists(controlPath): return
+        try:
+            subprocess.run([ssh, "-S", controlPath, "-O", "exit", login.rpartition("@")[2]], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    # =====================================================================
+    @classmethod
+    def _startPasswordConnection(cls, login, *, account=None):
+        """Log in as login with the password saved for it (account: its keychain entry, login's by default), answering Duo with a push,
+        making the shared connection the others use (open for PASSWORD_PERSIST). One login at a time for each login, here and in other
+        programs (so they do not each send a Duo push). Raises if it fails, saying why."""
+        import fcntl
+        ssh = shutil.which("ssh")
+        if ssh is None: raise RuntimeError("OpenSSH (ssh) was not found on this computer.")
+        user, _, name = login.rpartition("@")
+        controlPath = cls._controlPath(login)
+        if account is None:
+            store = cls._passwordStore()
+            try:
+                saved = store is not None and bool(store.get_password(cls.PASSWORD_SERVICE, login))
+            except Exception:
+                saved = False
+            if not saved:
+                raise RuntimeError(f"No password is saved for {login}. Store it in the runner's settings (pgl.actionRunnerSettings(): Password, Store in keychain).")
+        with cls._loginLock, open(controlPath + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if account is None and cls._connectionOpen(login, controlPath): return
+            environment = dict(os.environ, SSH_ASKPASS=str(cls._askPassProgram()), SSH_ASKPASS_REQUIRE="force", DISPLAY=os.environ.get("DISPLAY", ":0"),
+                               PGL_ASKPASS_SERVICE=cls.PASSWORD_SERVICE, PGL_ASKPASS_ACCOUNT=account or login, PGL_ASKPASS_DUO=cls.DUO_ANSWER)
+            # -f: into the background once logged in, to stay as the shared connection (ControlPersist); one password prompt, so a wrong
+            # password is not tried again (which could lock the account)
+            command = [ssh, "-f", "-N", "-M", "-S", controlPath, "-o", f"ControlPersist={cls.PASSWORD_PERSIST}", "-o", "NumberOfPasswordPrompts=1",
+                       "-o", "StrictHostKeyChecking=accept-new", "-o", f"ConnectTimeout={cls.SSH_TIMEOUT_SECONDS}", "-o", "ServerAliveInterval=60",
+                       "-l", user, name]
+            pglMessages.print(f"Logging in to {login} with the password saved for it" + (": approve the Duo push on your phone" if cls.DUO else "") + " …")
+            with tempfile.TemporaryFile(mode="w+b") as diagnostic, _pglNetworkActivity.waiting(f"Logging in to {name}" + (" (approve the Duo push)" if cls.DUO else ""), name, cls.LOGIN_SECONDS):
+                try:
+                    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic, env=environment, timeout=cls.LOGIN_SECONDS, check=False)
+                    code = result.returncode
+                except subprocess.TimeoutExpired:
+                    code = None
+                diagnostic.seek(0)
+                detail = diagnostic.read().decode("utf-8", errors="replace").strip()
+        # what ssh said, without Duo's menu (its devices) or warnings about known hosts
+        detail = "; ".join(line.strip() for line in detail.splitlines() if line.strip() and not re.match(r"\s*(\d\.|Duo|Enter a passcode|Warning: Permanently added)", line))
+        if code is None:
+            raise RuntimeError(f"Logging in to {login} took longer than {cls.LOGIN_SECONDS:.0f} s" + (" (was the Duo push approved?)" if cls.DUO else "") + ". Try again.")
+        if code != 0 or not cls._connectionOpen(login, controlPath):
+            refused = "permission denied" in detail.lower()
+            raise RuntimeError(f"Logging in to {login} failed: " + (("the password was refused" + (", or Duo was declined" if cls.DUO else "")) if refused else (detail or f"ssh exited with status {code}")) + ".")
+
+    # =====================================================================
+    @classmethod
+    def _askPassProgram(cls):
+        """The program ssh asks for the password and Duo with (SSH_ASKPASS): it answers a password prompt with the password saved in the
+        keychain (PGL_ASKPASS_SERVICE, PGL_ASKPASS_ACCOUNT), and Duo's prompt with PGL_ASKPASS_DUO (1: a push), and refuses others (a new
+        host key, say). Made in ~/.cache/pgl/askpass as needed, run with this Python (which can read what it saved in the keychain)."""
+        directory = Path.home() / ".cache" / "pgl" / "askpass"
+        program, script = directory / "pglAskPass", directory / "pglAskPass.py"
+        source = """# PGL: answers ssh's password and Duo prompts for a login with a password saved in the keychain (pglActionRunnerSSH)
+import os, re, sys
+prompt = sys.argv[1] if len(sys.argv) > 1 else ""
+if re.search(r"passcode|option \\(|duo", prompt, re.IGNORECASE):
+    print(os.environ.get("PGL_ASKPASS_DUO", "1"))
+    sys.exit(0)
+if re.search(r"password", prompt, re.IGNORECASE) and os.environ.get("PGL_ASKPASS_SERVICE"):
+    import keyring
+    secret = keyring.get_password(os.environ["PGL_ASKPASS_SERVICE"], os.environ.get("PGL_ASKPASS_ACCOUNT", ""))
+    if secret:
+        print(secret)
+        sys.exit(0)
+sys.exit(1)
+"""
+        wrapper = f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(str(script))} \"$@\"\n"
+        try:
+            current = script.read_text(encoding="utf-8") == source and program.read_text(encoding="utf-8") == wrapper and os.access(program, os.X_OK)
+        except OSError:
+            current = False
+        if not current:
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o700)
+            script.write_text(source, encoding="utf-8")
+            program.write_text(wrapper, encoding="utf-8")
+            program.chmod(0o700)
+        return program
 
     # =====================================================================
     @classmethod
@@ -1150,7 +1429,7 @@ exit 0
             root = Path(__file__).resolve().parents[1]
             try:
                 pushed = subprocess.run(["git", "-C", str(root), "push", "--quiet", cls._pushTarget(host), f"{commit}:refs/runs/{commit}"], capture_output=True, text=True, timeout=600,
-                                        env=dict(os.environ, GIT_SSH_COMMAND="ssh -o BatchMode=yes"))
+                                        env=dict(os.environ, GIT_SSH_COMMAND=cls._gitSSHCommand(host)))
             except (OSError, subprocess.SubprocessError) as error:
                 return f"Commit {commit[:7]} could not be sent to {host}: {error}"
             if pushed.returncode != 0: return f"Commit {commit[:7]} could not be sent to {host}: {(pushed.stderr or pushed.stdout).strip()}"
@@ -1330,7 +1609,8 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" "$runner/env/bin/python" -c "$2"
     # =====================================================================
     @staticmethod
     def _confirm(ask, question):
-        """Ask before a change (ask False: yes)."""
+        """Ask before a change (ask False: yes; a function: ask(question), e.g. a window's yes or no)."""
+        if callable(ask): return bool(ask(question))
         if not ask:
             pglMessages.print(f"{question} yes")
             return True
@@ -1341,8 +1621,8 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" "$runner/env/bin/python" -c "$2"
 
     # =====================================================================
     @classmethod
-    def _shellChecks(cls, host, commit, facts):
-        """verify()'s checks from the facts read over SSH: (ok True/False/None (not checked), what, found, what to do)."""
+    def _shellChecks(cls, host, commit, facts, **options):
+        """verify()'s checks from the facts read over SSH: (ok True/False/None (not checked), what, found, what to do). options: verify()'s."""
         system = f"macOS {facts.get('macos')}" if facts.get("os") == "Darwin" else facts.get("os", "?")
         checks = [(True, "SSH", f"{system} ({facts.get('arch')}), user {facts.get('user')}", None)]
         if facts.get("os") == "Darwin":
@@ -1395,6 +1675,289 @@ PYTHONPATH="$PWD" PATH="$runner/env/bin:$PATH" "$runner/env/bin/python" -c "$2"
     def _printCheck(ok, what, found, fix):
         mark = {True: "✓", False: "✗", None: "–"}[ok]
         pglMessages.print(f"  {mark} {what}: {found}" + (f"  → {fix}" if fix and ok is not True else ""))
+
+
+###########################################################################
+# A run on Stanford's Sherlock cluster, as a Slurm batch job
+###########################################################################
+class pglActionRunnerSherlock(pglActionRunnerSSH):
+    """Run a saved pipeline on a session on Stanford's Sherlock cluster, as a Slurm batch job (see pglActionRunner and pglActionRunnerSSH).
+
+    Sherlock is reached over SSH with a SUNet ID and password, and Duo. Store the password in the runner's settings
+    (pgl.actionRunnerSettings(), Runs on: Sherlock, Password: Store in keychain), which logs in once (approve the Duo push on your
+    phone) and saves it in this computer's keychain. Later logins use it, with a Duo push each time; a login's connection stays open
+    for PASSWORD_PERSIST, shared by every program here, so a day's work needs one push. Checks made in the background (whether a
+    run is alive, its log) never log in: they say nothing until a connection is open.
+
+    As with pglActionRunnerSSH, the run uses this computer's latest commit of PGL, sent to Sherlock and checked out there, with an
+    environment for runs, under ~/.pgl/runner in your Sherlock home (setup() makes them, on a login node). start() submits the run
+    as a batch job (sbatch, with partition, timeLimit, cpus and memory), which runs `python -m pgl.pglActionRunner run <runID>` on
+    a compute node once Slurm starts it; until then the run is starting, for up to START_SECONDS. Cancel cancels a job still
+    waiting, and interrupts one running. Its output goes to ~/.pgl/runner/logs there.
+
+    The run reads the database with Sherlock's settings profile of the same name, on a compute node, where no one can answer a
+    prompt: that profile must reach the database without one (verify() checks it). Sherlock is not approved for high-risk data
+    (PHI): run only on de-identified data.
+
+    Example:
+        pglActionRunnerSherlock.verify("jdoe@login.sherlock.stanford.edu", settingsName="lagavulin", partition="normal")
+        pglActionRunnerSherlock.setup("jdoe@login.sherlock.stanford.edu", settingsName="lagavulin")
+        pglActionRunnerSherlock(pipeline="GLM Pipeline", sessionID=31, host="jdoe@login.sherlock.stanford.edu", settingsName="lagavulin", timeLimit="4:00:00").start()
+    """
+    RUNNER = "sherlock"
+    HOST = "login.sherlock.stanford.edu"
+    PASSWORD_REQUIRED = True
+    DUO = True
+    # a batch job can wait in Slurm's queue for a long time before it starts
+    START_SECONDS = 3 * 24 * 3600.0
+    # Slurm job states (squeue %T) of a job waiting or running
+    SLURM_ACTIVE = ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING", "SUSPENDED", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "RESIZING", "SIGNALING", "STAGE_OUT", "STOPPED")
+    partition = Unicode("normal", help="Slurm partition the job runs in (e.g. normal, or your group's)")
+    timeLimit = Unicode("12:00:00", help="Longest the job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
+    cpus = Int(4, min=1, help="CPUs for the job (Slurm --cpus-per-task)")
+    memory = Unicode("32G", help="Memory for the job (Slurm --mem, e.g. 16G)")
+    # names the run's batch job (with its runID), set by start()
+    _jobToken = None
+
+    # =====================================================================
+    def start(self):
+        """Send this computer's latest commit to Sherlock if it does not have it, then submit the run as a batch job. Returns its runID at once,
+        or None if it could not start (a warning says why); it is starting until Slurm runs the job."""
+        import uuid
+        self._jobToken = uuid.uuid4().hex[:8]
+        return super().start()
+
+    # =====================================================================
+    def _configuration(self, profile):
+        return {**super()._configuration(profile), "job": self._jobToken,
+                "slurm": {"partition": self.partition, "time": self.timeLimit, "cpus": self.cpus, "memory": self.memory}}
+
+    # =====================================================================
+    @classmethod
+    def _resolveHost(cls, host, settingsName):
+        """Sherlock's login nodes (as this computer's user name, unless host names a user): HOST unless host says otherwise."""
+        return host or cls._login(cls.HOST)
+
+    # =====================================================================
+    @staticmethod
+    def _jobName(record):
+        """The name of a run's batch job (pgl-run<runID>-<token>), or None if it has none."""
+        token = pglActionRunner._recordConfiguration(record).get("job")
+        return f"pgl-run{record['runID']}-{token}" if token else None
+
+    # =====================================================================
+    def _launch(self, runID):
+        """Submit the run as a batch job (sbatch): its script runs python -m pgl.pglActionRunner run there, from the commit's checkout,
+        with the runs' environment, its output to ~/.pgl/runner/logs/run<runID>-<token>.log."""
+        script = self._remotePrelude + r'''
+commit="$1"; runID="$2"; job="pgl-run$2-$3"
+cd "$runner/code/$commit" || exit 3
+touch "$runner/code/$commit"
+mkdir -p "$runner/logs"
+cat > "$runner/sherlockRun.sh" <<'PGL_RUN_END'
+#!/bin/sh
+# a pipeline run on Sherlock (pglActionRunnerSherlock), as a batch job: runner commit runID log settingsName
+cd "$1/code/$2" || exit 3
+export PYTHONPATH="$PWD" PATH="$1/env/bin:$PATH" PYTHONUNBUFFERED=1 MPLBACKEND=Agg
+exec "$1/env/bin/python" -m pgl.pglActionRunner run "$3" --log "$4" ${5:+--settingsName "$5"}
+PGL_RUN_END
+log="$runner/logs/run$runID-$3.log"
+sbatch --parsable --job-name="$job" --partition="$4" --time="$5" --cpus-per-task="$6" --mem="$7" --output="$log" --open-mode=append --chdir="$HOME" \
+    "$runner/sherlockRun.sh" "$runner" "$commit" "$runID" "$log" "$8"
+'''
+        result = self._remote(self.host, script, [self._commit, str(runID), self._jobToken, self.partition, self.timeLimit, str(self.cpus), self.memory, self.settingsName or ""], timeout=120)
+        if result.returncode != 0:
+            raise RuntimeError(f"Slurm did not take the job on {self.host}: {(result.stderr or result.stdout).strip() or f'exit status {result.returncode}'}")
+        jobID = result.stdout.strip().split(";")[0]
+        pglMessages.print(f"Run {runID} is Slurm job {jobID} on Sherlock (partition {self.partition}); it starts when Slurm runs it.")
+
+    # =====================================================================
+    @classmethod
+    def _alive(cls, record):
+        """Whether the run's batch job is waiting or running, asked of Slurm (squeue) over a connection already open; None if that cannot be told."""
+        host, name = cls._recordConfiguration(record).get("host"), cls._jobName(record)
+        if not host or not name: return None
+        try:
+            result = cls._remote(host, 'squeue -h -u "$(id -un)" -n "$1" -o %T', [name], timeout=20, interactive=False)
+        except Exception:
+            return None
+        if result.returncode != 0: return None
+        # an ended job can stay listed a little while (e.g. CANCELLED, COMPLETED, TIMEOUT): only waiting and running ones are alive
+        return any(state.strip() in cls.SLURM_ACTIVE for state in result.stdout.splitlines())
+
+    # =====================================================================
+    @classmethod
+    def _interrupt(cls, record):
+        """Cancel the run's batch job if it is still waiting, or interrupt it (SIGINT, as Cancel does elsewhere) if it runs."""
+        host, name = cls._recordConfiguration(record).get("host"), cls._jobName(record)
+        if not host or not name: return False
+        script = r'''
+user="$(id -un)"
+case "$(squeue -h -u "$user" -n "$1" -o %T)" in
+    "") ;;
+    PENDING|CONFIGURING) scancel --user="$user" --name="$1" && echo cancelled;;
+    *) scancel --batch --signal=INT --user="$user" --name="$1" && echo interrupted;;
+esac
+'''
+        try:
+            result = cls._remote(host, script, [name], timeout=30)
+        except Exception:
+            return False
+        return "cancelled" in result.stdout or "interrupted" in result.stdout
+
+    # =====================================================================
+    @classmethod
+    def _remoteFacts(cls, host, commit):
+        """pglActionRunnerSSH's facts, and Slurm's: whether sbatch is there, and the partitions this user can use."""
+        facts = super()._remoteFacts(host, commit)
+        result = cls._remote(host, 'command -v sbatch >/dev/null 2>&1 && echo slurm=yes; echo "partitions=$(sinfo -h -o %R 2>/dev/null | sort -u | tr "\\n" " ")"')
+        for line in result.stdout.splitlines():
+            key, separator, value = line.partition("=")
+            if separator: facts[key.strip()] = value.strip()
+        return facts
+
+    # =====================================================================
+    @classmethod
+    def _shellChecks(cls, host, commit, facts, partition=None, **options):
+        """pglActionRunnerSSH's checks, and Slurm's (the partition, when given), and a reminder that Sherlock is not for high-risk data."""
+        checks = super()._shellChecks(host, commit, facts, **options)
+        partitions = facts.get("partitions", "").split()
+        if not facts.get("slurm"): checks.append((False, "Slurm", "sbatch was not found", "Runs on Sherlock are Slurm batch jobs: is this Sherlock?"))
+        elif partition and partition not in partitions:
+            checks.append((False, "Slurm", f"there is no partition {partition!r} for you (yours: {', '.join(partitions) or 'none found'})", "Choose one of those (Partition, in the runner's settings)."))
+        else: checks.append((True, "Slurm", f"partition {partition}" if partition else f"partitions {', '.join(partitions)}", None))
+        checks.append((None, "Data", "Sherlock is not approved for high-risk data (PHI)", "Run only on de-identified data."))
+        return checks
+
+    # =====================================================================
+    @classmethod
+    def _foundChecks(cls, host, settingsName, facts, found):
+        """pglActionRunnerSSH's, with what Sherlock's settings profile needs to reach the database from a compute node."""
+        checks = super()._foundChecks(host, settingsName, facts, found)
+        advice = (f"Make a settings profile named {settingsName!r} on Sherlock that reaches the database with no one there to answer a prompt: "
+                  "an SSH key from Sherlock to the database's server (ssh-keygen on Sherlock, its public key added to ~/.ssh/authorized_keys on the server), "
+                  "and a database login that needs no password typed (Sherlock has no keychain).")
+        return [(ok, what, found, advice if what.startswith("Database") and ok is False and fix and "settings profile" in fix else fix) for ok, what, found, fix in checks]
+
+
+###########################################################################
+# Where runs run: runner settings (pgl.actionRunnerSettings())
+###########################################################################
+class pglActionRunnerSettings(pglTraitSettings):
+    """Settings for one place pipeline runs run: this computer, another computer reached over SSH (e.g. the database's server), or
+    Stanford's Sherlock cluster. Edit them with pgl.actionRunnerSettings(), which saves them in ~/.pgl/actionRunners; the database
+    viewer's Run on lists them, the default first. runner() makes the runner they describe:
+
+        pgl.getActionRunnerSettings("Sherlock").runner(pipeline="GLM Pipeline", sessionID=31, settingsName="lagavulin").start()
+
+    A computer reached without an SSH key (Sherlock always) needs its login password: Store in keychain logs in with it (approving
+    Duo, for Sherlock) and saves it in this computer's keychain, never in these settings. Verify checks the place is ready for
+    runs, and Setup makes or installs what is missing there (asking first), each in a window that shows what they find.
+    """
+    LOCAL, SSH, SHERLOCK = "This computer", "SSH", "Sherlock"
+    REMOTE = [SSH, SHERLOCK]
+    name = Unicode("This computer", traitDisplayName="Name", help="Name of these runner settings, as the database viewer's Run on lists them")
+    runsOn = Enum([LOCAL, SSH, SHERLOCK], default_value=LOCAL, traitDisplayName="Runs on", help="Where runs run: this computer (a process of its own, which goes on if the program that started it quits), another computer reached over SSH (e.g. the database's server, where runs go on whatever happens to this computer), or Stanford's Sherlock cluster (as Slurm batch jobs)")
+    host = Unicode("", traitDisplayName="Computer", contingentOn="runsOn", contingentValues=REMOTE, help="The computer runs run on, reached over SSH: a host name, or user@host. Empty: for SSH, the database's server (its SSH server); for Sherlock, login.sherlock.stanford.edu")
+    username = Unicode("", traitDisplayName="Login name", contingentOn="runsOn", contingentValues=REMOTE, help="Who logs in there (Sherlock: your SUNet ID). Empty: the user in Computer, if it names one, else your user name on this computer")
+    password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, contingentOn="runsOn", contingentValues=REMOTE, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    partition = Unicode("normal", section="Slurm", traitDisplayName="Partition", contingentOn="runsOn", contingentValues=[SHERLOCK], help="Slurm partition runs' batch jobs run in (e.g. normal, or your group's)")
+    timeLimit = Unicode("12:00:00", traitDisplayName="Time limit", pattern=r"([0-9]+-)?[0-9]{1,3}(:[0-9]{2}){0,2}", patternHint="a time like 2:00:00, or 1-00:00:00 for a day", contingentOn="runsOn", contingentValues=[SHERLOCK], help="Longest a run's batch job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
+    cpus = Int(4, min=1, traitDisplayName="CPUs", contingentOn="runsOn", contingentValues=[SHERLOCK], help="CPUs for a run's batch job (Slurm --cpus-per-task)")
+    memory = Unicode("32G", traitDisplayName="Memory", pattern=r"[0-9]+[KMGT]?", patternHint="an amount like 32G", contingentOn="runsOn", contingentValues=[SHERLOCK], help="Memory for a run's batch job (Slurm --mem, e.g. 16G)")
+    databaseSettings = Unicode("", section="Checking", traitDisplayName="Database settings", help="The database settings profile Verify and Setup check with (the computer runs run on needs a profile of the same name). Empty: the default. Runs themselves use the database they are started from")
+    verifyButton = Bool(False, isButton=True, runFunction="verify", traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
+    setupButton = Bool(False, isButton=True, runFunction="setup", traitDisplayName="Setup", help="Make or install what runs need there (asking before each change), then Verify, in a window that shows what it does")
+
+    # =====================================================================
+    @classmethod
+    def starters(cls):
+        """The settings there are before any are saved: this computer (the default), and the database's server over SSH."""
+        return [cls(name="This computer", runsOn=cls.LOCAL, isDefault=True), cls(name="Database server", runsOn=cls.SSH)]
+
+    # =====================================================================
+    def runnerClass(self):
+        """The kind of runner these settings describe."""
+        return {self.LOCAL: pglActionRunnerLocal, self.SSH: pglActionRunnerSSH, self.SHERLOCK: pglActionRunnerSherlock}[self.runsOn]
+
+    # =====================================================================
+    def runnerHost(self, settingsName=None):
+        """The computer runs run on (user@host, as given), or None: this computer, or (SSH, no computer given) the database's server,
+        which the runner finds from its database settings (settingsName)."""
+        if self.runsOn == self.LOCAL: return None
+        host, user = self.host.strip(), self.username.strip()
+        if not host and self.runsOn == self.SHERLOCK: host = pglActionRunnerSherlock.HOST
+        if not host and user: host = pglActionRunnerSSH._resolveHost(None, settingsName)
+        if host and user and "@" not in host: host = f"{user}@{host}"
+        return host or None
+
+    # =====================================================================
+    def runner(self, **traits):
+        """A runner (not started) for runs where these settings say, with traits (pipeline, sessionID, settingsName, ...), e.g.
+        runner(pipeline="GLM Pipeline", sessionID=31).start()."""
+        options = {}
+        if self.runsOn != self.LOCAL: options["host"] = self.runnerHost(traits.get("settingsName"))
+        if self.runsOn == self.SHERLOCK: options.update(partition=self.partition, timeLimit=self.timeLimit, cpus=self.cpus, memory=self.memory)
+        return self.runnerClass()(**{**options, **traits})
+
+    # =====================================================================
+    def _checkWith(self):
+        """The database settings Verify and Setup check with (None: the default)."""
+        return self.databaseSettings.strip() or None
+
+    # =====================================================================
+    def verify(self, ask=None):
+        """Check where runs run is ready for them, printing what was found (see the runner's verify()). Returns whether it is ready."""
+        settingsName = self._checkWith()
+        if self.runsOn == self.LOCAL: return pglActionRunnerLocal.verify(settingsName)
+        options = {"partition": self.partition} if self.runsOn == self.SHERLOCK else {}
+        return self.runnerClass().verify(self.runnerHost(settingsName), settingsName, **options)
+
+    # =====================================================================
+    def setup(self, ask=True):
+        """Make or install what runs need where they run, asking before each change (ask: True, False, or a function asking
+        ask(question)), then verify (see the runner's setup()). Returns whether it is ready."""
+        settingsName = self._checkWith()
+        if self.runsOn == self.LOCAL: return pglActionRunnerLocal.setup(settingsName, ask=ask)
+        options = {"partition": self.partition} if self.runsOn == self.SHERLOCK else {}
+        return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, ask=ask, **options)
+
+    # =====================================================================
+    def storePassword(self, password):
+        """Log in where runs run with password (and Duo, for Sherlock) and, once that works, save it in the keychain (see
+        pglActionRunnerSSH.storePassword). Called by the dialog with what was typed; returns "" to clear it. Raises if it fails."""
+        if self.runsOn == self.LOCAL: raise ValueError("Runs on this computer need no password.")
+        runnerClass = self.runnerClass()
+        host = runnerClass._resolveHost(self.runnerHost(self._checkWith()), self._checkWith())
+        if host is None: raise ValueError("Say which computer runs run on first (Computer), or use database settings that reach the database over SSH.")
+        try:
+            runnerClass.storePassword(host, password)
+        finally:
+            password = None
+        return ""
+
+    # =====================================================================
+    def save(self, filename=None, filesystem=None, filesystemPrefix=None):
+        """Save these settings, in ~/.pgl/actionRunners (saveDir()) when filename is omitted."""
+        if filename is None: filename = self.saveDir()
+        return super().save(filename=filename, filesystem=filesystem, filesystemPrefix=filesystemPrefix)
+
+    # =====================================================================
+    def saveDir(self):
+        from .pglSettings import pglSettingsManager
+        from .pglStorage import pglStorage
+        return pglSettingsManager.getActionRunnerSettingsDir() / f"{pglStorage.makeValidFilename(self.name)}.json"
+
+
+###########################################################################
+class pglActionRunnerSettingsList(pglTraitSettings):
+    """The runner settings, as pgl.actionRunnerSettings() edits them (add, copy, remove, and the default)."""
+    settingsList = List(Instance(pglActionRunnerSettings), buttons=True, setDefault=True, settingsListKey="name", traitDisplayName="Choose action runner", help="Where pipeline runs run: add, copy, remove and edit them. The default is the one Run on chooses first.")
+
+    # =====================================================================
+    def __init__(self, settingsList=None):
+        super().__init__()
+        self.settingsList = list(settingsList) if settingsList else pglActionRunnerSettings.starters()
 
 
 ###########################################################################
