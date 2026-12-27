@@ -40,6 +40,14 @@ class _pglAccountRoles:
         ("pgl_delete_group", "text"), ("pgl_set_default_group", "text"),
         ("pgl_create_run_login", "bigint, text, integer"), ("pgl_end_run_login", ""),
         ("pgl_set_qa", "bigint, text, text, text"),
+        # signing in with Stanford (0032_stanford_sign_in.sql)
+        ("pgl_end_sign_in", ""), ("pgl_set_stanford_sign_in", "boolean, boolean, text[]"),
+    )
+    # functions that also run as <db>_accounts but that no login of the database may call: those 0032 wraps, and the login
+    # service's (pglStanfordLoginService, as the database administrator, who is given it)
+    INTERNAL_FUNCTIONS = (
+        ("pgl_sync_account_roles_0029", ""), ("pgl_set_account_enabled_0029", "text, boolean"),
+        ("pgl_stanford_sign_in", "text, text, text, text[], text, integer, text"),
     )
 
     # what the function owner may read and change itself
@@ -47,7 +55,7 @@ class _pglAccountRoles:
         ("accounts", "SELECT, INSERT, UPDATE, DELETE"), ("account_groups", "SELECT, INSERT, UPDATE, DELETE"),
         ("account_group_members", "SELECT, INSERT, UPDATE, DELETE"), ("account_settings", "SELECT, UPDATE"),
         ("run_logins", "SELECT, INSERT, UPDATE, DELETE"), ("users", "SELECT, INSERT"), ("action_runs", "SELECT"),
-        ("session", "SELECT"), ("session_qa", "SELECT, INSERT"),
+        ("session", "SELECT"), ("session_qa", "SELECT, INSERT"), ("sign_in_logins", "SELECT, INSERT, UPDATE, DELETE"),
     )
 
     # =====================================================================
@@ -126,11 +134,15 @@ class _pglAccountRoles:
             connection.execute(sql.SQL("GRANT {} ON TABLE {} TO {}").format(sql.SQL(privileges), sql.Identifier(postgres.databaseSchema, table), sql.Identifier(owner)))
         connection.execute(sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}").format(schema, sql.Identifier(owner)))
 
-        for name, signature in cls.DEFINER_FUNCTIONS:
+        for name, signature in cls.DEFINER_FUNCTIONS + cls.INTERNAL_FUNCTIONS:
             function = sql.SQL("{}({})").format(sql.Identifier(postgres.databaseSchema, name), sql.SQL(signature))
             connection.execute(sql.SQL("ALTER FUNCTION {} OWNER TO {}").format(function, sql.Identifier(owner)))
             connection.execute(sql.SQL("REVOKE ALL ON FUNCTION {} FROM PUBLIC").format(function))
-            connection.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}").format(function, sql.Identifier(login)))
+            if (name, signature) in cls.DEFINER_FUNCTIONS: connection.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}").format(function, sql.Identifier(login)))
+            else: connection.execute(sql.SQL("REVOKE EXECUTE ON FUNCTION {} FROM {}").format(function, sql.Identifier(login)))
+        # the login service signs people in as the database administrator
+        signIn = sql.SQL("{}(text, text, text, text[], text, integer, text)").format(sql.Identifier(postgres.databaseSchema, "pgl_stanford_sign_in"))
+        connection.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}").format(signIn, sql.Identifier(postgres.adminUser)))
 
     # =====================================================================
     @classmethod
@@ -189,7 +201,7 @@ class pglAccounts:
         diagnostic = getattr(error, "diag", None)
         primary = (diagnostic.message_primary if diagnostic is not None else None) or str(error).strip()
         hint = diagnostic.message_hint if diagnostic is not None else None
-        return primary + (f" {hint}" if hint else "")
+        return primary + ((f" {hint}" if primary.endswith((".", "!", "?")) else f". {hint}") if hint else "")
 
     # =====================================================================
     @classmethod
@@ -688,6 +700,88 @@ class pglAccounts:
                 if connection is not None: connection.execute(sql.SQL("SELECT {}()").format(cls._function(postgres, "pgl_end_run_login")))
         except psycopg.Error:
             pass
+
+    # =====================================================================
+    # Signing in with Stanford (pglStanfordLoginService.py; 0032_stanford_sign_in.sql)
+    # =====================================================================
+    # how long a sign-in lasts before signing in again
+    SIGN_IN_SECONDS = 12 * 3600
+
+    # =====================================================================
+    @classmethod
+    def getStanfordSignIn(cls, *, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        How people sign in with Stanford to the database.
+
+        Returns:
+            dict: enabled (whether Stanford sign-in is on), createAccounts
+            (whether a first sign-in creates the account, in the group new
+            accounts join), and workgroups (the Stanford workgroups a person
+            must be in; empty: anyone with a SUNet ID). None if they could not
+            be read (with a warning).
+        """
+        rows = cls._readAccountsTable("sign-in settings", lambda schema: sql.SQL("SELECT stanford_sign_in, stanford_create_accounts, stanford_workgroups FROM {}").format(sql.Identifier(schema, "sign_in_settings")),
+                                      settings=settings, settingsName=settingsName, postgres=postgres, sslRootCert=sslRootCert)
+        if not rows: return None
+        return dict(enabled=rows[0]["stanford_sign_in"], createAccounts=rows[0]["stanford_create_accounts"], workgroups=list(rows[0]["stanford_workgroups"]))
+
+    # =====================================================================
+    @classmethod
+    def setStanfordSignIn(cls, enabled, *, createAccounts=True, workgroups=None, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Turn signing in with Stanford on or off for the database (needs the
+        accounts permission).
+
+        With it on, a database profile with stanfordSignIn set signs in at
+        Stanford in the browser (SUNet ID and Duo) instead of using a
+        password; the database's login service (pglStanfordLoginService)
+        turns that into a login for the person's account lasting 12 hours.
+        The account is the one linked to their SUNet ID, else the one named
+        by it. createAccounts: a first sign-in creates the account, in the
+        group new accounts join, with the name and email Stanford gives
+        (admins raise its permissions). workgroups: the Stanford workgroups
+        a person must be in to sign in (None or empty: anyone with a SUNet ID).
+
+        Returns True if changed, else False (with a warning).
+        """
+        return cls._setStanfordSignIn(enabled, createAccounts=createAccounts, workgroups=workgroups, settings=settings, settingsName=settingsName, postgres=postgres, sslRootCert=sslRootCert)
+
+    # =====================================================================
+    @classmethod
+    def _setStanfordSignIn(cls, enabled, *, createAccounts=True, workgroups=None, settings=None, settingsName=None, postgres=None, sslRootCert=None, adminPassword=None, askAdministrator=True):
+        """setStanfordSignIn, optionally with the database administrator's password (the database viewer's Accounts page)."""
+        if not isinstance(enabled, bool) or not isinstance(createAccounts, bool):
+            pglMessages.warning("enabled and createAccounts must be True or False.")
+            return False
+        try: workgroups = cls._checkNames(workgroups if workgroups is not None else [], "workgroups")
+        except ValueError as error:
+            pglMessages.warning(str(error))
+            return False
+        def work(connection, postgres):
+            connection.execute(sql.SQL("SELECT {}(%s, %s, %s)").format(cls._function(postgres, "pgl_set_stanford_sign_in")), (enabled, createAccounts, workgroups))
+            return True
+        return bool(cls._changeAccounts("change how people sign in", work, settings=settings, settingsName=settingsName, postgres=postgres, sslRootCert=sslRootCert,
+                                        adminPassword=adminPassword, askAdministrator=askAdministrator))
+
+    # =====================================================================
+    @classmethod
+    def signOut(cls, *, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Sign out of the database: the Stanford sign-in of this profile can no
+        longer log in, and is forgotten here, so the next connection signs in
+        at Stanford again. Returns whether there was one to end.
+        """
+        from .pglStanfordLoginService import pglStanfordSignIn
+        postgres = cls._printPostgres(postgres=postgres, settings=settings, settingsName=settingsName)
+        if postgres is None: return False
+        if pglStanfordSignIn.cached(postgres) is None: return False
+        try:
+            with cls._accountConnection(postgres, sslRootCert=sslRootCert) as connection:
+                if connection is not None: connection.execute(sql.SQL("SELECT {}()").format(cls._function(postgres, "pgl_end_sign_in")))
+        except psycopg.Error as error:
+            pglMessages.warning(f"Could not end the sign-in on the server ({cls._problem(error)}); it is forgotten here, and ends by itself when it expires.", level=1)
+        pglStanfordSignIn.forget(postgres)
+        return True
 
     # =====================================================================
     # QA flags on sessions (session.setQA, session.getQA)

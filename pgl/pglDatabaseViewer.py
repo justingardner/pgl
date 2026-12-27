@@ -39,6 +39,7 @@ from .pglPostgres import pglPostgres
 from .pglSerialize import pglSerialize
 from .pglProgress import _pglNetworkActivity, _pglStage
 from .pglStorage import _pglCache
+from .pglStanfordLoginService import pglStanfordSignIn
 
 
 ###########################################################################
@@ -567,10 +568,22 @@ class _pglOrphanBox(_pglBox):
         return "Stopped"
 
     # =====================================================================
+    @staticmethod
+    def usageText(record, *, files=True):
+        """How much storage it uses (measured: viewer.measureOrphans), e.g. "251.8 MiB in 835 files", or files=False for its box,
+        rounded to fit: "252 MiB"; "" until measured."""
+        usage = record.get("usage")
+        if not isinstance(usage, dict) or "bytes" not in usage: return ""
+        size = pglDatabase._formatBytes(usage["bytes"])
+        if files: return f"{size} in {usage['files']:,} file{'s' if usage['files'] != 1 else ''}"
+        number, unit = size.split(" ")
+        return size if unit == "B" or float(number.replace(",", "")) < 10 else f"{float(number.replace(',', '')):,.0f} {unit}"
+
+    # =====================================================================
     @classmethod
     def describe(cls, record):
         who = record["origin"].get("username") or record["startedBy"]
-        return " · ".join(part for part in (cls.stateText(record), who) if part)
+        return " · ".join(part for part in (cls.stateText(record), cls.usageText(record, files=False), who) if part)
 
     # =====================================================================
     @classmethod
@@ -582,6 +595,7 @@ class _pglOrphanBox(_pglBox):
         if record["state"] == "silent": lines.append(f"No word from it for {cls.since(record['silenceSeconds'])}: its process was stopped, or its computer lost power or its network")
         else: lines.append("It stopped before it finished" + (" (its cleanup was started)" if record.get("abandonedAt") else ""))
         if not origin: lines.append("Saved before saves recorded their experiment, so it shows with every experiment")
+        if cls.usageText(record): lines.append(f"Uses {cls.usageText(record)} of storage")
         lines.append("Click for its details and Clean up…")
         return "\n".join(lines)
 
@@ -2627,6 +2641,11 @@ class _pglAccountsPage(QWidget):
         self.passwordButton.setToolTip("Choose a new password for the account you are logged in with (saved in the keychain)")
         self.passwordButton.clicked.connect(viewer.changeMyPassword)
         meRow.addWidget(self.passwordButton)
+        # signed in with Stanford (the database profile's stanfordSignIn): end the sign-in
+        self.signOutButton = QPushButton("Sign out")
+        self.signOutButton.setToolTip("End your Stanford sign-in to this database: it can no longer log in, and you sign in again to use the database")
+        self.signOutButton.clicked.connect(viewer.signOut)
+        meRow.addWidget(self.signOutButton)
         layout.addLayout(meRow)
         self.adminNote = QLabel("This login cannot change accounts (it does not have the accounts permission): changes here use the database administrator login, and ask for its password.")
         self.adminNote.setObjectName("accountsNote")
@@ -2665,6 +2684,36 @@ class _pglAccountsPage(QWidget):
         for button in (self.newAccountButton, self.editAccountButton, self.resetButton, self.enableButton): accountButtons.addWidget(button)
         accountButtons.addStretch(1)
         layout.addLayout(accountButtons)
+
+        # signing in with Stanford (pglStanfordLoginService.py)
+        heading = QLabel("Signing in with Stanford")
+        heading.setObjectName("accountsHeading")
+        layout.addWidget(heading)
+        signInNote = QLabel("With this on, people whose database settings say Sign in with Stanford log in with their SUNet ID and Duo, in the browser, "
+                            "instead of a password (each sign-in lasts 12 hours). Their account is the one linked to their SUNet ID, else the one named by it. "
+                            "The database's login service must be set up on its server (pglStanfordLoginService).")
+        signInNote.setObjectName("accountsNote")
+        signInNote.setWordWrap(True)
+        layout.addWidget(signInNote)
+        signInRow = QHBoxLayout()
+        self.signInBox = QCheckBox("People may sign in with Stanford")
+        self.createAccountsBox = QCheckBox("A first sign-in creates the account")
+        self.createAccountsBox.setToolTip("Someone signing in with no account here gets one, named by their SUNet ID, in the group new accounts join (admins raise its permissions)")
+        self.workgroupsField = QLineEdit()
+        self.workgroupsField.setPlaceholderText("Stanford workgroups a person must be in (comma-separated; empty: anyone with a SUNet ID)")
+        self.workgroupsField.setToolTip("e.g. psych:gardnerlab. Only workgroups Stanford releases to the sign-in count (registered with the eduperson_entitlement scope).")
+        self.signInApplyButton = QPushButton("Apply")
+        self.signInApplyButton.setToolTip("Change how people sign in to this database")
+        self.signInApplyButton.clicked.connect(self.applySignIn)
+        for widget in (self.signInBox, self.createAccountsBox): widget.toggled.connect(self.updateSignInButton)
+        self.workgroupsField.textChanged.connect(self.updateSignInButton)
+        signInRow.addWidget(self.signInBox)
+        signInRow.addWidget(self.createAccountsBox)
+        signInRow.addWidget(self.workgroupsField, 1)
+        signInRow.addWidget(self.signInApplyButton)
+        layout.addLayout(signInRow)
+        self.signInSettings = None
+        self.setSignIn(None)
 
         # groups
         heading = QLabel("Groups")
@@ -2714,8 +2763,13 @@ class _pglAccountsPage(QWidget):
             else:
                 who = "the shared login" if myAccount["shared"] else f"<b>{escape(myAccount['name'])}</b>" + (f" ({escape(myAccount['displayName'])})" if myAccount["displayName"] else "")
                 myGroups = ", ".join(myAccount["groups"]) or "no groups"
-                self.meLabel.setText(f"Logged in as {who} · {escape(myGroups)} · may: {escape(', '.join(myAccount['permissions']) or 'nothing')}")
-            self.passwordButton.setVisible(myAccount is not None and not myAccount["runLogin"] and (not myAccount["shared"] or "accounts" in myAccount["permissions"]))
+                signIn = self.viewer.stanfordSignIn()
+                until = f" · signed in with Stanford until {datetime.fromtimestamp(signIn['expiresAt']).strftime('%H:%M')}" if signIn is not None else ""
+                self.meLabel.setText(f"Logged in as {who} · {escape(myGroups)} · may: {escape(', '.join(myAccount['permissions']) or 'nothing')}{until}")
+            signedIn = self.viewer.stanfordSignIn() is not None
+            # a sign-in has no password of its own to change
+            self.passwordButton.setVisible(myAccount is not None and not myAccount["runLogin"] and not signedIn and (not myAccount["shared"] or "accounts" in myAccount["permissions"]))
+            self.signOutButton.setVisible(signedIn)
             self.adminNote.setVisible(not self.canManage())
 
             self.accountTable.setRowCount(len(accounts))
@@ -2756,6 +2810,36 @@ class _pglAccountsPage(QWidget):
     def canManage(self):
         """Whether this login has the accounts permission (else changes use the database administrator login)."""
         return self.myAccount is not None and "accounts" in self.myAccount["permissions"]
+
+    # =====================================================================
+    def setSignIn(self, settings):
+        """Show how people sign in (pglDatabase.getStanfordSignIn: enabled, createAccounts, workgroups), or None if not read."""
+        self.signInSettings = settings
+        with QSignalBlocker(self.signInBox), QSignalBlocker(self.createAccountsBox), QSignalBlocker(self.workgroupsField):
+            self.signInBox.setChecked(bool(settings and settings["enabled"]))
+            self.createAccountsBox.setChecked(bool(settings is None or settings["createAccounts"]))
+            self.workgroupsField.setText(", ".join(settings["workgroups"]) if settings else "")
+        for widget in (self.signInBox, self.createAccountsBox, self.workgroupsField): widget.setEnabled(settings is not None)
+        self.updateSignInButton()
+
+    # =====================================================================
+    def signInChoices(self):
+        """The sign-in choices as shown: (enabled, createAccounts, workgroups)."""
+        workgroups = sorted({name.strip() for name in self.workgroupsField.text().split(",") if name.strip()})
+        return self.signInBox.isChecked(), self.createAccountsBox.isChecked(), workgroups
+
+    # =====================================================================
+    def updateSignInButton(self, *_):
+        settings = self.signInSettings
+        current = (settings["enabled"], settings["createAccounts"], sorted(settings["workgroups"])) if settings else None
+        self.createAccountsBox.setEnabled(settings is not None and self.signInBox.isChecked())
+        self.workgroupsField.setEnabled(settings is not None and self.signInBox.isChecked())
+        self.signInApplyButton.setEnabled(settings is not None and self.signInChoices() != current)
+
+    # =====================================================================
+    def applySignIn(self):
+        enabled, createAccounts, workgroups = self.signInChoices()
+        self.viewer.accountsChange(lambda postgres, admin: pglDatabase._setStanfordSignIn(enabled, createAccounts=createAccounts, workgroups=workgroups, postgres=postgres, adminPassword=admin, askAdministrator=False))
 
     # =====================================================================
     def selectedAccount(self):
@@ -3315,7 +3399,7 @@ class _pglOrphanView(QWidget):
         layout.addWidget(self.heading)
         form = QFormLayout()
         self.labels = {}
-        for name in ("State", "Saving", "Started", "On", "Last heard", "Folder", "Cleanup"):
+        for name in ("State", "Saving", "Started", "On", "Last heard", "Folder", "Storage", "Cleanup"):
             label = QLabel()
             label.setWordWrap(True)
             label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -3339,7 +3423,7 @@ class _pglOrphanView(QWidget):
 
     # =====================================================================
     def setRecord(self, record, *, cleaning=False):
-        """Show the orphaned save as last read; cleaning: its cleanup is under way (Clean up… is off meanwhile)."""
+        """Show the orphaned save as last read; cleaning: its cleanup is under way (Clean up… is off meanwhile), or what it is doing now (text)."""
         self.record = record
         origin, since, formatTime = record["origin"], _pglOrphanBox.since, _pglBox.formatTime
         self.heading.setText(f"<b>An unfinished save of checkpoint {record['sessionID']}</b> ({escape(_pglOrphanBox.what(record))})")
@@ -3357,7 +3441,9 @@ class _pglOrphanView(QWidget):
         self.labels["On"].setText(where)
         self.labels["Last heard"].setText(f"{since(record['silenceSeconds'])} ago ({formatTime(record['lastHeardAt'].astimezone())})" if record.get("lastHeardAt") is not None else "–")
         self.labels["Folder"].setText(f"{record['root'].rstrip('/')}/{record['folder']}")
-        self.labels["Cleanup"].setText("Under way…" if cleaning else "Not started" if record.get("abandonedAt") is None else "Started; Clean up… finishes it")
+        usage = record.get("usage")
+        self.labels["Storage"].setText(_pglOrphanBox.usageText(record) or (f"Could not be measured: {usage['error']}" if isinstance(usage, dict) else "Measuring…"))
+        self.labels["Cleanup"].setText(f"Under way: {cleaning}" if isinstance(cleaning, str) else "Under way…" if cleaning else "Not started" if record.get("abandonedAt") is None else "Started; Clean up… finishes it")
         self.explanation.setText(
             "It reserved this checkpoint and uploaded into its folder, but never registered it, so nothing refers to these files. "
             "Saves report every 30 s while they upload: one silent for 10 minutes or more was stopped (its process killed, or its "
@@ -3477,6 +3563,10 @@ class pglDatabaseViewer(QDialog):
     orphansRead = Signal(int, object, str)
     # an orphaned save cleaned up (cleanUpOrphan, on a thread): generation, its sessionID, the summary (None if not), warnings
     orphanCleaned = Signal(int, int, object, object)
+    # what an orphaned save's cleanup is doing now (_pglStage, on its thread): generation, its sessionID, e.g. "Deleted 200 of 835 files"
+    orphanCleanupStage = Signal(int, int, str)
+    # how much storage an orphaned save uses (measureOrphans, on a thread): generation, its sessionID, {"files", "bytes"} or {"error"}
+    orphanMeasured = Signal(int, int, object)
     runsReady = Signal(int, object, object, str)
     runUpdated = Signal(int, object, object)
     runShown = Signal(int, object, object)
@@ -3494,8 +3584,10 @@ class pglDatabaseViewer(QDialog):
     storageDeleted = Signal(int, object, object)
     # plans or pipelines read for the catalog views: (generation, ("list", view, read number, records, problem) or ("item", key, plan or pipeline, problem))
     catalogRead = Signal(int, object)
-    # the accounts and groups read for the Accounts page: (generation, (accounts, groups, myAccount, problem))
+    # the accounts and groups read for the Accounts page: (generation, (accounts, groups, myAccount, sign-in settings, problem))
     accountsRead = Signal(int, object)
+    # a Stanford sign-in finished (signInWithStanford): generation, whether signed in, why not
+    signInFinished = Signal(int, bool, str)
     # a session's recorded pipeline, extracted and saved on its worker (Save pipeline… in its menu): generation, the request
     # (with the saved pipelineID, or why the save failed), the pipeline (None if not extracted), why it was not
     pipelineExtracted = Signal(int, object, object, str)
@@ -3637,6 +3729,13 @@ class pglDatabaseViewer(QDialog):
         self.updateSchemaButton.clicked.connect(self.updateSchema)
         infoLayout.addWidget(self.updateSchemaButton)
         self.updateSchemaButton.hide()
+        # shown when the database profile signs in with Stanford and is not signed in
+        self.signInButton = QPushButton("Sign in with Stanford")
+        self.signInButton.setAutoDefault(False)
+        self.signInButton.setToolTip("Sign in with your SUNet ID and Duo, in your browser")
+        self.signInButton.clicked.connect(self.signInWithStanford)
+        infoLayout.addWidget(self.signInButton)
+        self.signInButton.hide()
         # shown when the status check failed (e.g. the host is not reachable)
         self.retryButton = QPushButton("Retry")
         self.retryButton.setAutoDefault(False)
@@ -3931,6 +4030,9 @@ class pglDatabaseViewer(QDialog):
         self.storageDeleted.connect(self.storageSessionsDeleted, Qt.QueuedConnection)
         self.catalogRead.connect(self.receiveCatalog, Qt.QueuedConnection)
         self.accountsRead.connect(self.receiveAccounts, Qt.QueuedConnection)
+        self.signInFinished.connect(self.receiveSignIn, Qt.QueuedConnection)
+        # whether a Stanford sign-in is waiting for the browser
+        self.signingIn = False
         # the connected login's account (pglDatabase._myAccount; None for a login that is not an account, or a database without accounts),
         # and the database administrator's password once entered here for changing accounts (this login lacking the accounts permission)
         self.myAccount, self.accountsAdmin = None, None
@@ -3963,8 +4065,14 @@ class pglDatabaseViewer(QDialog):
         self.sessionsUndeleted.connect(self.sessionsRestored, Qt.QueuedConnection)
         self.orphansRead.connect(self.receiveOrphanedSaves, Qt.QueuedConnection)
         self.orphanCleaned.connect(self.orphanCleanedUp, Qt.QueuedConnection)
+        self.orphanCleanupStage.connect(self.orphanCleanupProgress, Qt.QueuedConnection)
+        self.orphanMeasured.connect(self.receiveOrphanUsage, Qt.QueuedConnection)
         # the orphaned saves as last read (None: not read, or the database keeps none), when, whether a read is under way, and those being cleaned up
-        self.orphanedSaves, self.orphansReadAt, self.readingOrphans, self.cleaningOrphans = None, 0.0, False, set()
+        # ({sessionID: what its cleanup is doing now, or True})
+        self.orphanedSaves, self.orphansReadAt, self.readingOrphans, self.cleaningOrphans = None, 0.0, False, {}
+        self.rereadOrphans = False
+        # how much storage each orphaned save uses, once measured ({sessionID: {"files", "bytes"}, or {"error"}}; None while measuring)
+        self.orphanUsage = {}
         self.databaseSelector.currentIndexChanged.connect(self.databaseChanged)
         settingsButton = QPushButton("Settings")
         settingsButton.clicked.connect(self.editSettings)
@@ -4127,6 +4235,10 @@ class pglDatabaseViewer(QDialog):
             if detail.startswith("Schema is not up to date"):
                 pending = [line.strip() for line in detail.splitlines()[1:] if line.startswith("    ")]
                 return detail, True, ("migrate", postgres, pending)
+            # signing in with Stanford (the profile's stanfordSignIn): not signed in, or the sign-in refused (Sign in with Stanford)
+            if getattr(postgres, "_stanfordSignIn", False) and pglStanfordSignIn.cached(postgres) is None:
+                reason = re.sub(r"^\(.*?\)\s*", "", detail).strip()
+                return ("Not signed in · sign in with Stanford to use this database" if reason.startswith("Not signed in") else reason), True, ("signIn", postgres)
             try:
                 running = (postgres._sshServiceStatus() if postgres.connectionTransport == "ssh"
                            else pglDatabase.postgresStatus(postgres=postgres))
@@ -4280,7 +4392,10 @@ class pglDatabaseViewer(QDialog):
         self.actionRunTimer.stop()
         self.sessionGraph.setActionRuns([])
         # the orphaned saves are read again (now, if connected and shown)
-        self.orphanedSaves, self.orphansReadAt, self.readingOrphans, self.cleaningOrphans = None, 0.0, False, set()
+        self.orphanedSaves, self.orphansReadAt, self.readingOrphans, self.cleaningOrphans = None, 0.0, False, {}
+        self.rereadOrphans = False
+        # how much storage each orphaned save uses, once measured ({sessionID: {"files", "bytes"}, or {"error"}}; None while measuring)
+        self.orphanUsage = {}
         self.updateOrphanControls()
         if self.databaseName() != self.actionRunDatabase:
             self.actionRunPage.record = None
@@ -4289,6 +4404,9 @@ class pglDatabaseViewer(QDialog):
         if kind != "connected":
             self.sessionGraph.showMessage("")
             self.catalogGraph.showMessage("")
+            # not another database's (or a login's that is gone) accounts
+            self.accountsPage.accounts, self.accountsPage.myAccount = [], None
+            self.accountsPage.showMessage("Not connected to a database.")
         self.showExperiments(action[2] if kind == "connected" else None)
         if kind == "connected":
             self.loadCatalog()
@@ -4298,7 +4416,8 @@ class pglDatabaseViewer(QDialog):
             # an admin chose this account's password: choose one's own now
             if self.myAccount is not None and self.myAccount["mustChangePassword"] and not self.myAccount["runLogin"]: QTimer.singleShot(300, self.askNewPassword)
         self.updateSchemaButton.setVisible(kind == "migrate")
-        self.retryButton.setVisible(failed and kind != "start")
+        self.signInButton.setVisible(kind == "signIn")
+        self.retryButton.setVisible(failed and kind not in ("start", "signIn"))
         self.retryButton.setToolTip("Check the database status again")
         self.statusLabel.setText(self.statusText(detail, failed))
         self.statusLabel.setToolTip(detail)
@@ -4379,7 +4498,8 @@ class pglDatabaseViewer(QDialog):
         kind = action[0] if action is not None else None
         self.startButton.setVisible(kind == "start")
         self.updateSchemaButton.setVisible(kind == "migrate")
-        self.retryButton.setVisible(kind != "start")
+        self.signInButton.setVisible(kind == "signIn")
+        self.retryButton.setVisible(kind not in ("start", "signIn"))
         self.retryButton.setToolTip("Check the database status again, keeping what is shown")
         self.statusLabel.setText(self.statusText(detail, True))
         self.statusLabel.setToolTip(detail + "\n\nWhat is shown was read before and stays shown, but nothing new can be read until this is fixed.")
@@ -4390,7 +4510,7 @@ class pglDatabaseViewer(QDialog):
         """The connection works again: the status bar as it was while connected, and what could not be read meanwhile read now."""
         self.lostConnection, self.databaseProblem = None, None
         if self.connectedAction is not None: self.action = self.connectedAction
-        self.startButton.hide(); self.updateSchemaButton.hide()
+        self.startButton.hide(); self.updateSchemaButton.hide(); self.signInButton.hide()
         text, tooltip = self.connectedStatus
         self.statusLabel.setText(text)
         self.statusLabel.setToolTip(tooltip)
@@ -4750,9 +4870,13 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def readOrphanedSaves(self):
-        """Read the orphaned saves on a thread (pglDatabase._readOrphanedSaves), then draw them (receiveOrphanedSaves). One read at a time."""
+        """Read the orphaned saves on a thread (pglDatabase._readOrphanedSaves), then draw them (receiveOrphanedSaves). One read at a time:
+        asked during one (e.g. after a cleanup, while a poll reads), it reads again once that one is in, so the newer state is drawn."""
         postgres = self.connectedPostgres
-        if postgres is None or self.readingOrphans: return
+        if postgres is None: return
+        if self.readingOrphans:
+            self.rereadOrphans = True
+            return
         self.readingOrphans, generation = True, self.sessionGeneration
 
         def read():
@@ -4772,14 +4896,56 @@ class pglDatabaseViewer(QDialog):
         """Draw the orphaned saves read, and update the one whose details are shown. A read that failed is tried again with the runs' next."""
         if generation != self.sessionGeneration: return
         self.readingOrphans = False
+        # asked again meanwhile: this read may be older than what was asked about (e.g. a cleanup), so read again and draw that
+        if self.rereadOrphans:
+            self.rereadOrphans = False
+            self.readOrphanedSaves()
+            return
         if problem: return
         self.orphanedSaves, self.orphansReadAt = records, time.time()
+        self.measureOrphans()
         self.updateOrphanControls()
         shown = self.orphanPage.record if self.paneStack.currentWidget() is self.orphanPage else None
         if shown is not None:
             current = next((record for record in records or [] if record["sessionID"] == shown["sessionID"]), None)
-            if current is not None: self.orphanPage.setRecord(current, cleaning=current["sessionID"] in self.cleaningOrphans)
+            if current is not None: self.orphanPage.setRecord(current, cleaning=self.cleaningOrphans.get(current["sessionID"], False))
             elif shown["sessionID"] not in self.cleaningOrphans: self.showPaneMessage(f"The save of checkpoint {shown['sessionID']} is no longer orphaned (it was cleaned up, or it finished).")
+        self.sessionGraph.redrawOrphans()
+
+    # =====================================================================
+    def measureOrphans(self):
+        """Give each orphaned save read how much storage it uses (its "usage", shown on its box and in its details), measuring on a thread
+        (pglDatabase._measureOrphanedSave) those not measured yet, or whose measuring failed. Each is measured once, and again after a cleanup."""
+        postgres, generation = self.connectedPostgres, self.sessionGeneration
+        for record in self.orphanedSaves or []: record["usage"] = self.orphanUsage.get(record["sessionID"])
+        pending = [dict(record) for record in self.orphanedSaves or [] if record["sessionID"] not in self.orphanUsage or "error" in (self.orphanUsage[record["sessionID"]] or {})]
+        if postgres is None or not pending: return
+        for record in pending: self.orphanUsage[record["sessionID"]] = None
+
+        def measure():
+            for record in pending:
+                try:
+                    usage = pglDatabase._measureOrphanedSave(postgres, record)
+                except Exception as error:
+                    usage = {"error": pglMessages.formatError(error)}
+                try:
+                    self.orphanMeasured.emit(generation, record["sessionID"], usage)
+                except RuntimeError:
+                    return  # The viewer closed while the storage was responding.
+        Thread(target=measure, name="pglMeasureOrphanedSaves", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, int, object)
+    def receiveOrphanUsage(self, generation, sessionID, usage):
+        """How much storage an orphaned save uses (measureOrphans): on its box, and in its details if shown."""
+        if generation != self.sessionGeneration or sessionID not in self.orphanUsage: return
+        self.orphanUsage[sessionID] = usage
+        record = next((orphan for orphan in self.orphanedSaves or [] if orphan["sessionID"] == sessionID), None)
+        if record is None: return
+        record["usage"] = usage
+        shown = self.orphanPage.record
+        if self.paneStack.currentWidget() is self.orphanPage and shown is not None and shown["sessionID"] == sessionID:
+            self.orphanPage.setRecord(record, cleaning=self.cleaningOrphans.get(sessionID, False))
         self.sessionGraph.redrawOrphans()
 
     # =====================================================================
@@ -4811,7 +4977,7 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph.scene().clearSelection()
         self.rightSplitter.showPane(minimumSize=620)
         self.shownRun = None
-        self.orphanPage.setRecord(record, cleaning=record["sessionID"] in self.cleaningOrphans)
+        self.orphanPage.setRecord(record, cleaning=self.cleaningOrphans.get(record["sessionID"], False))
         self.setPaneTitle(f"Orphaned save {record['sessionID']}")
         self.paneStack.setCurrentWidget(self.orphanPage)
 
@@ -4835,7 +5001,8 @@ class pglDatabaseViewer(QDialog):
         record = next((orphan for orphan in self.orphanedSaves or [] if orphan["sessionID"] == sessionID), None)
         if record is None or sessionID in self.cleaningOrphans: return
         where = f"{record['root'].rstrip('/')}/{record['folder']}"
-        text = [f"Its files in {where} are deleted. Nothing refers to them: it never registered the checkpoint."]
+        usage = _pglOrphanBox.usageText(record)
+        text = [f"Its files in {where}{f' ({usage})' if usage else ''} are deleted. Nothing refers to them: it never registered the checkpoint."]
         if record["state"] == "silent": text.append(f"It has not been heard from for {_pglOrphanBox.since(record['silenceSeconds'])}. If it does somehow still run, its save fails.")
         text.append(f"Checkpoint ID {sessionID} is not used again.")
         box = QMessageBox(QMessageBox.Question, "Clean up orphaned save", f"Clean up the unfinished save of checkpoint {sessionID} ({_pglOrphanBox.what(record)})?", QMessageBox.Yes | QMessageBox.Cancel, self)
@@ -4846,11 +5013,17 @@ class pglDatabaseViewer(QDialog):
         box.setDefaultButton(QMessageBox.Cancel)
         if box.exec() != QMessageBox.Yes: return
         settingsName, generation = self.databaseSelector.currentText() or None, self.sessionGeneration
-        self.cleaningOrphans.add(sessionID)
+        self.cleaningOrphans[sessionID] = True
         if self.paneStack.currentWidget() is self.orphanPage and self.orphanPage.record is not None and self.orphanPage.record["sessionID"] == sessionID: self.orphanPage.setRecord(record, cleaning=True)
 
+        def stage(text):
+            try:
+                self.orphanCleanupStage.emit(generation, sessionID, text)
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+
         def job():
-            with pglMessages.collectWarnings() as warnings:
+            with _pglStage.listen(stage), pglMessages.collectWarnings() as warnings:
                 try:
                     summary = pglDatabase.cleanUpOrphanedSave(sessionID, settingsName=settingsName)
                 except Exception as error:
@@ -4863,11 +5036,21 @@ class pglDatabaseViewer(QDialog):
         Thread(target=job, name="pglCleanUpOrphanedSave", daemon=True).start()
 
     # =====================================================================
+    @Slot(int, int, str)
+    def orphanCleanupProgress(self, generation, sessionID, text):
+        """What an orphaned save's cleanup is doing now (cleanUpOrphan): shown in its details while they are shown."""
+        if generation != self.sessionGeneration or sessionID not in self.cleaningOrphans: return
+        self.cleaningOrphans[sessionID] = text
+        record = self.orphanPage.record
+        if self.paneStack.currentWidget() is self.orphanPage and record is not None and record["sessionID"] == sessionID: self.orphanPage.setRecord(record, cleaning=text)
+
+    # =====================================================================
     @Slot(int, int, object, object)
     def orphanCleanedUp(self, generation, sessionID, summary, problems):
         """An orphaned save cleaned up (cleanUpOrphan): say how it went, and read the orphaned saves again."""
         if generation != self.sessionGeneration: return
-        self.cleaningOrphans.discard(sessionID)
+        self.cleaningOrphans.pop(sessionID, None)
+        self.orphanUsage.pop(sessionID, None)
         if summary is None:
             QMessageBox.warning(self, "Clean up orphaned save", f"The save of checkpoint {sessionID} was not cleaned up.\n\n" + "\n\n".join(re.sub(r"^\(.*?\)\s*", "", problem) for problem in problems))
         elif self.paneStack.currentWidget() is self.orphanPage and self.orphanPage.record is not None and self.orphanPage.record["sessionID"] == sessionID:
@@ -7194,15 +7377,16 @@ class pglDatabaseViewer(QDialog):
             with pglMessages.collectWarnings() as warnings:
                 try:
                     accounts, groups = pglDatabase.getAccounts(postgres=postgres), pglDatabase.getGroups(postgres=postgres)
+                    signIn = pglDatabase.getStanfordSignIn(postgres=postgres)
                     myAccount = None
                     with postgres.connect() as connection:
                         if connection is not None: myAccount = pglDatabase._myAccount(connection, postgres)
                 except Exception as error:
-                    accounts, groups, myAccount = None, None, None
+                    accounts, groups, myAccount, signIn = None, None, None, None
                     pglMessages.warning(f"Could not read the accounts: {pglMessages.formatError(error)}")
             problem = None if accounts is not None and groups is not None else (warnings[-1] if warnings else "Could not read the accounts.")
             try:
-                self.accountsRead.emit(generation, (accounts, groups, myAccount, problem))
+                self.accountsRead.emit(generation, (accounts, groups, myAccount, signIn, problem))
             except RuntimeError:
                 pass  # The viewer closed meanwhile.
         Thread(target=read, name="pglDatabaseAccounts", daemon=True).start()
@@ -7211,7 +7395,7 @@ class pglDatabaseViewer(QDialog):
     @Slot(int, object)
     def receiveAccounts(self, generation, result):
         if generation != self.sessionGeneration: return
-        accounts, groups, myAccount, problem = result
+        accounts, groups, myAccount, signIn, problem = result
         if problem is not None:
             # while the connection is lost, what is shown stays
             if self.checkConnection() and self.accountsPage.accounts: return
@@ -7219,6 +7403,7 @@ class pglDatabaseViewer(QDialog):
             return
         self.myAccount = myAccount
         self.accountsPage.setContents(accounts, groups, myAccount)
+        self.accountsPage.setSignIn(signIn)
         self.updateOrphanControls()
 
     # =====================================================================
@@ -7289,6 +7474,67 @@ class pglDatabaseViewer(QDialog):
         """After logging in with a password an admin chose: choose one's own."""
         if self.myAccount is None or not self.myAccount["mustChangePassword"]: return
         self.changeMyPassword(note=f"You logged in to the account {self.myAccount['name']} with a temporary password an admin gave you. Choose your own now (it is saved in this computer's keychain).")
+
+    # =====================================================================
+    def stanfordSignIn(self):
+        """The connected database's Stanford sign-in ({login, account, expiresAt, ...}), or None if it is not signed in with Stanford."""
+        postgres = self.connectedPostgres
+        if postgres is None or not getattr(postgres, "_stanfordSignIn", False): return None
+        return pglStanfordSignIn.cached(postgres)
+
+    # =====================================================================
+    def signInWithStanford(self):
+        """Sign in with Stanford (the status bar's button): the browser opens Stanford's sign-in page, and the status bar waits
+        (its button then cancels); once signed in, the database status is checked again."""
+        if self.signingIn:
+            pglStanfordSignIn.cancel()
+            return
+        if self.action is None or self.action[0] != "signIn": return
+        postgres, generation = self.action[1], self.statusGeneration
+        self.signingIn = True
+        self.signInButton.setText("Cancel sign-in")
+        self.signInButton.setToolTip("Stop waiting for the sign-in in the browser")
+        self.retryButton.hide()
+        self.statusLabel.setText(escape("Signing in with Stanford · finish in your browser"))
+        self.statusLabel.setToolTip("Stanford's sign-in page opened in your browser. Sign in there with your SUNet ID and Duo.")
+        self.statusLabel.setStyleSheet("")
+
+        def signIn():
+            with pglMessages.collectWarnings() as warnings:
+                try: record = pglStanfordSignIn.signIn(postgres)
+                except Exception as error:
+                    record = None
+                    pglMessages.warning(f"Could not sign in with Stanford: {pglMessages.formatError(error)}")
+            try:
+                self.signInFinished.emit(generation, record is not None, re.sub(r"^\(.*?\)\s*", "", warnings[-1]).strip() if warnings else "")
+            except RuntimeError:
+                pass  # the viewer closed meanwhile
+        Thread(target=signIn, name="pglStanfordSignIn", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, bool, str)
+    def receiveSignIn(self, generation, signedIn, problem):
+        self.signingIn = False
+        self.signInButton.setText("Sign in with Stanford")
+        self.signInButton.setToolTip("Sign in with your SUNet ID and Duo, in your browser")
+        if generation != self.statusGeneration: return
+        if signedIn:
+            self.refreshStatus()
+            return
+        text = problem or "Not signed in."
+        self.statusLabel.setText(escape(f"Not signed in · {text}"))
+        self.statusLabel.setToolTip(text)
+        self.statusLabel.setStyleSheet("color: #ff7b72;")
+
+    # =====================================================================
+    def signOut(self):
+        """Sign out (the Accounts page): the Stanford sign-in ends, and the database status is checked again (it asks to sign in)."""
+        postgres = self.connectedPostgres
+        if postgres is None: return
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            pglDatabase.signOut(postgres=postgres)
+        if any(warning for warning in warnings): pglMessages.message("\n".join(warnings))
+        self.refreshStatus()
 
     # =====================================================================
     def qaColors(self):
@@ -9030,6 +9276,8 @@ def main():
     # The viewer has no terminal, so a terminal password prompt would wait
     # forever: cancel it instead (the viewer asks for passwords itself)
     pglPostgres._askPassword = staticmethod(lambda prompt, *, confirm=False: None)
+    # nor open the browser to sign in with Stanford unasked (the status bar's Sign in with Stanford does)
+    pglStanfordSignIn.interactive = False
     # Figures go in the viewer's panes: pyplot (e.g. a saved product's display) draws without windows of its own
     import matplotlib
     matplotlib.use("Agg")

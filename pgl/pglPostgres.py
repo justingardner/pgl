@@ -583,6 +583,68 @@ class pglPostgresTransport:
             reservation.bind(("127.0.0.1", 0))
             return reservation.getsockname()[1]
 
+    # +++++++++++++++++++++++++++ _masterForward ++++++++++++++++++++++++++++++
+    @classmethod
+    @contextmanager
+    def _masterForward(cls, ssh, postgres, remoteHost, remotePort):
+        """A local port forwarded to remoteHost:remotePort (as the SSH server sees it) on postgres's shared SSH connection
+        (_sshMaster); the forward is removed on exit."""
+        master = cls._sshMaster(ssh, postgres)
+        forwardFailure = ""
+        for attempt in range(3):
+            localPort = cls._reservePort()
+            forwarding = f"127.0.0.1:{localPort}:{remoteHost}:{remotePort}"
+            result = subprocess.run([ssh, "-S", master["controlPath"], "-O", "forward", "-L", forwarding, postgres.sshHost], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=postgres.connectTimeoutSeconds, check=False)
+            if result.returncode == 0: break
+            forwardFailure = result.stderr.decode("utf-8", errors="replace").strip()
+        else:
+            raise RuntimeError(f"SSH tunnel failed: {forwardFailure or 'could not forward a local port.'}")
+
+        try:
+            yield localPort
+        finally:
+            # remove the port forward without making the caller wait for it
+            def cancel():
+                try:
+                    subprocess.run([ssh, "-S", master["controlPath"], "-O", "cancel", "-L", forwarding, postgres.sshHost], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            threading.Thread(target=cancel, name="pglSSHForwardCancel", daemon=True).start()
+
+    # +++++++++++++++++++++++++++ _forwardedPort ++++++++++++++++++++++++++++++
+    @classmethod
+    @contextmanager
+    def _forwardedPort(cls, postgres, remotePort, remoteHost="127.0.0.1"):
+        """A local port reaching remoteHost:remotePort on postgres's SSH server (e.g. a service listening on its loopback address,
+        as pglStanfordLoginService does), through its SSH connection; closed on exit."""
+        ssh = shutil.which("ssh")
+        if ssh is None: raise RuntimeError("OpenSSH was not found.")
+        if cls._sshControlMasterSupported():
+            with cls._masterForward(ssh, postgres, remoteHost, remotePort) as localPort:
+                yield localPort
+            return
+        # Windows: a tunnel of its own
+        localPort = cls._reservePort()
+        arguments = cls._sshArguments(ssh, postgres)
+        arguments[3:3] = ["-L", f"127.0.0.1:{localPort}:{remoteHost}:{remotePort}", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
+        arguments.append(postgres.sshHost)
+        with tempfile.TemporaryFile(mode="w+b") as diagnostic:
+            process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                deadline = time.monotonic() + postgres.connectTimeoutSeconds
+                while not cls._localPortAcceptsConnections(localPort):
+                    if process.poll() is not None: raise cls._sshFailure(cls._sshDiagnostic(diagnostic), "SSH exited before the tunnel was ready.")
+                    if time.monotonic() >= deadline: raise cls.SSHTimeout(f"Timed out after {postgres.connectTimeoutSeconds} s waiting for the SSH connection to {postgres.sshHost}.")
+                    time.sleep(0.1)
+                yield localPort
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try: process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
     # ++++++++++++++++++++++++++++++++ _ssh +++++++++++++++++++++++++++++++++++
     @classmethod
     @contextmanager
@@ -614,31 +676,12 @@ class pglPostgresTransport:
                 return psycopg.connect(**tunnelOptions)
 
         if cls._sshControlMasterSupported():
-            master = cls._sshMaster(ssh, postgres)
-            forwardFailure = ""
-            for attempt in range(3):
-                localPort = cls._reservePort()
-                forwarding = f"127.0.0.1:{localPort}:{forwardHost}:{postgres.connectionPort}"
-                result = subprocess.run([ssh, "-S", master["controlPath"], "-O", "forward", "-L", forwarding, postgres.sshHost], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=postgres.connectTimeoutSeconds, check=False)
-                if result.returncode == 0: break
-                forwardFailure = result.stderr.decode("utf-8", errors="replace").strip()
-            else:
-                raise RuntimeError(f"SSH tunnel failed: {forwardFailure or 'could not forward a local port.'}")
-
-            try:
+            with cls._masterForward(ssh, postgres, forwardHost, postgres.connectionPort) as localPort:
                 connection = connectThrough(localPort)
                 try:
                     yield connection
                 finally:
                     connection.close()
-            finally:
-                # remove the port forward without making the caller wait for it
-                def cancel():
-                    try:
-                        subprocess.run([ssh, "-S", master["controlPath"], "-O", "cancel", "-L", forwarding, postgres.sshHost], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-                threading.Thread(target=cancel, name="pglSSHForwardCancel", daemon=True).start()
             return
 
         # Windows: a tunnel of its own for this connection.
@@ -1269,6 +1312,8 @@ class pglPostgres(pglTraitSettings):
             # the settings' account (pglAccounts.py), or a run's login (handed to it, see pglActionRunner._receiveConnection)
             from .pglAccounts import _pglAccountRoles
             postgres._loginUser = cls._suppliedLogin or _pglAccountRoles.accountRole(postgres, getattr(resolvedSettings, "account", ""))
+            # signing in with Stanford instead (pglStanfordLoginService.py), unless this process was handed a login
+            postgres._stanfordSignIn = not cls._suppliedLogin and bool(getattr(resolvedSettings, "stanfordSignIn", False))
             return postgres
         except FileNotFoundError:
             pglMessages.warning(
@@ -2236,6 +2281,19 @@ class pglPostgres(pglTraitSettings):
             if self.connectionTransport == "direct" and self.connectionHost.lower() in {"127.0.0.1", "localhost", "::1"}:
                 raise RuntimeError("Remote configuration points directly to loopback. Configure an SSH transport or a directly reachable database endpoint.")
 
+        # signing in with Stanford (a profile's stanfordSignIn, pglStanfordLoginService.py): the login a sign-in gives (signing in
+        # first if there is none), never a saved or entered password
+        signIn = None
+        if user is None and not explicitPassword and getattr(self, "_stanfordSignIn", False):
+            from .pglStanfordLoginService import pglStanfordSignIn
+            signIn = pglStanfordSignIn.login(self)
+            if signIn is None:
+                yield None
+                return
+            databaseUser, password = signIn["login"], signIn["password"]
+            rememberPassword = useSavedPassword = False
+        signedInAgain = False
+
         store = self._passwordStore() if rememberPassword or (useSavedPassword and not explicitPassword) else None
         fromSavedPassword = False
         # a password this process was handed (a run's, see _suppliedPasswords): used first, never saved or removed from the keychain
@@ -2273,6 +2331,8 @@ class pglPostgres(pglTraitSettings):
                         )
                     except psycopg.OperationalError as error:
                         passwordRejected = error.sqlstate == "28P01" or "password authentication failed" in str(error).lower()
+                        # a sign-in's login that was ended (signed out, its account disabled) may no longer log in
+                        if signIn is not None and (error.sqlstate == "28000" or "not permitted to log in" in str(error).lower()): passwordRejected = True
 
                         # the server could not be reached, or it rejected the password: report it for status displays
                         if not passwordRejected:
@@ -2287,6 +2347,17 @@ class pglPostgres(pglTraitSettings):
 
                         if not passwordRejected:
                             raise
+
+                        # the sign-in expired or was ended (signed out, or the account disabled): sign in again, once
+                        if signIn is not None:
+                            if signedInAgain: raise
+                            pglMessages.warning("The database no longer accepts your sign-in (it expired or was ended).", level=0)
+                            signIn, signedInAgain = pglStanfordSignIn.login(self, again=True), True
+                            if signIn is None:
+                                yield None
+                                return
+                            databaseUser, password = signIn["login"], signIn["password"]
+                            continue
 
                         if fromSupplied:
                             pglPostgres._suppliedPasswords.pop(databaseUser, None)
@@ -3412,6 +3483,7 @@ fi
         copied = type(self).fromJSONdict(self.toJSONdict())
         copied._configurationLoadedRemotely = getattr(self, "_configurationLoadedRemotely", False)
         copied._loginUser = getattr(self, "_loginUser", "")
+        copied._stanfordSignIn = getattr(self, "_stanfordSignIn", False)
         copied._lockTimeoutSeconds = float(lockTimeoutSeconds)
         copied._ioTimeoutSeconds = ioTimeoutSeconds
         copied._connectTimeoutSeconds = connectTimeoutSeconds

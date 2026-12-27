@@ -31,7 +31,7 @@ from .pglMessages import pglMessages
 from .pglStorage import pglStorage, _pglCache, _pglGunzipWriter
 from .pglInfo import pglInfo
 from .pglSettings import pglTraitSettings
-from traitlets import Instance, List, Unicode, default
+from traitlets import Bool, Instance, List, Unicode, default
 from .pglSettings import pglSettingsManager
 from .pglDialog import pglDialogs
 from .pglProgress import pglProgress, _pglStage
@@ -86,6 +86,7 @@ class pglDatabaseSettings(pglTraitSettings):
     cacheDir = Unicode("~/data/pgl/cache", help="Local directory for files downloaded from database (e.g. raw mne files). Cached files are not automatically deleted.", isPath=True)
     username = Unicode(help="Creator username for data-store provenance. Defaults to the account, if one is set, else the OS login username; editable to use a consistent identity across machines. Saves made with an account are recorded as that account's whatever this says.")
     account = Unicode("", help="The database account to log in with, e.g. your SUNet ID. Leave it empty to use the database's shared login (pgl_app). An admin creates accounts (Accounts in the database viewer); put the password you were given in the password field below.")
+    stanfordSignIn = Bool(False, help="Sign in with Stanford (your SUNet ID and Duo, in your browser) instead of a password, if the database allows it (an admin turns it on: Accounts in the database viewer). Your account is the one for your SUNet ID; account and password are not used. A sign-in lasts 12 hours.")
     password = Unicode("", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, help="Enter the existing PostgreSQL login password, then click Store in keychain to verify and save it securely. This does not change the server password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
     sshPassword = Unicode("", traitDisplayName="SSH password", hasSetButton=True, buttonFunction="storeSSHPassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, help="For a database reached over SSH (databasePath ssh://[user@]host/...) whose server you log in to with a password rather than an SSH key: enter that login's password, then click Store in keychain to log in with it and, once that works, save it securely. Leave it empty when SSH keys let you log in without a password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
     
@@ -6447,33 +6448,51 @@ class pglDatabase(pglAccounts):
                     filesystem, filesystemRoot = access.resolve(orphan["backendID"], orphan["root"])
                     base = filesystem._strip_protocol(filesystemRoot).rstrip("/")
                     folder = posixpath.join(filesystemRoot, prefix)
-                    if filesystem.exists(folder):
-                        found = filesystem.find(folder, withdirs=True, detail=True)
-                        folders = {filesystem._strip_protocol(folder)}
-                        for path, information in sorted(found.items()):
-                            path = filesystem._strip_protocol(path)
-                            if information.get("type", "file") == "directory":
-                                folders.add(path)
-                                continue
-                            key = posixpath.relpath(path, base)
-                            if kept(key): continue
-                            try:
-                                filesystem.rm(path)
-                            except Exception as error:
-                                failures.append(f"{key}: {type(error).__name__}: {error}")
-                                continue
-                            removedFiles += 1
-                            removedBytes += information.get("size") or 0
-                            _pglStage.report(f"Deleted {removedFiles:,} files ({pglDatabase._formatBytes(removedBytes)})")
+                    _pglStage.report(f"Listing the files in {orphan['root'].rstrip('/')}/{prefix}")
+                    found, folders = pglDatabase._listOrphanFolder(filesystem, folder)
+                    if folders:
+                        keptPaths = {path for path in found if kept(posixpath.relpath(path, base))}
+                        files = [(path, found[path]) for path in sorted(found) if path not in keptPaths]
+                        sizes = dict(files)
+                        def deleted(count): _pglStage.report(f"Deleted {count:,} of {len(files):,} files")
+                        _pglStage.report(f"Deleting {len(files):,} files ({pglDatabase._formatBytes(sum(sizes.values()))})")
+                        # on an SSH server, a few remote commands (pglSSHFilesystem.removeMany) rather than a network round trip per file
+                        removeMany = getattr(filesystem, "removeMany", None)
+                        remaining = removeMany([path for path, _ in files], progress=deleted) if removeMany is not None else None
+                        if remaining is not None:
+                            left = set(remaining)
+                            failures += [f"{posixpath.relpath(path, base)}: still there after rm" for path in remaining]
+                            removedFiles = sum(1 for path, _ in files if path not in left)
+                            removedBytes = sum(size for path, size in files if path not in left)
+                        else:
+                            for path, size in files:
+                                try:
+                                    filesystem.rm(path)
+                                except Exception as error:
+                                    failures.append(f"{posixpath.relpath(path, base)}: {type(error).__name__}: {error}")
+                                    continue
+                                removedFiles += 1
+                                removedBytes += size
+                                deleted(removedFiles)
                         # then its folders left empty, deepest first, and the checkpoint's folder above it if that is empty too
                         # (never the top folder, database-<id>, which other checkpoints share)
                         parts = prefix.split("/")
                         for depth in range(len(parts) - 1, 1, -1): folders.add(posixpath.join(base, *parts[:depth]))
-                        for path in sorted(folders, key=lambda value: -value.count("/")):
-                            try:
-                                if filesystem.isdir(path) and not filesystem.ls(path, detail=False): filesystem.rmdir(path)
-                            except Exception as error:
-                                failures.append(f"{posixpath.relpath(path, base)}/: {type(error).__name__}: {error}")
+                        ordered = sorted(folders, key=lambda value: -value.count("/"))
+                        _pglStage.report(f"Deleting its {len(ordered):,} folders")
+                        remaining = removeMany(ordered, folders=True) if removeMany is not None and not failures else None
+                        if remaining is not None:
+                            # a folder still there is a failure only inside its own folder, and only if nothing kept is in it
+                            own = filesystem._strip_protocol(folder).rstrip("/")
+                            for path in remaining:
+                                inside = path == own or path.startswith(own + "/")
+                                if inside and not any(item.startswith(path + "/") for item in keptPaths): failures.append(f"{posixpath.relpath(path, base)}/: still there after rmdir")
+                        else:
+                            for path in ordered:
+                                try:
+                                    if filesystem.isdir(path) and not filesystem.ls(path, detail=False): filesystem.rmdir(path)
+                                except Exception as error:
+                                    failures.append(f"{posixpath.relpath(path, base)}/: {type(error).__name__}: {error}")
             except Exception as error:
                 failures.append(f"{orphan['root']}: {type(error).__name__}: {error}")
         if failures:
@@ -6537,6 +6556,35 @@ class pglDatabase(pglAccounts):
                                 startedAt=startedAt, state="interrupted" if state == "interrupted" else "silent", failureCode=failureCode, silenceSeconds=float(silence),
                                 lastHeardAt=lastHeard, folder=prefix, backendID=backendID, root=root, abandonedBy=abandonedBy, abandonedAt=abandonedAt))
         return records
+
+    # +++++++++++++++++++++++++ _measureOrphanedSave ++++++++++++++++++++++++++
+    # Callers: the database viewer (Show orphaned saves: how much storage each uses).
+    @staticmethod
+    def _measureOrphanedSave(postgres, record, *, sslRootCert=None, storageOptionsByBackend=None):
+        """How much storage an orphaned save (a _readOrphanedSaves record) uses: {"files", "bytes"} in its folder, files the
+        catalog registers there included (cleanUpOrphanedSave keeps those). The database does not know: its files were never
+        registered, so this lists the folder (one listing per folder in it). {"files": 0, "bytes": 0} if it is gone. Raises on errors."""
+        with pglDatabaseAccess(postgres, storageOptionsByBackend) as access:
+            filesystem, filesystemRoot = access.resolve(record["backendID"], record["root"])
+            files, _ = pglDatabase._listOrphanFolder(filesystem, posixpath.join(filesystemRoot, record["folder"]))
+        return {"files": len(files), "bytes": sum(files.values())}
+
+    # +++++++++++++++++++++++++++ _listOrphanFolder +++++++++++++++++++++++++++
+    # Callers: cleanUpOrphanedSave, _measureOrphanedSave.
+    @staticmethod
+    def _listOrphanFolder(filesystem, folder):
+        """An orphaned save's folder: ({file path: size}, {folder paths, itself among them}), paths without protocol; ({}, set()) if
+        it is not there. On an SSH server, one remote command (pglSSHFilesystem.listTree) rather than a few round trips per folder."""
+        listTree = getattr(filesystem, "listTree", None)
+        tree = listTree(folder) if listTree is not None else None
+        if tree is not None: return dict(tree["files"]), set(tree["folders"])
+        if not filesystem.exists(folder): return {}, set()
+        files, folders = {}, {filesystem._strip_protocol(folder).rstrip("/")}
+        for path, information in filesystem.find(folder, withdirs=True, detail=True).items():
+            path = filesystem._strip_protocol(path)
+            if information.get("type", "file") == "directory": folders.add(path)
+            else: files[path] = information.get("size") or 0
+        return files, folders
 
     # +++++++++++++++++++++++++ _planStorageCleanup +++++++++++++++++++++++++++
     # Direct callers in this module: cleanUp.
@@ -20283,7 +20331,7 @@ class pglDatabase(pglAccounts):
             )
             return
 
-        target = f"{postgres.connectionHost}:{postgres.connectionPort} as {postgres.databaseUser}"
+        target = f"{postgres.connectionHost}:{postgres.connectionPort} " + ("signed in with Stanford" if getattr(postgres, "_stanfordSignIn", False) else f"as {postgres.loginUser}")
         if postgres.connectionTransport == "ssh": target += f" via SSH to {postgres.sshHost}"
         if interactive:
             pglMessages.print("✅ PostgreSQL configuration is valid.")
@@ -20337,30 +20385,39 @@ class pglDatabase(pglAccounts):
         password = None
 
         try:
-            service, databaseUser = postgres._passwordStoreIdentity(user=postgres.loginUser)
-
-            try:
-                store = postgres._passwordStore()
-                password = store.get_password(service, databaseUser)
-            except Exception as error:
-                if not interactive:
-                    pglMessages.warning(f"Could not read the saved PostgreSQL password ({type(error).__name__}). Check keychain access.")
-                    return
-                pglMessages.warning(f"Could not read the saved PostgreSQL password ({type(error).__name__}). Please enter it instead.", level=1)
-
-            if not password:
-                if not interactive:
-                    pglMessages.warning("Password required. Store the database password in Settings.")
-                    return
-                password = postgres._askPassword(f"PostgreSQL password for {databaseUser}: ")
-
-            if not password:
-                pglMessages.message(f"Database status check cancelled. To try again, run {retryCall}.")
+            # signed in with Stanford (pglStanfordLoginService.py): connect() logs in with the sign-in, signing in first when
+            # there is none only if interactive
+            from .pglStanfordLoginService import pglStanfordSignIn
+            signingIn = getattr(postgres, "_stanfordSignIn", False)
+            if signingIn and pglStanfordSignIn.cached(postgres) is None and not (interactive and pglStanfordSignIn.interactive):
+                pglMessages.warning("Not signed in: sign in with Stanford (Sign in with Stanford in the database viewer).")
                 return
+            if not signingIn:
+                service, databaseUser = postgres._passwordStoreIdentity(user=postgres.loginUser)
+
+                try:
+                    store = postgres._passwordStore()
+                    password = store.get_password(service, databaseUser)
+                except Exception as error:
+                    if not interactive:
+                        pglMessages.warning(f"Could not read the saved PostgreSQL password ({type(error).__name__}). Check keychain access.")
+                        return
+                    pglMessages.warning(f"Could not read the saved PostgreSQL password ({type(error).__name__}). Please enter it instead.", level=1)
+
+                if not password:
+                    if not interactive:
+                        pglMessages.warning("Password required. Store the database password in Settings.")
+                        return
+                    password = postgres._askPassword(f"PostgreSQL password for {databaseUser}: ")
+
+                if not password:
+                    pglMessages.message(f"Database status check cancelled. To try again, run {retryCall}.")
+                    return
 
             # Explicit credentials get one attempt, without credential-store
             # writes, deletion, or PostgreSQL authentication retries.
-            with postgres.connect(password=password, rememberPassword=False, useSavedPassword=False) as connection:
+            connectOptions = dict(rememberPassword=False) if signingIn else dict(password=password, rememberPassword=False, useSavedPassword=False)
+            with postgres.connect(**connectOptions) as connection:
                 password = None
 
                 if connection is None:
@@ -20648,6 +20705,8 @@ class pglDatabase(pglAccounts):
             "session_qa_current",
             # orphaned saves cleaned up (migration 0031): changed only through pgl_abandon_save and pgl_record_save_cleanup
             "publication_cleanups",
+            # how people sign in (migration 0032): changed only through pgl_set_stanford_sign_in
+            "sign_in_settings",
         ]
 
         for name in readOnlyTables:

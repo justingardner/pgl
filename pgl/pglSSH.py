@@ -1066,6 +1066,101 @@ class pglSSHFilesystem(SFTPFileSystem):
 
         return None
 
+    # +++++++++++++++++++++++++++++++ listTree ++++++++++++++++++++++++++++++
+    @_reportsDrops
+    def listTree(self, path):
+        """Everything in a folder with one remote command: {"files": {path: size}, "folders": [path, ...]} (the folder itself
+        among them), or {"files": {}, "folders": []} if it is not there.
+
+        Listing a folder over SFTP costs a few network round trips per folder
+        in it (most of a minute for a few dozen on a distant server); this
+        runs find on the server instead, with wc -c for the sizes (POSIX, so
+        on Linux and macOS alike). Returns None, for the caller to list it
+        over SFTP, when the path cannot be passed safely to the remote shell
+        or the output is not as expected. Does not hold the SFTP lock.
+        """
+        if self._pglClosed:
+            raise ValueError("SSH filesystem is closed.")
+
+        path = self._strip_protocol(path).rstrip("/")
+        if not isinstance(path, str) or not path.startswith("/") or any(character in path for character in ("\x00", "\n", "\r", "!", "\\")): return None
+
+        quoted = shlex.quote(path)
+        # Shell startup files may print first; the marker starts the listing. ls -d says whether the folder is there; find prints
+        # each folder's path, and wc -c each file's size and path (plus a total line for each batch of files).
+        marker = "PGL-LIST-TREE-" + uuid4().hex
+        command = f"printf '%s\\n' {marker} ; ls -d -- {quoted} ; find {quoted} -type d -print -o -type f -exec wc -c {{}} +"
+        _, stdout, stderr = self.client.exec_command(command, timeout=self._ioTimeoutSeconds)
+        output = stdout.read().decode("utf-8", errors="replace")
+        stderr.read()
+        stdout.channel.recv_exit_status()
+        lines = output.splitlines()
+        if marker not in lines: return None
+        lines = lines[lines.index(marker) + 1:]
+        if not lines or lines[0] != path: return {"files": {}, "folders": []}
+
+        files, folders = {}, []
+        for line in lines[1:]:
+            if line == path or line.startswith(path + "/"):
+                folders.append(line)
+                continue
+            match = re.match(r"^\s*(\d+) (.*)$", line)
+            if match is None: return None
+            if match.group(2) == "total": continue
+            # a name with a newline in it would not read back as a path in the folder: list it over SFTP instead
+            if not match.group(2).startswith(path + "/"): return None
+            files[match.group(2)] = int(match.group(1))
+        return {"files": files, "folders": folders}
+
+    # +++++++++++++++++++++++++++++ removeMany ++++++++++++++++++++++++++++++
+    @_reportsDrops
+    def removeMany(self, paths, *, folders=False, batchSize=200, progress=None):
+        """Delete several files (folders=True: empty folders) with one remote command per batch; returns the paths still there.
+
+        Deleting over SFTP costs a network round trip per file, minutes for a
+        few thousand files on a distant server. This runs rm (rmdir) on the
+        server instead, batchSize paths at a time, then lists which of them
+        are still there. Give folders deepest first: rmdir leaves any that
+        are not empty, and those are among the paths returned. progress(done)
+        is called after each batch with how many paths were handled so far.
+
+        Returns None, for the caller to delete them one at a time over SFTP,
+        when a path cannot be passed safely to the remote shell or the server
+        does not run the command (first batch only; later failures raise).
+        Does not hold the SFTP lock.
+        """
+        if self._pglClosed:
+            raise ValueError("SSH filesystem is closed.")
+
+        paths = [self._strip_protocol(path) for path in paths]
+        if not paths: return []
+
+        # Plain absolute paths only, as for serverSHA256Many.
+        for path in paths:
+            if not isinstance(path, str) or not path.startswith("/") or any(character in path for character in ("\x00", "\n", "\r", "!", "\\")):
+                return None
+
+        remaining = []
+        for start in range(0, len(paths), batchSize):
+            batch = paths[start:start + batchSize]
+            quoted = " ".join(shlex.quote(path) for path in batch)
+            # Shell startup files may print first; the marker starts the list of paths still there (ls -d prints each one that exists).
+            marker = "PGL-REMOVE-MANY-" + uuid4().hex
+            command = f"printf '%s\\n' {marker} ; {'rmdir' if folders else 'rm -f'} -- {quoted} ; ls -d -- {quoted}"
+            _, stdout, stderr = self.client.exec_command(command, timeout=self._ioTimeoutSeconds + len(batch) / 100)
+            output = stdout.read().decode("utf-8", errors="replace")
+            stderr.read()
+            stdout.channel.recv_exit_status()
+            lines = output.splitlines()
+            if marker not in lines:
+                if start == 0: return None
+                raise OSError(f"Deleting on the server failed for {len(batch)} path(s) starting with {batch[0]!r}.")
+            listed = set(lines[lines.index(marker) + 1:])
+            remaining += [path for path in batch if path in listed]
+            if progress is not None: progress(start + len(batch))
+
+        return remaining
+
     # +++++++++++++++++++++++++++++ _remoteSizes ++++++++++++++++++++++++++++
     def _remoteSizes(self, paths):
         """Return {path: size}, stat'ing lone files and listing shared parents."""

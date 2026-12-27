@@ -771,6 +771,8 @@ class pglActionRunner(HasTraits):
         postgres = pglPostgres.fromSettings(settings=profile)
         if postgres is None: raise RuntimeError(f"The database configuration of settings {profile.name!r} could not be read.")
         data = dict(profile.toJSONdict(), username=profile.username, password="", sshPassword="")
+        # a run is handed a login, so it does not sign in with Stanford itself (and a PGL there that predates signing in can read the settings)
+        data.pop("stanfordSignIn", None)
         location, name = urlsplit(str(profile.databasePath).strip()), str(host).rpartition("@")[2].lower()
         servers = {(location.hostname or "").lower(), (postgres.sshHost or "").lower() if postgres.connectionTransport == "ssh" else ""} - {""}
         if location.scheme in ("ssh", "sftp") and name in servers: data["databasePath"] = unquote(location.path)
@@ -780,6 +782,12 @@ class pglActionRunner(HasTraits):
         if requireRunLogin:
             raise RuntimeError("this database has no run logins yet, which a run that waits in a queue needs (it is given a login of its own rather than your password): "
                                "apply its pending migrations (Update schema in the database viewer) and start the run again")
+        # signed in with Stanford: the sign-in's login (until it expires)
+        if getattr(postgres, "_stanfordSignIn", False):
+            from .pglStanfordLoginService import pglStanfordSignIn
+            signIn = pglStanfordSignIn.cached(postgres)
+            if signIn is None: raise RuntimeError("you are not signed in with Stanford: sign in (Sign in with Stanford in the database viewer) and try again")
+            return json.dumps({"settings": data, "user": signIn["login"], "password": signIn["password"], "login": signIn["login"]})
         return json.dumps({"settings": data, "user": postgres.loginUser, "password": postgres._readSavedPassword(postgres.loginUser)})
 
     # =====================================================================
