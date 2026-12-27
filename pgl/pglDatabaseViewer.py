@@ -293,14 +293,42 @@ class _pglMoviePlayer(QWidget):
             button.clicked.connect(slot)
             controls.addWidget(button)
             self.buttons[name] = button
+        # what is shown, in a fixed-width font and with numbers padded to fixed widths (formats), so the lines keep their length as it plays
+        fixedFont = QFont(["Menlo", "Monaco", "monospace"])
+        fixedFont.setPixelSize(12)
+        self.formats = self.fixedFormats()
         self.clock = QLabel()
         self.clock.setObjectName("factLabel")
+        self.clock.setFont(fixedFont)
         controls.addWidget(self.clock, 1)
         layout.addLayout(controls)
-        self.shown = QLabel()
-        self.shown.setObjectName("factValue")
-        self.shown.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        layout.addWidget(self.shown)
+        # what the frame shows: the experiment time, then a line per task with buttons at its end to go back or forward by trial
+        shownGrid = QGridLayout()
+        shownGrid.setContentsMargins(0, 0, 0, 0)
+        shownGrid.setHorizontalSpacing(4)
+        shownGrid.setVerticalSpacing(2)
+        def shownLabel():
+            label = QLabel()
+            label.setObjectName("factValue")
+            label.setFont(fixedFont)
+            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            return label
+        self.experimentLabel = shownLabel()
+        shownGrid.addWidget(self.experimentLabel, 0, 0)
+        self.taskRows = []
+        for row, task in enumerate(self.timeline.get("tasks") or [], 1):
+            taskRow = {"taskName": task["taskName"], "label": shownLabel(), "starts": self.trialStarts(task)}
+            shownGrid.addWidget(taskRow["label"], row, 0)
+            for column, (direction, text) in enumerate(((-1, "◀"), (1, "▶")), 1):
+                button = QToolButton()
+                button.setText(text)
+                button.setAutoRaise(False)
+                button.clicked.connect(partial(self.jumpTrial, row - 1, direction))
+                shownGrid.addWidget(button, row, column)
+                taskRow["back" if direction < 0 else "forward"] = button
+            self.taskRows.append(taskRow)
+        shownGrid.setColumnStretch(3, 1)
+        layout.addLayout(shownGrid)
 
         self.timer = QTimer(self)
         self.timer.setInterval(max(1, int(round(1000 / self.fps))))
@@ -311,15 +339,88 @@ class _pglMoviePlayer(QWidget):
         self.showFrame(0)
 
     # =====================================================================
+    def fixedFormats(self):
+        """The widths that keep each line under the movie one length as it plays, from the timeline: the frame count, the
+        longest time (with room for a sign, as the movie can start before the first task), the longest task name, and
+        each task's largest trial and segment numbers."""
+        movie = self.timeline["movie"]
+        duration = self.frameCount / self.fps
+        start = float(movie.get("startTime") or 0.0) - float(self.timeline.get("timeOrigin") or 0.0)
+        longest = max(abs(start), abs(start + duration), duration)
+        tasks = {}
+        for task in self.timeline.get("tasks") or []:
+            trials = [int(trialNum) for trialNum, _ in task.get("trials") or []] or [0]
+            segments = [int(segmentNum) for _, segmentNum, _ in task.get("segments") or []]
+            tasks[task["taskName"]] = {"trial": len(str(max(trials))), "segment": len(str(max(segments))) if segments else 0}
+        return {"frame": len(f"{self.frameCount:,}"), "seconds": len(f"{duration:.2f}"), "time": len(f"{-longest:.3f}"),
+                "name": max((len(name) for name in tasks), default=0), "tasks": tasks}
+
+    # =====================================================================
     def describe(self, index):
-        """What is said under the movie for frame index: where in the movie; what it shows (experiment time; each task's trial and segment)."""
+        """What is said under the movie for frame index: where in the movie; what it shows (experiment time; each task's
+        trial and segment), with numbers padded to fixed widths (fixedFormats) so the lines keep their length."""
+        formats = self.formats
         shown = self.timelineAt(self.timeline, index)
-        movie = f"Frame {index + 1:,} of {self.frameCount:,} · {index / self.fps:.2f} s of {self.frameCount / self.fps:.2f} s"
-        lines = [f"Experiment time {shown['experimentTime']:.3f} s"]
+        movie = f"Frame {index + 1:>{formats['frame']},} of {self.frameCount:,} · {index / self.fps:>{formats['seconds']}.2f} s of {self.frameCount / self.fps:.2f} s"
+        timeWidth = formats["time"]
+        lines = [f"{'Experiment time':<{formats['name'] + 1}} {shown['experimentTime']:>{timeWidth}.3f} s"]
         for task in shown["tasks"]:
-            if task["trialNum"] is None: lines.append(f"{task['taskName']}: before its first trial")
-            else: lines.append(f"{task['taskName']}: trial {task['trialNum']}, {task['trialTime']:.3f} s in" + (f" · segment {task['segmentNum']}, {task['segmentTime']:.3f} s in" if task["segmentNum"] is not None else ""))
+            widths = formats["tasks"].get(task["taskName"], {"trial": 1, "segment": 1})
+            # the line as long as it is with a trial and segment, so "before its first trial" does not shorten it
+            full = len(f"trial {0:>{widths['trial']}}, {0:>{timeWidth}.3f} s in") + (len(f" · segment {0:>{widths['segment']}}, {0:>{timeWidth}.3f} s in") if widths["segment"] else 0)
+            if task["trialNum"] is None: what = "before its first trial"
+            else:
+                what = f"trial {task['trialNum']:>{widths['trial']}}, {task['trialTime']:>{timeWidth}.3f} s in"
+                if task["segmentNum"] is not None: what += f" · segment {task['segmentNum']:>{max(1, widths['segment'])}}, {task['segmentTime']:>{timeWidth}.3f} s in"
+            lines.append(f"{task['taskName'] + ':':<{formats['name'] + 1}} {what:<{full}}")
         return movie, "\n".join(lines)
+
+    # =====================================================================
+    def trialStarts(self, task):
+        """The frames where each of task's trials starts in the movie: [(frame, trialNum)], in order, for the trials that start
+        before its end. A frame is the first whose time (as timelineAt reckons it) is at or after the trial's start, and a
+        trial that started before the movie did starts at its first frame."""
+        import math
+        movie = self.timeline["movie"]
+        offset = float(movie["startTime"]) - float(self.timeline["timeOrigin"])
+        def timeAt(frame): return movie["startTime"] + frame / movie["fps"] - self.timeline["timeOrigin"]
+        starts = []
+        for trialNum, start in task.get("trials") or []:
+            frame = max(0, math.ceil((start - offset) * self.fps - 1e-6))
+            while frame < self.frameCount and timeAt(frame) < start: frame += 1  # rounding: the first frame timelineAt places in it
+            if frame >= self.frameCount: break
+            if starts and starts[-1][0] == frame: starts[-1] = (frame, trialNum)  # trials starting within one frame: the later one is shown
+            else: starts.append((frame, trialNum))
+        return starts
+
+    # =====================================================================
+    def trialTarget(self, taskIndex, direction):
+        """Where going back (-1) or forward (+1) by trial in task taskIndex goes from the frame shown: (frame, trialNum), or None.
+        Back goes to the start of the trial shown, or, at its start, to the previous trial's."""
+        starts = self.taskRows[taskIndex]["starts"]
+        if direction > 0: return next(((frame, trialNum) for frame, trialNum in starts if frame > self.index), None)
+        return next(((frame, trialNum) for frame, trialNum in reversed(starts) if frame < self.index), None)
+
+    # =====================================================================
+    def jumpTrial(self, taskIndex, direction):
+        """Go back or forward by trial in a task (trialTarget); playing goes on from there."""
+        target = self.trialTarget(taskIndex, direction)
+        if target is not None: self.showFrame(target[0])
+
+    # =====================================================================
+    def updateTrialButtons(self):
+        """Each task's back and forward buttons: grayed out where there is no trial to go to, else saying which trial."""
+        for taskIndex, taskRow in enumerate(self.taskRows):
+            for direction, name in ((-1, "back"), (1, "forward")):
+                target, button = self.trialTarget(taskIndex, direction), taskRow[name]
+                button.setEnabled(target is not None)
+                if target is None: button.setToolTip(f"No {'earlier' if direction < 0 else 'later'} {taskRow['taskName']} trial in the movie")
+                else: button.setToolTip(f"{'Back' if direction < 0 else 'Forward'} to the start of {taskRow['taskName']} trial {target[1]}")
+
+    # =====================================================================
+    def shownText(self):
+        """What is said under the movie about the frame shown, as text: the experiment time, then a line per task."""
+        return "\n".join([self.experimentLabel.text()] + [taskRow["label"].text() for taskRow in self.taskRows])
 
     # =====================================================================
     def showFrame(self, index):
@@ -329,7 +430,7 @@ class _pglMoviePlayer(QWidget):
             data = self.frames.frame(index)
         except Exception as error:
             self.pause()
-            self.shown.setText(f"Could not play the movie: {pglMessages.formatError(error)}")
+            self.experimentLabel.setText(f"Could not play the movie: {pglMessages.formatError(error)}")
             return False
         if data is None:
             self.pause()
@@ -340,7 +441,10 @@ class _pglMoviePlayer(QWidget):
         with QSignalBlocker(self.slider): self.slider.setValue(index)
         movie, shown = self.describe(index)
         self.clock.setText(movie)
-        self.shown.setText(shown)
+        lines = shown.split("\n")
+        self.experimentLabel.setText(lines[0])
+        for taskRow, line in zip(self.taskRows, lines[1:]): taskRow["label"].setText(line)
+        self.updateTrialButtons()
         return True
 
     # =====================================================================
