@@ -24,8 +24,8 @@ from threading import Event, Lock, Thread, local
 
 from datetime import datetime
 
-from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QTextDocument
+from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QRegularExpression, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRegularExpressionValidator, QTextDocument
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
@@ -3887,6 +3887,8 @@ class pglDatabaseViewer(QDialog):
     # what a slow status step (a schema update) is doing now, e.g. waiting for a database lock: (its status generation, text)
     statusStage = Signal(int, str)
     sessionsReady = Signal(int, str, object, str)
+    # a session ID searched for (findSession, on a thread): generation, the sessionID, _findViewerSession's result (None if not read), what went wrong ("" if nothing)
+    sessionFound = Signal(int, object, object, str)
     # the experiments read again after sessions were deleted or undeleted: (its read's number, (session generation, _readExperimentSummaries or None))
     experimentsRead = Signal(int, object)
     # a deletion group restored: (generation, its top-level session, whether it changed, problems)
@@ -4009,6 +4011,17 @@ class pglDatabaseViewer(QDialog):
             QComboBox#viewSelector:focus { border-color: #4a8cff; }
             QLabel#stateLine { color: #eaecef; font-size: 14px; }
             QCheckBox#showDeleted { color: #c8ccd2; font-size: 13px; }
+            QLineEdit#sessionSearch {
+                color: #eaecef; font-size: 13px; background-color: #2b2d31;
+                border: 1px solid #6b7078; border-radius: 4px; padding: 1px 6px; max-height: 20px;
+            }
+            QLineEdit#sessionSearch:focus { border-color: #4a8cff; }
+            QPushButton#sessionSearchButton {
+                color: #eaecef; font-size: 13px; background-color: #34373c;
+                border: 1px solid #6b7078; border-radius: 4px; padding: 1px 8px; max-height: 20px; min-width: 0px;
+            }
+            QPushButton#sessionSearchButton:hover { background-color: #3d4046; }
+            QPushButton#sessionSearchButton:disabled { color: #7d828a; }
             QLabel#networkLine { color: #a8adb5; }
             QSplitter#statusSplitter::handle { background-color: transparent; }
             QSplitter#statusSplitter::handle:hover { background-color: #34373c; }
@@ -4116,6 +4129,27 @@ class pglDatabaseViewer(QDialog):
         sessionLayout.setSpacing(12)
         sessionLayout.addWidget(self.experimentSelector)
         sessionLayout.addWidget(self.subjectSelector)
+        sessionLayout.addStretch(1)
+        # a session ID to open (findSession), centered between the subject dropdown and the check boxes
+        self.sessionSearch = QLineEdit()
+        self.sessionSearch.setObjectName("sessionSearch")
+        self.sessionSearch.setAccessibleName("Session ID")
+        self.sessionSearch.setPlaceholderText("Session ID")
+        self.sessionSearch.setFixedWidth(110)
+        # digits only (a pasted ID with anything else is not taken)
+        self.sessionSearch.setValidator(QRegularExpressionValidator(QRegularExpression(r"\d{1,18}"), self.sessionSearch))
+        self.sessionSearch.setToolTip("Type a session ID and press Return or Go to open that session, in whichever experiment it is")
+        self.sessionSearch.returnPressed.connect(self.findSession)
+        searchLayout = QHBoxLayout()
+        searchLayout.setSpacing(4)
+        searchLayout.addWidget(self.sessionSearch)
+        self.sessionSearchButton = QPushButton("Go")
+        self.sessionSearchButton.setObjectName("sessionSearchButton")
+        self.sessionSearchButton.setAutoDefault(False)
+        self.sessionSearchButton.setToolTip("Open the session with this ID")
+        self.sessionSearchButton.clicked.connect(self.findSession)
+        searchLayout.addWidget(self.sessionSearchButton)
+        sessionLayout.addLayout(searchLayout)
         sessionLayout.addStretch(1)
         # deleted sessions, drawn dotted, to undelete (double-click)
         self.showDeletedBox = QCheckBox("Show deleted sessions")
@@ -4413,6 +4447,7 @@ class pglDatabaseViewer(QDialog):
         self.networkTimer.start()
         self.scanMatchesKnown.connect(self.receiveScanMatchState, Qt.QueuedConnection)
         self.sessionsReady.connect(self.receiveSessions, Qt.QueuedConnection)
+        self.sessionFound.connect(self.receiveFoundSession, Qt.QueuedConnection)
         self.experimentsRead.connect(self.receiveExperiments, Qt.QueuedConnection)
         self.sessionsUndeleted.connect(self.sessionsRestored, Qt.QueuedConnection)
         self.orphansRead.connect(self.receiveOrphanedSaves, Qt.QueuedConnection)
@@ -5159,6 +5194,72 @@ class pglDatabaseViewer(QDialog):
         if sessionID is None and self.experimentSelector.currentText() in self.staleExperiments: self.reloadSessions()
         elif sessionID is None: self.sessionGraph.setSessions(self.subjectSessions())
         else: self.loadRuns(sessionID)
+
+    # =====================================================================
+    def findSession(self):
+        """Open the session whose ID is typed in the session ID box, in whichever experiment it is (read on a thread: receiveFoundSession)."""
+        # the box takes only digits
+        text = self.sessionSearch.text()
+        if not text or self.connectedPostgres is None: return
+        sessionID = int(text)
+        generation, postgres, preferred = self.sessionGeneration, self.connectedPostgres, self.experimentSelector.currentText() or None
+        self.sessionSearchButton.setEnabled(False)
+
+        # =================================================================
+        def read():
+            with pglMessages.collectWarnings() as warnings:
+                try:
+                    result, error = pglDatabase._findViewerSession(postgres, sessionID, preferredExperiment=preferred), ""
+                    if result is None: error = warnings[-1] if warnings else "The connection was cancelled."
+                except Exception as exception:
+                    result, error = None, f"Could not look for session {sessionID}: {pglMessages.formatError(exception)}"
+                    pglMessages.warning(error)
+            try:
+                self.sessionFound.emit(generation, sessionID, result, error)
+            except RuntimeError:
+                pass  # The viewer closed while the database was responding.
+
+        Thread(target=read, name="pglDatabaseFindSession", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, object, object, str)
+    def receiveFoundSession(self, generation, sessionID, result, error):
+        """Open the session searched for (findSession), or say why not: it does not exist, is deleted, or is not drawn."""
+        self.sessionSearchButton.setEnabled(True)
+        # a slow read can finish after a database change
+        if generation != self.sessionGeneration: return
+        if result is None:
+            QMessageBox.warning(self, "Find session", error or f"Could not look for session {sessionID}.")
+            return
+        if not result["found"]:
+            reason = result.get("reason")
+            QMessageBox.information(self, "Find session", f"Session {sessionID} does not exist." if not reason else f"Session {sessionID} is not shown in the viewer: {reason}.")
+            return
+        experiment, record = result["experiment"], result["record"]
+        if record.get("deleted"):
+            QMessageBox.information(self, "Find session", f"Session {sessionID} is deleted. {_pglCheckpointBox.deletionText(record)}.\n\n"
+                                    f"Check Show deleted sessions and choose experiment {experiment} to see it; double-click it there to undelete it.")
+            return
+        databaseID = self.databaseSelector.currentData()
+        # its experiment, if another is selected
+        if experiment != self.experimentSelector.currentText():
+            index = self.experimentSelector.findText(experiment)
+            if index < 0:
+                QMessageBox.information(self, "Find session", f"Session {sessionID} is in experiment {experiment}, which the experiment dropdown does not list yet. Click Retry to read the experiments again.")
+                return
+            with QSignalBlocker(self.experimentSelector): self.experimentSelector.setCurrentIndex(index)
+            self.preferences.setValue(f"experiment/{databaseID}", experiment)
+            self.fillSubjects(self.preferences.value(f"subject/{databaseID}/{experiment}"))
+        # All subjects, if the subject selected would hide it
+        subject = self.subjectSelector.currentData()
+        if subject is not None and subject not in record["subjects"]:
+            with QSignalBlocker(self.subjectSelector): self.subjectSelector.setCurrentIndex(0)
+            self.preferences.setValue(f"subject/{databaseID}/{experiment}", "")
+        # opened as the session open last time is (drawSessions), once the experiment's sessions are read (again, if read before it was saved)
+        self.preferences.setValue(self.checkpointKey(), str(sessionID))
+        if all(cached["sessionID"] != sessionID for cached in self.sessionCache.get(experiment, [])): self.sessionCache.pop(experiment, None)
+        self.sessionSearch.clear()
+        self.loadSessions()
 
     # =====================================================================
     def openSession(self, sessionID):

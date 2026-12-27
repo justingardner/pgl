@@ -5242,6 +5242,54 @@ class pglDatabase(pglAccounts):
                     fileCount, sizeBytes = cursor.fetchone()
         return {"files": bySession, "newFiles": newFiles, "sizes": sizes, "users": users, "database": {"fileCount": int(fileCount), "sizeBytes": int(sizeBytes)}}
 
+    # ++++++++++++++++++++++++++++ _findViewerSession ++++++++++++++++++++++++++++
+    # Direct callers: pglDatabaseViewer (its session ID search).
+    @staticmethod
+    def _findViewerSession(postgres, sessionID, *, preferredExperiment=None, sslRootCert=None):
+        """Find a session as the database viewer draws it: its experiment and its record.
+
+        Reads the experiments from the labels on the session's raw session,
+        then finds the session among those experiments' sessions
+        (_readExperimentSessions, deleted ones included), trying
+        preferredExperiment first when the session is in more than one.
+
+        Returns:
+            dict with found (bool) and, when found, experiment and record (as
+            _readExperimentSessions gives it, with deleted). When not found,
+            reason: "" if there is no such session, else why the viewer does
+            not draw it. None if the connection was cancelled.
+        """
+        from psycopg.rows import tuple_row
+
+        sessions = sql.Identifier(postgres.databaseSchema, "session")
+        statement = sql.SQL("""
+            SELECT checkpoint.status, (to_jsonb(checkpoint) ->> 'removed_at') IS NOT NULL,
+                   CASE WHEN jsonb_typeof(root.meta -> 'pgl_session_labels' -> 'labels') = 'array'
+                        THEN root.meta -> 'pgl_session_labels' -> 'labels' ELSE '[]'::jsonb END
+            FROM {sessions} AS checkpoint
+            JOIN {sessions} AS root ON root.session_id = checkpoint.root_session_id
+            WHERE checkpoint.session_id = %(sessionID)s
+        """).format(sessions=sessions)
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            with connection.cursor(row_factory=tuple_row) as cursor:
+                cursor.execute(statement, {"sessionID": int(sessionID)})
+                row = cursor.fetchone()
+        if row is None: return {"found": False, "reason": ""}
+        status, removed, labels = row
+        if removed: return {"found": False, "reason": "it was removed"}
+        if status != "complete": return {"found": False, "reason": f"its save did not finish (its status is {status})"}
+
+        # its experiments, the preferred one first ("Unknown" for a raw session without labels)
+        experiments = sorted({label.get("experimentName") or "Unknown" for label in labels} or {"Unknown"})
+        if preferredExperiment in experiments: experiments.remove(preferredExperiment); experiments.insert(0, preferredExperiment)
+        for experiment in experiments:
+            records = pglDatabase._readExperimentSessions(postgres, experiment, includeDeleted=True, sslRootCert=sslRootCert)
+            if records is None: return None
+            record = next((record for record in records if record["sessionID"] == int(sessionID)), None)
+            if record is not None and not record.get("onlyWithDeleted"): return {"found": True, "experiment": experiment, "record": record}
+        return {"found": False, "reason": "it is an earlier version of a raw session that was saved again"}
+
     # ++++++++++++++++++++++++++ _readExperimentSessions +++++++++++++++++++++++++
     @staticmethod
     def _readExperimentSessions(postgres, experimentName, *, includeDeleted=False, sslRootCert=None):
