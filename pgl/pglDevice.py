@@ -486,16 +486,19 @@ class pglAnalogInputDevice(pglDevice):
     ################################################################
     # start analog input
     ################################################################
-    def startAnalogRead(self, duration=2, channels=[0], scanRate=1000, scansPerRead=1000, range=10.0):
+    def startAnalogRead(self, duration=2, channels=[0], scanRate=1000, scansPerRead=1000, voltageRange=10.0):
         '''
         Start analog input reading from specified channels.
 
         Args:
-            duration (float): Duration of recording in seconds
+            duration (float): Duration of recording in seconds, or None to stream until stopAnalogRead
             channels (list): List of channel numbers or names
             scanRate (int): Sampling rate in Hz
             scansPerRead (int): Number of scans per read operation
-            range (float): Voltage range for analog inputs
+            voltageRange (float): Voltage range for analog inputs (±volts)
+
+        Returns:
+            float: the actual scan rate, once streaming
         '''
         raise NotImplementedError("(pglDigitalIODevice:startAnalogRead) Subclass must implement startAnalogRead().")
 
@@ -514,6 +517,58 @@ class pglAnalogInputDevice(pglDevice):
             tuple: (time, data) arrays, or (None, None) on error.
         '''
         raise NotImplementedError("(pglDigitalIODevice:stopAnalogRead) Subclass must implement stopAnalogRead().")
+
+    ################################################################
+    # status of the current (or last) acquisition
+    ################################################################
+    def getAnalogReadStatus(self):
+        '''
+        Diagnostics of the current or last acquisition, without reading the hardware.
+
+        Returns:
+            dict: at least "running" (whether acquisition is still going) and, when it
+                stopped on a problem, "error"
+        '''
+        raise NotImplementedError("(pglAnalogInputDevice:getAnalogReadStatus) Subclass must implement getAnalogReadStatus().")
+
+    ################################################################
+    # newest scans of a running acquisition
+    ################################################################
+    def getAnalogReadLatest(self, nScans):
+        '''
+        Copy the newest nScans scans while acquisition continues, for live displays.
+
+        Returns:
+            dict: "data" (scans x channels, volts, NaN where invalid; fewer than nScans early on),
+                "scanCount" (scans so far), "scanRate", "channels", "voltageRange" and "running"
+        '''
+        raise NotImplementedError("(pglAnalogInputDevice:getAnalogReadLatest) Subclass must implement getAnalogReadLatest().")
+
+    ################################################################
+    # what the analog inputs can do
+    ################################################################
+    def getAnalogInputCapabilities(self):
+        '''
+        What the analog inputs can do, for callers that offer choices (e.g. pglOscilloscope).
+
+        Returns:
+            dict: "channels" (names), "voltageRanges" (±volts), "maxAggregateScanRate"
+                (samples/s summed over channels) and optionally "maxRetainedSamples" (samples a
+                stream that runs until stopped should keep before it is restarted)
+        '''
+        raise NotImplementedError("(pglAnalogInputDevice:getAnalogInputCapabilities) Subclass must implement getAnalogInputCapabilities().")
+
+    ################################################################
+    # live view, like an oscilloscope
+    ################################################################
+    def oscilloscope(self, channels="AIN0", **settings):
+        '''
+        Watch analog inputs live, like an oscilloscope (see pglOscilloscope for the window and
+        settings: timeSpan, voltageRange, scanRate, trigger, triggerLevel). Works for any device
+        that implements the calls above.
+        '''
+        from .pglOscilloscope import pglOscilloscope
+        pglOscilloscope(self, channels, **settings).run()
 
     
 class pglAnalogTraceData(pglSerialize):

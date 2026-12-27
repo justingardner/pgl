@@ -1026,32 +1026,33 @@ class pglSettingsManager:
 
     # ================================================================
     @classmethod
-    def getCalibrationLabel(cls, calibrationPath):
+    def getCalibrationLabel(cls, calibrationPath, detail="minute"):
         '''
         Readable name of a saved calibration from its directory name and the device that measured
-        it, e.g. "Dec 20, 2026 19:28 (PR650)" for 20261220_192804 measured with the PR650
+        it, e.g. "Dec 20, 2026 (PR650)" or, with the time, "Dec 20, 2026 19:28 (PR650)" for
+        20261220_192804 measured with the PR650. The rest of the directory name (microseconds,
+        an identifier or a word such as "synthetic") is left out.
 
         Args:
-            calibrationPath: directory of the calibration (named YYYYMMDD or YYYYMMDD_HHMMSS)
+            calibrationPath: directory of the calibration (named YYYYMMDD or YYYYMMDD_HHMMSS, then optional suffixes)
+            detail: "date" for the date alone, "minute" (default) to add HH:MM, "second" to add HH:MM:SS
         '''
         calibrationPath = Path(calibrationPath)
         name = calibrationPath.name
-        # date and time from the directory name
         label = name
-        for format, hasTime in (("%Y%m%d_%H%M%S", True), ("%Y%m%d", False)):
+        try:
+            date = datetime.strptime(name[:8], "%Y%m%d")
+            label = f"{date:%b} {date.day}, {date:%Y}"
+            rest = name[9:] if len(name) > 8 and name[8] == "_" else ""
+            # the time, when the name has one and it is asked for
             try:
-                date = datetime.strptime(name, format)
-            except ValueError:
-                continue
-            label = f"{date:%b} {date.day}, {date:%Y}" + (f" {date:%H:%M}" if hasTime else "")
-            break
-        else:
-            # YYYYMMDD with another suffix: the date and the suffix
-            try:
-                date = datetime.strptime(name[:8], "%Y%m%d")
-                label = f"{date:%b} {date.day}, {date:%Y} {name[9:]}".strip()
+                time = datetime.strptime(rest[:6], "%H%M%S")
+                if detail == "minute": label += f" {time:%H:%M}"
+                elif detail == "second": label += f" {time:%H:%M:%S}"
             except ValueError:
                 pass
+        except ValueError:
+            pass
         device = cls._getCalibrationDevice(calibrationPath / "calibration.json")
         return f"{label} ({device})" if device else label
 
@@ -1100,17 +1101,25 @@ class pglSettingsManager:
     def getCalibrationLabels(cls, calibrationDir, calibrations):
         '''
         Readable names for a list of calibration choices (directory names, "None" and "Latest"),
-        e.g. for the settings dialog. "Latest" shows the calibration it currently means, e.g.
-        "Latest: Dec 20, 2026 19:28 (PR650)", but stays "Latest" in the settings so that it
-        always uses the newest calibration.
+        e.g. for the settings dialog: the date and device, "Dec 20, 2026 (PR650)", adding the time
+        ("Dec 20, 2026 19:28 (PR650)") only when two calibrations would otherwise read the same.
+        "Latest" shows the calibration it currently means, e.g. "Latest: Dec 20, 2026 (PR650)",
+        but stays "Latest" in the settings so that it always uses the newest calibration.
         '''
+        # each calibration by its date and device, adding the time where two would read the same
+        latest = cls.getLatestCalibration(calibrationDir) if "Latest" in calibrations else None
+        latestName = Path(latest).name if latest is not None else None
+        directories = [calibration for calibration in calibrations if calibration not in ("None", "Latest")]
+        if latestName is not None and latestName not in directories: directories.append(latestName)
+        names = {directory: cls.getCalibrationLabel(Path(calibrationDir) / directory, detail="date") for directory in directories}
+        for detail in ("minute", "second"):
+            values = list(names.values())
+            names = {directory: cls.getCalibrationLabel(Path(calibrationDir) / directory, detail=detail) if values.count(label) > 1 else label for directory, label in names.items()}
         labels = []
         for calibration in calibrations:
             if calibration == "None": labels.append("None")
-            elif calibration == "Latest":
-                latest = cls.getLatestCalibration(calibrationDir)
-                labels.append(f"Latest: {cls.getCalibrationLabel(latest)}" if latest is not None else "Latest (none saved)")
-            else: labels.append(cls.getCalibrationLabel(Path(calibrationDir) / calibration))
+            elif calibration == "Latest": labels.append(f"Latest: {names[latestName]}" if latestName is not None else "Latest (none saved)")
+            else: labels.append(names[calibration])
         return labels
 
     @classmethod
@@ -3146,7 +3155,7 @@ class pglDisplaySettings(pglTraitSettings):
     setDisplayMode = Bool(True, help="Apply the selected resolution and refresh rate at experiment startup. Leave unchecked to keep the current display mode.")
     displayModes = List(Instance(pglDisplayModeSettings), settingsListKey="modeName", hideKey=True, highlightSelector=False, traitDisplayName="pixelDims", contingentOn="setDisplayMode", help="All supported display modes")
     luminanceCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotLuminanceCalibration", viewsFunction="getLuminanceCalibrationViews", default_value=['None'], help="Which luminance calibration to use")
-    temporalCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotTemporalCalibration", default_value=['None'], help="Which temporal calibration to use")
+    temporalCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotTemporalCalibration", viewsFunction="getTemporalCalibrationViews", default_value=['None'], help="Which temporal calibration to use")
     spectrumCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotSpectrumCalibration", viewsFunction="getSpectrumCalibrationViews", default_value=['None'], help="Which spectral (color) calibration to use")
     
     @classmethod
@@ -3460,9 +3469,12 @@ class pglDisplaySettings(pglTraitSettings):
         if calibration:
             calibration.setDisplayToGamma(pgl, self, gamma)
         
-    def plotTemporalCalibration(self, fig, selected):
+    def plotTemporalCalibration(self, fig, selected, view="calibration"):
         '''
         load and plot the temporal calibration on the passed in axis
+
+        Args:
+            view (str, optional): what to show, one of getTemporalCalibrationViews(), e.g. "validation Dec 26 22:42"
         '''
         if selected == "None":
             return False
@@ -3474,9 +3486,19 @@ class pglDisplaySettings(pglTraitSettings):
             return False
 
         # display
-        calibration.display(fig=fig)
+        calibration.display(fig=fig, view=view)
         
         return True
+
+    # ================================================================
+    def getTemporalCalibrationViews(self, selected):
+        '''
+        The views the selected temporal calibration can display ("calibration" and one per
+        temporal validation), used by the settings dialog for its plot view buttons
+        '''
+        if selected == "None": return []
+        calibration = self.getTemporalCalibration()
+        return calibration.getDisplayViews() if calibration is not None else []
     
     def getTemporalCalibration(self, calibrationName=None):
         '''

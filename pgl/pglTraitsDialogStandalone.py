@@ -150,6 +150,10 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--accessibility": return runAccessibility(atStart="--at-start" in sys.argv[2:])
     # an upload to the database in its own window (pglLauncher.startUpload): --upload argumentsFile
     if len(sys.argv) > 2 and sys.argv[1] == "--upload": return runUpload(sys.argv[2])
+    # the oscilloscope window (pglOscilloscope): --oscilloscope configJSON
+    if len(sys.argv) > 2 and sys.argv[1] == "--oscilloscope":
+        from pgl.pglOscilloscope import _runOscilloscopeWindow
+        return _runOscilloscopeWindow(sys.argv[2])
 
     toolMode = len(sys.argv) > 1 and sys.argv[1] == "--tool-schema"
     arguments = sys.argv[2:] if toolMode else sys.argv[1:]

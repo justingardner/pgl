@@ -999,6 +999,28 @@ class pglDisplayCalibration():
         return True
 
     # ================================================================
+    def oscilloscope(self, channels="AIN0", *, timeSpan=0.1, voltageRange=10.0, scanRate=10000.0, trigger=None, triggerLevel=0.0):
+        '''
+        Watch the photodiode amplifier's output live, like an oscilloscope, before a temporal
+        calibration: e.g. to check its gain, offset, noise and whether it clips.
+
+        Opens a window on the analog input device's traces until it is closed. The vertical scale
+        is the full input range (±voltageRange), and the window has channel buttons and controls
+        for the time span, input range, scan rate and a trigger. See pglOscilloscope for the
+        arguments.
+
+        Example:
+            c.oscilloscope()                                   # AIN0, 100 ms across, ±10 V
+            c.oscilloscope(timeSpan=0.05, trigger="rising", triggerLevel=1.0)
+        '''
+        device = self.analogInputDevice
+        if device is None:
+            pglMessages.warning("oscilloscope needs an analog input device. Add one with c.addAnalogInputDevice(pglLabJack()), then try again.")
+            return
+        from .pglOscilloscope import pglOscilloscope
+        pglOscilloscope(device, channels, timeSpan=timeSpan, voltageRange=voltageRange, scanRate=scanRate, trigger=trigger, triggerLevel=triggerLevel).run()
+
+    # ================================================================
     def _calibrationScreenOpened(self, e):
         '''
         Call after a calibration screen opens. Shows pgl messages, which experiments hide while
@@ -1251,6 +1273,13 @@ class pglDisplayCalibration():
             if not self.pgl.isOpen():
                 raise RuntimeError("Calibration display did not open.")
             data.displaySettings = experiment.settings.displays[0]
+            # the display as macOS reports it (its type names it in titles, see getDisplayName)
+            try:
+                gpu = next(iter(self.pgl.gpuInfo.values()))
+                data.displayInfo = gpu.get("Displays", [])[data.displaySettings.currentDisplayNum]
+                data.metalInfo = self.pgl.info()
+            except Exception as error:
+                pglMessages.warning(f"Could not record the display's information ({type(error).__name__}: {error}); titles will use its PGL name.", level=1)
 
             self.pgl.fullScreen(True)
             self.pgl.waitSecs(0.75)
@@ -1729,6 +1758,62 @@ class pglDisplayCalibration():
             dict: the validation results (one entry of the calibration's validations), or None
         '''
         from .pglTasks import pglTemporalValidationTask
+
+        columns = ["sourceTrialNum", "trialStartTime", "parameterContrast"] + [f"segmentStart{index:02d}" for index in range(nSegments)]
+        run = self._runTemporalValidation(
+            settingsName, lambda: pglTemporalValidationTask(self.pgl, contrasts=contrasts, nTrials=nTrials, nSegments=nSegments, segmentLength=segmentLength),
+            experimentName="temporalValidation", duration=nTrials * nSegments * segmentLength, columns=columns,
+            photodiodeChannel=photodiodeChannel, scanRate=scanRate,
+            description=f"{nTrials} trials of {nSegments} segments of {segmentLength * 1000:g} ms")
+        if run is None: return None
+        delay = run["delay"]
+
+        ################################################################
+        # Segment times from the behavior table of the saved run
+        ################################################################
+        segments = []
+        for _, row in run["table"].iterrows():
+            for segmentIndex in range(nSegments):
+                column = f"segmentStart{segmentIndex:02d}"
+                start = row.get(column)
+                segmentTime = float(row["trialStartTime"] + start) if start is not None and np.isfinite(start) else None
+                expectedOnset = segmentTime + float(delay) if segmentTime is not None else None
+                segments.append({"trial": int(row["sourceTrialNum"]), "segment": segmentIndex, "contrast": float(row["parameterContrast"]), "white": segmentIndex % 2 == 0, "segmentTime": segmentTime, "expectedOnsetTime": expectedOnset})
+
+        ################################################################
+        # Compare, save and plot
+        ################################################################
+        segments = pglDisplayTemporalCalibrationData._analyzeTemporalValidation(segments, run["hostTimes"], run["values"], segmentLength, minimumAmplitude)
+        record = self._temporalValidationRecord(run)
+        record.update({
+            "validationType": "flash",
+            "contrasts": [float(value) for value in contrasts],
+            "nTrials": int(nTrials), "nSegments": int(nSegments), "segmentLength": float(segmentLength),
+            "minimumAmplitude": float(minimumAmplitude),
+            "segments": segments,
+            "summary": pglDisplayTemporalCalibrationData._summarizeTemporalValidation(segments),
+        })
+        pglDisplayTemporalCalibrationData.printTemporalValidation(record)
+        if save: self._saveTemporalValidation(run, record)
+        pglDisplayTemporalCalibrationData.plotTemporalValidation(record, run["hostTimes"], run["values"], run["frameTimes"], run["centerValues"])
+        return record
+
+    # ================================================================
+    def _runTemporalValidation(self, settingsName, makeTask, *, experimentName, duration, columns, photodiodeChannel, scanRate, description, backgroundColor=None):
+        """Run a temporal validation experiment while the LabJack records the photodiode.
+
+        Shared by validateTemporal and validateTemporalSinusoid. Uses the display's selected
+        temporal calibration and saves the run in validations/<date_time> of its folder.
+        makeTask() makes the task (after the experiment exists); the run records every drawing
+        command. Afterwards it relates the LabJack's clock to the computer's, reads the run's
+        behavior table (columns) through pglSession, and reconstructs the stimulus's center
+        pixel at each frame's display time (presentation + display delay) in a hidden window.
+
+        Returns:
+            dict: settings, temporal calibration, delay, IDs and paths, the photodiode trace
+                (values, hostTimes), the behavior table, and the reconstructed frameTimes and
+                centerValues; or None after a warning
+        """
         from .pglSession import pglSession
         from .pglRecordingFile import pglRecordingFile
 
@@ -1747,6 +1832,7 @@ class pglDisplayCalibration():
         localSettings.startOnVolumeTrigger = False
         localSettings.manualPreStart = False
         localSettings.saveAbortedRunsToTrash = False
+        if backgroundColor is not None: localSettings.backgroundColor = [float(value) for value in backgroundColor]
 
         # the temporal calibration being validated: the display's selected one
         display = localSettings.displays[0]
@@ -1764,23 +1850,23 @@ class pglDisplayCalibration():
         localSettings.dataPath = str(validationDir)
         analogConfig = self._photodiodeReadConfig(photodiodeChannel, scanRate)
         print(f"Temporal validation of {display.name} with temporal calibration {temporalDir.name} (display delay {delay * 1000:.3f} ms)")
-        print(f"Photodiode input: {photodiodeChannel} at {scanRate:g} samples/s (+/-10 V); {nTrials} trials of {nSegments} segments of {segmentLength * 1000:g} ms")
+        print(f"Photodiode input: {photodiodeChannel} at {scanRate:g} samples/s (+/-10 V); {description}")
 
-        experiment = pglExperiment(self.pgl, settings=localSettings, experimentName="temporalValidation")
+        experiment = pglExperiment(self.pgl, settings=localSettings, experimentName=experimentName)
         if not experiment.isInitialized:
             pglMessages.warning("The temporal validation experiment did not initialize; see the messages above.")
             return None
-        experiment.addTask(pglTemporalValidationTask(self.pgl, contrasts=contrasts, nTrials=nTrials, nSegments=nSegments, segmentLength=segmentLength))
+        experiment.addTask(makeTask())
 
         ################################################################
         # Run the experiment while recording the photodiode
         ################################################################
-        trace, beginning, started, failure = None, None, False, None
+        trace, beginning, started, failure, actualRate = None, None, False, None, None
         try:
-            experiment.initScreen(recordCommands=True, estimatedDuration=nTrials * nSegments * segmentLength + 30)
+            experiment.initScreen(recordCommands=True, estimatedDuration=duration + 30)
             if not self.pgl.isOpen(): raise RuntimeError("The display did not open.")
 
-            # clock calibration, then the photodiode, with a quarter second of black before the run
+            # clock calibration, then the photodiode, with a quarter second of background before the run
             beginning = device.collectClockCalibration(phase="beginning")
             actualRate = device.startAnalogRead(duration=None, **analogConfig)
             started = True
@@ -1825,22 +1911,11 @@ class pglDisplayCalibration():
             return None
         runPath = Path(runPath)
 
-        ################################################################
-        # Segment times from the behavior table of the saved run
-        ################################################################
-        columns = ["sourceTrialNum", "trialStartTime", "parameterContrast"] + [f"segmentStart{index:02d}" for index in range(nSegments)]
+        # trial and segment times from the behavior table of the saved run
         table = pglSession(runList=[str(runPath)]).getBehaviorTable(columns=columns)
         if table is None:
             pglMessages.warning("Could not get the behavior table of the validation run; see the messages above.")
             return None
-        segments = []
-        for _, row in table.iterrows():
-            for segmentIndex in range(nSegments):
-                column = f"segmentStart{segmentIndex:02d}"
-                start = row.get(column)
-                segmentTime = float(row["trialStartTime"] + start) if start is not None and np.isfinite(start) else None
-                expectedOnset = segmentTime + float(delay) if segmentTime is not None else None
-                segments.append({"trial": int(row["sourceTrialNum"]), "segment": segmentIndex, "contrast": float(row["parameterContrast"]), "white": segmentIndex % 2 == 0, "segmentTime": segmentTime, "expectedOnsetTime": expectedOnset})
 
         ################################################################
         # Reconstruct the stimulus from the saved recording
@@ -1859,45 +1934,122 @@ class pglDisplayCalibration():
         except Exception as error:
             pglMessages.warning(f"Could not reconstruct the stimulus from the validation run's recording ({type(error).__name__}: {error}); the photodiode results are still saved.", level=1)
 
-        ################################################################
-        # Compare, save and plot
-        ################################################################
-        segments = pglDisplayTemporalCalibrationData._analyzeTemporalValidation(segments, hostTimes, values, segmentLength, minimumAmplitude)
-        record = {
-            "validationID": validationID,
+        return {
+            "settings": localSettings, "display": display, "temporal": temporal, "temporalDir": temporalDir, "delay": float(delay),
+            "validationID": validationID, "validationDir": validationDir, "analogConfig": analogConfig, "photodiodeChannel": photodiodeChannel,
+            "actualRate": float(actualRate), "experiment": experiment, "trace": trace, "mapping": mapping,
+            "sampleOrigin": float(sampleOrigin), "sampleSpacing": float(sampleSpacing), "values": values, "hostTimes": hostTimes,
+            "runPath": runPath, "table": table, "reconstruction": reconstruction,
+            "frameTimes": np.asarray(frameTimes, dtype=np.float64), "centerValues": np.asarray(centerValues, dtype=np.float64),
+        }
+
+    # ================================================================
+    @staticmethod
+    def _temporalValidationRecord(run):
+        """The part of a temporal validation's record that every kind of validation shares."""
+        temporalDir, runPath, experiment = run["temporalDir"], run["runPath"], run["experiment"]
+        return {
+            "validationID": run["validationID"],
             "creationDateTime": datetime.now().astimezone().isoformat(),
-            "settingsName": localSettings.name,
+            "settingsName": run["settings"].name,
             "temporalCalibration": temporalDir.name,
-            "displayDelaySeconds": float(delay),
-            "photodiodeChannel": photodiodeChannel,
-            "scanRate": float(actualRate),
-            "contrasts": [float(value) for value in contrasts],
-            "nTrials": int(nTrials), "nSegments": int(nSegments), "segmentLength": float(segmentLength),
-            "minimumAmplitude": float(minimumAmplitude),
+            "displayDelaySeconds": run["delay"],
+            "photodiodeChannel": run["photodiodeChannel"],
+            "scanRate": run["actualRate"],
             "runPath": str(runPath.relative_to(temporalDir)) if runPath.is_relative_to(temporalDir) else str(runPath),
             "measuredPresentations": dict((experiment.data.taskTiming or {}).get("measuredPresentations") or {}),
             "presentationTiming": dict((experiment.data.taskTiming or {}).get("presentationTiming") or {}),
-            "postRunMappingId": mapping.eventId,
-            "sampleTimeOrigin": float(sampleOrigin), "sampleSpacingSeconds": float(sampleSpacing),
-            "reconstructedFrames": len(frameTimes),
-            "reconstructionDisplayDelaySeconds": reconstruction.get("displayDelay"),
-            "segments": segments,
-            "summary": pglDisplayTemporalCalibrationData._summarizeTemporalValidation(segments),
+            "postRunMappingId": run["mapping"].eventId,
+            "sampleTimeOrigin": run["sampleOrigin"], "sampleSpacingSeconds": run["sampleSpacing"],
+            "reconstructedFrames": int(len(run["frameTimes"])),
+            "reconstructionDisplayDelaySeconds": run["reconstruction"].get("displayDelay"),
         }
-        pglDisplayTemporalCalibrationData.printTemporalValidation(record)
 
-        if save:
-            storage = pglDisplayTemporalCalibrationData._getTemporalStorageClass()
-            try:
-                record["rawDirectory"] = str((validationDir / "photodiode").relative_to(temporalDir))
-                record["rawReference"] = storage.saveRaw(validationDir / "photodiode", trace, {"frameDisplayTime": np.asarray(frameTimes, dtype=np.float64), "frameCenterValue": np.asarray(centerValues, dtype=np.float64)}, {"validationID": validationID, "analogRequested": analogConfig})
-                temporal.validations = list(temporal.validations) + [record]
-                temporal.save(filepath=temporalDir)
-                print(f"Saved the temporal validation {validationID} with the temporal calibration in {temporalDir}")
-            except Exception as error:
-                pglMessages.warning(f"Could not save the temporal validation with the calibration in {temporalDir} ({type(error).__name__}: {error}). The run itself is saved in {runPath}.")
+    # ================================================================
+    @staticmethod
+    def _saveTemporalValidation(run, record):
+        """Save a validation with the temporal calibration it validates: the photodiode trace and
+        reconstructed frames as raw data, and the record in the calibration's validations."""
+        temporal, temporalDir, validationDir = run["temporal"], run["temporalDir"], run["validationDir"]
+        storage = pglDisplayTemporalCalibrationData._getTemporalStorageClass()
+        try:
+            record["rawDirectory"] = str((validationDir / "photodiode").relative_to(temporalDir))
+            record["rawReference"] = storage.saveRaw(validationDir / "photodiode", run["trace"], {"frameDisplayTime": run["frameTimes"], "frameCenterValue": run["centerValues"]}, {"validationID": record["validationID"], "analogRequested": run["analogConfig"]})
+            temporal.validations = list(temporal.validations) + [record]
+            temporal.save(filepath=temporalDir)
+            print(f"Saved the temporal validation {record['validationID']} with the temporal calibration in {temporalDir}")
+        except Exception as error:
+            pglMessages.warning(f"Could not save the temporal validation with the calibration in {temporalDir} ({type(error).__name__}: {error}). The run itself is saved in {run['runPath']}.")
 
-        pglDisplayTemporalCalibrationData.plotTemporalValidation(record, hostTimes, values, np.asarray(frameTimes), np.asarray(centerValues))
+    # ================================================================
+    def validateTemporalSinusoid(self, settingsName=None, *, photodiodeChannel="AIN0", scanRate=5000.0, frequencies=(0.5, 1, 2, 3, 5, 10), nRepeats=3, segmentLength=2.0, contrast=1.0, save=True):
+        '''
+        Validate experiment timing with sinusoidal luminance modulation: run a real experiment
+        that modulates the screen at several temporal frequencies, and check, from the Fourier
+        transform of the photodiode, that each modulation's phase is where the experiment's
+        trial times and the display delay put it.
+
+        Runs pglTemporalSinusoidTask through pglExperiment on a mid gray background, using the
+        display's selected temporal calibration: one trial of segmentLength seconds per
+        frequency (in order, repeated nRepeats times), each starting at mid gray and rising.
+        While it runs, the LabJack records the photodiode and the experiment records every
+        drawing command. Then, as in an analysis of a real experiment, from the saved run:
+
+        - trial times come from the behavior table (session.getBehaviorTable()): the measured
+          presentation time of each trial's first frame;
+        - the stimulus is reconstructed from the saved recording (pgl.recordingReconstruct),
+          each frame at its expected display time (presentation + display delay). This is the
+          expected stimulus;
+        - over each trial's expected window (trial time + display delay, for segmentLength
+          seconds), the photodiode and the expected stimulus are Fourier transformed, and the
+          phase shift at the trial's frequency is the photodiode's lag behind the expected
+          stimulus, in time. It should be 0. The expected stimulus's own shift from an ideal
+          sinusoid (about half a frame, since each frame holds its value) is reported too.
+
+        The run, the photodiode recording and the results are saved with the temporal
+        calibration (in validations/<date_time> of its folder) and plotted. The calibration's
+        displayTemporalValidation() plots them again.
+
+        Args:
+            settingsName (str): PGL settings that open the display. None (default) uses the default settings.
+            photodiodeChannel (str): LabJack analog input of the photodiode amplifier (default "AIN0")
+            scanRate (float): photodiode samples per second (default 5000)
+            frequencies: temporal frequencies of the trials, in order (Hz). Whole cycles in
+                segmentLength keep each one on a single Fourier frequency.
+            nRepeats (int): times each frequency is shown (default 3)
+            segmentLength (float): trial length in seconds (default 2)
+            contrast (float): modulation around mid gray, 0.5 +/- 0.5 * contrast (default 1)
+            save (bool): save the results with the temporal calibration (default True)
+
+        Returns:
+            dict: the validation results (one entry of the calibration's validations), or None
+        '''
+        from .pglTasks import pglTemporalSinusoidTask
+
+        frequencies = [float(value) for value in frequencies]
+        columns = ["sourceTrialNum", "trialStartTime", "parameterFrequency", "segmentStart00"]
+        run = self._runTemporalValidation(
+            settingsName, lambda: pglTemporalSinusoidTask(self.pgl, frequencies=frequencies, nRepeats=nRepeats, segmentLength=segmentLength, contrast=contrast),
+            experimentName="temporalSinusoidValidation", duration=len(frequencies) * nRepeats * segmentLength, columns=columns,
+            photodiodeChannel=photodiodeChannel, scanRate=scanRate, backgroundColor=[0.5, 0.5, 0.5],
+            description=f"{len(frequencies)} frequencies ({', '.join(f'{value:g}' for value in frequencies)} Hz) x {nRepeats} repeats of {segmentLength:g} s")
+        if run is None: return None
+
+        # each trial's time: the measured presentation of its first frame
+        trials = []
+        for _, row in run["table"].iterrows():
+            start = row.get("segmentStart00")
+            trialTime = float(row["trialStartTime"] + (start if start is not None and np.isfinite(start) else 0.0))
+            trials.append({"trial": int(row["sourceTrialNum"]), "frequency": float(row["parameterFrequency"]), "trialTime": trialTime if np.isfinite(trialTime) else None})
+
+        # phase of each trial's modulation, then save and plot
+        record = self._temporalValidationRecord(run)
+        record.update({"validationType": "sinusoid", "frequencies": frequencies, "nRepeats": int(nRepeats), "segmentLength": float(segmentLength), "contrast": float(contrast)})
+        analysis = pglDisplayTemporalCalibrationData._analyzeSinusoidValidation(record, trials, run["hostTimes"], run["values"], run["frameTimes"], run["centerValues"])
+        record.update({"trials": analysis["trials"], "summary": analysis["summary"], "expectedBasis": analysis["expectedBasis"]})
+        pglDisplayTemporalCalibrationData.printTemporalSinusoidValidation(record)
+        if save: self._saveTemporalValidation(run, record)
+        pglDisplayTemporalCalibrationData.plotTemporalSinusoidValidation(record, run["hostTimes"], run["values"], run["frameTimes"], run["centerValues"])
         return record
 
     def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=128, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True, lowestMeasurableValue=None, runImageValidation=True):
@@ -3817,8 +3969,10 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         frame, from the behavior table); solid lines are the expected stimulus onsets
         (segment time plus the display delay). Rows: (1) the photodiode recording;
         (2) the center pixel of the reconstructed stimulus, each frame at its expected
-        display time; (3) photodiode traces aligned to the white segments' times, by
-        contrast; (4) photodiode change minus expected onset, by contrast.
+        display time, each trial in its contrast's color; (3) photodiode traces aligned
+        to the white segments' times, in the same colors. Lines are labeled directly,
+        without legends, and the traces are drawn on top of them. The onset and offset
+        errors are in the printed report (printTemporalValidation).
         """
         segments = record["segments"]
         segmentLength = record["segmentLength"]
@@ -3835,30 +3989,46 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         segmentLine = {"color": "black", "linewidth": 0.5, "linestyle": (0, (4, 3)), "alpha": 0.6, "zorder": 0}
         onsetLine = {"color": "black", "linewidth": 0.8, "alpha": 0.5, "zorder": 0}
 
-        if fig is None: fig = plt.figure(figsize=(12, 15))
+        # traces above the segment and onset lines (zorder 0) and the grid
+        traceOnTop = {"zorder": 3}
+
+        if fig is None: fig = plt.figure(figsize=(12, 12))
         else: fig.clear()
-        grid = fig.add_gridspec(4, 1, height_ratios=[1, 1, 1.2, 1])
+        grid = fig.add_gridspec(3, 1, height_ratios=[1, 1, 1.2])
         axes = [fig.add_subplot(grid[0])]
         axes.append(fig.add_subplot(grid[1], sharex=axes[0]))
-        axes += [fig.add_subplot(grid[2]), fig.add_subplot(grid[3])]
+        axes.append(fig.add_subplot(grid[2]))
 
         # (1) and (2): the whole run, with each segment time and expected onset
         for axis in axes[:2]:
-            for index, segmentTime in enumerate(times[np.isfinite(times)] - origin):
-                axis.axvline(segmentTime, **segmentLine, label="Segment time (behavior table)" if index == 0 else None)
-                axis.axvline(segmentTime + delay, **onsetLine, label=f"Expected stimulus onset (+{delay * 1000:.1f} ms display delay)" if index == 0 else None)
-        axes[0].plot(hostTimes - origin, values, color=traceColor, linewidth=0.8)
+            for segmentTime in times[np.isfinite(times)] - origin:
+                axis.axvline(segmentTime, **segmentLine)
+                axis.axvline(segmentTime + delay, **onsetLine)
+        axes[0].plot(hostTimes - origin, values, color=traceColor, linewidth=0.8, **traceOnTop)
         axes[0].set(title=f"Photodiode recording ({record['photodiodeChannel']})", ylabel="Photodiode signal (V)")
         axes[0].set_xlim(-0.25, np.nanmax(times) - origin + segmentLength + 0.25)
-        # the first trials have the lowest contrast, so the upper left is free
-        axes[0].legend(fontsize=8, loc="upper left")
         if len(frameTimes):
+            # each trial in its contrast's color, from its first expected onset to the next trial's
             usable = np.isfinite(frameTimes)
-            axes[1].step(frameTimes[usable] - origin, centerValues[usable], where="post", color=traceColor, linewidth=1.2)
+            frameX, frameY = frameTimes[usable] - origin, centerValues[usable]
+            trialStarts = {}
+            for row in segments:
+                if row["segmentTime"] is not None: trialStarts[row["trial"]] = min(trialStarts.get(row["trial"], np.inf), row["segmentTime"] - origin + delay)
+            trialOrder = sorted(trialStarts, key=trialStarts.get)
+            trialContrast = {row["trial"]: row["contrast"] for row in segments}
+            bounds = [-np.inf] + [trialStarts[trial] for trial in trialOrder] + [np.inf]
+            pieceColors = ["#8c8c8c"] + [colors[trialContrast[trial]] for trial in trialOrder]
+            for start, end, color in zip(bounds[:-1], bounds[1:], pieceColors):
+                inPiece = (frameX >= start) & (frameX < end)
+                if not np.any(inPiece): continue
+                pieceX, pieceY = frameX[inPiece], frameY[inPiece]
+                # hold the last frame until the next piece begins, so the trace has no gaps
+                after = np.flatnonzero(frameX >= end)
+                if len(after): pieceX, pieceY = np.append(pieceX, frameX[after[0]]), np.append(pieceY, pieceY[-1])
+                axes[1].step(pieceX, pieceY, where="post", color=color, linewidth=1.6, **traceOnTop)
         else:
             axes[1].text(0.5, 0.5, "No reconstructed stimulus", transform=axes[1].transAxes, ha="center", va="center")
-        axes[1].set(title="Reconstructed stimulus, each frame at its expected display time (presentation + display delay)", xlabel="Time from the first segment (s)", ylabel="Screen center gray level\n(normalized 0-1)")
-        axes[1].legend(fontsize=8, loc="upper left")
+        axes[1].set(title="Stimulus reconstruction", xlabel="Time from the first segment (s)", ylabel="Display luminance\n(normalized 0-1)")
 
         # (3): photodiode around each white segment's time, by contrast
         grid = np.arange(-0.02, segmentLength + 0.04, 0.0002)
@@ -3870,31 +4040,256 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
                 if np.sum(window) < 2: continue
                 aligned = np.interp(grid, hostTimes[window] - row["segmentTime"], values[window], left=np.nan, right=np.nan)
                 traces.append(aligned)
-                axes[2].plot(grid * 1000, aligned, color=colors[contrast], linewidth=0.6, alpha=0.35)
+                axes[2].plot(grid * 1000, aligned, color=colors[contrast], linewidth=0.6, alpha=0.35, **traceOnTop)
             if traces:
-                axes[2].plot(grid * 1000, np.nanmean(traces, axis=0), color=colors[contrast], linewidth=2, label=f"Contrast {contrast:g} (mean of {len(traces)})")
-        axes[2].axvline(0, **{**segmentLine, "alpha": 1, "linewidth": 0.8}, label="Segment time (behavior table)")
-        axes[2].axvline(delay * 1000, **{**onsetLine, "alpha": 1, "linewidth": 1}, label="Expected stimulus onset")
+                axes[2].plot(grid * 1000, np.nanmean(traces, axis=0), color=colors[contrast], linewidth=2, **traceOnTop)
+        # the white segment's start and end (the next segment's start, the median measured
+        # length of the white segments), each with its expected onset on the display
+        lengths = [following["segmentTime"] - row["segmentTime"] for row, following in zip(segments[:-1], segments[1:])
+                   if row["white"] and row["segmentTime"] is not None and following["segmentTime"] is not None and following["trial"] == row["trial"]]
+        boundaries = [(0.0, "segment"), (float(np.median(lengths)) if lengths else segmentLength, "next segment")]
+        lineLabels = axes[2].get_xaxis_transform()
+        # a light background keeps the labels readable where they cross a trace
+        labelBox = {"boxstyle": "square,pad=0.15", "facecolor": "white", "edgecolor": "none", "alpha": 0.8}
+        for boundary, label in boundaries:
+            axes[2].axvline(boundary * 1000, **{**segmentLine, "alpha": 1, "linewidth": 0.8})
+            axes[2].axvline((boundary + delay) * 1000, **{**onsetLine, "alpha": 1, "linewidth": 1})
+            # vertical labels at mid height: the segment's left of its line, "expected" right of its line
+            axes[2].text(boundary * 1000 - 0.6, 0.5, label, transform=lineLabels, rotation=90, ha="right", va="center", fontsize=9, bbox=labelBox, zorder=4)
+            axes[2].text((boundary + delay) * 1000 + 0.6, 0.5, "expected", transform=lineLabels, rotation=90, ha="left", va="center", fontsize=9, bbox=labelBox, zorder=4)
         axes[2].set(title="Photodiode aligned to the white segments' times", xlabel="Time from the segment time (ms)", ylabel="Photodiode signal (V)")
-        # outside the axes: the rises and falls move with the display delay and frame drops
-        axes[2].legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1), borderaxespad=0)
 
-        # (4): timing error of every onset and offset
-        for white, marker, label in ((True, "o", "Onset of a white segment"), (False, "s", "Offset (start of a black segment)")):
-            rows = [row for row in segments if row["white"] == white and row["status"] == "valid"]
-            if not rows: continue
-            offset = -0.01 if white else 0.01
-            axes[3].plot([row["contrast"] + offset for row in rows], [row["errorSeconds"] * 1000 for row in rows], marker, color=traceColor if white else "#5a5a5a", markersize=6, markerfacecolor=traceColor if white else "white", linestyle="none", label=label)
-        axes[3].axhline(0, color="black", linewidth=0.8)
-        axes[3].set_xticks(contrasts)
-        axes[3].set(title="Photodiode change minus expected stimulus onset", xlabel="Contrast of the white segments\n(normalized 0-1)", ylabel="Photodiode change minus\nexpected onset (ms)")
-        if axes[3].get_legend_handles_labels()[0]: axes[3].legend(fontsize=8, loc="best")
-        else: axes[3].text(0.5, 0.5, "No photodiode changes found", transform=axes[3].transAxes, ha="center", va="center")
-
-        for axis in axes: axis.grid(True, alpha=0.3)
-        fig.suptitle(f"Display temporal validation {record['validationID']}: segment times against the photodiode", fontsize=13)
+        for axis in axes:
+            axis.grid(True, alpha=0.3)
+            axis.set_axisbelow(True)
+        title = fig.suptitle(f"Display temporal validation {record['validationID']}\nSegment times against the photodiode\nDisplay delay: {delay * 1000:.3f} ms", fontsize=13, y=0.995)
+        # tight_layout leaves room for the figure title (all three lines), whatever the figure's size
         fig.tight_layout()
         return fig
+
+    # ================================================================
+    @staticmethod
+    def _sinusoidTrialSignals(record, trial, hostTimes, values, frameTimes, centerValues):
+        """A sinusoid validation trial's photodiode and expected stimulus over its expected window.
+
+        The window starts at the trial time plus the display delay and lasts segmentLength,
+        sampled at the photodiode's sample spacing. The expected stimulus holds each
+        reconstructed frame's center value from its display time (presentation + display
+        delay); without a reconstruction it is the ideal sinusoid. Returns (times from the
+        window start, photodiode, expected, basis), or None when the window is not recorded.
+        """
+        if trial.get("trialTime") is None: return None
+        spacing, length, delay = record["sampleSpacingSeconds"], record["segmentLength"], record["displayDelaySeconds"]
+        count = int(round(length / spacing))
+        relative = np.arange(count) * spacing
+        times = trial["trialTime"] + delay + relative
+        if not len(hostTimes) or times[0] < hostTimes[0] or times[-1] > hostTimes[-1]: return None
+        photodiode = np.interp(times, hostTimes, values)
+        if not np.all(np.isfinite(photodiode)): return None
+        usable = np.isfinite(frameTimes)
+        if np.any(usable):
+            order = np.argsort(frameTimes[usable])
+            shownTimes, shownValues = frameTimes[usable][order], centerValues[usable][order]
+            index = np.searchsorted(shownTimes, times, side="right") - 1
+            if index[0] >= 0: return relative, photodiode, shownValues[index], "reconstruction"
+        return relative, photodiode, 0.5 + 0.5 * record.get("contrast", 1.0) * np.sin(2 * np.pi * trial["frequency"] * relative), "idealSinusoid"
+
+    # ================================================================
+    @classmethod
+    def _analyzeSinusoidValidation(cls, record, trials, hostTimes, values, frameTimes, centerValues):
+        """Phase of each sinusoid validation trial's modulation, from Fourier transforms.
+
+        The photodiode measures luminance, while the expected stimulus is in gray levels, so
+        the expected stimulus is first mapped to photodiode volts by a cubic fit of the
+        photodiode against gray level over all trials (the display's luminance curve, which
+        would otherwise move the phase of a modulation that a held frame made lopsided).
+        At the trial's frequency: phaseShiftSeconds is the photodiode's lag behind the expected
+        stimulus (positive: later; 0 expected), expectedIdealShiftSeconds the expected stimulus's
+        lag behind an ideal sinusoid starting at the window start (about half a frame, as each
+        frame holds its value, plus any held frames), and amplitudeVolts the photodiode's
+        amplitude there.
+        """
+        def wrap(angle): return (angle + np.pi) % (2 * np.pi) - np.pi
+        signals = [cls._sinusoidTrialSignals(record, trial, hostTimes, values, frameTimes, centerValues) for trial in trials]
+        recorded = [signal for signal in signals if signal is not None]
+        # the display's luminance curve: photodiode volts against expected gray level
+        coefficients = None
+        if recorded:
+            gray, volts = np.concatenate([signal[2] for signal in recorded]), np.concatenate([signal[1] for signal in recorded])
+            if np.ptp(gray) > 0: coefficients = [float(value) for value in np.polyfit(gray, volts, 3 if len(np.unique(gray)) > 3 else 1)]
+        record["expectedToPhotodiodeCoefficients"] = coefficients
+        results, bases = [], set()
+        for trial, signal in zip(trials, signals):
+            result = dict(trial)
+            if signal is None:
+                result["status"] = "notRecorded"
+                results.append(result)
+                continue
+            relative, photodiode, expected, basis = signal
+            bases.add(basis)
+            spacing, frequency = record["sampleSpacingSeconds"], trial["frequency"]
+            frequencies = np.fft.rfftfreq(len(relative), spacing)
+            expectedVolts = np.polyval(coefficients, expected) if coefficients is not None else expected
+            photodiodeSpectrum = np.fft.rfft(photodiode - np.mean(photodiode))
+            expectedSpectrum = np.fft.rfft(expectedVolts - np.mean(expectedVolts))
+            graySpectrum = np.fft.rfft(expected - np.mean(expected))
+            bin = int(np.argmin(np.abs(frequencies - frequency)))
+            # an ideal sine starting at the window start has phase -pi/2
+            perRadian = 1.0 / (2 * np.pi * frequency)
+            result.update({
+                "status": "valid",
+                "frequencyBinHz": float(frequencies[bin]),
+                "phaseShiftSeconds": float(-wrap(np.angle(photodiodeSpectrum[bin]) - np.angle(expectedSpectrum[bin])) * perRadian),
+                "expectedIdealShiftSeconds": float(-wrap(np.angle(graySpectrum[bin]) + np.pi / 2) * perRadian),
+                "amplitudeVolts": float(2 * np.abs(photodiodeSpectrum[bin]) / len(relative)),
+                "peakFrequencyHz": float(frequencies[1 + int(np.argmax(np.abs(photodiodeSpectrum[1:])))]),
+            })
+            results.append(result)
+        summary = []
+        for frequency in sorted({trial["frequency"] for trial in trials}):
+            rows = [row for row in results if row["frequency"] == frequency and row["status"] == "valid"]
+            shifts = np.array([row["phaseShiftSeconds"] for row in rows])
+            summary.append({
+                "frequency": frequency, "n": len(rows),
+                "phaseShiftMeanSeconds": float(np.mean(shifts)) if len(rows) else None,
+                "phaseShiftSDSeconds": float(np.std(shifts, ddof=1)) if len(rows) > 1 else None,
+                "expectedIdealShiftMeanSeconds": float(np.mean([row["expectedIdealShiftSeconds"] for row in rows])) if rows else None,
+                "amplitudeMeanVolts": float(np.mean([row["amplitudeVolts"] for row in rows])) if rows else None,
+            })
+        basis = "reconstruction" if bases == {"reconstruction"} else ("idealSinusoid" if bases == {"idealSinusoid"} else "mixed")
+        return {"trials": results, "summary": summary, "expectedBasis": basis}
+
+    # ================================================================
+    @staticmethod
+    def printTemporalSinusoidValidation(record):
+        """Print a sinusoid temporal validation's settings, timing and phase shifts."""
+        from .pglPresentationLog import pglPresentationLog
+        pglMessages.printHeader("Display sinusoid temporal validation")
+        print(f"Validation {record['validationID']} of temporal calibration {record['temporalCalibration']} (display delay {record['displayDelaySeconds'] * 1000:.3f} ms)")
+        print(f"{len(record['frequencies'])} frequencies x {record['nRepeats']} repeats of {record['segmentLength']:g} s, contrast {record['contrast']:g} around mid gray")
+        if record.get("presentationTiming"): print(f"Presentation timing: {pglPresentationLog.describeTiming(record['presentationTiming'])}")
+        print(f"Reconstructed frames: {record.get('reconstructedFrames', 0)}")
+        basis = "the reconstructed stimulus" if record.get("expectedBasis") == "reconstruction" else "an ideal sinusoid (no reconstruction)"
+        print(f"Phase shift at each frequency: photodiode lag behind the expected stimulus ({basis}, at trial time + display delay); 0 is expected:")
+        print("  frequency |  phase shift        SD  n | expected minus ideal | amplitude")
+        for row in record["summary"]:
+            def ms(value): return f"{value * 1000:+8.2f} ms" if value is not None else "       --  "
+            sd = f"{row['phaseShiftSDSeconds'] * 1000:6.2f} ms" if row["phaseShiftSDSeconds"] is not None else "     --  "
+            amplitude = f"{row['amplitudeMeanVolts']:.3f} V" if row["amplitudeMeanVolts"] is not None else "--"
+            print(f"  {row['frequency']:6g} Hz | {ms(row['phaseShiftMeanSeconds'])} {sd} {row['n']:2d} |          {ms(row['expectedIdealShiftMeanSeconds'])} | {amplitude}")
+        missing = sum(1 for trial in record["trials"] if trial["status"] != "valid")
+        if missing: print(f"Trials outside the photodiode recording: {missing}")
+        pglMessages.printHeader()
+
+    # ================================================================
+    @classmethod
+    def plotTemporalSinusoidValidation(cls, record, hostTimes, values, frameTimes, centerValues, fig=None, maxFrequency=12.0):
+        """Plot a sinusoid temporal validation: one row per frequency.
+
+        Left: the photodiode for each repeat (blue) over the expected stimulus in photodiode
+        volts (gray, through the fitted luminance curve), against the time from the trial time, with the trial's start and
+        end (dashed) and their expected display (solid, + display delay). Right: the
+        photodiode's amplitude spectrum over the expected window, averaged over repeats, up
+        to maxFrequency, with the trial's frequency in green, labeled with its phase shift
+        (the photodiode's lag behind the expected stimulus; 0 expected).
+        """
+        delay, length, spacing = record["displayDelaySeconds"], record["segmentLength"], record["sampleSpacingSeconds"]
+        frequencies = sorted({trial["frequency"] for trial in record["trials"]})
+        summary = {row["frequency"]: row for row in record["summary"]}
+        traceColor, expectedColor, peakColor, otherColor = "#257de0", "#8c8c8c", "#2ca02c", "#5a5a5a"
+        segmentLine = {"color": "black", "linewidth": 0.6, "linestyle": (0, (4, 3)), "zorder": 0}
+        onsetLine = {"color": "black", "linewidth": 0.9, "zorder": 0}
+        labelBox = {"boxstyle": "square,pad=0.15", "facecolor": "white", "edgecolor": "none", "alpha": 0.8}
+
+        if fig is None: fig = plt.figure(figsize=(13, 2.3 * len(frequencies) + 1.5))
+        else: fig.clear()
+        grid = fig.add_gridspec(len(frequencies), 2, width_ratios=[2.2, 1])
+        # measured trial length: the median interval between consecutive trial times
+        trialTimes = sorted(trial["trialTime"] for trial in record["trials"] if trial.get("trialTime") is not None)
+        intervals = np.diff(trialTimes)
+        trialLength = float(np.median(intervals[intervals < 1.5 * length])) if np.any(intervals < 1.5 * length) else length
+        plotTimes = np.arange(-0.1, trialLength + delay + 0.1, 0.001)
+
+        for row, frequency in enumerate(frequencies):
+            timeAxis = fig.add_subplot(grid[row, 0])
+            spectrumAxis = fig.add_subplot(grid[row, 1])
+            trials = [trial for trial in record["trials"] if trial["frequency"] == frequency and trial.get("trialTime") is not None]
+
+            # ---- left: photodiode and the expected stimulus, from the trial time
+            for boundary, label in ((0.0, "segment"), (trialLength, "next segment")):
+                timeAxis.axvline(boundary, **segmentLine)
+                timeAxis.axvline(boundary + delay, **onsetLine)
+                if row == 0:
+                    lineLabels = timeAxis.get_xaxis_transform()
+                    timeAxis.text(boundary - 0.008, 0.5, label, transform=lineLabels, rotation=90, ha="right", va="center", fontsize=8, bbox=labelBox, zorder=4)
+                    timeAxis.text(boundary + delay + 0.008, 0.5, "expected", transform=lineLabels, rotation=90, ha="left", va="center", fontsize=8, bbox=labelBox, zorder=4)
+            spectra = []
+            for index, trial in enumerate(trials):
+                times = trial["trialTime"] + plotTimes
+                inside = (times >= hostTimes[0]) & (times <= hostTimes[-1]) if len(hostTimes) else np.zeros(len(times), bool)
+                if not np.any(inside): continue
+                photodiode = np.interp(times[inside], hostTimes, values)
+                timeAxis.plot(plotTimes[inside], photodiode, color=traceColor, linewidth=0.8, alpha=0.7, zorder=3)
+                signals = cls._sinusoidTrialSignals(record, trial, hostTimes, values, frameTimes, centerValues)
+                if signals is None: continue
+                relative, windowPhotodiode, expected, basis = signals
+                spectra.append(2 * np.abs(np.fft.rfft(windowPhotodiode - np.mean(windowPhotodiode))) / len(relative))
+                if index == 0:
+                    # the expected stimulus in photodiode volts, through the fitted luminance curve
+                    coefficients = record.get("expectedToPhotodiodeCoefficients")
+                    expectedVolts = np.polyval(coefficients, expected) if coefficients else expected
+                    timeAxis.plot(delay + relative, expectedVolts, color=expectedColor, linewidth=2.2, alpha=0.8, zorder=2)
+            timeAxis.set_title(f"{frequency:g} Hz", loc="left", fontsize=10, fontweight="bold")
+            if row == 0: timeAxis.set_title("Photodiode (blue) and expected stimulus (gray)", fontsize=10)
+            # a short label, since each row is short
+            timeAxis.set(ylabel="Photodiode (V)", xlim=(plotTimes[0], plotTimes[-1]))
+            if row == len(frequencies) - 1: timeAxis.set_xlabel("Time from the trial time (s)")
+            timeAxis.grid(True, alpha=0.3)
+            timeAxis.set_axisbelow(True)
+
+            # ---- right: amplitude spectrum, the trial's frequency in green with its phase shift
+            if spectra:
+                spectrumFrequencies = np.fft.rfftfreq(int(round(length / spacing)), spacing)
+                amplitude = np.mean(spectra, axis=0)
+                shown = (spectrumFrequencies > 0) & (spectrumFrequencies <= maxFrequency + 1e-9)
+                peak = int(np.argmin(np.abs(spectrumFrequencies - frequency)))
+                others = shown.copy()
+                others[peak] = False
+                for mask, color in ((others, otherColor), (np.arange(len(shown)) == peak, peakColor)):
+                    markers, stems, base = spectrumAxis.stem(spectrumFrequencies[mask], amplitude[mask], basefmt=" ")
+                    plt.setp(markers, color=color, markersize=4)
+                    plt.setp(stems, color=color, linewidth=1.5 if color == peakColor else 1.0)
+                shift = summary.get(frequency, {}).get("phaseShiftMeanSeconds")
+                if shift is not None:
+                    spectrumAxis.annotate(f"phase shift {shift * 1000:+.1f} ms", (spectrumFrequencies[peak], amplitude[peak]), xytext=(6, -2), textcoords="offset points", ha="left", va="top", fontsize=9, color=peakColor)
+                spectrumAxis.set_ylim(0, 1.25 * float(np.max(amplitude[shown])) if np.any(shown) else 1)
+            else:
+                spectrumAxis.text(0.5, 0.5, "Not recorded", transform=spectrumAxis.transAxes, ha="center", va="center")
+            spectrumAxis.set(xlim=(0, maxFrequency + 0.5), ylabel="Amplitude (V)")
+            if row == 0: spectrumAxis.set_title("Photodiode amplitude spectrum", fontsize=10)
+            if row == len(frequencies) - 1: spectrumAxis.set_xlabel("Frequency (Hz)")
+            spectrumAxis.grid(True, alpha=0.3)
+            spectrumAxis.set_axisbelow(True)
+
+        fig.suptitle(f"Display sinusoid temporal validation {record['validationID']}\nPhotodiode against the expected stimulus\nDisplay delay: {delay * 1000:.3f} ms", fontsize=13)
+        cls._layoutBelowTitle(fig)
+        return fig
+
+    # ================================================================
+    @staticmethod
+    def _layoutBelowTitle(fig, pad=0.01):
+        '''Lay out a figure's plots with tight_layout, then lower them if their titles reach the
+        figure title (tight_layout does not always leave room for a multi-line one).'''
+        fig.tight_layout()
+        title = fig._suptitle
+        if title is None: return
+        try:
+            renderer = fig.canvas.get_renderer()
+            titleBottom = title.get_window_extent(renderer=renderer).y0 / fig.bbox.height
+            plotsTop = max(axis.get_tightbbox(renderer).y1 for axis in fig.axes) / fig.bbox.height
+        except Exception:
+            return
+        if plotsTop > titleBottom - pad: fig.subplots_adjust(top=fig.subplotpars.top - (plotsTop - titleBottom + pad))
 
     # ================================================================
     def displayTemporalValidation(self, validationID=None, fig=None):
@@ -3915,8 +4310,12 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         trace, frames = restored["trace"], restored["frameArrays"]
         values = self._photodiodeValues(trace)
         hostTimes = record["sampleTimeOrigin"] + np.arange(len(values)) * record["sampleSpacingSeconds"]
+        frameTimes, centerValues = np.asarray(frames["frameDisplayTime"]), np.asarray(frames["frameCenterValue"])
+        if record.get("validationType") == "sinusoid":
+            self.printTemporalSinusoidValidation(record)
+            return self.plotTemporalSinusoidValidation(record, hostTimes, values, frameTimes, centerValues, fig=fig)
         self.printTemporalValidation(record)
-        return self.plotTemporalValidation(record, hostTimes, values, np.asarray(frames["frameDisplayTime"]), np.asarray(frames["frameCenterValue"]), fig=fig)
+        return self.plotTemporalValidation(record, hostTimes, values, frameTimes, centerValues, fig=fig)
 
     def _displayLegacyTemporal(self, fig=None):
         '''
@@ -4107,9 +4506,13 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
     
     def getDisplayName(self):
         '''
-        Get the display name associated with this data
+        Get the display name associated with this data: the display's type as macOS reports
+        it (e.g. "Built-in Liquid Retina XDR Display") when the calibration recorded it,
+        otherwise the PGL display name (e.g. "retina")
         '''
-        return self.displaySettings.name
+        info = self.displayInfo or {}
+        if info.get("Display Type") or info.get("DisplayName"): return info.get("Display Type") or info.get("DisplayName")
+        return self.displaySettings.name if self.displaySettings is not None else self.settingsName
     
     def getUUID(self):
         '''
@@ -4898,7 +5301,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
             raise ValueError("This recording has no presentation-relative analysis.")
 
         if fig is None:
-            fig, axes = plt.subplots(3, 1, figsize=(12, 13), constrained_layout=True)
+            fig, axes = plt.subplots(3, 1, figsize=(12, 13))
         else:
             fig.clear()
             axes = fig.subplots(3, 1)
@@ -4989,7 +5392,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         axes[1].axvline(0, color="black", linestyle="--", linewidth=1, label="Recorded white-frame presentation")
         axes[1].set(
             title="Photodiode traces aligned to the recorded white-frame presentation",
-            xlabel="Time relative to white-frame presentation\n(ms)",
+            xlabel="Time relative to white-frame presentation (ms)",
             ylabel="Photodiode signal (V)",
         )
 
@@ -5022,13 +5425,16 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
                 f"Mean: {np.mean(delays) * 1000:+.3f} ms | SD: {stdText} | n={len(valid)}"
             ),
             xlabel="Repeat (number)",
-            ylabel="Photodiode onset minus recorded presentation\n(ms)",
+            ylabel="Display delay (ms)",
         )
         for axis in axes:
             axis.grid(True, alpha=0.2)
+        # legends inside, at the bottom right
         for axis in axes[1:]:
-            axis.legend(fontsize=8)
-        fig.suptitle("Display temporal calibration: photodiode onset after frame presentation", fontsize=11)
+            axis.legend(fontsize=8, loc="lower right")
+        fig.suptitle(f"{self.getDisplayName()} temporal calibration: {np.median(delays) * 1000:.3f} ms", fontsize=12)
+        # just enough room between rows that titles clear the axis labels above them
+        fig.tight_layout()
         return fig
 
     # ================================================================
@@ -5047,18 +5453,56 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
 
     # ================================================================
     def getDisplayViews(self):
-        """The views display(view=...) can show: only "calibration" (as for the luminance and spectral calibrations)."""
-        return ["calibration"]
+        """The views display(view=...) can show: the calibration, named with its date
+        ("Calibration Dec 26, 2026"), and, if they were run, its temporal validations:
+        "Validation" for one, or each with its date ("Validation Dec 26"), adding the time
+        ("Validation Dec 26 22:42") when two share a date."""
+        return [self._calibrationViewName()] + list(self._validationViews())
+
+    # ================================================================
+    def _calibrationViewName(self):
+        """The calibration's view name, with its date (display(view="calibration") also shows it)."""
+        when = self.creationDateTime
+        return f"Calibration {when:%b} {when.day}, {when:%Y}" if when is not None else "Calibration"
+
+    # ================================================================
+    def _validationViews(self):
+        """Map each validation's view name to its validationID (see getDisplayViews): flash
+        validations are "Validation" and sinusoid ones "Sinusoid validation", with the date
+        (and the time, for ones that share a date) when there is more than one of a kind."""
+        def viewName(base, validationID, detail):
+            if detail is None: return base
+            try: when = datetime.strptime(validationID, "%Y%m%d_%H%M%S")
+            except (TypeError, ValueError): return f"{base} {validationID}"
+            return f"{base} {when:%b} {when.day}" + {"date": "", "minute": f" {when:%H:%M}", "second": f" {when:%H:%M:%S}"}[detail]
+        views = {}
+        for kind, base in (("flash", "Validation"), ("sinusoid", "Sinusoid validation")):
+            validationIDs = [record.get("validationID") for record in (self.validations or []) if record.get("validationID") and record.get("validationType", "flash") == kind]
+            if len(validationIDs) == 1:
+                views[base] = validationIDs[0]
+                continue
+            # the date alone, or with the time for validations that share a date (or a minute)
+            names = [viewName(base, validationID, "date") for validationID in validationIDs]
+            for detail in ("minute", "second"):
+                names = [viewName(base, validationID, detail) if names.count(name) > 1 else name for validationID, name in zip(validationIDs, names)]
+            views.update(zip(names, validationIDs))
+        # oldest first, whatever their kind
+        return dict(sorted(views.items(), key=lambda item: item[1]))
 
     # ================================================================
     def display(self, fig=None, view="calibration"):
         """Select the display appropriate to the recording's analysis provenance.
 
-        view: only "calibration" (see getDisplayViews).
+        view: "calibration" (default) or one of the views getDisplayViews() lists: the
+        calibration ("Calibration Dec 26, 2026") or a temporal validation (see
+        displayTemporalValidation).
         """
-        if view != "calibration":
-            pglMessages.warning(f"A temporal calibration has no {view!r} view, only 'calibration'.")
-            return None
+        if view not in ("calibration", self._calibrationViewName()):
+            validationID = self._validationViews().get(view)
+            if validationID is None:
+                pglMessages.warning(f"No {view} to display for this temporal calibration. Views available: {', '.join(self.getDisplayViews())}")
+                return None
+            return self.displayTemporalValidation(validationID, fig=fig)
         if self.analysisMethod == "photodiodeThresholdRelativeToDrawablePresented":
             self.printTemporalTimingReport()
             return self.plotPresentationLatency(fig=fig)

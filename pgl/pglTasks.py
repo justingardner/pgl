@@ -936,3 +936,56 @@ class pglTemporalValidationTask(pglTask):
         # white segments at the trial's contrast, black ones at 0, over the whole screen
         level = self.currentParams["contrast"] if self.state.currentSegment % 2 == 0 else 0.0
         self.pgl.rect(0, 0, self.pgl.screenWidth.deg, self.pgl.screenHeight.deg, [level, level, level])
+
+##############################################
+# Temporal validation task: sinusoidal luminance modulation at stepped frequencies
+##############################################
+class pglTemporalSinusoidTask(pglTask):
+    """Modulates the whole screen sinusoidally around mid gray, for the temporal validation.
+
+    Each trial is one segment of segmentLength seconds at the trial's frequency, a
+    parameter that steps through frequencies in order (not randomized), repeated
+    nRepeats times. As in a real experiment, the phase steps by frame count from the
+    segment's start (like pglStimulusFlicker(framewise=True)): frame n of a segment
+    shows gray level 0.5 + 0.5 * contrast * sin(2 pi frequency n / frameRate), so each
+    trial starts at mid gray, rising. Used by pglDisplayCalibration.validateTemporalSinusoid,
+    which records the screen with a photodiode while it runs.
+    """
+
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
+    taskName = Unicode("Temporal Sinusoid Task")
+
+    ########################
+    def __init__(self, pgl, frequencies=(0.5, 1, 2, 3, 5, 10), nRepeats=3, segmentLength=2.0, contrast=1.0):
+        super().__init__(pgl)
+
+        frequencies = [float(value) for value in frequencies]
+        if not frequencies or any(not np.isfinite(value) or value <= 0 for value in frequencies): raise ValueError("frequencies must be positive numbers of cycles per second (Hz).")
+        if not np.isfinite(segmentLength) or segmentLength <= 0: raise ValueError("segmentLength must be a positive number of seconds.")
+        if not 0 < contrast <= 1: raise ValueError("contrast must be greater than 0 and at most 1.")
+        self.contrast = float(contrast)
+
+        # set as main task for detecting aborted runs
+        self.settings.isMainTask = True
+
+        # one segment per trial
+        self.settings.seglen = [float(segmentLength)]
+
+        # one frequency per trial, in the order given, repeated nRepeats times
+        self.addParameter(pglParameter("frequency", frequencies, randomize=False, description="Temporal frequency of the luminance modulation (Hz)"))
+        self.settings.nTrials = len(frequencies) * int(nRepeats)
+
+        # frames drawn since the current segment started (see updateScreen)
+        self._segmentKey, self._segmentFrame = None, 0
+
+    ########################
+    def updateScreen(self):
+        # count frames from the segment's start: frame 0 is the segment's first frame
+        key = (self.state.currentTrial, self.state.currentSegment)
+        if key != self._segmentKey: self._segmentKey, self._segmentFrame = key, 0
+        else: self._segmentFrame += 1
+
+        # mid gray modulated sinusoidally over the whole screen
+        phase = 2 * np.pi * self.currentParams["frequency"] * self._segmentFrame / self.pgl.frameRate
+        level = 0.5 + 0.5 * self.contrast * np.sin(phase)
+        self.pgl.rect(0, 0, self.pgl.screenWidth.deg, self.pgl.screenHeight.deg, [level, level, level])

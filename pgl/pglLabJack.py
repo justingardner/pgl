@@ -3085,6 +3085,50 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
         return status
 
 
+    def getAnalogReadLatest(self, nScans):
+        """
+        Copy the latest nScans buffered analog scans, for live displays (e.g. an oscilloscope).
+
+        Unlike getAnalogReadSnapshot, it copies only the tail of the buffer, so it stays fast
+        however long the stream has run. Invalid samples (-9999 markers) are NaN. No hardware
+        access; acquisition continues.
+
+        Returns:
+            dict: "data" (scans x channels, fewer than nScans early in the stream), "scanCount"
+                (scans retained so far, so data's last row is scan scanCount - 1), "scanRate"
+                (actual, or None before the stream is ready), "channels", "voltageRange" and
+                "running" (whether the acquisition worker is still reading)
+        """
+        nScans = max(0, int(nScans))
+        with self.bufferLock:
+            channelCount = max(1, int(getattr(self, "numChannels", 1)))
+            buffer = self.analogBuffer
+            scanCount = len(buffer) // channelCount
+            take = min(nScans, scanCount)
+            tail = buffer[(scanCount - take) * channelCount:scanCount * channelCount] if take else []
+            stats = getattr(self, "_analogStats", {}) or {}
+            scanRate, channels, voltageRange = stats.get("scanRate"), list(stats.get("channels", [])), stats.get("voltageRange")
+        thread = self.acquisitionThread
+        data = np.asarray(tail, dtype=np.float64).reshape(-1, channelCount)
+        data[(data == -9999) | ~np.isfinite(data)] = np.nan
+        return {"data": data, "scanCount": int(scanCount), "scanRate": scanRate, "channels": channels, "voltageRange": voltageRange,
+                "running": thread is not None and thread.is_alive()}
+
+    # ================================================================
+    def getAnalogInputCapabilities(self):
+        """
+        What the T7's analog inputs can do, for callers that offer choices (e.g. pglOscilloscope).
+
+        Returns:
+            dict: "channels" (AIN0 to AIN13), "voltageRanges" (volts, ±), "maxAggregateScanRate"
+                (samples/s summed over channels) and "maxRetainedSamples" (how many samples a
+                stream that runs until stopped should keep before it is restarted, since its
+                buffer grows)
+        """
+        return {"channels": [f"AIN{index}" for index in range(14)], "voltageRanges": [10.0, 1.0, 0.1, 0.01],
+                "maxAggregateScanRate": 100000.0, "maxRetainedSamples": 2_000_000}
+
+    # ================================================================
     def getAnalogReadSnapshot(self):
         """
         Copy currently buffered analog data without hardware access or stopping.
