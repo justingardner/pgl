@@ -3213,6 +3213,121 @@ class _pglContinueRunDialog(QDialog):
 
 
 ###########################################################################
+def _pglApplyActionSettings(collections, collection=None, action=None, configure=None):
+    """
+    Apply action… (a session's menu): the settings pglTraitsDialog shows to choose an action and set it up. collections:
+    {collection name: [(action name, action class), ...]}, as the action collections list them (pglActionCollection).
+    The dialog has the action collection at the top, then that collection's actions (a dropdown for each collection,
+    only the chosen collection's shown), Configure…, which opens the chosen action's own settings in their dialog
+    (configure(action, title, parent), returning the settings changed, or None), and Run and Cancel. collection and
+    action are chosen first (e.g. those applied last). The settings returned give the chosen action, as configured,
+    as a pipeline of that one step (pipeline()).
+    """
+    from traitlets import Bool, Enum, HasTraits, observe
+    names = list(collections)
+    if collection not in names: collection = names[0]
+
+    # =====================================================================
+    def actionTrait(name):
+        """The trait holding the action chosen in a collection."""
+        return f"action{name[:1].upper()}{name[1:]}"
+
+    # =====================================================================
+    def initialize(self, **kwargs):
+        HasTraits.__init__(self, **kwargs)
+        # the steps configured here, by (collection, action name): a pipeline of the one step, with the settings set with Configure…
+        self._configured = {}
+
+    # =====================================================================
+    def chosen(self):
+        """(collection, action name, action class) chosen."""
+        name = getattr(self, actionTrait(self.collection))
+        return self.collection, name, dict(self._collections[self.collection])[name]
+
+    # =====================================================================
+    def pipeline(self):
+        """The action chosen, as a pipeline of that one step (named after it): as set with Configure…, else with its defaults."""
+        from .pglPipeline import pglActionStatus, pglPipeline
+        collection, name, actionClass = self.chosen()
+        configured = self._configured.get((collection, name))
+        if configured is not None: return configured
+        # the action as made, with its settings' defaults (as a new pipeline step: its configure, which may ask for things, is not called)
+        step = actionClass()
+        step.status = pglActionStatus.CONFIGURED
+        return pglPipeline([step], name=name)
+
+    # =====================================================================
+    def configureAction(self):
+        """Configure…: the chosen action's settings in their dialog; those changed are kept for Run (and for Configure… again)."""
+        collection, name, _ = self.chosen()
+        pipeline = self.pipeline()
+        changes = self._configureFunction(pipeline.actions[0], f"{collection}.{name}", getattr(self, "_dialog", None))
+        if not changes: return
+        try:
+            pipeline.configure(0, **changes)
+        except Exception as error:
+            pglMessages.warning(f"The settings of {name} were not changed: {pglMessages.formatError(error)}")
+            return
+        self._configured[(collection, name)] = pipeline
+
+    # =====================================================================
+    @observe("collection")
+    def collectionChanged(self, change):
+        """Show the actions of the collection chosen."""
+        dialog = getattr(self, "_dialog", None)
+        if dialog is None: return
+        for name in self._collections: dialog.visible(actionTrait(name), name == change["new"])
+
+    body = {"okButtonLabel": "Run", "_collections": collections, "_configureFunction": staticmethod(configure or (lambda action, title, parent: None)),
+            "__init__": initialize, "chosen": chosen, "pipeline": pipeline, "configureAction": configureAction, "collectionChanged": collectionChanged}
+    body["collection"] = Enum(names, default_value=collection, traitDisplayName="Action collection", help="The collection of actions to choose from (pglActions, pglActionsMRI, ...)")
+    for name in names:
+        actions = [actionName for actionName, _ in collections[name]]
+        body[actionTrait(name)] = Enum(actions, default_value=action if name == collection and action in actions else actions[0], traitDisplayName="Action",
+                                       visible=name == collection, help=f"The action of {name} to apply to the session")
+    body["configure"] = Bool(False, isButton=True, clickFunction="configureAction", traitDisplayName="Configure…",
+                             help="Set the chosen action's settings (else it runs with its defaults)")
+    return type("pglApplyActionSettings", (HasTraits,), body)()
+
+
+###########################################################################
+class _pglRunOnDialog(QDialog):
+    """
+    Where a run runs (as for Apply pipeline) and the name of the checkpoint its result is saved as: after Run in
+    Apply action…. values() gives (checkpoint name, where it runs: action runner settings, or None for this computer).
+    """
+
+    # =====================================================================
+    def __init__(self, parent, title, note, checkpointName, postgres):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        label = QLabel(note)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        form = QFormLayout()
+        self.nameField = QLineEdit(checkpointName)
+        self.nameField.setPlaceholderText("the new checkpoint's name")
+        form.addRow("Checkpoint name", self.nameField)
+        self.runOn = _pglApplyPipelineDialog.runOnChoice(postgres)
+        form.addRow("Run on", self.runOn)
+        layout.addLayout(form)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Run")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.nameField.textChanged.connect(lambda text: self.buttons.button(QDialogButtonBox.Ok).setEnabled(bool(text.strip())))
+
+    # =====================================================================
+    def values(self):
+        """(checkpoint name, where it runs: action runner settings, or None for this computer)."""
+        return self.nameField.text().strip(), self.runOn.currentData()
+
+
+###########################################################################
 class _pglActionRunView(QWidget):
     """
     A pipeline run's details, shown in the right pane when its box is clicked:
@@ -3651,6 +3766,8 @@ class pglDatabaseViewer(QDialog):
         super().__init__()
         self.setWindowTitle("PGL Database Viewer")
         self.resize(960, 640)
+        # light text on dark for anything its style leaves to the palette, whatever the system's appearance
+        self.setPalette(_pglTraitsDialog._darkPalette())
         self.setStyleSheet(_pglTraitsDialog._darkStyle() + """
             QWidget#databasePane { background-color: #26282c; }
             QWidget#databaseWorkspace { background-color: #1e1f22; }
@@ -5992,9 +6109,27 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def showHistoryDetails(self, key):
-        """Show below the history the details of a clicked action (or of the action whose logs were clicked) or product (historyActionBlocks,
-        historyProductBlocks), with buttons that show its products' figures (showHistoryOutput)."""
+        """Show below the history the details of a clicked action or product (historyActionBlocks, historyProductBlocks), with buttons
+        that show its products' figures (showHistoryOutput); clicked logs (("logs", index)) show the logs themselves."""
+        if key[0] == "logs":
+            self.showHistoryOutput(key)
+            return
         entries = self.historyEntriesShown(self.historyShown) or []
+        if key[0] == "code":
+            # an action's code as it ran: back to its details, a button to copy it, then the code
+            entry = next((entry for entry in entries if not entry.get("pending") and entry["index"] == key[1]), None)
+            source = ((entry or {}).get("actionCode") or {}).get("source")
+            if not isinstance(source, str): return
+            self.historyTarget = ("details", key)
+            self.historyPage.showPane(minimumSize=160)
+            code = entry["actionCode"]
+            blocks = [{"type": "buttons", "rows": [("◀  Action details", "", "", "Back to the action's details", ("details", "action", key[1])),
+                                                    ("Copy code", "", "", "Copy the code to the clipboard", ("copy", source))], "columns": 2},
+                      {"type": "facts", "rows": [("Code", f"{code.get('module')}.{code.get('qualname')}" + (f", version {code['version']}" if code.get("version") else "")),
+                                                 ("Recorded", "when it ran, as inspect.getsource read it" if code.get("captureMethod") == "inspect.getsource" else "when it ran")]},
+                      {"type": "code", "source": source}]
+            self.historyOutput.setWidget(self.viewPage({"heading": f"#{key[1]} {entry['name']}: code", "blocks": blocks}))
+            return
         # an action waiting to run (("pending", step)) is numbered by its step, not by its place in history
         entry = next((entry for entry in entries if bool(entry.get("pending")) == (key[0] == "pending") and entry["index"] == key[1]), None)
         if entry is None: return
@@ -6016,8 +6151,14 @@ class pglDatabaseViewer(QDialog):
     def historyActionBlocks(self, sessionID, entry, *, figures=None):
         """An action's details as blocks (see historyBlocks): what is recorded about it, its parameters (in its dialog), then its products,
         each a button that shows it (or, figures given {productID: blocks}, each product's figures under its heading), and its logs."""
-        blocks = [{"type": "header", "text": "Action"}, {"type": "facts", "rows": entry["facts"]},
-                  {"type": "header", "text": "Parameters"}, {"type": "settings", "make": partial(self.historySettingsWidget, sessionID, entry["index"])}]
+        blocks = []
+        # its code, as recorded when it ran (actionCode): a button that shows it (showHistoryDetails(("code", index)))
+        code = entry.get("actionCode") or {}
+        if isinstance(code.get("source"), str) and code["source"].strip():
+            blocks.append({"type": "buttons", "rows": [("Show code", "", f"{code.get('module')}.{code.get('qualname')}, as it ran", "Show the action's code as it was when it ran, to read or copy",
+                                                        ("details", "code", entry["index"]))]})
+        blocks += [{"type": "header", "text": "Action"}, {"type": "facts", "rows": entry["facts"]},
+                   {"type": "header", "text": "Parameters"}, {"type": "settings", "make": partial(self.historySettingsWidget, sessionID, entry["index"])}]
         if entry["products"]:
             blocks.append({"type": "header", "text": "Products"})
             if figures is None:
@@ -6058,6 +6199,38 @@ class pglDatabaseViewer(QDialog):
         return blocks
 
     # =====================================================================
+    LOG_LINES = 200  # the end of each log the History view shows (session.getLogs(tail=))
+
+    @classmethod
+    def historyLogBlocks(cls, logs):
+        """An action's logs (session.getLogs) as blocks: how many there are, then its console output and each command it ran, with its
+        command line and the end of each log that has something in it (empty ones are named, not shown)."""
+        def size(value): return f"{value:,} bytes" if type(value) is int else "size not recorded"
+        if not logs: return [{"type": "header", "text": "Logs"}, {"type": "text", "text": "This action saved no logs."}]
+        commands = {}
+        for log in logs: commands.setdefault(log["invocationID"] if log["source"] != "console" else "console", []).append(log)
+        total = sum(log["sizeBytes"] or 0 for log in logs)
+        empty = [log for log in logs if log["lines"] == 0]
+        facts = [("Logs", f"{len(logs)} ({size(total)}): its console output and that of {len(commands) - ('console' in commands)} commands"),
+                 ("Shown", f"the last {cls.LOG_LINES} lines of each"), ("In code", "session.getLogs(index), or session.history(index, showLogs=True)")]
+        if empty: facts.insert(1, ("Empty", f"{len(empty)}, named below without contents"))
+        blocks = [{"type": "header", "text": "Logs"}, {"type": "facts", "rows": facts}]
+        for key, group in commands.items():
+            first = group[0]
+            status = {"success": "succeeded", "failed": "failed"}.get(first["status"], first["status"] or "")
+            blocks.append({"type": "header", "text": "Console output" if key == "console" else first["source"] + (f" — {status}" if status else "")})
+            if first["command"]: blocks.append({"type": "facts", "rows": [("Command", first["command"])], "code": True})
+            for log in group:
+                if log["problem"]:
+                    blocks += [{"type": "subheader", "text": log["stream"], "detail": f"{size(log['sizeBytes'])}: can't be shown ({log['problem']})"}]
+                elif log["lines"] == 0:
+                    blocks += [{"type": "subheader", "text": log["stream"], "detail": "empty"}]
+                else:
+                    shown = f"last {cls.LOG_LINES} of {log['lines']:,} lines" if log["lines"] > cls.LOG_LINES else f"{log['lines']:,} line{'s' if log['lines'] != 1 else ''}"
+                    blocks += [{"type": "subheader", "text": log["stream"], "detail": f"{size(log['sizeBytes'])}, {shown}"}, {"type": "text", "text": log["text"]}]
+        return blocks
+
+    # =====================================================================
     def historySettingsWidget(self, sessionID, index, parent):
         """An action's parameters as it ran with them, in its settings dialog (read-only), as a pipeline step's are shown; the recorded
         settings printed instead if its action cannot be made here (e.g. not installed). Made on the GUI thread, once per action."""
@@ -6089,8 +6262,8 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     def historyBlocks(self, blocks, layout, parent):
         """Lay out a view's blocks (viewPage): {"type": "header"} a title over a rule; "subheader" (with detail) a smaller one; "facts" rows
-        of label and value (code: values in a fixed-width font); "settings" a widget made then (make(parent)); "buttons" rows of (button text, or None for none, name, detail,
-        tooltip, target), each button showing its target (showHistoryOutput; ("details", ...): showHistoryDetails), in columns (default 1: each with its detail beside it);
+        of label and value (code: values in a fixed-width font); "code" Python source, highlighted; "settings" a widget made then (make(parent)); "buttons" rows of (button text, or None for none, name, detail,
+        tooltip, target), each button showing its target (showHistoryOutput; ("details", ...): showHistoryDetails; ("copy", text) copies text), in columns (default 1: each with its detail beside it);
         "figures" [(figure, rows)]; "text" printed text (ANSI colors)."""
         from PySide6.QtWidgets import QGridLayout
         for block in blocks:
@@ -6127,6 +6300,16 @@ class pglDatabaseViewer(QDialog):
                     grid.addWidget(text, row, 1)
                 grid.setColumnStretch(1, 1)
                 layout.addLayout(grid)
+            elif kind == "code":
+                # Python, highlighted with line numbers (as Task code shows it); Copy buffer copies it without the numbers
+                code = QLabel(self.codeHtml(block["source"]))
+                code.setObjectName("runPrint")
+                code.setTextFormat(Qt.RichText)
+                code.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+                code.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                code.setContentsMargins(8, 4, 8, 0)
+                code.setProperty("copyText", partial(str, block["source"]))
+                layout.addWidget(code)
             elif kind == "settings":
                 try:
                     widget = block["make"](parent)
@@ -6151,7 +6334,8 @@ class pglDatabaseViewer(QDialog):
                         button = QPushButton(text)
                         button.setObjectName("productButton")
                         button.setAutoDefault(False)
-                        button.clicked.connect(partial(self.showHistoryDetails, target[1:]) if target[0] == "details" else partial(self.showHistoryOutput, target))
+                        if target[0] == "copy": button.clicked.connect(partial(self.copyText, button, target[1]))
+                        else: button.clicked.connect(partial(self.showHistoryDetails, target[1:]) if target[0] == "details" else partial(self.showHistoryOutput, target))
                     button.setToolTip(tooltip)
                     if columns > 1:
                         grid.addWidget(button, row, column)
@@ -6375,8 +6559,11 @@ class pglDatabaseViewer(QDialog):
         entry = next((entry for entry in self.historyData.get(sessionID) or [] if not entry.get("pending") and entry["index"] == target[1]), None)
         product = next((product for product in entry["products"] if product["productID"] == target[2]), None) if entry is not None and target[0] == "product" else None
         what = {"action": "action", "product": "figure" if len(target) > 3 else "product", "logs": "logs"}[target[0]]
-        lead = self.historyProductBlocks(entry, product) if product is not None else []
-        if lead: self.historyOutput.setWidget(self.viewPage({"heading": product["label"], "blocks": lead + [{"type": "text", "text": f"Loading the {what}…"}]}))
+        # one of its figures: just it, under a button back to the product (its details and all its figures); else the details above them
+        if product is not None and len(target) > 3:
+            lead = [{"type": "buttons", "rows": [("◀  All figures", "", "", f"Back to {product['label']}: its details and all its figures", ("details", "product", target[1], target[2]))]}]
+        else: lead = self.historyProductBlocks(entry, product) if product is not None else []
+        if lead: self.historyOutput.setWidget(self.viewPage({"heading": product["label"] if len(target) == 3 else "", "blocks": lead + [{"type": "text", "text": f"Loading the {what}…"}]}))
         else: self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": f"Loading the {what}…"}))
         settingsName = self.databaseSelector.currentText() or None
         self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeHistoryOutputJob, self.sessionGeneration, sessionID, target, settingsName, shownEntry=entry, lead=lead))
@@ -6423,11 +6610,12 @@ class pglDatabaseViewer(QDialog):
             with _pglThreadOutput.capture(output), pglMessages.collectWarnings() as warned:
                 if target[0] == "logs":
                     heading = f"#{index} {entry.actionName}: logs"
-                    session.history(index, showLogs=True, tail=200)
+                    blocks = self.historyLogBlocks(session.getLogs(index, tail=self.LOG_LINES) or [])
                 elif target[0] == "product":
                     product = session.getProduct(productID=target[2])
                     if product is None: raise ValueError("The product could not be found in this session.")
-                    heading = product.label
+                    # one figure: just it (its title is drawn on it), under the button back (lead)
+                    heading = product.label if len(target) == 3 else ""
                     if product.kind == "notebook":
                         notebook = True
                         product.display()
@@ -6435,8 +6623,7 @@ class pglDatabaseViewer(QDialog):
                     else:
                         role = target[3] if len(target) > 3 else None
                         images = shownProducts.get(target[2], {}).get("images") or []
-                        title = next((title for imageRole, title in images if imageRole == role), None)
-                        blocks.append({"type": "header", "text": title or ("Figures" if images and not shownProducts[target[2]].get("special") else "Display")})
+                        if role is None: blocks.append({"type": "header", "text": "Figures" if images and not shownProducts[target[2]].get("special") else "Display"})
                         blocks.append({"type": "figures", "figures": display(product, target[2], role)})
                 else:
                     heading = f"#{index} {entry.actionName}"
@@ -6456,7 +6643,7 @@ class pglDatabaseViewer(QDialog):
         except Exception as error:
             heading = ""
             problems.append(f"Could not show it: {pglMessages.formatError(error)}")
-        if target[0] == "logs" or not blocks: view = {"heading": heading, "figures": figures, "problem": "\n".join(problems), "printed": output.getvalue(), "notebook": notebook}
+        if not blocks: view = {"heading": heading, "figures": figures, "problem": "\n".join(problems), "printed": output.getvalue(), "notebook": notebook}
         # the figures are in the blocks; what was printed (e.g. a note from the display) after them
         else: view = {"heading": heading, "blocks": blocks, "problem": "\n".join(problems), "printed": self.withoutProgress(output.getvalue()) if not notebook else output.getvalue(), "notebook": notebook}
         try:
@@ -7379,6 +7566,28 @@ class pglDatabaseViewer(QDialog):
         show(chosen)
 
     # =====================================================================
+    @staticmethod
+    def codeHtml(source, firstLine=1):
+        """Python source as rich text: highlighted (pygments, github-dark), with line numbers (from firstLine: e.g. where it is in its file)."""
+        from pygments import highlight
+        from pygments.formatters import HtmlFormatter
+        from pygments.lexers import PythonLexer
+        # the formatter closes each line's spans before its newline, so numbers can go in front of each line
+        formatted = highlight(source, PythonLexer(stripnl=False), HtmlFormatter(noclasses=True, nobackground=True, nowrap=True, style="github-dark"))
+        lines = formatted.rstrip("\n").split("\n")
+        width = len(str(len(lines) + firstLine - 1))
+        numbered = "\n".join(f'<span style="color: #6e7681;">{number:>{width}}</span>   {line}' for number, line in enumerate(lines, start=firstLine))
+        return f'<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px;">{numbered}</pre>'
+
+    # =====================================================================
+    def copyText(self, button, text):
+        """Copy text to the clipboard, saying so on the button that asked for a moment."""
+        QApplication.clipboard().setText(text)
+        original = button.text()
+        button.setText("Copied")
+        QTimer.singleShot(1500, button, lambda: button.setText(original))
+
+    # =====================================================================
     def codePage(self, tasks, layout):
         """Add the Task code view's contents to a page's layout: a dropdown of the tasks (if there is more than one), then the chosen task's code, highlighted.
 
@@ -7402,15 +7611,7 @@ class pglDatabaseViewer(QDialog):
                 if entry["source"] is None:
                     pages[index] = f'<p style="color: #ff7b72;">{escape(entry["note"])}</p>'
                 else:
-                    from pygments import highlight
-                    from pygments.formatters import HtmlFormatter
-                    from pygments.lexers import PythonLexer
-                    # the formatter closes each line's spans before its newline, so numbers can go in front of each line
-                    formatted = highlight(entry["source"], PythonLexer(stripnl=False), HtmlFormatter(noclasses=True, nobackground=True, nowrap=True, style="github-dark"))
-                    lines = formatted.rstrip("\n").split("\n")
-                    width = len(str(len(lines)))
-                    numbered = "\n".join(f'<span style="color: #6e7681;">{number:>{width}}</span>   {line}' for number, line in enumerate(lines, start=1))
-                    pages[index] = f'<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px;">{numbered}</pre>'
+                    pages[index] = self.codeHtml(entry["source"])
             code.setText(pages[index])
             # the task's class at the top of the pane
             if entry["source"] is not None and entry.get("classLine"):
@@ -8977,11 +9178,15 @@ class pglDatabaseViewer(QDialog):
         nested = isinstance(action, pglPipeline)
         settings = [] if nested else pglPipeline._configurationNames(action)
         last = len(pipeline.actions) - 1
-        page, layout = self.catalogPage([("Edit…", "Change the step's settings (or double-click it); Save saves them in the pipeline", partial(self.editStep, index), bool(settings)),
+        page, layout = self.catalogPage([("Show code", "Show the step's code, from the file it is in here" if not nested else "A pipeline of its own: show its steps' code",
+                                          partial(self.showActionCode, key, type(action)), not nested),
+                                         ("Edit…", "Change the step's settings (or double-click it); Save saves them in the pipeline", partial(self.editStep, index), bool(settings)),
                                          ("Move up", "Make it the step before", partial(self.moveStep, index, -1), index > 0),
                                          ("Move down", "Make it the step after", partial(self.moveStep, index, 1), index < last),
                                          ("Remove", "Take it out of the pipeline (Revert brings it back, until Save)", partial(self.removeStep, index), True)])
-        self.addPaneText(layout, f"{type(action).__name__}" + (f" (version {action.version})" if action.version else ""), heading="Action")
+        # what it is, as the History view shows an action that ran (historyBlocks): what it does, its code, where it is, what it makes and uses
+        self.historyBlocks([{"type": "header", "text": "Action"}, {"type": "facts", "rows": self.stepFacts(pipeline, index, action)},
+                            {"type": "header", "text": "Parameters"}], layout, page)
         if nested: self.addPaneText(layout, "A pipeline of its own: change its steps in code with pipeline.get(step).configure(childStep, …).")
         elif not settings: self.addPaneText(layout, "This step has no settings.")
         else:
@@ -8992,6 +9197,39 @@ class pglDatabaseViewer(QDialog):
             except Exception as error:
                 self.addPaneText(layout, f"Could not show its settings: {pglMessages.formatError(error)}", problem=True)
         self.showCatalogPage(f"Step {index}: {name}", page, dialogs=bool(settings))
+
+    # =====================================================================
+    @staticmethod
+    def stepFacts(pipeline, index, action):
+        """What a pipeline step is, as [(label, value)]: what it does (its documentation's first paragraph), its code, its place in the
+        pipeline, the products it makes (its outputName and outputLabel) and those it uses (its product selectors)."""
+        import inspect
+        from .pglPipeline import pglProductSelector
+        facts = []
+        doc = inspect.getdoc(type(action)) or ""
+        purpose = " ".join(doc.strip().split("\n\n")[0].split())
+        if purpose: facts.append(("Does", purpose))
+        version = getattr(action, "version", None)
+        facts.append(("Action", f"{type(action).__module__}.{type(action).__qualname__}" + (f", version {version}" if version else "")))
+        def stepName(step): return step.name or type(step).__name__
+        steps = pipeline.actions
+        where = f"{index + 1} of {len(steps)}"
+        if index > 0: where += f", after #{index - 1} {stepName(steps[index - 1])}"
+        if index < len(steps) - 1: where += f", before #{index + 1} {stepName(steps[index + 1])}"
+        facts.append(("Step", where))
+        # the products it makes: its outputName (with its label), and its corrected images if it applies them itself (deferApply=False)
+        traits = action.trait_names() if hasattr(action, "trait_names") else []
+        made = []
+        for nameTrait, labelTrait in (("outputName", "outputLabel"), ("correctedOutputName", "correctedOutputLabel")):
+            if nameTrait not in traits or not getattr(action, nameTrait): continue
+            if nameTrait == "correctedOutputName" and getattr(action, "deferApply", False): continue
+            label = getattr(action, labelTrait, "") if labelTrait in traits else ""
+            made.append(f"{label} ({getattr(action, nameTrait)})" if label else str(getattr(action, nameTrait)))
+        if made: facts.append(("Makes", "; ".join(made)))
+        used = [f"{selector.productName or selector.productID}" + (f" ({selector.kind})" if selector.kind else "") + f", its {name}"
+                for name in traits if isinstance(selector := getattr(action, name, None), pglProductSelector)]
+        if used: facts.append(("Uses", "; ".join(used)))
+        return facts
 
     # =====================================================================
     @staticmethod
@@ -9032,7 +9270,8 @@ class pglDatabaseViewer(QDialog):
             return
         pipeline = self.workingPipeline()
         nSteps = len(pipeline.actions) if pipeline is not None else 0
-        page, layout = self.catalogPage([("Add as last step", "Add it at the end of the pipeline's steps (or drag it there, or onto a step)",
+        page, layout = self.catalogPage([("Show code", "Show the action's code, from the file it is in here", partial(self.showActionCode, key, record["actionClass"]), True),
+                                         ("Add as last step", "Add it at the end of the pipeline's steps (or drag it there, or onto a step)",
                                           partial(self.pipelineDropped, ("action", (collection, name)), nSteps), pipeline is not None)])
         self.addPaneText(layout, inspect.cleandoc(record["actionClass"].__doc__ or "") or "No description.", heading="What it does")
         settings = False
@@ -9048,6 +9287,65 @@ class pglDatabaseViewer(QDialog):
         except Exception as error:
             self.addPaneText(layout, f"Could not show its settings: {pglMessages.formatError(error)}", problem=True)
         self.showCatalogPage(f"Action: {collection}.{name}", page, dialogs=settings)
+
+    # =====================================================================
+    @staticmethod
+    def actionSource(actionClass):
+        """An action class's code as it is here: {"name": module.qualname, "source", "path", "line": where it starts in path};
+        source None, with "note" saying why, if it cannot be read."""
+        import inspect
+        name = f"{actionClass.__module__}.{actionClass.__qualname__}"
+        try:
+            lines, line = inspect.getsourcelines(actionClass)
+            return dict(name=name, source="".join(lines), path=inspect.getsourcefile(actionClass), line=line)
+        except (OSError, TypeError) as error:
+            return dict(name=name, source=None, path=None, line=None, note=f"The code of {name} could not be read: {error}")
+
+    # =====================================================================
+    def showActionCode(self, key, actionClass):
+        """Show code (an action of a collection, or a pipeline step, in the Pipelines view): the action's code as it is here, with its
+        line numbers in its file, under Summary (back to its details, key), Copy code and Open in VS Code (its file, at its first line)."""
+        code = self.actionSource(actionClass)
+        source, path, line = code["source"], code["path"], code["line"]
+        page, layout = self.catalogPage([("◀  Summary", "Back to what the action is and its settings", partial(self.showCatalogDetails, key), True)])
+        row = layout.itemAt(0).layout()
+        # Copy code and Open in VS Code, after Summary
+        copyButton = QPushButton("Copy code")
+        copyButton.setAutoDefault(False)
+        copyButton.setToolTip("Copy the action's code to the clipboard")
+        copyButton.setEnabled(source is not None)
+        copyButton.clicked.connect(lambda: self.copyText(copyButton, source))
+        row.insertWidget(1, copyButton)
+        openButton = QPushButton("Open in VS Code")
+        openButton.setAutoDefault(False)
+        openButton.setToolTip(f"Open {path} in VS Code, at line {line}" if path else "Its file is not known")
+        openButton.setEnabled(bool(path))
+        openButton.clicked.connect(partial(self.openInEditor, path, line, f"the code of {code['name']}"))
+        row.insertWidget(2, openButton)
+        self.historyBlocks([{"type": "header", "text": "Code"},
+                            {"type": "facts", "rows": [("Code", code["name"]), ("File", f"{path}, line {line}" if path else "not known")], "code": True}], layout, page)
+        if source is None: self.addPaneText(layout, code["note"], problem=True)
+        else:
+            view = QLabel(self.codeHtml(source, line))
+            view.setObjectName("runPrint")
+            view.setTextFormat(Qt.RichText)
+            view.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+            view.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            view.setContentsMargins(8, 4, 8, 0)
+            # Copy buffer copies the code (without the line numbers)
+            view.setProperty("copyText", partial(str, source))
+            layout.addWidget(view)
+        self.showCatalogPage(f"Code: {code['name']}", page)
+        # long lines scroll sideways (the pane is not widened for them)
+        self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+
+    # =====================================================================
+    def openInEditor(self, path, line, what):
+        """Open a file in VS Code at a line; a box says why if it could not be opened (e.g. VS Code is not installed)."""
+        from .pglDialog import pglDialogs
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            opened = pglDialogs._openInEditor(path, line, what=what)
+        if not opened: QMessageBox.warning(self, "Open in VS Code", re.sub(r"^\(.*?\)\s*", "", warnings[-1]) if warnings else f"VS Code did not open {path}.")
 
     # =====================================================================
     def sessionMenu(self, record, position):
@@ -9075,6 +9373,13 @@ class pglDatabaseViewer(QDialog):
         if endedRun is not None:
             showRun = menu.addAction(f"Show run {endedRun['runID']}")
             showRun.setToolTip(f"How run {endedRun['runID']} ended, with its error and log")
+        # Apply action…, set apart: one action from PGL's action collections, run on the session as a pipeline is
+        menu.addSeparator()
+        applyAction = menu.addAction("Apply action…")
+        applyAction.setToolTip("Choose an action from an action collection, configure it and run it on the session, saving the result as a new checkpoint"
+                               if not deleted else "Undelete the session first")
+        applyAction.setEnabled(not deleted and self.connectedPostgres is not None)
+        menu.addSeparator()
         permissions = self.myAccount["permissions"] if self.myAccount is not None else None
         # Delete… (Undelete… once deleted), set apart, for logins with the remove permission
         deleteSession = undeleteSession = None
@@ -9110,6 +9415,7 @@ class pglDatabaseViewer(QDialog):
         chosen = menu.exec(position)
         if chosen is savePipeline: self.saveSessionPipeline(record)
         elif chosen is applyPipeline: self.applyPipeline(record)
+        elif chosen is applyAction: self.applyAction(record)
         elif chosen is not None and chosen is continueRun: self.continueRun(record)
         elif chosen is not None and chosen is showRun: self.showActionRunSession(endedRun)
         elif chosen is not None and chosen is deleteSession: self.deleteSessionFromMenu(record)
@@ -9127,6 +9433,57 @@ class pglDatabaseViewer(QDialog):
         if dialog.exec() != QDialog.Accepted: return
         pipelineID, name, checkpointName, runner = dialog.values()
         self.startRun(dict(pipeline=pipelineID, sessionID=sessionID, checkpointName=checkpointName), runner, f"Pipeline {name!r}", f"session {sessionID}", name=name, checkpointName=checkpointName)
+
+    # =====================================================================
+    def applyAction(self, record):
+        """Apply action… (a session's menu): an action chosen from the action collections and configured, in pglTraitsDialog, then where
+        it runs and the new checkpoint's name (as for Apply pipeline), then a run of it, as a pipeline of that one step not saved (its
+        recipe goes with the run, see pglActionRunner), started as Apply pipeline starts one (startRun)."""
+        sessionID, postgres = record["sessionID"], self.connectedPostgres
+        if postgres is None: return
+        collections = {}
+        for collection, collectionClass in self.actionCollections().items():
+            actions = [(name, actionClass) for _, group in collectionClass._actionGroups() for name, actionClass in group]
+            if actions: collections[collection] = actions
+        if not collections:
+            QMessageBox.information(self, "Apply action", "No action collections were found (pglActionCollection).")
+            return
+        # those applied last are chosen first
+        collection = self.preferences.value("applyActionCollection", self.actionCollection)
+        settings = _pglApplyActionSettings(collections, collection, self.preferences.value("applyAction"), self.configureAppliedAction)
+        dialog = _pglTraitsDialog(settings, parent=self, title=f"Apply action to session {sessionID}")
+        if dialog.exec() != QDialog.Accepted: return
+        chosen = dialog.settings
+        collection, name, _ = chosen.chosen()
+        self.preferences.setValue("applyActionCollection", collection)
+        self.preferences.setValue("applyAction", name)
+        pipeline = chosen.pipeline()
+        where = _pglRunOnDialog(self, "Run action", f"Run {collection}.{name} on session {sessionID}. It runs in a process of its own, which goes on if the "
+                                f"viewer is closed, and its result is saved as a new checkpoint after session {sessionID}. Meanwhile it shows as a box "
+                                "after the session; double-click that for what it is doing, or to cancel it.", name, postgres)
+        if where.exec() != QDialog.Accepted: return
+        checkpointName, runner = where.values()
+        self.startRun(dict(pipeline=pipeline, sessionID=sessionID, checkpointName=checkpointName), runner, f"Action {name!r}", f"session {sessionID}",
+                      name=name, checkpointName=checkpointName)
+
+    # =====================================================================
+    def configureAppliedAction(self, action, title, parent=None):
+        """Configure… in Apply action…: the action's settings in its dialog (as a pipeline step's); returns those changed, or None."""
+        from .pglPipeline import pglPipeline
+        names = pglPipeline._configurationNames(action)
+        if not names:
+            QMessageBox.information(parent or self, title, f"{title} has no settings: it runs as it is.")
+            return None
+        dialog = self.stepDialog(action, parent=parent or self, title=title)
+        if dialog.exec() != QDialog.Accepted: return None
+        edited = dialog.settings
+
+        def differs(first, second):
+            try:
+                return not bool(first == second)
+            except Exception:
+                return True  # e.g. arrays, which do not compare to one truth value
+        return {name: getattr(edited, name) for name in names if differs(getattr(edited, name), getattr(action, name))}
 
     # =====================================================================
     def continueRun(self, record):

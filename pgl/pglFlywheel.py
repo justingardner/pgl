@@ -1198,8 +1198,11 @@ class pglFlywheel:
         return downloaded
     
     # ========================================================================
-    def toMRI(self, *, cacheDirectory, dicom=False):
+    def toMRI(self, *, cacheDirectory=None, dicom=False):
         """Build deferred scan sources from the currently accepted selection.
+
+        cacheDirectory is the cache the files are kept in when read; None uses
+        the database settings' cacheDir (the session cache).
 
         Reads session/acquisition/file metadata, not NIfTI payloads.
         Pins the file versions observed during this call. Each scan's
@@ -1248,7 +1251,7 @@ class pglFlywheel:
         return self._pinSelectedMRI(selected, cacheDirectory=cacheDirectory, dicom=dicom)
 
     # ========================================================================
-    def _pinSelectedMRI(self, selected, *, cacheDirectory, dicom):
+    def _pinSelectedMRI(self, selected, *, cacheDirectory=None, dicom):
         """Prepare pinned scan records, including selections from several sessions."""
         import os
         from pathlib import Path
@@ -1257,6 +1260,13 @@ class pglFlywheel:
         from .pglProgress import pglProgress
 
         try:
+            if cacheDirectory is None:
+                # the database settings' cacheDir: the session cache
+                from .pglDatabase import pglDatabase
+                with pglMessages.collectWarnings():
+                    settings = pglDatabase.getSettings()
+                if settings is None: raise ValueError("there are no database settings, whose cacheDir holds the Flywheel files (pgl.databaseSettings())")
+                cacheDirectory = pglDatabase._resolveCacheDirectory(settings=settings)
             cacheText = os.fspath(cacheDirectory)
             if (
                 not isinstance(cacheText, str)

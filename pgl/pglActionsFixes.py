@@ -695,7 +695,7 @@ class pglActionsFixes(pglActionCollection):
         automatically save a checkpoint.
         """
 
-        runIndices = List(Int(), default_value=None, allow_none=True, help="Zero-based behavioral run indices; None repairs all explicitly matched runs")
+        runIndices = List(Int(), default_value=None, allow_none=True, textList=True, help="Zero-based behavioral run indices; None repairs all explicitly matched runs")
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
@@ -991,7 +991,7 @@ class pglActionsFixes(pglActionCollection):
             session = pglActionsFixes.fixVolumeTimes.execute(session=session)
         """
 
-        runIndices = List(Int(), default_value=None, allow_none=True, help="Zero-based behavioral run indices; None repairs all runs")
+        runIndices = List(Int(), default_value=None, allow_none=True, textList=True, help="Zero-based behavioral run indices; None repairs all runs")
         maxStd = Float(2.0, help="Largest allowed difference between a filled interval and the regular-interval mean, in standard deviations")
 
         def __init__(self, **kwargs):
@@ -1203,7 +1203,7 @@ class pglActionsFixes(pglActionCollection):
         """
 
         subjectID = Unicode("", help="Corrected subject ID")
-        runIndices = List(Int(), default_value=None, allow_none=True, help="Zero-based behavioral run indices to change; None changes all runs")
+        runIndices = List(Int(), default_value=None, allow_none=True, textList=True, help="Zero-based behavioral run indices to change; None changes all runs")
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)

@@ -3497,7 +3497,8 @@ class pglImportSettings(pglTraitSettings):
 
     name = Unicode("default", help="Display name for these import settings")
     experimentPath = Unicode("~/data", help="Root directory containing experiment data", isPath=True)
-    cacheDir = Unicode("~/data/pgl/cache", isPath=True, help="Local directory for materialized import data, including deferred Flywheel MRI files. Cached files are not automatically deleted.")
+    # no longer used (Flywheel files are kept in the database settings' cacheDir, the session cache): kept, hidden, so that saved profiles load as they are
+    cacheDir = Unicode("~/data/pgl/cache", isPath=True, visible=False, help="No longer used: Flywheel files are kept in the database settings' cacheDir.")
     # The dialog sends transient input directly to storeFlywheelApiKey().
     # The actual key must never be assigned to this settings trait.
     flywheelApiKey = Unicode("", hasSetButton=True, buttonFunction="storeFlywheelApiKey", buttonLabel="Store in keychain", isPassword=True, transientInput=True,

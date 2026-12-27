@@ -9133,8 +9133,8 @@ class pglDatabase(pglAccounts):
         if type(contractVersion) is not str or not contractVersion.startswith("pgl.raw."):
             raise ValueError("contractVersion must be a raw checkpoint contract.")
 
-        if sessionID is not None and (type(sessionID) is not int or not 0 < sessionID <= 9223372036854775807):
-            raise ValueError("sessionID must be a positive PostgreSQL bigint, or None.")
+        if sessionID is not None and (type(sessionID) is not int or not 0 <= sessionID <= 9223372036854775807):
+            raise ValueError("sessionID must be a nonnegative PostgreSQL bigint, or None.")
 
         if replacesSessionID is not None and (type(replacesSessionID) is not int or not 0 <= replacesSessionID <= 9223372036854775807):
             raise ValueError("replacesSessionID must be a nonnegative PostgreSQL bigint, or None.")
@@ -9196,8 +9196,8 @@ class pglDatabase(pglAccounts):
         _sessionID (private): insert this reserved identifier (a publication
         reservation's, OVERRIDING SYSTEM VALUE) rather than allocating one.
         """
-        if _sessionID is not None and (type(_sessionID) is not int or not 0 < _sessionID <= 9223372036854775807):
-            raise ValueError("_sessionID must be a positive PostgreSQL bigint, or None.")
+        if _sessionID is not None and (type(_sessionID) is not int or not 0 <= _sessionID <= 9223372036854775807):
+            raise ValueError("_sessionID must be a nonnegative PostgreSQL bigint, or None.")
         for label, value in (("createdBy", createdBy), ("parentSessionID", parentSessionID)):
             if type(value) is not int or not 0 <= value <= 9223372036854775807:
                 raise ValueError(f"{label} must be a nonnegative PostgreSQL bigint.")
@@ -16376,7 +16376,7 @@ class pglDatabase(pglAccounts):
         """
         from fsspec.implementations.local import LocalFileSystem
         local = LocalFileSystem(skip_instance_cache=True)
-        area, staging = cache.newUnsavedArea("matrices being saved")
+        area, staging = cache.newUnsavedArea("matrices being saved", name="matricesBeingSaved")
         cache.markSaved(area)
         source = cls._localMatrixBundle(matrix)
         if source is not None:

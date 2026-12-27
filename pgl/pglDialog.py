@@ -614,7 +614,12 @@ class _pglTraitsDialog(QDialog):
     contingentOn), to say why, e.g. "Run (subjectID not set)". An action button
     with runFunction="method" runs that method of the settings as method(ask=...)
     in a window showing what it prints, leaving the dialog open; ask(question) asks
-    yes or no there, and a False result is shown as not ready. itemColors
+    yes or no there, and a False result is shown as not ready. An action button
+    with clickFunction="method" calls that method of the settings (with no
+    arguments) and leaves the dialog open, e.g. to open another dialog from it.
+    Settings with okButtonLabel (e.g. "Run") show it on the OK button. A List of
+    numbers with textList=True is typed as text, e.g. "4, 5, 6" (blank: None,
+    shown as its patternHint). itemColors
     (a dict of each choice of an Enum or List dropdown to a color, e.g.
     {"red": "#e5534b"}) shows a swatch of its color beside each choice, and
     beside the one chosen.
@@ -661,6 +666,8 @@ class _pglTraitsDialog(QDialog):
 
             self.setWindowTitle(title)
             self.setStyleSheet(self._darkStyle())
+            # light text on dark for anything the style leaves to the palette, whatever the system's appearance
+            self.setPalette(self._darkPalette())
             # wrap long help tooltips; the filter goes away with the dialog
             QApplication.instance().installEventFilter(_pglToolTipFilter(self))
             self._selectedSettings = {}
@@ -677,8 +684,8 @@ class _pglTraitsDialog(QDialog):
                     checkbox = entry["widget"]
                     if isinstance(checkbox, QCheckBox):
                         checkbox.setStyleSheet(
-                            "QCheckBox { color: #000000; }"
-                            "QCheckBox:disabled { color: #6b7078; }"
+                            "QCheckBox { color: #ffffff; }"
+                            "QCheckBox:disabled { color: #9aa0a6; }"
                         )
 
             if readOnly:
@@ -817,6 +824,9 @@ class _pglTraitsDialog(QDialog):
     #########################################
     def _buildUI(self):
         formWidget = QWidget()
+        # drawn dark by the dialog's style (QWidget#traitForm), not by the system's appearance
+        formWidget.setObjectName("traitForm")
+        formWidget.setAttribute(Qt.WA_StyledBackground, True)
         self.formLayout = QFormLayout(formWidget)
 
         # give the form real breathing room
@@ -876,6 +886,8 @@ class _pglTraitsDialog(QDialog):
             buttonBox = QDialogButtonBox(QDialogButtonBox.Close)
         else:
             buttonBox = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            # okButtonLabel: what the OK button says (e.g. "Run")
+            if getattr(self.settings, "okButtonLabel", None): buttonBox.button(QDialogButtonBox.Ok).setText(str(self.settings.okButtonLabel))
         buttonBox.accepted.connect(self._onOk)
         buttonBox.rejected.connect(self._onCancel)
 
@@ -1061,6 +1073,10 @@ class _pglTraitsDialog(QDialog):
         # Unicode / Path
         elif isinstance(trait, Unicode):
             self._addText(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
+
+        # List of numbers typed as text (textList=True), e.g. scan indices "4, 5, 6"
+        elif isinstance(trait, List) and trait.metadata.get("textList", False):
+            self._addTextList(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
 
         # List with a plot button
         elif isinstance(trait, List) and trait.metadata.get("hasPlotButton", False):
@@ -2333,7 +2349,8 @@ class _pglTraitsDialog(QDialog):
         reopen this one (see pglLauncher). With runFunction="method" it instead runs
         that method of the settings (of the profile shown, in a settings list) as
         method(ask=...), in a window that shows what it prints (_pglRunOutputDialog),
-        and the dialog stays open.
+        and the dialog stays open. With clickFunction="method" it calls that method
+        (no arguments) and the dialog stays open, e.g. to open another dialog.
         """
         button = QPushButton(trait.metadata.get("traitDisplayName", traitName))
         # buttonStyle "run": a double height green button for starting things
@@ -2346,8 +2363,19 @@ class _pglTraitsDialog(QDialog):
 
         # runFunction: run that method of the settings (the profile shown) in a window showing its output, leaving the dialog open
         runFunction = trait.metadata.get("runFunction")
+        # clickFunction: call that method of the settings (e.g. to open another dialog), leaving the dialog open
+        clickFunction = trait.metadata.get("clickFunction")
 
         def onClick():
+            if clickFunction:
+                owner = object.__getattribute__(settingsObject, "_target") if isinstance(settingsObject, _RetargetableProxy) else settingsObject
+                method = getattr(owner, clickFunction, None)
+                if not callable(method):
+                    pglMessages.warning(f"Button {traitName}: clickFunction {clickFunction} is not a method of {type(owner).__name__}. Add that method, or remove clickFunction.")
+                    return
+                method()
+                self._refreshContingencies()
+                return
             if runFunction:
                 owner = object.__getattribute__(settingsObject, "_target") if isinstance(settingsObject, _RetargetableProxy) else settingsObject
                 method = getattr(owner, runFunction, None)
@@ -2546,6 +2574,62 @@ class _pglTraitsDialog(QDialog):
 
         # Enabled/visible metadata applies to the entire row.
         self._register(traitName, trait, row, setter, layout, settingsKey)
+
+    # ================================================================
+    def _addTextList(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
+        """A List of numbers (textList=True; its items Int or Float) typed as text, separated by commas or spaces, e.g. "4, 5, 6". Blank is
+        None when the trait allows it (else an empty list), with patternHint (else "None") shown while it is blank. Text that is not a
+        list of numbers, or that the trait refuses (e.g. Int(min=0)), is marked and keeps the dialog from closing with OK."""
+        import re
+        from PySide6.QtCore import QRegularExpression
+        from PySide6.QtGui import QRegularExpressionValidator
+        isFloat = isinstance(getattr(trait, "_trait", None), Float)
+        number = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?" if isFloat else r"-?\d+"
+        pattern = rf"\s*(?:{number}\s*(?:,\s*|\s+))*(?:{number})?\s*"
+        allowNone = bool(getattr(trait, "allow_none", False))
+
+        def show(value):
+            return ", ".join(str(item) for item in value) if value else ""
+
+        def parse(text):
+            """The value typed: a list of numbers, None (blank, when allowed); raises ValueError if it is not one the trait takes."""
+            pieces = [piece for piece in re.split(r"[\s,]+", text.strip()) if piece]
+            if re.fullmatch(pattern, text) is None: raise ValueError("not a list of numbers")
+            value = [float(piece) if isFloat else int(piece) for piece in pieces] if pieces else (None if allowNone else [])
+            trait.validate(settingsObject, value)
+            return value
+
+        def valid():
+            try:
+                parse(edit.text())
+                return True
+            except Exception:
+                return False
+
+        edit = QLineEdit(show(current))
+        edit.setAlignment(Qt.AlignCenter)
+        edit.setToolTip(helpText)
+        edit.setValidator(QRegularExpressionValidator(QRegularExpression(pattern), edit))
+        hint = trait.metadata.get("patternHint") or ("None" if allowNone else "")
+        if hint: edit.setPlaceholderText(hint)
+
+        def onChange(text):
+            _pglSetStyleProperty(edit, "invalid", not valid())
+            if self._updatingWidget or not valid(): return
+            self._commit(settingsObject, traitName, parse(text))
+
+        edit.textChanged.connect(onChange)
+        self._patternFields.append({"edit": edit, "pattern": pattern, "hint": hint or "a list of numbers, e.g. 4, 5, 6", "traitName": traitName, "check": valid})
+
+        def setter(value):
+            wasBlocked = edit.blockSignals(True)
+            try:
+                edit.setText(show(value))
+            finally:
+                edit.blockSignals(wasBlocked)
+            _pglSetStyleProperty(edit, "invalid", not valid())
+
+        self._register(traitName, trait, edit, setter, layout, settingsKey)
 
     def _makePathBrowseButton(self, edit, traitName, trait):
         """Create a Browse button using existing path trait metadata.
@@ -3261,7 +3345,8 @@ class _pglTraitsDialog(QDialog):
         for field in self._patternFields:
             edit = field["edit"]
             if not edit.isVisibleTo(self) or not edit.isEnabled(): continue
-            if re.fullmatch(field["pattern"], edit.text()) is None:
+            # a field's own check (e.g. a list of numbers the trait takes, _addTextList), else its pattern
+            if (not field["check"]()) if field.get("check") else re.fullmatch(field["pattern"], edit.text()) is None:
                 _pglSetStyleProperty(edit, "invalid", True)
                 edit.setFocus()
                 QToolTip.showText(edit.mapToGlobal(QPoint(0, edit.height())), f"Enter {field['hint'] or 'text matching ' + field['pattern']}", edit)
@@ -3279,6 +3364,21 @@ class _pglTraitsDialog(QDialog):
     #########################################
     # Style
     #########################################
+    @staticmethod
+    def _darkPalette():
+        """The dialog's palette: white text on dark gray (what its style sheet does not color itself follows it)."""
+        from PySide6.QtGui import QPalette
+        palette = QPalette()
+        for role, color in ((QPalette.Window, "#1e1f22"), (QPalette.WindowText, "#ffffff"), (QPalette.Base, "#2b2d31"), (QPalette.AlternateBase, "#26282c"),
+                            (QPalette.Text, "#eaecef"), (QPalette.Button, "#34373c"), (QPalette.ButtonText, "#eaecef"), (QPalette.BrightText, "#ffffff"),
+                            (QPalette.Highlight, "#3d6fd1"), (QPalette.HighlightedText, "#ffffff"), (QPalette.PlaceholderText, "#8a8f98"),
+                            (QPalette.ToolTipBase, "#f5f5f7"), (QPalette.ToolTipText, "#1d1d1f"), (QPalette.Link, "#6aa0ff")):
+            palette.setColor(role, QColor(color))
+        for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+            palette.setColor(QPalette.Disabled, role, QColor("#9aa0a6"))
+        return palette
+
+    # =====================================================================
     @staticmethod
     def _darkStyle():
         return """
@@ -3304,9 +3404,12 @@ class _pglTraitsDialog(QDialog):
             font-size: 13px;
         }
         #traitLabel, #rowInternalLabel {
-            color: #000000;
+            color: #ffffff;
             font-weight: 600;
         }
+        #traitLabel:disabled, #rowInternalLabel:disabled { color: #c4c8ce; }
+        /* the form: dark whatever the system's appearance, so its white text reads */
+        QWidget#traitForm { background-color: #1e1f22; }
 
         QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
             background-color: #2b2d31;
@@ -3323,7 +3426,7 @@ class _pglTraitsDialog(QDialog):
         }
         QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
         QComboBox:disabled  {
-            color: #6b7078;
+            color: #9aa0a6;
             background-color: #232427;
         }
         QSpinBox::up-button, QDoubleSpinBox::up-button {
@@ -3979,7 +4082,7 @@ class _pglTraitsDialog(QDialog):
                 label = QLabel(displayName(entry))
                 label.setToolTip(self._helpText(entry["traitName"], entry["trait"]))
                 # match the checkbox descriptions beside it
-                label.setStyleSheet("QLabel { color: #000000; } QLabel:disabled { color: #6b7078; }")
+                label.setStyleSheet("QLabel { color: #ffffff; } QLabel:disabled { color: #9aa0a6; }")
                 label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
                 unitLayout.addWidget(label)
                 _pglEnabledMirror(control, label)
@@ -4198,10 +4301,14 @@ class _pglPaneHandle(QSplitterHandle):
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.splitter().rememberPaneSize()
-            tab = self.splitter().tab
-            if tab.geometry().contains(event.position().toPoint()):
+            if self.tabAt(event.position().toPoint()) is not None:
                 self.tabPressPosition = event.globalPosition().toPoint()
         super().mousePressEvent(event)
+
+    # =====================================================================
+    def tabAt(self, point):
+        """The splitter's arrow (its tab, or the one that fills the window with the pane) at point, if one is shown there."""
+        return next((tab for tab in self.splitter().tabs() if tab.isVisible() and tab.geometry().contains(point)), None)
 
     # =====================================================================
     def mouseMoveEvent(self, event):
@@ -4217,14 +4324,16 @@ class _pglPaneHandle(QSplitterHandle):
         super().mouseReleaseEvent(event)
         if event.button() == Qt.LeftButton and self.tabPressPosition is not None:
             self.tabPressPosition = None
-            tab = self.splitter().tab
-            if tab.geometry().contains(event.position().toPoint()):
-                tab.click()
+            tab = self.tabAt(event.position().toPoint())
+            if tab is not None: tab.click()
 
 
 class _pglPaneSplitter(QSplitter):
     """A pane at the top or bottom (Qt.Vertical) or right (Qt.Horizontal) of a workspace, with an arrow on the divider
-    that collapses and reopens it; drag the divider to resize.
+    that collapses and reopens it; drag the divider to resize. A pane that can cover the workspace has a second arrow
+    beside it (above it on a vertical divider, to its left on a horizontal one), pointing at the workspace, that opens
+    the pane over the whole workspace (fillPane), shown while the pane is open. From either end, collapsed or over the
+    whole workspace, the one arrow shown opens the pane halfway; once it is open, the arrows take it to either end.
 
     bottom puts a Qt.Vertical pane below the workspace instead of above it.
     paneName names the pane in tooltips and saved preferences (default "top", "bottom" or "right").
@@ -4253,21 +4362,38 @@ class _pglPaneSplitter(QSplitter):
         self.setStretchFactor(1 - self.paneIndex, 1)
         self.setHandleWidth(14)
         handle = self.handle(1)
-        self.tab = QToolButton(handle)
-        self.tab.setObjectName("paneTab")
-        self.tab.setAutoRaise(True)
-        # The whole divider owns the drag gesture, including the arrow.
-        self.tab.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.tab.setFixedSize(36 if vertical else 14, 14 if vertical else 36)
-        layout = QHBoxLayout(handle)
+        def arrow():
+            tab = QToolButton(handle)
+            tab.setObjectName("paneTab")
+            tab.setAutoRaise(True)
+            # The whole divider owns the drag gesture, including the arrow.
+            tab.setAttribute(Qt.WA_TransparentForMouseEvents)
+            tab.setFixedSize(36 if vertical else 14, 14 if vertical else 36)
+            return tab
+        self.tab = arrow()
+        # the pane over the whole workspace: an arrow pointing at the workspace, before the first one (above it, or to its left)
+        self.fillTab = arrow() if self.workspaceCollapsible else None
+        layout = QHBoxLayout(handle) if vertical else QVBoxLayout(handle)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addStretch(1)
+        if self.fillTab is not None:
+            self.fillTab.setArrowType(Qt.UpArrow if bottom else Qt.LeftArrow)
+            layout.addWidget(self.fillTab, alignment=Qt.AlignCenter)
+            self.fillTab.clicked.connect(self.fillPane)
         layout.addWidget(self.tab, alignment=Qt.AlignCenter)
+        layout.addStretch(1)
         self.tab.clicked.connect(self.togglePane)
         self.splitterMoved.connect(self.updateTab)
 
         sizes = [initialSize, 480] if top else [480 if vertical else 680, initialSize]
         self.setSizes(sizes)
         self.updateTab()
+
+    # =====================================================================
+    def tabs(self):
+        """Its arrows: the one that collapses and reopens the pane, and the one that fills the window with it (if it has one)."""
+        return [tab for tab in (self.fillTab, self.tab) if tab is not None]
 
     # =====================================================================
     def createHandle(self):
@@ -4303,18 +4429,28 @@ class _pglPaneSplitter(QSplitter):
 
     # =====================================================================
     def togglePane(self):
+        """The first arrow: collapse an open pane; from either end (collapsed, or over the whole workspace), open it halfway."""
         sizes = self.sizes()
         total = sum(sizes)
-        if sizes[1 - self.paneIndex] == 0:
-            # the pane fills the window: bring the sessions back beside it
-            size = min(self.savedSize, max(total - 160, 0))
-        elif sizes[self.paneIndex]:
+        if sizes[1 - self.paneIndex] and sizes[self.paneIndex]:
             self.rememberPaneSize()
             size = 0
         else:
-            size = min(self.savedSize, total)
+            size = total // 2
         sizes[self.paneIndex] = size
         sizes[1 - self.paneIndex] = total - size
+        self.setSizes(sizes)
+        self.updateTab()
+
+    # =====================================================================
+    def fillPane(self):
+        """Open the pane over the whole workspace (its first arrow then opens it halfway); a collapsed pane opens halfway."""
+        sizes = self.sizes()
+        if sizes[1 - self.paneIndex] == 0: return
+        self.rememberPaneSize()
+        total = sum(sizes)
+        size = total if sizes[self.paneIndex] else total // 2
+        sizes[self.paneIndex], sizes[1 - self.paneIndex] = size, total - size
         self.setSizes(sizes)
         self.updateTab()
 
@@ -4338,13 +4474,19 @@ class _pglPaneSplitter(QSplitter):
         expanded = self.sizes()[self.paneIndex] > 0
         self.tab.setArrowType(self.closeArrow if expanded else self.openArrow)
         if self.sizes()[1 - self.paneIndex] == 0:
-            # the pane fills the window; the arrow (pointing away from it) brings the sessions back
-            label, tip = f"Show {self.workspaceName}", f"Drag to resize. Click the arrow to show {self.workspaceName} again."
+            # the pane fills the window; the arrow (pointing away from it) brings the sessions back, with the pane halfway
+            label, tip = f"Show {self.workspaceName}", f"Drag to resize. Click the arrow to show {self.workspaceName} again, with the {self.paneName} pane halfway."
         else:
             action = "Collapse" if expanded else "Open"
             drag = f" Drag all the way {self.hideDirection} to hide {self.workspaceName}." if self.workspaceCollapsible else ""
-            label, tip = f"{action} {self.paneName} pane", f"Drag to resize.{drag} Click the arrow to {action.lower()} the {self.paneName} pane."
+            label, tip = f"{action} {self.paneName} pane", f"Drag to resize.{drag} Click the arrow to {'collapse' if expanded else 'open'} the {self.paneName} pane{'' if expanded else ' halfway'}."
         self.tab.setAccessibleName(label)
+        if self.fillTab is not None:
+            # shown while the pane is open and does not fill the window (collapsed, its one arrow opens it halfway)
+            filled = self.sizes()[1 - self.paneIndex] == 0
+            self.fillTab.setVisible(expanded and not filled)
+            self.fillTab.setAccessibleName(f"Open the {self.paneName} pane over {self.workspaceName}")
+            if expanded and not filled: tip += f" Click the {'up' if self.paneIndex == 1 and self.orientation() == Qt.Vertical else 'left'} arrow before it to open the {self.paneName} pane over {self.workspaceName}."
         self.handle(1).setToolTip(tip)
 
 
@@ -7159,36 +7301,41 @@ responsePath.write_text(json.dumps(response), encoding="utf-8")
 
         for name in ("code", "code-insiders", "cursor", "codium", "windsurf"):
             if command := shutil.which(name): return command
+        # an app started from the Dock or Finder (e.g. the database viewer) may not have code on its PATH: VS Code's own copy of it on macOS
+        if sys.platform == "darwin":
+            for app in (Path("/Applications"), Path.home() / "Applications"):
+                if (app / "Visual Studio Code.app/Contents/Resources/app/bin/code").is_file(): return str(app / "Visual Studio Code.app/Contents/Resources/app/bin/code")
         return None
 
     # ========================================================================
     @staticmethod
-    def _openInEditor(path):
-        """Open path in the VS Code-family editor running this kernel.
+    def _openInEditor(path, line=None, *, what="the notebook"):
+        """Open path in the VS Code-family editor running this kernel (else VS Code), at line if given.
 
         Returns True when the editor accepted the file. Otherwise prints the
-        path to open by hand and returns False.
+        path to open by hand and returns False. what names the file in what is said.
         """
         import os
 
         path = Path(path).resolve()
         command = pglDialogs._editorCommand()
         if command is None:
-            pglMessages.warning(f"Could not find a VS Code-family editor to open the notebook. Open it yourself: {path}", level=1)
+            pglMessages.warning(f"Could not find VS Code (or a VS Code-family editor) to open {what}. Install VS Code, or open it yourself: {path}" + (f", line {line}" if line else ""), level=1)
             return False
 
         # The launcher must start fresh rather than as the kernel's Electron
         # host, which ELECTRON_RUN_AS_NODE inherited from VS Code would cause.
         environment = {key: value for key, value in os.environ.items() if key != "ELECTRON_RUN_AS_NODE"}
         try:
-            result = subprocess.run([command, "--reuse-window", str(path)], env=environment, capture_output=True, text=True, timeout=30)
+            target = ["-g", f"{path}:{int(line)}"] if line else [str(path)]
+            result = subprocess.run([command, "--reuse-window", *target], env=environment, capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired) as error:
             result = None
             reason = str(error)
         else:
             reason = (result.stderr or result.stdout).strip()[-500:]
         if result is None or result.returncode != 0:
-            pglMessages.warning(f"The editor did not open the notebook ({reason or 'no details'}). Open it yourself: {path}", level=1)
+            pglMessages.warning(f"The editor did not open {what} ({reason or 'no details'}). Open it yourself: {path}", level=1)
             return False
         return True
 

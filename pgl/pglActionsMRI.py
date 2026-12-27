@@ -336,11 +336,10 @@ end
         """
 
         nVolumes = Int(2, min=1, help="Number of volumes to remove from the start of each run")
-        scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Zero-based matched MRI scans; None uses every scan matched to a run")
+        scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Zero-based matched MRI scans; None uses every scan matched to a run")
         outputName = Unicode("steadyStateRemoval", help="Name of the product recording the removed volumes and the signal figure")
         outputLabel = Unicode("Steady-state volumes removed", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         showFigure = Bool(True, help="Display the signal figure after success")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl")
 
         # Volumes read for the figure, as a multiple of nVolumes.
         plotFactor = 5
@@ -522,7 +521,7 @@ end
                 # the local cache; later stages may be stored remotely and slow.
                 # Volumes already removed are left out, so this starts at the
                 # first volume this run will remove.
-                matrix = session.mri.getDataMatrix(record["scanIndex"], source="raw", cacheDirectory=self.cacheDirectory)
+                matrix = session.mri.getDataMatrix(record["scanIndex"], source="raw")
                 if matrix is None: raise ValueError(f"Scan {record['scanIndex']}: the acquisition is unavailable.")
                 try:
                     data = matrix.requireData()
@@ -539,7 +538,7 @@ end
                     scanRecord = next((item for item in product.get("metadata", {}).get("scans", []) if item.get("scanUUID") == record["scanUUID"]), None)
                     if scanRecord is None or list(scanRecord["spatialShape"]) != shape: continue
                     resolved = pglProductSelector(productID=product["productID"], kind="brainMask").resolve(session)
-                    path = resolved.getFile(role=scanRecord["maskRole"], cacheDirectory=self.cacheDirectory) if resolved is not None else None
+                    path = resolved.getFile(role=scanRecord["maskRole"]) if resolved is not None else None
                     if path is None: continue
                     mask = np.asanyarray(nib.load(str(path)).dataobj).reshape(-1, order="C") != 0
                     maskName = product["name"]
@@ -639,9 +638,6 @@ end
         # Summarize, remove the volumes and triggers, and register the product
         ################################################################
         def _run(self, session):
-            import os
-            import tempfile
-            from pathlib import Path
 
             from .pglExternalTools import pglExternalTool
             from .pglPipeline import pglActionStatus
@@ -659,9 +655,8 @@ end
 
             # Summarize the signal before changing anything.
             signals, maskDescription = self._signalSummary(session, plan)
-            cacheRoot = Path.home() / ".cache" / "pgl" if self.cacheDirectory is None else Path(os.fspath(self.cacheDirectory)).expanduser().absolute()
-            (cacheRoot / "steadyState").mkdir(parents=True, exist_ok=True)
-            workspace = Path(tempfile.mkdtemp(prefix="steadyState-", dir=cacheRoot / "steadyState"))
+            # in the session's working folder in the cache (pglSession._workingFolder)
+            workspace = session._workingFolder("steadyState")
             figurePath = workspace / "steadyState.png"
             self._signalFigure(plan, signals, maskDescription, figurePath)
 
@@ -759,7 +754,7 @@ end
             nAffected = self._executionApplication.get("nAffectedProducts", 0)
             if nAffected: pglMessages.message(f"{nAffected} existing product(s) may need recomputing (listed in the plan above).")
             pglMessages.message("Use session.saveSession() to save the change in a new checkpoint.")
-            if self.showFigure: product.display(cacheDirectory=self.cacheDirectory)
+            if self.showFigure: product.display()
 
         ################################################################
         # Show the saved signal figure
@@ -802,7 +797,7 @@ end
         """
 
         destination = Unicode("", isPath=True, pathType="directory", help="Local parent directory for the session-named mrTools folder. Missing directories are created.")
-        scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Ordered zero-based MRI scan indices. None uses the saved scan/run matches.")
+        scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Ordered zero-based MRI scan indices. None uses the saved scan/run matches.")
         anatomyScanIndex = Int(default_value=None, min=0, allow_none=True, help="Zero-based index of the anatomical acquisition. None exports all labeled anatomies.")
         anatomyFile = Unicode("", isPath=True, pathType="file", help="Optional local anatomical NIfTI in place of a scan from the session.")
         exportStimVolumes = Bool(True, help="Export stimulus timing (stimvols) for each scan with usable matched behavioral timing: one pooled stimulus condition, plus the variables stimulusVsBlank and allStimuli for mrTools analyses.")
@@ -1604,16 +1599,15 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
         subjectLabel = Unicode(default_value=None, allow_none=True, help="BIDS subject label; None uses the session subject ID without punctuation")
         sessionLabel = Unicode(default_value=None, allow_none=True, help="BIDS session label; None uses the acquisition date as YYYYMMDD")
         outputLabel = Unicode("BIDS dataset export", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
-        scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Matched functional scans to export; None exports every matched scan")
+        scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Matched functional scans to export; None exports every matched scan")
         taskName = Unicode(default_value=None, allow_none=True, help="Behavioral task for the events; None uses each run's main task")
         segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based segment whose start is each event onset; None uses trial START")
         anatomy = Bool(True, help="Export anatomical scans to anat/")
-        anatomyScanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Anatomical scans to export; None finds them by name")
+        anatomyScanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Anatomical scans to export; None finds them by name")
         fieldMaps = Bool(True, help="Export reverse phase-encode and spin-echo EPI scans to fmap/")
         derivatives = Bool(False, help="Also export the current motion-corrected images and motion parameters to derivatives/pgl")
         authors = List(Unicode(), default_value=None, allow_none=True, help="Dataset authors for dataset_description.json, one name per entry")
         license = Unicode(default_value=None, allow_none=True, help="Dataset license for dataset_description.json, for example 'CC0' or 'PDDL'")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override")
 
         bidsVersion = "1.10.0"
 
@@ -1794,6 +1788,15 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
             if dims is None or (len(dims) > 3 and dims[3] > 1) or min(dims[:3]) < 32: return None
             text = " ".join(str(value) for value in (scan.name, scan.sidecar.get("SeriesDescription"), scan.sidecar.get("ProtocolName")) if value).lower()
             if re.search(r"scout|localizer|b1map|flash", text): return None
+            return pglActionsMRI.exportBIDS._anatomyKindFromText(text)
+
+        # ==============================================================
+        @staticmethod
+        def _anatomyKindFromText(text):
+            """Return (suffix, ((entity, value), ...)) for an anatomy recognized by its lowercase name text (scan name, series
+            description, protocol), or None. Also used to find the scan a brain mask is computed in (mriBrainMaskAFNI)."""
+            import re
+
             if "mp2rage" in text:
                 if re.search(r"inv-?1(?![0-9])", text): return ("MP2RAGE", (("inv", "1"),))
                 if re.search(r"inv-?2(?![0-9])", text): return ("MP2RAGE", (("inv", "2"),))
@@ -1988,7 +1991,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
                     if record["motion"]:
                         product, item = record["motion"]
                         resolved = pglProductSelector(productID=product["productID"], kind="rigidMotion").resolve(session)
-                        parametersFile = resolved.getFile(role=item["motionParametersRole"], cacheDirectory=self.cacheDirectory) if resolved is not None else None
+                        parametersFile = resolved.getFile(role=item["motionParametersRole"]) if resolved is not None else None
                         if parametersFile is None: raise ValueError(f"Scan {record['scanIndex']}: the motion parameters could not be retrieved.")
                         parameters = np.loadtxt(parametersFile, ndmin=2)
                         if parameters.shape[0] != item["volumeCount"]: raise ValueError(f"Scan {record['scanIndex']}: the motion parameters do not have one row per volume.")
@@ -2531,6 +2534,41 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if answer is True: return self.analysisName
             if isinstance(answer, tuple): return answer[1]
             return None
+
+    ################################################################
+    # The scans linked to runs, and a scan's volume count
+    ################################################################
+    @staticmethod
+    def _linkedScanIndices(session, what):
+        """The MRI scans linked to behavioral runs (the saved scan/run matches), in order, for an action whose scanIndices is None
+        (resolved when it runs). Raises ValueError, saying what to do, when there are none: what (e.g. "Motion estimation") stops."""
+        matches = session.getScanRunMatches() if session.scanRunCorrespondence is not None else []
+        if not matches:
+            raise ValueError(f"{what} has no scans to run on: scanIndices is None (every scan linked to a run), and no MRI scans are linked to behavioral "
+                             "runs in this session. Link them first with pglActionsMRI.matchScansToRuns (or session.setScanRunMatches()), or set "
+                             "scanIndices to the scans to use, e.g. 4, 5, 6.")
+        return sorted(scanIndex for scanIndex, _ in matches)
+
+    # ==============================================================
+    @staticmethod
+    def _scanVolumeCount(session, scanIndex):
+        """The number of volumes of an MRI scan, from its acquisition header (never its data). Raises ValueError if it cannot be read."""
+        from .pglMRI import pglMRINiftiMetadata
+        scan = session.mri.scans[scanIndex]
+        snapshot = scan.sourceMetadata.get("nifti")
+        if snapshot is None:
+            if scan._backing is not None: snapshot = pglMRINiftiMetadata.readBacking(scan._backing)
+            elif scan.localPath: snapshot = pglMRINiftiMetadata.read(scan.localPath)
+            else: raise ValueError("No acquisition header or source.")
+        dimensions = snapshot["fields"].get("dim")
+        if (
+            not isinstance(dimensions, list) or not dimensions
+            or type(dimensions[0]) is not int or dimensions[0] not in (3, 4)
+            or len(dimensions) <= dimensions[0]
+            or any(type(size) is not int or size <= 0 for size in dimensions[1:dimensions[0] + 1])
+        ):
+            raise ValueError("Unsupported or invalid image dimensions; expected a valid 3D/4D image.")
+        return dimensions[4] if dimensions[0] == 4 else 1
 
     ################################################################
     # Select acquisitions without imposing geometry relationships
@@ -3260,7 +3298,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
     ################################################################
     @staticmethod
     @operationProgress("Applying MRI motion correction")
-    def _applyWithinRunMotion(action, session, productRecord, *, outputName, cacheDirectory=None, runAlignmentRecord=None, outputLabel=None):
+    def _applyWithinRunMotion(action, session, productRecord, *, outputName, runAlignmentRecord=None, outputLabel=None):
         """Apply exact acquisition-based motion and publish Zarr replacements.
 
         Supports interpreted within-run motion and optional matching-grid
@@ -3299,7 +3337,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         Acquisition sources must remain immutable throughout processing.
         """
         _progress = currentProgress()
-        import os
         import time
         from copy import deepcopy
         from pathlib import Path
@@ -3330,18 +3367,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             or any(character in outputName for character in ("\x00", "\n", "\r"))
         ):
             raise ValueError("outputName must be a nonblank string without NUL or newlines.")
-
-        def localCachePath(value):
-            text = os.fspath(value)
-            if (
-                not isinstance(text, str) or not text.strip()
-                or "://" in text or "::" in text
-                or any(character in text for character in ("\x00", "\n", "\r"))
-            ):
-                raise ValueError("cacheDirectory must be an ordinary local path.")
-            return Path(text).expanduser().absolute()
-
-        explicitCache = None if cacheDirectory is None else localCachePath(cacheDirectory)
 
         for entry in session.actionHistory:
             if entry.actionStatus != pglActionStatus.SUCCESS: continue
@@ -3390,19 +3415,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if len(positions.get(scanUUID, [])) != 1:
                 raise ValueError("A motion acquisition is absent or ambiguous in the current MRI collection.")
 
-        if explicitCache is not None:
-            outputCache = explicitCache
-        else:
-            scanCaches = {
-                session.mri.scans[positions[scanUUID][0]]._cacheDirectory
-                for scanUUID in selectedUUIDs
-                if session.mri.scans[positions[scanUUID][0]]._cacheDirectory
-            }
-            outputCache = (
-                localCachePath(next(iter(scanCaches)))
-                if len(scanCaches) == 1 else
-                Path.home() / ".cache" / "pgl"
-            )
+        # uncompressed sources and corrected images: in the session's working folder in the cache (pglSession._workingFolder)
+        outputCache = session._workingFolder("motionCorrection")
 
         statusOutput(f"Motion working cache: {outputCache}", flush=True)
         statusOutput("Compressed sources will be expanded once; allow space for uncompressed inputs and corrected Zarr outputs.", flush=True)
@@ -3425,10 +3439,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if attachment is None or any(attachment.get(key) != value for key, value in expected.items()):
                 raise ValueError(f"Motion artifact {role!r} is missing or has a different identity.")
 
-            path = session.getDerivedFile(
-                artifact["attachmentName"],
-                cacheDirectory=cacheDirectory,
-            )
+            path = session.getDerivedFile(artifact["attachmentName"])
             if path is None:
                 raise ValueError(f"Motion artifact {role!r} could not be retrieved.")
             path = Path(path)
@@ -3503,7 +3514,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     )
 
                 statusOutput("  Resolving original acquisition and checking its identity/header.", flush=True)
-                source = progressCall(_progress, 0.04 + 0.16 * scanPosition / len(selectedUUIDs), 0.04 + 0.16 * (scanPosition + 1) / len(selectedUUIDs), f"Preflight scan {scanIndex} — retrieving and verifying acquisition", pglActionsMRI._resolveImageSource, session, {"schemaVersion": 1, "kind": "acquisition", "scanUUID": scanUUID}, expectedMotionSource=motion, cacheDirectory=cacheDirectory)
+                source = progressCall(_progress, 0.04 + 0.16 * scanPosition / len(selectedUUIDs), 0.04 + 0.16 * (scanPosition + 1) / len(selectedUUIDs), f"Preflight scan {scanIndex} — retrieving and verifying acquisition", pglActionsMRI._resolveImageSource, session, {"schemaVersion": 1, "kind": "acquisition", "scanUUID": scanUUID}, expectedMotionSource=motion)
                 count = source["volumeCount"]
 
                 matrices = readWithinRunMatrices(motion)
@@ -3840,7 +3851,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
         The inherited _run() coordinates _estimate() and _apply().
         """
-        scanIndices = List(Int(), default_value=None, allow_none=True, help="Zero-based MRI scan indices; None uses saved scan/run matches or opens selection.")
+        scanIndices = List(Int(), default_value=None, allow_none=True, textList=True, patternHint="blank: every scan linked to a run", help="Zero-based MRI scan indices, e.g. 4, 5, 6; None (blank) uses every scan linked to a run (saved scan/run matches) when it runs, or, configured with a session without matches, opens a selection")
         referenceVolume = Union([Int(min=0), Enum(["mid", "middle", "first", "last"])], default_value="mid", help="Reference within each scan's kept volumes (after steady-state removal): mid (default), middle, first, last, or a zero-based index into the kept volumes.")
         twoPass = Bool(True, help="Use AFNI two-pass motion estimation.")
         outputName = Unicode("motion", help="Name of the motion-estimation product.")
@@ -3849,7 +3860,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         correctedOutputLabel = Unicode("Motion-corrected images", help="Readable title of the corrected-image product, shown in the database viewer's history.")
         showMotion = Bool(True, help="Display motion plots after successful execution.")
         afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory; None uses ordinary discovery.")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
         timeout = Float(default_value=None, allow_none=True, help="Per-scan estimation timeout in seconds.")
 
         ################################
@@ -3865,7 +3875,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             Single-volume acquisitions are omitted.
             Returns False on cancellation or unavailable selection.
             """
-            from .pglMRI import pglMRINiftiMetadata
             from .pglPipeline import pglActionStatus
             from .pglSession import pglSession
 
@@ -3890,8 +3899,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 return self.isConfigured()
 
             if session is None:
-                pglMessages.warning("Supply session to select MRI scans, or configure explicit scanIndices.", level=1)
-                return False
+                # e.g. a pipeline step: the scans linked to runs are found when it runs (_estimate)
+                super().configure()
+                return self.isConfigured()
 
             matchedIndices = (
                 None
@@ -3914,26 +3924,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 scan = session.mri.scans[scanIndex]
 
                 try:
-                    # Read acquisition headers only, never scan.data.
-                    snapshot = scan.sourceMetadata.get("nifti")
-                    if snapshot is None:
-                        if scan._backing is not None:
-                            snapshot = pglMRINiftiMetadata.readBacking(scan._backing)
-                        elif scan.localPath:
-                            snapshot = pglMRINiftiMetadata.read(scan.localPath)
-                        else:
-                            raise ValueError("No acquisition header or source.")
-
-                    dimensions = snapshot["fields"].get("dim")
-                    if (
-                        not isinstance(dimensions, list) or not dimensions
-                        or type(dimensions[0]) is not int or dimensions[0] not in (3, 4)
-                        or len(dimensions) <= dimensions[0]
-                        or any(type(size) is not int or size <= 0 for size in dimensions[1:dimensions[0] + 1])
-                    ):
-                        raise ValueError("Unsupported or invalid image dimensions; expected a valid 3D/4D image.")
-
-                    volumeCount = dimensions[4] if dimensions[0] == 4 else 1
+                    # from the acquisition header only, never scan.data
+                    volumeCount = pglActionsMRI._scanVolumeCount(session, scanIndex)
 
                     # Single-volume scans are normal, but have no within-run
                     # motion to estimate. Do not print a message for each one.
@@ -3968,11 +3960,12 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
                 # Dialog indices refer to scanLabels, not session.mri.scans.
                 indices = [eligibleIndices[position] for position in selectedPositions]
+                pglActionsMRI._selectAcquisitionScans(session.mri, indices)
+                self.scanIndices = indices
             else:
-                indices = eligibleIndices
-
-            pglActionsMRI._selectAcquisitionScans(session.mri, indices)
-            self.scanIndices = indices
+                # the scans linked to runs: shown here, found again when it runs (scanIndices stays None, so a pipeline made
+                # from this history runs on the scans linked in the session it runs on, not on these)
+                pglMessages.print("Scans linked to runs, to correct for motion when it runs:\n  " + "\n  ".join(scanLabels))
 
             super().configure(session=session)
             return self.isConfigured()
@@ -4011,13 +4004,16 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if requestedNames & existing:
                 raise ValueError(f"Output products already exist: {sorted(requestedNames & existing)}")
 
-            # Configuration must resolve interactive selection before execution.
-            if self.scanIndices is None:
-                raise ValueError("Select MRI scans during configuration or supply explicit scanIndices.")
+            # the scans chosen, else every scan linked to a run (with more than one volume), as the session is now
+            scanIndices = self.scanIndices
+            if scanIndices is None:
+                scanIndices = [index for index in pglActionsMRI._linkedScanIndices(session, "Motion estimation") if pglActionsMRI._scanVolumeCount(session, index) >= 2]
+                if not scanIndices: raise ValueError("None of the MRI scans linked to runs has more than one volume, so there is no within-run motion to estimate.")
+                pglMessages.message(f"Estimating motion for the scans linked to runs: {', '.join(map(str, scanIndices))}.")
 
             # Within-run motion needs acquisition selection, not cross-run
             # geometry grouping or selection of a reference run.
-            selectedScans = pglActionsMRI._selectAcquisitionScans(session.mri, self.scanIndices)
+            selectedScans = pglActionsMRI._selectAcquisitionScans(session.mri, scanIndices)
 
             sources = []
             for scanRecord in selectedScans:
@@ -4028,7 +4024,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                         "kind": "acquisition",
                         "scanUUID": scanRecord["scanUUID"],
                     },
-                    cacheDirectory=self.cacheDirectory,
                 )
 
                 # Preflight every selected scan before launching AFNI.
@@ -4061,7 +4056,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     source["localPath"],
                     referenceVolume=referenceIndex,
                     twoPass=self.twoPass,
-                    cacheDirectory=self.cacheDirectory,
+                    cacheDirectory=session._workingFolder("motionEstimation"),
                     timeout=self.timeout,
                     sourceStageID=source["sourceStageID"],
                     physicalSpaceID=f"acquisitionPhysical:{source['scanUUID']}",
@@ -4185,7 +4180,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 self._motionRecord,
                 outputName=self.correctedOutputName,
                 outputLabel=self.correctedOutputLabel,
-                cacheDirectory=self.cacheDirectory,
             )
             return session
 
@@ -4261,7 +4255,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         )
         outputName = Unicode("motionCorrected", help="Name of the corrected-image product.")
         outputLabel = Unicode("Motion-corrected images", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
 
         def _run(self, session):
             """Resolve explicit products and apply their validated sampling maps."""
@@ -4292,7 +4285,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 products["rigidMotion"],
                 outputName=self.outputName,
                 outputLabel=self.outputLabel,
-                cacheDirectory=self.cacheDirectory,
                 runAlignmentRecord=products.get("runAlignment"),
             )
             return session
@@ -4311,7 +4303,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         runAlignment = Instance(pglProductSelector, default_value=None, allow_none=True, help="Selector for the committed runAlignment product.")
         outputName = Unicode("motionAndRunAligned", help="Name of the composite-corrected image product.")
         outputLabel = Unicode("Motion- and run-aligned images", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
 
         # ==============================================================
         def _run(self, session):
@@ -4334,7 +4325,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 motion.record,
                 outputName=self.outputName,
                 outputLabel=self.outputLabel,
-                cacheDirectory=self.cacheDirectory,
                 runAlignmentRecord=alignmentRecord,
             )
             return session
@@ -4343,7 +4333,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
     # Estimate and register explicit run-reference alignments
     ################################################################
     @staticmethod
-    def _estimateRunAlignmentProduct(action, session, withinRunMotion, *, scanIndices=None, referenceRun="middle", outputName="runAlignment", afniDirectory=None, cacheDirectory=None, timeout=None):
+    def _estimateRunAlignmentProduct(action, session, withinRunMotion, *, scanIndices=None, referenceRun="middle", outputName="runAlignment", afniDirectory=None, timeout=None):
         """Estimate one fixed alignment per run within matching-grid groups.
 
         Uses each run's reference volume recorded in the explicitly selected
@@ -4452,7 +4442,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     "scanUUID": scanUUID,
                 },
                 expectedMotionSource=motion,
-                cacheDirectory=cacheDirectory,
             )
 
             # Match the actual source geometry to the motion interpretation.
@@ -4585,7 +4574,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                         inputStageID=source["sourceStageID"],
                         referenceStageID=referenceSource["sourceStageID"],
                         physicalSpaceID=physicalSpaceID,
-                        cacheDirectory=cacheDirectory,
+                        # in the session's working folder in the cache (pglSession._workingFolder)
+                        cacheDirectory=session._workingFolder("runAlignment"),
                         timeout=timeout,
                     )
                     if output is None:
@@ -4780,7 +4770,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             Int(),
             default_value=None,
             allow_none=True,
-            help="Zero-based session.mri.scans indices; None uses saved scan/run matches or opens selection.",
+            textList=True,
+            patternHint="blank: every scan linked to a run",
+            help="Zero-based session.mri.scans indices, e.g. 4, 5, 6; None (blank) uses every scan linked to a run (saved scan/run matches) when it runs, or, configured with a session without matches, opens a selection",
         )
         referenceRun = Union(
             [
@@ -4798,7 +4790,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         correctedOutputLabel = Unicode("Motion- and run-aligned images", help="Readable title of the corrected-image product, shown in the database viewer's history.")
         showAlignment = Bool(True, help="Display between-run alignment summaries after success.")
         afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory.")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
         timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for each alignment fit.")
 
         def configure(self, session=None, **kwargs) -> bool:
@@ -4836,8 +4827,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if not matchedIndices:
                     pglMessages.warning("No MRI scans are matched to behavioral runs.", level=1)
                     return False
+                # the scans linked to runs: checked here, found again when it runs (scanIndices stays None, so a pipeline made
+                # from this history runs on the scans linked in the session it runs on)
                 pglActionsMRI._selectAcquisitionScans(session.mri, matchedIndices)
-                self.scanIndices = matchedIndices
                 super().configure(session=session)
                 return self.isConfigured()
 
@@ -4903,11 +4895,11 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     "Supply withinRunMotion explicitly, for example "
                     "pglProductSelector('motion', kind='rigidMotion')."
                 )
-            if self.scanIndices is None:
-                raise ValueError(
-                    "Select scans during configuration with session=..., "
-                    "or supply explicit scanIndices."
-                )
+            # the scans chosen, else every scan linked to a run, as the session is now
+            scanIndices = self.scanIndices
+            if scanIndices is None:
+                scanIndices = pglActionsMRI._linkedScanIndices(session, "Run alignment")
+                pglMessages.message(f"Aligning the scans linked to runs: {', '.join(map(str, scanIndices))}.")
 
             # Check the corrected output only for legacy combined execution.
             if not self.deferApply:
@@ -4937,11 +4929,10 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 self,
                 session,
                 self.withinRunMotion,
-                scanIndices=self.scanIndices,
+                scanIndices=scanIndices,
                 referenceRun=self.referenceRun,
                 outputName=self.outputName,
                 afniDirectory=self.afniDirectory,
-                cacheDirectory=self.cacheDirectory,
                 timeout=self.timeout,
             )
 
@@ -4971,7 +4962,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 self._inputMotionRecord,
                 outputName=self.correctedOutputName,
                 outputLabel=self.correctedOutputLabel,
-                cacheDirectory=self.cacheDirectory,
                 runAlignmentRecord=self._runAlignmentRecord,
             )
             return session
@@ -4988,7 +4978,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             )
             if product is None: return
 
-            figures = product.display(cacheDirectory=self.cacheDirectory)
+            figures = product.display()
             if figures: plt.show(block=False)
 
     ################################################################
@@ -4997,11 +4987,21 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
     class mriBrainMaskAFNI(pglAction):
         """Compute a brain mask in one scan and carry it to other scans.
 
-        The mask is computed with AFNI in the scan chosen by maskScan:
-            An EPI uses its current data (the latest committed replacement,
-            such as motion-corrected data, otherwise raw), averaged over time.
-            An anatomy uses its acquisition image. For an MP2RAGE, choose the
-            INV2 image; the UNI image has a noisy background.
+        The mask is computed with AFNI in one scan:
+            With maskScan=None (default), the scan is chosen when the action
+            runs, from the scans' headers (see _chooseMaskScan). Only single-
+            volume images that cover the scans being masked are considered,
+            not localizers, B1 maps, phase images or the MP2RAGE UNI image
+            and T1 map (noisy background). T1-weighted images come first
+            (by name, or a 3D inversion recovery with short TE), then the
+            highest resolution among those covering the scans about as well
+            as the best, then the most coverage. The choice and the reasons
+            are printed in the log and kept in the product (maskSource).
+            If no scan qualifies, the action stops; set maskScan.
+            A scan given as maskScan is used as is: an EPI uses its current
+            data (the latest committed replacement, such as motion-corrected
+            data, otherwise raw), averaged over time; an anatomy uses its
+            acquisition image. For an MP2RAGE, choose the INV2 image.
 
         method="automask" (default) uses 3dAutomask, which keeps the scalp
         on a T1 image and so gives a generous mask. method="skullstrip" uses
@@ -5019,17 +5019,18 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         inside the mask tinted green and outside red. product.display()
         shows the figures with a menu to choose the scan.
 
-        Configuring with a session prints the plan. Without maskScan, it
-        opens a picker. Running again with the same outputName replaces the
-        earlier mask; history keeps the earlier version.
+        Configuring with a session prints the plan as a preview; the mask
+        scan and the scans are chosen again when it runs. Running again with
+        the same outputName replaces the earlier mask; history keeps the
+        earlier version.
 
         Usage:
-            session.configure(pglActionsMRI.mriBrainMaskAFNI, maskScan=12)
+            session.configure(pglActionsMRI.mriBrainMaskAFNI)
             session = session.run()
             session.getProduct("brainMask").display()
         """
 
-        maskScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to compute the mask in: an EPI (current data averaged over time) or an anatomy. None opens a picker.")
+        maskScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to compute the mask in: an EPI (current data averaged over time) or an anatomy. None chooses one when it runs (a T1-weighted, high-resolution, single-volume scan covering the scans).")
         scanIndices = Union([Int(min=0), List(Int(min=0))], default_value=None, allow_none=True, help="Scan or list of scans to make masks for. None uses all scans matched to runs.")
         method = Enum(["automask", "skullstrip"], default_value="automask", help="AFNI method: automask (3dAutomask) or skullstrip (3dSkullStrip).")
         dilate = Int(1, min=0, help="Number of voxels to grow the AFNI mask by.")
@@ -5037,16 +5038,19 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         outputLabel = Unicode("Brain mask", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         showMask = Bool(True, help="Display the mask figures after success.")
         afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory.")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl.")
         timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for each AFNI command.")
+
+        # a candidate mask scan must cover at least this fraction of every scan being masked (voxel centers inside its
+        # field of view): an anatomy often has a narrower field of view than an EPI (air beside the head), a slab far less
+        minimumCoverage = 0.6
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
-            self.version = "1.0"
+            self.version = "1.1"
             self._productID = None
 
         ################################################################
-        # Configure, choosing the mask scan when it is not given
+        # Configure: a preview of the plan
         ################################################################
         def configure(self, *, session=None, **kwargs) -> None:
             from .pglPipeline import pglActionStatus
@@ -5057,11 +5061,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 super().configure()
                 return
 
+            # a preview only: the mask scan (when maskScan is None) and the scans are chosen again when it runs
             try:
-                if self.maskScan is None:
-                    index = self._pickMaskScan(session)
-                    if index is None: return
-                    self.maskScan = index
                 plan = self._plan(session)
             except (TypeError, ValueError) as error:
                 pglMessages.warning(f"mriBrainMaskAFNI: {error}")
@@ -5069,32 +5070,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
             self._printPlan(plan)
             super().configure(session=session)
-
-        # ==============================================================
-        def _pickMaskScan(self, session):
-            """Ask for the one scan to compute the mask in."""
-            from .pglDialog import pglDialogs
-
-            if session.mri is None or not session.mri.scans:
-                raise ValueError("Attach MRI scans to the session first.")
-            labels = []
-            for index, scan in enumerate(session.mri.scans):
-                try:
-                    dims = scan.getScanSummary(readHeaders=False)["scanDims"]
-                    size = "×".join(str(value) for value in dims[:3]) + (f", {dims[3]} volumes" if dims[3] > 1 else "")
-                except (TypeError, ValueError, KeyError):
-                    size = "size unknown"
-                name = scan.name.replace("\n", " ").replace("\r", " ")
-                labels.append(f"{index}: {name} ({size})")
-
-            selected = pglDialogs.selectItems(labels, title="Select ONE scan to compute the brain mask in")
-            if selected is None:
-                pglMessages.message("Brain-mask scan selection cancelled; the action was not configured.")
-                return None
-            if len(selected) != 1:
-                pglMessages.warning(f"Select exactly one scan to compute the brain mask in ({len(selected)} were selected). Configure again, or pass maskScan.")
-                return None
-            return selected[0]
 
         ################################################################
         # Resolve the mask scan and the scans that receive masks
@@ -5105,9 +5080,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if not isinstance(session, pglSession) or session.mri is None or not session.mri.scans:
                 raise ValueError("A brain mask needs a session with MRI scans.")
             scans = list(session.mri.scans)
-            if self.maskScan is None:
-                raise ValueError("Choose the scan to compute the mask in with maskScan, or configure with a session to pick one.")
-            if not 0 <= self.maskScan < len(scans):
+            if self.maskScan is not None and not 0 <= self.maskScan < len(scans):
                 raise ValueError(f"maskScan {self.maskScan} is out of range; valid scans are 0 through {len(scans) - 1}.")
 
             if self.scanIndices is None:
@@ -5122,11 +5095,145 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             pglActionsMRI._selectAcquisitionScans(session.mri, indices)
 
             def describe(index):
-                summary = scans[index].getScanSummary(readHeaders=False)
-                dims = summary["scanDims"]
+                dims = self._scanSummary(scans[index], index)["scanDims"]
                 return {"scanIndex": index, "scanUUID": scans[index].uuid, "name": scans[index].name.replace("\n", " ").replace("\r", " "), "shape": [int(value) for value in dims[:3]], "nVolumes": int(dims[3])}
 
-            return {"mask": describe(self.maskScan), "scans": [describe(index) for index in indices]}
+            if self.maskScan is None:
+                selection = self._chooseMaskScan(session, indices)
+                mask = describe(selection["scanIndex"])
+            else:
+                selection = {"automatic": False}
+                mask = describe(self.maskScan)
+            mask["selection"] = selection
+            return {"mask": mask, "scans": [describe(index) for index in indices]}
+
+        # ==============================================================
+        @staticmethod
+        def _scanSummary(scan, scanIndex):
+            """The scan's header summary (pglMRIScan.getScanSummary), reading the header from its file when the session holds none."""
+            summary = scan.getScanSummary(readHeaders=True)
+            if summary["scanDims"] is None: raise ValueError(f"The size of scan {scanIndex} is unknown: its NIfTI header could not be read.")
+            return summary
+
+        ################################################################
+        # Choose the scan to compute the mask in, from the scans' headers
+        ################################################################
+        @classmethod
+        def _chooseMaskScan(cls, session, targets):
+            """Choose the scan to compute the mask in for the scans in targets, from headers only.
+
+            Considered: single-volume images, not localizers, B1 maps, phase images or the MP2RAGE UNI image and T1 map (their
+            noisy background defeats the mask), with a coded qform, covering at least minimumCoverage of every target scan.
+            Ranked by contrast (T1-weighted first, then other anatomies, then unknown), then, among the scans covering the targets
+            within 0.1 of the best coverage, the smallest voxels, then the most coverage. Returns the selection record kept in the
+            product: the scan, why, and the leading candidates. Raises ValueError, with why each scan was not used, when none qualifies.
+            """
+            import math
+
+            scans = list(session.mri.scans)
+            targetGrids = []
+            for index in targets:
+                try: grid = cls._gridMM(cls._scanSummary(scans[index], index))
+                except (TypeError, ValueError, OSError): grid = None
+                if grid is not None: targetGrids.append(grid)
+
+            candidates, rejected = [], []
+            for index, scan in enumerate(scans):
+                name = (scan.name or f"Scan {index}").replace("\n", " ").replace("\r", " ").split(": ")[0]
+                try:
+                    summary = cls._scanSummary(scan, index)
+                except Exception as error:
+                    rejected.append((index, name, f"its header could not be read ({error})"))
+                    continue
+                dims = summary["scanDims"]
+                if dims[3] > 1 or any(size > 1 for size in summary["extraDims"]):
+                    rejected.append((index, name, f"{dims[3]} volumes"))
+                    continue
+                rank, contrast = cls._maskContrast(scan)
+                if rank is None:
+                    rejected.append((index, name, contrast))
+                    continue
+                grid, voxel = cls._gridMM(summary), summary["voxelDims"]
+                if grid is None or voxel is None:
+                    rejected.append((index, name, "no coded qform or voxel size in millimeters"))
+                    continue
+                coverage = cls._coverage(grid, targetGrids)
+                if coverage is not None and coverage < cls.minimumCoverage:
+                    rejected.append((index, name, f"covers only {coverage:.0%} of the scans to mask"))
+                    continue
+                candidates.append({"scanIndex": index, "name": name, "contrast": contrast, "rank": rank, "shape": [int(value) for value in dims[:3]], "voxelMM": [round(float(value), 3) for value in voxel], "voxelVolume": math.prod(voxel), "coverage": coverage})
+
+            if not candidates:
+                reasons = "; ".join(f"{index} ({name}): {reason}" for index, name, reason in rejected) or "the session has no scans"
+                raise ValueError(f"No scan is suitable to compute the brain mask in. A single-volume anatomy (preferably T1-weighted) covering the scans is needed. Scans: {reasons}. Set maskScan to the scan to use.")
+            best = max((candidate["coverage"] or 0.0) for candidate in candidates)
+            candidates.sort(key=lambda candidate: (candidate["rank"], (candidate["coverage"] or 0.0) < best - 0.1, round(candidate["voxelVolume"], 2), -(candidate["coverage"] or 0.0), candidate["scanIndex"]))
+            chosen = candidates[0]
+            voxel = "×".join(f"{value:g}" for value in chosen["voxelMM"])
+            covered = f", covering {chosen['coverage']:.0%} of the scans to mask" if chosen["coverage"] is not None else ""
+            others = [{key: candidate[key] for key in ("scanIndex", "name", "contrast", "voxelMM", "coverage")} for candidate in candidates[:5]]
+            return {"automatic": True, "scanIndex": chosen["scanIndex"], "reason": f"{chosen['contrast']}, {voxel} mm voxels{covered}", "candidates": others, "notUsed": [{"scanIndex": index, "name": name, "reason": reason} for index, name, reason in rejected]}
+
+        # ==============================================================
+        @staticmethod
+        def _maskContrast(scan):
+            """(rank, description) of a scan's contrast for computing a mask in: 0 T1-weighted (by name, or a 3D inversion recovery
+            with short TE and TI), 1 another anatomy, 2 unknown; rank None (description says why) for images not to use."""
+            import math
+            import re
+
+            sidecar = scan.sidecar or {}
+            text = " ".join(str(value) for value in (scan.name, sidecar.get("SeriesDescription"), sidecar.get("ProtocolName")) if value).lower()
+            imageType = sidecar.get("ImageType") or []
+            if isinstance(imageType, str): imageType = imageType.replace("\\", " ").split()
+            imageType = [str(value).upper() for value in imageType]
+            if re.search(r"scout|locali[sz]er|aahead|b1_?map", text): return None, "a localizer or B1 map"
+            if "P" in imageType or "PHASE" in imageType or re.search(r"phase|(?<![a-z0-9])pha?(?![a-z0-9])", text): return None, "a phase image"
+            kind = pglActionsMRI.exportBIDS._anatomyKindFromText(text)
+            if kind is not None:
+                suffix, entities = kind
+                if suffix == "UNIT1": return None, "an MP2RAGE UNI image (noisy background; its INV2 image is better)"
+                if suffix == "T1map": return None, "an MP2RAGE T1 map (noisy background; its INV2 image is better)"
+                if suffix == "T1w": return 0, "T1-weighted (by name)"
+                if suffix == "MP2RAGE": return (0, "T1-weighted (MP2RAGE INV2)") if entities == (("inv", "2"),) else (1, "MP2RAGE INV1")
+                return 1, {"T2w": "T2-weighted", "FLAIR": "FLAIR"}.get(suffix, suffix)
+            # the sequence, when the name does not say: an MPRAGE-like 3D inversion recovery with short TE
+            def number(value): return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+            inversion, echo = sidecar.get("InversionTime"), sidecar.get("EchoTime")
+            if number(inversion) and 0 < inversion < 1.5 and number(echo) and 0 < echo < 0.01 and str(sidecar.get("MRAcquisitionType", "")).upper() == "3D":
+                return 0, "T1-weighted (3D inversion recovery, short TE)"
+            return 2, "contrast unknown"
+
+        # ==============================================================
+        @staticmethod
+        def _gridMM(summary):
+            """(shape, qform in millimeters) from a scan summary, or None without a coded qform in known units."""
+            import numpy as np
+
+            scale = {"mm": 1.0, "m": 1000.0, "um": 0.001}.get(summary.get("spatialUnits"))
+            if not summary.get("qform_code") or summary.get("qform") is None or scale is None or summary.get("scanDims") is None: return None
+            qform = np.asarray(summary["qform"], dtype=float)
+            if qform.shape != (4, 4) or not np.isfinite(qform).all(): return None
+            qform[:3] *= scale
+            return tuple(int(value) for value in summary["scanDims"][:3]), qform
+
+        # ==============================================================
+        @staticmethod
+        def _coverage(grid, targetGrids):
+            """The smallest fraction, over the target grids, of voxel centers (a sample of up to about 32 per axis) that fall in grid's
+            field of view, by qform; None without targets."""
+            import numpy as np
+
+            shape, qform = grid
+            fractions = []
+            for targetShape, targetQform in targetGrids:
+                axes = [np.arange(0, size, max(1, size // 32)) for size in targetShape]
+                indices = np.stack(np.meshgrid(*axes, indexing="ij")).reshape(3, -1)
+                toGrid = np.linalg.inv(qform) @ targetQform
+                points = toGrid[:3, :3] @ indices + toGrid[:3, 3:4]
+                inside = np.all((points >= -0.5) & (points < np.asarray(shape)[:, None] - 0.5), axis=0)
+                fractions.append(float(inside.mean()))
+            return min(fractions) if fractions else None
 
         # ==============================================================
         def _printPlan(self, plan):
@@ -5137,6 +5244,15 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             pglMessages.printHeader("brain mask plan")
             # Scan names may end with the source filename after ": ".
             pglMessages.print(f"Compute the mask in scan {mask['scanIndex']}: {mask['name'].split(': ')[0]} ({size(mask)})")
+            selection = mask.get("selection") or {}
+            if selection.get("automatic"):
+                pglMessages.print(f"  Chosen automatically (maskScan=None): {selection['reason']}.")
+                for candidate in selection["candidates"][1:]:
+                    covered = f", covers {candidate['coverage']:.0%}" if candidate["coverage"] is not None else ""
+                    pglMessages.print(f"  Also considered {candidate['scanIndex']}: {candidate['name']} ({candidate['contrast']}, {'×'.join(f'{value:g}' for value in candidate['voxelMM'])} mm{covered})")
+                reasons = {}
+                for record in selection["notUsed"]: reasons.setdefault(record["reason"] if "volumes" not in record["reason"] else "time series", []).append(record["scanIndex"])
+                for reason, indices in reasons.items(): pglMessages.print(f"  Not used ({reason}): {', '.join(str(index) for index in indices)}")
             pglMessages.print(f"  Uses its {image}, {tool}, dilated by {self.dilate} voxel(s).")
             pglMessages.print(f"Carry the mask to {len(plan['scans'])} scan(s) by qform, nearest voxel:")
             for record in plan["scans"]:
@@ -5150,10 +5266,10 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             import numpy as np
 
             scan = session.mri.scans[scanIndex]
-            dims = scan.getScanSummary(readHeaders=False)["scanDims"]
+            dims = self._scanSummary(scan, scanIndex)["scanDims"]
             if dims[3] > 1:
                 # Time series: the current committed stage, averaged over time.
-                matrix = session.mri.getDataMatrix(scanIndex, cacheDirectory=self.cacheDirectory)
+                matrix = session.mri.getDataMatrix(scanIndex)
                 if matrix is None: raise ValueError(f"Scan {scanIndex} data could not be read.")
                 data = matrix.requireData()
                 metadata = data.attrs["pglMRI"]
@@ -5165,7 +5281,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 stageID = metadata["sourceStageID"]
                 nVolumes = int(data.shape[1])
             else:
-                source = pglActionsMRI._resolveImageSource(session, {"schemaVersion": 1, "kind": "acquisition", "scanUUID": scan.uuid}, cacheDirectory=self.cacheDirectory)
+                source = pglActionsMRI._resolveImageSource(session, {"schemaVersion": 1, "kind": "acquisition", "scanUUID": scan.uuid})
                 volume = np.asarray(nib.load(str(source["localPath"])).dataobj, dtype=np.float32)
                 if volume.ndim == 4: volume = volume[..., 0]
                 shape = tuple(int(value) for value in volume.shape)
@@ -5262,8 +5378,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         # Compute, carry, draw, attach, and register the masks
         ################################################################
         def _run(self, session):
-            import os
-            import tempfile
             from pathlib import Path
 
             import nibabel as nib
@@ -5274,14 +5388,14 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
             self._productID = None
             self._executionApplication = {"schemaVersion": 1, "operation": "brainMask", "applicationStatus": "notStarted"}
-            plan = self._plan(session)
             if not self.outputName.strip() or any(character in self.outputName for character in ("\x00", "\n", "\r", "/")):
                 raise ValueError("outputName must be nonblank and contain no slashes, NULs, or newlines.")
+            # chosen from the session as it is now (with maskScan=None, the mask scan too), and printed in the log
+            plan = self._plan(session)
+            self._printPlan(plan)
 
-            cacheRoot = Path.home() / ".cache" / "pgl" if self.cacheDirectory is None else Path(os.fspath(self.cacheDirectory)).expanduser().absolute()
-            workspaceRoot = cacheRoot / "brainMask"
-            workspaceRoot.mkdir(parents=True, exist_ok=True)
-            workspace = Path(tempfile.mkdtemp(prefix="mask-", dir=workspaceRoot))
+            # in the session's working folder in the cache (pglSession._workingFolder)
+            workspace = session._workingFolder("brainMask")
             (workspace / "figures").mkdir()
 
             # Compute the mask in the chosen scan.
@@ -5300,7 +5414,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
             pending = []
             sourceRecord = {key: source[key] for key in ("scanIndex", "scanUUID", "sourceStageID", "nVolumes")}
-            sourceRecord.update({"name": maskRecord["name"], "spatialShape": list(source["shape"]), "qformMM": source["qformMM"].tolist(), "voxelCount": int(sourceMask.sum()), "fraction": float(sourceMask.mean()), "maskRole": "maskSource.nii.gz", "figureRole": "figures/maskSource.png"})
+            sourceRecord.update({"name": maskRecord["name"], "spatialShape": list(source["shape"]), "qformMM": source["qformMM"].tolist(), "voxelCount": int(sourceMask.sum()), "fraction": float(sourceMask.mean()), "maskRole": "maskSource.nii.gz", "figureRole": "figures/maskSource.png", "selection": maskRecord["selection"]})
             path = workspace / "maskSource.nii.gz"
             self._writeNifti(sourceMask.astype(np.uint8), source["qformMM"], path)
             pending.append(("maskSource.nii.gz", path, "application/gzip"))
@@ -5374,7 +5488,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         def _afterSuccess(self, session):
             if not self.showMask or self._productID is None: return
             product = session.getProduct(productID=self._productID)
-            if product is not None: product.display(cacheDirectory=self.cacheDirectory)
+            if product is not None: product.display()
 
         ################################################################
         # Show the saved figures with a menu to choose the scan
@@ -5452,7 +5566,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         of each map's distribution (GLMsingle's findtailthreshold).
         """
 
-        scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Ordered matched MRI scan indices; None uses all saved matches.")
+        scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Ordered matched MRI scan indices; None uses all saved matches.")
         taskName = Unicode(default_value=None, allow_none=True, help="Task selection; None uses the run's main task.")
         segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based onset segment; None selects trial START.")
         stimDur = Float(default_value=None, allow_none=True, help="Stimulus duration in seconds; None uses the selected task segment's fixed length.")
@@ -5464,7 +5578,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         outputName = Unicode("GLMsingle", help="Name of the GLMsingle analysis product.")
         outputLabel = Unicode("GLMsingle response estimates", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         replaceExisting = Bool(True, help="Replace an existing analysis with the same outputName and release its matrices after success. False refuses to run.")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl.")
         showFigures = Bool(True, help="Display diagnostic figures after a successful fit.")
 
         def configure(self, session=None, confirm=True, **kwargs):
@@ -5605,7 +5718,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     self._fitPreparedInputs,
                     prepared,
                     params=params,
-                    cacheDirectory=self.cacheDirectory,
+                    session=session,
                     modelType=self.model,
                     retainIntermediateModels=self.retainIntermediateModels,
                 )
@@ -6291,7 +6404,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if product is None: raise ValueError(f"Brain-mask product {record['name']!r} could not be resolved.")
                 if list(scanRecord["spatialShape"]) != list(run["spatialShape"]):
                     raise ValueError(f"Scan {run['scanIndex']}: the brain mask grid {scanRecord['spatialShape']} differs from the data grid {run['spatialShape']}. Run mriBrainMaskAFNI again.")
-                path = product.getFile(role=scanRecord["maskRole"], cacheDirectory=self.cacheDirectory)
+                path = product.getFile(role=scanRecord["maskRole"])
                 if path is None: raise ValueError(f"Scan {run['scanIndex']}: the brain mask file could not be retrieved.")
                 values = np.asanyarray(nib.load(str(path)).dataobj)
                 if tuple(values.shape) != tuple(run["spatialShape"]):
@@ -6845,15 +6958,14 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             return fitData
         
         @operationProgress("Fitting GLMsingle")
-        def _fitPreparedInputs(self, prepared, *, params, modelType, retainIntermediateModels=False, cacheDirectory=None):
+        def _fitPreparedInputs(self, prepared, *, params, modelType, retainIntermediateModels=False, session):
             """Fit the selected GLMsingle model and validate returned results.
 
             Native model files are disabled; matrices return in memory and figures
-            and requested support files remain in a dedicated workspace.
+            and requested support files remain in a dedicated workspace, a folder
+            in the session's working folder in the cache (pglSession._workingFolder).
             """
             import inspect
-            import os
-            import tempfile
             from copy import deepcopy
             from importlib.metadata import version
             from pathlib import Path
@@ -6935,21 +7047,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     "Supply one fixed fracs value to use ridge without cross-validation."
                 )
 
-            if cacheDirectory is None:
-                cacheRoot = Path.home() / ".cache" / "pgl"
-            else:
-                cacheText = os.fspath(cacheDirectory)
-                if (
-                    not isinstance(cacheText, str) or not cacheText.strip()
-                    or "://" in cacheText or "::" in cacheText
-                    or any(character in cacheText for character in ("\x00", "\n", "\r"))
-                ):
-                    raise ValueError("cacheDirectory must be an ordinary local path.")
-                cacheRoot = Path(cacheText).expanduser().absolute()
-
-            workspaceRoot = cacheRoot / "glmsingle"
-            workspaceRoot.mkdir(parents=True, exist_ok=True)
-            workspace = Path(tempfile.mkdtemp(prefix="fit-", dir=workspaceRoot))
+            workspace = session._workingFolder("glmsingle")
 
             # Leave these dedicated children nonexistent until GLMsingle creates them.
             outputDirectory = workspace / "outputs"
@@ -7586,4 +7684,4 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
             product = session.getProduct(productID=records[0]["productID"])
             if product is None: return
-            product.display(cacheDirectory=self.cacheDirectory)
+            product.display()

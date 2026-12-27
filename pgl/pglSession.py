@@ -3364,6 +3364,61 @@ class pglSession(pglActionable, pglHelp):
         return {"sha256": digest.hexdigest(), "size_bytes": size}
 
     ################################################################
+    # The session's working folder in the cache
+    ################################################################
+    @staticmethod
+    def _ignoredCacheDirectory(cacheDirectory):
+        """cacheDirectory given to a method that runs an action (saveNotebook, exportBIDS): no longer used, as actions keep their
+        files in the session's working folder in the cache (see _workingFolder); a note says so."""
+        if cacheDirectory is not None:
+            pglMessages.warning(f"cacheDirectory={cacheDirectory!r} is no longer used: actions keep their files in the session's cache (cacheDir in the database settings).", level=1)
+
+    # ================================================================
+    def _workingFolder(self, name):
+        """A new folder of its own for files an action makes for this session (name says what, e.g. "steadyState"), in the
+        session's working folder in the cache: one unsaved area (_pglCache.newUnsavedArea) for everything made for the checkpoint
+        this session will be saved as. It is <cacheDir>/unsaved/<database>-fromSession000005-1 for a session loaded from (or
+        saved to) a database, else newSession-1; the cache is the one the session was loaded through, else the default
+        database settings' cacheDir. When the session is saved, the files saved with it are linked into its checkpoint's
+        folder (pglDatabase._cacheSavedLocalFiles) and the area is removed once this process ends; work after that goes in a
+        new working folder, named for the checkpoint saved. The folder returned (a Path, name-<random>) is the caller's alone,
+        so it may remove it. Raises ValueError if there is no usable cache (cacheDir in the database settings)."""
+        import re
+        import tempfile
+        cache, area = self._workingArea()
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", name or "").strip("_-") or "work"
+        return Path(tempfile.mkdtemp(prefix=f"{safe}-", dir=cache.path(area)))
+
+    # ================================================================
+    def _workingArea(self):
+        """The session's working folder (see _workingFolder): (_pglCache, area), made the first time it is asked for, and again
+        once the session is saved (or loaded) as another checkpoint, or the folder is gone."""
+        from .pglStorage import _pglCache
+        target = getattr(getattr(self, "filesystem", None), "_fileCache", None)
+        if target is not None:
+            cache, sessionArea = target
+            database = sessionArea.split("/")[0]
+        else:
+            from .pglDatabase import pglDatabase
+            with pglMessages.collectWarnings():
+                settings = pglDatabase.getSettings()
+            try:
+                cache = _pglCache.at(pglDatabase._resolveCacheDirectory(settings=settings)) if settings is not None else None
+            except ValueError:
+                cache = None
+            database = None
+        if cache is None:
+            raise ValueError("There is no cache folder for this session's files. Set cacheDir in the database settings (pgl.databaseSettings()) to a local folder.")
+        key = (str(cache.root), self.sessionID)
+        working = getattr(self, "_workingCacheArea", None)
+        if working is not None and working[0] == key and cache.path(working[1]).is_dir(): return cache, working[1]
+        if self.sessionID is None: name, purpose = "newSession", "files made for a new session"
+        else: name, purpose = f"{database + '-' if database else ''}fromSession{self.sessionID:06d}", f"files made for the checkpoint after session {self.sessionID}"
+        area, _ = cache.newUnsavedArea(purpose, name=name)
+        self._workingCacheArea = (key, area)
+        return cache, area
+
+    ################################################################
     # Register a completed derived file
     ################################################################
     def addDerivedFile(self, name, filename, *, runIndex=None, mediaType="application/octet-stream", overwrite=False):
@@ -3552,7 +3607,8 @@ class pglSession(pglActionable, pglHelp):
             pglMessages.warning("checkpointName must be a string, for example session.saveNotebook('GLMsingle analysis').")
             return None
 
-        return pglActions.saveNotebook.execute(session=self, checkpointName=checkpointName or "", notebookFile=notebookFile, outputName=outputName, confirm=bool(confirm), saveSession=saveSession, cacheDirectory=cacheDirectory)
+        self._ignoredCacheDirectory(cacheDirectory)
+        return pglActions.saveNotebook.execute(session=self, checkpointName=checkpointName or "", notebookFile=notebookFile, outputName=outputName, confirm=bool(confirm), saveSession=saveSession)
 
     # +++++++++++++++++++++++++++++++++ setQA +++++++++++++++++++++++++++++++++
     def setQA(self, state, comment=""):
@@ -3613,7 +3669,8 @@ class pglSession(pglActionable, pglHelp):
         """
         from .pglActionsMRI import pglActionsMRI
 
-        return pglActionsMRI.exportBIDS.execute(session=self, destination=str(destination), subjectLabel=subjectLabel, sessionLabel=sessionLabel, anatomy=anatomy, fieldMaps=fieldMaps, derivatives=derivatives, authors=list(authors) if authors is not None else None, license=license, scanIndices=scanIndices, segmentNum=segmentNum, cacheDirectory=cacheDirectory)
+        self._ignoredCacheDirectory(cacheDirectory)
+        return pglActionsMRI.exportBIDS.execute(session=self, destination=str(destination), subjectLabel=subjectLabel, sessionLabel=sessionLabel, anatomy=anatomy, fieldMaps=fieldMaps, derivatives=derivatives, authors=list(authors) if authors is not None else None, license=license, scanIndices=scanIndices, segmentNum=segmentNum)
 
     # +++++++++++++++++++++++++++ printNotebooks +++++++++++++++++++++++++++++
     def printNotebooks(self, verbose=False):

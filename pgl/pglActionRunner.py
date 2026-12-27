@@ -83,8 +83,10 @@ class pglActionRunner(HasTraits):
 
         pglActionRunnerLocal(pipeline="GLM Pipeline", sessionID=31).run()   # here, until done
         pglActionRunnerLocal(sessionID=58, resume=True).start()             # the steps waiting on checkpoint 58
+        pglActionRunnerLocal(pipeline=pglPipeline([mriMotionCorrectAFNI()]), sessionID=31).start()   # one not saved
     """
-    pipeline = Union([Int(min=0), Unicode()], default_value=None, allow_none=True, help="The saved pipeline to run: its name or ID")
+    pipeline = Union([Int(min=0), Unicode()], default_value=None, allow_none=True, help="The saved pipeline to run: its name or ID (or, given as a pglPipeline, one not saved: see recipe)")
+    recipe = Unicode(default_value=None, allow_none=True, help="A pipeline not saved to run instead (its recipe, pglPipeline.toJSON), recorded with the run; supply it as pipeline=")
     sessionID = Int(default_value=None, allow_none=True, min=0, help="The checkpoint to run it on")
     checkpointName = Unicode(default_value=None, allow_none=True, help="Name of the checkpoint the result is saved as; None uses the pipeline's name (resuming: the checkpoint's)")
     resume = Bool(False, help="Run the steps waiting to run on the checkpoint (sessionID), from a run that stopped part way, instead of a pipeline")
@@ -118,6 +120,9 @@ class pglActionRunner(HasTraits):
 
     # =====================================================================
     def __init__(self, pipeline=None, sessionID=None, **kwargs):
+        # a pipeline not saved (e.g. one action, Apply action… in the database viewer): its recipe goes with the run
+        from .pglPipeline import pglPipeline
+        if isinstance(pipeline, pglPipeline): pipeline, kwargs["recipe"] = None, pipeline._recipeOnly().toJSON(strict=True)
         super().__init__(pipeline=pipeline, sessionID=sessionID, **kwargs)
 
     # =====================================================================
@@ -267,6 +272,7 @@ class pglActionRunner(HasTraits):
         runnerClass = cls._runners.get(record["runner"], pglActionRunner)
         configuration = json.loads(record["configurationJSON"] or "{}")
         return runnerClass(pipeline=record["pipelineID"], sessionID=record["inputSessionID"], checkpointName=record["checkpointName"], resume=bool(configuration.get("resume")),
+                           recipe=configuration.get("recipe") if record["pipelineID"] is None and not configuration.get("resume") else None,
                            settingsName=configuration.get("settingsName", settingsName), runID=runID)
 
     # =====================================================================
@@ -381,8 +387,8 @@ class pglActionRunner(HasTraits):
         if self.runID is not None:
             pglMessages.warning(f"This runner already started run {self.runID}. Make another runner to run again.")
             return None
-        if self.sessionID is None or (self.pipeline is None) != self.resume:
-            pglMessages.warning("Supply the pipeline to run (its name or ID) and the sessionID to run it on, or the sessionID of a checkpoint with steps waiting to run and resume=True.")
+        if self.sessionID is None or (self.pipeline is None and self.recipe is None) != self.resume or (self.pipeline is not None and self.recipe is not None):
+            pglMessages.warning("Supply the pipeline to run (its name or ID, or a pglPipeline) and the sessionID to run it on, or the sessionID of a checkpoint with steps waiting to run and resume=True.")
             return None
         if not self.RUNNER:
             pglMessages.warning(f"{type(self).__name__} is not a kind of runner that can run. Use pglActionRunnerLocal.")
@@ -405,6 +411,12 @@ class pglActionRunner(HasTraits):
                 summary = checkpoint["pending"].get("summary") or {}
                 pipelineID, pipelineName, recipeHash = None, summary.get("pipelineName") or "Configured actions", checkpoint["pendingHash"]
                 checkpointName = self.checkpointName or checkpoint["checkpointName"] or pipelineName
+            elif self.recipe is not None:
+                # a pipeline not saved: its recipe is recorded with the run (_configuration), and its hash checked when it runs
+                pipeline = self._recipePipeline(self.recipe)
+                if pipeline is None: return None
+                pipelineID, pipelineName, recipeHash = None, pipeline.name or self._recipeName(pipeline), self._recipeHash(self.recipe)
+                checkpointName = self.checkpointName or pipelineName
             else:
                 with pglMessages.collectWarnings() as warnings:
                     pipeline = pglDatabase.loadPipeline(self.pipeline, settings=profile)
@@ -431,7 +443,37 @@ class pglActionRunner(HasTraits):
         """What is recorded about how and where the run runs (action_runs.configuration_json); subclasses add theirs."""
         configuration = {"version": 1, "runner": self.RUNNER, "settingsName": profile.name}
         if self.resume: configuration["resume"] = True
+        if self.recipe is not None: configuration["recipe"] = self.recipe
         return configuration
+
+    # =====================================================================
+    @staticmethod
+    def _recipeHash(recipe):
+        """The hash recorded for a pipeline not saved (action_runs.recipe_hash): of its recipe, as recorded."""
+        import hashlib
+        return hashlib.sha256(recipe.encode("utf-8")).hexdigest()
+
+    # =====================================================================
+    @staticmethod
+    def _recipeName(pipeline):
+        """What a pipeline not saved and not named is called: its one action's name, else its steps'."""
+        names = [action.name or type(action).__name__ for action in pipeline.actions]
+        return names[0] if len(names) == 1 else ", ".join(names) or "Configured actions"
+
+    # =====================================================================
+    @staticmethod
+    def _recipePipeline(recipe):
+        """A pipeline not saved, from its recipe; None (a warning says why) if it cannot be made."""
+        from .pglPipeline import pglPipeline
+        try:
+            with pglMessages.collectWarnings() as warnings:
+                pipeline = pglPipeline.fromJSON(recipe)
+        except Exception as error:
+            pipeline, warnings = None, [pglMessages.formatError(error)]
+        if pipeline is None or not pipeline.actions:
+            pglMessages.warning("The pipeline to run could not be made from its recipe" + (f": {warnings[-1]}" if warnings else " (it has no steps)."))
+            return None
+        return pipeline
 
     # =====================================================================
     @classmethod
@@ -560,10 +602,18 @@ class pglActionRunner(HasTraits):
                     checkpointName = record["checkpointName"] or checkpoint["checkpointName"] or pipeline.name
                     reporter.begin(pipeline, done=first)
                 else:
-                    pipeline = reporter.persist(f"loading pipeline {record['pipelineName']!r}", lambda: pglPipeline.loadPipeline(record["pipelineID"], settings=profile))
-                    if pipeline is None: raise _pglRunFailed(said(f"Pipeline {record['pipelineName']!r} could not be loaded (it may have been deleted)."))
-                    if pipeline._catalogReference["recipeHash"] != record["recipeHash"]:
-                        raise _pglRunFailed(f"Pipeline {record['pipelineName']!r} was changed after this run was started. Start it again to run the pipeline as it is now.")
+                    recipe = cls._recordConfiguration(record).get("recipe") if record["pipelineID"] is None else None
+                    if recipe is not None:
+                        # a pipeline not saved: made from the recipe recorded with the run
+                        if cls._recipeHash(recipe) != record["recipeHash"]: raise _pglRunFailed(f"The recipe recorded with run {runID} does not match its hash.")
+                        pipeline = cls._recipePipeline(recipe)
+                        if pipeline is None: raise _pglRunFailed(said(f"Pipeline {record['pipelineName']!r} could not be made from the recipe recorded with the run."))
+                        if not pipeline.name: pipeline.name = record["pipelineName"]
+                    else:
+                        pipeline = reporter.persist(f"loading pipeline {record['pipelineName']!r}", lambda: pglPipeline.loadPipeline(record["pipelineID"], settings=profile))
+                        if pipeline is None: raise _pglRunFailed(said(f"Pipeline {record['pipelineName']!r} could not be loaded (it may have been deleted)."))
+                        if pipeline._catalogReference["recipeHash"] != record["recipeHash"]:
+                            raise _pglRunFailed(f"Pipeline {record['pipelineName']!r} was changed after this run was started. Start it again to run the pipeline as it is now.")
                     checkpointName = record["checkpointName"] or pipeline.name
                     reporter.begin(pipeline)
                     reporter.stage(f"Loading checkpoint {inputSessionID}")

@@ -2386,9 +2386,12 @@ class _pglCache:
     session, by revision (matrices/matrix-<revision>), so that reading them
     later needs no download. A bundle is indexed, and removed by the limits,
     as one item (kind "matrix"). Other areas:
-    unsaved/<id>/ for files made for a session not yet saved (e.g. DICOM
-    conversions), localFiles/ for files that are not from a database, and
-    toolLogs/ for external tools' logs.
+    unsaved/<name>/ for files made for a session not yet saved: each
+    session's working folder (pglSession._workingFolder), e.g.
+    unsaved/lagavulin-fromSession000005-1 for the checkpoint after session 5
+    or unsaved/newSession-1, where its actions keep their files (DICOM
+    conversions, motion correction, logs, ...); localFiles/ for files that are
+    not from a database; and toolLogs/ for external tools' logs.
 
     An index (pglCache.sqlite) records each file's area, size, SHA-256 and
     last use. A file is hashed once, when it is added, and trusted afterwards
@@ -2816,18 +2819,26 @@ class _pglCache:
             (area, json.dumps(label, sort_keys=True, default=str), time.time())))
 
     # =====================================================================
-    def newUnsavedArea(self, purpose):
-        """A folder for files made for a session that is not saved yet (e.g. DICOM conversions): returns (area, path).
+    def newUnsavedArea(self, purpose, name="newSession"):
+        """A folder for files made for a session that is not saved yet (e.g. a session's working folder, see
+        pglSession._workingFolder): returns (area, path).
 
-        Its files are linked into the session's folder when it is saved (see
-        adoptLocalFile); the folder is removed once it is saved and the process
-        that made it has ended. One never saved is listed by summary() until cleared.
+        It is named name-1, name-2, ... (e.g. unsaved/lagavulin-fromSession000005-1, unsaved/newSession-1), the first number
+        not in use, made at once so that processes sharing the cache never get the same folder. purpose says what it is for
+        (in summary()). Its files are linked into the session's folder when it is saved (see adoptLocalFile); the folder is
+        removed once it is saved and the process that made it has ended. One never saved is listed by summary() until cleared.
         """
         import time
-        import uuid
-        area = f"unsaved/{uuid.uuid4().hex}"
-        path = self.path(area)
-        path.mkdir(parents=True, exist_ok=False)
+        base = re.sub(r"[^A-Za-z0-9_-]+", "_", name or "").strip("_-")[:80] or "newSession"
+        number = 1
+        while True:
+            area = f"unsaved/{base}-{number}"
+            path = self.path(area)
+            try:
+                path.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                number += 1
         self._db().execute("INSERT OR REPLACE INTO areas (area, label, ownerPID, saved, created) VALUES (?, ?, ?, 0, ?)",
                            (area, json.dumps({"purpose": purpose}), os.getpid(), time.time()))
         return area, path

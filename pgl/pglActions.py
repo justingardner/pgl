@@ -243,7 +243,6 @@ class pglActions(pglActionCollection):
         confirm = Bool(True, help="Show a dialog to confirm the save and edit the notebook's name. False saves under outputName without asking.")
         checkpointName = Unicode("", help="Name of the database checkpoint published after archiving. Blank publishes it without a name.")
         saveSession = Bool(True, help="Publish a database checkpoint after recording the notebook product in session history.")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local cache for prepared notebook files. None uses the database settings' cacheDir (else ~/.cache/pgl).")
 
         _kind = "notebook"
         _mediaExtensions = {
@@ -400,35 +399,16 @@ class pglActions(pglActionCollection):
             return text
 
         # ================================================================
-        def _stagingCache(self, session):
-            """The local cache (_pglCache) to stage the archived files in: cacheDirectory, else the cache the session was loaded through, else the database settings' cacheDir; None if none is a local folder."""
-            from .pglDatabase import pglDatabase
-            from .pglStorage import _pglCache
-
-            directory = self.cacheDirectory
-            if not directory:
-                target = getattr(getattr(session, "filesystem", None), "_fileCache", None)
-                if target is not None: return target[0]
-            if not directory:
-                try:
-                    settings = pglDatabase.getSettings()
-                except Exception:
-                    settings = None
-                directory = getattr(settings, "cacheDir", None)
-            return _pglCache.at(directory) if directory else None
-
-        # ================================================================
         def _run(self, session):
             import base64
             import hashlib
             import json
             import re
             import shutil
-            from tempfile import mkdtemp
 
             from .pglPipeline import pglActionStatus
 
-            workspace, cache, area = None, None, None
+            workspace = None
             added = []
             published = False
             try:
@@ -459,15 +439,9 @@ class pglActions(pglActionCollection):
                     if previous is None or previous.kind != self._kind:
                         raise ValueError(f"Choose an outputName reserved for this notebook. {name!r} is already in use.")
 
-                # an unsaved area of the session cache: its files are linked into the session's cache
-                # folder when the session is saved, and the area is removed afterwards (see _pglCache.newUnsavedArea)
-                cache, area = self._stagingCache(session), None
-                if cache is not None:
-                    area, workspace = cache.newUnsavedArea("saved notebook")
-                else:
-                    folder = Path(self.cacheDirectory).expanduser().resolve() if self.cacheDirectory else Path.home() / ".cache" / "pgl"
-                    folder.mkdir(parents=True, exist_ok=True)
-                    workspace = Path(mkdtemp(prefix="notebook-", dir=folder))
+                # in the session's working folder in the cache: its files are linked into the checkpoint's
+                # folder when the session is saved (see pglSession._workingFolder)
+                workspace = session._workingFolder("notebook")
                 pending, figures = {}, set()
 
                 def store(content, mediaType="application/json"):
@@ -544,9 +518,8 @@ class pglActions(pglActionCollection):
                     if added:
                         session.derivedFiles = {name: record for name, record in session.derivedFiles.items() if name not in added}
                 if workspace is not None and (not published or not added):
-                    # nothing of it is attached to the session
-                    if area is not None: cache.clear([area])
-                    else: shutil.rmtree(workspace, ignore_errors=True)
+                    # nothing of it is attached to the session: its own folder goes
+                    shutil.rmtree(workspace, ignore_errors=True)
 
         # ================================================================
         @classmethod
@@ -1140,12 +1113,11 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
         Does not open a movie or save a database checkpoint.
         """
 
-        runIndices = List(Int(), default_value=None, allow_none=True, help="Zero-based run indices; None selects all runs.")
+        runIndices = List(Int(), default_value=None, allow_none=True, textList=True, help="Zero-based run indices; None selects all runs.")
         fps = Float(default_value=60.0, allow_none=True, help="Movie sampling rate; None infers the recorded rate.")
         sampling = Enum(["nearest", "previous"], default_value="nearest", help="Recorded presentation timestamp sampling policy.")
         allowAmbiguous = Bool(False, help="Explicitly accept excluded untimed frames and last-flush selection at duplicate timestamps.")
         overwrite = Bool(False, help="Replace existing stimulus-movie attachments, without overwriting their original files.")
-        cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local cache override; None uses default database settings.cacheDir.")
 
         ################################################################
         # Configure generation settings
@@ -1168,30 +1140,6 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                     raise ValueError("runIndices must contain nonnegative integer indices.")
                 if len(set(self.runIndices)) != len(self.runIndices):
                     raise ValueError("runIndices must not contain duplicates.")
-
-            if self.cacheDirectory is not None and not self.cacheDirectory.strip():
-                raise ValueError("cacheDirectory must be a nonblank local path or None.")
-
-        ################################################################
-        # Resolve the current computer's cache
-        ################################################################
-        def _cacheRoot(self):
-            from pathlib import Path
-            from .pglDatabase import pglDatabase
-
-            directory = self.cacheDirectory
-
-            if directory is None:
-                settings = pglDatabase.getSettings()
-                if settings is None: raise RuntimeError("Database settings are unavailable.")
-                directory = settings.cacheDir
-
-            if directory is None or not str(directory).strip():
-                raise ValueError("No local cache directory is configured.")
-            if "://" in str(directory):
-                raise ValueError("Stimulus movie generation requires a local cache directory.")
-
-            return Path(directory).expanduser().resolve()
 
         ################################################################
         # Construct a closed renderer; recordingMovie owns open/close
@@ -1303,12 +1251,9 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             # Snapshot metadata, not payloads. Concurrent session mutation
             # remains unsupported, but detectable changes are not overwritten.
             originalAttachments = deepcopy(session.derivedFiles)
-            # made for this session before it is saved: an unsaved area of the cache, whose
-            # files are linked into the session's cache folder when it is saved
-            from .pglStorage import _pglCache
-            cache = _pglCache.at(self._cacheRoot())
-            if cache is None: raise ValueError("Stimulus movie generation requires a local cache directory.")
-            _, areaPath = cache.newUnsavedArea("stimulus movies")
+            # made for this session before it is saved: in the session's working folder in the cache, whose
+            # files are linked into the checkpoint's folder when it is saved (pglSession._workingFolder)
+            areaPath = session._workingFolder("stimulusMovies")
             outputDirectory = areaPath / "derived" / "stimulusMovies"
             outputDirectory.mkdir(parents=True)
             registrationStarted = False
@@ -1488,7 +1433,6 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
 
         # Runtime resources must not enter action history or pipeline recipes.
         _client = Any(default_value=None, allow_none=True).tag(serialize=False)
-        _cacheDirectory = Unicode("").tag(serialize=False)
 
         # ====================================================================
         @validate("selectedScans")
@@ -1526,7 +1470,8 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             """Connect and choose scans using a saved import-settings profile.
 
             settingsName=None selects the default import-settings profile.
-            The profile supplies the keychain identity and local cacheDir.
+            The profile supplies the keychain identity; Flywheel files are kept
+            in the database settings' cacheDir (the session cache).
             Successful configuration records the resolved profile name.
 
             showScanCounts=False keeps scan discovery lazy while browsing.
@@ -1545,8 +1490,6 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             assumed to be a PGL experiment. Unset labels remain unset and are
             subject to the ordinary saveRawSession() metadata checks.
             """
-            import os
-            from pathlib import Path
 
             from .pglFlywheel import pglFlywheel
             from .pglPipeline import pglActionStatus
@@ -1564,7 +1507,6 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             self.dicom = True
             self.showScanCounts = False
             self._client = None
-            self._cacheDirectory = ""
 
             # Validate the browsing option before loading settings or connecting.
             if type(showScanCounts) is not bool:
@@ -1595,11 +1537,8 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             # Validate the profile's cache path and explicit session labels
             # before connecting or opening the selection dialog.
             try:
-                cacheText = os.fspath(importSettings.cacheDir)
-                if not isinstance(cacheText, str) or not cacheText.strip() or "://" in cacheText or "::" in cacheText or any(character in cacheText for character in ("\x00", "\n", "\r")):
-                    raise ValueError("Import settings cacheDir must be an ordinary local path.")
-
-                cachePath = str(Path(cacheText).expanduser().absolute())
+                # the database settings' cacheDir (the session cache), as every session's files are
+                cachePath = self._databaseCacheDirectory()
                 experimentLabel = pglSession._normalizeSessionLabel(experimentName, "experimentName")
                 subjectLabel = pglSession._normalizeSessionLabel(subjectID, "subjectID")
 
@@ -1652,7 +1591,6 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             # Keep the connected client and resolved cache path runtime-only.
             # Neither resource enters action history or pipeline recipes.
             self._client = flywheel.fw
-            self._cacheDirectory = cachePath
             super().configure()
 
         # ====================================================================
@@ -1725,8 +1663,6 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                     child.version = self.version
                     child.keepIntermediates = self.keepIntermediates
                     child._client = self._client
-                    child._cacheDirectory = self._cacheDirectory
-                    child.cacheDirectory = getattr(self, "cacheDirectory", None)
                     end = completedScans + len(group)
                     description = f"Flywheel session {index}/{len(groups)}"
                     try:
@@ -1753,6 +1689,19 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             return results
 
         # ====================================================================
+        @staticmethod
+        def _databaseCacheDirectory(cacheDirectory=None):
+            """The cache Flywheel files are kept in: cacheDirectory if given, else the database settings' cacheDir (the session
+            cache), as a local path. Raises ValueError if there is none."""
+            from .pglDatabase import pglDatabase
+            settings = None
+            if cacheDirectory is None:
+                with pglMessages.collectWarnings():
+                    settings = pglDatabase.getSettings()
+                if settings is None: raise ValueError("There are no database settings, whose cacheDir holds the Flywheel files. Make them with pgl.databaseSettings().")
+            return pglDatabase._resolveCacheDirectory(cacheDirectory, settings=settings)
+
+        # ====================================================================
         def _run(self, session=None, *, flywheel=None, cacheDirectory=None):
             """Attach pinned, unopened MRI sources to a new or existing session.
 
@@ -1772,8 +1721,6 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             Attaching to an existing session does not establish temporal
             alignment between MRI scans and behavioral runs.
             """
-            import os
-            from pathlib import Path
 
             from .pglActionProgress import currentProgress
             from .pglFlywheel import pglFlywheel, pglFlywheelMRIBacking, pglFlywheelSession
@@ -1783,6 +1730,8 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
 
             progress = currentProgress()
             if progress is not None: progress(0, "Preparing Flywheel scan sources")
+            # a new session made here (for a DICOM conversion's working folder), labelled below
+            madeSession = None
 
             if session is not None:
                 if not isinstance(session, pglSession):
@@ -1795,7 +1744,7 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
 
             # Use the configured runtime client unless explicitly overridden.
             client = self._client
-            cacheValue = self._cacheDirectory if cacheDirectory is None else cacheDirectory
+            cacheValue = cacheDirectory
             if flywheel is not None:
                 if not isinstance(flywheel, pglFlywheel) or flywheel.fw is None:
                     self.setError("Supply a working pglFlywheel instance.")
@@ -1805,20 +1754,14 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                 importSettings = pglSettingsManager.getImportSettings(settingsName=self.settingsName)
                 if importSettings is not None:
                     client = pglFlywheel(settings=importSettings).fw
-                    if cacheDirectory is None:
-                        cacheValue = importSettings.cacheDir
 
             if client is None:
                 self.setError("Flywheel runtime access is missing. Check the recorded profile with importSettings(), or run loadFlywheel with an explicit Flywheel connection and cache directory.")
                 return None
 
             try:
-                # Resolve and validate the runtime cache path without creating it.
-                cacheText = os.fspath(cacheValue)
-                if not isinstance(cacheText, str) or not cacheText.strip() or "://" in cacheText or "::" in cacheText or any(character in cacheText for character in ("\x00", "\n", "\r")):
-                    raise ValueError("A local cacheDirectory is required.")
-
-                cachePath = str(Path(cacheText).expanduser().absolute())
+                # the cache: cacheDirectory if given, else the database settings' cacheDir (resolved, not created)
+                cachePath = self._databaseCacheDirectory(cacheValue)
                 if not self.selectedScans:
                     raise ValueError("No pinned scans are configured.")
 
@@ -1890,7 +1833,9 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                     pglMessages.print(f"Session duration: {duration}")
                     pglMessages.print(f"Selected DICOM files or archives: {len(records)}")
                     pglMessages.print()
-                    mri = self._convertDicomSources(records, client, cachePath, progress=scanRange)
+                    # converted into the working folder of the session they are for (a new one is made here, see below)
+                    if session is None: session = madeSession = pglSession()
+                    mri = self._convertDicomSources(records, client, cachePath, workingFolder=session._workingFolder("dicomConversion"), progress=scanRange)
                     updatedDuration = self._formatSessionDuration(bounds, selectedOnly=selectedOnly, scans=mri.scans)
                     if updatedDuration != duration: pglMessages.print(f"Session duration: {updatedDuration}")
                 else:
@@ -1934,9 +1879,9 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                 # Create a new acquisition session with the configured labels.
                 # Existing session labels remain authoritative, including labels
                 # derived from behavioral runs.
-                creatingSession = session is None
+                creatingSession = session is None or session is madeSession
                 if creatingSession:
-                    session = pglSession()
+                    if session is None: session = pglSession()
                     session.experimentName = self.experimentName
                     session.subjectID = self.subjectID
 
@@ -2059,8 +2004,9 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             return f"at least {span} ({scope}{endpoint})"
 
         # ====================================================================
-        def _convertDicomSources(self, records, client, cachePath, *, progress=None):
-            """Convert DICOM sources or download their Flywheel NIfTI fallback."""
+        def _convertDicomSources(self, records, client, cachePath, *, workingFolder, progress=None):
+            """Convert DICOM sources or download their Flywheel NIfTI fallback, into workingFolder (the session's, pglSession._workingFolder);
+            cachePath is the cache's root (for dcm2niix's logs, in its toolLogs)."""
             import re
             import shutil
             import stat
@@ -2080,13 +2026,10 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             if not toolAvailable:
                 pglMessages.warning(str(tool._conversionSetupError()), wrapText=False)
 
-            # converted for a session not saved yet: an unsaved area of the cache, whose files
-            # are linked into the session's cache folder when it is saved (the DICOM downloads
-            # are removed as soon as each is converted)
-            from .pglStorage import _pglCache
-            cache = _pglCache.at(cacheDirectory)
-            if cache is None: raise ValueError("DICOM conversion requires a local cache directory.")
-            conversionArea, conversionAreaPath = cache.newUnsavedArea("DICOM conversion")
+            # converted for a session not saved yet: in its working folder in the cache, whose files are
+            # linked into the checkpoint's folder when it is saved (the DICOM downloads are removed as
+            # soon as each is converted)
+            conversionAreaPath = Path(workingFolder)
             publishedDirectory = conversionAreaPath / "derived" / "dicomConversions"
 
             def extractArchive(archivePath, destination):
@@ -2372,11 +2315,11 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                         mri.scans = [*mri.scans, *scans]
                         if scanProgress is not None: scanProgress(1, f"Loaded — {sourceName}")
                 except BaseException:
-                    cache.clear([conversionArea])
+                    shutil.rmtree(conversionAreaPath, ignore_errors=True)
                     raise
 
             if not mri.scans:
-                cache.clear([conversionArea])
+                shutil.rmtree(conversionAreaPath, ignore_errors=True)
 
             if progress is not None: progress(1, "Summarizing imported MRI scans")
             pglMessages.printHeader("DICOM conversion results", fillChar="-")

@@ -1450,27 +1450,7 @@ class pglActionable(pglTraitSettings):
                 continue
 
             try:
-                if callable(getFile):
-                    # Never silently substitute a stale filesystem path for a
-                    # missing attachment on a session.
-                    if attachment is None:
-                        raise ValueError("The log attachment is absent from this object.")
-                    if any(attachment.get(key) != record.get(key) for key in ("sha256", "size_bytes")):
-                        raise ValueError("The attachment identity differs from action history.")
-
-                    path = getFile(attachmentName, cacheDirectory=cacheDirectory)
-                    if path is None: raise ValueError("The log attachment could not be retrieved.")
-
-                else:
-                    # An action object may carry history but no attachment
-                    # interface. Its local archive is still inspectable.
-                    from .pglExternalTools import pglExternalTool
-
-                    path = Path(record["localPath"])
-                    expected = {key: record[key] for key in ("sha256", "size_bytes")}
-                    if pglExternalTool._fileIdentity(path) != expected:
-                        raise ValueError("The local archive identity differs from history.")
-
+                path = self._logPath(record, cacheDirectory=cacheDirectory)
                 pglMessages.printHeader(f"{source} {stream}")
 
                 if record.get("size_bytes") == 0:
@@ -1499,6 +1479,66 @@ class pglActionable(pglTraitSettings):
 
         if not showLogs and any(record.get("archiveStatus") == "archived" for _, _, record in records):
             pglMessages.print(f"Show contents: session.history({actionIndex}, showLogs=True), or add tail=50 for the last lines")
+
+    # ==============================================================
+    def getLogs(self, actionIndex, *, tail=None, cacheDirectory=None):
+        """The logs of one action in history (by its zero-based index), for reading or display: its console output first, then
+        each command it ran, in order. Returns a list of dicts, one per log:
+            source: "console", or the program that wrote it (e.g. "3dvolreg"); stream: "stdout" or "stderr"
+            invocationID: the command's (None for the console); command: its full command line, if recorded
+            status: how the command ended (e.g. "success"), if recorded; sizeBytes: the log's size
+            text: its contents (the last tail lines, if tail is given), or None if they cannot be read here
+            lines: how many lines it has (None if unread); problem: why it cannot be read, else None
+        Returns None after a warning for an invalid actionIndex. Use history(actionIndex, showLogs=True) to print them."""
+        from collections import deque
+        from numbers import Integral
+
+        if not isinstance(actionIndex, Integral) or isinstance(actionIndex, bool) or not 0 <= actionIndex < len(self.actionHistory):
+            pglMessages.warning(f"There is no action {actionIndex!r} in this history: choose one from 0 to {len(self.actionHistory) - 1} (session.history()).")
+            return None
+        entry = self.actionHistory[actionIndex]
+        invocations, logs = entry._executionRecords(self)
+        commands = {invocation.get("invocationID"): (*self._invocationCommand(invocation), invocation.get("status")) for invocation in invocations or []}
+        records = list(self._historyLogRecords(entry, logs))
+        records.sort(key=lambda item: not str(item[0]).endswith(":console"))
+        result = []
+        for invocationID, stream, record in records:
+            console = str(invocationID).endswith(":console")
+            label, command, status = commands.get(invocationID, (str(invocationID), None, None))
+            item = {"source": "console" if console else label, "stream": stream, "invocationID": None if console else invocationID, "command": command,
+                    "status": status, "sizeBytes": record.get("size_bytes"), "text": None, "lines": None, "problem": None}
+            if record.get("archiveStatus") != "archived": item["problem"] = "it was not archived" + (f": {record['error']}" if record.get("error") else "")
+            elif record.get("size_bytes") == 0: item.update(text="", lines=0)
+            else:
+                try:
+                    with Path(self._logPath(record, cacheDirectory=cacheDirectory)).open("r", encoding="utf-8", errors="replace") as handle:
+                        count, kept = 0, deque(maxlen=tail)
+                        for line in handle:
+                            count += 1
+                            kept.append(line.rstrip("\r\n"))
+                    item.update(text="\n".join(kept), lines=count)
+                except Exception as error:
+                    item["problem"] = str(error)
+            result.append(item)
+        return result
+
+    # ==============================================================
+    def _logPath(self, record, *, cacheDirectory=None):
+        """A recorded log's file, checked against its recorded identity: this object's attachment (a session), else the local archive
+        (an action object carrying history but no attachments). Raises if it is absent or differs."""
+        getFile = getattr(self, "getDerivedFile", None)
+        if callable(getFile):
+            # Never silently substitute a stale filesystem path for a missing attachment on a session.
+            attachment = getattr(self, "derivedFiles", {}).get(record.get("attachmentName"))
+            if attachment is None: raise ValueError("The log attachment is absent from this object.")
+            if any(attachment.get(key) != record.get(key) for key in ("sha256", "size_bytes")): raise ValueError("The attachment identity differs from action history.")
+            path = getFile(record["attachmentName"], cacheDirectory=cacheDirectory)
+            if path is None: raise ValueError("The log attachment could not be retrieved.")
+            return path
+        from .pglExternalTools import pglExternalTool
+        path = Path(record["localPath"])
+        if pglExternalTool._fileIdentity(path) != {key: record[key] for key in ("sha256", "size_bytes")}: raise ValueError("The local archive identity differs from history.")
+        return path
 
     # ==============================================================
     def _productGetCommand(self, record):
@@ -3410,6 +3450,9 @@ class pglAction(pglActionable):
     status = Instance(pglActionStatus, help="action status")
     error = Instance(Exception, allow_none=True, default_value=None, help="error")
     keepIntermediates = Bool(False, help="Keep superseded MRI image attachments after this action. False releases unpinned intermediates for scans replaced by this execution; files and existing checkpoints are not deleted.")
+    # settings older versions of actions recorded that no action keeps any more, dropped when a recorded recipe or history is
+    # restored: cacheDirectory (actions use the session's working folder in the cache, pglSession._workingFolder)
+    _retiredSettings = ("cacheDirectory",)
     # settings for the action, required to be a pglTraitSettings. Subclass should override this
     #settings = Instance(pglTraitSettings, allow_none=True, default_value=None, help='Settings for this action')
     version = Unicode("", help='Verion of pglAction')
@@ -3539,35 +3582,18 @@ class pglAction(pglActionable):
 
     # =====================================================================
     def _logFolder(self, sessions):
-        """Where one run of this action keeps its logs (console transcripts, command logs, the commands run): a new unsaved area of
-        the session cache (_pglCache.newUnsavedArea), so they are listed and cleared with the cache's other files. When the session
-        is saved, its logs are saved with it and linked into its folder in the cache, and the area is removed. The cache is the
-        action's cacheDirectory, else the one an input session was loaded through, else the database settings' cacheDir. None
-        (a temporary folder is used) if none is a local folder or the area cannot be made."""
-        from .pglStorage import _pglCache
-
-        cache = None
-        directory = getattr(self, "cacheDirectory", None)
-        if directory: cache = _pglCache.at(directory)
-        for session in sessions if cache is None else ():
-            target = getattr(getattr(session, "filesystem", None), "_fileCache", None)
-            if target is not None:
-                cache = target[0]
-                break
-        if cache is None and not directory:
-            from .pglDatabase import pglDatabase
-            try:
-                with pglMessages.collectWarnings(): settings = pglDatabase.getSettings()
-            except Exception:
-                settings = None
-            if getattr(settings, "cacheDir", None): cache = _pglCache.at(settings.cacheDir)
-        if cache is None: return None
+        """Where one run of this action keeps its logs (console transcripts, command logs, the commands run): a folder in the
+        working folder of the session it runs on (pglSession._workingFolder), so they are listed and cleared with the cache's
+        other files. When the session is saved, its logs are saved with it and linked into its checkpoint's folder in the
+        cache. None (a temporary folder is used) if it runs on no session or the session has no usable cache."""
+        from .pglSession import pglSession
+        session = next((session for session in sessions if isinstance(session, pglSession)), None)
+        if session is None: return None
         try:
-            _, path = cache.newUnsavedArea(f"logs of {self.name}")
+            return session._workingFolder(f"logs-{self.name}") / "logs"
         except Exception as error:
-            pglMessages.warning(f"Could not make a folder for the logs of {self.name} in the cache {cache.root} ({error}); they go in a temporary folder.", level=1)
+            pglMessages.warning(f"Could not make a folder for the logs of {self.name} in the session's cache ({error}); they go in a temporary folder.", level=1)
             return None
-        return path / "logs"
 
     @actionProgress
     def run(self, *args, **kwargs):
@@ -4697,8 +4723,11 @@ class pglPipeline(pglAction):
     # ==============================================================
     @classmethod
     def _restoreActionSettings(cls, action, settings, *, compatibility, path):
-        """Fill newly added settings in loose mode and validate recorded values."""
+        """Fill newly added settings in loose mode and validate recorded values. Retired settings (pglAction._retiredSettings)
+        recorded by older versions, which the action no longer has, are dropped."""
         expected = set(cls._configurationNames(action))
+        retired = set(getattr(action, "_retiredSettings", ())) & (settings.keys() - expected)
+        if retired: settings = {name: value for name, value in settings.items() if name not in retired}
         missing = sorted(expected - settings.keys())
         unknown = sorted(settings.keys() - expected)
         if unknown or (missing and compatibility == "strict"):

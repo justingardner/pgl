@@ -1433,6 +1433,8 @@ class pglVolumeViewer(QDialog):
     # ++++++++++++++++++++++++++++++ interface ++++++++++++++++++++++++++++++
     # =====================================================================
     def buildInterface(self):
+        # light text on dark for anything its style leaves to the palette, whatever the system's appearance
+        self.setPalette(_pglTraitsDialog._darkPalette())
         self.setStyleSheet(_pglTraitsDialog._darkStyle() + """
             QDialog { background-color: #1e1f22; }
             QWidget#topBar, QWidget#controls { background-color: #26282c; }
