@@ -77,9 +77,10 @@ def _copyProvenance(value):
 def getRuntimeEnvironment():
     """Capture baseline runtime metadata without launching external tools.
 
-    Reads OS information and installed Python distribution metadata.
-    Does not import those distributions, inspect credentials, record the
-    hostname/username, dump environment variables, or create files.
+    Reads OS information and installed Python distribution metadata, and
+    who ran it and where (ranBy, ranOn: _ranByAndOn). Does not import those
+    distributions, inspect credentials, dump environment variables, or
+    create files.
 
     Installed distribution versions are an inventory, not proof of which
     packages were imported or of their exact source contents.
@@ -120,8 +121,9 @@ def getRuntimeEnvironment():
         ],
     }
 
-    # Do not use platform.platform() or record uname.node: the hostname is
-    # unnecessary for scientific reproducibility and may identify a machine.
+    # who ran it and where (the computer's name is recorded there, not in operatingSystem)
+    environment.update(_ranByAndOn())
+
     try:
         system = platform.uname()
         environment["operatingSystem"] = {
@@ -190,6 +192,34 @@ def getRuntimeEnvironment():
 
     packages["distributions"].sort(key=lambda item: (item["name"].casefold(), item["version"]))
     return _copyProvenance(environment)
+
+
+# ================================================================
+def _ranByAndOn():
+    """Who ran an execution and where, for its history: {"ranBy": {"username", "from"}, "ranOn": {"hostname", "runner"}}.
+
+    username: whoever started a run (pglActionRunner sets PGL_RAN_BY to the username of the settings it was started with), else the
+    username of the database settings (pglDatabaseSettings.username: the account, else the OS login), else the OS login; from: which
+    ("run", "settings" or "login"). hostname: the computer's name; runner: the kind of runner that ran it (PGL_RUNNER), or None."""
+    import getpass
+    import os
+    import socket
+    from .pglMessages import pglMessages
+
+    username, source = os.environ.get("PGL_RAN_BY") or None, "run"
+    if username is None:
+        try:
+            from .pglDatabase import pglDatabase
+            with pglMessages.collectWarnings(): settings = pglDatabase.getSettings()
+            username, source = (str(settings.username).strip() or None) if settings is not None else None, "settings"
+        except Exception:
+            username = None
+    if username is None:
+        try: username, source = getpass.getuser(), "login"
+        except Exception: username, source = None, None
+    try: hostname = socket.gethostname() or None
+    except Exception: hostname = None
+    return {"ranBy": {"username": username, "from": source}, "ranOn": {"hostname": hostname, "runner": os.environ.get("PGL_RUNNER") or None}}
 
 
 ################################################################
@@ -379,7 +409,7 @@ class pglExecutionRecorder:
     ################################################################
     # Register a named scientific output
     ################################################################
-    def registerProduct(self, name, kind, *, artifacts=None, inputProductIDs=None, metadata=None, invocationIDs=None, productID=None):
+    def registerProduct(self, name, kind, *, artifacts=None, inputProductIDs=None, metadata=None, invocationIDs=None, productID=None, label=None):
         """Record a named product produced by this execution.
 
         Does not copy files, attach payloads, or establish scientific validity.
@@ -407,6 +437,11 @@ class pglExecutionRecorder:
 
             This recorder checks uniqueness within its execution. The owning
             action checks for collisions in the destination session history.
+
+        label:
+            Optional readable title of what it holds (e.g. "Head motion
+            estimates"), for listings such as the database viewer's history.
+            Recorded as the record's "label"; name stays the selector.
 
         Returns an independent product record. Metadata is copied at
         registration; editing the returned record does not update provenance.
@@ -446,6 +481,8 @@ class pglExecutionRecorder:
 
         if any(record["productID"] == productID for record in products):
             raise ValueError("This execution already registered the supplied productID.")
+        if label is not None and (not isinstance(label, str) or any(character in label for character in ("\x00", "\n", "\r"))):
+            raise ValueError("A product label must be a one-line string.")
 
         artifacts = {} if artifacts is None else _copyProvenance(artifacts)
         metadata = {} if metadata is None else _copyProvenance(metadata)
@@ -512,6 +549,7 @@ class pglExecutionRecorder:
             "artifacts": artifacts,
             "metadata": metadata,
         }
+        if label is not None and label.strip(): record["label"] = label.strip()
 
         self._products = [*products, record]
         return deepcopy(record)

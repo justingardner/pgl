@@ -489,6 +489,10 @@ class pglActionRunner(HasTraits):
         if record is None:
             pglMessages.warning(f"Run {runID} is not waiting to start (it has started already, or ended).")
             return None
+        # its actions' history records who started it (the username of the settings it was started with, handed to it here), not this
+        # process's login, and the kind of runner that ran it (pglExternalTools._ranByAndOn)
+        if str(profile.username or "").strip(): os.environ["PGL_RAN_BY"] = str(profile.username).strip()
+        if record.get("runner"): os.environ["PGL_RUNNER"] = str(record["runner"])
         pglMessages.message(f"Run {runID}: pipeline {record['pipelineName']!r} on checkpoint {record['inputSessionID']}, saved as {record['checkpointName']!r}.")
 
         # The pipeline's steps are queued on the input session (session.configure's queue) and run one at a time, each recorded as

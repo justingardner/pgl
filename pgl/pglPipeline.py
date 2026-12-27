@@ -403,7 +403,87 @@ class pglActionHistory(pglTraitSettings):
     def print(self):
         """Print the execution description without displaying full source."""
         pglMessages.print(self.toString())
+
+    # ============================================================
+    def describe(self, session=None):
+        """What is recorded about this execution, readably, for listings such as the database viewer's: [(label, value)] —
+        its outcome, what it does (its documentation's first line), when it ran and for how long, the pipeline it ran in, its
+        code, who ran it and on which computer, its system, the checkpoint and products it used, whether it applied what it
+        estimated, the commands it ran and its logs. session: the one whose history it is, to name the products it used by
+        their labels and the actions that made them (optional). Reads history only."""
+        facts = [("Status", {"SUCCESS": "Succeeded", "FAILED": "Failed", "INTERRUPTED": "Interrupted", "SKIPPED": "Skipped"}.get(self.actionStatus.name, self.actionStatus.name.capitalize()))]
+        if self.actionStatus != pglActionStatus.SUCCESS and self.actionError is not None: facts.append(("Error", str(self.actionError).strip().splitlines()[0][:300] if str(self.actionError).strip() else type(self.actionError).__name__))
+        purpose = self._purpose()
+        if purpose: facts.append(("Does", purpose))
+        if self.runDateTime:
+            try: facts.append(("Ran", datetime.fromisoformat(self.runDateTime).astimezone().strftime("%b %d, %Y at %H:%M:%S")))
+            except ValueError: facts.append(("Ran", self.runDateTime))
+        if self.actionStatus.value > pglActionStatus.CONFIGURED.value and self.runDuration: facts.append(("Took", pglTimestamp.formatDuration(self.runDuration)))
+        catalog = self.actionSettings.get("pipelineCatalog") if isinstance(self.actionSettings, dict) else None
+        if isinstance(catalog, dict) and catalog.get("name"):
+            facts.append(("Pipeline", f"{catalog['name']} (pipeline {catalog.get('pipelineID')})" + (", edited before it ran" if catalog.get("recipeHash") != catalog.get("executedRecipeHash") else "")))
+        code = self.actionCode if isinstance(self.actionCode, dict) else {}
+        if code.get("module") and code.get("qualname"):
+            facts.append(("Action", f"{code['module']}.{code['qualname']}" + (f", version {self.actionVersion}" if self.actionVersion else "") + (", its source recorded" if code.get("status") == "captured" else "")))
+        environment = self.actionEnvironment if isinstance(self.actionEnvironment, dict) else {}
+        system, python = environment.get("operatingSystem") or {}, environment.get("python") or {}
+        parts = []
+        if system.get("macOSVersion"): parts.append(f"macOS {system['macOSVersion']}")
+        elif system.get("system"): parts.append(f"{system['system']} {system.get('release') or ''}".strip())
+        if system.get("machine"): parts[-1:] = [f"{parts[-1]} ({system['machine']})"] if parts else [system["machine"]]
+        if python.get("version"): parts.append(f"Python {str(python['version']).split()[0]}")
+        # who ran it and where (recorded since Dec 2026: pglExternalTools._ranByAndOn)
+        ranBy, ranOn = environment.get("ranBy") or {}, environment.get("ranOn") or {}
+        if ranBy.get("username"): facts.append(("Ran by", str(ranBy["username"])))
+        if ranOn.get("hostname"): facts.append(("Ran on", str(ranOn["hostname"]).split(".")[0] + (f" ({ranOn['runner']} runner)" if ranOn.get("runner") else "")))
+        if parts: facts.append(("System", ", ".join(parts)))
+        # what it started from and used
+        inputs = self.actionInput.get("inputs") if isinstance(self.actionInput, dict) else None
+        checkpoints = [item["checkpoint"] for item in inputs or [] if isinstance(item, dict) and isinstance(item.get("checkpoint"), dict) and item["checkpoint"].get("sessionID") is not None]
+        if checkpoints: facts.append(("Started from", ", ".join(f"checkpoint {item['sessionID']}" + (f" ({item['databaseName']})" if item.get("databaseName") else "") for item in checkpoints)))
+        made = {record.get("productID"): (index, entry, record) for index, entry in enumerate(getattr(session, "actionHistory", None) or []) for record in entry.actionProducts if isinstance(record, dict)}
+        used = []
+        for item in self.actionProductInputs:
+            product = item.get("product") if isinstance(item, dict) else None
+            if not isinstance(product, dict) or product.get("productID") in (record.get("productID") for record in self.actionProducts): continue
+            found = made.get(product.get("productID"))
+            text = f"{pglDerivedProduct.describeRecord(found[2])['label']} ({product.get('name')}, from #{found[0]} {found[1].actionName})" if found else f"{product.get('name')} ({product.get('kind')})"
+            if text not in used: used.append(text)
+        if used: facts.append(("Used", "; ".join(used)))
+        application = self.actionApplication if isinstance(self.actionApplication, dict) else {}
+        if application.get("applicationStatus"):
+            status = application["applicationStatus"]
+            facts.append(("Applied", {"pending": "no: it only estimated; a later action applies it" if application.get("deferApply") else "not yet", "applied": "yes"}.get(status, str(status))))
+        # the commands it ran: summarized in history when moved to their file, else counted here
+        summary = self.actionInvocationFile.get("programs") if self.actionInvocationFile else (pglActionable._invocationGroups(self.actionInvocations)["programs"] if self.actionInvocations else None)
+        if summary:
+            text = ", ".join(f"{label} ×{group['runs']}" + (f" ({group['failed']} failed)" if group.get("failed") else "") for label, group in list(summary.items())[:6])
+            facts.append(("Commands", text + (f", +{len(summary) - 6} more" if len(summary) > 6 else "")))
+        tally = self._logTally()
+        total = sum(counts["count"] for counts in tally.values())
+        if total:
+            archived = sum(counts["archived"] for counts in tally.values())
+            facts.append(("Logs", f"{total} saved (stdout and stderr)" + (f", {total - archived} not archived" if archived < total else "")))
+        products = [record for record in self.actionProducts if isinstance(record, dict)]
+        if products: facts.append(("Products", str(len(products))))
+        return facts
         
+    # ============================================================
+    def _purpose(self):
+        """The first sentence of the action's documentation, from the source recorded with it (actionCode), or None."""
+        import ast
+        import textwrap
+        code = self.actionCode if isinstance(self.actionCode, dict) else {}
+        source, name = code.get("source"), str(code.get("qualname") or "").split(".")[-1]
+        if not isinstance(source, str) or not name: return None
+        try: tree = ast.parse(textwrap.dedent(source))
+        except (SyntaxError, ValueError): return None
+        node = next((node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == name), None)
+        text = ast.get_docstring(node) if node is not None else None
+        if not text: return None
+        first = " ".join(text.strip().split("\n\n")[0].split())
+        return first if len(first) <= 240 else first[:237] + "…"
+
     ################################################################
     # Preserve command logs and attach them to a history recipient
     ################################################################
@@ -2624,6 +2704,211 @@ class pglDerivedProduct:
         """Return file roles in zero-based selection order without opening files."""
         return sorted(self._record["artifacts"])
 
+    ################################################################
+    # Describe a product readably, from what was saved
+    ################################################################
+    # what each kind of product holds, for its label when it records none (metadata["label"])
+    IMAGE_TYPES = {"image/png", "image/jpeg", "image/tiff", "image/bmp"}
+    IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
+
+    # ================================================================
+    @property
+    def label(self):
+        """Its readable title, as its action recorded it (its outputLabel, e.g. "Brain mask"), else its name: see describeRecord."""
+        return self.describeRecord(self._record)["label"]
+
+    # ================================================================
+    @classmethod
+    def _isImage(cls, role, artifact, attachment=None, label=None):
+        """Whether an artifact is a raster image display() can show: by its recorded media type, else its file name."""
+        mediaType = str(artifact.get("mediaType") or (attachment or {}).get("mediaType") or "").split(";", 1)[0].strip().lower()
+        extension = Path(label or role).suffix.lower() or Path(artifact.get("attachmentName", "")).suffix.lower()
+        return mediaType in cls.IMAGE_TYPES or (mediaType in ("", "application/octet-stream") and extension in cls.IMAGE_EXTENSIONS)
+
+    # ================================================================
+    @classmethod
+    def describeRecord(cls, record, attachments=None):
+        """A product's description from its saved record (also for products saved before labels were recorded), for listings
+        such as the database viewer's. Returns a dict:
+            label: its title as the producing action recorded it (its outputLabel, e.g. "Brain mask"), else its name
+            contents: short parts for one line, e.g. ["12 scans", "13 figures"]
+            facts: [(label, value)]: what it is and what was recorded about it, most useful first
+            images: [(role, title)]: its saved raster images, which display(role) shows one at a time
+            files: its other file roles; matrices: its matrix roles
+        attachments: the owner's derivedFiles, for media types the record lacks (optional). Reads metadata only."""
+        metadata, artifacts = record.get("metadata") or {}, record.get("artifacts") or {}
+        kind, name = record.get("kind") or "unspecified", record.get("name") or "(unnamed)"
+        def plural(count, word): return f"{count} {word}{'' if count == 1 else 's'}"
+        def number(key): return metadata.get(key) if type(metadata.get(key)) is int else None
+        scans = [item for item in metadata.get("scans", []) if isinstance(item, dict)] if isinstance(metadata.get("scans"), list) else []
+        # an image product's scans: one replacement image each
+        stages = [item for item in (metadata.get("imageReplacements") or {}).get("stages", []) if isinstance(item, dict)] if isinstance(metadata.get("imageReplacements"), dict) else []
+        nScans = len(scans) or len(stages) or number("nScans")
+
+        # its images, titled by the scans they show where recorded (e.g. a brain mask's figure of each scan)
+        paths = {item["role"]: item["relativePath"] for item in metadata.get("supportArtifacts", []) if isinstance(item, dict) and "role" in item and "relativePath" in item}
+        titles = {}
+        for item in scans + ([metadata["maskSource"]] if isinstance(metadata.get("maskSource"), dict) else []):
+            if isinstance(item.get("figureRole"), str):
+                scanName = str(item.get("name") or "").split(": ")[0]
+                titles[item["figureRole"]] = (f"Scan {item['scanIndex']}" if "scanIndex" in item else "Scan") + (f": {scanName}" if scanName else "") + (" (mask source)" if item is metadata.get("maskSource") else "")
+        images, files = [], []
+        for role in sorted(artifacts):
+            artifact = artifacts[role] if isinstance(artifacts[role], dict) else {}
+            attachment = (attachments or {}).get(artifact.get("attachmentName")) if attachments else None
+            if cls._isImage(role, artifact, attachment, paths.get(role)): images.append((role, titles.get(role) or Path(paths.get(role, role)).name))
+            else: files.append(role)
+        matrices = sorted(item["role"] for item in metadata.get("matrices", []) if isinstance(item, dict) and "role" in item)
+
+        # its title: as its action recorded it (pglAction.registerProduct: the action's outputLabel), else its name
+        label = record["label"].strip() if isinstance(record.get("label"), str) and record["label"].strip() else name
+
+        # one line of what it holds, from what was saved with it
+        contents = []
+        if isinstance(metadata.get("method"), str) and metadata["method"].strip(): contents.append(metadata["method"])
+        if kind == "volumeDiscard" and number("nVolumes"): contents.append(f"first {plural(metadata['nVolumes'], 'volume')}")
+        if kind == "notebook":
+            if number("nSections"): contents.append(plural(metadata["nSections"], "section"))
+            if number("nFigures"): contents.append(plural(metadata["nFigures"], "figure"))
+        else:
+            if nScans: contents.append(plural(nScans, "scan"))
+            elif isinstance(metadata.get("volumeDiscards"), list) and metadata["volumeDiscards"]: contents.append(plural(len(metadata["volumeDiscards"]), "run"))
+            elif number("nRuns"): contents.append(plural(metadata["nRuns"], "run"))
+            if number("nConditions"): contents.append(plural(metadata["nConditions"], "condition"))
+            if images: contents.append(plural(len(images), "figure"))
+            if files: contents.append(plural(len(files), "file"))
+            if matrices: contents.append(plural(len(matrices), "matrix") if len(matrices) == 1 else f"{len(matrices)} matrices")
+        status = record.get("recordStatus") or "unspecified"
+        if status != "committed": contents.append(status.replace("_", " "))
+
+        # what it is, then what was recorded about it
+        facts = [("Name", f"{name} (session.getProduct({name!r}))"), ("Kind", kind)]
+        if isinstance(metadata.get("description"), str): facts.append(("Description", metadata["description"]))
+        for key, title in (("operation", "Operation"), ("backend", "Done with"), ("tool", "Tool"), ("method", "Method"), ("dilate", "Dilated by (voxels)"), ("nVolumes", "Volumes removed"),
+                           ("nRuns", "Runs"), ("nConditions", "Conditions"), ("nTrials", "Trials"), ("filename", "File"), ("savedBy", "Saved by"), ("units", "Units"), ("coordinateSystem", "Coordinates")):
+            value = metadata.get(key)
+            if isinstance(value, dict) and key == "tool": value = " ".join(str(value[part]) for part in ("name", "version") if value.get(part))
+            if isinstance(value, (str, int, float)) and not isinstance(value, bool) and str(value).strip(): facts.append((title, str(value)))
+        if nScans: facts.append(("Scans", ", ".join(str(item.get("name") or item.get("scanIndex")).split(": ")[0] for item in scans) if scans else str(nScans)))
+        if images: facts.append(("Figures", str(len(images))))
+        if files: facts.append(("Other files", ", ".join(files)))
+        # its matrices, with the size each was saved with
+        declared = {item["role"]: item for item in metadata.get("matrices", []) if isinstance(item, dict) and "role" in item}
+        def matrixText(role):
+            item = declared.get(role, {})
+            size = " × ".join(str(value) for value in item["shape"]) if isinstance(item.get("shape"), list) else ""
+            return role + (f" ({size}" + (f", {item['dtype']}" if item.get("dtype") else "") + ")" if size else "")
+        if matrices: facts.append(("Matrices", ", ".join(matrixText(role) for role in matrices)))
+        if stages: facts.append(("Images", f"{plural(len(stages), 'corrected image')}, one per scan, saved as matrices"))
+        sampling = metadata.get("sampling") if isinstance(metadata.get("sampling"), dict) else {}
+        if sampling.get("implementation"):
+            facts.append(("Resampling", ", ".join(part for part in (f"spline order {sampling['order']}" if type(sampling.get("order")) is int else "", str(sampling["implementation"]), f"{sampling['outputDtype']} output" if sampling.get("outputDtype") else "") if part)))
+        if metadata.get("outputGrid") == "originalAcquisition": facts.append(("Output grid", "each scan's own acquisition grid"))
+        if status != "committed": facts.append(("Status", status.replace("_", " ")))
+        return {"label": label, "contents": contents, "facts": facts, "images": images, "files": files, "matrices": matrices}
+
+    # ================================================================
+    def describe(self):
+        """What is known about this product, readably, for listings such as the database viewer's. Returns describeRecord's dict
+        (label, contents, facts, images, files, matrices) with what its session adds:
+            madeFrom: [(label, detail)]: the products it was made from (e.g. ("Head motion estimates", "motion, made by #0 ..."))
+            scans: [(title, facts)]: each scan it concerns (e.g. "Scan 3: bold run 2"), with its image's size, voxel size and TR
+                from its stored header, and what this product records about it (its reference volume, mask, matrix, ...)
+            use: [(what, code)]: how to get it and its contents in code
+        Reads recorded metadata and stored scan headers (a local scan's file header if none is stored); never loads image data."""
+        from numbers import Integral
+
+        described = self.describeRecord(self._record, getattr(self._owner(), "derivedFiles", None))
+        owner, metadata, name = self._owner(), self._record.get("metadata") or {}, self.name
+        madeFrom, scanFacts, use = [], [], [("Get it", f"product = session.getProduct({name!r})")]
+        described.update(madeFrom=madeFrom, scans=scanFacts, use=use)
+
+        # the products it was made from, as their actions labeled them
+        if owner is not None:
+            made = {record.get("productID"): (index, entry, record) for index, entry in enumerate(owner.actionHistory) for record in entry.actionProducts if isinstance(record, dict)}
+            for productID in self._record.get("inputProductIDs") or []:
+                if productID in made:
+                    index, entry, record = made[productID]
+                    madeFrom.append((self.describeRecord(record)["label"], f"{record.get('name')}, made by #{index} {entry.actionName}"))
+                else: madeFrom.append(("(not in this session's history)", str(productID)))
+
+        # the scans it concerns: what it recorded about each, by scan
+        scans = list(getattr(getattr(owner, "mri", None), "scans", None) or [])
+        byUUID = {getattr(scan, "uuid", None): index for index, scan in enumerate(scans)}
+        recorded = {}
+        replacements = (metadata.get("imageReplacements") or {}).get("stages", []) if isinstance(metadata.get("imageReplacements"), dict) else []
+        for key, items in (("maskSource", [metadata.get("maskSource")]), ("scans", metadata.get("scans")), ("sources", metadata.get("sources")), ("images", replacements),
+                           ("volumeDiscards", metadata.get("volumeDiscards")), ("inputs", metadata.get("inputs"))):
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict): continue
+                index = byUUID.get(item.get("scanUUID"), item.get("scanIndex") if isinstance(item.get("scanIndex"), Integral) and not isinstance(item.get("scanIndex"), bool) else None)
+                if index is None: continue
+                entry = recorded.setdefault(int(index), {})
+                if key == "maskSource": entry["maskSource"] = True
+                else: entry.update({field: value for field, value in item.items() if field not in entry})
+        def numbers(values, unit=""):
+            return " × ".join(f"{value:g}" if isinstance(value, float) else str(value) for value in values) + unit
+        for index in sorted(recorded):
+            item, facts = recorded[index], []
+            scan = scans[index] if 0 <= index < len(scans) else None
+            scanName = str(getattr(scan, "name", "") or item.get("name") or "").split(": ")[0].replace("\n", " ")
+            title = f"Scan {index}" + (f": {scanName}" if scanName else "")
+            # its image, from its stored header (a local file's header if none is stored)
+            summary = {}
+            if scan is not None:
+                try:
+                    with pglMessages.collectWarnings():
+                        summary = scan.getScanSummary(readHeaders=False)
+                        if summary.get("scanDims") is None and getattr(scan, "localPath", None) and Path(scan.localPath).is_file(): summary = scan.getScanSummary()
+                except Exception:
+                    summary = {}
+            dims = summary.get("scanDims") or (item.get("spatialShape") + [item["nVolumes"]] if isinstance(item.get("spatialShape"), list) and isinstance(item.get("nVolumes"), int) else None)
+            volumes = next((item[key] for key in ("nVolumesAfter", "volumeCount", "nVolumes") if type(item.get(key)) is int), dims[3] if dims else None)
+            if dims: facts.append(("Image", f"{numbers(dims[:3])} voxels" + (f", {volumes} volumes" if volumes and volumes > 1 else "")))
+            if summary.get("voxelDims"): facts.append(("Voxel size", numbers(summary["voxelDims"], " mm" if summary.get("spatialUnits") == "mm" else "")))
+            if summary.get("trSeconds"): facts.append(("TR", f"{summary['trSeconds']:g} s"))
+            try: removed = owner.mri.getDiscardedVolumes(index) if scan is not None else None
+            except Exception: removed = None
+            if removed: facts.append(("Removed volumes", f"{len(removed)} (acquisition volumes {', '.join(str(value) for value in removed[:8])}{', …' if len(removed) > 8 else ''}), left out of its data"))
+            # what this product records about it
+            if type(item.get("runIndex")) is int: facts.append(("Run", str(item["runIndex"])))
+            if item.get("maskSource"): facts.append(("Mask", "made in this scan"))
+            if type(item.get("voxelCount")) is int: facts.append(("Voxels in mask", f"{item['voxelCount']:,}" + (f" ({item['fraction']:.1%} of the volume)" if isinstance(item.get("fraction"), float) else "")))
+            if type(item.get("referenceVolumeIndex")) is int and "isReference" not in item: facts.append(("Reference volume", str(item["referenceVolumeIndex"])))
+            if item.get("isReference") is True: facts.append(("Alignment", "the reference run, which the others are aligned to"))
+            elif type(item.get("commonReferenceScanIndex")) is int: facts.append(("Aligned to", f"scan {item['commonReferenceScanIndex']}, volume {item.get('commonReferenceVolumeIndex')}"))
+            if isinstance(item.get("removedVolumeIndices"), list): facts.append(("Volumes removed", ", ".join(str(value) for value in item["removedVolumeIndices"]) or "none"))
+            if type(item.get("nVolumesBefore")) is int and type(item.get("nVolumesAfter")) is int: facts.append(("Volumes kept", f"{item['nVolumesAfter']} of {item['nVolumesBefore']}"))
+            if isinstance(item.get("matrixName"), str): facts.append(("Saved as", f"matrix {item['matrixName']}"))
+            # the image it was made from: the original acquisition, or a product's (e.g. motion-corrected images)
+            for key, label in (("inputStageID", "Corrected from"), ("sourceStageID", "Image used")):
+                if not isinstance(item.get(key), str) or (key == "sourceStageID" and "inputStageID" in item): continue
+                source = item[key]
+                if source.startswith("acquisition:"): source = "the original acquisition"
+                elif source.startswith("product:") and owner is not None:
+                    found = made.get(source.split(":")[1])
+                    if found is not None: source = f"{self.describeRecord(found[2])['label']} ({found[2].get('name')}, from #{found[0]} {found[1].actionName})"
+                facts.append((label, source))
+            scanFacts.append((title, facts))
+        # each scan is described below its facts: not listed among them too
+        if scanFacts: described["facts"] = [(label, value) for label, value in described["facts"] if label != "Scans"]
+
+        # how to get it and what it holds in code
+        if described["images"] or self.kind in ("rigidMotion", "runAlignment") or self.kind in type(self)._displayAdapters: use.append(("Show it", "product.display()"))
+        if self.kind == "notebook": use.append(("Open it", "product.display()"))
+        if described["files"] or described["images"]:
+            roles = self.listArtifacts()
+            use.append(("Get a file", f"product.getFile({roles[0]!r})" + (f"   # {len(roles)} files: product.listArtifacts()" if len(roles) > 1 else "")))
+        if described["matrices"]: use.append(("Get a matrix", f"product.getMatrix({described['matrices'][0]!r})" + (f"   # {len(described['matrices'])}: product.listMatrices()" if len(described["matrices"]) > 1 else "")))
+        if replacements and recorded: use.append(("Get an image", f"session.mri.getDataMatrix({min(recorded)})   # the scan's current image"))
+        use.append(("Everything recorded", "product.print(verbose=True)"))
+        return described
+
+    # ================================================================
+    def _owner(self):
+        """The owning session, if it is still available (not loaded again)."""
+        return self._ownerReference() if self._ownerReference is not None else None
+
     # ================================================================
     def _artifactRole(self, selection):
         """Resolve a file role, display path, or stable zero-based position."""
@@ -3073,26 +3358,17 @@ class pglDerivedProduct:
             for item in self.metadata.get("supportArtifacts", [])
             if isinstance(item, dict) and "role" in item and "relativePath" in item
         }
-        imageTypes = {"image/png", "image/jpeg", "image/tiff", "image/bmp"}
-        imageExtensions = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
-
         if role is not None: role = self._artifactRole(role)
 
         selected = []
         for artifactRole, artifact in artifacts.items():
             if role is not None and artifactRole != role: continue
-            attachmentName = artifact.get("attachmentName", "")
-            attachment = owner.derivedFiles.get(attachmentName) or {}
-            mediaType = artifact.get("mediaType") or attachment.get("mediaType") or ""
-            mediaType = str(mediaType).split(";", 1)[0].strip().lower()
+            attachment = owner.derivedFiles.get(artifact.get("attachmentName", "")) or {}
             label = labels.get(artifactRole, artifactRole)
 
             # Recorded media type is authoritative when specific; filename fallback
             # supports attachments with missing or generic binary media types.
-            extension = Path(label).suffix.lower() or Path(attachmentName).suffix.lower()
-            supported = mediaType in imageTypes or (
-                mediaType in ("", "application/octet-stream") and extension in imageExtensions
-            )
+            supported = self._isImage(artifactRole, artifact, attachment, label)
             if supported: selected.append((artifactRole, label))
             elif role is not None: raise ValueError(f"{role!r} is not a supported raster image; use getFile().")
 
@@ -3100,6 +3376,9 @@ class pglDerivedProduct:
             pglMessages.message(f"Product {self.name!r} has no supported saved image artifacts.")
             return []
 
+        # titled as listings show them (e.g. "Brain mask (automask) — Scan 3: bold run 2"): see describeRecord
+        described = self.describeRecord(self._record, owner.derivedFiles)
+        titles = dict(described["images"])
         figures = []
         for artifactRole, label in selected:
             figure = None
@@ -3110,7 +3389,7 @@ class pglDerivedProduct:
                 figure, axis = plt.subplots(figsize=(10, max(2, min(14, 10 * height / width))))
                 axis.imshow(image, cmap="gray" if image.ndim == 2 else None)
                 axis.set_axis_off()
-                axis.set_title(f"{self.name} — {Path(label).name}")
+                axis.set_title(f"{described['label']} — {titles.get(artifactRole) or Path(label).name}")
                 figure.tight_layout()
                 if show: plt.show(block=False)
                 figures.append(figure)
@@ -3711,7 +3990,7 @@ class pglAction(pglActionable):
     ################################################################
     # Register this execution's named scientific product
     ################################################################
-    def registerProduct(self, name, kind, *, session, files=None, inputProductIDs=None, metadata=None, invocationIDs=None, supersedesProductID=None, productID=None):
+    def registerProduct(self, name, kind, *, session, files=None, inputProductIDs=None, metadata=None, invocationIDs=None, supersedesProductID=None, productID=None, label=None):
         """Register an output using already attached session payloads.
 
         Called inside scientific execution after output validation/attachment.
@@ -3732,6 +4011,12 @@ class pglAction(pglActionable):
             Optional preallocated canonical UUID for complete metadata/payload
             preparation before registration. None generates a fresh UUID.
             Must not occur in destination history, including failed attempts.
+
+        label:
+            A readable title of what it holds, shown in listings such as the
+            database viewer's history. None: the action's outputLabel trait,
+            if it has one (settable, like outputName, which stays the name
+            session.getProduct() selects it by).
 
         Named product supersession is distinct from an MRI image replacement.
         Image replacement associations are declared explicitly in metadata.
@@ -3875,6 +4160,7 @@ class pglAction(pglActionable):
             metadata=metadata,
             invocationIDs=invocationIDs,
             productID=productID,
+            label=label if label is not None else (getattr(self, "outputLabel", None) or None),
         )
         
     ################################################################

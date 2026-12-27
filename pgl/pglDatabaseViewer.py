@@ -1360,10 +1360,11 @@ class _pglPendingActionBox(_pglBox):
 
 
 class _pglProductBox(_pglBox):
-    """A product an action made (purple; dotted if it was not committed).
+    """A product an action made (purple; dotted if it was not committed), titled by what it holds (its label, e.g. "Brain mask
+    (automask)", see pglDerivedProduct.describeRecord), with what it holds below (e.g. "12 scans · 13 figures").
 
     record is one of its action's products in pglDatabaseViewer.historyEntries
-    (productID, name, kind, committed, notebook, detail, tooltip).
+    (productID, name, label, kind, committed, notebook, detail, tooltip, ...).
     """
     WIDTH = 250
     COLORS = ("#332b45", "#7a64a8")
@@ -1372,7 +1373,7 @@ class _pglProductBox(_pglBox):
     def __init__(self, record, actionIndex):
         self.record, self.actionIndex = record, actionIndex
         self.faded = not record["committed"]
-        super().__init__(("product", actionIndex, record["productID"]), record["name"], record["detail"], "", record["tooltip"])
+        super().__init__(("product", actionIndex, record["productID"]), record.get("label") or record["name"], record["detail"], "", record["tooltip"])
 
 
 class _pglLogsBox(_pglBox):
@@ -3663,6 +3664,12 @@ class pglDatabaseViewer(QDialog):
             QLabel#stimulusImage { background-color: #2b2d31; border: 1px solid #3a3d42; color: #9aa0a6; }
             QWidget#cachePage QPushButton { min-width: 0px; padding: 5px 12px; }
             QLabel#cacheHeading { color: #ffffff; font-weight: bold; }
+            QLabel#detailsHeader { color: #ffffff; font-weight: bold; font-size: 13px; letter-spacing: 0.5px; }
+            QLabel#detailsSubheader { color: #eaecef; font-weight: bold; }
+            QLabel#factLabel { color: #9aa0a6; }
+            QLabel#factValue { color: #eaecef; }
+            QLabel#codeValue { color: #eaecef; font-family: Menlo, Monaco, monospace; font-size: 12px; }
+            QPushButton#productButton { min-width: 0px; padding: 4px 12px; text-align: left; }
             QLabel#cacheGroup { color: #eaecef; }
             QLabel#cacheNote { color: #9aa0a6; }
             QLabel#cacheBytes { color: #eaecef; font-family: Menlo, Monaco, monospace; }
@@ -5822,7 +5829,7 @@ class pglDatabaseViewer(QDialog):
         if self.historyShown != sessionID:
             self.historyShown, self.historyTarget = sessionID, None
             # the details pane stays where it was left (open or collapsed): showing another session does not move it
-            self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": "Double-click an action to show its details and the products it made here, or a product to show just it. Notebooks open in your browser."}))
+            self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": "Click an action or a product for its details, with buttons that show its figures. Double-click one to show its details with all its figures. Notebooks open in your browser."}))
         if self.historyData.get(sessionID) is not None:
             self.drawHistory(sessionID)
             return
@@ -5906,14 +5913,19 @@ class pglDatabaseViewer(QDialog):
         """Worker: what the History view draws for each action of session.actionHistory, from its recorded metadata (no payloads).
 
         Returns a list of dict: index, name, succeeded, status, runAt
-        (datetime or None), duration (seconds or None), printout (what
-        session.history(index) prints), tooltip (the start of it), logs
-        (number of saved logs) and products (for each: productID, name, kind,
-        committed, notebook, detail (the line its box shows), printout (what
-        its product.print() prints) and tooltip).
+        (datetime or None), duration (seconds or None), facts (what is
+        recorded about it: pglActionHistory.describe), actionCode and
+        actionSettings (to show its parameters in its dialog), settingsPrinted
+        (them printed, if not), tooltip, logs (number of saved logs) and
+        products (for each: productID, name, label, kind, committed, notebook,
+        detail (the line its box shows), facts, images ((role, title) of its
+        figures), special (it has a display of its own: a plot), tooltip).
         """
+        from copy import deepcopy
         from datetime import datetime
-        printed, tooltip = cls.historyPrinted, cls.historyTooltip
+        from .pglPipeline import pglDerivedProduct
+        printed = cls.historyPrinted
+        def rows(facts): return "\n".join(f"{label}: {value}" for label, value in facts)
 
         entries = []
         for index, entry in enumerate(session.actionHistory):
@@ -5929,24 +5941,31 @@ class pglDatabaseViewer(QDialog):
                 product = None
                 if committed:
                     with _pglThreadOutput.capture(StringIO()): product = session.getProduct(productID=record["productID"])
-                # the box's line: its kind, then what it holds
-                parts = [kind]
-                scans = (record.get("metadata") or {}).get("scans")
-                if isinstance(scans, list) and scans: parts.append(f"{len(scans)} scan{'s' if len(scans) != 1 else ''}")
+                # what it holds, from what was saved (pglDerivedProduct.describeRecord)
+                # what it holds: from what was saved, and what its session adds (its inputs, its scans, how to get it: pglDerivedProduct.describe)
+                described = None
                 if product is not None:
-                    files, matrices = len(product.listArtifacts()), len(product.listMatrices())
-                    if files: parts.append(f"{files} file{'s' if files != 1 else ''}")
-                    if matrices: parts.append(f"{matrices} matri{'ces' if matrices != 1 else 'x'}")
-                if not committed: parts.append(record.get("recordStatus") or "not committed")
+                    try:
+                        with pglMessages.collectWarnings(): described = product.describe()
+                    except Exception:
+                        described = None
+                if described is None: described = pglDerivedProduct.describeRecord(record, getattr(session, "derivedFiles", None))
                 notebook = kind == "notebook"
-                printout = printed(product.print) if product is not None else f"{name} ({kind}): {record.get('recordStatus') or 'not committed'}, so it cannot be shown."
-                tip = tooltip(printout) + ("Click for these details; double-click to open it in your browser" if notebook else "Click for these details; double-click to show it" if product is not None else "")
-                products.append({"productID": record.get("productID") or "", "name": name, "kind": kind, "committed": product is not None, "notebook": notebook,
-                                 "detail": " · ".join(parts), "printout": printout, "tooltip": tip})
-            printout = printed(lambda: session.history(index))
+                # a display of its own (a plot, not its saved figures): see pglAction.displayProduct
+                special = kind in ("rigidMotion", "runAlignment") or kind in pglDerivedProduct._displayAdapters
+                shown = product is not None and (notebook or special or bool(described["images"]))
+                what = "Click for its details and figures; double-click to open it in your browser" if notebook else "Click for its details and figures; double-click to show them all" if shown else "Click for its details"
+                products.append({"productID": record.get("productID") or "", "name": name, "label": described["label"], "kind": kind, "committed": product is not None, "notebook": notebook,
+                                 "detail": " · ".join(described["contents"]) or kind, "facts": described["facts"], "images": described["images"] if product is not None else [],
+                                 "special": special and product is not None, "displayable": shown,
+                                 "madeFrom": described.get("madeFrom", []), "scans": described.get("scans", []), "use": described.get("use", []),
+                                 "tooltip": f"<b>{escape(described['label'])}</b><pre style='font-size: 11px;'>{escape(rows(described['facts']))}</pre>{what}"})
+            facts = entry.describe(session=session)
             entries.append({"index": index, "name": entry.actionName or "(unnamed action)", "succeeded": status == "SUCCESS", "status": status,
-                            "runAt": runAt, "duration": entry.runDuration if status == "SUCCESS" or entry.runDuration else None,
-                            "printout": printout, "tooltip": tooltip(printout) + "Click for these details; double-click to show them with its products",
+                            "runAt": runAt, "duration": entry.runDuration if status == "SUCCESS" or entry.runDuration else None, "facts": facts,
+                            "actionCode": deepcopy(entry.actionCode), "actionSettings": deepcopy(entry.actionSettings),
+                            "settingsPrinted": printed(lambda: session._printSettingsSummary(entry.actionSettings, emptyText="(No saved parameters)")),
+                            "tooltip": f"<b>#{index} {escape(entry.actionName or '')}</b><pre style='font-size: 11px;'>{escape(rows(facts))}</pre>Click for its details, parameters and products; double-click to show them with its products' figures",
                             "logs": logs, "products": products})
 
         # actions waiting to run (a checkpoint saved part way, e.g. a pipeline run that failed or was cancelled), after those that ran
@@ -5973,7 +5992,8 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def showHistoryDetails(self, key):
-        """Show below the history the details of a clicked action (or of the action whose logs were clicked) or product: what hovering it shows, in full."""
+        """Show below the history the details of a clicked action (or of the action whose logs were clicked) or product (historyActionBlocks,
+        historyProductBlocks), with buttons that show its products' figures (showHistoryOutput)."""
         entries = self.historyEntriesShown(self.historyShown) or []
         # an action waiting to run (("pending", step)) is numbered by its step, not by its place in history
         entry = next((entry for entry in entries if bool(entry.get("pending")) == (key[0] == "pending") and entry["index"] == key[1]), None)
@@ -5981,13 +6001,181 @@ class pglDatabaseViewer(QDialog):
         # a display still on its way (a double-click) then no longer replaces these details
         self.historyTarget = ("details", key)
         self.historyPage.showPane(minimumSize=160)
+        if key[0] == "pending":
+            self.historyOutput.setWidget(self.viewPage({"heading": entry["heading"], "figures": [], "problem": "", "printed": entry["printout"]}))
+            return
         if key[0] == "product":
             product = next((product for product in entry["products"] if product["productID"] == key[2]), None)
             if product is None: return
-            heading, printout = f"{product['name']} ({product['kind']}), made by #{entry['index']} {entry['name']}", product["printout"]
+            view = {"heading": product["label"], "blocks": self.historyProductBlocks(entry, product, buttons=True)}
         else:
-            heading, printout = entry.get("heading") or f"#{entry['index']} {entry['name']}", entry["printout"]
-        self.historyOutput.setWidget(self.viewPage({"heading": heading, "figures": [], "problem": "", "printed": printout}))
+            view = {"heading": f"#{entry['index']} {entry['name']}", "blocks": self.historyActionBlocks(self.historyShown, entry)}
+        self.historyOutput.setWidget(self.viewPage(view))
+
+    # =====================================================================
+    def historyActionBlocks(self, sessionID, entry, *, figures=None):
+        """An action's details as blocks (see historyBlocks): what is recorded about it, its parameters (in its dialog), then its products,
+        each a button that shows it (or, figures given {productID: blocks}, each product's figures under its heading), and its logs."""
+        blocks = [{"type": "header", "text": "Action"}, {"type": "facts", "rows": entry["facts"]},
+                  {"type": "header", "text": "Parameters"}, {"type": "settings", "make": partial(self.historySettingsWidget, sessionID, entry["index"])}]
+        if entry["products"]:
+            blocks.append({"type": "header", "text": "Products"})
+            if figures is None:
+                # each a button: its figures if it has any, else its details (("details", ...): showHistoryDetails); one no longer here, its name
+                blocks.append({"type": "buttons", "rows": [(product["label"] if product["committed"] else None, product["label"], product["detail"], product["tooltip"],
+                                                            ("product", entry["index"], product["productID"]) if product["displayable"] else ("details", "product", entry["index"], product["productID"]))
+                                                           for product in entry["products"]]})
+            else:
+                for product in entry["products"]:
+                    blocks.append({"type": "subheader", "text": product["label"], "detail": product["detail"]})
+                    blocks.extend(figures.get(product["productID"], []))
+        if entry["logs"]:
+            blocks.append({"type": "header", "text": "Logs"})
+            blocks.append({"type": "buttons", "rows": [("Show logs", "Logs", f"{entry['logs']} saved: its output, and that of the commands it ran", "Show the end of each log", ("logs", entry["index"]))]})
+        return blocks
+
+    # =====================================================================
+    def historyProductBlocks(self, entry, product, *, buttons=False):
+        """A product's details as blocks: what made it and what is recorded about it; buttons: then a button for each of its figures (and its
+        own display, a plot, or a notebook to open), each shown with these details above it (showHistoryOutput)."""
+        made = [("Made by", f"#{entry['index']} {entry['name']}" + (f", {entry['runAt'].astimezone().strftime('%b %d, %Y at %H:%M')}" if entry.get("runAt") else ""))]
+        blocks = [{"type": "header", "text": "Product"}, {"type": "facts", "rows": made + product["facts"]}]
+        # what it was made from, the scans it concerns and how to get it in code (pglDerivedProduct.describe)
+        if product.get("madeFrom"): blocks += [{"type": "header", "text": "Made from"}, {"type": "facts", "rows": product["madeFrom"]}]
+        if product.get("scans"):
+            blocks.append({"type": "header", "text": "Scans"})
+            for title, facts in product["scans"]: blocks += [{"type": "subheader", "text": title}] + ([{"type": "facts", "rows": facts}] if facts else [])
+        if product.get("use"): blocks += [{"type": "header", "text": "In code"}, {"type": "facts", "rows": product["use"], "code": True}]
+        if not buttons or not product["displayable"]: return blocks
+        target = ("product", entry["index"], product["productID"])
+        rows = []
+        if product["notebook"]: rows.append(("Open in browser", "Notebook", "Opens the notebook as it was saved", "Open the saved notebook in your browser", target))
+        if product["special"]: rows.append(("Plot", "Plot", "Its plot, drawn from what was saved", "Draw its plot", target))
+        images = product["images"]
+        if len(images) > 1 and not product["special"]: rows.append(("Show all", "All figures", f"{len(images)} figures, one below the other", "Show every figure", target))
+        rows += [(title, title, "", f"Show {role}", target + (role,)) for role, title in images]
+        blocks += [{"type": "header", "text": "Figures" if images else "Display"}, {"type": "buttons", "rows": rows, "columns": 3 if len(images) > 6 else 1}]
+        return blocks
+
+    # =====================================================================
+    def historySettingsWidget(self, sessionID, index, parent):
+        """An action's parameters as it ran with them, in its settings dialog (read-only), as a pipeline step's are shown; the recorded
+        settings printed instead if its action cannot be made here (e.g. not installed). Made on the GUI thread, once per action."""
+        from .pglPipeline import pglPipeline
+        entry = next((entry for entry in self.historyData.get(sessionID) or [] if not entry.get("pending") and entry["index"] == index), None)
+        if entry is None: return None
+        code, settings = entry["actionCode"] or {}, entry["actionSettings"] or {}
+        action = None
+        if code.get("module") and code.get("qualname") and settings and "pipelineExecutionVersion" not in settings:
+            try:
+                with pglMessages.collectWarnings():
+                    actionClass = pglPipeline._resolveActionClass(code["module"], code["qualname"])
+                    if actionClass is not None:
+                        action = actionClass()
+                        action.configureTraits(**{name: value for name, value in settings.items() if name in set(pglPipeline._configurationNames(action))})
+            except Exception:
+                action = None
+        if action is not None and pglPipeline._configurationNames(action):
+            try: return self.stepDialog(action, parent=parent, title=entry["name"], readOnly=True)
+            except Exception: pass
+        text = QLabel(self.ansiToHtml(self.withoutProgress(entry["settingsPrinted"]).strip("\n") or "(No saved parameters)"))
+        text.setObjectName("runPrint")
+        text.setTextFormat(Qt.RichText)
+        text.setWordWrap(True)
+        text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        text.setContentsMargins(8, 0, 8, 0)
+        return text
+
+    # =====================================================================
+    def historyBlocks(self, blocks, layout, parent):
+        """Lay out a view's blocks (viewPage): {"type": "header"} a title over a rule; "subheader" (with detail) a smaller one; "facts" rows
+        of label and value (code: values in a fixed-width font); "settings" a widget made then (make(parent)); "buttons" rows of (button text, or None for none, name, detail,
+        tooltip, target), each button showing its target (showHistoryOutput; ("details", ...): showHistoryDetails), in columns (default 1: each with its detail beside it);
+        "figures" [(figure, rows)]; "text" printed text (ANSI colors)."""
+        from PySide6.QtWidgets import QGridLayout
+        for block in blocks:
+            kind = block["type"]
+            if kind == "header":
+                title = QLabel(block["text"])
+                title.setObjectName("detailsHeader")
+                title.setContentsMargins(8, 12, 8, 0)
+                layout.addWidget(title)
+                rule = QFrame()
+                rule.setObjectName("cacheRule")
+                rule.setFixedHeight(1)
+                layout.addWidget(rule)
+            elif kind == "subheader":
+                title = QLabel(f"{escape(block['text'])}" + (f"&nbsp;&nbsp;<span style='color: #9aa0a6; font-weight: normal;'>{escape(block['detail'])}</span>" if block.get("detail") else ""))
+                title.setObjectName("detailsSubheader")
+                title.setTextFormat(Qt.RichText)
+                title.setContentsMargins(8, 8, 8, 0)
+                layout.addWidget(title)
+            elif kind == "facts":
+                grid = QGridLayout()
+                grid.setContentsMargins(12, 2, 8, 2)
+                grid.setHorizontalSpacing(14)
+                grid.setVerticalSpacing(3)
+                for row, (label, value) in enumerate(block["rows"]):
+                    name = QLabel(label)
+                    name.setObjectName("factLabel")
+                    name.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+                    text = QLabel(str(value))
+                    text.setObjectName("codeValue" if block.get("code") else "factValue")
+                    text.setWordWrap(True)
+                    text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                    grid.addWidget(name, row, 0)
+                    grid.addWidget(text, row, 1)
+                grid.setColumnStretch(1, 1)
+                layout.addLayout(grid)
+            elif kind == "settings":
+                try:
+                    widget = block["make"](parent)
+                except Exception as error:
+                    widget = QLabel(f"Could not show the parameters: {pglMessages.formatError(error)}")
+                    widget.setObjectName("runProblem")
+                    widget.setWordWrap(True)
+                if widget is not None: layout.addWidget(widget)
+            elif kind == "buttons":
+                columns = block.get("columns", 1)
+                grid = QGridLayout()
+                grid.setContentsMargins(12, 4, 8, 4)
+                grid.setHorizontalSpacing(10)
+                grid.setVerticalSpacing(5)
+                for number, (text, name, detail, tooltip, target) in enumerate(block["rows"]):
+                    row, column = divmod(number, columns) if columns > 1 else (number, 0)
+                    if text is None:
+                        # not something that can be shown: its name, as a button's would be
+                        button = QLabel(name)
+                        button.setObjectName("factValue")
+                    else:
+                        button = QPushButton(text)
+                        button.setObjectName("productButton")
+                        button.setAutoDefault(False)
+                        button.clicked.connect(partial(self.showHistoryDetails, target[1:]) if target[0] == "details" else partial(self.showHistoryOutput, target))
+                    button.setToolTip(tooltip)
+                    if columns > 1:
+                        grid.addWidget(button, row, column)
+                        continue
+                    grid.addWidget(button, row, 0, Qt.AlignLeft)
+                    note = QLabel(detail)
+                    note.setObjectName("factLabel")
+                    note.setWordWrap(True)
+                    grid.addWidget(note, row, 1)
+                grid.setColumnStretch(columns if columns > 1 else 1, 1)
+                layout.addLayout(grid)
+            elif kind == "figures":
+                for figure, nRows in block["figures"]:
+                    canvas = _pglScrollingCanvas(figure)
+                    canvas.setMinimumHeight(int(260 * nRows))
+                    layout.addWidget(canvas)
+            elif kind == "text":
+                text = QLabel(self.ansiToHtml(self.withoutProgress(block["text"]).strip("\n")))
+                text.setObjectName("runPrint")
+                text.setTextFormat(Qt.RichText)
+                text.setWordWrap(True)
+                text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                text.setContentsMargins(8, 0, 8, 0)
+                layout.addWidget(text)
 
     ################################################################
     # Actions waiting to run on a checkpoint: changed in its History view
@@ -6171,8 +6359,10 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def showHistoryOutput(self, target):
-        """Show below the history what was double-clicked: an action (("action", index)): its details and its products'
-        displays; a product (("product", index, productID)): its display (a notebook opens in the browser); or the logs (("logs", index))."""
+        """Show below the history what was double-clicked, or a button in the details asked for: an action (("action", index)): its details,
+        parameters and its products' figures; a product (("product", index, productID)): its details, then all its figures (or its plot; a
+        notebook opens in the browser); one of its figures (("product", index, productID, role)): its details, then that figure; or the
+        logs (("logs", index))."""
         sessionID = self.historyShown
         if sessionID is None: return
         self.historyTarget = target
@@ -6181,21 +6371,29 @@ class pglDatabaseViewer(QDialog):
         if view is not None:
             self.historyOutput.setWidget(self.viewPage(view))
             return
-        what = {"action": "action", "product": "product", "logs": "logs"}[target[0]]
-        self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": f"Loading the {what}…"}))
+        # the details above the figures, from the history as read (the figures are drawn by the worker)
+        entry = next((entry for entry in self.historyData.get(sessionID) or [] if not entry.get("pending") and entry["index"] == target[1]), None)
+        product = next((product for product in entry["products"] if product["productID"] == target[2]), None) if entry is not None and target[0] == "product" else None
+        what = {"action": "action", "product": "figure" if len(target) > 3 else "product", "logs": "logs"}[target[0]]
+        lead = self.historyProductBlocks(entry, product) if product is not None else []
+        if lead: self.historyOutput.setWidget(self.viewPage({"heading": product["label"], "blocks": lead + [{"type": "text", "text": f"Loading the {what}…"}]}))
+        else: self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": f"Loading the {what}…"}))
         settingsName = self.databaseSelector.currentText() or None
-        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeHistoryOutputJob, self.sessionGeneration, sessionID, target, settingsName))
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeHistoryOutputJob, self.sessionGeneration, sessionID, target, settingsName, shownEntry=entry, lead=lead))
 
     # =====================================================================
-    def makeHistoryOutputJob(self, generation, sessionID, target, settingsName):
-        """Worker: what showHistoryOutput shows for target, as a view (heading, figures, problem, printed; notebook: whether it opened one)."""
+    def makeHistoryOutputJob(self, generation, sessionID, target, settingsName, *, shownEntry=None, lead=()):
+        """Worker: what showHistoryOutput shows for target, as a view (heading, blocks: lead, the details above, then the figures; problem,
+        printed; notebook: whether it opened one). shownEntry: the target's action as the History view read it (historyEntries)."""
         import warnings
         import matplotlib
         import matplotlib.pyplot as plt
         from matplotlib.figure import Figure
 
         if generation != self.sessionGeneration or (self.historyShown, self.historyTarget) != (sessionID, target): return
-        output, figures, problems, notebook = StringIO(), [], [], False
+        output, figures, problems, notebook, blocks = StringIO(), [], [], False, list(lead)
+        # the products as the History view read them: their labels, figures and whether they display
+        shownProducts = {product["productID"]: product for product in (shownEntry or {}).get("products", [])}
 
         def collect(result):
             """The matplotlib figures in what a display returned (a figure, a list of them, or something else)."""
@@ -6203,15 +6401,20 @@ class pglDatabaseViewer(QDialog):
             if isinstance(result, (list, tuple)): return [figure for item in result for figure in collect(item)]
             return []
 
-        def display(product):
-            """Draw a product's display into figures for the pane (pyplot here draws without windows: see main)."""
+        def display(product, productID, role=None):
+            """Draw a product's figures into the pane (pyplot here draws without windows: see main): its own display (a plot), else its saved
+            figures (all of them, or role's), returned as [(figure, rows)] and kept in figures."""
+            special = shownProducts.get(productID, {}).get("special")
             # without "FigureCanvasAgg is non-interactive, and thus cannot be shown", or "More than 20 figures have been opened" (the pane keeps them, not pyplot)
             with self.displayLock, warnings.catch_warnings(), matplotlib.rc_context({"figure.max_open_warning": 0}):
                 warnings.simplefilter("ignore", UserWarning)
-                drawn = collect(product.display())
+                if special and role is None: drawn = collect(product.display())
+                else: drawn = collect(product.displayArtifacts(role=role, show=False))
                 for figure in drawn: plt.close(figure)  # the pane keeps the figure; pyplot need not
             # the pane's width, and a height to keep each figure's shape
-            figures.extend((figure, max(0.8, 2.3 * figure.get_figheight() / figure.get_figwidth())) for figure in drawn)
+            sized = [(figure, max(0.8, 2.3 * figure.get_figheight() / figure.get_figwidth())) for figure in drawn]
+            figures.extend(sized)
+            return sized
 
         try:
             session = self.workerSession(generation, sessionID, settingsName)
@@ -6224,30 +6427,38 @@ class pglDatabaseViewer(QDialog):
                 elif target[0] == "product":
                     product = session.getProduct(productID=target[2])
                     if product is None: raise ValueError("The product could not be found in this session.")
-                    heading = f"{product.name} ({product.kind}), made by #{index} {entry.actionName}"
+                    heading = product.label
                     if product.kind == "notebook":
                         notebook = True
                         product.display()
                         print(f"Opened the notebook {product.name} in your browser.")
                     else:
-                        display(product)
-                        product.print()
+                        role = target[3] if len(target) > 3 else None
+                        images = shownProducts.get(target[2], {}).get("images") or []
+                        title = next((title for imageRole, title in images if imageRole == role), None)
+                        blocks.append({"type": "header", "text": title or ("Figures" if images and not shownProducts[target[2]].get("special") else "Display")})
+                        blocks.append({"type": "figures", "figures": display(product, target[2], role)})
                 else:
                     heading = f"#{index} {entry.actionName}"
-                    session.history(index, showProducts=True)
-                    for record in entry.actionProducts:
-                        if record.get("recordStatus") != "committed": continue
-                        product = session.getProduct(productID=record["productID"])
-                        if product is None: continue
-                        if product.kind == "notebook": print(f"\nNotebook {product.name}: double-click it to open it in your browser.")
-                        else: display(product)
+                    # each displayable product's figures under its heading (a notebook only opens in the browser: said)
+                    productFigures = {}
+                    for productID, shown in shownProducts.items():
+                        if not shown.get("displayable"): continue
+                        if shown["kind"] == "notebook":
+                            productFigures[productID] = [{"type": "text", "text": "A notebook: click it in the history, then Open in browser."}]
+                            continue
+                        product = session.getProduct(productID=productID)
+                        if product is not None: productFigures[productID] = [{"type": "figures", "figures": display(product, productID)}]
+                    if shownEntry is not None: blocks = self.historyActionBlocks(sessionID, shownEntry, figures=productFigures)
             problems.extend(warned)
         except _pglSessionLoadFailed as failure:
             heading, problems = "", [str(failure)]
         except Exception as error:
             heading = ""
             problems.append(f"Could not show it: {pglMessages.formatError(error)}")
-        view = {"heading": heading, "figures": figures, "problem": "\n".join(problems), "printed": output.getvalue(), "notebook": notebook}
+        if target[0] == "logs" or not blocks: view = {"heading": heading, "figures": figures, "problem": "\n".join(problems), "printed": output.getvalue(), "notebook": notebook}
+        # the figures are in the blocks; what was printed (e.g. a note from the display) after them
+        else: view = {"heading": heading, "blocks": blocks, "problem": "\n".join(problems), "printed": self.withoutProgress(output.getvalue()) if not notebook else output.getvalue(), "notebook": notebook}
         try:
             self.historyOutputReady.emit(generation, (sessionID, target), view)
         except RuntimeError:
@@ -7291,6 +7502,7 @@ class pglDatabaseViewer(QDialog):
             heading.setWordWrap(True)
             heading.setContentsMargins(8, 6, 8, 0)
             layout.addWidget(heading)
+        if view.get("blocks"): self.historyBlocks(view["blocks"], layout, details)
         if view.get("code"): details.setProperty("wantedWidth", self.codePage(view["code"], layout))
         if view.get("sections"): details.setProperty("wantedWidth", 820)
         if view.get("stimuli"): self.stimulusPage(view["stimuli"], layout, view.get("zone"))
@@ -7353,11 +7565,11 @@ class pglDatabaseViewer(QDialog):
                 note.setObjectName("runProblem")
                 note.setWordWrap(True)
                 layout.addWidget(note)
-        for figure, nRows in view["figures"]:
+        for figure, nRows in view.get("figures", []):
             canvas = _pglScrollingCanvas(figure)
             canvas.setMinimumHeight(int(260 * nRows))
             layout.addWidget(canvas)
-        if view["problem"]:
+        if view.get("problem"):
             note = QLabel(view["problem"])
             note.setObjectName("runProblem")
             note.setWordWrap(True)
@@ -7365,8 +7577,8 @@ class pglDatabaseViewer(QDialog):
         printed = QLabel()
         printed.setObjectName("runPrint")
         printed.setTextFormat(Qt.RichText)
-        text = self.withoutProgress(view["printed"]).strip("\n")
-        if text.strip() or not (view["problem"] or view["figures"] or view.get("settings") or view.get("code") or view.get("stimuli") or view.get("sections")): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
+        text = self.withoutProgress(view.get("printed", "")).strip("\n")
+        if text.strip() or not (view.get("problem") or view.get("figures") or view.get("settings") or view.get("code") or view.get("stimuli") or view.get("sections") or view.get("blocks")): printed.setText(self.ansiToHtml(text.rstrip() or "(nothing printed)"))
         printed.setWordWrap(True)
         printed.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         printed.setTextInteractionFlags(Qt.TextSelectableByMouse)

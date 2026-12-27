@@ -239,6 +239,7 @@ class pglActions(pglActionCollection):
 
         notebookFile = Unicode("", isPath=True, pathType="file", help="Path to a saved .ipynb file. Defaults to the calling notebook.")
         outputName = Unicode("", help="Product title. Defaults to the notebook's filename stem.")
+        outputLabel = Unicode("", help="Readable title of the product, shown in the database viewer's history. Blank uses \"Notebook\" and the notebook's file name.")
         confirm = Bool(True, help="Show a dialog to confirm the save and edit the notebook's name. False saves under outputName without asking.")
         checkpointName = Unicode("", help="Name of the database checkpoint published after archiving. Blank publishes it without a name.")
         saveSession = Bool(True, help="Publish a database checkpoint after recording the notebook product in session history.")
@@ -528,7 +529,7 @@ class pglActions(pglActionCollection):
                     added.append(attachmentName)
 
                 self.registerProduct(
-                    name, self._kind, session=session, files=files,
+                    name, self._kind, session=session, files=files, label=self.outputLabel.strip() or f"Notebook {source.name}",
                     supersedesProductID=previous.productID if previous is not None else None,
                     metadata={"filename": source.name, "sourceSha256": hashlib.sha256(sourceBytes).hexdigest(), "savedBy": self._savedBy(), "environment": environment, "nSections": len(sections), "nFigures": len(figures), "nCells": len(notebook.cells)},
                 )

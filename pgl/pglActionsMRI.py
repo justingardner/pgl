@@ -338,6 +338,7 @@ end
         nVolumes = Int(2, min=1, help="Number of volumes to remove from the start of each run")
         scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Zero-based matched MRI scans; None uses every scan matched to a run")
         outputName = Unicode("steadyStateRemoval", help="Name of the product recording the removed volumes and the signal figure")
+        outputLabel = Unicode("Steady-state volumes removed", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         showFigure = Bool(True, help="Display the signal figure after success")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl")
 
@@ -808,6 +809,7 @@ end
         taskName = Unicode(default_value=None, allow_none=True, help="Task for stimulus timing. None uses the matched run's main task.")
         segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based onset segment for stimulus timing. None uses trial START.")
         sessionName = Unicode(default_value=None, allow_none=True, help="Name of the exported mrTools session folder. None uses the session name recorded in the pglRuns.")
+        outputLabel = Unicode("mrTools session export", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         existingFolder = Enum(["ask", "connect", "new", "stop"], default_value="ask", help="When the session folder exists: ask (dialog when configured with a session), connect to it, create a new numbered folder, or stop.")
 
         ################################################################
@@ -1601,6 +1603,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
         destination = Unicode("", help="BIDS dataset folder; created if missing (its parent must exist)")
         subjectLabel = Unicode(default_value=None, allow_none=True, help="BIDS subject label; None uses the session subject ID without punctuation")
         sessionLabel = Unicode(default_value=None, allow_none=True, help="BIDS session label; None uses the acquisition date as YYYYMMDD")
+        outputLabel = Unicode("BIDS dataset export", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         scanIndices = List(Int(min=0), default_value=None, allow_none=True, help="Matched functional scans to export; None exports every matched scan")
         taskName = Unicode(default_value=None, allow_none=True, help="Behavioral task for the events; None uses each run's main task")
         segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based segment whose start is each event onset; None uses trial START")
@@ -3257,7 +3260,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
     ################################################################
     @staticmethod
     @operationProgress("Applying MRI motion correction")
-    def _applyWithinRunMotion(action, session, productRecord, *, outputName, cacheDirectory=None, runAlignmentRecord=None):
+    def _applyWithinRunMotion(action, session, productRecord, *, outputName, cacheDirectory=None, runAlignmentRecord=None, outputLabel=None):
         """Apply exact acquisition-based motion and publish Zarr replacements.
 
         Supports interpreted within-run motion and optional matching-grid
@@ -3778,7 +3781,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             )
             with dask.config.set(scheduler="synchronous"):
                 with noProgressBar(minimum=0, dt=0.5):
-                    registered = progressCall(_progress, 0.40, 0.92, "Correcting volumes and writing Zarr replacements", session.mri.publishImageReplacements, action, replacements, outputName=outputName, cacheDirectory=outputCache, metadata=metadata, inputProductIDs=productIDs)
+                    registered = progressCall(_progress, 0.40, 0.92, "Correcting volumes and writing Zarr replacements", session.mri.publishImageReplacements, action, replacements, outputName=outputName, cacheDirectory=outputCache, metadata=metadata, inputProductIDs=productIDs, label=outputLabel)
 
             statusOutput("\nZarr publication finished. Checking working source files.", flush=True)
             for job in jobs:
@@ -3841,7 +3844,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         referenceVolume = Union([Int(min=0), Enum(["mid", "middle", "first", "last"])], default_value="mid", help="Reference within each scan's kept volumes (after steady-state removal): mid (default), middle, first, last, or a zero-based index into the kept volumes.")
         twoPass = Bool(True, help="Use AFNI two-pass motion estimation.")
         outputName = Unicode("motion", help="Name of the motion-estimation product.")
+        outputLabel = Unicode("Head motion estimates", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         correctedOutputName = Unicode("motionCorrected", help="Name of the corrected-image product.")
+        correctedOutputLabel = Unicode("Motion-corrected images", help="Readable title of the corrected-image product, shown in the database viewer's history.")
         showMotion = Bool(True, help="Display motion plots after successful execution.")
         afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory; None uses ordinary discovery.")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
@@ -4179,6 +4184,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 session,
                 self._motionRecord,
                 outputName=self.correctedOutputName,
+                outputLabel=self.correctedOutputLabel,
                 cacheDirectory=self.cacheDirectory,
             )
             return session
@@ -4254,6 +4260,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             help="Explicit motion selector, or motion and run-alignment selectors.",
         )
         outputName = Unicode("motionCorrected", help="Name of the corrected-image product.")
+        outputLabel = Unicode("Motion-corrected images", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
 
         def _run(self, session):
@@ -4284,6 +4291,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 session,
                 products["rigidMotion"],
                 outputName=self.outputName,
+                outputLabel=self.outputLabel,
                 cacheDirectory=self.cacheDirectory,
                 runAlignmentRecord=products.get("runAlignment"),
             )
@@ -4302,6 +4310,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
         runAlignment = Instance(pglProductSelector, default_value=None, allow_none=True, help="Selector for the committed runAlignment product.")
         outputName = Unicode("motionAndRunAligned", help="Name of the composite-corrected image product.")
+        outputLabel = Unicode("Motion- and run-aligned images", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
 
         # ==============================================================
@@ -4324,6 +4333,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 session,
                 motion.record,
                 outputName=self.outputName,
+                outputLabel=self.outputLabel,
                 cacheDirectory=self.cacheDirectory,
                 runAlignmentRecord=alignmentRecord,
             )
@@ -4782,8 +4792,10 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             help="first/middle/last, explicit MRI scan index, or one choice per geometry group.",
         )
         outputName = Unicode("runAlignment", help="Name of the estimated run-alignment product.")
+        outputLabel = Unicode("Run-to-run alignment", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         deferApply = Bool(True, help="Estimate alignment for a separate mriApplyAlignment step. False retains combined execution for existing recipes.")
         correctedOutputName = Unicode("motionAndRunAligned", help="Name of the corrected-image product when deferApply=False.")
+        correctedOutputLabel = Unicode("Motion- and run-aligned images", help="Readable title of the corrected-image product, shown in the database viewer's history.")
         showAlignment = Bool(True, help="Display between-run alignment summaries after success.")
         afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory.")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override.")
@@ -4958,6 +4970,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 session,
                 self._inputMotionRecord,
                 outputName=self.correctedOutputName,
+                outputLabel=self.correctedOutputLabel,
                 cacheDirectory=self.cacheDirectory,
                 runAlignmentRecord=self._runAlignmentRecord,
             )
@@ -5021,6 +5034,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         method = Enum(["automask", "skullstrip"], default_value="automask", help="AFNI method: automask (3dAutomask) or skullstrip (3dSkullStrip).")
         dilate = Int(1, min=0, help="Number of voxels to grow the AFNI mask by.")
         outputName = Unicode("brainMask", help="Name of the brain-mask product.")
+        outputLabel = Unicode("Brain mask", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         showMask = Bool(True, help="Display the mask figures after success.")
         afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory.")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl.")
@@ -5448,6 +5462,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         retainIntermediateModels = Bool(True, help="Retain earlier models, including the on-off fit, and GLMsingle support files.")
         retainFigures = Bool(True, help="Store GLMsingle diagnostic figures with the analysis product.")
         outputName = Unicode("GLMsingle", help="Name of the GLMsingle analysis product.")
+        outputLabel = Unicode("GLMsingle response estimates", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
         replaceExisting = Bool(True, help="Replace an existing analysis with the same outputName and release its matrices after success. False refuses to run.")
         cacheDirectory = Unicode(default_value=None, allow_none=True, help="Local working-cache override; None uses ~/.cache/pgl.")
         showFigures = Bool(True, help="Display diagnostic figures after a successful fit.")

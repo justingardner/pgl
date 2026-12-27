@@ -3117,7 +3117,7 @@ class pglMRI(pglActionable, pglHelp):
 
         return result
     
-    def publishImageReplacement(self, action, matrix, *, scanNum=0, inputStageID, replacesStageID, outputName, cacheDirectory):
+    def publishImageReplacement(self, action, matrix, *, scanNum=0, inputStageID, replacesStageID, outputName, cacheDirectory, label=None):
         """Image stages: Publish one replacement through the shared multi-scan publisher.
 
         Retains the existing single-scan API. Publication, validation, Zarr
@@ -3135,10 +3135,11 @@ class pglMRI(pglActionable, pglHelp):
             }],
             outputName=outputName,
             cacheDirectory=cacheDirectory,
+            label=label,
         )
         
     @operationProgress("Publishing MRI replacements")
-    def publishImageReplacements(self, action, replacements, *, outputName, cacheDirectory, metadata=None, inputProductIDs=None):
+    def publishImageReplacements(self, action, replacements, *, outputName, cacheDirectory, metadata=None, inputProductIDs=None, label=None):
         """Image stages: Publish multiple scan replacements as one committed image product.
 
         replacements:
@@ -3159,6 +3160,10 @@ class pglMRI(pglActionable, pglHelp):
             Additional scientific dependencies. Each must be either committed
             in this session or already registered in this active execution.
             Supports immediate application of newly estimated transforms.
+
+        label:
+            Readable title of the image product (pglAction.registerProduct).
+            None uses the action's outputLabel, if it has one.
 
         Validates every selection before writing. Writes each image through
         the existing Zarr backend and reopens it lazily.
@@ -3461,6 +3466,7 @@ class pglMRI(pglActionable, pglHelp):
                 "image",
                 session=session,
                 productID=productID,
+                label=label,
                 inputProductIDs=dependencies,
                 metadata={
                     **metadata,
