@@ -22,12 +22,21 @@ from fsspec.core import url_to_fs
 from types import SimpleNamespace
 import posixpath
 from enum import Enum
+import os
 import sys
 from contextvars import ContextVar
 
 # Carry strict restoration policy through existing custom fromJSONdict()
 # implementations without adding new keywords to every subclass.
 _pglStrictRestorePath = ContextVar("pglStrictRestorePath", default=None)
+
+##########################
+# The source file a class was defined in (None if unknown)
+##########################
+def _sourceFile(cls):
+    module = sys.modules.get(cls.__module__)
+    filename = getattr(module, "__file__", None)
+    return os.path.realpath(filename) if filename else None
 
 ##########################
 # Recursively collect all subclasses
@@ -43,6 +52,12 @@ def pglGetAllSubclasses(baseClass):
             existing = allSubclasses[name]
             if cls.__module__ == existing.__module__:
                 allSubclasses[name] = cls
+                return
+
+            # same file under two module names: a module run as a script (python -m pgl.x) defines
+            # its classes in __main__ and again when the package imports it. Keep the package's copy.
+            if _sourceFile(cls) is not None and _sourceFile(cls) == _sourceFile(existing):
+                if existing.__module__ == "__main__": allSubclasses[name] = cls
                 return
 
             # different modules, more likely to be real name clash, so warn and ignore
