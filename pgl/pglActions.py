@@ -1099,25 +1099,44 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
     # makeStimulusMovie
     ################################################################
     class makeStimulusMovie(pglAction):
-        """Generate and attach one stimulus-preview movie per selected run.
+        """Make a movie of what was on the display in each run, from its recorded display commands, saved as a product.
 
-        None runIndices selects every behavioral run. Explicit indices are
-        zero-based and processed in the supplied order.
+        Needs runs recorded with their display commands (pglExperiment.initScreen(recordCommands=True), which saves recording.h5
+        with each run). The commands are replayed in a hidden renderer (mglMetal, so the action runs on a Mac with a display; on
+        other computers it stops at once and says so) and sampled at the movie's frame times; movies are previews, not lossless
+        archives, nor a check of what physically appeared.
 
-        Movies are timestamp-sampled visual previews, not lossless archives
-        or independent verification of physical display visibility.
+        movieSize (width, height in pixels) defaults to a quarter of the display's; one left blank keeps the display's shape.
+        fps defaults to a quarter of the display's refresh rate. Frames are rendered at the display's size and scaled down,
+        unless renderAtMovieSize=True (much faster, but sizes given in pixels, such as dots and line widths, look larger).
 
-        Existing attachment records and their files remain unchanged until
-        every selected movie has been generated successfully.
+        The product (outputName, default "stimulusMovie") holds each run's movie and its timeline: when each trial and segment
+        of each task (or of taskName's only) appeared, so the database viewer can show, for each frame, the time in the
+        experiment (from the start of the first task), and for each task the trial and segment shown and the time into each.
+        Running again with the same outputName replaces the earlier product; history keeps the earlier version.
 
-        Does not open a movie or save a database checkpoint.
+        Usage:
+            session.configure(pglActions.makeStimulusMovie)
+            session = session.run()
+            session.getProduct("stimulusMovie").display()
         """
 
-        runIndices = List(Int(), default_value=None, allow_none=True, textList=True, help="Zero-based run indices; None selects all runs.")
-        fps = Float(default_value=60.0, allow_none=True, help="Movie sampling rate; None infers the recorded rate.")
-        sampling = Enum(["nearest", "previous"], default_value="nearest", help="Recorded presentation timestamp sampling policy.")
-        allowAmbiguous = Bool(False, help="Explicitly accept excluded untimed frames and last-flush selection at duplicate timestamps.")
-        overwrite = Bool(False, help="Replace existing stimulus-movie attachments, without overwriting their original files.")
+        runIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, patternHint="blank: every run", help="Zero-based runs to make movies of; None makes one of every run.")
+        movieSize = List(Int(min=16, allow_none=True), default_value=None, allow_none=True, minlen=2, maxlen=2, dimensions=["width", "height"], linked=True, patternHint="¼ of display", help="Movie width and height in pixels (rounded down to even numbers). Blank: a quarter of the display's; one blank keeps the display's shape.")
+        fps = Float(default_value=None, allow_none=True, help="Movie frames per second. None: a quarter of the display's refresh rate.")
+        sampling = Enum(["nearest", "previous"], default_value="nearest", help="Which recorded frame each movie frame shows: the nearest in time, or the last one before it.")
+        allowAmbiguous = Bool(True, help="Accept frames without a recorded time (left out) and several frames at one time (the last is used), as recordings of experiments usually have; the counts are logged and kept. False stops instead.")
+        renderAtMovieSize = Bool(False, help="Render frames at the movie's size: much faster, but sizes given in pixels (dots, line widths) look larger. False renders at the display's size and scales down.")
+        taskName = Unicode(default_value=None, allow_none=True, help="Task whose trials and segments the timeline shows. None: every task of the run.")
+        outputName = Unicode("stimulusMovie", help="Name of the stimulus-movie product.")
+        outputLabel = Unicode("Stimulus movie", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
+
+        # settings older versions recorded: overwrite (a new product now replaces the earlier one), cacheDirectory
+        _retiredSettings = ("cacheDirectory", "overwrite")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "2.0"
 
         ################################################################
         # Configure generation settings
@@ -1127,19 +1146,18 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             self._validateOptions()
             super().configure(session=session)
 
+        # ==============================================================
         def _validateOptions(self):
             """Validate again at execution because traits can be edited later."""
             import math
 
             if self.fps is not None and (not math.isfinite(self.fps) or self.fps <= 0):
                 raise ValueError("fps must be positive and finite, or None.")
-
             if self.runIndices is not None:
                 if not self.runIndices: raise ValueError("runIndices must not be empty; use None for all runs.")
-                if any(type(index) is not int or index < 0 for index in self.runIndices):
-                    raise ValueError("runIndices must contain nonnegative integer indices.")
-                if len(set(self.runIndices)) != len(self.runIndices):
-                    raise ValueError("runIndices must not contain duplicates.")
+                if len(set(self.runIndices)) != len(self.runIndices): raise ValueError("runIndices must not contain duplicates.")
+            if not self.outputName.strip() or any(character in self.outputName for character in ("\x00", "\n", "\r", "/")):
+                raise ValueError("outputName must be nonblank and contain no slashes, NULs, or newlines.")
 
         ################################################################
         # Construct a closed renderer; recordingMovie owns open/close
@@ -1148,6 +1166,30 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
         def _createRenderer():
             from pgl import pgl
             return pgl()
+
+        # ==============================================================
+        @classmethod
+        def _rendererProblem(cls):
+            """Why display commands cannot be replayed on this computer, or None: replaying needs pgl's renderer, mglMetal, which runs
+            only on macOS, with a display (a session at the Mac's screen, not only SSH) and the mglMetal application."""
+            import os
+            import platform
+            import sys
+
+            where = "Run it on a Mac: from the database viewer, Apply action… with Run on this computer, or a runner on a Mac logged in at its screen."
+            if sys.platform != "darwin":
+                return f"Stimulus movies are made by replaying the run's display commands in mglMetal, which runs only on macOS; this computer runs {platform.system() or sys.platform}. {where}"
+            try:
+                renderer = cls._createRenderer()
+                displays, _ = renderer.getNumDisplaysAndDefault()
+                application = renderer.getMetalAppName()
+            except Exception as error:
+                return f"pgl's renderer could not be set up here to replay the display commands: {pglMessages.formatError(error)}. {where}"
+            if not displays:
+                return f"This Mac has no display available to this session (e.g. it is reached only over SSH, with no one logged in at its screen), and mglMetal needs one to replay the display commands, even hidden. {where}"
+            if not application or not os.path.exists(application):
+                return f"The mglMetal application was not found{f' at {application}' if application else ''}, so the display commands cannot be replayed. Install pgl's mglMetal on this Mac, or {where[0].lower()}{where[1:]}"
+            return None
 
         ################################################################
         # Materialize one recording through its existing filesystem
@@ -1189,161 +1231,224 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                 progress.finish("Recording downloaded")
 
         ################################################################
-        # Generate movies, then attach completed outputs
+        # The movie's size, rate and render scale for one recording
+        ################################################################
+        def _moviePlan(self, recording):
+            """(width, height, fps, renderScale, display) for a recording: movieSize (a quarter of the display's when blank, one
+            blank keeping the display's shape, rounded down to even), fps (a quarter of the refresh rate when None)."""
+            import math
+
+            metadata = recording.get("metadata") or {}
+            screen = metadata.get("initialDisplay") or {}
+            try:
+                displayWidth, displayHeight = int(screen["screenWidth"]["pix"]), int(screen["screenHeight"]["pix"])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("The recording does not say the display's size in pixels (initialDisplay), so the movie's size cannot be set.") from None
+            refresh = metadata.get("allocationFrameRate")
+            refresh = float(refresh) if isinstance(refresh, (int, float)) and math.isfinite(refresh) and refresh > 0 else None
+
+            width, height = self.movieSize if self.movieSize is not None else (None, None)
+            if width is None and height is None: width, height = displayWidth / 4, displayHeight / 4
+            elif width is None: width = height * displayWidth / displayHeight
+            elif height is None: height = width * displayHeight / displayWidth
+            def even(value): return max(16, int(value) - int(value) % 2)
+            width, height = even(width), even(height)
+
+            if self.fps is not None: fps = float(self.fps)
+            elif refresh is not None: fps = refresh / 4
+            else: raise ValueError("The recording does not say the display's refresh rate, so the movie's frame rate cannot be set. Set fps.")
+            renderScale = min(1.0, max(width / displayWidth, height / displayHeight)) if self.renderAtMovieSize else 1.0
+            return width, height, fps, renderScale, {"widthPixels": displayWidth, "heightPixels": displayHeight, "refreshRate": refresh}
+
+        ################################################################
+        # When each trial and segment appeared, for the movie's frames
+        ################################################################
+        def _timeline(self, run, runIndex, movie, displayDelay):
+            """The run's timeline for its movie (JSON): the movie's frame times, and for each task (taskName's, else every task with
+            trials) when each trial and segment started, from its recorded events (run.getTrialsInfo), plus the display delay (when
+            they appeared), in seconds from the start of the first task. Frame k shows the display at movie startTime + k / fps on
+            the recording's clock (pgl.getSecs, as the events)."""
+            import contextlib
+            import io
+            import math
+
+            names = [self.taskName] if self.taskName else [str(name) for name in (getattr(getattr(run, "experimentSettings", None), "tasks", None) or [])]
+            found, problems = [], []
+            # the counts of trials each segment omits are printed for each segment asked for: not wanted in the log here
+            with contextlib.redirect_stdout(io.StringIO()):
+                for name in names:
+                    with pglMessages.collectWarnings() as warned:
+                        info = run.getTrialsInfo(taskName=name, groupAll=True, includeBlank=True)
+                    if info is None or not info.nTrialsTotal:
+                        problems.append(f"{name}: " + (" ".join(str(warning) for warning in warned) or "no trials"))
+                        continue
+                    segments = []
+                    # segments in turn, until one no trial has (a cap keeps a malformed recording from looping on)
+                    for segmentNum in range(256):
+                        with pglMessages.collectWarnings():
+                            result = run.getTrialsInfo(taskName=name, segmentNum=segmentNum, groupAll=True, includeBlank=True)
+                        if result is None or not result.nTrialsTotal: break
+                        segments.append((segmentNum, result))
+                    found.append((info, segments))
+            if not found:
+                raise ValueError(f"Run {runIndex}: no task with trials was found{f' named {self.taskName!r}' if self.taskName else ''}, so the movie's trials cannot be labeled. {'; '.join(problems)}")
+            origin = min(float(info.timeOrigin) for info, _ in found)
+
+            def starts(result):
+                return [(int(trial), float(stamp) + displayDelay - origin) for group in range(result.nGroups) for trial, stamp in zip(result.trialNums[group], result.onsetTimestamps[group]) if math.isfinite(stamp)]
+
+            tasks = []
+            for info, segments in found:
+                trials = sorted(starts(info), key=lambda item: item[1])
+                starting = sorted(((trial, segmentNum, start) for segmentNum, result in segments for trial, start in starts(result)), key=lambda item: (item[2], item[1]))
+                tasks.append({"taskName": info.taskName, "trials": [list(item) for item in trials], "segments": [list(item) for item in starting]})
+            return {"schemaVersion": 1, "runIndex": runIndex, "clock": "recording (pgl.getSecs), as the run's events", "timeOrigin": origin, "timeOriginMeaning": "start of the first task",
+                    "displayDelaySeconds": displayDelay, "movie": {"startTime": movie["startTime"], "fps": movie["fps"], "frameCount": movie["frameCount"], "widthPixels": movie["widthPixels"], "heightPixels": movie["heightPixels"]},
+                    "tasks": tasks, "times": "seconds from the start of the first task; trial and segment starts are their recorded times plus the display delay (when they appeared)"}
+
+        # ==============================================================
+        @staticmethod
+        def timelineAt(timeline, frameIndex):
+            """What frame frameIndex of a run's movie shows, from its timeline (makeStimulusMovie's): a dict of experimentTime (seconds
+            from the start of the first task) and tasks: for each, its taskName, trialNum and trialTime (seconds into the trial),
+            segmentNum and segmentTime, None before its first trial."""
+            from bisect import bisect_right
+
+            movie = timeline["movie"]
+            time = movie["startTime"] + frameIndex / movie["fps"] - timeline["timeOrigin"]
+            tasks = []
+            for task in timeline.get("tasks") or []:
+                shown = {"taskName": task["taskName"], "trialNum": None, "trialTime": None, "segmentNum": None, "segmentTime": None}
+                trials, segments = task.get("trials") or [], task.get("segments") or []
+                position = bisect_right([start for _, start in trials], time) - 1
+                if position >= 0: shown.update(trialNum=trials[position][0], trialTime=time - trials[position][1])
+                position = bisect_right([start for _, _, start in segments], time) - 1
+                if position >= 0 and segments[position][0] == shown["trialNum"]: shown.update(segmentNum=segments[position][1], segmentTime=time - segments[position][2])
+                tasks.append(shown)
+            return {"frameIndex": frameIndex, "experimentTime": time, "tasks": tasks}
+
+        ################################################################
+        # Make the movies, then attach them and register the product
         ################################################################
         def _run(self, session: pglSession) -> pglSession:
+            import json
             import posixpath
             import shutil
             import tempfile
-            from copy import deepcopy
             from pathlib import Path
+
+            from .pglExternalTools import pglExternalTool
+            from .pglPipeline import pglActionStatus
             from .pglRecordingFile import pglRecordingFile
 
             self._validateOptions()
-
-            if not isinstance(session, pglSession):
-                self.setError("makeStimulusMovie requires a pglSession.")
-                return None
-
+            if not isinstance(session, pglSession): raise TypeError("makeStimulusMovie requires a pglSession.")
             runs = list(session.runs or [])
-            if not runs:
-                self.setError("Session has no behavioral runs.")
-                return None
-
+            if not runs: raise ValueError("The session has no behavioral runs.")
             indices = list(range(len(runs))) if self.runIndices is None else list(self.runIndices)
-            if any(index >= len(runs) for index in indices):
-                self.setError(f"runIndices is outside this session's {len(runs)} runs.")
-                return None
+            if any(index >= len(runs) for index in indices): raise ValueError(f"runIndices is outside this session's {len(runs)} runs (0 through {len(runs) - 1}).")
 
-            # Preflight every selection before downloading or encoding.
-            # Missing source files are not silently skipped or replaced by
-            # recordings guessed from another checkpoint.
+            # this computer can replay display commands (a Mac with a display and mglMetal), before anything is downloaded
+            problem = self._rendererProblem()
+            if problem is not None: raise RuntimeError(problem)
+
+            # every run's recording is there before any is replayed; one missing is not skipped or taken from another checkpoint
             jobs = []
-
             for runIndex in indices:
                 run = runs[runIndex]
-                name = f"stimulusMovie.run{runIndex:06d}"
-
-                if name in session.derivedFiles and not self.overwrite:
-                    self.setError(f"{name!r} is already attached; use overwrite=True to replace it.")
-                    return None
-
-                if run.filesystem is None or run.fullDataPath is None:
-                    self.setError(f"Run {runIndex} has no recording filesystem source.")
-                    return None
-
+                if run.filesystem is None or run.fullDataPath is None: raise ValueError(f"Run {runIndex} has no files to read its recording from.")
                 sourcePath = posixpath.join(run.fullDataPath, "recording.h5")
-
                 if not run.filesystem.isfile(sourcePath):
-                    self.setError(
-                        f"Run {runIndex} does not expose recording.h5 at {sourcePath!r}. "
-                        "Its acquisition recording must be made available before movie generation."
-                    )
-                    return None
+                    raise ValueError(f"Run {runIndex} has no recording of its display commands (recording.h5). Record them when running the experiment: pglExperiment.initScreen(recordCommands=True). "
+                                     "If it was recorded, this checkpoint may have been derived before PGL kept recordings in derived checkpoints: apply the action to the raw checkpoint, or a checkpoint derived from it now.")
+                jobs.append({"runIndex": runIndex, "run": run, "sourcePath": sourcePath, "name": str(getattr(getattr(run, "experimentSettings", None), "runName", "") or f"Run {runIndex}")})
 
-                jobs.append({
-                    "runIndex": runIndex,
-                    "run": run,
-                    "name": name,
-                    "sourcePath": sourcePath,
-                })
-
-            # Snapshot metadata, not payloads. Concurrent session mutation
-            # remains unsupported, but detectable changes are not overwritten.
-            originalAttachments = deepcopy(session.derivedFiles)
-            # made for this session before it is saved: in the session's working folder in the cache, whose
-            # files are linked into the checkpoint's folder when it is saved (pglSession._workingFolder)
-            areaPath = session._workingFolder("stimulusMovies")
-            outputDirectory = areaPath / "derived" / "stimulusMovies"
-            outputDirectory.mkdir(parents=True)
-            registrationStarted = False
-
+            # made for this session before it is saved: in its working folder in the cache (pglSession._workingFolder)
+            workspace = session._workingFolder("stimulusMovies")
             try:
                 for position, job in enumerate(jobs):
                     runIndex = job["runIndex"]
-                    label = f"Stimulus movie {position + 1}/{len(jobs)} — run {runIndex}"
+                    label = f"Stimulus movie {position + 1}/{len(jobs)}: run {runIndex}"
                     pglMessages.message(label)
-
-                    # Keep at most one loaded command recording at a time.
-                    # Successful movies stay in outputDirectory; downloaded
-                    # source recordings are removed after each run.
-                    with tempfile.TemporaryDirectory(prefix=".recording-", dir=str(outputDirectory)) as directory:
+                    # one recording loaded at a time; each is removed once its movie is made
+                    with tempfile.TemporaryDirectory(prefix=".recording-", dir=str(workspace)) as directory:
                         localRecording = Path(directory) / "recording.h5"
                         self._downloadRecording(job["run"], job["sourcePath"], localRecording, label)
                         recording = pglRecordingFile.load(localRecording)
-
                         try:
+                            width, height, fps, renderScale, display = self._moviePlan(recording)
+                            pglMessages.print(f"Run {runIndex}: {width}×{height} at {fps:g} fps (display {display['widthPixels']}×{display['heightPixels']}" + (f" at {display['refreshRate']:g} Hz" if display["refreshRate"] else "") + f"), rendered at {'the movie' if renderScale < 1 else 'the display'}'s size")
                             renderer = self._createRenderer()
-                            outputPath = outputDirectory / f"stimulusMovie.run{runIndex:06d}.mp4"
-
-                            # Always create a new physical file. overwrite
-                            # controls attachment replacement, not modification
-                            # of an existing attachment's payload.
-                            renderer.recordingMovie(
-                                recording,
-                                outputPath,
-                                fps=self.fps,
-                                sampling=self.sampling,
-                                allowAmbiguous=self.allowAmbiguous,
-                                overwrite=False,
-                            )
-
-                            if renderer.isOpen() or renderer.renderTarget is not None:
-                                raise RuntimeError(f"Run {runIndex}: movie export left renderer resources active.")
-                            if not outputPath.is_file() or outputPath.stat().st_size == 0:
-                                raise RuntimeError(f"Run {runIndex}: movie export produced no nonempty MP4.")
-
-                            job["outputPath"] = outputPath
-
+                            moviePath = workspace / f"run{runIndex:02d}.mp4"
+                            result = renderer.recordingMovie(recording, moviePath, fps=fps, sampling=self.sampling, allowAmbiguous=self.allowAmbiguous, overwrite=False, size=(width, height), renderScale=renderScale)
+                            if renderer.isOpen() or renderer.renderTarget is not None: raise RuntimeError(f"Run {runIndex}: movie export left renderer resources active.")
+                            if not moviePath.is_file() or moviePath.stat().st_size == 0: raise RuntimeError(f"Run {runIndex}: movie export produced no movie.")
+                            displayDelay = pglRecordingFile.getDisplayDelay(recording)
                         finally:
-                            # recordingMovie owns renderer cleanup. Do not send
-                            # additional cleanup commands after a failed exchange.
+                            # recordingMovie owns renderer cleanup
                             del recording
+                    movie = {"startTime": float(result["timingPlan"]["startTime"]), "fps": float(result["fps"]), "frameCount": int(result["frameCount"]), "widthPixels": int(result["widthPixels"]), "heightPixels": int(result["heightPixels"])}
+                    # recorded frames without a time (left out), and times with several frames (the last shown): said, and kept
+                    ambiguity = {"untimedFrames": len(result["timingPlan"].get("excludedFrames") or []), "sharedTimes": len(result["timingPlan"].get("duplicateGroups") or [])}
+                    if any(ambiguity.values()): pglMessages.print(f"Run {runIndex}: {ambiguity['untimedFrames']} recorded frames have no time (left out), and {ambiguity['sharedTimes']} times have several frames (the last is shown)")
+                    timeline = self._timeline(job["run"], runIndex, movie, displayDelay)
+                    timelinePath = workspace / f"run{runIndex:02d}_timeline.json"
+                    timelinePath.write_text(json.dumps(timeline))
+                    job.update(moviePath=moviePath, timelinePath=timelinePath, record={
+                        "runIndex": runIndex, "name": job["name"], "movieRole": f"run{runIndex:02d}.mp4", "timelineRole": f"run{runIndex:02d}_timeline.json",
+                        **movie, "durationSeconds": float(result["durationSeconds"]), "displayWidthPixels": display["widthPixels"], "displayHeightPixels": display["heightPixels"],
+                        "refreshRate": display["refreshRate"], "renderScale": renderScale, "sampling": self.sampling, "displayDelaySeconds": displayDelay, **ambiguity,
+                        "tasks": [{"taskName": task["taskName"], "nTrials": len(task["trials"]), "nSegments": len({segmentNum for _, segmentNum, _ in task["segments"]})} for task in timeline["tasks"]]})
+                    pglMessages.message(f"Run {runIndex}: {movie['frameCount']:,} frames ({result['durationSeconds']:.1f} s); " + ", ".join(f"{task['taskName']}: {len(task['trials'])} trials" for task in timeline["tasks"]))
 
-                if session.derivedFiles != originalAttachments:
-                    raise RuntimeError("Session attachments changed during movie generation.")
-
-                # All encoders, renderers, and temporary recording directories
-                # have finished before installing any attachment.
-                registrationStarted = True
-
+                # attach the files, keeping extensions at the end of versioned names
+                files = {}
                 for job in jobs:
-                    session.addDerivedFile(
-                        job["name"],
-                        job["outputPath"],
-                        runIndex=job["runIndex"],
-                        mediaType="video/mp4",
-                        overwrite=self.overwrite,
-                    )
-
-            except BaseException as error:
-                # Restore metadata if hashing/registration fails partway.
-                # This is not a transaction for arbitrary trait-observer side
-                # effects; concurrent mutation is not supported.
-                safeToRemove = True
-
-                if registrationStarted:
-                    try:
-                        session.derivedFiles = originalAttachments
-                    except BaseException as rollbackError:
-                        safeToRemove = False
-                        if hasattr(error, "add_note"):
-                            error.add_note(f"Attachment rollback failed; generated files retained: {rollbackError}")
-
-                if safeToRemove:
-                    try:
-                        shutil.rmtree(areaPath)
-                    except BaseException as cleanupError:
-                        if hasattr(error, "add_note"):
-                            error.add_note(f"Generated-file cleanup failed: {cleanupError}")
-
+                    for role, path, mediaType in ((job["record"]["movieRole"], job["moviePath"], "video/mp4"), (job["record"]["timelineRole"], job["timelinePath"], "application/json")):
+                        extension = Path(role).suffix
+                        baseName = f"{self.outputName}_{role[:-len(extension)]}"
+                        attachmentName, suffix = f"{baseName}{extension}", 2
+                        while attachmentName in session.derivedFiles:
+                            attachmentName, suffix = f"{baseName}_v{suffix}{extension}", suffix + 1
+                        identity = pglExternalTool._fileIdentity(path)
+                        session.addDerivedFile(attachmentName, path, runIndex=job["runIndex"], mediaType=mediaType)
+                        if any(session.derivedFiles[attachmentName][key] != identity[key] for key in ("sha256", "size_bytes")): raise ValueError("A stimulus-movie file changed while it was attached.")
+                        files[role] = attachmentName
+            except BaseException:
+                shutil.rmtree(workspace, ignore_errors=True)
                 raise
 
-            # Successful cache files remain available for display and saving.
-            # Replaced attachment files are not deleted: other sessions or
-            # applications may still be using them.
+            # running again with the same name replaces the earlier product
+            previous = next((record["productID"] for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS for record in entry.actionProducts
+                             if record.get("name") == self.outputName and record.get("kind") == "stimulusMovie" and record.get("recordStatus") == "committed"), None)
+            self.registerProduct(self.outputName, "stimulusMovie", session=session, files=files, supersedesProductID=previous, metadata={
+                "schemaVersion": 1, "operation": "stimulusMovie", "nRuns": len(jobs), "runs": [job["record"] for job in jobs],
+                "description": "Movies of the display, replayed from each run's recorded display commands, with a timeline of its trials and segments."})
             return session
-     
+
+        ################################################################
+        # Show a run's movie (in a notebook) or say where it is
+        ################################################################
+        @classmethod
+        def displayProduct(cls, product, *, run=None, cacheDirectory=None):
+            """Show a run's movie (run: its index; default the first) in a notebook; elsewhere, print where it is. The database viewer
+            plays them in place, with the time, trial and segment of each frame."""
+            records = product.metadata.get("runs") or []
+            if not records: return pglMessages.warning("This stimulus-movie product has no movies.", level=1)
+            record = next((item for item in records if item["runIndex"] == run), records[0])
+            path = product.getFile(role=record["movieRole"], cacheDirectory=cacheDirectory)
+            if path is None: return pglMessages.warning(f"The movie of run {record['runIndex']} could not be retrieved.")
+            try:
+                from IPython import get_ipython
+                inNotebook = get_ipython() is not None and "IPKernelApp" in get_ipython().config
+            except ImportError:
+                inNotebook = False
+            pglMessages.print(f"Run {record['runIndex']} ({record['name']}): {record['widthPixels']}×{record['heightPixels']}, {record['fps']:g} fps, {record['durationSeconds']:.1f} s: {path}")
+            if not inNotebook: return path
+            from IPython.display import Video, display
+            display(Video(str(path), embed=False, width=min(960, 2 * record["widthPixels"])))
+            return None
+
     #+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+
     # action stub
     #+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+

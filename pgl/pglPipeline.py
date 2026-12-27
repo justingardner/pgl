@@ -2767,6 +2767,14 @@ class pglDerivedProduct:
 
     # ================================================================
     @classmethod
+    def _isMovie(cls, role, artifact, attachment=None):
+        """Whether an artifact is a movie (an MP4, e.g. a stimulus movie's): by its recorded media type, else its file name."""
+        mediaType = str(artifact.get("mediaType") or (attachment or {}).get("mediaType") or "").split(";", 1)[0].strip().lower()
+        extension = Path(role).suffix.lower() or Path(artifact.get("attachmentName", "")).suffix.lower()
+        return mediaType.startswith("video/") or (mediaType in ("", "application/octet-stream") and extension in (".mp4", ".m4v", ".mov"))
+
+    # ================================================================
+    @classmethod
     def describeRecord(cls, record, attachments=None):
         """A product's description from its saved record (also for products saved before labels were recorded), for listings
         such as the database viewer's. Returns a dict:
@@ -2774,6 +2782,7 @@ class pglDerivedProduct:
             contents: short parts for one line, e.g. ["12 scans", "13 figures"]
             facts: [(label, value)]: what it is and what was recorded about it, most useful first
             images: [(role, title)]: its saved raster images, which display(role) shows one at a time
+            movies: [(role, title)]: its saved movies (e.g. a stimulus movie of each run), which the database viewer plays
             files: its other file roles; matrices: its matrix roles
         attachments: the owner's derivedFiles, for media types the record lacks (optional). Reads metadata only."""
         metadata, artifacts = record.get("metadata") or {}, record.get("artifacts") or {}
@@ -2792,11 +2801,16 @@ class pglDerivedProduct:
             if isinstance(item.get("figureRole"), str):
                 scanName = str(item.get("name") or "").split(": ")[0]
                 titles[item["figureRole"]] = (f"Scan {item['scanIndex']}" if "scanIndex" in item else "Scan") + (f": {scanName}" if scanName else "") + (" (mask source)" if item is metadata.get("maskSource") else "")
-        images, files = [], []
+        # its movies (e.g. a stimulus movie's of each run, titled by the run)
+        for item in metadata.get("runs", []) if isinstance(metadata.get("runs"), list) else []:
+            if isinstance(item, dict) and isinstance(item.get("movieRole"), str):
+                titles[item["movieRole"]] = (f"Run {item['runIndex']}" if "runIndex" in item else "Movie") + (f": {item['name']}" if item.get("name") and item.get("name") != f"Run {item.get('runIndex')}" else "")
+        images, movies, files = [], [], []
         for role in sorted(artifacts):
             artifact = artifacts[role] if isinstance(artifacts[role], dict) else {}
             attachment = (attachments or {}).get(artifact.get("attachmentName")) if attachments else None
             if cls._isImage(role, artifact, attachment, paths.get(role)): images.append((role, titles.get(role) or Path(paths.get(role, role)).name))
+            elif cls._isMovie(role, artifact, attachment): movies.append((role, titles.get(role) or Path(role).name))
             else: files.append(role)
         matrices = sorted(item["role"] for item in metadata.get("matrices", []) if isinstance(item, dict) and "role" in item)
 
@@ -2816,6 +2830,7 @@ class pglDerivedProduct:
             elif number("nRuns"): contents.append(plural(metadata["nRuns"], "run"))
             if number("nConditions"): contents.append(plural(metadata["nConditions"], "condition"))
             if images: contents.append(plural(len(images), "figure"))
+            if movies: contents.append(plural(len(movies), "movie"))
             if files: contents.append(plural(len(files), "file"))
             if matrices: contents.append(plural(len(matrices), "matrix") if len(matrices) == 1 else f"{len(matrices)} matrices")
         status = record.get("recordStatus") or "unspecified"
@@ -2831,6 +2846,7 @@ class pglDerivedProduct:
             if isinstance(value, (str, int, float)) and not isinstance(value, bool) and str(value).strip(): facts.append((title, str(value)))
         if nScans: facts.append(("Scans", ", ".join(str(item.get("name") or item.get("scanIndex")).split(": ")[0] for item in scans) if scans else str(nScans)))
         if images: facts.append(("Figures", str(len(images))))
+        if movies: facts.append(("Movies", ", ".join(title for _, title in movies)))
         if files: facts.append(("Other files", ", ".join(files)))
         # its matrices, with the size each was saved with
         declared = {item["role"]: item for item in metadata.get("matrices", []) if isinstance(item, dict) and "role" in item}
@@ -2845,7 +2861,7 @@ class pglDerivedProduct:
             facts.append(("Resampling", ", ".join(part for part in (f"spline order {sampling['order']}" if type(sampling.get("order")) is int else "", str(sampling["implementation"]), f"{sampling['outputDtype']} output" if sampling.get("outputDtype") else "") if part)))
         if metadata.get("outputGrid") == "originalAcquisition": facts.append(("Output grid", "each scan's own acquisition grid"))
         if status != "committed": facts.append(("Status", status.replace("_", " ")))
-        return {"label": label, "contents": contents, "facts": facts, "images": images, "files": files, "matrices": matrices}
+        return {"label": label, "contents": contents, "facts": facts, "images": images, "movies": movies, "files": files, "matrices": matrices}
 
     # ================================================================
     def describe(self):
@@ -2934,7 +2950,7 @@ class pglDerivedProduct:
         if scanFacts: described["facts"] = [(label, value) for label, value in described["facts"] if label != "Scans"]
 
         # how to get it and what it holds in code
-        if described["images"] or self.kind in ("rigidMotion", "runAlignment") or self.kind in type(self)._displayAdapters: use.append(("Show it", "product.display()"))
+        if described["images"] or described.get("movies") or self.kind in ("rigidMotion", "runAlignment") or self.kind in type(self)._displayAdapters: use.append(("Show it", "product.display()"))
         if self.kind == "notebook": use.append(("Open it", "product.display()"))
         if described["files"] or described["images"]:
             roles = self.listArtifacts()

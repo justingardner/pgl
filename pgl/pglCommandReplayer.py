@@ -1624,8 +1624,21 @@ class pglCommandReplayer:
     ################################################################
     # Export a timestamp-sampled reconstruction movie
     ################################################################
+    @staticmethod
+    def _ffmpegPath():
+        """The FFmpeg to encode and decode movies with: the one installed with this Python (e.g. in its conda environment), else
+        the first on PATH, or None. The environment's comes first, as another environment's on PATH may not run here."""
+        import os
+        import shutil
+        import sys
+        from pathlib import Path
+
+        local = Path(sys.executable).parent / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+        if local.is_file() and os.access(local, os.X_OK): return str(local)
+        return shutil.which("ffmpeg")
+
     def recordingMovie(self, recording, outputFilename, fps=None, sampling="nearest",
-                       allowAmbiguous=False, overwrite=False, displayDelay=None):
+                       allowAmbiguous=False, overwrite=False, displayDelay=None, size=None, renderScale=1.0):
         """Stream a reconstructed recording to a timestamp-sampled MP4.
 
         fps=None infers the rate from median positive presentation intervals.
@@ -1646,11 +1659,18 @@ class pglCommandReplayer:
         Frames are timed by display time (presentation time + the recorded
         display delay, or displayDelay when given; see pglRecordingFile.getDisplayDelay).
 
+        size=(width, height) sets the movie's size in pixels (both even, as H.264
+        requires); frames are scaled to it by FFmpeg (area averaging when smaller).
+        None keeps the rendered size (rounded down to even). renderScale (0 to 1)
+        reconstructs at that fraction of the recorded resolution, which is much
+        faster, but sizes given in pixels (dot sizes, line widths) then look larger
+        (see recordingReconstruct); 1 (default) renders at full size and scales down.
+        A keyframe every second keeps seeking and stepping through the movie quick.
+
         The destination is published only after encoding and renderer cleanup.
         Existing files are not replaced unless overwrite=True.
         """
         import os
-        import shutil
         import subprocess
         import tempfile
         from pathlib import Path
@@ -1668,8 +1688,8 @@ class pglCommandReplayer:
         if getattr(self, "_batchState", 0) != 0 or getattr(self, "_profileMode", 0) != 0:
             raise RuntimeError("Disable batching and profiling before movie export.")
 
-        ffmpegPath = shutil.which("ffmpeg")
-        if ffmpegPath is None: raise RuntimeError("FFmpeg was not found on PATH.")
+        ffmpegPath = self._ffmpegPath()
+        if ffmpegPath is None: raise RuntimeError("FFmpeg was not found with this Python or on PATH; install it (e.g. conda install ffmpeg).")
 
         outputPath = Path(outputFilename).expanduser().absolute()
         if outputPath.suffix.lower() != ".mp4": raise ValueError("outputFilename must end in .mp4.")
@@ -1691,13 +1711,24 @@ class pglCommandReplayer:
             )
 
             setup = reconstructionPlan["setup"]
-            width = setup["widthPixels"]
-            height = setup["heightPixels"]
-            expectedShape = (height, width, 4)
-
-            # H.264 yuv420p requires even dimensions. Do not silently resize.
+            if isinstance(renderScale, (bool, np.bool_)) or not np.isfinite(renderScale) or not 0 < renderScale <= 1:
+                raise ValueError("renderScale must be a number greater than 0 and at most 1.")
+            # the size frames are rendered at (as recordingReconstruct computes it), and the movie's
+            renderWidth = max(16, int(round(setup["widthPixels"] * renderScale)))
+            renderHeight = max(16, int(round(setup["heightPixels"] * renderScale)))
+            expectedShape = (renderHeight, renderWidth, 4)
+            if size is None: width, height = renderWidth - renderWidth % 2, renderHeight - renderHeight % 2
+            else:
+                if len(size) != 2 or any(isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < 2 for value in size):
+                    raise ValueError("size must be (width, height) in pixels.")
+                width, height = int(size[0]), int(size[1])
+            # H.264 yuv420p requires even dimensions.
             if width % 2 or height % 2:
                 raise ValueError("This MP4 exporter requires even width and height.")
+            scaling = []
+            if (width, height) != (renderWidth, renderHeight):
+                shrinking = width <= renderWidth and height <= renderHeight
+                scaling = ["-vf", f"scale={width}:{height}:flags={'area' if shrinking else 'bicubic'}"]
 
             sourceIndices = timingPlan["sourceFrameIndices"]
             selectedIndices = timingPlan["selectedFrameIndices"]
@@ -1737,11 +1768,13 @@ class pglCommandReplayer:
                         "-y",
                         "-f", "rawvideo",
                         "-pixel_format", "rgb24",
-                        "-video_size", f"{width}x{height}",
+                        "-video_size", f"{renderWidth}x{renderHeight}",
                         "-framerate", str(chosenFps),
                         "-i", "pipe:0",
                         "-an",
+                        *scaling,
                         "-c:v", "libx264",
+                        "-g", str(max(1, int(round(chosenFps)))),
                         "-preset", "fast",
                         "-crf", "18",
                         "-pix_fmt", "yuv420p",
@@ -1818,6 +1851,7 @@ class pglCommandReplayer:
                             onFrame=encodeFrame,
                             progress=replayProgress,
                             displayDelay=displayDelay,
+                            scale=renderScale,
                         )
 
                         if receivedCount != len(selectedIndices):
@@ -1885,6 +1919,9 @@ class pglCommandReplayer:
                 "durationSeconds": timingPlan["outputDurationSeconds"],
                 "widthPixels": width,
                 "heightPixels": height,
+                "displayWidthPixels": setup["widthPixels"],
+                "displayHeightPixels": setup["heightPixels"],
+                "renderScale": float(renderScale),
                 "sampling": sampling,
                 "timingMode": "recordedPresentationSampling",
                 "physicalVisibilityVerified": False,

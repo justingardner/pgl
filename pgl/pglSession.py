@@ -363,7 +363,8 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
         All required save failures propagate.
 
         Not atomic: failed exports may leave partial destination files.
-        Does not copy acquisition artifacts or register a checkpoint.
+        Carries the run's calibrations, pgl.json and recording.h5 forward.
+        Does not copy other acquisition artifacts or register a checkpoint.
 
         Example:
             session.runs[0].saveDerivedRun("/tmp/run0")
@@ -430,10 +431,27 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
         for task in tasks:
             task.saveBundleStrict(dataPath=destination, filesystem=filesystem)
 
-        # Carry the display calibrations saved with the run forward unchanged.
+        # Carry the display calibrations, PGL state and display-command recording saved with the run forward unchanged.
         self._copyCalibrations(filesystem, destination)
+        self._copyAcquisitionFiles(filesystem, destination)
 
         return destination
+
+    # files saved with a run at acquisition that derived checkpoints carry forward unchanged:
+    # the PGL state (screen settings) and the display-command recording used to make stimulus movies
+    _acquisitionFiles = ("pgl.json", "recording.h5")
+
+    # ================================================================
+    def _copyAcquisitionFiles(self, filesystem, destination):
+        '''
+        Copy the run's saved acquisition files (_acquisitionFiles), those it has, to destination
+        '''
+        if self.filesystem is None or not self.fullDataPath: return
+        for fileName in self._acquisitionFiles:
+            source = posixpath.join(self.fullDataPath, fileName)
+            if not self.filesystem.isfile(source): continue
+            with self.filesystem.open(source, "rb") as sourceFile, filesystem.open(posixpath.join(destination, fileName), "xb") as targetFile:
+                shutil.copyfileobj(sourceFile, targetFile, 1024 * 1024)
 
     # ================================================================
     def _copyCalibrations(self, filesystem, destination):

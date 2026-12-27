@@ -14673,6 +14673,21 @@ class pglDatabase(pglAccounts):
                 run._copyCalibrations(filesystem, runDestination)
                 inventoryWrittenDirectory(logicalCalibrations)
 
+        # Carry the PGL state and display-command recording saved with the run forward unchanged,
+        # by reference when the run comes from a checkpoint (no upload of the recording again)
+        for fileName in pglRun._acquisitionFiles:
+            sourcePath = posixpath.join(run.fullDataPath, fileName) if run.fullDataPath else None
+            if not sourcePath or run.filesystem is None or not run.filesystem.isfile(sourcePath): continue
+            logicalName = posixpath.join(runPath, fileName)
+            if isinstance(run.filesystem, pglCheckpointFilesystem):
+                addReference(run.filesystem, run.filesystem._logicalPath(sourcePath), logicalName)
+            else:
+                import shutil
+                targetPath = posixpath.join(destination, logicalName)
+                with run.filesystem.open(sourcePath, "rb") as sourceFile, filesystem.open(targetPath, "xb") as targetFile:
+                    shutil.copyfileobj(sourceFile, targetFile, 1024 * 1024)
+                addFile({"name": logicalName, **pglStorage.hashFile(filesystem, targetPath)})
+
         for index, (kind, value) in enumerate(taskPlans):
             logicalTask = posixpath.join(runPath, taskDirectories[index])
             start = 0.1 + 0.85 * index / max(len(taskPlans), 1)

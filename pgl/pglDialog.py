@@ -619,7 +619,11 @@ class _pglTraitsDialog(QDialog):
     arguments) and leaves the dialog open, e.g. to open another dialog from it.
     Settings with okButtonLabel (e.g. "Run") show it on the OK button. A List of
     numbers with textList=True is typed as text, e.g. "4, 5, 6" (blank: None,
-    shown as its patternHint). itemColors
+    shown as its patternHint). A List of numbers with dimensions=["width",
+    "height"] is shown on one line, a field for each, with a link button:
+    while linked (linked=True, the default, starts it so) changing one changes
+    the others to keep their proportions; a blank field is None when its items
+    allow it (shown as patternHint, else "auto"). itemColors
     (a dict of each choice of an Enum or List dropdown to a color, e.g.
     {"red": "#e5534b"}) shows a swatch of its color beside each choice, and
     beside the one chosen.
@@ -1073,6 +1077,10 @@ class _pglTraitsDialog(QDialog):
         # Unicode / Path
         elif isinstance(trait, Unicode):
             self._addText(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
+
+        # Dimensions on one line (dimensions=["width", "height"]), linked to keep their proportions
+        elif isinstance(trait, List) and trait.metadata.get("dimensions"):
+            self._addDimensions(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
 
         # List of numbers typed as text (textList=True), e.g. scan indices "4, 5, 6"
         elif isinstance(trait, List) and trait.metadata.get("textList", False):
@@ -2630,6 +2638,143 @@ class _pglTraitsDialog(QDialog):
             _pglSetStyleProperty(edit, "invalid", not valid())
 
         self._register(traitName, trait, edit, setter, layout, settingsKey)
+
+    # ==============================================================
+    def _addDimensions(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
+        """A List of dimensions (dimensions=["width", "height"], its items Int or Float) on one line: a field for each, labeled, and a
+        link button. While linked (linked=True starts it so; the default), changing one changes the others to keep their proportions,
+        those they had when linked, or when last set (Enter, or leaving the field) unlinked. A blank field is None when its items allow it (e.g. Int(allow_none=True):
+        "auto", shown as patternHint), and all blank is None when the trait allows it. A value the trait refuses is marked and keeps
+        the dialog from closing with OK."""
+        from PySide6.QtGui import QDoubleValidator, QIntValidator
+        from PySide6.QtWidgets import QToolButton
+
+        labels = [str(label) for label in trait.metadata["dimensions"]]
+        itemTrait = getattr(trait, "_trait", None)
+        isFloat = isinstance(itemTrait, Float)
+        itemNone = bool(getattr(itemTrait, "allow_none", False))
+        allowNone = bool(getattr(trait, "allow_none", False))
+        hint = trait.metadata.get("patternHint") or ("auto" if itemNone or allowNone else "")
+
+        def show(value):
+            return "" if value is None else (f"{value:g}" if isFloat else str(int(value)))
+
+        def parse():
+            """The value typed: one item per field (None for a blank one, when allowed), or None when all are blank and the trait allows
+            it; raises ValueError if it is not one the trait takes."""
+            items = []
+            for edit in edits:
+                text = edit.text().strip()
+                if not text:
+                    if not (itemNone or allowNone): raise ValueError(f"{labels[len(items)]} is blank")
+                    items.append(None)
+                else: items.append(float(text) if isFloat else int(text))
+            if all(item is None for item in items) and allowNone: return None
+            if any(item is None for item in items) and not itemNone: raise ValueError("leave all blank, or fill all")
+            trait.validate(settingsObject, items)
+            return items
+
+        def valid():
+            try:
+                parse()
+                return True
+            except Exception:
+                return False
+
+        row = QWidget()
+        rowLayout = QHBoxLayout(row)
+        rowLayout.setContentsMargins(0, 0, 0, 0)
+        rowLayout.setSpacing(6)
+        edits = []
+        values = list(current) if isinstance(current, (list, tuple)) else [None] * len(labels)
+        values = (values + [None] * len(labels))[:len(labels)]
+        for position, label in enumerate(labels):
+            if position: rowLayout.addWidget(QLabel("×"))
+            title = QLabel(label)
+            title.setObjectName("traitLabel")
+            rowLayout.addWidget(title)
+            edit = QLineEdit(show(values[position]))
+            edit.setAlignment(Qt.AlignCenter)
+            edit.setToolTip(helpText)
+            edit.setValidator(QDoubleValidator(0.0, 1e12, 6, edit) if isFloat else QIntValidator(0, 2**31 - 1, edit))
+            if hint: edit.setPlaceholderText(hint)
+            rowLayout.addWidget(edit, 1)
+            edits.append(edit)
+
+        linkButton = QToolButton()
+        linkButton.setCheckable(True)
+        linkButton.setChecked(bool(trait.metadata.get("linked", True)))
+        linkButton.setAutoRaise(True)
+        rowLayout.addWidget(linkButton)
+        # the proportions kept while linked
+        state = {"reference": list(values), "updating": False}
+
+        def typedValues():
+            items = []
+            for edit in edits:
+                try: items.append(float(edit.text()) if edit.text().strip() else None)
+                except ValueError: items.append(None)
+            return items
+
+        def showLink():
+            linked = linkButton.isChecked()
+            linkButton.setText("🔗" if linked else "⛓️‍💥")
+            linkButton.setToolTip(f"Linked: changing the {' or '.join(labels)} changes the other{'s' if len(labels) > 2 else ''} to keep the proportions (click to unlink)"
+                            if linked else f"Not linked: the {' and '.join(labels)} change on their own (click to link them, keeping the proportions they have then)")
+
+        def onLink(checked):
+            if checked: state["reference"] = typedValues()
+            showLink()
+
+        def onEdit(position, text):
+            if state["updating"]: return
+            reference = state["reference"]
+            typed = typedValues()[position]
+            # while linked, the others follow the one changed, in the proportions kept (not those of each keystroke, nor a field
+            # left blank while retyping it)
+            if linkButton.isChecked() and typed and all(item for item in reference):
+                state["updating"] = True
+                try:
+                    for other, edit in enumerate(edits):
+                        if other == position: continue
+                        scaled = reference[other] * typed / reference[position]
+                        edit.setText(f"{scaled:.6g}" if isFloat else str(max(1, int(round(scaled)))))
+                finally:
+                    state["updating"] = False
+            commit()
+
+        def onFinished():
+            # the proportions kept: as set unlinked, or, while linked, once every field is filled
+            values = typedValues()
+            if not linkButton.isChecked() or (not all(item for item in state["reference"]) and all(item for item in values)): state["reference"] = values
+
+        def commit():
+            for edit in edits: _pglSetStyleProperty(edit, "invalid", not valid())
+            if self._updatingWidget or not valid(): return
+            self._commit(settingsObject, traitName, parse())
+
+        for position, edit in enumerate(edits):
+            edit.textEdited.connect(partial(onEdit, position))
+            edit.editingFinished.connect(onFinished)
+        linkButton.toggled.connect(onLink)
+        showLink()
+        self._patternFields.append({"edit": edits[0], "pattern": None, "hint": f"a {' and '.join(labels)} it takes" + (f", or leave them blank ({hint})" if hint else ""), "traitName": traitName, "check": valid})
+
+        def setter(value):
+            items = list(value) if isinstance(value, (list, tuple)) else [None] * len(labels)
+            items = (items + [None] * len(labels))[:len(labels)]
+            state["updating"] = True
+            try:
+                for edit, item in zip(edits, items):
+                    wasBlocked = edit.blockSignals(True)
+                    try: edit.setText(show(item))
+                    finally: edit.blockSignals(wasBlocked)
+            finally:
+                state["updating"] = False
+            state["reference"] = [None if item is None else float(item) for item in items]
+            for edit in edits: _pglSetStyleProperty(edit, "invalid", not valid())
+
+        self._register(traitName, trait, row, setter, layout, settingsKey)
 
     def _makePathBrowseButton(self, edit, traitName, trait):
         """Create a Browse button using existing path trait metadata.

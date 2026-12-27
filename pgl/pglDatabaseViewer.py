@@ -189,6 +189,203 @@ def _pglScrollingCanvas(figure):
 
 
 ###########################################################################
+# Movie player: a stimulus movie in place, with what each frame shows
+###########################################################################
+class _pglMovieFrames:
+    """A movie's frames, decoded by an FFmpeg process at the movie's size (RGB), read in order from a frame on; reading another
+    frame restarts it there (quick, as the movie has a keyframe every second). The most recent frames are kept, so stepping
+    back is instant."""
+    KEEP_BYTES = 96 * 1024 * 1024
+
+    def __init__(self, path, width, height, fps, frameCount):
+        from collections import OrderedDict
+        from .pglCommandReplayer import pglCommandReplayer
+        self.path, self.width, self.height, self.fps, self.frameCount = str(path), int(width), int(height), float(fps), int(frameCount)
+        self.ffmpeg = pglCommandReplayer._ffmpegPath()
+        self.frameBytes = self.width * self.height * 3
+        self.kept, self.keep = OrderedDict(), max(8, self.KEEP_BYTES // max(1, self.frameBytes))
+        self.process, self.nextIndex = None, None
+
+    # =====================================================================
+    def frame(self, index):
+        """Frame index's RGB bytes, or None (past the end, or not decoded)."""
+        if not 0 <= index < self.frameCount: return None
+        if index in self.kept:
+            self.kept.move_to_end(index)
+            return self.kept[index]
+        if self.process is None or self.nextIndex != index: self.start(index)
+        data = self.process.stdout.read(self.frameBytes) if self.process is not None else b""
+        if len(data) != self.frameBytes:
+            self.stop()
+            return None
+        self.nextIndex = index + 1
+        self.kept[index] = data
+        while len(self.kept) > self.keep: self.kept.popitem(last=False)
+        return data
+
+    # =====================================================================
+    def start(self, index):
+        """(Re)start decoding at frame index: seeking to just before its time, so the first frame decoded is it."""
+        import subprocess
+        self.stop()
+        if self.ffmpeg is None: raise RuntimeError("FFmpeg was not found with this Python or on PATH; it is needed to play movies (conda install ffmpeg).")
+        seconds = max(0.0, (index - 0.25) / self.fps)
+        command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{seconds:.6f}", "-i", self.path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=self.frameBytes)
+        self.nextIndex = index
+
+    # =====================================================================
+    def stop(self):
+        """Stop decoding (the frames kept stay)."""
+        process, self.process, self.nextIndex = self.process, None, None
+        if process is None: return
+        try:
+            process.kill()
+            process.stdout.close()
+            process.wait(timeout=5)
+        except Exception:
+            pass
+
+
+# =========================================================================
+class _pglMoviePlayer(QWidget):
+    """A stimulus movie (pglActions.makeStimulusMovie) played in place: the movie, a position slider, step back, play, pause,
+    stop and step forward, and for the frame shown its time in the movie, the time in the experiment (from the start of the first
+    task), and for each task the trial and segment shown, with the time into each (from the run's timeline)."""
+
+    def __init__(self, block, parent=None):
+        super().__init__(parent)
+        from .pglActions import pglActions
+        self.timeline, self.title = block["timeline"], block.get("title") or "Movie"
+        movie = self.timeline["movie"]
+        self.fps, self.frameCount = float(movie["fps"]), int(movie["frameCount"])
+        self.frames = _pglMovieFrames(block["path"], movie["widthPixels"], movie["heightPixels"], self.fps, self.frameCount)
+        self.timelineAt = pglActions.makeStimulusMovie.timelineAt
+        self.index, self.image = 0, None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(6)
+
+        self.screen = QLabel()
+        self.screen.setAlignment(Qt.AlignCenter)
+        self.screen.setMinimumHeight(120)
+        self.screen.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.screen.setStyleSheet("background-color: black;")
+        layout.addWidget(self.screen)
+
+        from PySide6.QtWidgets import QSlider
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, max(0, self.frameCount - 1))
+        self.slider.setToolTip("Drag to a frame")
+        self.slider.valueChanged.connect(self.onSlider)
+        layout.addWidget(self.slider)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(4)
+        self.buttons = {}
+        for name, text, tip, slot in (("back", "⏮", "Step back one frame", partial(self.step, -1)), ("play", "▶", "Play", self.play), ("pause", "⏸", "Pause", self.pause),
+                                      ("stop", "⏹", "Stop, back at the start", self.stop), ("forward", "⏭", "Step forward one frame", partial(self.step, 1))):
+            button = QToolButton()
+            button.setText(text)
+            button.setToolTip(tip)
+            button.setAutoRaise(False)
+            button.setMinimumWidth(34)
+            button.clicked.connect(slot)
+            controls.addWidget(button)
+            self.buttons[name] = button
+        self.clock = QLabel()
+        self.clock.setObjectName("factLabel")
+        controls.addWidget(self.clock, 1)
+        layout.addLayout(controls)
+        self.shown = QLabel()
+        self.shown.setObjectName("factValue")
+        self.shown.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.shown)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(max(1, int(round(1000 / self.fps))))
+        self.timer.timeout.connect(self.tick)
+        # the decoder stops with the player (the pane replaces its page with each view)
+        frames = self.frames
+        self.destroyed.connect(lambda *_: frames.stop())
+        self.showFrame(0)
+
+    # =====================================================================
+    def describe(self, index):
+        """What is said under the movie for frame index: where in the movie; what it shows (experiment time; each task's trial and segment)."""
+        shown = self.timelineAt(self.timeline, index)
+        movie = f"Frame {index + 1:,} of {self.frameCount:,} · {index / self.fps:.2f} s of {self.frameCount / self.fps:.2f} s"
+        lines = [f"Experiment time {shown['experimentTime']:.3f} s"]
+        for task in shown["tasks"]:
+            if task["trialNum"] is None: lines.append(f"{task['taskName']}: before its first trial")
+            else: lines.append(f"{task['taskName']}: trial {task['trialNum']}, {task['trialTime']:.3f} s in" + (f" · segment {task['segmentNum']}, {task['segmentTime']:.3f} s in" if task["segmentNum"] is not None else ""))
+        return movie, "\n".join(lines)
+
+    # =====================================================================
+    def showFrame(self, index):
+        """Show frame index (clipped to the movie); returns whether it was shown."""
+        index = min(max(0, int(index)), max(0, self.frameCount - 1))
+        try:
+            data = self.frames.frame(index)
+        except Exception as error:
+            self.pause()
+            self.shown.setText(f"Could not play the movie: {pglMessages.formatError(error)}")
+            return False
+        if data is None:
+            self.pause()
+            return False
+        self.index = index
+        self.image = QImage(data, self.frames.width, self.frames.height, self.frames.width * 3, QImage.Format_RGB888).copy()
+        self.drawImage()
+        with QSignalBlocker(self.slider): self.slider.setValue(index)
+        movie, shown = self.describe(index)
+        self.clock.setText(movie)
+        self.shown.setText(shown)
+        return True
+
+    # =====================================================================
+    def drawImage(self):
+        """The frame, scaled to the player's width (at most twice its size), keeping its shape."""
+        if self.image is None: return
+        width = max(1, min(self.screen.width() - 4, 2 * self.image.width()))
+        pixmap = QPixmap.fromImage(self.image).scaledToWidth(width, Qt.SmoothTransformation)
+        self.screen.setPixmap(pixmap)
+        self.screen.setMinimumHeight(min(pixmap.height(), 720))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.drawImage()
+
+    # =====================================================================
+    def play(self):
+        if self.index >= self.frameCount - 1: self.showFrame(0)
+        self.timer.start()
+
+    def pause(self):
+        self.timer.stop()
+
+    def stop(self):
+        self.timer.stop()
+        self.showFrame(0)
+
+    def step(self, frames):
+        self.timer.stop()
+        self.showFrame(self.index + frames)
+
+    def tick(self):
+        if self.index >= self.frameCount - 1 or not self.showFrame(self.index + 1): self.timer.stop()
+
+    def onSlider(self, value):
+        if value != self.index: self.showFrame(value)
+
+    def hideEvent(self, event):
+        # out of sight: stop playing and decoding
+        self.timer.stop()
+        self.frames.stop()
+        super().hideEvent(event)
+
+
+###########################################################################
 # Session graph: a rounded box per raw session and checkpoint
 ###########################################################################
 class _pglBox(QGraphicsObject):
@@ -6070,10 +6267,11 @@ class pglDatabaseViewer(QDialog):
                 notebook = kind == "notebook"
                 # a display of its own (a plot, not its saved figures): see pglAction.displayProduct
                 special = kind in ("rigidMotion", "runAlignment") or kind in pglDerivedProduct._displayAdapters
-                shown = product is not None and (notebook or special or bool(described["images"]))
+                shown = product is not None and (notebook or special or bool(described["images"]) or bool(described.get("movies")))
                 what = "Click for its details and figures; double-click to open it in your browser" if notebook else "Click for its details and figures; double-click to show them all" if shown else "Click for its details"
                 products.append({"productID": record.get("productID") or "", "name": name, "label": described["label"], "kind": kind, "committed": product is not None, "notebook": notebook,
                                  "detail": " · ".join(described["contents"]) or kind, "facts": described["facts"], "images": described["images"] if product is not None else [],
+                                 "movies": described.get("movies", []) if product is not None else [],
                                  "special": special and product is not None, "displayable": shown,
                                  "madeFrom": described.get("madeFrom", []), "scans": described.get("scans", []), "use": described.get("use", []),
                                  "tooltip": f"<b>{escape(described['label'])}</b><pre style='font-size: 11px;'>{escape(rows(described['facts']))}</pre>{what}"})
@@ -6195,8 +6393,38 @@ class pglDatabaseViewer(QDialog):
         images = product["images"]
         if len(images) > 1 and not product["special"]: rows.append(("Show all", "All figures", f"{len(images)} figures, one below the other", "Show every figure", target))
         rows += [(title, title, "", f"Show {role}", target + (role,)) for role, title in images]
-        blocks += [{"type": "header", "text": "Figures" if images else "Display"}, {"type": "buttons", "rows": rows, "columns": 3 if len(images) > 6 else 1}]
+        if rows or not product.get("movies"): blocks += [{"type": "header", "text": "Figures" if images else "Display"}, {"type": "buttons", "rows": rows, "columns": 3 if len(images) > 6 else 1}]
+        # its movies (e.g. a stimulus movie of each run): each played in place
+        movies = product.get("movies") or []
+        if movies: blocks += [{"type": "header", "text": "Movies"}, {"type": "buttons", "rows": [(title, title, "", f"Play {title} here", target + (role,)) for role, title in movies], "columns": 3 if len(movies) > 6 else 1}]
         return blocks
+
+    # =====================================================================
+    @staticmethod
+    def historyMovieRole(product, target):
+        """The movie a History target plays (product: as historyEntries describes it): the one it names, or for the product itself
+        the first of a product holding movies and no figures; else None."""
+        movies = [role for role, _ in product.get("movies") or []]
+        if not movies or target[0] != "product": return None
+        if len(target) > 3: return target[3] if target[3] in movies else None
+        return movies[0] if not product.get("images") else None
+
+    # =====================================================================
+    @staticmethod
+    def historyMovieBlocks(product, role, title=None):
+        """Worker: blocks playing a product's movie (role) in place: the movie and, for a stimulus movie, its run's timeline
+        (pglActions.makeStimulusMovie), which says what each frame shows; the files are fetched into the cache."""
+        record = next((item for item in product.metadata.get("runs") or [] if item.get("movieRole") == role), None)
+        if record is None or not record.get("timelineRole"): raise ValueError(f"{role} has no timeline saved with it, so it cannot be played here.")
+        path = product.getFile(role=role)
+        timelinePath = product.getFile(role=record["timelineRole"])
+        if path is None or timelinePath is None: raise ValueError(f"The movie {role} or its timeline could not be retrieved.")
+        timeline = json.loads(Path(timelinePath).read_text())
+        title = title or role
+        facts = [("Movie", f"{record['widthPixels']}×{record['heightPixels']} at {record['fps']:g} fps, {record['durationSeconds']:.1f} s ({record['frameCount']:,} frames)"),
+                 ("Display", f"{record['displayWidthPixels']}×{record['displayHeightPixels']}" + (f" at {record['refreshRate']:g} Hz" if record.get("refreshRate") else "")),
+                 *((f"Task {task['taskName']}", f"{task['nTrials']} trials, {task['nSegments']} segments") for task in record.get("tasks") or [])]
+        return [{"type": "header", "text": title}, {"type": "facts", "rows": facts}, {"type": "movie", "path": str(path), "timeline": timeline, "title": title}]
 
     # =====================================================================
     LOG_LINES = 200  # the end of each log the History view shows (session.getLogs(tail=))
@@ -6352,6 +6580,8 @@ class pglDatabaseViewer(QDialog):
                     canvas = _pglScrollingCanvas(figure)
                     canvas.setMinimumHeight(int(260 * nRows))
                     layout.addWidget(canvas)
+            elif kind == "movie":
+                layout.addWidget(_pglMoviePlayer(block, parent))
             elif kind == "text":
                 text = QLabel(self.ansiToHtml(self.withoutProgress(block["text"]).strip("\n")))
                 text.setObjectName("runPrint")
@@ -6559,11 +6789,14 @@ class pglDatabaseViewer(QDialog):
         entry = next((entry for entry in self.historyData.get(sessionID) or [] if not entry.get("pending") and entry["index"] == target[1]), None)
         product = next((product for product in entry["products"] if product["productID"] == target[2]), None) if entry is not None and target[0] == "product" else None
         what = {"action": "action", "product": "figure" if len(target) > 3 else "product", "logs": "logs"}[target[0]]
+        # a movie (one of its own, or the first of a product of movies): played under the product's details, with a button per movie
+        movie = product is not None and self.historyMovieRole(product, target) is not None
+        if movie: what = "movie"
         # one of its figures: just it, under a button back to the product (its details and all its figures); else the details above them
-        if product is not None and len(target) > 3:
+        if product is not None and len(target) > 3 and not movie:
             lead = [{"type": "buttons", "rows": [("◀  All figures", "", "", f"Back to {product['label']}: its details and all its figures", ("details", "product", target[1], target[2]))]}]
-        else: lead = self.historyProductBlocks(entry, product) if product is not None else []
-        if lead: self.historyOutput.setWidget(self.viewPage({"heading": product["label"] if len(target) == 3 else "", "blocks": lead + [{"type": "text", "text": f"Loading the {what}…"}]}))
+        else: lead = self.historyProductBlocks(entry, product, buttons=movie) if product is not None else []
+        if lead: self.historyOutput.setWidget(self.viewPage({"heading": product["label"] if len(target) == 3 or movie else "", "blocks": lead + [{"type": "text", "text": f"Loading the {what}…"}]}))
         else: self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": f"Loading the {what}…"}))
         settingsName = self.databaseSelector.currentText() or None
         self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeHistoryOutputJob, self.sessionGeneration, sessionID, target, settingsName, shownEntry=entry, lead=lead))
@@ -6616,7 +6849,11 @@ class pglDatabaseViewer(QDialog):
                     if product is None: raise ValueError("The product could not be found in this session.")
                     # one figure: just it (its title is drawn on it), under the button back (lead)
                     heading = product.label if len(target) == 3 else ""
-                    if product.kind == "notebook":
+                    movieRole = self.historyMovieRole(shownProducts.get(target[2], {}), target)
+                    if movieRole is not None:
+                        heading = product.label
+                        blocks += self.historyMovieBlocks(product, movieRole, dict(shownProducts[target[2]].get("movies") or []).get(movieRole))
+                    elif product.kind == "notebook":
                         notebook = True
                         product.display()
                         print(f"Opened the notebook {product.name} in your browser.")
@@ -6633,6 +6870,9 @@ class pglDatabaseViewer(QDialog):
                         if not shown.get("displayable"): continue
                         if shown["kind"] == "notebook":
                             productFigures[productID] = [{"type": "text", "text": "A notebook: click it in the history, then Open in browser."}]
+                            continue
+                        if shown.get("movies") and not shown.get("images"):
+                            productFigures[productID] = [{"type": "text", "text": f"{len(shown['movies'])} movie{'s' if len(shown['movies']) > 1 else ''}: click the product in the history, then a movie, to play it here."}]
                             continue
                         product = session.getProduct(productID=productID)
                         if product is not None: productFigures[productID] = [{"type": "figures", "figures": display(product, productID)}]
