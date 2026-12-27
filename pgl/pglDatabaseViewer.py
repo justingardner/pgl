@@ -6548,10 +6548,33 @@ class pglDatabaseViewer(QDialog):
         if self.storagePlan is None or self.connectedPostgres is None: return
         deletions, sessions = self.storagePlan[key]
         if not deletions or not sessions: return
-        database = self.databaseSelector.currentText()
         what = {"session": f"session {self.storageShown}" + (f" and the {len(sessions) - 1} session{'s' if len(sessions) != 2 else ''} downstream of it" if len(sessions) > 1 else ""),
                 "downstream": f"the {len(sessions)} session{'s' if len(sessions) != 1 else ''} downstream of session {self.storageShown}",
                 "lineage": f"all {len(sessions)} session{'s' if len(sessions) != 1 else ''} of session {self.storageShown}'s lineage"}[key]
+        if not self.confirmDeleteSessions(what, deletions, sessions): return
+        for title, values, button in self.storagePage.rows.values(): button.setEnabled(False)
+        self.storagePage.text.setText(self.ansiToHtml("Deleting…"))
+        self.deleteSessions(deletions, sessions)
+
+    # =====================================================================
+    def deleteSessionFromMenu(self, record):
+        """Delete… (a session's menu, for logins with the remove permission): the session, with the sessions downstream of it (a session
+        cannot be deleted while sessions derived from it remain), after asking; nothing is removed from storage."""
+        sessionID = record["sessionID"]
+        if self.connectedPostgres is None: return
+        # changes made here and not saved would go with it
+        if sessionID in self.pendingEdits and not self.confirmLeavePending(): return
+        _, _, downstream, _ = self.sessionLineage(sessionID)
+        what = f"session {sessionID}" + (f" and the {len(downstream)} session{'s' if len(downstream) != 1 else ''} downstream of it" if downstream else "")
+        deletions, sessions = [(sessionID, bool(downstream))], [sessionID] + downstream
+        if not self.confirmDeleteSessions(what, deletions, sessions): return
+        self.deleteSessions(deletions, sessions)
+
+    # =====================================================================
+    def confirmDeleteSessions(self, what, deletions, sessions):
+        """Ask before deleting sessions (what: e.g. "session 12 and the 2 sessions downstream of it"; deletions: (session, with its
+        downstream sessions) for each deletion; sessions: every session that goes). True if the answer was Delete."""
+        database = self.databaseSelector.currentText()
         restore = ", ".join(f"pglDatabase.undeleteSession({target})" for target, _ in deletions)
         box = QMessageBox(QMessageBox.Warning, "Delete sessions",
                           f"Delete {what} from the database {database}?\n\nSessions: {', '.join(str(number) for number in sorted(sessions))}", parent=self)
@@ -6563,12 +6586,14 @@ class pglDatabaseViewer(QDialog):
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
         box.setDefaultButton(QMessageBox.Cancel)
         box.button(QMessageBox.Yes).setText("Delete")
-        if box.exec() != QMessageBox.Yes: return
-        for title, values, button in self.storagePage.rows.values(): button.setEnabled(False)
-        self.storagePage.text.setText(self.ansiToHtml("Deleting…"))
-        records = {record["sessionID"]: record for records in self.sessionCache.values() for record in records}
+        return box.exec() == QMessageBox.Yes
+
+    # =====================================================================
+    def deleteSessions(self, deletions, sessions):
+        """Delete sessions, after confirmDeleteSessions, on a thread (pglDatabase._changeSessionDeletionState for each deletion, refusing
+        any session not among those asked about), then read them again (storageSessionsDeleted)."""
         approved = set(sessions)
-        settingsName, generation = database or None, self.sessionGeneration
+        settingsName, generation = self.databaseSelector.currentText() or None, self.sessionGeneration
 
         def job():
             outcomes, problems = [], []
@@ -6594,7 +6619,7 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     @Slot(int, object, object)
     def storageSessionsDeleted(self, generation, outcomes, problems):
-        """Sessions deleted from the Storage view: read the experiment's sessions again, so they show gone, and say what went wrong, if anything."""
+        """Sessions deleted (the Storage view, or Delete… in a session's menu): read the experiment's sessions again, so they show gone, and say what went wrong, if anything."""
         if generation != self.sessionGeneration: return
         deleted = [target for target, changed in outcomes if changed]
         if problems or not deleted:
@@ -8807,11 +8832,26 @@ class pglDatabaseViewer(QDialog):
         if endedRun is not None:
             showRun = menu.addAction(f"Show run {endedRun['runID']}")
             showRun.setToolTip(f"How run {endedRun['runID']} ended, with its error and log")
+        permissions = self.myAccount["permissions"] if self.myAccount is not None else None
+        # Delete… (Undelete… once deleted), set apart, for logins with the remove permission
+        deleteSession = undeleteSession = None
+        if permissions is not None and "remove" in permissions:
+            menu.addSeparator()
+            if deleted:
+                undeleteSession = menu.addAction("Undelete…")
+                undeleteSession.setToolTip("Undelete the session (with the sessions deleted together with it), after asking")
+                undeleteSession.setEnabled(self.connectedPostgres is not None)
+            else:
+                _, _, downstream, _ = self.sessionLineage(record["sessionID"])
+                busy = bool(record.get("pending")) and not self.sessionGraph.isStopped(record)
+                deleteSession = menu.addAction("Delete…")
+                deleteSession.setToolTip("A run is at work on it" if busy else "Delete the session, after asking: it stops appearing in lists, its files stay until cleared, and it can be undeleted"
+                                         + (f" (with the {len(downstream)} session{'s' if len(downstream) != 1 else ''} downstream of it, which go too)" if downstream else ""))
+                deleteSession.setEnabled(not busy and self.connectedPostgres is not None)
         # QA flags (pglAccounts.py), as this login's permissions allow
         menu.addSeparator()
         qaMenu = menu.addMenu("QA")
         qaMenu.setToolTipsVisible(True)
-        permissions = self.myAccount["permissions"] if self.myAccount is not None else None
         qaActions = {}
         for state, label, permission in (("done", "Mark QA done…", "qa"), ("issue", "Report an issue…", "qa"), ("passed", "Pass QA…", "qaManage"), ("cleared", "Clear QA flags…", "qaManage")):
             action = qaMenu.addAction(label)
@@ -8829,6 +8869,8 @@ class pglDatabaseViewer(QDialog):
         elif chosen is applyPipeline: self.applyPipeline(record)
         elif chosen is not None and chosen is continueRun: self.continueRun(record)
         elif chosen is not None and chosen is showRun: self.showActionRunSession(endedRun)
+        elif chosen is not None and chosen is deleteSession: self.deleteSessionFromMenu(record)
+        elif chosen is not None and chosen is undeleteSession: self.askUndelete(record)
         elif chosen in qaActions: self.setSessionQA(record, qaActions[chosen])
         elif chosen is qaColors: self.editQAColors()
 
