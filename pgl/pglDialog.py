@@ -848,7 +848,8 @@ class _pglTraitsDialog(QDialog):
         self.plotViewButtons = QButtonGroup(self.plotViewBar)
         self.plotViewBar.setVisible(False)
         plotLayout.addWidget(self.plotViewBar)
-        plotLayout.addWidget(self.plotCanvas)
+        # the plot takes all the height the view and Close button bars do not need
+        plotLayout.addWidget(self.plotCanvas, 1)
 
         # Close button below the plot: the same as clicking the plot's Display button again
         plotButtonBar = QWidget()
@@ -2677,7 +2678,8 @@ class _pglTraitsDialog(QDialog):
 
         enumValues = list(trait.values)   # fixed allowed values, preserve original types
 
-        combo.addItems([str(o) for o in enumValues])
+        # labels: each value as text, or from the trait's itemLabelsFunction (as for List)
+        combo.addItems(self._itemLabels(settingsObject, traitName, trait, enumValues))
         self._colorSwatches(combo, enumValues, trait)
 
         if current in enumValues:
@@ -2924,6 +2926,8 @@ class _pglTraitsDialog(QDialog):
         
         button.toggled.connect(onButtonToggled)
         combo.currentIndexChanged.connect(onSelectionChanged)
+        # showPlot=True opens the plot with the dialog (once it is shown)
+        if trait.metadata.get("showPlot", False): QTimer.singleShot(0, lambda: button.setChecked(True))
 
         row = QWidget()
         h = QHBoxLayout(row)
@@ -4643,8 +4647,9 @@ class CheckableComboBox(QComboBox):
         self.selectionChanged.emit(self.checkedItems())
 
 class _PlotWindow(QDialog):
-    """Move the main dialog aside first, then reveal the plot beside it. When the plot
-    closes, the main dialog moves back to the middle of the screen."""
+    """Move the main dialog aside (to the right edge of the screen) first, then reveal the
+    plot beside it, using the rest of the screen. When the plot closes, the main dialog
+    moves back to the middle of the screen."""
 
     def __init__(self, owner):
         super().__init__(owner)
@@ -4701,10 +4706,10 @@ class _PlotWindow(QDialog):
         if self.isVisible() or self._opening:
             return
 
-        # move the main dialog to the right half of the screen, then show the plot to its left
+        # move the main dialog to the right edge of the screen, then show the plot to its left
         self._opening = True
         screenRect = self.owner.screen().availableGeometry()
-        if not self._moveOwner(screenRect.left() + screenRect.width() // 2, self._showInitially):
+        if not self._moveOwner(screenRect.right() + 1 - self.owner.frameGeometry().width(), self._showInitially):
             self._showInitially()
 
     # ================================================================
@@ -4728,9 +4733,11 @@ class _PlotWindow(QDialog):
         ownerRect = self.owner.frameGeometry()
         screenRect = self.owner.screen().availableGeometry()
 
+        # the screen's height, and its width left of the main dialog (not wider than 1.6 times
+        # the height, for large screens), whatever the size of the dialog (which can be one row)
         availableWidth = max(0, ownerRect.left() - screenRect.left() - gap)
-        targetWidth = min(ownerRect.width(), availableWidth)
-        targetHeight = min(ownerRect.height(), screenRect.height())
+        targetHeight = screenRect.height()
+        targetWidth = min(availableWidth, int(1.6 * targetHeight))
 
         frameWidth = self.frameGeometry().width() - self.width()
         frameHeight = self.frameGeometry().height() - self.height()
@@ -4742,7 +4749,7 @@ class _PlotWindow(QDialog):
 
         plotRect = self.frameGeometry()
         x = max(screenRect.left(), ownerRect.left() - gap - plotRect.width())
-        y = max(screenRect.top(), min(ownerRect.top(), screenRect.bottom() - plotRect.height() + 1))
+        y = max(screenRect.top(), screenRect.top() + (screenRect.height() - plotRect.height()) // 2)
         self.move(x, y)
 
     def closeEvent(self, event):
@@ -5190,13 +5197,27 @@ class pglLogWindow:
     background thread forwards them, so a slow or closed window can't hold up
     the experiment. It does not take the keyboard focus, stays on top of other
     windows until stop(), and stays open after stop() so the output can be read
-    back; close it when done (its Close button). Closing it during a run only
+    back; close it when done (its Close button, or close() from the code that opened it). Closing it during a run only
     closes the window: copying stops quietly and the run carries on. There is one
     log window at a time: opening one closes an earlier one, even from another
     kernel. It reopens where it was last moved and resized to (kept with
     QSettings), unless that screen is gone or is avoidScreen, the experiment's;
     otherwise it opens on a screen other than avoidScreen when there is one. Not
     shown over VS Code Remote SSH, where pgl's dialogs are relayed through the editor.
+    While it is copying, pgl messages print at the window's width (pglMessages.lineLength,
+    reported when it opens and again whenever it is resized): their text wraps to it and
+    their rules (e.g. the ❌ around warnings) span it. Lines already printed stay as they are.
+
+    showFigures (default False) shows in the window each matplotlib figure the run makes:
+    when it is shown (plt.show()), and at stop() any it made but did not show. They go to
+    the window rather than to windows of their own: with a backend that opens windows
+    (e.g. macosx or qt), figures are not shown on the screen while it runs (interactive
+    mode is off) and are closed once in the log. With the notebook's inline backend they
+    also show in the notebook as usual.
+
+    onCancel (a function, optional) adds a Cancel button: clicking it calls onCancel
+    from a background thread (e.g. to set a flag the run checks), and the button then
+    says Cancelling... until stop(). Without it, the window only has Close.
 
     An info bar at the top shows the run (setInfo, e.g. task and subject), its state
     with an elapsed clock and progress, and important messages from
@@ -5209,9 +5230,12 @@ class pglLogWindow:
             ... # prints show in the notebook and in the window
     """
     # ================================================================
-    def __init__(self, title="pgl output", avoidScreen=None):
-        self.title, self.avoidScreen = title, avoidScreen
+    def __init__(self, title="pgl output", avoidScreen=None, onCancel=None, showFigures=False):
+        self.title, self.avoidScreen, self.onCancel, self.showFigures = title, avoidScreen, onCancel, showFigures
+        self._originalShow, self._shownFigures = None, None
         self._process, self._thread, self._streams = None, None, None
+        # the window's process, kept after stop() so close() can close it
+        self._windowProcess = None
         self._queue = None
         self._info = {}
 
@@ -5253,6 +5277,50 @@ class pglLogWindow:
         self.image(buffer.getvalue())
 
     # ================================================================
+    def _captureFigures(self):
+        """
+        showFigures: send each figure to the window when plt.show() is called (figures
+        already open before start() are not sent)
+        """
+        import weakref
+        try:
+            import matplotlib.pyplot as plt
+        except ImportError:
+            return
+        import matplotlib
+        self._shownFigures = weakref.WeakSet(self._openFigures())
+        # inline (notebook) figures are pictures in the cell; any other backend opens windows
+        self._figuresInline = "inline" in str(matplotlib.get_backend()).lower()
+        self._wasInteractive = plt.isinteractive()
+        if not self._figuresInline: plt.ioff()
+        self._originalShow = original = plt.show
+        def show(*args, **kwargs):
+            self._sendNewFigures()
+            if self._figuresInline: return original(*args, **kwargs)
+        show._pglLogWindow = self
+        plt.show = show
+
+    # ================================================================
+    @staticmethod
+    def _openFigures():
+        """The open pyplot figures, oldest first"""
+        from matplotlib._pylab_helpers import Gcf
+        return [manager.canvas.figure for manager in Gcf.get_all_fig_managers()]
+
+    # ================================================================
+    def _sendNewFigures(self):
+        """Send the open figures not sent yet to the window"""
+        for figure in self._openFigures():
+            if figure in self._shownFigures: continue
+            self._shownFigures.add(figure)
+            try: self.figure(figure)
+            except Exception as error: pglMessages.warning(f"Could not show a figure in the log window: {pglMessages.formatError(error)}", level=1)
+            # in the log rather than a window of its own
+            if not self._figuresInline:
+                import matplotlib.pyplot as plt
+                plt.close(figure)
+
+    # ================================================================
     def _onStatus(self, msg, level, key, emphasize=False):
         """
         pglMessages.status listener: pass the message on to the info bar
@@ -5271,7 +5339,8 @@ class pglLogWindow:
         if self._process is not None: return True
         if pglRemoteDialog._isRemote(): return False
         try:
-            self._process = subprocess.Popen([sys.executable, "-c", self._windowScript(), self.title, self.avoidScreen or ""], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._process = subprocess.Popen([sys.executable, "-c", self._windowScript(), self.title, self.avoidScreen or "", "1" if self.onCancel else "0"], stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as error:
             pglMessages.warning(f"Could not open the log window ({error}). Output is shown only here.", level=1)
             self._process = None
@@ -5279,11 +5348,18 @@ class pglLogWindow:
         self._queue = queue.Queue()
         self._thread = threading.Thread(target=self._forward, name="pglLogWindow", daemon=True)
         self._thread.start()
+        # the window's width and the Cancel button's clicks come back on its stdout. Messages
+        # print at the window's width while it is open: wait (briefly) for it, so they do from the start
+        self._previousWidth = (pglMessages.lineLength, pglMessages.wideColumns)
+        self._widthReported = threading.Event()
+        threading.Thread(target=self._readWindow, args=(self._process,), name="pglLogWindowReader", daemon=True).start()
+        self._widthReported.wait(timeout=3)
         if self._info: self._queue.put(("info", dict(self._info)))
         self._streams = (sys.stdout, sys.stderr)
         sys.stdout = _pglTeeStream(sys.stdout, self._queue, "out")
         sys.stderr = _pglTeeStream(sys.stderr, self._queue, "err")
         pglMessages._statusListeners.append(self._onStatus)
+        if self.showFigures: self._captureFigures()
         return True
 
     # ================================================================
@@ -5293,7 +5369,16 @@ class pglLogWindow:
         message in the window, which stays open until it is closed
         """
         if self._process is None: return
+        # figures the run made but did not show, then plt.show as it was
+        if self._originalShow is not None:
+            self._sendNewFigures()
+            import matplotlib.pyplot as plt
+            if getattr(plt.show, "_pglLogWindow", None) is self: plt.show = self._originalShow
+            if self._wasInteractive and not self._figuresInline: plt.ion()
+            self._originalShow = None
         if self._onStatus in pglMessages._statusListeners: pglMessages._statusListeners.remove(self._onStatus)
+        # messages print at the width they had before
+        pglMessages.lineLength, pglMessages.wideColumns = self._previousWidth
         # put the streams back, unless something else replaced them in the meantime
         for name, original in zip(("stdout", "stderr"), self._streams):
             current = getattr(sys, name)
@@ -5303,7 +5388,25 @@ class pglLogWindow:
         if message: self._queue.put(("note", message))
         self._queue.put(None)
         self._thread.join(timeout=2)
+        self._windowProcess = self._process
         self._process, self._thread, self._streams = None, None, None
+
+    # ================================================================
+    def close(self):
+        """
+        Close the window (stopping first if it is still copying), e.g. when the dialog that
+        opened it closes. Where it was is saved for next time. Does nothing if it was already closed.
+        """
+        import json
+        if self._process is not None: self.stop()
+        process, self._windowProcess = self._windowProcess, None
+        if process is None or process.poll() is not None: return
+        try:
+            process.stdin.write((json.dumps({"kind": "quit", "text": ""}) + "\n").encode("utf-8"))
+            process.stdin.flush()
+            process.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
 
     # ================================================================
     def __enter__(self):
@@ -5314,6 +5417,23 @@ class pglLogWindow:
     def __exit__(self, excType, excValue, tb):
         self.stop("Finished" if excType is None else f"Stopped by {excType.__name__}: {excValue}")
         return False
+
+    # ================================================================
+    def _readWindow(self, process):
+        """
+        Background thread, until the window closes: print at the window's width (columns N W:
+        N columns, an emoji takes W) until stop(), and call onCancel when its Cancel button is clicked
+        """
+        for line in process.stdout:
+            words = line.decode("utf-8", "replace").split()
+            if words == ["cancel"] and self.onCancel:
+                try: self.onCancel()
+                except Exception as error: pglMessages.warning(f"Cancel failed: {pglMessages.formatError(error)}", level=1)
+            elif len(words) == 3 and words[0] == "columns" and self._process is process:
+                try: pglMessages.lineLength, pglMessages.wideColumns = int(words[1]), float(words[2])
+                except ValueError: continue
+                self._widthReported.set()
+        self._widthReported.set()
 
     # ================================================================
     def _forward(self):
@@ -5341,8 +5461,13 @@ class pglLogWindow:
                     # the window was closed: keep draining the queue without sending
                     open_ = False
             if finished: break
-        try: process.stdin.close()
-        except (BrokenPipeError, OSError, ValueError): pass
+        # finished: the window says so, and stays open (stdin too, so close() can close it)
+        if open_:
+            try:
+                process.stdin.write((json.dumps({"kind": "finished", "text": ""}) + "\n").encode("utf-8"))
+                process.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
 
     # ================================================================
     @staticmethod
@@ -5361,6 +5486,7 @@ from PySide6.QtCore import QUrl
 import base64
 
 title, avoidScreen = sys.argv[1], sys.argv[2]
+cancellable = len(sys.argv) > 3 and sys.argv[3] == "1"
 app = QApplication([sys.argv[0]])
 # opened by a desktop app (PGL Launcher, see _pglDesktopApp): no Dock icon of its own on macOS,
 # since keeping that in the Dock would keep Python rather than the app
@@ -5396,12 +5522,14 @@ def saveGeometry():
         settings.setValue("geometry", window.saveGeometry()); settings.sync()
 saveTimer.timeout.connect(saveGeometry)
 app.aboutToQuit.connect(saveGeometry)
+# the width is reported again a moment after the window is resized (see reportWidth)
+widthTimer = QTimer(); widthTimer.setSingleShot(True); widthTimer.setInterval(200)
 
 class LogWindow(QWidget):
     def moveEvent(self, event):
         saveTimer.start(); super().moveEvent(event)
     def resizeEvent(self, event):
-        saveTimer.start(); super().resizeEvent(event)
+        saveTimer.start(); widthTimer.start(); super().resizeEvent(event)
 
 window = LogWindow()
 window.setWindowTitle(title)
@@ -5415,6 +5543,11 @@ window.setStyleSheet(
     "QLabel#messages { font-size: 15px; }"
     "QPushButton { background-color: #4a8cff; border: 1px solid #4a8cff; color: #ffffff; border-radius: 6px; padding: 7px 20px; font-size: 13px; min-width: 84px; }"
     "QPushButton:hover { background-color: #5a97ff; }"
+    "QPushButton#copyButton { background-color: #34373c; border: 1px solid #3a3d42; color: #eaecef; }"
+    "QPushButton#copyButton:hover { background-color: #3f4247; }"
+    "QPushButton#cancelButton { background-color: #34373c; border: 1px solid #e5534b; color: #ff7b72; }"
+    "QPushButton#cancelButton:hover { background-color: #3f4247; }"
+    "QPushButton#cancelButton:disabled { border-color: #3a3d42; color: #9aa0a6; }"
 )
 window.setObjectName("logWindow")
 layout = QVBoxLayout(window)
@@ -5451,7 +5584,30 @@ buttonBar = QWidget()
 buttonBar.setObjectName("buttonBar")
 buttons = QHBoxLayout(buttonBar)
 buttons.setContentsMargins(24, 8, 24, 8)
+# Copy: the output (or the part selected) to the clipboard, e.g. to paste an error elsewhere
+copyButton = QPushButton("Copy")
+copyButton.setObjectName("copyButton")
+copyButton.setToolTip("Copy the output to the clipboard (only the selected part, when some is selected)")
+def onCopyClicked():
+    cursor = view.textCursor()
+    text = cursor.selectedText().replace("\u2029", "\n") if cursor.hasSelection() else view.toPlainText()
+    # images are object placeholders in the text
+    app.clipboard().setText(text.replace("\ufffc", ""))
+    copyButton.setText("Copied")
+    QTimer.singleShot(1500, lambda: copyButton.setText("Copy"))
+copyButton.clicked.connect(onCopyClicked)
+buttons.addWidget(copyButton)
 buttons.addStretch(1)
+# Cancel (when the caller can stop its run): tells the caller, which stops at its next check
+cancelButton = QPushButton("Cancel")
+cancelButton.setObjectName("cancelButton")
+cancelButton.setToolTip("Stop the run. It stops at its next check, e.g. after the current measurement.")
+def onCancelClicked():
+    sys.stdout.write("cancel\n"); sys.stdout.flush()
+    cancelButton.setEnabled(False); cancelButton.setText("Cancelling…")
+cancelButton.clicked.connect(onCancelClicked)
+cancelButton.setVisible(cancellable)
+buttons.addWidget(cancelButton)
 closeButton = QPushButton("Close")
 closeButton.setToolTip("Close this window. A run still going carries on, with its output in the notebook.")
 closeButton.clicked.connect(app.quit)
@@ -5616,6 +5772,7 @@ class Reader(QObject):
     info = Signal(dict)
     status = Signal(dict)
     closed = Signal()
+    quit = Signal()
 
 reader = Reader()
 reader.received.connect(append)
@@ -5625,8 +5782,11 @@ reader.status.connect(onStatus)
 def onClosed():
     # the run is over: an ordinary window again, so others can go in front of it
     window.setWindowTitle(title + " (finished)")
+    cancelButton.setVisible(False)
     if window.windowHandle() is not None: window.windowHandle().setFlag(Qt.WindowStaysOnTopHint, False)
 reader.closed.connect(onClosed)
+# close(): the dialog that opened the window closed
+reader.quit.connect(app.quit)
 
 def read():
     for line in sys.stdin.buffer:
@@ -5635,13 +5795,35 @@ def read():
             if message["kind"] == "info": reader.info.emit(message["text"])
             elif message["kind"] == "status": reader.status.emit(message["text"])
             elif message["kind"] == "image": reader.image.emit(message["text"])
+            elif message["kind"] == "finished": reader.closed.emit()
+            elif message["kind"] == "quit": reader.quit.emit()
             else: reader.received.emit(message["kind"], message["text"])
         except (ValueError, KeyError):
             pass
     reader.closed.emit()
 
+# the width of the view, in columns of its font, goes back to pgl (on stdout), which prints
+# at that width while the window is open: messages wrap to it and rules (e.g. the ❌ around
+# warnings) span it. Also how many columns an emoji takes in this font.
+reported = {}
+def reportWidth():
+    metrics = view.fontMetrics()
+    columnWidth = max(metrics.horizontalAdvance("0" * 10) / 10, 1)
+    wideColumns = max(metrics.horizontalAdvance(symbol * 10) / 10 for symbol in ("❌", "⚠️", "✅")) / columnWidth
+    # room for the scroll bar is always kept, so the width does not change as it comes and goes
+    room = view.contentsRect().width() - view.verticalScrollBar().sizeHint().width() - 2 * view.document().documentMargin() - 4
+    width = (max(int(room // columnWidth), 20), round(wideColumns, 3))
+    if reported.get("width") == width: return
+    reported["width"] = width
+    try:
+        sys.stdout.write(f"columns {width[0]} {width[1]}\n"); sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+widthTimer.timeout.connect(reportWidth)
+
 threading.Thread(target=read, daemon=True).start()
 window.show()
+QTimer.singleShot(0, reportWidth)
 exitCode = app.exec()
 # Leave without Python's shutdown: closed during a run, the reader thread is still
 # blocked reading stdin, and finalizing would abort ("Python quit unexpectedly").

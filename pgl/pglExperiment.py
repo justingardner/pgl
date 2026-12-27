@@ -1219,7 +1219,7 @@ class pglExperiment(pglExperimentBase):
     class _EyeTrackerSettingsUnusable(RuntimeError):
         """The eye tracker settings can't work on this screen (e.g. calibration targets off the screen); screen initialization must abort."""
 
-    def initScreen(self, backgroundColor=-1, recordFlush=True, recordCommands=False, estimatedDuration=600, startRecording=True):
+    def initScreen(self, backgroundColor=-1, recordFlush=True, recordCommands=False, estimatedDuration=600, startRecording=True, screenFrom=None):
         '''
         Initialize the screen, start recording, and configure tasks.
 
@@ -1228,6 +1228,12 @@ class pglExperiment(pglExperimentBase):
             recordFlush: Retain flush presentation timing.
             recordCommands: Begin command buffering immediately.
             estimatedDuration: Initial recording capacity estimate in seconds.
+            screenFrom: An earlier pglExperiment whose screen is still open on the same
+                display (it ended with settings.closeScreenOnEnd False). This experiment
+                takes that screen over instead of closing it and opening its own, and
+                restores the display as the earlier experiment found it (resolution and
+                gamma table) when it closes the screen. A screen on another display, or
+                none, is closed and a new one opened as usual.
 
         Movie timing is retained independently of the two recording flags.
         Existing recordings must be explicitly saved/exported and cleared.
@@ -1301,10 +1307,23 @@ class pglExperiment(pglExperimentBase):
             # Make PGL quieter.
             self.setVerbose()
 
-            # Preserve the existing screen-initialization cleanup behavior.
-            self.pgl.cleanUp()
+            # Take over the screen an earlier experiment left open on this display (screenFrom)
+            takeOver = (screenFrom is not None and self.pgl.isOpen() and getattr(screenFrom.state, "display", None) is not None
+                        and screenFrom.state.display.uuid == self.state.display.uuid)
+            if screenFrom is not None and not takeOver:
+                pglMessages.message(f"No screen of display {self.state.display.name} is open to take over, so a new one is opened.")
+            if takeOver:
+                # when this experiment closes the screen, restore the display as the earlier one found it
+                self.state.originalScreenResolution = screenFrom.state.originalScreenResolution
+                self.state.screenResolution = screenFrom.state.screenResolution
+            else:
+                # Preserve the existing screen-initialization cleanup behavior.
+                self.pgl.cleanUp()
 
-            if self.state.display.uuid == "windowed":
+            if takeOver:
+                # the screen is open in the display mode the earlier experiment set
+                pass
+            elif self.state.display.uuid == "windowed":
                 # Open the screen.
                 self.pgl.open(0, screenWidth=self.state.display.windowSize[0], screenHeight=self.state.display.windowSize[1], backgroundColor=backgroundColor, shieldWindow=getattr(self.settings, "shieldWindow", True))
                 if not self.pgl.isOpen(): raise RuntimeError("Failed to open windowed screen.")
@@ -1372,6 +1391,9 @@ class pglExperiment(pglExperimentBase):
             # Record which calibrations the display uses, then set the gamma table.
             self._resolveCalibrations()
             self.setGamma(self.settings, self.state.display)
+            # the gamma table to restore is the one from before the earlier experiment set its own
+            if takeOver and screenFrom.state.originalGammaTable is not None:
+                self.state.originalGammaTable = screenFrom.state.originalGammaTable
 
             # Color management, and the conversion of images and movies (needs the gamma table).
             # (unrecorded screens are calibration screens, which measure a new calibration, so skip
@@ -1756,6 +1778,10 @@ class pglExperiment(pglExperimentBase):
                         ),
                         errors,
                     )
+
+            # bring back a cursor the settings hid (hideCursor); recovery callers skip renderer commands
+            if self.settings.hideCursor and resetStencil:
+                self._attemptRunAction("show cursor", lambda: self.pgl.displayCursor(True), errors)
 
             def closeDisplay():
                 if self.pgl.close() is False: raise RuntimeError("PGL could not close its renderer.")

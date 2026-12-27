@@ -47,6 +47,8 @@ class pglOscilloscope:
     closed (or the kernel is interrupted). The vertical scale is the device's full input range
     (±voltageRange), so a trace at the plot's edge is clipping at the input. In the window:
         - channel buttons turn each trace on or off (only channels that are on are streamed)
+        - Input: single-ended (each channel against GND) or differential (each even channel
+          minus the next odd one), on devices that read differential inputs
         - a slider sets the time span (10 divisions)
         - menus set the input range and scan rate (either restarts the stream)
         - a trigger (rising or falling, on any channel that is on), with its level on the
@@ -70,7 +72,7 @@ class pglOscilloscope:
     N_CHANNEL_BUTTONS = 4
 
     # ================================================================
-    def __init__(self, device, channels="AIN0", *, timeSpan=0.1, voltageRange=10.0, scanRate=10000.0, trigger=None, triggerLevel=0.0):
+    def __init__(self, device, channels="AIN0", *, timeSpan=0.1, voltageRange=10.0, scanRate=10000.0, trigger=None, triggerLevel=0.0, differential=False):
         """
         Args:
             device: a pglAnalogInputDevice (e.g. pglLabJack)
@@ -80,8 +82,13 @@ class pglOscilloscope:
             scanRate: initial samples/s per channel (default 10000)
             trigger: None (free running), "rising" or "falling", at first on the first channel
             triggerLevel: trigger level in volts (default 0)
+            differential: False (default) reads each channel against GND; True reads each even
+                channel minus the next odd one (AIN0 as AIN0−AIN1), e.g. with an amplifier's output
+                on AIN0 and its BNC shield on AIN1, so noise common to both (ground-loop hum) cancels.
+                For devices whose capabilities report "differential".
         """
         self.device = device
+        self.differential = bool(differential)
         self.channels = [channels] if isinstance(channels, (str, int)) else list(channels)
         self.channels = [f"AIN{channel}" if isinstance(channel, int) else str(channel) for channel in self.channels]
         self.timeSpan, self.voltageRange, self.scanRate = timeSpan, voltageRange, scanRate
@@ -120,6 +127,9 @@ class pglOscilloscope:
             pglMessages.warning(f"pglOscilloscope: {self.scanRate:g} samples/s on {len(self.channels)} channel(s) is more than the device's {maxRate:g} "
                                 "samples/s in all. Lower scanRate or use fewer channels.")
             return None
+        if self.differential and not capabilities.get("differential"):
+            pglMessages.warning(f"pglOscilloscope: {type(device).__name__} does not read differential inputs. Use differential=False.")
+            return None
         if device.getAnalogReadStatus().get("running"):
             pglMessages.warning("pglOscilloscope: the device is already streaming. Wait for that acquisition to finish, or stop it, then try again.")
             return None
@@ -135,13 +145,13 @@ class pglOscilloscope:
         if capabilities is None: return
         self.state = {"timeSpan": min(self.TIME_SPANS, key=lambda span: abs(np.log(span / float(self.timeSpan)))), "voltageRange": float(self.voltageRange),
                       "scanRate": float(self.scanRate), "trigger": self.trigger, "triggerLevel": float(self.triggerLevel),
-                      "channels": list(self.channels), "triggerChannel": self.channels[0]}
+                      "channels": list(self.channels), "triggerChannel": self.channels[0], "differential": self.differential}
 
         # start streaming first, so a setting the device refuses is reported here, without a window
         self.streaming, self.actualRate = False, None
         try: self._startStream()
         except Exception as error:
-            pglMessages.warning(f"pglOscilloscope could not start streaming {', '.join(self.channels)} on the ±{self.voltageRange:g} V range at "
+            pglMessages.warning(f"pglOscilloscope could not start streaming {', '.join(self.channels)}{' (differential)' if self.differential else ''} on the ±{self.voltageRange:g} V range at "
                                 f"{self.scanRate:g} samples/s: {error}")
             return
 
@@ -150,7 +160,7 @@ class pglOscilloscope:
         buttons = deviceChannels[:self.N_CHANNEL_BUTTONS] + [channel for channel in self.channels if channel not in deviceChannels[:self.N_CHANNEL_BUTTONS]]
         name = getattr(self.device, "deviceDescription", None) or type(self.device).__name__
         self.window = _pglOscilloscopeWindowProcess(title=f"Oscilloscope: {name}", availableChannels=buttons, voltageRanges=capabilities["voltageRanges"],
-                                                    maxAggregateScanRate=capabilities["maxAggregateScanRate"], **self.state)
+                                                    maxAggregateScanRate=capabilities["maxAggregateScanRate"], differentialAvailable=bool(capabilities.get("differential")), **self.state)
         if not self.window.start():
             self._stopStream()
             return
@@ -178,7 +188,7 @@ class pglOscilloscope:
         state = self.state
         rate = state["scanRate"]
         self.actualRate = float(self.device.startAnalogRead(duration=None, channels=state["channels"], scanRate=rate,
-                                                            scansPerRead=max(1, int(rate / 50)), voltageRange=state["voltageRange"]))
+                                                            scansPerRead=max(1, int(rate / 50)), voltageRange=state["voltageRange"], differential=state["differential"]))
         self.streaming = True
 
     # ================================================================
@@ -191,17 +201,29 @@ class pglOscilloscope:
 
     # ================================================================
     def _restart(self, now):
-        """Restart the stream with the current channels, range and rate (after a control change or an error)"""
+        """Restart the stream with the current channels, range and rate (after a control change or an error); with no channels on, just stop it"""
         state = self.state
         self._stopStream()
+        if not state["channels"]:
+            self.restartNeeded = False
+            self.window.sendStatus("No channels selected: the stream is stopped. Turn a channel on to start it again.")
+            return
         try:
-            self.window.sendStatus(f"Starting the stream: {', '.join(state['channels'])}, ±{state['voltageRange']:g} V at {state['scanRate']:g} samples/s…")
+            self.window.sendStatus(f"Starting the stream: {self._channelText()}, ±{state['voltageRange']:g} V at {state['scanRate']:g} samples/s…")
             self._startStream()
             self.restartNeeded = False
         except Exception as error:
             # e.g. a rate the range can not reach: shown in the window, tried again in a second
             self.window.sendStatus(f"Could not start the stream: {error}. Try another range or scan rate.", 2)
             self.nextAttempt = now + 1.0
+
+    # ================================================================
+    def _channelText(self):
+        """The streamed channels as measured, e.g. "AIN0, AIN2" or "AIN0−AIN1 (differential)" """
+        state = self.state
+        if not state["differential"]: return ", ".join(state["channels"])
+        names = [f"{channel}−AIN{int(channel[3:]) + 1}" if channel[3:].isdigit() else channel for channel in state["channels"]]
+        return ", ".join(names) + " (differential)"
 
     # ================================================================
     def _applyControls(self):
@@ -212,7 +234,10 @@ class pglOscilloscope:
                 if name in control and float(control[name]) != state[name]:
                     state[name] = float(control[name])
                     self.restartNeeded, self.carry, self.heldFrame = True, None, None
-            if "channels" in control and list(control["channels"]) and list(control["channels"]) != state["channels"]:
+            if "differential" in control and bool(control["differential"]) != state["differential"]:
+                state["differential"] = bool(control["differential"])
+                self.restartNeeded, self.carry, self.heldFrame = True, None, None
+            if "channels" in control and list(control["channels"]) != state["channels"]:
                 state["channels"] = [str(channel) for channel in control["channels"]]
                 self.restartNeeded, self.carry, self.heldFrame = True, None, None
             if control.get("triggerChannel") in state["channels"]: state["triggerChannel"], self.heldFrame = control["triggerChannel"], None
@@ -241,7 +266,7 @@ class pglOscilloscope:
             self.restartNeeded, self.nextAttempt = True, now + 1.0
             return self.window.sendStatus(f"The stream stopped{f': {error}' if error else ''}. Restarting…", 2) or self.window.isOpen()
 
-        status, statusLevel, triggered = f"Streaming {', '.join(channels)} on the ±{state['voltageRange']:g} V range at {rate:,.0f} samples/s.", 0, False
+        status, statusLevel, triggered = f"Streaming {self._channelText()} on the ±{state['voltageRange']:g} V range at {rate:,.0f} samples/s.", 0, False
         if state["trigger"] != "off":
             found = self._findTrigger(values, spanScans, channels.index(state["triggerChannel"]) if state["triggerChannel"] in channels else 0)
             if found is not None:
@@ -440,7 +465,11 @@ class _pglOscilloscopeDialog(QWidget):
     SCAN_RATES = (1000.0, 2000.0, 5000.0, 10000.0, 20000.0, 50000.0, 100000.0)
     # each channel keeps its color, by its place in the channel buttons
     COLORS = ("#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd", "#8c564b", "#e377c2", "#17becf", "#7f7f7f")
-    INK, MUTED, GRID, LIMIT = "#2b2b2b", "#6b6b6b", "#ececec", "#d62728"
+    # pgl's dark palette around a white plot (as on pgl's other windows)
+    BACKGROUND, PANEL, BORDER, BUTTON, HOVER = "#1e1f22", "#2b2d31", "#3a3d42", "#34373c", "#3f4247"
+    TEXT, MUTED, ACCENT, WARNING, ERROR = "#eaecef", "#9aa0a6", "#4a8cff", "#e3b341", "#ff7b72"
+    # on the white plot
+    INK, GRID, LIMIT = "#2b2b2b", "#c8c8c8", "#d62728"
     # trigger level slider steps across ±range
     LEVEL_STEPS = 1000
     DRAW_MS = 33
@@ -474,37 +503,49 @@ class _pglOscilloscopeDialog(QWidget):
         self.scanRate = float(config.get("scanRate", 10000.0))
         self.trigger = config.get("trigger") or "off"
         self.triggerLevel = float(config.get("triggerLevel", 0.0))
+        self.differentialAvailable = bool(config.get("differentialAvailable"))
+        self.differential = bool(config.get("differential")) and self.differentialAvailable
         self.frame, self.newFrame, self.paused, self.triggeredView = None, False, False, False
 
         self.setWindowTitle(config.get("title") or "Oscilloscope")
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setStyleSheet(f"""
-            QWidget {{ background: white; color: {self.INK}; font-size: 13px; }}
+            QWidget {{ background: {self.BACKGROUND}; color: {self.TEXT}; font-size: 13px; }}
             QLabel#muted {{ color: {self.MUTED}; }}
-            QComboBox, QPushButton {{ padding: 3px 10px; border: 1px solid #cfcfcf; border-radius: 5px; background: white; }}
-            QComboBox:disabled {{ color: #b0b0b0; }}
-            QPushButton:checked {{ background: #e8e8e8; }}
-            QSlider::groove:horizontal {{ height: 4px; background: #dcdcdc; border-radius: 2px; }}
-            QSlider::groove:vertical {{ width: 4px; background: #dcdcdc; border-radius: 2px; }}
-            QSlider::handle {{ background: white; border: 1px solid #9a9a9a; border-radius: 7px; width: 14px; height: 14px; margin: -6px; }}
-            QSlider::handle:disabled {{ border-color: #d6d6d6; }}
+            QComboBox, QPushButton {{ padding: 4px 12px; border: 1px solid {self.BORDER}; border-radius: 6px; background: {self.BUTTON}; color: {self.TEXT}; }}
+            QComboBox:hover, QPushButton:hover {{ background: {self.HOVER}; }}
+            QComboBox:disabled, QPushButton:disabled {{ color: #6b7078; background: {self.PANEL}; }}
+            QComboBox QAbstractItemView {{ background: {self.PANEL}; color: {self.TEXT}; border: 1px solid {self.BORDER}; selection-background-color: {self.ACCENT}; }}
+            QPushButton:checked {{ background: {self.ACCENT}; border-color: {self.ACCENT}; color: white; }}
+            QPushButton#segmentLeft {{ border-top-right-radius: 0px; border-bottom-right-radius: 0px; padding: 4px 10px; }}
+            QPushButton#segmentRight {{ border-top-left-radius: 0px; border-bottom-left-radius: 0px; border-left: none; padding: 4px 10px; }}
+            QSlider {{ background: transparent; }}
+            QSlider::groove:horizontal {{ height: 4px; background: {self.BORDER}; border-radius: 2px; }}
+            QSlider::sub-page:horizontal {{ background: {self.ACCENT}; border-radius: 2px; }}
+            QSlider::groove:vertical {{ width: 4px; background: {self.BORDER}; border-radius: 2px; }}
+            QSlider::handle {{ background: {self.TEXT}; border: 1px solid #6b7078; border-radius: 7px; width: 14px; height: 14px; margin: -6px; }}
+            QSlider::handle:disabled {{ background: #6b7078; border-color: {self.BORDER}; }}
+            QToolTip {{ background: {self.PANEL}; color: {self.TEXT}; border: 1px solid {self.BORDER}; }}
         """)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
 
         # ---- the traces, with the trigger level slider beside them
-        self.figure = Figure(figsize=(9, 4.6), facecolor="white")
+        self.figure = Figure(figsize=(9, 4.6), facecolor=self.BACKGROUND)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumSize(480, 260)
         self.axes = self.figure.add_subplot()
         self._styleAxes()
         self.lines = {channel: self.axes.plot([], [], color=self._color(channel), linewidth=1.1, zorder=3)[0] for channel in self.allChannels}
-        self.zeroLine = self.axes.axhline(0, color="#bdbdbd", linewidth=0.8, zorder=1)
+        self.zeroLine = self.axes.axhline(0, color="#a8a8a8", linewidth=0.8, zorder=1)
         self.rangeLines = [self.axes.axhline(sign * self.voltageRange, color=self.LIMIT, linewidth=0.7, linestyle=(0, (4, 4)), alpha=0.6, zorder=1) for sign in (-1, 1)]
         self.triggerLine = self.axes.axhline(self.triggerLevel, linewidth=0.9, linestyle=(0, (2, 3)), zorder=2)
         self.triggerMarker, = self.axes.plot([1.0], [self.triggerLevel], marker="<", markersize=9, clip_on=False, zorder=4, transform=self.axes.get_yaxis_transform())
-        self.triggerTime = self.axes.axvline(0, color="#9e9e9e", linewidth=0.8, linestyle=(0, (2, 3)), zorder=2)
+        self.triggerTime = self.axes.axvline(0, color="#8a8a8a", linewidth=0.8, linestyle=(0, (2, 3)), zorder=2)
+        # shown in place of traces when every channel is off
+        self.emptyText = self.axes.text(0.5, 0.5, "No channels selected", transform=self.axes.transAxes, ha="center", va="center",
+                                        fontsize=14, color="#9a9a9a", zorder=5, visible=False, bbox=dict(facecolor="white", edgecolor="none", pad=8))
         plotRow = QHBoxLayout()
         plotRow.setSpacing(4)
         plotRow.addWidget(self.canvas, 1)
@@ -546,12 +587,31 @@ class _pglOscilloscopeDialog(QWidget):
             button.setChecked(channel in self.channels)
             button.setToolTip(f"Show or hide {channel}")
             color = self._color(channel)
-            button.setStyleSheet(f"QPushButton {{ padding: 3px 12px; border: 1.5px solid {color}; border-radius: 11px; color: {color}; background: white; }}"
-                                 f"QPushButton:checked {{ background: {color}; color: white; font-weight: 600; }}")
+            button.setStyleSheet(f"QPushButton {{ padding: 4px 14px; border: 1.5px solid {color}; border-radius: 12px; color: {self.TEXT}; background: transparent; }}"
+                                 f"QPushButton:hover {{ background: {self.HOVER}; }}"
+                                 f"QPushButton:checked {{ background: {color}; border-color: {color}; color: white; font-weight: 600; }}")
             button.toggled.connect(partial(self._onChannel, channel))
             channelRow.addWidget(button)
             self.channelButtons[channel] = button
         channelRow.addStretch(1)
+        # single-ended (each channel against GND) or differential (even channel minus the next odd one)
+        self.modeButtons = {}
+        if self.differentialAvailable:
+            channelRow.addWidget(self._label("Input"))
+            channelRow.addSpacing(4)
+            segment = QHBoxLayout()
+            segment.setSpacing(0)
+            for mode, label, name in ((False, "Single-ended", "segmentLeft"), (True, "Differential", "segmentRight")):
+                button = QPushButton(label)
+                button.setObjectName(name)
+                button.setCheckable(True)
+                button.setChecked(mode == self.differential)
+                button.setToolTip("Each channel against GND" if not mode else "Each even channel minus the next odd one (AIN0−AIN1, AIN2−AIN3): "
+                                  "put the signal's ground (e.g. its BNC shield) on the odd input, so noise common to both cancels")
+                button.clicked.connect(partial(self._onInputMode, mode))
+                segment.addWidget(button)
+                self.modeButtons[mode] = button
+            channelRow.addLayout(segment)
         layout.addLayout(channelRow)
 
         # ---- time span, range, scan rate, trigger
@@ -609,6 +669,7 @@ class _pglOscilloscopeDialog(QWidget):
         controls.addWidget(closeButton)
         layout.addLayout(controls)
 
+        self._showChannelButtons()
         self._setLevelSlider()
         self._updateTriggerControls()
         self._updateAxes()
@@ -639,21 +700,60 @@ class _pglOscilloscopeDialog(QWidget):
         """A thin line between groups of controls"""
         rule = QFrame()
         rule.setFrameShape(QFrame.VLine if vertical else QFrame.HLine)
-        rule.setStyleSheet("color: #e2e2e2; background: #e2e2e2;")
+        rule.setStyleSheet(f"color: {self.BORDER}; background: {self.BORDER};")
         rule.setFixedWidth(1) if vertical else rule.setFixedHeight(1)
         return rule
 
     # =====================================================================
     def _styleAxes(self):
+        """A white screen with light dotted divisions, its scales in the window's text colors"""
         axes = self.axes
         axes.set_facecolor("white")
-        for side in ("top", "right"): axes.spines[side].set_visible(False)
-        for side in ("left", "bottom"): axes.spines[side].set_color("#bdbdbd")
-        axes.tick_params(colors=self.MUTED, labelsize=9, length=3)
-        axes.xaxis.label.set_color(self.INK)
-        axes.yaxis.label.set_color(self.INK)
-        axes.grid(True, color=self.GRID, linewidth=0.8)
+        for spine in axes.spines.values(): spine.set_color(self.BORDER)
+        axes.tick_params(colors=self.MUTED, labelcolor=self.MUTED, labelsize=9, length=0, pad=6)
+        axes.xaxis.label.set_color(self.TEXT)
+        axes.yaxis.label.set_color(self.TEXT)
+        axes.grid(True, color=self.GRID, linewidth=0.8, linestyle=(0, (1, 3)))
         axes.set_axisbelow(True)
+
+    # =====================================================================
+    def _name(self, channel):
+        """A channel as measured: AIN0, or AIN0−AIN1 when differential"""
+        if self.differential and self._pairable(channel): return f"{channel}−AIN{int(channel[3:]) + 1}"
+        return channel
+
+    # =====================================================================
+    @staticmethod
+    def _pairable(channel):
+        """Whether a channel can be read differentially (an even AIN channel)"""
+        return channel.startswith("AIN") and channel[3:].isdigit() and int(channel[3:]) % 2 == 0
+
+    # =====================================================================
+    def _showChannelButtons(self):
+        """In differential mode only the even channels have buttons, named for their pairs"""
+        for channel, button in self.channelButtons.items():
+            button.setVisible(not self.differential or self._pairable(channel))
+            button.setText(self._name(channel))
+            button.blockSignals(True)
+            button.setChecked(channel in self.channels)
+            button.blockSignals(False)
+
+    # =====================================================================
+    def _onInputMode(self, differential):
+        """Switch between single-ended and differential: the kernel restarts the stream"""
+        for mode, button in self.modeButtons.items(): button.setChecked(mode == differential)
+        if differential == self.differential: return
+        self.differential = differential
+        if differential:
+            channels = [channel for channel in self.channels if self._pairable(channel)]
+            self.channels = channels
+        self._showChannelButtons()
+        self._fillRates()
+        self._fillTriggerSources()
+        self._updateTriggerControls()
+        self._updateAxes()
+        self.frame = None
+        self._send(differential=self.differential, channels=self.channels, scanRate=self.scanRate, triggerChannel=self.triggerChannel)
 
     # =====================================================================
     def _color(self, channel):
@@ -688,7 +788,7 @@ class _pglOscilloscopeDialog(QWidget):
     # =====================================================================
     def _fillRates(self):
         """The scan rates the shown channels can reach together, keeping the current one when it still fits"""
-        limit = self.maxAggregateScanRate / len(self.channels)
+        limit = self.maxAggregateScanRate / max(1, len(self.channels))
         rates = [rate for rate in self.SCAN_RATES if rate <= limit] or [min(self.SCAN_RATES[0], limit)]
         if self.scanRate <= limit and self.scanRate not in rates: rates = sorted(set(rates) | {self.scanRate})
         if self.scanRate not in rates: self.scanRate = rates[-1]
@@ -701,27 +801,22 @@ class _pglOscilloscopeDialog(QWidget):
     # =====================================================================
     def _fillTriggerSources(self):
         """The shown channels, for the trigger to watch"""
-        if self.triggerChannel not in self.channels: self.triggerChannel = self.channels[0]
+        # with no channels on, the trigger keeps its channel for when one comes back
+        if self.channels and self.triggerChannel not in self.channels: self.triggerChannel = self.channels[0]
         self.triggerSourceCombo.blockSignals(True)
         self.triggerSourceCombo.clear()
-        for channel in self.channels: self.triggerSourceCombo.addItem(channel, channel)
-        self.triggerSourceCombo.setCurrentIndex(self.channels.index(self.triggerChannel))
+        for channel in self.channels: self.triggerSourceCombo.addItem(self._name(channel), channel)
+        if self.triggerChannel in self.channels: self.triggerSourceCombo.setCurrentIndex(self.channels.index(self.triggerChannel))
         self.triggerSourceCombo.blockSignals(False)
 
     # =====================================================================
     def _onChannel(self, channel, shown):
-        """Turn a channel's trace on or off (the kernel restarts the stream with those shown); one always stays on"""
-        channels = [name for name in self.allChannels if (name in self.channels or name == channel) and (shown or name != channel)]
-        if not channels:
-            self.channelButtons[channel].blockSignals(True)
-            self.channelButtons[channel].setChecked(True)
-            self.channelButtons[channel].blockSignals(False)
-            self._setStatus("At least one channel stays on.", 1)
-            return
-        self.channels = channels
+        """Turn a channel's trace on or off (the kernel restarts the stream with those shown, or stops it when none are)"""
+        self.channels = [name for name in self.allChannels if (name in self.channels or name == channel) and (shown or name != channel)]
         self._fillRates()
         self._fillTriggerSources()
         self._updateTriggerControls()
+        self._updateAxes()
         self.frame = None
         self._send(channels=self.channels, scanRate=self.scanRate, triggerChannel=self.triggerChannel)
 
@@ -775,11 +870,11 @@ class _pglOscilloscopeDialog(QWidget):
     # =====================================================================
     def _updateTriggerControls(self):
         """The trigger line, marker and level in the trigger channel's color, shown when the trigger is on"""
-        on = self.trigger != "off"
+        on = self.trigger != "off" and bool(self.channels)
         color = self._color(self.triggerChannel)
         for widget in (self.triggerSourceCombo, self.levelSlider, self.levelLabel): widget.setEnabled(on)
         self.levelLabel.setText(f"at {self._volts(self.triggerLevel, signed=False) if self.triggerLevel >= 0 else self._volts(self.triggerLevel)}")
-        self.levelLabel.setStyleSheet(f"color: {color if on else '#b0b0b0'};")
+        self.levelLabel.setStyleSheet(f"color: {self.TEXT if on else '#6b7078'};")
         self.triggerLine.set_color(color)
         self.triggerLine.set_ydata([self.triggerLevel] * 2)
         self.triggerMarker.set_color(color)
@@ -824,7 +919,7 @@ class _pglOscilloscopeDialog(QWidget):
         axes.set_ylim(-1.06 * self.voltageRange, 1.06 * self.voltageRange)
         axes.yaxis.set_major_locator(MultipleLocator(self.voltageRange / 4))
         axes.yaxis.set_major_formatter(FormatStrFormatter("%g"))
-        axes.set_ylabel("Analog input (V)")
+        axes.set_ylabel("Differential input (V)" if self.differential else "Analog input (V)")
         for sign, line in zip((-1, 1), self.rangeLines): line.set_ydata([sign * self.voltageRange] * 2)
         self.triggerTime.set_visible(self.trigger != "off" and self.triggeredView)
         self.spanLabel.setText(f"{self._timeText(self.timeSpan)} · {self._timeText(self.timeSpan / 10)}/div")
@@ -847,7 +942,7 @@ class _pglOscilloscopeDialog(QWidget):
 
     # =====================================================================
     def _setStatus(self, text, level=0):
-        color = {1: "#b26b00", 2: self.LIMIT}.get(int(level), self.MUTED)
+        color = {1: self.WARNING, 2: self.ERROR}.get(int(level), self.MUTED)
         self.status.setStyleSheet(f"color: {color};")
         self.status.setText(text)
 
@@ -856,7 +951,9 @@ class _pglOscilloscopeDialog(QWidget):
         """Draw the newest frame, if there is one since the last draw"""
         if not self.newFrame: return
         self.newFrame = False
-        frame = self.frame
+        self.emptyText.set_visible(not self.channels)
+        frame = self.frame if self.channels else None
+        if not self.channels: self.readout.setText("")
         if frame is not None:
             triggered = bool(frame.get("triggered"))
             if triggered != self.triggeredView: self._updateAxes(triggered)
@@ -880,9 +977,9 @@ class _pglOscilloscopeDialog(QWidget):
             stat = stats[index]
             fields = [("min", self._volts(stat.get("min"))), ("max", self._volts(stat.get("max"))), ("mean", self._volts(stat.get("mean"))),
                       ("p-p", self._volts(stat.get("peakToPeak"), False)), ("SD", self._volts(stat.get("sd"), False))]
-            row = f"<span style='color:{self._color(channel)}'>●</span> <b>{html.escape(channel)}</b>" + "".join(
+            row = f"<span style='color:{self._color(channel)}'>●</span> <b>{html.escape(self._name(channel))}</b>" + "".join(
                 f"&nbsp;&nbsp;&nbsp;<span style='color:{self.MUTED}'>{name}</span> {value.replace(' ', '&nbsp;')}" for name, value in fields)
-            if stat.get("clipped"): row += f"&nbsp;&nbsp;&nbsp;<span style='color:{self.LIMIT}'><b>clipping at ±{self.voltageRange:g} V</b></span>"
+            if stat.get("clipped"): row += f"&nbsp;&nbsp;&nbsp;<span style='color:{self.ERROR}'><b>clipping at ±{self.voltageRange:g} V</b></span>"
             rows.append(row)
         self.readout.setText("<br>".join(rows))
 

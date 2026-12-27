@@ -79,17 +79,44 @@ class pglMessages:
             # add one (to account for the message call)
             callerNameDepth += 1
             
-        # display message
-        if wrapText: msg=cls.wrapText(msg)
-        if format: msg = f"({cls.getCallerName(callerNameDepth)}) {msg}"
+        # display message, wrapped to lineLength with the caller's name
+        prefix = f"({cls.getCallerName(callerNameDepth)}) " if format else ""
+        if wrapText: msg = cls.wrapText(msg, firstLineIndent=len(prefix))
+        msg = prefix + msg
         if highlight and cls._outputShowsColor():
             # each line on its own, so the background does not run on past the text
             print("\n".join(cls._highlightColor + f" {line} " + "\x1b[0m" for line in msg.split("\n")))
             return
         emphasize = emphasize or highlight
-        if emphasize:print("+="*40)
+        if emphasize:print(cls.rule("+="))
         print(msg)
-        if emphasize:print("+="*40)
+        if emphasize:print(cls.rule("+="))
+
+    # width of printed messages, in columns: text wraps to it (with the caller's name) and
+    # rules (e.g. the ❌ around warnings, printHeader) span it. While a pglLogWindow is open
+    # it is the window's width, updated when the window opens and when it is resized.
+    lineLength = 100
+    # columns an emoji or other wide character takes (2 in a terminal; a pglLogWindow
+    # measures it in its font)
+    wideColumns = 2
+
+    # ================================================================
+    @classmethod
+    def rule(cls, unit="="):
+        """unit (e.g. "=", "+=" or "❌") repeated across lineLength columns"""
+        return unit * max(1, int(cls.lineLength // max(cls.columns(unit), 1)))
+
+    # ================================================================
+    @classmethod
+    def columns(cls, text):
+        """Columns text takes in a fixed-width font: emoji and other wide characters take wideColumns, combining marks none"""
+        import unicodedata
+        width = 0
+        for index, character in enumerate(text):
+            if character == "\ufe0f" or unicodedata.combining(character): continue
+            emoji = index + 1 < len(text) and text[index + 1] == "\ufe0f"
+            width += cls.wideColumns if emoji or unicodedata.east_asian_width(character) in ("W", "F") else 1
+        return width
 
     # ANSI white bold text on green, for highlighted messages
     _highlightColor = "\x1b[1;97;42m"
@@ -235,50 +262,58 @@ class pglMessages:
         # callerNameDepth counts back from the function that called _formatMessage
         # (add one for the _formatMessage frame itself)
         callerName = cls.getCallerName(callerNameDepth+1)
-        if wrapText: msg = cls.wrapText(msg)
+        prefix = f"({callerName}) ⚠️ " if level == 0 else f"({callerName}) "
+        if wrapText: msg = cls.wrapText(msg, firstLineIndent=cls.columns(prefix))
         if level == 0:
-            msg = f"({callerName}) ⚠️ {msg} ⚠️"
+            msg = f"{prefix}{msg} ⚠️"
         elif level == 1:
             # minor warning: framed like level 2, but with the warning symbol
-            msg = "⚠️"*80 + "\n" + f"({callerName}) {msg}\n" + "⚠️"*80
+            msg = cls.rule("⚠️") + "\n" + f"{prefix}{msg}\n" + cls.rule("⚠️")
         elif level == 2:
-            msg = "❌"*80 + "\n" + f"({callerName}) {msg}\n" + "❌"*80
+            msg = cls.rule("❌") + "\n" + f"{prefix}{msg}\n" + cls.rule("❌")
         return(msg)
     
-    @staticmethod
-    def wrapText(msg: str, lineLength: int = 120) -> str:
+    @classmethod
+    def wrapText(cls, msg: str, lineLength: int = None, firstLineIndent: int = 0) -> str:
         """Wrap each existing line independently, preserving explicit newlines.
 
         Prefer breaking at spaces; split long unbroken strings when needed.
         Preserve blank lines and trailing newlines.
         Normalize Windows and old Mac line endings to newline characters.
 
-        lineLength limits message text only, not caller prefixes or warning
-        decorations added afterward.
+        lineLength (default pglMessages.lineLength) is the width of each line.
+        firstLineIndent is the room taken on the first line by what is printed
+        before msg (e.g. the caller's name), so the first line is that much
+        shorter (but keeps at least half of lineLength).
         """
         if not isinstance(msg, str):
             raise TypeError("msg must be a string.")
 
+        if lineLength is None: lineLength = cls.lineLength
         if type(lineLength) is not int or lineLength <= 0:
             raise ValueError("lineLength must be a positive integer.")
 
         lines = []
         normalized = msg.replace("\r\n", "\n").replace("\r", "\n")
+        # room on the line being filled: the first one shares it with the caller's name
+        room = max(lineLength - int(-(-firstLineIndent // 1)), lineLength // 2)
 
         for originalLine in normalized.split("\n"):
             remaining = originalLine
 
-            while len(remaining) > lineLength:
-                breakAt = remaining.rfind(" ", 0, lineLength + 1)
+            while len(remaining) > room:
+                breakAt = remaining.rfind(" ", 0, room + 1)
 
                 if breakAt <= 0:
-                    lines.append(remaining[:lineLength])
-                    remaining = remaining[lineLength:]
+                    lines.append(remaining[:room])
+                    remaining = remaining[room:]
                 else:
                     lines.append(remaining[:breakAt])
                     remaining = remaining[breakAt + 1:]
+                room = lineLength
 
             lines.append(remaining)
+            room = lineLength
 
         return "\n".join(lines)
         
@@ -413,13 +448,14 @@ class pglMessages:
     # Print a header
     #################################################################
     @classmethod
-    def printHeader(cls, str="", len=80, fillChar="=", messageType='pgl', verbose=True):
+    def printHeader(cls, str="", len=None, fillChar="=", messageType='pgl', verbose=True):
         '''
-        Print a header with a given string centered
+        Print a header with a given string centered, len columns wide (default lineLength)
         '''
 
         # do not print if the messageType is disabled or verbose is false
         if not cls._shouldPrint(messageType, verbose): return        
+        if len is None: len = cls.lineLength
         
         if str == "":
             print(fillChar * len)
@@ -434,11 +470,11 @@ class pglMessages:
         # do not print if the messageType is disabled or verbose is false
         if not cls._shouldPrint(messageType, verbose): return        
         
-        if emphasize>1:print("✅"*80)
-        elif emphasize:print("+="*40)
+        if emphasize>1:print(cls.rule("✅"))
+        elif emphasize:print(cls.rule("+="))
         print(str,flush=flush,end=end)
-        if emphasize>1:print("✅"*80)
-        elif emphasize:print("+="*40)
+        if emphasize>1:print(cls.rule("✅"))
+        elif emphasize:print(cls.rule("+="))
 
 
 #################################################################

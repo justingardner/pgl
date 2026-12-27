@@ -95,8 +95,20 @@ class pglSettingsManager:
         # display the settings
         modified = pglDialogs.traitsDialog(original)
 
+        # a Calibrate button pressed (on the display it was pressed for), cleared so it is not saved
+        launch = None
+        if isinstance(modified, pglDisplaySettingsList):
+            for display in modified.settingsList:
+                for button, launcher in (("calibrateLuminanceSpectrum", cls.luminanceCalibrationLauncher), ("calibrateTemporal", cls.temporalCalibrationLauncher)):
+                    if getattr(display, button, False):
+                        launch = launch or (launcher, display.name)
+                        setattr(display, button, False)
+
         # and save
         cls._saveModifiedSettings(modified, original)
+
+        # Calibrate buttons: that calibration launcher for the display
+        if launch is not None: launch[0](displayName=launch[1])
 
     # ========================================================================
     @staticmethod
@@ -1016,6 +1028,39 @@ class pglSettingsManager:
 
     # ================================================================
     @classmethod
+    def setCalibrationToLatest(cls, displaySettings, calibrationType):
+        '''
+        Select "Latest" for one type of calibration of a display and save its display settings,
+        so its newest calibration (e.g. one just made) is the one the display uses. The
+        calibrations do this when they save a new calibration.
+
+        Args:
+            displaySettings (pglDisplaySettings or str): the display, or its name
+            calibrationType (str): "luminance", "spectrum" or "temporal"
+
+        Returns:
+            bool: True if the display now uses its latest calibration of that type
+        '''
+        name = displaySettings if isinstance(displaySettings, str) else getattr(displaySettings, "name", None)
+        display = cls.getDisplaySettings(name) if name else None
+        if display is None:
+            pglMessages.warning(f"Could not set display {name} to use its latest {calibrationType} calibration: its display settings were not found. Select it in pgl.displaySettings().", level=1)
+            return False
+        # the windowed display does not keep a calibration selection
+        if getattr(display, "uuid", None) == "windowed": return False
+        traitName = f"{calibrationType}Calibration"
+        selection = list(getattr(display, traitName, None) or [])
+        if "Latest" not in selection:
+            pglMessages.warning(f"Display {name} has no saved {calibrationType} calibration, so it can not use its latest one.", level=1)
+            return False
+        if selection[0] == "Latest": return True
+        setattr(display, traitName, ["Latest"] + [entry for entry in selection if entry != "Latest"])
+        display.save()
+        pglMessages.message(f"Display {name} now uses its latest {calibrationType} calibration (Latest in pgl.displaySettings()).")
+        return True
+
+    # ================================================================
+    @classmethod
     def getLatestCalibration(cls, calibrationDir):
         '''
         Directory of the newest saved calibration under calibrationDir, or None if there is none.
@@ -1730,6 +1775,469 @@ class pglSettingsManager:
             pglMessages.message(f"Saving calibration device settings: {settings.name}")
             settings.save()
 
+    ################################################################
+    # Calibration settings and the calibration launcher
+    ################################################################
+    # ================================================================
+    @classmethod
+    def getCalibrationSettingsDir(cls):
+        """Get the directory containing calibration settings (~/.pgl/calibrationSettings)."""
+        settingsDir = cls.getPGLSettingsDir() / "calibrationSettings"
+        settingsDir.mkdir(parents=True, exist_ok=True)
+        return settingsDir
+
+    # ================================================================
+    @classmethod
+    def getCalibrationSettings(cls, kind):
+        """
+        Get the settings a kind of calibration runs with in the calibration launchers: saved,
+        or the defaults until they are saved.
+
+        Args:
+            kind (str): "luminance", "spectrum" or "temporal"
+
+        Returns:
+            pglLuminanceCalibrationSettings, pglSpectrumCalibrationSettings or pglTemporalCalibrationSettings, or None for another kind
+        """
+        settingsClass = {"luminance": pglLuminanceCalibrationSettings, "spectrum": pglSpectrumCalibrationSettings, "temporal": pglTemporalCalibrationSettings}.get(kind)
+        if settingsClass is None:
+            pglMessages.warning(f"There are no {kind!r} calibration settings. Use \"luminance\", \"spectrum\" or \"temporal\".")
+            return None
+        settings = settingsClass()
+        path = settings.saveDir()
+        if path.is_file():
+            try:
+                saved = settingsClass.load(filename=path)
+                if isinstance(saved, settingsClass): settings = saved
+            except Exception as error:
+                pglMessages.warning(f"Could not read the {kind} calibration settings {path} ({error}). Using the defaults.", level=1)
+        return settings
+
+    # ================================================================
+    @classmethod
+    def _editCalibrationSettings(cls, kind):
+        """Edit one kind of calibration settings in a dialog, and save them if they changed. Cancel saves nothing."""
+        original = cls.getCalibrationSettings(kind)
+        if original is None: return None
+        modified = pglDialogs.traitsDialog(original)
+        if modified is None: return None
+        if not modified.equals(original) or not modified.saveDir().is_file():
+            pglMessages.message(f"Saving {kind} calibration settings")
+            modified.save()
+        return modified
+
+    # ================================================================
+    @classmethod
+    def luminanceCalibrationSettings(cls):
+        """Edit how the luminance calibration runs in pgl.luminanceCalibrationLauncher(): gray levels, repeats and validations. Cancel saves nothing."""
+        return cls._editCalibrationSettings("luminance")
+
+    # ================================================================
+    @classmethod
+    def spectrumCalibrationSettings(cls):
+        """Edit how the spectrum calibration runs in pgl.luminanceCalibrationLauncher(): channel ramps and color validations. Cancel saves nothing."""
+        return cls._editCalibrationSettings("spectrum")
+
+    # ================================================================
+    @classmethod
+    def temporalCalibrationSettings(cls):
+        """Edit how the temporal calibration runs in pgl.temporalCalibrationLauncher(): photodiode input, scan rate, repeats and validations. Cancel saves nothing."""
+        return cls._editCalibrationSettings("temporal")
+
+    # ================================================================
+    @classmethod
+    def luminanceCalibrationLauncher(cls, displayName=None, device=None):
+        """
+        Open a dialog to run the luminance and spectrum calibrations of a display, like
+        pgl.launcher() for experiments. At the top is the display to calibrate (each
+        connected display of pgl.displaySettings()), then buttons for the luminance, spectrum
+        and photometer settings. Choose the photometer or spectroradiometer and Connect it
+        (green until connected), then run the luminance and spectrum calibration, the
+        luminance calibration alone or the spectrum calibration alone (green once the device
+        is connected). Each calibration runs here, in this process, with what it prints (and
+        its plots) in a window that shows the calibration, display and device at the top and
+        has a Cancel button (it stops after the current measurement). Once a calibration has
+        been run, its Display button shows the display's latest one as Display settings does,
+        with a button for each of its validations. The dialog reopens after each, until Close
+        is pressed. Display settings (pgl.displaySettings()) opens it with its Calibrate
+        luminance and spectrum button; pgl.temporalCalibrationLauncher() runs the temporal
+        calibration.
+
+        Calibrations open the display with the default PGL settings (pglSettings()) and that
+        display's settings: its resolution and refresh rate, and are saved with the display
+        (which then uses its latest calibration).
+
+        Args:
+            displayName (str, optional): the display to start with (e.g. "retina"); None starts
+                with the first connected display (the windowed one only if no other is)
+            device (str, optional): the device to start with (e.g. "PR650"); None starts with
+                the default device of pgl.calibrationDeviceSettings()
+
+        Returns:
+            pglDisplayCalibration: the calibration object, with the device that was connected
+            (still open), or None if the dialog could not open
+
+        Example:
+            c = pgl.luminanceCalibrationLauncher(displayName="retina")
+        """
+        from .pglCalibration import pglDisplayCalibration, pglLuminanceCalibrationDevice, pglLuminanceCalibrationDeviceDebug
+        from ._graphics import pgl
+
+        displayNames = cls._calibrationDisplayNames(displayName)
+        if displayNames is None: return None
+        chosenDisplay = displayName or displayNames[0]
+
+        # the devices: each implemented one (the default first), and one that needs no hardware
+        devices = {}
+        deviceClasses = {deviceClass.__name__: deviceClass for deviceClass in pglLuminanceCalibrationDevice.implementedDevices()}
+        for deviceSettings in cls.getCalibrationDeviceSettings(returnSettingsList=True) or []:
+            deviceClass = deviceClasses.get(deviceSettings.deviceClass)
+            devices[deviceSettings.name] = {"description": deviceSettings.description or deviceSettings.name,
+                                            "kind": "spectroradiometer" if getattr(deviceClass, "supportsSpectrum", False) else "photometer",
+                                            "chromaticity": bool(getattr(deviceClass, "supportsChromaticity", False))}
+        simulated = pglLuminanceCalibrationLauncher.SIMULATED
+        devices[simulated] = {"description": simulated, "kind": "simulated device", "chromaticity": True}
+        if device is not None and device not in devices:
+            pglMessages.warning(f"There is no calibration device named {device}. Devices: {', '.join(devices)}.")
+            return None
+        chosenDevice = device or next(iter(devices))
+
+        calibration = pglDisplayCalibration(pgl())
+        connectedDevice = None
+        # the log window of the last calibration, closed with the dialog
+        logs = []
+        # the kinds of calibration run here for each display (their Display buttons turn green)
+        calibrated = {}
+
+        while True:
+            # a fresh dialog each time, so no button starts pressed, keeping the choices made
+            launcher = pglLuminanceCalibrationLauncher()
+            launcher.display = [chosenDisplay] + [name for name in displayNames if name != chosenDisplay]
+            launcher.device = [chosenDevice] + [name for name in devices if name != chosenDevice]
+            launcher.devices = devices
+            launcher.connectedDevice = connectedDevice or ""
+            launcher.calibrated = {name: sorted(kinds) for name, kinds in calibrated.items()}
+            choice = pglDialogs.traitsDialog(launcher, width=440)
+            action = choice.getPressedButton() if isinstance(choice, pglLuminanceCalibrationLauncher) else None
+            if action is None:
+                for log in logs: log.close()
+                return calibration
+            if choice.display: chosenDisplay = choice.display[0]
+            if choice.device: chosenDevice = choice.device[0]
+
+            # settings dialogs
+            if action in ("luminanceCalibrationSettings", "spectrumCalibrationSettings", "calibrationDeviceSettings"):
+                getattr(cls, action)()
+                continue
+
+            # connect the device chosen (closing one connected before)
+            if action == "connectDevice":
+                previous = calibration.luminanceCalibrationDevice
+                if previous is not None and hasattr(previous, "close"):
+                    try: previous.close()
+                    except Exception as error: pglMessages.warning(f"Could not close the {connectedDevice}: {pglMessages.formatError(error)}", level=1)
+                connectedDevice = None
+                deviceObject = pglLuminanceCalibrationDeviceDebug() if chosenDevice == simulated else chosenDevice
+                if calibration.addLuminanceCalibrationDevice(deviceObject) and calibration.luminanceCalibrationDevice is not None:
+                    connectedDevice = chosenDevice
+                    pglMessages.message(f"Connected to {devices[chosenDevice]['description']}.")
+                else:
+                    pglMessages.warning(f"Could not connect to the {chosenDevice}. Check it is on and connected (and its serial port, with Photometer settings), then Connect again.")
+                continue
+
+            # the calibrations
+            if action in ("runLuminanceSpectrum", "runLuminance", "runSpectrum"):
+                if cls._runCalibration(action, calibration, chosenDisplay, devices[chosenDevice]["description"], logs):
+                    kinds = {"runLuminanceSpectrum": ("luminance", "spectrum"), "runLuminance": ("luminance",), "runSpectrum": ("spectrum",)}[action]
+                    calibrated.setdefault(chosenDisplay, set()).update(kinds)
+                continue
+
+            # the latest calibration of the display, with its validations
+            if action in ("showLuminanceCalibration", "showSpectrumCalibration"):
+                cls._showLatestCalibration("luminance" if action == "showLuminanceCalibration" else "spectrum", chosenDisplay)
+                continue
+            pglMessages.warning(f"pglLuminanceCalibrationLauncher button {action} does nothing. Handle it in pglSettingsManager.luminanceCalibrationLauncher.", level=1)
+
+    # ================================================================
+    @classmethod
+    def temporalCalibrationLauncher(cls, displayName=None):
+        """
+        Open a dialog to run the temporal calibration of a display, like pgl.launcher() for
+        experiments. At the top is the display to calibrate (each connected display of
+        pgl.displaySettings()), then a button for the temporal calibration settings.
+        Initialize LabJack (green until connected), then run the temporal calibration with its
+        validations, or watch the photodiode amplifier with the Oscilloscope. The calibration
+        and its validations run here, in this process, one after another on the same open
+        screen, with what they print (and their plots) in a window that shows the
+        calibration, display and LabJack at the top and has a Cancel button. Once a temporal
+        calibration has been run, Display temporal calibration shows the display's latest one
+        as Display settings does, with a button for each of its validations. The dialog
+        reopens after each, until Close is pressed. Display settings (pgl.displaySettings())
+        opens it with its Calibrate temporal button; pgl.luminanceCalibrationLauncher() runs
+        the luminance and spectrum calibrations.
+
+        Calibrations open the display with the default PGL settings (pglSettings()) and that
+        display's settings: its resolution and refresh rate, and are saved with the display
+        (which then uses its latest calibration).
+
+        Args:
+            displayName (str, optional): the display to start with (e.g. "retina"); None starts
+                with the first connected display (the windowed one only if no other is)
+
+        Returns:
+            pglDisplayCalibration: the calibration object, with the LabJack if it was
+            connected (still open), or None if the dialog could not open
+
+        Example:
+            c = pgl.temporalCalibrationLauncher(displayName="retina")
+        """
+        from .pglCalibration import pglDisplayCalibration
+        from ._graphics import pgl
+
+        displayNames = cls._calibrationDisplayNames(displayName)
+        if displayNames is None: return None
+        chosenDisplay = displayName or displayNames[0]
+
+        calibration = pglDisplayCalibration(pgl())
+        labJack = None
+        # the log window of the last calibration or Initialize LabJack, closed with the dialog
+        logs = []
+        # the displays a temporal calibration was run for here (their Display button turns green)
+        calibrated = {}
+
+        while True:
+            # a fresh dialog each time, so no button starts pressed, keeping the choices made
+            launcher = pglTemporalCalibrationLauncher()
+            launcher.display = [chosenDisplay] + [name for name in displayNames if name != chosenDisplay]
+            launcher.labJack = (getattr(labJack, "deviceDescription", None) or "LabJack") if labJack is not None else ""
+            launcher.calibrated = {name: sorted(kinds) for name, kinds in calibrated.items()}
+            choice = pglDialogs.traitsDialog(launcher, width=440)
+            action = choice.getPressedButton() if isinstance(choice, pglTemporalCalibrationLauncher) else None
+            if action is None:
+                for log in logs: log.close()
+                return calibration
+            if choice.display: chosenDisplay = choice.display[0]
+
+            if action == "temporalCalibrationSettings":
+                cls.temporalCalibrationSettings()
+                continue
+
+            # the LabJack: records the photodiode (and is the digital IO device) for temporal calibrations
+            if action == "connectLabJack":
+                labJack = cls._connectCalibrationLabJack(calibration, chosenDisplay, logs) or labJack
+                continue
+            if action == "oscilloscope":
+                temporal = cls.getCalibrationSettings("temporal")
+                calibration.oscilloscope(temporal.photodiodeChannel, voltageRange=temporal.voltageRange)
+                continue
+
+            if action == "runTemporal":
+                if cls._runCalibration(action, calibration, chosenDisplay, launcher.labJack, logs):
+                    calibrated.setdefault(chosenDisplay, set()).add("temporal")
+                continue
+
+            if action == "showTemporalCalibration":
+                cls._showLatestCalibration("temporal", chosenDisplay)
+                continue
+            pglMessages.warning(f"pglTemporalCalibrationLauncher button {action} does nothing. Handle it in pglSettingsManager.temporalCalibrationLauncher.", level=1)
+
+    # ================================================================
+    @classmethod
+    def _calibrationDisplayNames(cls, displayName=None):
+        """
+        The displays the calibration launchers offer: those connected, with the windowed one
+        (always connected, a window on the main screen, so rarely the one to calibrate) last.
+        None, after a warning, if displayName is not one of them or none is connected.
+        """
+        displays = cls.getDisplaySettings()
+        if displays is None: return None
+        connected = [display for display in displays if display.currentDisplayNum >= 0]
+        displayNames = [display.name for display in connected if display.uuid != "windowed"] + [display.name for display in connected if display.uuid == "windowed"]
+        if displayName is not None and displayName not in displayNames:
+            pglMessages.warning(f"Display {displayName} is not connected, so it can not be calibrated. Connected displays: {', '.join(displayNames) or 'none'}.")
+            return None
+        if not displayNames:
+            pglMessages.warning("No display is connected to calibrate. Check pgl.displaySettings().")
+            return None
+        return displayNames
+
+    # ================================================================
+    @classmethod
+    def _connectCalibrationLabJack(cls, calibration, displayName=None, logs=None):
+        """
+        Initialize LabJack of pgl.temporalCalibrationLauncher(): connect a LabJack as the calibration's
+        digital IO and analog input device, with what it prints in a log window (kept in logs,
+        a list, in place of the earlier one, so the launcher can close it). Returns the
+        LabJack, or None if it could not connect.
+        """
+        from .pglDialog import pglLogWindow
+        from .pglLabJack import pglLabJack
+        log = pglLogWindow("pgl calibration: Initialize LabJack", avoidScreen=displayName)
+        if logs is not None: logs[:] = [log]
+        log.setInfo(device="LabJack")
+        log.start()
+        pglMessages.status("Connecting", key="state")
+        try:
+            device = pglLabJack()
+            if getattr(device, "h", None) is None:
+                pglMessages.warning("Could not connect to a LabJack. Check its USB cable (and that no other program has it open), then Initialize LabJack again.")
+                pglMessages.status("Not connected", level=2, key="state")
+                log.stop("LabJack not connected")
+                return None
+            calibration.addDigitalIODevice(device)
+            calibration.addAnalogInputDevice(device)
+            description = getattr(device, "deviceDescription", None) or "LabJack"
+            pglMessages.message(f"Connected to {description}.")
+            log.setInfo(device=description)
+            pglMessages.status("Connected", key="state")
+            log.stop(f"{description} connected")
+            return device
+        except Exception as error:
+            pglMessages.warning(f"Could not connect to a LabJack: {pglMessages.formatError(error)}. Check its USB cable (and that no other program has it open), then Initialize LabJack again.", wrapText=False)
+            pglMessages.status("Failed", level=2, key="state")
+            log.stop("LabJack not connected")
+            return None
+        except BaseException:
+            log.stop("Interrupted")
+            raise
+
+    # ================================================================
+    @classmethod
+    def _calibrationSettings(cls, displayName):
+        """The PGL settings calibrations of displayName open it with: the default settings, with that display (named after it)"""
+        settings = cls.getSettings(displayName=displayName)
+        if settings is not None: settings.name = displayName
+        return settings
+
+    # ================================================================
+    @classmethod
+    def _runCalibration(cls, action, calibration, displayName, deviceDescription=None, logs=None):
+        """
+        Run one calibration of a calibration launcher (action is its button) on displayName,
+        with what it prints (and its plots) in a log window that shows the calibration at the
+        top and has a Cancel button (kept in logs, a list, in place of the earlier one, so the
+        launcher can close it)
+        """
+        from .pglDialog import pglLogWindow
+        from .pglKeyboardMouse import pglKeyboardMouse
+        titles = {"runLuminanceSpectrum": "Luminance and spectrum calibration", "runLuminance": "Luminance calibration", "runSpectrum": "Spectrum calibration", "runTemporal": "Temporal calibration"}
+        title = titles[action]
+
+        # the end key (escape) aborts calibrations, which needs the Accessibility permission (macOS)
+        if not pglKeyboardMouse.ensureAccessibilityPermission():
+            pglMessages.message(f"The {title.lower()} was not run: keyboard input needs the Accessibility permission.")
+            return False
+
+        settings = cls._calibrationSettings(displayName)
+        if settings is None:
+            pglMessages.warning(f"The {title.lower()} was not run: could not make settings for display {displayName}. Check it in pgl.displaySettings().")
+            return False
+        # hide the mouse while the screen is open, as the calibration's settings say (the
+        # luminance calibration's for both), so it is not over what is measured
+        kind = {"runLuminanceSpectrum": "luminance", "runLuminance": "luminance", "runSpectrum": "spectrum", "runTemporal": "temporal"}[action]
+        settings.hideCursor = bool(cls.getCalibrationSettings(kind).hideMouse)
+        calibration.clearCancel()
+        # the calibration's and validations' plots show in the window too
+        log = pglLogWindow(f"pgl calibration: {title} of {displayName}", avoidScreen=displayName, onCancel=calibration.requestCancel, showFigures=True)
+        if logs is not None: logs[:] = [log]
+        log.setInfo(calibration=title, display=displayName, device=deviceDescription)
+        log.start()
+        pglMessages.status("Running", key="state")
+        try:
+            if action in ("runLuminanceSpectrum", "runLuminance"):
+                luminance = cls.getCalibrationSettings("luminance").getKwargs()
+                spectrum = cls.getCalibrationSettings("spectrum")
+                withSpectrum = action == "runLuminanceSpectrum"
+                calibration.calibrateLuminance(settings, runSpectrum=withSpectrum, runColorValidation=withSpectrum and spectrum.runColorValidation,
+                                               runImageValidation=withSpectrum and spectrum.runImageValidation, nChannelSteps=spectrum.nChannelSteps,
+                                               nChannelRepeats=spectrum.nChannelRepeats, nRepeatsColorValidation=spectrum.nRepeats, **luminance)
+            elif action == "runSpectrum":
+                calibration.calibrateSpectrum(settings, **cls.getCalibrationSettings("spectrum").getKwargs())
+            else:
+                cls._runTemporalCalibration(calibration, settings, cls.getCalibrationSettings("temporal"))
+            cancelled = calibration.cancelRequested or calibration.aborted
+            pglMessages.status("Cancelled" if cancelled else "Finished", level=1 if cancelled else 0, key="state")
+            log.stop(f"{title} cancelled" if cancelled else f"{title} finished")
+            return not cancelled
+        except Exception as error:
+            pglMessages.warning(f"The {title.lower()} failed: {pglMessages.formatError(error)}", wrapText=False)
+            calibration.pgl.cleanUp()
+            pglMessages.status("Failed", level=2, key="state")
+            log.stop(f"{title} failed: {pglMessages.formatError(error)}")
+            return False
+        except BaseException:
+            # e.g. interrupting the kernel: put stdout back before passing it on
+            log.stop(f"{title} interrupted")
+            raise
+        finally:
+            calibration.clearCancel()
+
+    # ================================================================
+    @classmethod
+    def _showLatestCalibration(cls, calibrationType, displayName):
+        """
+        Display buttons of the calibration launchers: show the latest calibration of one type
+        ("luminance", "spectrum" or "temporal") of displayName as Display settings does, its
+        plot opened with a button for each of its views (its validations), in a dialog that
+        can choose another of the display's calibrations and changes nothing
+        """
+        display = cls.getDisplaySettings(displayName)
+        calibrationDir = cls.getDisplayDir(display) / calibrationType if display is not None else None
+        names = [path.name for path in cls._listCalibrationDirs(calibrationDir)]
+        if not names:
+            pglMessages.warning(f"Display {displayName} has no saved {calibrationType} calibration to show.", level=1)
+            return
+        viewer = pglCalibrationViewer()
+        viewer.displayName, viewer.calibrationType = displayName, calibrationType
+        # the latest first, then the earlier ones, newest first
+        viewer.calibration = list(reversed(names))
+        pglDialogs.traitsDialog(viewer, width=520)
+
+    # ================================================================
+    @classmethod
+    def _runTemporalCalibration(cls, calibration, settingsName, temporal):
+        """
+        The temporal calibration with settingsName (a name or pglSettings), then (if it found
+        the display delay and was not cancelled) the validations its settings ask for, of this
+        calibration (whichever is selected for the display), all on one open screen
+        (pglDisplayCalibration.keepScreenOpen), closed as soon as the last of them has
+        measured (before its analysis), or at the end. Each plot is shown when it
+        is made (so a log window with showFigures shows it in order).
+        """
+        # the calibration and its validations run on the same screen, closed once the last one has measured
+        steps = 1 + int(bool(temporal.runFlashValidation)) + int(bool(temporal.runSinusoidValidation))
+        with calibration.keepScreenOpen(steps=steps):
+            cls._runTemporalCalibrationSteps(calibration, settingsName, temporal)
+
+    # ================================================================
+    @classmethod
+    def _runTemporalCalibrationSteps(cls, calibration, settingsName, temporal):
+        """The steps of _runTemporalCalibration, which keeps the screen open between them."""
+        import matplotlib.pyplot as plt
+        photodiode = {"photodiodeChannel": temporal.photodiodeChannel, "scanRate": temporal.scanRate, "voltageRange": temporal.voltageRange}
+        data = calibration.calibrateTemporal(settingsName, numRepeats=temporal.numRepeats, **photodiode)
+        if calibration.cancelRequested or calibration.aborted: return
+        if getattr(data, "analysisStatus", None) != "complete":
+            if temporal.runFlashValidation or temporal.runSinusoidValidation:
+                pglMessages.warning("The temporal calibration did not find the display delay, so its validations were not run.", level=1)
+            return
+        # its plot (calibrateTemporal has printed its report)
+        if getattr(data, "analysisMethod", None) == "photodiodeThresholdRelativeToDrawablePresented":
+            data.plotPresentationLatency()
+            plt.show()
+        calibrationName = data.getCalibrationName()
+        if calibrationName is None:
+            if temporal.runFlashValidation or temporal.runSinusoidValidation:
+                pglMessages.warning("The temporal calibration was not saved, so its validations were not run.", level=1)
+            return
+        if temporal.runFlashValidation:
+            calibration.validateTemporal(settingsName, nTrials=temporal.flashTrials, temporalCalibration=calibrationName, **photodiode)
+            plt.show()
+            if calibration.cancelRequested or calibration.aborted: return
+        if temporal.runSinusoidValidation:
+            calibration.validateTemporalSinusoid(settingsName, nRepeats=temporal.sinusoidRepeats, temporalCalibration=calibrationName, **photodiode)
+            plt.show()
+
 
     ################################################################
     # Action runner settings: where pipeline runs run
@@ -2391,6 +2899,273 @@ class pglCalibrationDeviceSettingsList(pglTraitSettings):
     def __init__(self, settingsList=None):
         super().__init__()
         self.settingsList = list(settingsList) if settingsList else []
+
+
+##################################################
+# Calibration settings: how each kind of calibration runs (the calibration launchers)
+##################################################
+class pglCalibrationSettings(pglTraitSettings):
+    """
+    Base for the settings of one kind of calibration (luminance, spectrum or temporal),
+    which the calibration launchers run with. One file each, in ~/.pgl/calibrationSettings;
+    until saved, the defaults are those of the pglDisplayCalibration method they run.
+    """
+    # luminance, spectrum or temporal: names the file
+    settingsKind = ""
+
+    # ================================================================
+    def saveDir(self):
+        """Return these settings' JSON path."""
+        return pglSettingsManager.getCalibrationSettingsDir() / f"{self.settingsKind}.json"
+
+    # ================================================================
+    def save(self, filename=None, filesystem=None, filesystemPrefix=None):
+        """Save the settings to the calibration settings directory."""
+        if filename is None: filename = self.saveDir()
+        return super().save(filename=filename, filesystem=filesystem, filesystemPrefix=filesystemPrefix)
+
+
+class pglLuminanceCalibrationSettings(pglCalibrationSettings):
+    """How the luminance calibration runs (pglDisplayCalibration.calibrateLuminance)."""
+    dialogTitle = "Luminance calibration settings"
+    settingsKind = "luminance"
+    name = Unicode("luminance", visible=False, help="Kind of calibration these settings are for")
+    hideMouse = Bool(True, section="Screen", traitDisplayName="Hide mouse", help="Hide the mouse while the calibration screen is open (also for the luminance and spectrum calibration), so it is not over what is measured. It comes back when the screen closes.")
+    nSteps = Int(128, min=4, max=1024, section="Calibration", traitDisplayName="Gray levels", help="Number of gray levels measured (with a linear gamma table) to make the gamma table. The curve is smooth, so more levels add time more than accuracy.")
+    nRepeats = Int(4, min=1, max=50, traitDisplayName="Repeats", help="Measurements of each gray level; their median is used.")
+    extrapolateLowLuminance = Bool(True, traitDisplayName="Extrapolate low luminance", help="Extend the luminance curve down to black when the lowest gray levels are too dim for the device to measure.")
+    runValidation = Bool(True, section="Validation", traitDisplayName="Validate gamma 1.0", help="Measure again through the new gamma table for a linear gamma (1.0), which should give a straight line.")
+    runGammaValidation = Bool(True, traitDisplayName="Validate gamma 2.2", help="Measure again through the new gamma table for a 2.2 gamma (as for images and movies).")
+    nStepsValidation = Int(32, min=2, max=1024, traitDisplayName="Validation gray levels", help="Number of gray levels measured in each gamma validation.")
+    nRepeatsValidation = Int(1, min=1, max=50, traitDisplayName="Validation repeats", help="Measurements of each gray level in the gamma validations.")
+    runBitDepthValidation = Bool(True, traitDisplayName="Validate bit depth", help="Measure whether the display shows 1024 levels per color with a 10 bit frame buffer (see validateBitDepth).")
+
+    # ================================================================
+    def getKwargs(self):
+        """Arguments for calibrateLuminance"""
+        return {name: getattr(self, name) for name in ("nSteps", "nRepeats", "extrapolateLowLuminance", "runValidation", "runGammaValidation", "nStepsValidation", "nRepeatsValidation", "runBitDepthValidation")}
+
+
+class pglSpectrumCalibrationSettings(pglCalibrationSettings):
+    """How the spectrum (color) calibration runs (pglDisplayCalibration.calibrateSpectrum), alone or after the luminance calibration."""
+    dialogTitle = "Spectrum calibration settings"
+    settingsKind = "spectrum"
+    name = Unicode("spectrum", visible=False, help="Kind of calibration these settings are for")
+    hideMouse = Bool(True, section="Screen", traitDisplayName="Hide mouse", help="Hide the mouse while the calibration screen is open (the luminance and spectrum calibration follows the luminance calibration settings), so it is not over what is measured. It comes back when the screen closes.")
+    nChannelSteps = Int(64, min=0, max=256, section="Calibration", traitDisplayName="Channel ramp levels", help="Levels at which the red, green and blue channels are each measured alone, so color conversions use each channel's own response curve. 0 skips the channel ramps.")
+    nChannelRepeats = Int(2, min=1, max=20, traitDisplayName="Channel ramp repeats", help="Measurements at each level of the channel ramps.")
+    runColorValidation = Bool(True, section="Validation", traitDisplayName="Validate color conversion", help="Measure colors converted with the new calibrations (mid gray, luminance contrast and grating colors), at gamma 1.0 and 2.2 (see validateColor).")
+    runImageValidation = Bool(True, traitDisplayName="Validate image and movie color", help="Measure sRGB images and Rec.709 movies against the colors they should produce (see validateImageColor). Needs ffmpeg for the movies.")
+    nRepeats = Int(4, min=1, max=50, traitDisplayName="Validation repeats", help="Measurements of each color in the color and image validations.")
+
+    # ================================================================
+    def getKwargs(self):
+        """Arguments for calibrateSpectrum"""
+        return {name: getattr(self, name) for name in ("nChannelSteps", "nChannelRepeats", "runColorValidation", "runImageValidation", "nRepeats")}
+
+
+class pglTemporalCalibrationSettings(pglCalibrationSettings):
+    """How the temporal calibration and its validations run (pglDisplayCalibration.calibrateTemporal, validateTemporal, validateTemporalSinusoid)."""
+    dialogTitle = "Temporal calibration settings"
+    settingsKind = "temporal"
+    name = Unicode("temporal", visible=False, help="Kind of calibration these settings are for")
+    hideMouse = Bool(True, section="Screen", traitDisplayName="Hide mouse", help="Hide the mouse while the calibration screen is open (over the photodiode), so it is not over what is measured. It comes back when the screen closes.")
+    photodiodeChannel = Enum([f"AIN{index}" for index in range(14)], default_value="AIN0", section="Photodiode", traitDisplayName="Photodiode input", help="LabJack analog input the photodiode amplifier's output is connected to. It is read single-ended (against GND).")
+    scanRate = Float(5000.0, min=1000.0, max=100000.0, traitDisplayName="Scan rate (samples/s)", help="Photodiode samples per second.")
+    voltageRange = Enum([10.0, 1.0], default_value=10.0, itemLabelsFunction="getVoltageRangeLabels", traitDisplayName="Input range", help="LabJack input range the photodiode is read on. ±10 V takes the amplifier's full output; ±1 V measures a small signal more finely but clips anything past 1 V (check with the Oscilloscope).")
+    numRepeats = Int(30, min=2, max=500, section="Calibration", traitDisplayName="Repeats", help="Number of white flashes measured; the display delay is their median onset.")
+    runFlashValidation = Bool(True, section="Validation", traitDisplayName="Run validation", help="After the calibration, run an experiment that flashes the screen at contrasts 0.2 to 1 and compares the photodiode with the expected onsets (see validateTemporal).")
+    flashTrials = Int(5, min=1, max=20, traitDisplayName="Validation trials", contingentOn="runFlashValidation", help="Trials of the validation (one per contrast, in order, repeating).")
+
+    # ================================================================
+    def getVoltageRangeLabels(self, traitName, ranges):
+        """Each input range as ±volts (e.g. ±10 V)"""
+        return [f"±{value:g} V" for value in ranges]
+    runSinusoidValidation = Bool(True, traitDisplayName="Run sinusoid validation", help="After the calibration, run an experiment that modulates the screen sinusoidally at 0.5 to 10 Hz and measures the phase shift at each frequency (see validateTemporalSinusoid).")
+    sinusoidRepeats = Int(3, min=1, max=10, traitDisplayName="Sinusoid validation repeats", contingentOn="runSinusoidValidation", help="Times each frequency is shown in the sinusoid validation.")
+
+
+class pglCalibrationLauncher(pglTraitSettings):
+    """
+    Base of the calibration launcher dialogs (pglLuminanceCalibrationLauncher and
+    pglTemporalCalibrationLauncher): the display to calibrate, and what their buttons share.
+    Each button is a Bool trait with isButton=True: clicking one closes the dialog, the
+    launcher (pgl.luminanceCalibrationLauncher() or pgl.temporalCalibrationLauncher()) does
+    what it says in the caller's process (where the devices are connected) and opens the
+    dialog again. Buttons with checkFunction are green when they can run and gray, saying
+    why, when they can not.
+    """
+    dialogTitle = "pgl calibration"
+    dialogButtons = "close"
+
+    display = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Settings: {}", section="Display", traitDisplayName="Display to calibrate", help="Display settings to calibrate (each connected display of Display settings). Calibrations open it at its resolution and refresh rate and are saved with it.")
+    # set by the launcher: the dialog runs in its own process, so this is a trait
+    calibrated = Dict(visible=False, help="Kinds of calibration (luminance, spectrum, temporal) run in this launcher, by display name")
+
+    # ================================================================
+    def getButtonNames(self):
+        """Names of the button traits, in the order they are shown"""
+        return pglLauncher.getButtonNames(self)
+
+    # ================================================================
+    def getPressedButton(self):
+        """Name of the button that closed the dialog, or None if none was pressed"""
+        return next((name for name in self.getButtonNames() if getattr(self, name)), None)
+
+    # ================================================================
+    def _calibratedHere(self, calibrationType):
+        """Display buttons: green once that kind of calibration has been run here for the display chosen"""
+        display = self.display[0] if self.display else None
+        return (True, "") if calibrationType in (self.calibrated or {}).get(display, []) else (False, "run one first")
+
+
+class pglLuminanceCalibrationLauncher(pglCalibrationLauncher):
+    """
+    The dialog of pgl.luminanceCalibrationLauncher(): the display to calibrate, the luminance,
+    spectrum and photometer settings, the device to Connect, then the calibrations (each run
+    button turns green once its device is connected) and the latest of each (green once one
+    has been run here).
+    """
+    dialogTitle = "pgl luminance and spectrum calibration"
+    # reopen where it was last moved to
+    dialogPositionKey = "pglLuminanceCalibrationLauncher"
+    # the device to connect when it is the simulated one
+    SIMULATED = "Simulated (no hardware)"
+
+    luminanceCalibrationSettings = Bool(False, isButton=True, section="Settings", traitDisplayName="Luminance calibration settings", help="Gray levels, repeats and validations of the luminance calibration")
+    spectrumCalibrationSettings = Bool(False, isButton=True, traitDisplayName="Spectrum calibration settings", help="Channel ramps and validations of the spectrum calibration")
+    calibrationDeviceSettings = Bool(False, isButton=True, traitDisplayName="Photometer settings", help="Each photometer's serial port, the default device and measurement options")
+    device = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Device: {}", itemLabelsFunction="getDeviceLabels", section="Photometer", traitDisplayName="Device", help="Photometer or spectroradiometer to measure with (the default device first)")
+    connectDevice = Bool(False, isButton=True, checkFunction="checkConnectDevice", checkOn=["device"], traitDisplayName="Connect", help="Connect the device chosen above. Green until it is connected")
+    runLuminanceSpectrum = Bool(False, isButton=True, checkFunction="checkLuminanceSpectrum", checkOn=["device"], displayFormat="Luminance and spectrum calibration ({})", section="Calibrate", traitDisplayName="Luminance and spectrum calibration", help="The luminance calibration and its validations, then the spectrum calibration and the color validations, with the luminance and spectrum calibration settings. Needs a device that measures CIE x,y")
+    runLuminance = Bool(False, isButton=True, checkFunction="checkLuminance", checkOn=["device"], displayFormat="Luminance calibration ({})", traitDisplayName="Luminance calibration", help="The luminance calibration and its gamma and bit depth validations, with the luminance calibration settings")
+    runSpectrum = Bool(False, isButton=True, checkFunction="checkSpectrum", checkOn=["device"], displayFormat="Spectrum calibration ({})", traitDisplayName="Spectrum calibration", help="The spectrum calibration and the color validations, with the spectrum calibration settings. Needs a device that measures CIE x,y")
+    showLuminanceCalibration = Bool(False, isButton=True, checkFunction="checkShowLuminance", checkOn=["display"], displayFormat="Display luminance calibration ({})", section="Results", traitDisplayName="Display luminance calibration", help="Show the display's latest luminance calibration and its validations, as Display settings does. Green once a luminance calibration has been run here")
+    showSpectrumCalibration = Bool(False, isButton=True, checkFunction="checkShowSpectrum", checkOn=["display"], displayFormat="Display spectrum calibration ({})", traitDisplayName="Display spectrum calibration", help="Show the display's latest spectrum calibration and its validations, as Display settings does. Green once a spectrum calibration has been run here")
+    # set by pgl.luminanceCalibrationLauncher(): the dialog runs in its own process, so these are traits
+    devices = Dict(visible=False, help="Each device's description, kind (photometer or spectroradiometer) and whether it measures CIE x,y, by device name")
+    connectedDevice = Unicode("", visible=False, help="Name of the device connected, empty if none")
+
+    # ================================================================
+    def getDeviceLabels(self, traitName, deviceNames):
+        """Each device choice with what it is (e.g. PR650 spectroradiometer)"""
+        return [f"{self.devices.get(name, {}).get('description') or name}" for name in deviceNames]
+
+    # ================================================================
+    def _selectedDevice(self):
+        return self.device[0] if self.device else None
+
+    # ================================================================
+    def checkConnectDevice(self):
+        """Connect: green until the device chosen is connected"""
+        name = self._selectedDevice()
+        if name is None: return (False, "no devices")
+        if name == self.connectedDevice: return (False, f"{name} connected")
+        kind = self.devices.get(name, {}).get("kind", "photometer")
+        return (True, f"Connect to {kind} ({name})")
+
+    # ================================================================
+    def _deviceReady(self, needsChromaticity):
+        """Whether the device chosen is connected (and measures x,y when needed), as a button check result"""
+        name = self._selectedDevice()
+        if not self.connectedDevice: return (False, "connect a device first")
+        if name != self.connectedDevice: return (False, f"connect the {name} first")
+        if needsChromaticity and not self.devices.get(name, {}).get("chromaticity", False): return (False, f"the {name} does not measure x,y")
+        return (True, "")
+
+    # ================================================================
+    def checkLuminanceSpectrum(self): return self._deviceReady(True)
+
+    # ================================================================
+    def checkLuminance(self): return self._deviceReady(False)
+
+    # ================================================================
+    def checkSpectrum(self): return self._deviceReady(True)
+
+    # ================================================================
+    def checkShowLuminance(self): return self._calibratedHere("luminance")
+
+    # ================================================================
+    def checkShowSpectrum(self): return self._calibratedHere("spectrum")
+
+
+class pglTemporalCalibrationLauncher(pglCalibrationLauncher):
+    """
+    The dialog of pgl.temporalCalibrationLauncher(): the display to calibrate, the temporal
+    calibration settings, Initialize LabJack and the Oscilloscope, the temporal calibration
+    (green once the LabJack is connected) and the latest one (green once one has been run here).
+    """
+    dialogTitle = "pgl temporal calibration"
+    # reopen where it was last moved to
+    dialogPositionKey = "pglTemporalCalibrationLauncher"
+
+    temporalCalibrationSettings = Bool(False, isButton=True, section="Settings", traitDisplayName="Temporal calibration settings", help="Photodiode input, scan rate, repeats and validations of the temporal calibration")
+    connectLabJack = Bool(False, isButton=True, checkFunction="checkConnectLabJack", section="LabJack", traitDisplayName="Initialize LabJack", help="Connect the LabJack that records the photodiode. Green until it is connected")
+    oscilloscope = Bool(False, isButton=True, checkFunction="checkLabJackReady", displayFormat="Oscilloscope ({})", traitDisplayName="Oscilloscope", help="Watch the photodiode amplifier's output live, e.g. to set its gain and check that it does not clip")
+    runTemporal = Bool(False, isButton=True, checkFunction="checkLabJackReady", displayFormat="Temporal calibration ({})", section="Calibrate", traitDisplayName="Temporal calibration", help="The temporal calibration (the display delay, from the photodiode), then its flash and sinusoid validations, with the temporal calibration settings, all on one open screen")
+    showTemporalCalibration = Bool(False, isButton=True, checkFunction="checkShowTemporal", checkOn=["display"], displayFormat="Display temporal calibration ({})", section="Results", traitDisplayName="Display temporal calibration", help="Show the display's latest temporal calibration and its validations, as Display settings does. Green once a temporal calibration has been run here")
+    # set by pgl.temporalCalibrationLauncher(): the dialog runs in its own process, so this is a trait
+    labJack = Unicode("", visible=False, help="Description of the LabJack connected, empty if none")
+
+    # ================================================================
+    def checkConnectLabJack(self):
+        """Initialize LabJack: green until a LabJack is connected"""
+        return (False, f"LabJack connected: {self.labJack}") if self.labJack else (True, "")
+
+    # ================================================================
+    def checkLabJackReady(self):
+        """Temporal calibration and Oscilloscope: green once the LabJack is connected"""
+        return (True, "") if self.labJack else (False, "initialize the LabJack first")
+
+    # ================================================================
+    def checkShowTemporal(self): return self._calibratedHere("temporal")
+
+
+class pglCalibrationViewer(pglTraitSettings):
+    """
+    The dialog of the calibration launchers' Display buttons: one kind of calibration of a
+    display, chosen from its saved ones (the latest first), shown as Display settings shows
+    it: its plot opens with the dialog, with a button for each of its views (e.g. its
+    validations). It changes nothing (the display keeps the calibration it uses).
+    """
+    dialogTitle = "pgl calibration"
+    dialogButtons = "close"
+    dialogPositionKey = "pglCalibrationViewer"
+
+    calibration = List(Unicode(), default_value=[], fullWidth=True, hasPlotButton=True, showPlot=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotCalibration", viewsFunction="getCalibrationViews", traitDisplayName="Calibration", help="The display's saved calibrations of this kind, the latest first. Display shows the one chosen, with a button for each of its views")
+    displayName = Unicode("", visible=False, help="Display settings the calibrations are of")
+    calibrationType = Unicode("luminance", visible=False, help="Kind of calibration: luminance, spectrum or temporal")
+
+    # ================================================================
+    def _displaySettings(self, selected):
+        """The display's settings using the calibration selected (a copy: nothing is saved)"""
+        display = pglSettingsManager.getDisplaySettings(self.displayName)
+        if display is None: return None
+        setattr(display, f"{self.calibrationType}Calibration", [selected] + [name for name in self.calibration if name != selected])
+        return display
+
+    # ================================================================
+    def getCalibrationLabels(self, traitName, calibrations):
+        """Each calibration by the display, its date and device, e.g. "retina spectrum: Dec 20, 2026 19:28 (PR650)" """
+        display = pglSettingsManager.getDisplaySettings(self.displayName)
+        if display is None: return list(calibrations)
+        labels = pglSettingsManager.getCalibrationLabels(pglSettingsManager.getDisplayDir(display) / self.calibrationType, calibrations)
+        return [f"{self.displayName} {self.calibrationType}: {label}" for label in labels]
+
+    # ================================================================
+    def plotCalibration(self, fig, selected, view="calibration"):
+        """Plot the calibration selected (view: one of getCalibrationViews()) as Display settings does"""
+        display = self._displaySettings(selected)
+        if display is None: return False
+        return getattr(display, f"plot{self.calibrationType.capitalize()}Calibration")(fig, selected, view=view)
+
+    # ================================================================
+    def getCalibrationViews(self, selected):
+        """The views of the calibration selected (the calibration and each of its validations)"""
+        display = self._displaySettings(selected)
+        if display is None: return []
+        return getattr(display, f"get{self.calibrationType.capitalize()}CalibrationViews")(selected)
+
 
 ##################################################
 # pglToolSettings
@@ -3155,8 +3930,12 @@ class pglDisplaySettings(pglTraitSettings):
     setDisplayMode = Bool(True, help="Apply the selected resolution and refresh rate at experiment startup. Leave unchecked to keep the current display mode.")
     displayModes = List(Instance(pglDisplayModeSettings), settingsListKey="modeName", hideKey=True, highlightSelector=False, traitDisplayName="pixelDims", contingentOn="setDisplayMode", help="All supported display modes")
     luminanceCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotLuminanceCalibration", viewsFunction="getLuminanceCalibrationViews", default_value=['None'], help="Which luminance calibration to use")
+    spectrumCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotSpectrumCalibration", viewsFunction="getSpectrumCalibrationViews", default_value=['None'], help="Which spectrum calibration to use")
+    # Calibrate buttons, each under the calibrations it makes: pgl.displaySettings() clears them
+    # (so they are never saved pressed), saves the changes, then opens that calibration launcher
+    calibrateLuminanceSpectrum = Bool(False, isButton=True, traitDisplayName="Calibrate luminance and spectrum", help="Calibrate the luminance and spectrum of this display: saves the changes made here, then opens the luminance and spectrum calibration launcher (pgl.luminanceCalibrationLauncher()) with this display")
     temporalCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotTemporalCalibration", viewsFunction="getTemporalCalibrationViews", default_value=['None'], help="Which temporal calibration to use")
-    spectrumCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotSpectrumCalibration", viewsFunction="getSpectrumCalibrationViews", default_value=['None'], help="Which spectral (color) calibration to use")
+    calibrateTemporal = Bool(False, isButton=True, traitDisplayName="Calibrate temporal", help="Calibrate the timing of this display: saves the changes made here, then opens the temporal calibration launcher (pgl.temporalCalibrationLauncher()) with this display")
     
     @classmethod
     def load(cls, filename, filesystem=None, filesystemPrefix=None):

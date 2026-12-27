@@ -10,6 +10,7 @@
 # Import
 ##########
 import io
+import re
 import threading
 import time
 import numpy as np
@@ -270,10 +271,17 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
           
     def startAnalogRead(
         self, duration=2, channels=(0,), scanRate=1000,
-        scansPerRead=1000, voltageRange=10.0,
+        scansPerRead=1000, voltageRange=10.0, differential=False,
     ):
         """
         Start analog acquisition and return its actual scan rate when ready.
+
+        differential=False (default) reads each channel against ground (single-ended).
+        differential=True reads each even channel against the next odd one, e.g. AIN0
+        as AIN0 - AIN1 (give only the even channels): for a signal whose ground (e.g. a
+        BNC shield) goes to the odd input, so noise common to both cancels. Both inputs
+        must stay within about +/-10 V of the T7's GND. Either way, each channel's mode is
+        set at start, not inherited from earlier device settings.
 
         Readiness means stream start and hardware-origin validation succeeded.
         No fixed sleep is used as a substitute for readiness.
@@ -289,12 +297,12 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
             if self.acquisitionThread is not None and self.acquisitionThread.is_alive():
                 raise RuntimeError("Analog acquisition worker is already active.")
             return self._startAnalogRead(
-                duration, channels, scanRate, scansPerRead, voltageRange
+                duration, channels, scanRate, scansPerRead, voltageRange, differential
             )
           
     def _startAnalogRead(
         self, duration=2, channels=(0,), scanRate=1000,
-        scansPerRead=1000, voltageRange=10.0,
+        scansPerRead=1000, voltageRange=10.0, differential=False,
     ):
         """Configure and synchronously establish an analog stream's timing."""
         from copy import deepcopy
@@ -346,6 +354,20 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
             channelNames.append(channel)
         if len(set(channelNames)) != len(channelNames):
             raise ValueError("Duplicate analog channels.")
+        # each channel's negative input: GND (199) single-ended, or the next odd channel differential
+        negativeChannels = {}
+        for channel in channelNames:
+            match = re.fullmatch(r"AIN(\d+)", channel)
+            if match is None:
+                if differential: raise ValueError(f"Differential reading needs AIN channels, not {channel}.")
+                continue
+            number = int(match.group(1))
+            if differential:
+                if number % 2 or number > 12:
+                    raise ValueError(f"Differential pairs are an even channel and the next odd one (AIN0-AIN1 to AIN12-AIN13); give the even channel, not {channel}.")
+                if f"AIN{number + 1}" in channelNames:
+                    raise ValueError(f"AIN{number + 1} is the negative input of {channel} when differential, so it can not also be read.")
+            negativeChannels[channel] = number + 1 if differential else 199
         if float(scanRate) * len(channelNames) > 100000:
             raise ValueError(
                 "Analog request exceeds 100000 aggregate samples/s. "
@@ -377,6 +399,7 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
             "scanRate": None,
             "scansPerRead": int(scansPerRead),
             "voltageRange": float(voltageRange),
+            "differential": bool(differential),
             "requestedDurationSeconds": None if duration is None else float(duration),
             "samplesReturned": 0,
             "validSampleCount": 0,
@@ -403,6 +426,8 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
                         self.ljm.eWriteName(
                             self.h, f"{channel}_RANGE", self.range
                         )
+                        if channel in negativeChannels:
+                            self.ljm.eWriteName(self.h, f"{channel}_NEGATIVE_CH", negativeChannels[channel])
                     # Same supported stream-clock contract as calibrated digital IO.
                     self.ljm.eWriteName(self.h, "STREAM_TRIGGER_INDEX", 0)
                     self.ljm.eWriteName(self.h, "STREAM_CLOCK_SOURCE", 0)
@@ -3121,12 +3146,13 @@ class pglLabJack(pglDigitalIODevice, pglAnalogInputDevice):
 
         Returns:
             dict: "channels" (AIN0 to AIN13), "voltageRanges" (volts, ±), "maxAggregateScanRate"
-                (samples/s summed over channels) and "maxRetainedSamples" (how many samples a
+                (samples/s summed over channels), "maxRetainedSamples" (how many samples a
                 stream that runs until stopped should keep before it is restarted, since its
-                buffer grows)
+                buffer grows) and "differential" (True: startAnalogRead(differential=True)
+                reads even channels against the next odd one)
         """
         return {"channels": [f"AIN{index}" for index in range(14)], "voltageRanges": [10.0, 1.0, 0.1, 0.01],
-                "maxAggregateScanRate": 100000.0, "maxRetainedSamples": 2_000_000}
+                "maxAggregateScanRate": 100000.0, "maxRetainedSamples": 2_000_000, "differential": True}
 
     # ================================================================
     def getAnalogReadSnapshot(self):

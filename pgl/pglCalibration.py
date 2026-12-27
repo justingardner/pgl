@@ -8,6 +8,7 @@
 #############
 # Import modules
 #############
+from contextlib import contextmanager
 import numpy as np
 import matplotlib.pyplot as plt
 from ._pglComm import pglSerial
@@ -925,6 +926,19 @@ class pglDisplayCalibration():
         self.movieSettleTime = 1.0
         # set when the end key (escape) is pressed during a calibration
         self.aborted = False
+        # set by requestCancel (e.g. a Cancel button of a calibration launcher): kept until clearCancel
+        self.cancelRequested = False
+        # the experiment a temporal validation is running, so a cancel can end it
+        self._runningExperiment = None
+        # keepScreenOpen: whether temporal calibrations and validations leave their screen open
+        # for the next one, the experiment whose screen is open, and the pgl that reconstructs
+        # validation stimuli in a hidden window meanwhile
+        self._keepScreen = False
+        self._keptScreenExperiment = None
+        # keepScreenOpen(steps=): the steps that use the screen, and how many have ended
+        self._keepScreenSteps = None
+        self._screenStepsEnded = 0
+        self._reconstructionPGL = None
 
         # set the devices. A device that did not connect (or was cancelled) leaves the object usable:
         # calibrations then stop with a warning instead of failing on a half made object
@@ -999,7 +1013,7 @@ class pglDisplayCalibration():
         return True
 
     # ================================================================
-    def oscilloscope(self, channels="AIN0", *, timeSpan=0.1, voltageRange=10.0, scanRate=10000.0, trigger=None, triggerLevel=0.0):
+    def oscilloscope(self, channels="AIN0", *, timeSpan=0.1, voltageRange=10.0, scanRate=10000.0, trigger=None, triggerLevel=0.0, differential=False):
         '''
         Watch the photodiode amplifier's output live, like an oscilloscope, before a temporal
         calibration: e.g. to check its gain, offset, noise and whether it clips.
@@ -1012,13 +1026,139 @@ class pglDisplayCalibration():
         Example:
             c.oscilloscope()                                   # AIN0, 100 ms across, ±10 V
             c.oscilloscope(timeSpan=0.05, trigger="rising", triggerLevel=1.0)
+            c.oscilloscope(differential=True)                  # AIN0 − AIN1: amp output on AIN0, its BNC shield on AIN1
         '''
         device = self.analogInputDevice
         if device is None:
             pglMessages.warning("oscilloscope needs an analog input device. Add one with c.addAnalogInputDevice(pglLabJack()), then try again.")
             return
         from .pglOscilloscope import pglOscilloscope
-        pglOscilloscope(device, channels, timeSpan=timeSpan, voltageRange=voltageRange, scanRate=scanRate, trigger=trigger, triggerLevel=triggerLevel).run()
+        pglOscilloscope(device, channels, timeSpan=timeSpan, voltageRange=voltageRange, scanRate=scanRate, trigger=trigger, triggerLevel=triggerLevel, differential=differential).run()
+
+    # ================================================================
+    def requestCancel(self):
+        '''
+        Stop the calibration that is running, as the end key (escape) does: it stops at its next
+        check (e.g. after the current measurement) and saves nothing more. Safe to call from
+        another thread (e.g. a Cancel button). Stays in effect, including for calibrations
+        started later, until clearCancel().
+        '''
+        self.cancelRequested = True
+        self.aborted = True
+        # a running validation experiment ends at its next frame
+        experiment = self._runningExperiment
+        if experiment is not None: experiment.state.experimentDone = True
+
+    # ================================================================
+    def clearCancel(self):
+        '''Clear a cancel (requestCancel) before starting another calibration.'''
+        self.cancelRequested = False
+        self.aborted = False
+
+    # ================================================================
+    @contextmanager
+    def keepScreenOpen(self, steps=None):
+        '''
+        Keep the screen open between temporal calibrations and validations: inside the
+        with block, calibrateTemporal, validateTemporal and validateTemporalSinusoid leave the
+        screen open when their measurement ends, and the next one on the same display takes
+        it over instead of opening its own (each is still its own experiment, saved as
+        before). The screen closes, restoring the display (its resolution and gamma table),
+        when the measurement of the last of steps (the number of those calls in the block)
+        ends, before that step's analysis (e.g. reconstructing a validation's stimulus);
+        otherwise at the end of the block, or when a step fails.
+
+        Args:
+            steps (int, optional): how many calibrations and validations the block runs; None
+                keeps the screen open until the block ends
+
+        Example:
+            with c.keepScreenOpen(steps=3):
+                data = c.calibrateTemporal(settings)
+                c.validateTemporal(settings, temporalCalibration=data.getCalibrationName())
+                c.validateTemporalSinusoid(settings, temporalCalibration=data.getCalibrationName())
+        '''
+        outer = (self._keepScreen, self._keepScreenSteps, self._screenStepsEnded)
+        self._keepScreen, self._keepScreenSteps, self._screenStepsEnded = True, steps, 0
+        try:
+            yield self
+        finally:
+            self._keepScreen, self._keepScreenSteps, self._screenStepsEnded = outer
+            if not self._keepScreen: self._closeKeptScreen()
+
+    # ================================================================
+    def _screenToTakeOver(self, settings):
+        '''
+        The experiment whose open screen (keepScreenOpen) an experiment with settings takes
+        over: one on the same display, else None (closing one kept open on another display)
+        '''
+        e = self._keptScreenExperiment
+        if e is None: return None
+        display = getattr(e.state, "display", None)
+        if self.pgl.isOpen() and display is not None and display.uuid == settings.displays[0].uuid: return e
+        self._closeKeptScreen()
+        return None
+
+    # ================================================================
+    def _keepScreenOf(self, e, failed=False):
+        '''After the measurement of a temporal calibration or validation experiment e ends: keep its screen open for the next one (keepScreenOpen), or close it if the step failed or was the last of its steps'''
+        if not self._keepScreen: return
+        self._screenStepsEnded += 1
+        if not self.pgl.isOpen(): return
+        # e has the screen if it opened or took it over (it is the one that knows how to restore the display)
+        if getattr(e.state, "openScreen", False): self._keptScreenExperiment = e
+        lastStep = self._keepScreenSteps is not None and self._screenStepsEnded >= self._keepScreenSteps
+        if failed or lastStep: self._closeKeptScreen()
+
+    # ================================================================
+    def _closeKeptScreen(self):
+        '''Close the screen kept open by keepScreenOpen, restoring the display as its experiment opened it'''
+        e, self._keptScreenExperiment = self._keptScreenExperiment, None
+        if e is None or not self.pgl.isOpen(): return
+        e.settings.closeScreenOnEnd = True
+        try:
+            e.endScreen(clearScreen=False)
+        except Exception as error:
+            pglMessages.warning(f"Could not close the calibration screen cleanly ({type(error).__name__}: {error}); closing every PGL screen.", level=1)
+            self.pgl.cleanUp()
+
+    # ================================================================
+    def _getReconstructionPGL(self):
+        '''The pgl that reconstructs validation stimuli: this calibration's own, unless its screen is open (keepScreenOpen), then a second one, which opens its own hidden window'''
+        if not self.pgl.isOpen(): return self.pgl
+        if self._reconstructionPGL is None:
+            from ._graphics import pgl
+            self._reconstructionPGL = pgl()
+        return self._reconstructionPGL
+
+    # ================================================================
+    @staticmethod
+    def _experimentSettings(settingsName):
+        '''
+        pglExperiment arguments that open the display with settingsName: the name of saved PGL
+        settings (None for the default ones), or pglSettings themselves, e.g. made with
+        pglSettingsManager.getSettings(displayName=...) to calibrate a display that no saved
+        settings use (as the calibration launchers do)
+        '''
+        if isinstance(settingsName, pglSettings): return {"settings": settingsName}
+        return {"settingsName": settingsName}
+
+    # ================================================================
+    @staticmethod
+    def _settingsLabel(settingsName):
+        '''Name of the settings for messages: the name given, or the name of pglSettings given'''
+        return settingsName.name if isinstance(settingsName, pglSettings) else settingsName
+
+    # ================================================================
+    def _settingsRecord(self, settingsName, e):
+        '''
+        The settings name and settings a calibration records: pglSettings given are recorded as
+        they are; a name (None meaning the default settings, recorded by the name of the
+        settings the display opened with) is recorded with the saved settings of that name
+        '''
+        if isinstance(settingsName, pglSettings): return settingsName.name, e.settings
+        if settingsName is None: settingsName = e.settings.name
+        return settingsName, pglSettingsManager.getSettings(settingsName)
 
     # ================================================================
     def _calibrationScreenOpened(self, e):
@@ -1029,7 +1169,8 @@ class pglDisplayCalibration():
         '''
         pglMessages.setEnabledTypes(None)
         self._calibrationExperiment = e
-        self.aborted = False
+        # a cancel requested before the screen opened still holds
+        self.aborted = self.cancelRequested
         if getattr(e.state, "endKeyCode", None) is not None:
             pglMessages.print(f"Press {e.settings.endKey} to abort the calibration (it stops after the current measurement).")
 
@@ -1146,7 +1287,7 @@ class pglDisplayCalibration():
     def calibrateTemporal(
         self, settingsName=None, settings=None, displayName=None,
         displaySettings=None, waitToStart=None, *,
-        photodiodeChannel="AIN0", scanRate=5000.0, minimumAmplitude=0.01, useBatch=True,
+        photodiodeChannel="AIN0", scanRate=5000.0, voltageRange=10.0, minimumAmplitude=0.01, useBatch=True,
         numRepeats=30, stimulusDurationFrames=(2, 3, 8, 0),
     ):
         """
@@ -1154,8 +1295,10 @@ class pglDisplayCalibration():
 
         photodiodeChannel is the LabJack analog input the photodiode amplifier is
         connected to (default "AIN0"). Only that channel is recorded, at scanRate
-        samples/s (default 5000) on the +/-10 V range, whatever the analog channels
-        of the settings' LabJack preset are.
+        samples/s (default 5000) on the +/-voltageRange V input range (default 10;
+        the LabJack T7 also has 1, 0.1 and 0.01), whatever the analog channels of
+        the settings' LabJack preset are. A smaller range measures small photodiode
+        signals more finely, but clips any that go past it.
         minimumAmplitude is an explicit detector acceptance threshold in volts.
         Digital output is not required to establish the analog clock origin.
 
@@ -1176,11 +1319,6 @@ class pglDisplayCalibration():
             raise RuntimeError(
                 "This presentation-relative path requires a clock-calibrated "
                 "analog driver. Legacy sync-relative analysis remains separate."
-            )
-        if self.pgl.isOpen():
-            raise RuntimeError(
-                "Close the existing display before temporal calibration. "
-                "Caller-owned display resources will not be replaced."
             )
         if type(useBatch) is not bool:
             raise TypeError("useBatch must be Boolean.")
@@ -1221,10 +1359,18 @@ class pglDisplayCalibration():
             raise ValueError("waitToStart must be nonnegative and finite.")
 
         localSettings = self._temporalMeasurementSettings(settingsName, settings, displayName, displaySettings)
+        # the screen a calibration step before this one left open (keepScreenOpen), else none may be open
+        screenFrom = self._screenToTakeOver(localSettings)
+        if self.pgl.isOpen() and screenFrom is None:
+            raise RuntimeError(
+                "Close the existing display before temporal calibration. "
+                "Caller-owned display resources will not be replaced."
+            )
+        localSettings.closeScreenOnEnd = not self._keepScreen
 
         # record only the photodiode, so it is column 0 of the recording
         dataChannel = 0
-        analogConfig = self._photodiodeReadConfig(photodiodeChannel, scanRate)
+        analogConfig = self._photodiodeReadConfig(photodiodeChannel, scanRate, voltageRange)
 
         data = pglDisplayTemporalCalibrationData()
         self.temporalCalibrationData = data
@@ -1255,7 +1401,7 @@ class pglDisplayCalibration():
         }
 
         print(
-            f"Photodiode input: {photodiodeChannel} at {scanRate:g} samples/s (+/-10 V); "
+            f"Photodiode input: {photodiodeChannel} at {scanRate:g} samples/s (+/-{voltageRange:g} V); "
             f"minimum excursion: {minimumAmplitude:g} V; "
             f"presentation mode: {'batch' if useBatch else 'non-batch'}."
         )
@@ -1266,10 +1412,9 @@ class pglDisplayCalibration():
             experiment = pglExperiment(self.pgl, settings=localSettings)
             if not experiment.isInitialized:
                 raise RuntimeError("Calibration display experiment did not initialize.")
-            experiment.initScreen(startRecording=False)
-            # experiments hide pgl messages while the screen is open (unless settings.verbose);
-            # calibrations report their progress, so show them (endScreen restores the setting)
-            pglMessages.setEnabledTypes(None)
+            experiment.initScreen(startRecording=False, screenFrom=screenFrom)
+            # shows pgl messages (experiments hide them while the screen is open) and watches the end key (escape) to abort
+            self._calibrationScreenOpened(experiment)
             if not self.pgl.isOpen():
                 raise RuntimeError("Calibration display did not open.")
             data.displaySettings = experiment.settings.displays[0]
@@ -1322,6 +1467,8 @@ class pglDisplayCalibration():
                     except (Exception, KeyboardInterrupt, SystemExit) as error:
                         cleanupErrors.append(f"{label}: {type(error).__name__}: {error}")
                 data.temporalCleanupErrors = cleanupErrors
+                # keepScreenOpen: the screen stays open for the next step, unless this one failed
+                self._keepScreenOf(experiment, failed=failure is not None or bool(cleanupErrors))
                 if cleanupErrors:
                     pglMessages.warning(
                         "Temporal calibration cleanup reported errors: "
@@ -1353,6 +1500,10 @@ class pglDisplayCalibration():
                     "and view the traces with display().",
                     level=2,
                 )
+        # the display uses its latest temporal calibration: this one, if it found the display delay
+        # (a failed one is saved too, but should not become the display's)
+        if data.analysisStatus == "complete" and data.getCalibrationName() is not None:
+            pglSettingsManager.setCalibrationToLatest(localSettings.displays[0], "temporal")
         return data
     
     # ================================================================
@@ -1365,6 +1516,9 @@ class pglDisplayCalibration():
         tracker. The background is black and the screen closes at the end.
         """
         from copy import deepcopy
+
+        # settings given in place of a name (see _experimentSettings)
+        if isinstance(settingsName, pglSettings): settings, settingsName = settingsName, None
 
         # Resolve existing settings without invoking getSettings()'s default
         # creation/default-repair save behavior.
@@ -1418,13 +1572,28 @@ class pglDisplayCalibration():
 
     # ================================================================
     @staticmethod
-    def _photodiodeReadConfig(photodiodeChannel, scanRate):
-        """LabJack analog read of just the photodiode input: 1 s reads, +/-10 V (the amplifier's output range)."""
+    def _warnIfClipped(trace, voltageRange, what):
+        '''Warn when the photodiode recording of what (e.g. "temporal calibration") reached the end of the input range, which flattens its peaks'''
+        try:
+            values = pglDisplayTemporalCalibrationData._photodiodeValues(trace)
+        except Exception:
+            return
+        values = values[np.isfinite(values)]
+        if not len(values) or not voltageRange: return
+        clipped = float(np.mean(np.abs(values) >= 0.99 * float(voltageRange)))
+        if clipped < 0.001: return
+        fix = "Lower the photodiode amplifier's gain" if float(voltageRange) >= 10 else "Use the ±10 V input range (Temporal calibration settings, or voltageRange=10), or lower the photodiode amplifier's gain"
+        pglMessages.warning(f"The photodiode reached the end of the ±{float(voltageRange):g} V input range in {clipped * 100:.1f}% of the {what}'s samples (from {np.min(values):.3f} to {np.max(values):.3f} V), so its peaks are clipped flat. {fix}, checking with the Oscilloscope that it stays inside the range.", level=1)
+
+    # ================================================================
+    @staticmethod
+    def _photodiodeReadConfig(photodiodeChannel, scanRate, voltageRange=10.0):
+        """LabJack analog read of just the photodiode input: 1 s reads, on the +/-voltageRange V input range (default 10, the amplifier's output range)."""
         return {
             "channels": [photodiodeChannel],
             "scanRate": float(scanRate),
             "scansPerRead": max(1, int(round(scanRate))),
-            "voltageRange": 10.0,
+            "voltageRange": float(voltageRange),
         }
 
     def _calibrateTemporal(
@@ -1509,6 +1678,8 @@ class pglDisplayCalibration():
             height = self.pgl.screenHeight.deg
 
             for repeatIndex in range(data.numRepeats):
+                # cancelled (requestCancel): stop flashing, nothing is saved
+                if self._checkAbort(): break
                 status = device.getAnalogReadStatus()
                 if status.get("error") or not status.get("running"):
                     raise RuntimeError("Analog acquisition is not active for the next repeat.")
@@ -1607,6 +1778,7 @@ class pglDisplayCalibration():
 
             if trace is not None:
                 data.analogTraceData = trace
+                self._warnIfClipped(trace, analogConfig.get("voltageRange"), "temporal calibration")
                 if getattr(trace, "scanRate", None) is not None:
                     data.analogScanRate = float(trace.scanRate)
                 rawStatus = trace.timing.get("status", {}) if trace.timing else {}
@@ -1688,6 +1860,10 @@ class pglDisplayCalibration():
         data.acquisitionMetadata["frameRowsRetained"] = len(frameRows)
         data.analysisStatus = "notAnalyzed" if mapping is not None else "clockMappingUnavailable"
 
+        if self._checkAbort():
+            pglMessages.printHeader("Temporal calibration cancelled: nothing was saved")
+            return
+
         # Freeze raw metadata before first publication. Later derived analysis
         # changes only explicit result fields, not trace/acquisition metadata.
         data.save()
@@ -1719,7 +1895,7 @@ class pglDisplayCalibration():
         return data
             
     # ================================================================
-    def validateTemporal(self, settingsName=None, *, photodiodeChannel="AIN0", scanRate=5000.0, contrasts=(0.2, 0.4, 0.6, 0.8, 1.0), nTrials=5, nSegments=10, segmentLength=0.1, minimumAmplitude=0.01, save=True):
+    def validateTemporal(self, settingsName=None, *, photodiodeChannel="AIN0", scanRate=5000.0, voltageRange=10.0, contrasts=(0.2, 0.4, 0.6, 0.8, 1.0), nTrials=5, nSegments=10, segmentLength=0.1, minimumAmplitude=0.01, save=True, temporalCalibration=None):
         '''
         Validate experiment timing with a photodiode: run a real experiment that flashes the
         screen, and check that its segment times match when the display changed.
@@ -1744,15 +1920,19 @@ class pglDisplayCalibration():
         displayTemporalValidation() plots them again.
 
         Args:
-            settingsName (str): PGL settings that open the display. None (default) uses the default settings.
+            settingsName (str or pglSettings): PGL settings that open the display, by name or themselves. None (default) uses the default settings.
             photodiodeChannel (str): LabJack analog input of the photodiode amplifier (default "AIN0")
             scanRate (float): photodiode samples per second (default 5000)
+            voltageRange (float): photodiode input range, +/- volts (default 10; the LabJack T7 also has 1, 0.1 and 0.01)
             contrasts: gray level of the white segments of each trial, in order (normalized 0-1)
             nTrials (int): number of trials (default 5, one per contrast)
             nSegments (int): segments per trial (default 10)
             segmentLength (float): segment length in seconds (default 0.1; the display rounds it to frames)
             minimumAmplitude (float): smallest light change, in volts, accepted as a flash (default 0.01)
             save (bool): save the results with the temporal calibration (default True)
+            temporalCalibration (str, optional): the temporal calibration to validate, by
+                directory name (e.g. from getCalibrationName() of calibrateTemporal()'s result);
+                default the one selected for the display in pgl.displaySettings()
 
         Returns:
             dict: the validation results (one entry of the calibration's validations), or None
@@ -1763,7 +1943,7 @@ class pglDisplayCalibration():
         run = self._runTemporalValidation(
             settingsName, lambda: pglTemporalValidationTask(self.pgl, contrasts=contrasts, nTrials=nTrials, nSegments=nSegments, segmentLength=segmentLength),
             experimentName="temporalValidation", duration=nTrials * nSegments * segmentLength, columns=columns,
-            photodiodeChannel=photodiodeChannel, scanRate=scanRate,
+            photodiodeChannel=photodiodeChannel, scanRate=scanRate, voltageRange=voltageRange, temporalCalibration=temporalCalibration,
             description=f"{nTrials} trials of {nSegments} segments of {segmentLength * 1000:g} ms")
         if run is None: return None
         delay = run["delay"]
@@ -1799,7 +1979,7 @@ class pglDisplayCalibration():
         return record
 
     # ================================================================
-    def _runTemporalValidation(self, settingsName, makeTask, *, experimentName, duration, columns, photodiodeChannel, scanRate, description, backgroundColor=None):
+    def _runTemporalValidation(self, settingsName, makeTask, *, experimentName, duration, columns, photodiodeChannel, scanRate, description, voltageRange=10.0, temporalCalibration=None, backgroundColor=None):
         """Run a temporal validation experiment while the LabJack records the photodiode.
 
         Shared by validateTemporal and validateTemporalSinusoid. Uses the display's selected
@@ -1822,25 +2002,32 @@ class pglDisplayCalibration():
         if device is None or any(not callable(getattr(device, name, None)) for name in required):
             pglMessages.warning("The temporal validation needs a LabJack to record the photodiode. To fix, create the calibration with pglDisplayCalibration(pgl, analogInputDevice=pglLabJack()).")
             return None
-        if self.pgl.isOpen():
-            pglMessages.warning("Close the open display (pgl.close()) before the temporal validation, which opens its own.")
-            return None
-
         # settings for the measurement; the run starts right away, without a start key or volume trigger
         localSettings = self._temporalMeasurementSettings(settingsName)
+        # the screen a calibration step before this one left open (keepScreenOpen), else none may be open
+        screenFrom = self._screenToTakeOver(localSettings)
+        if self.pgl.isOpen() and screenFrom is None:
+            pglMessages.warning("Close the open display (pgl.close()) before the temporal validation, which opens its own (or run it with the calibration inside keepScreenOpen()).")
+            return None
+        localSettings.closeScreenOnEnd = not self._keepScreen
         localSettings.enableStartKey = False
         localSettings.startOnVolumeTrigger = False
         localSettings.manualPreStart = False
         localSettings.saveAbortedRunsToTrash = False
         if backgroundColor is not None: localSettings.backgroundColor = [float(value) for value in backgroundColor]
+        # a linear gamma (1.0), so the photodiode follows the gray levels drawn (only for this run)
+        localSettings.calibrateForGamma = [1.0] + [float(gamma) for gamma in localSettings.calibrateForGamma if float(gamma) != 1.0]
 
-        # the temporal calibration being validated: the display's selected one
+        # the temporal calibration being validated: the one given, else the display's selected
+        # one. The run uses it too (only for this run: the display settings are not changed).
         display = localSettings.displays[0]
+        if temporalCalibration: display.temporalCalibration = [temporalCalibration] + [name for name in display.temporalCalibration if name != temporalCalibration]
         temporalDir = display._getCalibrationDir("temporal")
         temporal = display.getTemporalCalibration() if temporalDir is not None else None
         delay = temporal.getDisplayDelay() if temporal is not None else None
         if delay is None:
-            pglMessages.warning(f"Display {display.name} has no temporal calibration with a display delay selected, so there is nothing to validate. To fix, run calibrateTemporal() and select its calibration for the display in pgl.displaySettings().")
+            if temporalCalibration: pglMessages.warning(f"Temporal calibration {temporalCalibration} of display {display.name} was not found or has no display delay, so there is nothing to validate. Check it in pgl.displaySettings().")
+            else: pglMessages.warning(f"Display {display.name} has no temporal calibration with a display delay selected, so there is nothing to validate. To fix, run calibrateTemporal() and select its calibration for the display in pgl.displaySettings(), or pass temporalCalibration=.")
             return None
         temporalDir = Path(temporalDir)
 
@@ -1848,9 +2035,9 @@ class pglDisplayCalibration():
         validationID = datetime.now().strftime("%Y%m%d_%H%M%S")
         validationDir = temporalDir / "validations" / validationID
         localSettings.dataPath = str(validationDir)
-        analogConfig = self._photodiodeReadConfig(photodiodeChannel, scanRate)
+        analogConfig = self._photodiodeReadConfig(photodiodeChannel, scanRate, voltageRange)
         print(f"Temporal validation of {display.name} with temporal calibration {temporalDir.name} (display delay {delay * 1000:.3f} ms)")
-        print(f"Photodiode input: {photodiodeChannel} at {scanRate:g} samples/s (+/-10 V); {description}")
+        print(f"Photodiode input: {photodiodeChannel} at {scanRate:g} samples/s (+/-{voltageRange:g} V); {description}")
 
         experiment = pglExperiment(self.pgl, settings=localSettings, experimentName=experimentName)
         if not experiment.isInitialized:
@@ -1863,7 +2050,7 @@ class pglDisplayCalibration():
         ################################################################
         trace, beginning, started, failure, actualRate = None, None, False, None, None
         try:
-            experiment.initScreen(recordCommands=True, estimatedDuration=duration + 30)
+            experiment.initScreen(recordCommands=True, estimatedDuration=duration + 30, screenFrom=screenFrom)
             if not self.pgl.isOpen(): raise RuntimeError("The display did not open.")
 
             # clock calibration, then the photodiode, with a quarter second of background before the run
@@ -1875,11 +2062,14 @@ class pglDisplayCalibration():
                 if time.monotonic() > deadline: raise TimeoutError("The LabJack did not start recording.")
                 self.pgl.waitSecs(0.005)
 
-            # the run saves itself (with its command recording) and closes the screen
-            experiment.run()
+            # the run saves itself (with its command recording) and closes the screen; requestCancel ends it
+            if not self._checkAbort():
+                self._runningExperiment = experiment
+                experiment.run()
         except (Exception, KeyboardInterrupt) as error:
             failure = error
         finally:
+            self._runningExperiment = None
             if started:
                 try:
                     trace = device.stopAnalogRead(waitToFinish=False, doNotTruncate=True)
@@ -1890,8 +2080,13 @@ class pglDisplayCalibration():
                     experiment.endScreen()
                 except Exception:
                     pass
+            # keepScreenOpen: the screen stays open for the next step, unless this one failed
+            self._keepScreenOf(experiment, failed=failure is not None)
         if failure is not None:
             pglMessages.warning(f"The temporal validation did not complete: {type(failure).__name__}: {failure}")
+            return None
+        if self._checkAbort():
+            pglMessages.printHeader("Temporal validation cancelled: nothing was saved")
             return None
 
         # relate the LabJack's clock to the computer's, from clock calibrations before and after
@@ -1904,6 +2099,7 @@ class pglDisplayCalibration():
             return None
         values = pglDisplayTemporalCalibrationData._photodiodeValues(trace)
         hostTimes = sampleOrigin + np.arange(len(values)) * sampleSpacing
+        self._warnIfClipped(trace, voltageRange, "validation")
 
         runPath = getattr(experiment, "fullDataPath", None)
         if not runPath or getattr(experiment.data, "saveStatus", None) != "complete":
@@ -1930,11 +2126,19 @@ class pglDisplayCalibration():
         try:
             recording = pglRecordingFile.load(runPath / "recording.h5")
             # only the center pixel is used, so reconstruct at low resolution for fast readback
-            reconstruction = self.pgl.recordingReconstruct(recording, onFrame=keepCenter, scale=0.05)
+            # (in a hidden window of a second pgl while the screen is kept open, see keepScreenOpen)
+            reconstruction = self._getReconstructionPGL().recordingReconstruct(recording, onFrame=keepCenter, scale=0.05)
         except Exception as error:
             pglMessages.warning(f"Could not reconstruct the stimulus from the validation run's recording ({type(error).__name__}: {error}); the photodiode results are still saved.", level=1)
 
+        # the luminance calibration the run used (its gamma table linearizes the display), with a readable label
+        luminanceName = dict(getattr(experiment.state, "calibrations", None) or {}).get("luminance")
+        luminanceDir = display._getCalibrationDir("luminance", luminanceName) if luminanceName else None
+        luminance = {"luminanceCalibration": luminanceName,
+                     "luminanceCalibrationLabel": pglSettingsManager.getCalibrationLabel(luminanceDir) if luminanceDir is not None else None,
+                     "calibrateForGamma": float(localSettings.calibrateForGamma[0]) if localSettings.calibrateForGamma else None}
         return {
+            "luminance": luminance,
             "settings": localSettings, "display": display, "temporal": temporal, "temporalDir": temporalDir, "delay": float(delay),
             "validationID": validationID, "validationDir": validationDir, "analogConfig": analogConfig, "photodiodeChannel": photodiodeChannel,
             "actualRate": float(actualRate), "experiment": experiment, "trace": trace, "mapping": mapping,
@@ -1963,6 +2167,7 @@ class pglDisplayCalibration():
             "sampleTimeOrigin": run["sampleOrigin"], "sampleSpacingSeconds": run["sampleSpacing"],
             "reconstructedFrames": int(len(run["frameTimes"])),
             "reconstructionDisplayDelaySeconds": run["reconstruction"].get("displayDelay"),
+            **run.get("luminance", {}),
         }
 
     # ================================================================
@@ -1982,7 +2187,7 @@ class pglDisplayCalibration():
             pglMessages.warning(f"Could not save the temporal validation with the calibration in {temporalDir} ({type(error).__name__}: {error}). The run itself is saved in {run['runPath']}.")
 
     # ================================================================
-    def validateTemporalSinusoid(self, settingsName=None, *, photodiodeChannel="AIN0", scanRate=5000.0, frequencies=(0.5, 1, 2, 3, 5, 10), nRepeats=3, segmentLength=2.0, contrast=1.0, save=True):
+    def validateTemporalSinusoid(self, settingsName=None, *, photodiodeChannel="AIN0", scanRate=5000.0, voltageRange=10.0, frequencies=(0.5, 1, 2, 3, 5, 10), nRepeats=3, segmentLength=2.0, contrast=1.0, save=True, temporalCalibration=None):
         '''
         Validate experiment timing with sinusoidal luminance modulation: run a real experiment
         that modulates the screen at several temporal frequencies, and check, from the Fourier
@@ -2011,15 +2216,19 @@ class pglDisplayCalibration():
         displayTemporalValidation() plots them again.
 
         Args:
-            settingsName (str): PGL settings that open the display. None (default) uses the default settings.
+            settingsName (str or pglSettings): PGL settings that open the display, by name or themselves. None (default) uses the default settings.
             photodiodeChannel (str): LabJack analog input of the photodiode amplifier (default "AIN0")
             scanRate (float): photodiode samples per second (default 5000)
+            voltageRange (float): photodiode input range, +/- volts (default 10; the LabJack T7 also has 1, 0.1 and 0.01)
             frequencies: temporal frequencies of the trials, in order (Hz). Whole cycles in
                 segmentLength keep each one on a single Fourier frequency.
             nRepeats (int): times each frequency is shown (default 3)
             segmentLength (float): trial length in seconds (default 2)
             contrast (float): modulation around mid gray, 0.5 +/- 0.5 * contrast (default 1)
             save (bool): save the results with the temporal calibration (default True)
+            temporalCalibration (str, optional): the temporal calibration to validate, by
+                directory name (e.g. from getCalibrationName() of calibrateTemporal()'s result);
+                default the one selected for the display in pgl.displaySettings()
 
         Returns:
             dict: the validation results (one entry of the calibration's validations), or None
@@ -2031,7 +2240,7 @@ class pglDisplayCalibration():
         run = self._runTemporalValidation(
             settingsName, lambda: pglTemporalSinusoidTask(self.pgl, frequencies=frequencies, nRepeats=nRepeats, segmentLength=segmentLength, contrast=contrast),
             experimentName="temporalSinusoidValidation", duration=len(frequencies) * nRepeats * segmentLength, columns=columns,
-            photodiodeChannel=photodiodeChannel, scanRate=scanRate, backgroundColor=[0.5, 0.5, 0.5],
+            photodiodeChannel=photodiodeChannel, scanRate=scanRate, voltageRange=voltageRange, temporalCalibration=temporalCalibration, backgroundColor=[0.5, 0.5, 0.5],
             description=f"{len(frequencies)} frequencies ({', '.join(f'{value:g}' for value in frequencies)} Hz) x {nRepeats} repeats of {segmentLength:g} s")
         if run is None: return None
 
@@ -2050,9 +2259,10 @@ class pglDisplayCalibration():
         pglDisplayTemporalCalibrationData.printTemporalSinusoidValidation(record)
         if save: self._saveTemporalValidation(run, record)
         pglDisplayTemporalCalibrationData.plotTemporalSinusoidValidation(record, run["hostTimes"], run["values"], run["frameTimes"], run["centerValues"])
+        pglDisplayTemporalCalibrationData.plotTemporalSinusoidReconstruction(record, run["hostTimes"], run["values"], run["frameTimes"], run["centerValues"])
         return record
 
-    def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=128, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True, lowestMeasurableValue=None, runImageValidation=True):
+    def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=128, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True, lowestMeasurableValue=None, runImageValidation=True, nChannelSteps=None, nChannelRepeats=None, nRepeatsColorValidation=None):
         '''
         User faceing function which runs the luminance calibration process. It will get a luminance calibration
         and then validate that you get a linear gamma (gamma=1.0) if runValidation is set and a 2.2 gamma
@@ -2061,7 +2271,7 @@ class pglDisplayCalibration():
         You need to make sure that you have initialized with a luminnaceCalibrationDevice or run addLuminanceCalibrationDevice
         
         Args:
-            settingsName (str): Name of the screen settings to calibrate. None (default) uses the default settings.
+            settingsName (str or pglSettings): PGL settings to calibrate with, by name or themselves. None (default) uses the default settings.
             nRepeats (int): Number of times to repeat each measurement.
             nSteps (int): Number of gray levels measured (default 128; the curve is smooth, so more add
                 time more than accuracy).
@@ -2087,6 +2297,10 @@ class pglDisplayCalibration():
             runBitDepthValidation (bool): If True (default), measure whether the display shows more
                 than 8 bits per color, comparing an 8 bit with a 10 bit frame buffer (see validateBitDepth).
                 None does so only when the settings' colorBitDepth is more than 8 bit.
+            nChannelSteps, nChannelRepeats (int): the color calibration's channel ramps (see
+                calibrateSpectrum; None uses its defaults, 64 levels measured twice)
+            nRepeatsColorValidation (int): measurements of each color in the color and image
+                validations (None: nRepeats)
         '''
         if self._getLuminanceCalibrationDevice() is None:
             pglMessages.warning("No luminance calibration device connected. Connect one with pgl.calibrationDeviceSettings() or pass a device to pglDisplayCalibration.")
@@ -2098,9 +2312,9 @@ class pglDisplayCalibration():
         self.luminanceGammaValidationData = None
         
         # open the display with specified settings
-        e = pglExperiment(self.pgl, settingsName)
+        e = pglExperiment(self.pgl, **self._experimentSettings(settingsName))
         if e.isInitialized is False:
-            pglMessages.warning(f"(pglDisplayLuminanceCalibrationData:attachSettings) Could not initialize experiment with settings: {settingsName}")
+            pglMessages.warning(f"(pglDisplayLuminanceCalibrationData:attachSettings) Could not initialize experiment with settings: {self._settingsLabel(settingsName)}")
             return None
 
         # work out which steps will run
@@ -2127,8 +2341,8 @@ class pglDisplayCalibration():
         if runValidation: plan.append(("Validating gamma 1.0", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 1.0, which should be linear, starting at the lowest level the calibration could measure"))
         if runGammaValidation: plan.append(("Validating gamma 2.2", f"measure {nStepsValidation} gray levels x {nRepeatsValidation} repeat{'s' if nRepeatsValidation != 1 else ''} with the new gamma table for gamma 2.2, starting at the lowest level the calibration could measure"))
         if runSpectrum: plan.append((colorStep, f"measure {spectraText} of {len(self.defaultSpectrumTestColors)} colors (primaries, black, white and secondaries), then the luminance and x,y of the red, green and blue channels alone at {self.defaultChannelSteps} levels x {self.defaultChannelRepeats} repeats"))
-        if runColorValidation: plan.append(("Validating color", f"measure DKL test colors x {nRepeats} repeat{'s' if nRepeats != 1 else ''} converted with the new luminance and spectral calibrations, at gamma 1.0 and 2.2"))
-        if runImageValidation: plan.append(("Validating image and movie color", f"measure {len(self.getImageValidationPatches()[1])} sRGB patches x {nRepeats} repeat{'s' if nRepeats != 1 else ''} shown as images and as H.264 and ProRes movies at calibrateForGamma 2.2, against the colors they should produce"))
+        if runColorValidation: plan.append(("Validating color", f"measure DKL test colors x {nRepeatsColorValidation or nRepeats} repeat{'s' if (nRepeatsColorValidation or nRepeats) != 1 else ''} converted with the new luminance and spectral calibrations, at gamma 1.0 and 2.2"))
+        if runImageValidation: plan.append(("Validating image and movie color", f"measure {len(self.getImageValidationPatches()[1])} sRGB patches x {nRepeatsColorValidation or nRepeats} repeat{'s' if (nRepeatsColorValidation or nRepeats) != 1 else ''} shown as images and as H.264 and ProRes movies at calibrateForGamma 2.2, against the colors they should produce"))
         if runBitDepthValidation: plan.append(("Validating bit depth", f"measure small gray steps with {bitDepths[0]} and {bitDepths[1]} frame buffers (16 steps x 16 repeats each; set runBitDepthValidation=False to skip)"))
         pglMessages.printHeader(f"Calibrating {e.settings.name} with the {device.description}")
         for iStep, (keyword, description) in enumerate(plan):
@@ -2144,7 +2358,7 @@ class pglDisplayCalibration():
         e.initScreen(startRecording=False)  # calibration screens are not recorded
         self._calibrationScreenOpened(e)
         if self.pgl.isOpen() is False:
-            pglMessages.warning(f"Display {settingsName} did not open, cannot calibrate.")
+            pglMessages.warning(f"Display {self._settingsLabel(settingsName)} did not open, cannot calibrate.")
             return None
         
         # run calibraiton
@@ -2174,10 +2388,12 @@ class pglDisplayCalibration():
         spectrumDir = None
         if runSpectrum:
             startStep(colorStep)
-            self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName)
+            self.spectralCalibrationData = self._calibrateSpectrum(e, settingsName, nChannelSteps=nChannelSteps, nChannelRepeats=nChannelRepeats)
             if self.aborted: return self._abortCalibration(e)
             if self.spectralCalibrationData is not None:
                 spectrumDir = self.spectralCalibrationData.save()
+                # the display uses its latest spectrum calibration: this one
+                if spectrumDir is not None: pglSettingsManager.setCalibrationToLatest(e.settings.displays[0], "spectrum")
                 self.spectralCalibrationData.display()
         
         # close screen
@@ -2187,7 +2403,7 @@ class pglDisplayCalibration():
         if runColorValidation:
             startStep("Validating color")
             if luminanceDir is not None and spectrumDir is not None:
-                self.validateColor(settingsName, nRepeats=nRepeats, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
+                self.validateColor(settingsName, nRepeats=nRepeatsColorValidation or nRepeats, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
                 if self.aborted: return self._abortCalibration()
             else: pglMessages.warning("Skipping color validation: the luminance or spectral calibration was not saved.", level=1)
 
@@ -2195,7 +2411,7 @@ class pglDisplayCalibration():
         if runImageValidation:
             startStep("Validating image and movie color")
             if luminanceDir is not None and spectrumDir is not None:
-                self.validateImageColor(settingsName, nRepeats=nRepeats, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
+                self.validateImageColor(settingsName, nRepeats=nRepeatsColorValidation or nRepeats, luminanceCalibration=luminanceDir.name, spectrumCalibration=spectrumDir.name)
                 if self.aborted: return self._abortCalibration()
             else: pglMessages.warning("Skipping image validation: the luminance or spectral calibration was not saved.", level=1)
 
@@ -2337,7 +2553,7 @@ class pglDisplayCalibration():
         display's spectrum calibration directory.
 
         Args:
-            settingsName (str): Name of the screen settings to calibrate. None (default) uses the default settings.
+            settingsName (str or pglSettings): PGL settings to calibrate with, by name or themselves. None (default) uses the default settings.
             testColors: list of [r, g, b] colors in 0-1 to measure. None uses defaultSpectrumTestColors.
             runColorValidation (bool): If True (default), validate color conversion with the new
                 spectral calibration and the luminance calibration selected for the display (see validateColor).
@@ -2355,15 +2571,15 @@ class pglDisplayCalibration():
         if self._getColorCalibrationDevice("The color calibration") is None: return None
 
         # open the display with specified settings
-        e = pglExperiment(self.pgl, settingsName)
+        e = pglExperiment(self.pgl, **self._experimentSettings(settingsName))
         if e.isInitialized is False:
-            pglMessages.warning(f"(pglDisplayCalibration:calibrateSpectrum) Could not initialize experiment with settings: {settingsName}")
+            pglMessages.warning(f"(pglDisplayCalibration:calibrateSpectrum) Could not initialize experiment with settings: {self._settingsLabel(settingsName)}")
             return None
         e.settings.closeScreenOnEnd = True
         e.initScreen(startRecording=False)  # calibration screens are not recorded
         self._calibrationScreenOpened(e)
         if self.pgl.isOpen() is False:
-            pglMessages.warning(f"Display {settingsName} did not open, cannot calibrate.")
+            pglMessages.warning(f"Display {self._settingsLabel(settingsName)} did not open, cannot calibrate.")
             return None
 
         # measure, save and show
@@ -2371,6 +2587,8 @@ class pglDisplayCalibration():
         e.endScreen()
         if self.spectralCalibrationData is None: return None
         spectrumDir = self.spectralCalibrationData.save()
+        # the display uses its latest spectrum calibration: this one
+        if spectrumDir is not None: pglSettingsManager.setCalibrationToLatest(e.settings.displays[0], "spectrum")
         self.spectralCalibrationData.display()
         spectrum = self.spectralCalibrationData
         if runColorValidation and spectrumDir is not None:
@@ -2401,9 +2619,7 @@ class pglDisplayCalibration():
         data = pglDisplaySpectralCalibrationData()
         data.creationDateTime = datetime.now()
         # None means the default settings: record the name of the settings the display opened with
-        if settingsName is None: settingsName = e.settings.name
-        data.settingsName = settingsName
-        data.settings = pglSettingsManager.getSettings(settingsName)
+        data.settingsName, data.settings = self._settingsRecord(settingsName, e)
         data.deviceDescription = device.description
         data.units = device.units()
         data.spectrumUnits = device.spectrumUnits
@@ -2620,7 +2836,7 @@ class pglDisplayCalibration():
         spectral calibration selected for the display in pgl.displaySettings().
 
         Args:
-            settingsName (str): PGL settings that open the display. None (default) uses the default settings.
+            settingsName (str or pglSettings): PGL settings that open the display, by name or themselves. None (default) uses the default settings.
             gammas (list of float): calibrateForGamma settings to test
             targets (array, optional): colors to measure as DKL coordinates (n x 3,
                 relative to the mid gray). Defaults to getColorValidationTargets().
@@ -2648,9 +2864,9 @@ class pglDisplayCalibration():
         spectrum, spectrumDir, validationID = None, None, datetime.now().isoformat(timespec="seconds")
         for gamma in gammas:
             # open the display with this gamma setting (only for this experiment, settings are not changed)
-            e = pglExperiment(self.pgl, settingsName)
+            e = pglExperiment(self.pgl, **self._experimentSettings(settingsName))
             if e.isInitialized is False:
-                pglMessages.warning(f"Could not initialize experiment with settings: {settingsName}")
+                pglMessages.warning(f"Could not initialize experiment with settings: {self._settingsLabel(settingsName)}")
                 return None
             e.settings.calibrateForGamma = [gamma] + [g for g in e.settings.calibrateForGamma if g != gamma]
             # calibrations to validate, if not the ones selected for the display
@@ -2660,7 +2876,7 @@ class pglDisplayCalibration():
             e.initScreen(startRecording=False)  # calibration screens are not recorded
             self._calibrationScreenOpened(e)
             if self.pgl.isOpen() is False:
-                pglMessages.warning(f"Display {settingsName} did not open, cannot validate.")
+                pglMessages.warning(f"Display {self._settingsLabel(settingsName)} did not open, cannot validate.")
                 return None
             try:
                 calibrations = e.getDisplayCalibrations()
@@ -2822,7 +3038,7 @@ class pglDisplayCalibration():
         displayImageValidation().
 
         Args:
-            settingsName (str): PGL settings that open the display. None (default) uses the default settings.
+            settingsName (str or pglSettings): PGL settings that open the display, by name or themselves. None (default) uses the default settings.
             nRepeats (int): measurements of each patch (default 4); the median is used
             movies (bool): also validate movies (default True). Needs ffmpeg to make them.
             save (bool): save the results in the spectral calibration (default True)
@@ -2863,9 +3079,9 @@ class pglDisplayCalibration():
                 pglMessages.warning(f"Skipping the movie validation: could not make the movies in {movieDir} ({error}).", level=1)
 
         # open the display as an experiment would
-        e = pglExperiment(self.pgl, settingsName)
+        e = pglExperiment(self.pgl, **self._experimentSettings(settingsName))
         if e.isInitialized is False:
-            pglMessages.warning(f"Could not initialize experiment with settings: {settingsName}")
+            pglMessages.warning(f"Could not initialize experiment with settings: {self._settingsLabel(settingsName)}")
             if movieDir is not None: shutil.rmtree(movieDir, ignore_errors=True)
             return None
         # this gamma setting only for this experiment, settings are not changed
@@ -2898,7 +3114,7 @@ class pglDisplayCalibration():
             e.initScreen(startRecording=False)  # calibration screens are not recorded
             self._calibrationScreenOpened(e)
             if self.pgl.isOpen() is False:
-                pglMessages.warning(f"Display {settingsName} did not open, cannot validate.")
+                pglMessages.warning(f"Display {self._settingsLabel(settingsName)} did not open, cannot validate.")
                 return None
             mode = (e.state.colorManagement or {}).get("colorManagement", "macOS")
             conversion = self.pgl.sourceColorConversion
@@ -3128,7 +3344,7 @@ class pglDisplayCalibration():
         (displayBitDepthValidation shows them again).
 
         Args:
-            settingsName (str): PGL settings that open the display. None (default) uses the default settings.
+            settingsName (str or pglSettings): PGL settings that open the display, by name or themselves. None (default) uses the default settings.
             base (float): first gray level (0-1)
             nSteps (int): number of 10-bit levels to step through (16 spans four 8-bit levels)
             nRepeats (int): measurements of each level
@@ -3154,9 +3370,9 @@ class pglDisplayCalibration():
         validationID = datetime.now().isoformat(timespec="seconds")
         for bitDepth in bitDepths:
             # open the display with this bit depth (only for this experiment, settings are not changed)
-            e = pglExperiment(self.pgl, settingsName)
+            e = pglExperiment(self.pgl, **self._experimentSettings(settingsName))
             if e.isInitialized is False:
-                pglMessages.warning(f"Could not initialize experiment with settings: {settingsName}")
+                pglMessages.warning(f"Could not initialize experiment with settings: {self._settingsLabel(settingsName)}")
                 return None
             e.settings.colorBitDepth = bitDepth
             if luminanceCalibration: e.settings.displays[0].luminanceCalibration = [luminanceCalibration]
@@ -3165,10 +3381,10 @@ class pglDisplayCalibration():
                 e.initScreen(startRecording=False)  # calibration screens are not recorded
                 self._calibrationScreenOpened(e)
             except Exception as error:
-                pglMessages.warning(f"Could not open {settingsName} with colorBitDepth {bitDepth}: {error}")
+                pglMessages.warning(f"Could not open {self._settingsLabel(settingsName)} with colorBitDepth {bitDepth}: {error}")
                 return None
             if self.pgl.isOpen() is False:
-                pglMessages.warning(f"Display {settingsName} did not open, cannot validate the bit depth.")
+                pglMessages.warning(f"Display {self._settingsLabel(settingsName)} did not open, cannot validate the bit depth.")
                 return None
             try:
                 # linear gamma table, so each drawn step goes to the display unchanged
@@ -3257,7 +3473,7 @@ class pglDisplayCalibration():
         Measure the display characteristics.
         
         Args:
-            settingsName (str): Name of the screen settings to calibrate. None (default) uses the default settings.
+            settingsName (str or pglSettings): PGL settings to calibrate with, by name or themselves. None (default) uses the default settings.
             nRepeats (int): Number of times to repeat each measurement.
             nSteps (int): Number of steps in the calibration.
             validate (bool): If True, use inverseGammaTable instead of linear gamma.
@@ -3298,9 +3514,7 @@ class pglDisplayCalibration():
 
         # save settings name
         # None means the default settings: record the name of the settings the display opened with
-        if settingsName is None: settingsName = e.settings.name
-        self.currentLuminanceCalibrationData.settingsName = settingsName
-        self.currentLuminanceCalibrationData.settings = pglSettingsManager.getSettings(settingsName)
+        self.currentLuminanceCalibrationData.settingsName, self.currentLuminanceCalibrationData.settings = self._settingsRecord(settingsName, e)
         
         # save the current gamma table so we can replace it
         displayNumber = self.currentLuminanceCalibrationData.settings.displays[0].currentDisplayNum
@@ -3679,6 +3893,8 @@ class pglDisplayCalibration():
             self.luminanceValidationData.save(filename="validation", filepath=filepath)
         if self.checkLuminanceCalibrationData(getattr(self, "luminanceGammaValidationData", None)):
             self.luminanceGammaValidationData.save(filename="gammaValidation", filepath=filepath)
+        # the display uses its latest luminance calibration: this one
+        pglSettingsManager.setCalibrationToLatest(self.luminanceCalibrationData.settings.displays[0], "luminance")
         return filepath
         
     @staticmethod
@@ -3944,6 +4160,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         from .pglPresentationLog import pglPresentationLog
         pglMessages.printHeader("Display temporal validation")
         print(f"Validation {record['validationID']} of temporal calibration {record['temporalCalibration']} (display delay {record['displayDelaySeconds'] * 1000:.3f} ms)")
+        print(pglDisplayTemporalCalibrationData._luminanceCalibrationLine(record))
         counts = record.get("measuredPresentations") or {}
         print(f"Segment starts with measured presentation times: {counts.get('measured', 0)} (frame not shown, so the next shown frame's time: {counts.get('nextShownFrame', 0)}; predicted time only: {counts.get('notShown', 0) + counts.get('predicted', 0)}; no time: {counts.get('noTime', 0)})")
         if record.get("presentationTiming"): print(f"Presentation timing: {pglPresentationLog.describeTiming(record['presentationTiming'])}")
@@ -4062,7 +4279,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         for axis in axes:
             axis.grid(True, alpha=0.3)
             axis.set_axisbelow(True)
-        title = fig.suptitle(f"Display temporal validation {record['validationID']}\nSegment times against the photodiode\nDisplay delay: {delay * 1000:.3f} ms", fontsize=13, y=0.995)
+        title = fig.suptitle(f"Display temporal validation {record['validationID']}\n{cls._luminanceCalibrationLine(record)}\nSegment times against the photodiode\nDisplay delay: {delay * 1000:.3f} ms", fontsize=13, y=0.995)
         # tight_layout leaves room for the figure title (all three lines), whatever the figure's size
         fig.tight_layout()
         return fig
@@ -4166,6 +4383,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         from .pglPresentationLog import pglPresentationLog
         pglMessages.printHeader("Display sinusoid temporal validation")
         print(f"Validation {record['validationID']} of temporal calibration {record['temporalCalibration']} (display delay {record['displayDelaySeconds'] * 1000:.3f} ms)")
+        print(pglDisplayTemporalCalibrationData._luminanceCalibrationLine(record))
         print(f"{len(record['frequencies'])} frequencies x {record['nRepeats']} repeats of {record['segmentLength']:g} s, contrast {record['contrast']:g} around mid gray")
         if record.get("presentationTiming"): print(f"Presentation timing: {pglPresentationLog.describeTiming(record['presentationTiming'])}")
         print(f"Reconstructed frames: {record.get('reconstructedFrames', 0)}")
@@ -4186,14 +4404,43 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
     def plotTemporalSinusoidValidation(cls, record, hostTimes, values, frameTimes, centerValues, fig=None, maxFrequency=12.0):
         """Plot a sinusoid temporal validation: one row per frequency.
 
-        Left: the photodiode for each repeat (blue) over the expected stimulus in photodiode
-        volts (gray, through the fitted luminance curve), against the time from the trial time, with the trial's start and
-        end (dashed) and their expected display (solid, + display delay). Right: the
-        photodiode's amplitude spectrum over the expected window, averaged over repeats, up
-        to maxFrequency, with the trial's frequency in green, labeled with its phase shift
-        (the photodiode's lag behind the expected stimulus; 0 expected).
+        Left: the photodiode for each repeat (blue) over the stimulus reconstruction (gray:
+        the center pixel of each frame reconstructed from the recording, held from its
+        expected display time as in the flash validation, scaled to the range of the
+        photodiode in that row), against the time from the trial time, with the trial's start
+        and end (dashed) and their expected display (solid, + display delay). Right: the
+        photodiode's amplitude spectrum over the expected window, averaged over repeats, up to
+        maxFrequency, with the trial's frequency in green, labeled with its phase shift (the
+        photodiode's lag behind the stimulus reconstruction; 0 expected). Each column has one
+        vertical scale (named on its middle row) and one time or frequency scale (labeled on
+        the bottom row), so the rows can be tall. plotTemporalSinusoidReconstruction shows the
+        stimulus reconstruction itself.
         """
+        return cls._plotSinusoidRows(record, hostTimes, values, frameTimes, centerValues, fig=fig, maxFrequency=maxFrequency, reconstruction=False)
+
+    # ================================================================
+    @classmethod
+    def plotTemporalSinusoidReconstruction(cls, record, hostTimes, values, frameTimes, centerValues, fig=None, maxFrequency=12.0):
+        """Plot the stimulus reconstruction of a sinusoid temporal validation: one row per frequency.
+
+        Left: the stimulus reconstruction of the first repeat (gray: the center pixel of each
+        frame reconstructed from the recording, held from its expected display time) against
+        the ideal sinusoid (dotted black: 0.5 + 0.5 * contrast * sin, starting at the trial
+        time + display delay), in gray levels, against the time from the trial time. Right:
+        the stimulus reconstruction's amplitude spectrum over the expected window, averaged
+        over repeats, labeled with its phase shift (its lag behind the ideal sinusoid: about
+        half a frame, as each frame holds its value, plus any held frames).
+        """
+        return cls._plotSinusoidRows(record, hostTimes, values, frameTimes, centerValues, fig=fig, maxFrequency=maxFrequency, reconstruction=True)
+
+    # ================================================================
+    @classmethod
+    def _plotSinusoidRows(cls, record, hostTimes, values, frameTimes, centerValues, fig=None, maxFrequency=12.0, reconstruction=False):
+        """The rows of plotTemporalSinusoidValidation (reconstruction False: the photodiode
+        and its spectrum) or plotTemporalSinusoidReconstruction (True: the stimulus
+        reconstruction against the ideal sinusoid, and its spectrum)."""
         delay, length, spacing = record["displayDelaySeconds"], record["segmentLength"], record["sampleSpacingSeconds"]
+        contrast = record.get("contrast", 1.0)
         frequencies = sorted({trial["frequency"] for trial in record["trials"]})
         summary = {row["frequency"]: row for row in record["summary"]}
         traceColor, expectedColor, peakColor, otherColor = "#257de0", "#8c8c8c", "#2ca02c", "#5a5a5a"
@@ -4201,21 +4448,50 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         onsetLine = {"color": "black", "linewidth": 0.9, "zorder": 0}
         labelBox = {"boxstyle": "square,pad=0.15", "facecolor": "white", "edgecolor": "none", "alpha": 0.8}
 
-        if fig is None: fig = plt.figure(figsize=(13, 2.3 * len(frequencies) + 1.5))
+        if fig is None: fig = plt.figure(figsize=(14, 2.6 * len(frequencies) + 1.2))
         else: fig.clear()
         grid = fig.add_gridspec(len(frequencies), 2, width_ratios=[2.2, 1])
+        # the row that labels each column's vertical scale, and the one that labels its time or frequency scale
+        middleRow, bottomRow = (len(frequencies) - 1) // 2, len(frequencies) - 1
+        # each column's axes (sharing the first row's scales) and the largest peak of the spectra
+        columns = {"time": [], "spectrum": []}
+        tops = []
         # measured trial length: the median interval between consecutive trial times
         trialTimes = sorted(trial["trialTime"] for trial in record["trials"] if trial.get("trialTime") is not None)
         intervals = np.diff(trialTimes)
         trialLength = float(np.median(intervals[intervals < 1.5 * length])) if np.any(intervals < 1.5 * length) else length
         plotTimes = np.arange(-0.1, trialLength + delay + 0.1, 0.001)
+        spectrumFrequencies = np.fft.rfftfreq(int(round(length / spacing)), spacing)
+        # the reconstructed frames, in display order
+        usableFrames = np.isfinite(frameTimes)
+        frameOrder = np.argsort(frameTimes[usableFrames])
+        shownTimes, shownValues = frameTimes[usableFrames][frameOrder], centerValues[usableFrames][frameOrder]
+
+        # ================================================================
+        def addAxis(name, column):
+            '''This row's axis of a column, sharing the scales of the column's first row'''
+            first = columns[name][0] if columns[name] else None
+            axis = fig.add_subplot(grid[row, column], sharex=first, sharey=first)
+            columns[name].append(axis)
+            return axis
+
+        # ================================================================
+        def reconstructionSteps(trial):
+            '''The stimulus reconstruction around a trial: each frame's center pixel held from its expected display time (as in the flash validation), as step corners in time from the trial time'''
+            if not len(shownTimes): return None
+            start, end = trial["trialTime"] + plotTimes[0], trial["trialTime"] + plotTimes[-1]
+            first = max(int(np.searchsorted(shownTimes, start, side="right")) - 1, 0)
+            last = int(np.searchsorted(shownTimes, end, side="right"))
+            frameX = np.clip(shownTimes[first:last] - trial["trialTime"], plotTimes[0], None)
+            frameY = shownValues[first:last]
+            if not len(frameX): return None
+            return np.append(frameX, plotTimes[-1]), np.append(frameY, frameY[-1])
 
         for row, frequency in enumerate(frequencies):
-            timeAxis = fig.add_subplot(grid[row, 0])
-            spectrumAxis = fig.add_subplot(grid[row, 1])
+            timeAxis, spectrumAxis = addAxis("time", 0), addAxis("spectrum", 1)
             trials = [trial for trial in record["trials"] if trial["frequency"] == frequency and trial.get("trialTime") is not None]
 
-            # ---- left: photodiode and the expected stimulus, from the trial time
+            # ---- left: against the time from the trial time
             for boundary, label in ((0.0, "segment"), (trialLength, "next segment")):
                 timeAxis.axvline(boundary, **segmentLine)
                 timeAxis.axvline(boundary + delay, **onsetLine)
@@ -4223,33 +4499,49 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
                     lineLabels = timeAxis.get_xaxis_transform()
                     timeAxis.text(boundary - 0.008, 0.5, label, transform=lineLabels, rotation=90, ha="right", va="center", fontsize=8, bbox=labelBox, zorder=4)
                     timeAxis.text(boundary + delay + 0.008, 0.5, "expected", transform=lineLabels, rotation=90, ha="left", va="center", fontsize=8, bbox=labelBox, zorder=4)
-            spectra = []
-            for index, trial in enumerate(trials):
-                times = trial["trialTime"] + plotTimes
-                inside = (times >= hostTimes[0]) & (times <= hostTimes[-1]) if len(hostTimes) else np.zeros(len(times), bool)
-                if not np.any(inside): continue
-                photodiode = np.interp(times[inside], hostTimes, values)
-                timeAxis.plot(plotTimes[inside], photodiode, color=traceColor, linewidth=0.8, alpha=0.7, zorder=3)
+            spectra, measured = [], []
+            for trial in trials:
+                if not reconstruction:
+                    times = trial["trialTime"] + plotTimes
+                    inside = (times >= hostTimes[0]) & (times <= hostTimes[-1]) if len(hostTimes) else np.zeros(len(times), bool)
+                    if not np.any(inside): continue
+                    photodiode = np.interp(times[inside], hostTimes, values)
+                    measured.append(photodiode)
+                    timeAxis.plot(plotTimes[inside], photodiode, color=traceColor, linewidth=0.8, alpha=0.7, zorder=3)
+                # the spectrum over the expected window (trial time + display delay, for segmentLength)
                 signals = cls._sinusoidTrialSignals(record, trial, hostTimes, values, frameTimes, centerValues)
                 if signals is None: continue
-                relative, windowPhotodiode, expected, basis = signals
-                spectra.append(2 * np.abs(np.fft.rfft(windowPhotodiode - np.mean(windowPhotodiode))) / len(relative))
-                if index == 0:
-                    # the expected stimulus in photodiode volts, through the fitted luminance curve
-                    coefficients = record.get("expectedToPhotodiodeCoefficients")
-                    expectedVolts = np.polyval(coefficients, expected) if coefficients else expected
-                    timeAxis.plot(delay + relative, expectedVolts, color=expectedColor, linewidth=2.2, alpha=0.8, zorder=2)
-            timeAxis.set_title(f"{frequency:g} Hz", loc="left", fontsize=10, fontweight="bold")
-            if row == 0: timeAxis.set_title("Photodiode (blue) and expected stimulus (gray)", fontsize=10)
-            # a short label, since each row is short
-            timeAxis.set(ylabel="Photodiode (V)", xlim=(plotTimes[0], plotTimes[-1]))
-            if row == len(frequencies) - 1: timeAxis.set_xlabel("Time from the trial time (s)")
+                relative, windowPhotodiode, windowReconstruction, basis = signals
+                if reconstruction and basis != "reconstruction": continue
+                signal = windowReconstruction if reconstruction else windowPhotodiode
+                spectra.append(2 * np.abs(np.fft.rfft(signal - np.mean(signal))) / len(relative))
+            steps = reconstructionSteps(trials[0]) if trials else None
+            if reconstruction:
+                # the ideal sinusoid over the expected window, then the reconstruction of the first repeat
+                window = plotTimes[(plotTimes >= delay) & (plotTimes <= delay + length)]
+                timeAxis.plot(window, 0.5 + 0.5 * contrast * np.sin(2 * np.pi * frequency * (window - delay)), color="black", linewidth=1.2, linestyle=(0, (1, 2)), zorder=3)
+                if steps is not None: timeAxis.plot(*steps, drawstyle="steps-post", color=expectedColor, linewidth=2.2, alpha=0.8, zorder=2)
+                else: timeAxis.text(0.5, 0.5, "No stimulus reconstruction", transform=timeAxis.transAxes, ha="center", va="center")
+            elif steps is not None and measured:
+                # the reconstruction of the first repeat, scaled to the range of the photodiode in this row
+                frameX, frameY = steps
+                low, high = float(np.nanmin(np.concatenate(measured))), float(np.nanmax(np.concatenate(measured)))
+                if np.ptp(frameY) > 0: frameY = low + (frameY - np.min(frameY)) / np.ptp(frameY) * (high - low)
+                timeAxis.plot(frameX, frameY, drawstyle="steps-post", color=expectedColor, linewidth=2.2, alpha=0.8, zorder=2)
+            # the frequency inside the plot, so the rows need no room between them for titles
+            timeAxis.text(0.005, 0.96, f"{frequency:g} Hz", transform=timeAxis.transAxes, ha="left", va="top", fontsize=10, fontweight="bold", bbox=labelBox, zorder=5)
+            if row == 0: timeAxis.set_title("Stimulus reconstruction (gray) and ideal sinusoid (dotted black)" if reconstruction else "Photodiode (blue) and stimulus reconstruction (gray, scaled to the photodiode)", fontsize=10)
+            timeAxis.set_xlim(plotTimes[0], plotTimes[-1])
+            if reconstruction: timeAxis.set_ylim(-0.05, 1.05)
+            if row == middleRow: timeAxis.set_ylabel("Gray level\n(normalized 0-1)" if reconstruction else "Photodiode (V)")
+            if row == bottomRow: timeAxis.set_xlabel("Time from the trial time (s)")
+            else: timeAxis.tick_params(labelbottom=False)
             timeAxis.grid(True, alpha=0.3)
             timeAxis.set_axisbelow(True)
 
-            # ---- right: amplitude spectrum, the trial's frequency in green with its phase shift
+            # ---- right: the mean amplitude spectrum as stems, the trial's frequency in green labeled with its phase shift
+            shift = summary.get(frequency, {}).get("expectedIdealShiftMeanSeconds" if reconstruction else "phaseShiftMeanSeconds")
             if spectra:
-                spectrumFrequencies = np.fft.rfftfreq(int(round(length / spacing)), spacing)
                 amplitude = np.mean(spectra, axis=0)
                 shown = (spectrumFrequencies > 0) & (spectrumFrequencies <= maxFrequency + 1e-9)
                 peak = int(np.argmin(np.abs(spectrumFrequencies - frequency)))
@@ -4259,28 +4551,43 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
                     markers, stems, base = spectrumAxis.stem(spectrumFrequencies[mask], amplitude[mask], basefmt=" ")
                     plt.setp(markers, color=color, markersize=4)
                     plt.setp(stems, color=color, linewidth=1.5 if color == peakColor else 1.0)
-                shift = summary.get(frequency, {}).get("phaseShiftMeanSeconds")
                 if shift is not None:
                     spectrumAxis.annotate(f"phase shift {shift * 1000:+.1f} ms", (spectrumFrequencies[peak], amplitude[peak]), xytext=(6, -2), textcoords="offset points", ha="left", va="top", fontsize=9, color=peakColor)
-                spectrumAxis.set_ylim(0, 1.25 * float(np.max(amplitude[shown])) if np.any(shown) else 1)
+                if np.any(shown): tops.append(float(np.max(amplitude[shown])))
             else:
                 spectrumAxis.text(0.5, 0.5, "Not recorded", transform=spectrumAxis.transAxes, ha="center", va="center")
-            spectrumAxis.set(xlim=(0, maxFrequency + 0.5), ylabel="Amplitude (V)")
-            if row == 0: spectrumAxis.set_title("Photodiode amplitude spectrum", fontsize=10)
-            if row == len(frequencies) - 1: spectrumAxis.set_xlabel("Frequency (Hz)")
+            spectrumAxis.set_xlim(0, maxFrequency + 0.5)
+            if row == 0: spectrumAxis.set_title("Stimulus reconstruction spectrum" if reconstruction else "Photodiode amplitude spectrum", fontsize=10)
+            if row == middleRow: spectrumAxis.set_ylabel("Stimulus reconstruction\namplitude (gray level 0-1)" if reconstruction else "Photodiode amplitude (V)")
+            if row == bottomRow: spectrumAxis.set_xlabel("Frequency (Hz)")
+            else: spectrumAxis.tick_params(labelbottom=False)
             spectrumAxis.grid(True, alpha=0.3)
             spectrumAxis.set_axisbelow(True)
 
-        fig.suptitle(f"Display sinusoid temporal validation {record['validationID']}\nPhotodiode against the expected stimulus\nDisplay delay: {delay * 1000:.3f} ms", fontsize=13)
-        cls._layoutBelowTitle(fig)
+        # the spectrum column's shared scale: up to its largest peak in any row
+        if columns["spectrum"]: columns["spectrum"][0].set_ylim(0, 1.25 * max(tops) if tops else 1)
+
+        name = "Display sinusoid stimulus reconstruction" if reconstruction else "Display sinusoid temporal validation"
+        fig.suptitle(f"{name} {record['validationID']}\n{cls._luminanceCalibrationLine(record)}\nDisplay delay: {delay * 1000:.3f} ms", fontsize=13)
+        cls._layoutBelowTitle(fig, hPad=0.3)
         return fig
 
     # ================================================================
     @staticmethod
-    def _layoutBelowTitle(fig, pad=0.01):
-        '''Lay out a figure's plots with tight_layout, then lower them if their titles reach the
-        figure title (tight_layout does not always leave room for a multi-line one).'''
-        fig.tight_layout()
+    def _luminanceCalibrationLine(record):
+        '''Title line saying which luminance calibration a temporal validation's run used: the validation depends on its linearized gamma'''
+        if "luminanceCalibration" not in record: return "Luminance calibration: not recorded"
+        if not record["luminanceCalibration"]: return "Luminance calibration: none (the display's gamma was not linearized)"
+        gamma = record.get("calibrateForGamma")
+        return f"Luminance calibration: {record.get('luminanceCalibrationLabel') or record['luminanceCalibration']}" + (f", gamma {gamma:g}" if gamma is not None else "")
+
+    # ================================================================
+    @staticmethod
+    def _layoutBelowTitle(fig, pad=0.01, hPad=None):
+        '''Lay out a figure's plots with tight_layout (hPad: space between rows, in font sizes),
+        then lower them if their titles reach the figure title (tight_layout does not always
+        leave room for a multi-line one).'''
+        fig.tight_layout(h_pad=hPad)
         title = fig._suptitle
         if title is None: return
         try:
@@ -4292,8 +4599,10 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         if plotsTop > titleBottom - pad: fig.subplots_adjust(top=fig.subplotpars.top - (plotsTop - titleBottom + pad))
 
     # ================================================================
-    def displayTemporalValidation(self, validationID=None, fig=None):
-        """Plot a saved temporal validation of this calibration (the latest one by default)."""
+    def displayTemporalValidation(self, validationID=None, fig=None, reconstruction=False):
+        """Plot a saved temporal validation of this calibration (the latest one by default).
+        reconstruction=True plots a sinusoid validation's stimulus reconstruction against the
+        ideal sinusoid instead (plotTemporalSinusoidReconstruction)."""
         if not self.validations:
             pglMessages.warning("This temporal calibration has no validations. Run pglDisplayCalibration.validateTemporal() to make one.", level=1)
             return None
@@ -4312,8 +4621,12 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         hostTimes = record["sampleTimeOrigin"] + np.arange(len(values)) * record["sampleSpacingSeconds"]
         frameTimes, centerValues = np.asarray(frames["frameDisplayTime"]), np.asarray(frames["frameCenterValue"])
         if record.get("validationType") == "sinusoid":
+            if reconstruction: return self.plotTemporalSinusoidReconstruction(record, hostTimes, values, frameTimes, centerValues, fig=fig)
             self.printTemporalSinusoidValidation(record)
             return self.plotTemporalSinusoidValidation(record, hostTimes, values, frameTimes, centerValues, fig=fig)
+        if reconstruction:
+            pglMessages.warning(f"Validation {record['validationID']} is a flash validation; only sinusoid validations have a stimulus reconstruction plot.", level=1)
+            return None
         self.printTemporalValidation(record)
         return self.plotTemporalValidation(record, hostTimes, values, frameTimes, centerValues, fig=fig)
 
@@ -4520,6 +4833,16 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         '''
         return self.displaySettings.uuid
     
+    def getCalibrationName(self):
+        """
+        Name of the directory this calibration is saved in (e.g. "20261227_161502_123456_ab12cd34"),
+        as pgl.displaySettings() lists it and validateTemporal(temporalCalibration=...) takes it;
+        None if it has not been saved or loaded
+        """
+        directory = getattr(self, "_temporalSaveDirectory", None) or getattr(self, "_temporalLoadedDirectory", None)
+        return Path(directory).name if directory else None
+
+    # ================================================================
     def displayOnset(self):
         # draw vertical lines for onset and offset of video frames
         if self.onsetDelay is not None:
@@ -5468,15 +5791,16 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
     # ================================================================
     def _validationViews(self):
         """Map each validation's view name to its validationID (see getDisplayViews): flash
-        validations are "Validation" and sinusoid ones "Sinusoid validation", with the date
-        (and the time, for ones that share a date) when there is more than one of a kind."""
+        validations are "Validation" and sinusoid ones "Sinusoid validation", with their
+        stimulus reconstructions "Sinusoid reconstruction", each with the date (and the time,
+        for ones that share a date) when there is more than one of a kind."""
         def viewName(base, validationID, detail):
             if detail is None: return base
             try: when = datetime.strptime(validationID, "%Y%m%d_%H%M%S")
             except (TypeError, ValueError): return f"{base} {validationID}"
             return f"{base} {when:%b} {when.day}" + {"date": "", "minute": f" {when:%H:%M}", "second": f" {when:%H:%M:%S}"}[detail]
         views = {}
-        for kind, base in (("flash", "Validation"), ("sinusoid", "Sinusoid validation")):
+        for kind, base in (("flash", "Validation"), ("sinusoid", "Sinusoid validation"), ("sinusoid", "Sinusoid reconstruction")):
             validationIDs = [record.get("validationID") for record in (self.validations or []) if record.get("validationID") and record.get("validationType", "flash") == kind]
             if len(validationIDs) == 1:
                 views[base] = validationIDs[0]
@@ -5486,23 +5810,23 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
             for detail in ("minute", "second"):
                 names = [viewName(base, validationID, detail) if names.count(name) > 1 else name for validationID, name in zip(validationIDs, names)]
             views.update(zip(names, validationIDs))
-        # oldest first, whatever their kind
-        return dict(sorted(views.items(), key=lambda item: item[1]))
+        # oldest first, whatever their kind (a sinusoid validation's reconstruction after it)
+        return dict(sorted(views.items(), key=lambda item: (item[1], item[0].startswith("Sinusoid reconstruction"))))
 
     # ================================================================
     def display(self, fig=None, view="calibration"):
         """Select the display appropriate to the recording's analysis provenance.
 
         view: "calibration" (default) or one of the views getDisplayViews() lists: the
-        calibration ("Calibration Dec 26, 2026") or a temporal validation (see
-        displayTemporalValidation).
+        calibration ("Calibration Dec 26, 2026"), a temporal validation or a sinusoid
+        validation's stimulus reconstruction (see displayTemporalValidation).
         """
         if view not in ("calibration", self._calibrationViewName()):
             validationID = self._validationViews().get(view)
             if validationID is None:
                 pglMessages.warning(f"No {view} to display for this temporal calibration. Views available: {', '.join(self.getDisplayViews())}")
                 return None
-            return self.displayTemporalValidation(validationID, fig=fig)
+            return self.displayTemporalValidation(validationID, fig=fig, reconstruction=view.startswith("Sinusoid reconstruction"))
         if self.analysisMethod == "photodiodeThresholdRelativeToDrawablePresented":
             self.printTemporalTimingReport()
             return self.plotPresentationLatency(fig=fig)

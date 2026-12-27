@@ -486,7 +486,7 @@ class pglAnalogInputDevice(pglDevice):
     ################################################################
     # start analog input
     ################################################################
-    def startAnalogRead(self, duration=2, channels=[0], scanRate=1000, scansPerRead=1000, voltageRange=10.0):
+    def startAnalogRead(self, duration=2, channels=[0], scanRate=1000, scansPerRead=1000, voltageRange=10.0, differential=False):
         '''
         Start analog input reading from specified channels.
 
@@ -496,6 +496,9 @@ class pglAnalogInputDevice(pglDevice):
             scanRate (int): Sampling rate in Hz
             scansPerRead (int): Number of scans per read operation
             voltageRange (float): Voltage range for analog inputs (±volts)
+            differential (bool): False reads each channel against ground; True reads each
+                channel against its pair's negative input (devices that report
+                "differential" in getAnalogInputCapabilities)
 
         Returns:
             float: the actual scan rate, once streaming
@@ -554,7 +557,8 @@ class pglAnalogInputDevice(pglDevice):
         Returns:
             dict: "channels" (names), "voltageRanges" (±volts), "maxAggregateScanRate"
                 (samples/s summed over channels) and optionally "maxRetainedSamples" (samples a
-                stream that runs until stopped should keep before it is restarted)
+                stream that runs until stopped should keep before it is restarted) and
+                "differential" (whether startAnalogRead(differential=True) is supported)
         '''
         raise NotImplementedError("(pglAnalogInputDevice:getAnalogInputCapabilities) Subclass must implement getAnalogInputCapabilities().")
 
