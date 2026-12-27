@@ -108,6 +108,8 @@ class pglActionRunner(HasTraits):
     ACTIVE = ("starting", "running", "cancelling", "silent")
     # runner kinds: their classes (filled in as subclasses are defined)
     _runners = {}
+    # called with the runID once start() has recorded the run, before its process is prepared (e.g. the viewer shows its box then); None: nothing
+    _onRecorded = None
 
     # =====================================================================
     def __init_subclass__(cls, **kwargs):
@@ -126,6 +128,10 @@ class pglActionRunner(HasTraits):
         warning says why). The process goes on if this Python, or the database viewer, quits."""
         runID = self._record()
         if runID is None: return None
+        # whoever started it can show it now, before the slower part (its process prepared and started): e.g. the viewer's box
+        if callable(self._onRecorded):
+            try: self._onRecorded(runID)
+            except Exception: pass
         try:
             self._beforeLaunch(runID)
             self._launch(runID)

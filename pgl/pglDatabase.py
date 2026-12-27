@@ -261,7 +261,7 @@ class pglDatabase(pglAccounts):
     # Checkpoint contracts that session export transfers byte for byte: the
     # contracts current saves write for behavioral, MNE, and MRI sessions.
     # Raw roots use the first set and their derived descendants the second.
-    EXPORT_RAW_CONTRACTS = frozenset({"pgl.raw.behavior.v1", "pgl.raw.session.v1", "pgl.raw.session.v2"})
+    EXPORT_RAW_CONTRACTS = frozenset({"pgl.raw.behavior.v1", "pgl.raw.session.v1", "pgl.raw.session.v2", "pgl.raw.session.v3"})
     # Session lifecycle columns added by migration 0018. Always empty on an
     # exported checkpoint; managed by each database, never copied.
     SESSION_LIFECYCLE_COLUMNS = ("deleted_by", "removed_at", "removed_by")
@@ -956,7 +956,7 @@ class pglDatabase(pglAccounts):
                             # Legacy raw behavioral manifests declare no products.
                             cls._verifySessionProducts(connection, postgres, sessionID, [])
 
-                        elif origin == "raw" and contractVersion in ("pgl.raw.session.v1", "pgl.raw.session.v2"):
+                        elif origin == "raw" and contractVersion in ("pgl.raw.session.v1", "pgl.raw.session.v2", "pgl.raw.session.v3"):
                             loader = cls.loadRawSessionBundle
                             resolvedCache = cls._resolveCacheDirectory(cacheDirectory, settings=resolvedSettings)
                             loadOptions.update(cacheDirectory=resolvedCache, directLocalPolicy=directLocalPolicy)
@@ -11177,7 +11177,7 @@ class pglDatabase(pglAccounts):
         if status != "complete": raise ValueError("Only completed checkpoints can be loaded.")
 
         supportedContracts = {
-            "raw": ("pgl.raw.session.v1", "pgl.raw.session.v2"),
+            "raw": ("pgl.raw.session.v1", "pgl.raw.session.v2", "pgl.raw.session.v3"),
             "derived": (
                 "pgl.derived.behavior.v1",
                 "pgl.derived.behavior.v2",
@@ -11305,7 +11305,7 @@ class pglDatabase(pglAccounts):
                 record["name"]: (
                     record["sha256"],
                     record["size_bytes"],
-                    "history" if record["name"] == "history.json" else payloadRole,
+                    cls._fileRoles(manifest, payloadRole)(record["name"]),
                 )
                 for record in manifest["files"]
             }
@@ -11465,7 +11465,8 @@ class pglDatabase(pglAccounts):
 
             # Restore product payload references without materializing files.
             # Product records themselves remain in the restored action history.
-            if origin == "derived":
+            # A raw checkpoint's are the logs of its actions (raw v3).
+            if origin == "derived" or "derivedFiles" in manifest:
                 cls._restoreSessionDerivedFiles(
                     session,
                     manifest,
@@ -12350,7 +12351,9 @@ class pglDatabase(pglAccounts):
     def saveRawSessionFiles(cls, session, dataPath, filesystem=None, *, progress=None):
         """Export MNE and optional unchanged behavioral acquisition files.
 
-        Includes acquisition labels in hashed history.json.
+        Includes acquisition labels in hashed history.json, and the logs of the
+        actions in that history (console transcripts, command logs, the
+        commands run): the manifest is raw v3 when there are logs, else raw v1.
         Does not register or publish a database checkpoint.
 
         Optional progress reports export phases and individual files.
@@ -12436,6 +12439,13 @@ class pglDatabase(pglAccounts):
         session.mne.saveBundle(mneRoot, filesystem=filesystem)
         directories.add("mne")
 
+        # the logs of the actions in history, each copied and verified (derived/fNNNNNN/<filename>)
+        logNames = cls._rawLogAttachmentNames(session)
+        logs = cls._saveSessionDerivedFiles(session, filesystem, destination, names=logNames) if logNames else None
+        if logs is not None:
+            directories.update(logs["directories"])
+            files.extend(logs["files"])
+
         if progress is not None:
             progress(0.65, "Inventorying and hashing staged MNE files")
 
@@ -12468,12 +12478,13 @@ class pglDatabase(pglAccounts):
 
         files.append({"name": "history.json", **historyIdentity})
         manifest = {
-            "contract_version": "pgl.raw.session.v1",
+            "contract_version": "pgl.raw.session.v3" if logs is not None else "pgl.raw.session.v1",
             "runs": runs,
             "mne": {"path": "mne"},
             "directories": sorted(directories),
             "files": sorted(files, key=lambda record: record["name"]),
         }
+        if logs is not None: manifest["derivedFiles"] = logs["derivedFiles"]
         cls.validateRawSessionManifest(manifest)
 
         class DestinationView:
@@ -12982,7 +12993,9 @@ class pglDatabase(pglAccounts):
         import posixpath
         from copy import deepcopy
 
-        cls.validateDerivedManifest(manifest)
+        # a raw checkpoint's attachments are the logs of its actions (raw v3)
+        if str(manifest.get("contract_version", "")).startswith("pgl.raw."): cls.validateRawSessionManifest(manifest)
+        else: cls.validateDerivedManifest(manifest)
         if session.derivedFiles:
             raise ValueError("Refusing to replace existing derived-file attachments.")
 
@@ -13172,8 +13185,11 @@ class pglDatabase(pglAccounts):
     ################################################################
     # +++++++++++++++++++++++ _saveSessionDerivedFiles ++++++++++++++++++++++++
     @classmethod
-    def _saveSessionDerivedFiles(cls, session, filesystem, destination, *, progress=None):
+    def _saveSessionDerivedFiles(cls, session, filesystem, destination, *, names=None, progress=None):
         """Export registered local attachments and return manifest components.
+
+        names: the attachments to export (default all), e.g. a raw save's logs
+        (_rawLogAttachmentNames).
 
         destination must be an existing staging directory.
         Its derived/ directory must not already exist.
@@ -13204,7 +13220,10 @@ class pglDatabase(pglAccounts):
 
         # Existing local attachment records contain metadata only.
         # Snapshot them before validation or filesystem writes.
-        attachments = deepcopy(session.derivedFiles)
+        snapshot = deepcopy(session.derivedFiles)
+        if names is not None and any(name not in snapshot for name in names):
+            raise ValueError("A derived file to export is not attached to the session.")
+        attachments = snapshot if names is None else {name: snapshot[name] for name in names}
 
         if not attachments:
             if progress is not None: progress(1, "No derived files")
@@ -13269,7 +13288,7 @@ class pglDatabase(pglAccounts):
                 "path": relativePath,
             })
 
-        if session.derivedFiles != attachments:
+        if session.derivedFiles != snapshot:
             raise ValueError("Derived-file attachments changed during validation.")
 
         filesystem.makedirs(root, exist_ok=False)
@@ -13326,7 +13345,7 @@ class pglDatabase(pglAccounts):
 
         # Concurrent edits are unsupported. Detect metadata replacements
         # rather than silently publishing a mixed attachment snapshot.
-        if session.derivedFiles != attachments:
+        if session.derivedFiles != snapshot:
             raise ValueError("Derived-file attachments changed during export.")
 
         return {
@@ -15925,7 +15944,7 @@ class pglDatabase(pglAccounts):
             record["name"]: (
                 record["sha256"],
                 record["size_bytes"],
-                "history" if record["name"] == "history.json" else payloadRole,
+                cls._fileRoles(manifest, payloadRole)(record["name"]),
             )
             for record in manifest["files"]
         }
@@ -17286,6 +17305,7 @@ class pglDatabase(pglAccounts):
 
         V1 retains its MNE-required inventory.
         V2 explicitly supports the five agreed acquisition combinations.
+        V3 is v2 with the logs of the actions in its history attached.
         """
         if not isinstance(manifest, dict):
             raise ValueError("Manifest must be a dictionary.")
@@ -17293,6 +17313,8 @@ class pglDatabase(pglAccounts):
         contract = manifest.get("contract_version")
         if contract == "pgl.raw.session.v2":
             return cls.validateRawSessionV2Manifest(manifest)
+        if contract == "pgl.raw.session.v3":
+            return cls.validateRawSessionV3Manifest(manifest)
 
         if contract != "pgl.raw.session.v1":
             raise ValueError("Unsupported raw session contract.")
@@ -17420,6 +17442,93 @@ class pglDatabase(pglAccounts):
                 raise ValueError(f"Behavioral run contains no files: {runPath}")
 
         return manifest
+
+    # +++++++++++++++++++++ validateRawSessionV3Manifest ++++++++++++++++++++++
+    @classmethod
+    def validateRawSessionV3Manifest(cls, manifest):
+        """Validate a raw v3 inventory without reading payloads: a raw v2 inventory plus the logs of the actions in its
+        history (console transcripts, command logs, the commands run), declared in derivedFiles and stored as derived
+        attachments are (derived/fNNNNNN/<filename>, one per name, in sorted name order). There is at least one: a raw
+        save with no logs to keep is v2. Everything but the logs is validated by the unchanged v2 rules."""
+        if not isinstance(manifest, dict):
+            raise ValueError("Raw v3 manifest must be a dictionary.")
+        if manifest.get("contract_version") != "pgl.raw.session.v3":
+            raise ValueError("Unsupported raw v3 contract.")
+        if not isinstance(manifest.get("derivedFiles"), list) or not manifest["derivedFiles"]:
+            raise ValueError("Raw v3 manifest must list the logs it holds (derivedFiles).")
+        for field in ("runs", "directories", "files"):
+            if not isinstance(manifest.get(field), list):
+                raise ValueError(f"Manifest {field} must be a list.")
+
+        # the whole inventory is checked before the logs are set apart, so that removing them cannot hide a duplicate or misordering
+        directories, records = manifest["directories"], manifest["files"]
+        if not all(isinstance(path, str) for path in directories) or directories != sorted(set(directories)):
+            raise ValueError("Manifest directories must be unique and sorted.")
+        if not all(isinstance(record, dict) and isinstance(record.get("name"), str) for record in records):
+            raise ValueError("Invalid manifest file record.")
+        fileNames = [record["name"] for record in records]
+        if fileNames != sorted(set(fileNames)):
+            raise ValueError("Manifest filenames must be unique and sorted.")
+
+        names, logDirectories, logPayloads = [], {"derived"}, set()
+        for index, attachment in enumerate(manifest["derivedFiles"]):
+            if not isinstance(attachment, dict) or set(attachment) != {"name", "runIndex", "filename", "mediaType", "path"}:
+                raise ValueError("Log record has missing or unexpected fields.")
+            name, filename, mediaType, runIndex = attachment["name"], attachment["filename"], attachment["mediaType"], attachment["runIndex"]
+            if not isinstance(name, str) or not name.strip() or any(character in name for character in ("\x00", "\n", "\r")):
+                raise ValueError("Log name must be a nonblank string on one line.")
+            if runIndex is not None and (type(runIndex) is not int or not 0 <= runIndex < len(manifest["runs"])):
+                raise ValueError("Invalid log runIndex.")
+            if not isinstance(filename, str) or not filename.strip() or filename in (".", "..") or any(character in filename for character in ("/", "\\", "\x00", "\n", "\r")):
+                raise ValueError("Log filename must be a single safe filename.")
+            if not isinstance(mediaType, str) or not mediaType.strip() or any(character in mediaType for character in ("\x00", "\n", "\r")):
+                raise ValueError("Log mediaType must be a nonblank string on one line.")
+            root = f"derived/f{index:06d}"
+            if attachment["path"] != f"{root}/{filename}":
+                raise ValueError(f"Log path must be {root}/{filename!r}.")
+            names.append(name); logDirectories.add(root); logPayloads.add(attachment["path"])
+        if names != sorted(set(names)):
+            raise ValueError("Log names must be unique and sorted.")
+
+        if {name for name in fileNames if name.startswith("derived/")} != logPayloads:
+            raise ValueError("Log declarations do not exactly match the log files.")
+        if {path for path in directories if path == "derived" or path.startswith("derived/")} != logDirectories:
+            raise ValueError("Log declarations do not exactly match the log directories.")
+
+        # the rest: exactly a raw v2 inventory
+        view = {key: value for key, value in manifest.items() if key != "derivedFiles"}
+        view["contract_version"] = "pgl.raw.session.v2"
+        view["directories"] = [path for path in directories if path not in logDirectories]
+        view["files"] = [record for record in records if record["name"] not in logPayloads]
+        cls.validateRawSessionV2Manifest(view)
+        return manifest
+
+    # +++++++++++++++++++++++++ _rawLogAttachmentNames ++++++++++++++++++++++++
+    @staticmethod
+    def _rawLogAttachmentNames(session):
+        """The session's attachments that are logs of the actions in its history, sorted: what a raw save keeps of its
+        derived files. They are the console transcripts and command logs named in each action's actionLogs, the file of
+        its commands (actionInvocationFile), and the command logs that file names (action.<actionID>.invocation.*)."""
+        attachments = getattr(session, "derivedFiles", None) or {}
+        names = set()
+        for entry in getattr(session, "actionHistory", None) or []:
+            for streams in (getattr(entry, "actionLogs", None) or {}).values():
+                if not isinstance(streams, dict): continue
+                for record in streams.values():
+                    if isinstance(record, dict) and isinstance(record.get("attachmentName"), str): names.add(record["attachmentName"])
+            invocationFile = getattr(entry, "actionInvocationFile", None) or {}
+            if isinstance(invocationFile.get("attachmentName"), str): names.add(invocationFile["attachmentName"])
+            prefix = f"action.{getattr(entry, 'actionID', None)}.invocation."
+            names.update(name for name in attachments if name.startswith(prefix))
+        return sorted(name for name in names if name in attachments)
+
+    # +++++++++++++++++++++++++++++++ _fileRoles ++++++++++++++++++++++++++++++
+    @staticmethod
+    def _fileRoles(manifest, payloadRole):
+        """name -> the role a checkpoint file is registered with: "history" for history.json, "derived" for a declared
+        attachment (in a raw checkpoint, an action's log), payloadRole ("acquisition" or "derived") for the rest."""
+        attachments = {record["path"] for record in manifest.get("derivedFiles", []) if isinstance(record, dict)}
+        return lambda name: "history" if name == "history.json" else "derived" if name in attachments else payloadRole
 
     # ++++++++++++++++++++++++ validateDerivedManifest ++++++++++++++++++++++++
     # Direct callers in this module: _validateSessionBundleManifest, pglCheckpointFilesystem,
@@ -17971,7 +18080,7 @@ class pglDatabase(pglAccounts):
             raise ValueError("Missing or invalid MRI bundle declaration.")
 
         outerContract = manifest.get("contract_version")
-        if outerContract == "pgl.raw.session.v2":
+        if outerContract in ("pgl.raw.session.v2", "pgl.raw.session.v3"):
             expectedInnerContract = pglMRIBundle.contract
             validator = pglMRIBundle.validateDescriptor
         elif outerContract in ("pgl.derived.mri.v1", "pgl.derived.mri.v2"):
@@ -19527,6 +19636,7 @@ class pglDatabase(pglAccounts):
         supported = {
             ("raw", "pgl.raw.session.v1"),
             ("raw", "pgl.raw.session.v2"),
+            ("raw", "pgl.raw.session.v3"),
             ("derived", "pgl.derived.behavior.v1"),
             ("derived", "pgl.derived.behavior.v2"),
             ("derived", "pgl.derived.behavior.v3"),
@@ -19729,9 +19839,9 @@ class pglDatabase(pglAccounts):
         if root["origin"] != "raw" or root["parentSessionID"] is not None or root["rootSessionID"] != root["sessionID"]:
             raise ValueError("Replay ancestry does not begin with a parentless raw root.")
 
-        # Both raw session contracts preserve an explicit history boundary.
+        # The raw session contracts preserve an explicit history boundary.
         # Legacy raw behavior v1 does not, so it remains unsupported here.
-        if root["contractVersion"] not in ("pgl.raw.session.v1", "pgl.raw.session.v2"):
+        if root["contractVersion"] not in ("pgl.raw.session.v1", "pgl.raw.session.v2", "pgl.raw.session.v3"):
             raise ValueError("Automatic ancestry replay requires a raw contract with recorded session history.")
         
         seen = set()
@@ -21120,7 +21230,7 @@ class pglDatabase(pglAccounts):
             record["name"]: (
                 record["sha256"],
                 record["size_bytes"],
-                "history" if record["name"] == "history.json" else payloadRole,
+                cls._fileRoles(manifest, payloadRole)(record["name"]),
             )
             for record in manifest["files"]
         }
@@ -21500,6 +21610,7 @@ class pglDatabase(pglAccounts):
             pgl.raw.behavior.v1
             pgl.raw.session.v1 containing MNE, optionally with behavior
             pgl.raw.session.v2 containing MRI, optionally with behavior
+            pgl.raw.session.v3 containing MRI or MNE, optionally with behavior, and the logs of its actions
             pgl.derived.behavior.v3
             pgl.derived.session.v3 containing MNE, optionally with behavior
             pgl.derived.mri.v1
@@ -21528,6 +21639,8 @@ class pglDatabase(pglAccounts):
         # Each session-bundle contract carries exactly the modality its
         # inventory verifier checks (_readSessionExportMetadata).
         requiredModality = {"pgl.raw.session.v1": "mne", "pgl.derived.session.v3": "mne", "pgl.raw.session.v2": "mri"}.get(contract)
+        # raw v3 carries one of them, whichever its inventory declares (the validator allows at most one)
+        if contract == "pgl.raw.session.v3": requiredModality = "mri" if "mri" in manifest else "mne"
         if requiredModality is not None:
             otherModality = "mri" if requiredModality == "mne" else "mne"
             if manifest.get(requiredModality) != {"path": requiredModality} or otherModality in manifest:
@@ -21701,6 +21814,7 @@ class pglDatabase(pglAccounts):
             "pgl.raw.behavior.v1",
             "pgl.raw.session.v1",
             "pgl.raw.session.v2",
+            "pgl.raw.session.v3",
         }
         derivedContracts = {
             "pgl.derived.behavior.v1",
@@ -21810,7 +21924,7 @@ class pglDatabase(pglAccounts):
             record["name"]: {
                 "sha256": record["sha256"],
                 "size_bytes": record["size_bytes"],
-                "role": "history" if record["name"] == "history.json" else payloadRole,
+                "role": cls._fileRoles(manifest, payloadRole)(record["name"]),
             }
             for record in manifest["files"]
         }
@@ -23292,7 +23406,7 @@ class pglDatabase(pglAccounts):
         expectedFiles = {
             item["name"]: {
                 "sha256": item["sha256"], "size_bytes": item["size_bytes"],
-                "role": "history" if item["name"] == "history.json" else payloadRole,
+                "role": cls._fileRoles(manifest, payloadRole)(item["name"]),
             }
             for item in manifest["files"]
         }
@@ -28149,10 +28263,12 @@ class pglDatabase(pglAccounts):
         """Export a raw MRI session directly into a fresh destination.
 
         Streams original MRI payloads and optional saved behavioral acquisition
-        files. Writes verified history and a raw v2 manifest last.
+        files, and the logs of the actions in its history (console transcripts,
+        command logs, the commands run). Writes verified history and the
+        manifest last: raw v3 when there are logs, else raw v2.
 
-        Does not export edited MRI data, derived matrices, or derived files.
-        Working contents and metadata remain unchanged.
+        Does not export edited MRI data, derived matrices, or derived files
+        other than those logs. Working contents and metadata remain unchanged.
 
         Returns (destination, manifest), or None for expected input refusals.
         Storage, source-integrity, and serialization failures propagate.
@@ -28242,9 +28358,11 @@ class pglDatabase(pglAccounts):
         # This also enforces the existing working-session save-safety check.
         historyBytes = cls._sessionHistoryBytes(session, acquisition=True)
 
-        if session.dataMatrices or session.derivedFiles:
+        # the logs of the actions in history are kept with it; other derived files are not
+        logNames = cls._rawLogAttachmentNames(session)
+        if session.dataMatrices or set(session.derivedFiles or {}) - set(logNames):
             pglMessages.warning(
-                "Raw MRI export includes acquisition contents only. "
+                "Raw MRI export includes acquisition contents and the logs of its actions only. "
                 "Derived matrices/files are omitted; working attachments are unchanged.",
                 level=0,
             )
@@ -28293,6 +28411,12 @@ class pglDatabase(pglAccounts):
         identities = pglStorage.hashFiles(filesystem, [path for _, path in mriPaths], description="Inventorying MRI files")
         files.extend({"name": name, **identity} for (name, _), identity in zip(mriPaths, identities))
 
+        # the logs, each copied and verified (derived/fNNNNNN/<filename>)
+        logs = cls._saveSessionDerivedFiles(session, filesystem, destination, names=logNames) if logNames else None
+        if logs is not None:
+            directories.update(logs["directories"])
+            files.extend(logs["files"])
+
         # Recheck behavioral sources and history before publishing metadata.
         # Concurrent working-session/source mutation is unsupported.
         if behaviorManifest is not None and cls.buildRawManifest(behavior) != behaviorManifest:
@@ -28330,12 +28454,13 @@ class pglDatabase(pglAccounts):
         files.append(writeVerified("history.json", historyBytes))
 
         manifest = {
-            "contract_version": "pgl.raw.session.v2",
+            "contract_version": "pgl.raw.session.v3" if logs is not None else "pgl.raw.session.v2",
             "runs": deepcopy(behaviorManifest["runs"]) if behaviorManifest else [],
             "mri": {"path": "mri"},
             "directories": sorted(directories),
             "files": sorted(files, key=lambda record: record["name"]),
         }
+        if logs is not None: manifest["derivedFiles"] = logs["derivedFiles"]
         cls.validateRawSessionManifest(manifest)
 
         class DestinationView:
@@ -29449,8 +29574,10 @@ class pglDatabase(pglAccounts):
         state = pglDatabase._PublicationProgress()
         isMRI = getattr(session, 'mri', None) is not None
         isBehavior = not isMRI and getattr(session, 'mne', None) is None
-        # each kind's raw contract (MNE: its files staged here first, then uploaded; behavioral: each distinct payload stored once)
+        # each kind's raw contract (MNE: its files staged here first, then uploaded; behavioral: each distinct payload stored once);
+        # MRI and MNE saves holding the logs of their actions are raw v3 (the exporters choose)
         expectedContract = 'pgl.raw.session.v2' if isMRI else 'pgl.raw.behavior.v1' if isBehavior else 'pgl.raw.session.v1'
+        allowedContracts = {expectedContract} if isBehavior else {expectedContract, 'pgl.raw.session.v3'}
         behavior = {}
         reference = cls._getBoundCheckpointReference(session)
         original_id = session.sessionID
@@ -29658,13 +29785,16 @@ class pglDatabase(pglAccounts):
                     current_backend = connection.execute(sql.SQL('SELECT url_prefix, is_active FROM {} WHERE backend_id = %s FOR SHARE').format(sql.Identifier(postgres.databaseSchema, 'storage_backends')), (backendID,)).fetchone()
                     if current_backend != (registered_root, True):
                         raise ValueError('Storage backend changed or became inactive during export.')
+                    contract = manifest.get('contract_version')
+                    if contract not in allowedContracts:
+                        raise ValueError(f'The exporter wrote an unexpected contract: {contract!r}.')
                     digest = cls.hashRawManifest(manifest)
                     postgres.acquireTransactionLock(connection, digest, description='raw-checkpoint identity', timeoutSeconds=postgres.lockTimeoutSeconds)
                     sessions = sql.Identifier(postgres.databaseSchema, 'session')
                     existing = connection.execute(sql.SQL("\n                        SELECT session_id, status, contract_version\n                        FROM {}\n                        WHERE origin = 'raw' AND manifest_hash = %s\n                          AND deleted_at IS NULL\n                        FOR SHARE\n                    ").format(sessions), (digest,)).fetchone()
                     if existing is not None:
-                        existing_id, status, contract = existing
-                        if (status, contract) != ('complete', expectedContract):
+                        existing_id, status, existingContract = existing
+                        if (status, existingContract) != ('complete', contract):
                             raise ValueError('Matching checkpoint is incomplete or unsupported.')
                         if isBehavior:
                             if cls.loadRawManifest(connection, postgres, existing_id, accessContext=access) != manifest:
@@ -29687,7 +29817,7 @@ class pglDatabase(pglAccounts):
                         registerBehavior(connection, session_id, manifest)
                         return pglDatabase._PublicationDecision('published', session_id, digest)
                     modalities = (['behavior'] if (manifest['runs'] if not isMRI else session.runs) else []) + (['mri'] if isMRI else ['mne'])
-                    cls.createRawCheckpoint(connection, postgres, creator, modalities=modalities, contractVersion=expectedContract, sessionID=session_id, replacesSessionID=replacesSessionID)
+                    cls.createRawCheckpoint(connection, postgres, creator, modalities=modalities, contractVersion=contract, sessionID=session_id, replacesSessionID=replacesSessionID)
                     cls._registerSessionBundleFiles(connection, postgres, session_id, backendID, manifest, objectPrefix=record['object_prefix'], origin='raw', accessContext=access, storedIdentities=verified.get(record['object_prefix']))
                     verified_digest = cls._completeSessionBundleCheckpoint(connection, postgres, session_id, manifest, origin='raw')
                     if verified_digest != digest:
@@ -30427,7 +30557,7 @@ class pglCheckpointFilesystem(AbstractFileSystem):
 
         if contractVersion == "pgl.raw.behavior.v1":
             pglDatabase.validateRawManifest(manifest)
-        elif contractVersion in ("pgl.raw.session.v1", "pgl.raw.session.v2"):
+        elif contractVersion in ("pgl.raw.session.v1", "pgl.raw.session.v2", "pgl.raw.session.v3"):
             pglDatabase.validateRawSessionManifest(manifest)
         elif contractVersion in (
             "pgl.derived.behavior.v1",

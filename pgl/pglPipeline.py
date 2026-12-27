@@ -119,8 +119,9 @@ class pglActionConsoleCapture:
         def closed(self):
             return self.logfile.closed
 
-    def __init__(self, cacheDirectory=None):
-        self.cacheDirectory = cacheDirectory
+    def __init__(self, folder=None):
+        # where the transcripts are written: the action run's log folder (pglAction._logFolder), else a new temporary folder
+        self.folder = folder
         self.directory = None
         self.paths = {}
         self.streams = {}
@@ -143,20 +144,11 @@ class pglActionConsoleCapture:
         stack = ExitStack()
 
         try:
-            if self.cacheDirectory is None:
-                root = Path.home() / ".cache" / "pgl" / "actionLogs"
+            if self.folder is None:
+                self.directory = Path(tempfile.mkdtemp(prefix="pgl-action-logs-"))
             else:
-                text = os.fspath(self.cacheDirectory)
-                if (
-                    not isinstance(text, str) or not text.strip()
-                    or "://" in text or "::" in text
-                    or any(character in text for character in ("\x00", "\n", "\r"))
-                ):
-                    raise ValueError("Action log cacheDirectory must be an ordinary local path.")
-                root = Path(text).expanduser().absolute() / "actionLogs"
-
-            root.mkdir(parents=True, exist_ok=True)
-            self.directory = Path(tempfile.mkdtemp(prefix="python-", dir=root))
+                self.directory = Path(os.fspath(self.folder)).expanduser().absolute()
+                self.directory.mkdir(parents=True, exist_ok=True)
             self.paths = {
                 "stdout": self.directory / "stdout.log",
                 "stderr": self.directory / "stderr.log",
@@ -415,8 +407,8 @@ class pglActionHistory(pglTraitSettings):
     ################################################################
     # Preserve command logs and attach them to a history recipient
     ################################################################
-    def _preserveLogs(self, owner, *, cacheDirectory=None):
-        """Copy command logs into a persistent cache and attach their files.
+    def _preserveLogs(self, owner, *, folder=None):
+        """Copy command logs into the action run's log folder (pglAction._logFolder: the session cache) and attach their files.
 
         Invocation provenance remains unchanged. actionLogs supplies separate
         attachment references and records unavailable archives explicitly.
@@ -439,19 +431,10 @@ class pglActionHistory(pglTraitSettings):
         canAttach = callable(getattr(owner, "addDerivedFile", None)) and hasattr(owner, "derivedFiles")
 
         def archiveRoot():
-            """Use an explicit action cache or a persistent per-user default."""
-            if cacheDirectory is None:
-                return Path.home() / ".cache" / "pgl" / "actionLogs"
-
-            text = os.fspath(cacheDirectory)
-            if (
-                not isinstance(text, str) or not text.strip()
-                or "://" in text or "::" in text
-                or any(character in text for character in ("\x00", "\n", "\r"))
-            ):
-                raise ValueError("Log cacheDirectory must be an ordinary local path.")
-
-            return Path(text).expanduser().absolute() / "actionLogs"
+            """The run's log folder, else a new temporary folder (once)."""
+            nonlocal folder
+            if folder is None: folder = tempfile.mkdtemp(prefix="pgl-action-logs-")
+            return Path(os.fspath(folder)).expanduser().absolute()
 
         for invocation in self.actionInvocations:
             invocationID = invocation.get("invocationID")
@@ -662,7 +645,7 @@ class pglActionHistory(pglTraitSettings):
     # External-command records in an attached file, not in history
     ################################################################
     # +++++++++++++++++++++++ _archiveExecutionRecords +++++++++++++++++++++++
-    def _archiveExecutionRecords(self, owners, *, cacheDirectory=None):
+    def _archiveExecutionRecords(self, owners, *, folder=None):
         """Move this execution's external-command records out of history, into an attached file.
 
         Each command an action runs (an AFNI program, a version check, a header
@@ -696,8 +679,8 @@ class pglActionHistory(pglTraitSettings):
         digest = hashlib.sha256(content).hexdigest()
         attachmentName = f"action.{self.actionID}.invocations.json"
 
-        # kept where the command logs are archived (see _preserveLogs), named by attachment and content
-        root = Path.home() / ".cache" / "pgl" / "actionLogs" if cacheDirectory is None else Path(os.fspath(cacheDirectory)).expanduser().absolute() / "actionLogs"
+        # kept with the command logs, in the run's log folder (see _preserveLogs), named by attachment and content
+        root = Path(os.fspath(folder)).expanduser().absolute() if folder is not None else Path(tempfile.mkdtemp(prefix="pgl-action-logs-"))
         root.mkdir(parents=True, exist_ok=True)
         destination = root / f"{hashlib.sha256(attachmentName.encode('utf-8')).hexdigest()}-{digest}.json"
         if not destination.exists():
@@ -1356,6 +1339,9 @@ class pglActionable(pglTraitSettings):
                 pglMessages.print(f"Show contents: session.history({actionIndex}, showLogs=True), or add tail=50 for the last lines")
             return
 
+        # archived logs this object has no attachment for (e.g. a raw checkpoint: saveRawSession keeps the acquisition, not the
+        # logs of the action that loaded it): each says so on its line, and one note says why, rather than a warning for each
+        unattached = []
         for invocationID, stream, record in records:
             attachmentName = record.get("attachmentName")
             attachment = attachments.get(attachmentName)
@@ -1378,6 +1364,9 @@ class pglActionable(pglTraitSettings):
 
             if not archived:
                 pglMessages.print("    Log contents unavailable: archival did not complete.")
+                continue
+            if callable(getFile) and attachment is None:
+                unattached.append(record)
                 continue
 
             try:
@@ -1419,6 +1408,14 @@ class pglActionable(pglTraitSettings):
                     f"Could not display {stream} for invocation {invocationID}: {error}",
                     level=1,
                 )
+
+        if unattached:
+            # where they were archived: the log archive (actionLogs) if one is there, else the folder of the first
+            paths = [Path(record["localPath"]) for record in unattached if record.get("localPath")]
+            where = next((path for path in paths if path.parent.name == "actionLogs"), paths[0] if paths else None)
+            pglMessages.print(f"Contents of {len(unattached)} log{'s' if len(unattached) != 1 else ''} not shown: they are not attached here. "
+                              "A raw checkpoint (saveRawSession) keeps the acquisition, not the logs of the action that loaded it."
+                              + (f" They were archived on the computer that ran the action (e.g. {Path(where).parent})." if where else ""))
 
         if not showLogs and any(record.get("archiveStatus") == "archived" for _, _, record in records):
             pglMessages.print(f"Show contents: session.history({actionIndex}, showLogs=True), or add tail=50 for the last lines")
@@ -3260,7 +3257,39 @@ class pglAction(pglActionable):
         check whether the action is configured or not
         '''
         return self.status.value >= pglActionStatus.CONFIGURED.value
-        
+
+    # =====================================================================
+    def _logFolder(self, sessions):
+        """Where one run of this action keeps its logs (console transcripts, command logs, the commands run): a new unsaved area of
+        the session cache (_pglCache.newUnsavedArea), so they are listed and cleared with the cache's other files. When the session
+        is saved, its logs are saved with it and linked into its folder in the cache, and the area is removed. The cache is the
+        action's cacheDirectory, else the one an input session was loaded through, else the database settings' cacheDir. None
+        (a temporary folder is used) if none is a local folder or the area cannot be made."""
+        from .pglStorage import _pglCache
+
+        cache = None
+        directory = getattr(self, "cacheDirectory", None)
+        if directory: cache = _pglCache.at(directory)
+        for session in sessions if cache is None else ():
+            target = getattr(getattr(session, "filesystem", None), "_fileCache", None)
+            if target is not None:
+                cache = target[0]
+                break
+        if cache is None and not directory:
+            from .pglDatabase import pglDatabase
+            try:
+                with pglMessages.collectWarnings(): settings = pglDatabase.getSettings()
+            except Exception:
+                settings = None
+            if getattr(settings, "cacheDir", None): cache = _pglCache.at(settings.cacheDir)
+        if cache is None: return None
+        try:
+            _, path = cache.newUnsavedArea(f"logs of {self.name}")
+        except Exception as error:
+            pglMessages.warning(f"Could not make a folder for the logs of {self.name} in the cache {cache.root} ({error}); they go in a temporary folder.", level=1)
+            return None
+        return path / "logs"
+
     @actionProgress
     def run(self, *args, **kwargs):
         """Execute with provenance, live console output, and saved transcripts.
@@ -3322,7 +3351,9 @@ class pglAction(pglActionable):
         result = None
         contextToken = None
         logRecipients = []
-        capture = pglActionConsoleCapture(getattr(self, "cacheDirectory", None))
+        # this run's logs (console transcripts, command logs, the commands run) go in one folder of the session cache
+        logFolder = self._logFolder(inputActionables)
+        capture = pglActionConsoleCapture(logFolder)
 
         def appendEntry(owner):
             """Preserve external logs and attach this exact history object."""
@@ -3330,7 +3361,7 @@ class pglAction(pglActionable):
                 logRecipients.append(owner)
 
                 try:
-                    entry._preserveLogs(owner, cacheDirectory=getattr(self, "cacheDirectory", None))
+                    entry._preserveLogs(owner, folder=logFolder)
                 except Exception as error:
                     pglMessages.warning(
                         f"Could not preserve all external-command logs for action {self.name}: {error}",
@@ -3478,7 +3509,7 @@ class pglAction(pglActionable):
                         # Preserve external-command logs even without a session.
                         if not logRecipients:
                             try:
-                                entry._preserveLogs(self, cacheDirectory=getattr(self, "cacheDirectory", None))
+                                entry._preserveLogs(self, folder=logFolder)
                             except Exception as error:
                                 pglMessages.warning(f"Could not preserve action logs: {error}", level=1)
 
@@ -3534,7 +3565,7 @@ class pglAction(pglActionable):
 
                     # the external-command records, now final, go to an attached file rather than history
                     try:
-                        entry._archiveExecutionRecords(owners, cacheDirectory=getattr(self, "cacheDirectory", None))
+                        entry._archiveExecutionRecords(owners, folder=logFolder)
                     except Exception as error:
                         pglMessages.warning(f"Could not move the external-command records of action {self.name} out of its history; they stay in it. {type(error).__name__}: {error}", level=1)
 
