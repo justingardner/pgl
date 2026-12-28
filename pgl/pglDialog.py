@@ -6609,7 +6609,7 @@ class _pglProgressWindow(QWidget):
 
     # =====================================================================
     def setStep(self, start, end, status):
-        self.step = (start, end)
+        self.step, self.stepStatus = (start, end), status
         self.bar.setValue(int(round(1000 * start)))
         self.status.setText(status + (" (stopping after this step)" if self.stopping else ""))
 
@@ -6652,6 +6652,11 @@ class _pglProgressWindow(QWidget):
         self.cancelButton.setText("Close")
         self.cancelButton.setEnabled(True)
         self.cancelButton.setDefault(True)
+        # it has stopped: the window says so, so the note that it is waiting goes
+        box, self.stoppingBox = getattr(self, "stoppingBox", None), None
+        if box is not None:
+            try: box.close()
+            except RuntimeError: pass  # closed already
         self.raise_()
 
     # =====================================================================
@@ -6670,6 +6675,25 @@ class _pglProgressWindow(QWidget):
         self.cancelButton.setText("Stopping…")
         self.cancelButton.setEnabled(False)
         self.status.setText(self.status.text() + " (stopping after this step)")
+        # it stops only between steps: if still waiting a while later, say what for (showStoppingNote)
+        QTimer.singleShot(self.STOPPING_NOTE_MS, self.showStoppingNote)
+
+    # =====================================================================
+    # how long after Cancel the work may still be finishing its step before a note says what it waits for
+    STOPPING_NOTE_MS = 5_000
+
+    def showStoppingNote(self):
+        """Still stopping (Cancel pressed STOPPING_NOTE_MS ago): say what it waits for (e.g. a session being saved), in a
+        note that does not block the window and closes when it has stopped (finish)."""
+        if not self.running or not self.stopping or getattr(self, "stoppingBox", None) is not None: return
+        step = (getattr(self, "stepStatus", "") or "").rstrip("…. ")
+        box = QMessageBox(QMessageBox.Information, "Stopping", "Waiting for the current step to finish before stopping.", QMessageBox.Ok, self)
+        box.setInformativeText((f"{step}.\n\n" if step else "") + "A step is never cut short, so nothing is left half done; nothing after it is done. "
+                               "This window says when it has stopped.")
+        box.setWindowModality(Qt.NonModal)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.show()
+        self.stoppingBox = box
 
     # =====================================================================
     def closeEvent(self, event):
