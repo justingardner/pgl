@@ -20,6 +20,307 @@ from .pglPipeline import pglAction, pglDeferredAction, pglProductSelector
 
 
 ################################################################
+# No alignment scan is set (yet)
+################################################################
+class _pglNoAlignmentScan(ValueError):
+    """The session has no alignment scan. At configure time an earlier queued mriSetAlignmentScan may still set it,
+    so configure() only notes it; when the action runs, it stops."""
+
+
+# ==============================================================
+def _noteNoAlignmentScanYet(actionName):
+    """Print, at configure time, that the alignment scan is resolved when the action runs."""
+    pglMessages.message(f"{actionName}: the session has no alignment scan yet. The action is queued; it uses the alignment scan set when it runs "
+                        "(queue pglActionsMRI.mriSetAlignmentScan before it), and stops if there is none then.")
+
+
+################################################################
+# Shared steps of the FreeSurfer and FastSurfer actions
+################################################################
+class _pglSurfaceReconstruction:
+    """Shared steps of pglActionsMRI.mriFreeSurfer and mriFastSurfer (a mixin, not an action itself).
+
+    Both make the same four products from a FreeSurfer subject folder, so
+    later actions use them the same way whichever tool made them:
+        anatomy: the conformed anatomy the surfaces were built on (orig.mgz)
+            and related volumes (rawavg, T1, brainmask, norm), with the
+            matrices between voxels, scanner RAS and FreeSurfer's tkregister
+            RAS in the product metadata.
+        segmentation: aseg, aparc+aseg, ribbon, wm and the statistics.
+        surfaces: white and pial (and inflated, sphere, curvature, thickness)
+            surfaces and the parcellation labels, with a figure of the white
+            and pial outlines on slices.
+        freesurferSubject: the whole subject folder as a .tar.gz, for
+            FreeSurfer's own programs.
+    """
+
+    productKinds = {"anatomy": "freesurferAnatomy", "segmentation": "freesurferSegmentation", "surfaces": "freesurferSurfaces", "freesurferSubject": "freesurferSubject"}
+    # Files kept in each product when the run made them (paths in the subject folder); the first of each is required.
+    productFiles = {
+        "anatomy": ("mri/orig.mgz", "mri/rawavg.mgz", "mri/T1.mgz", "mri/brainmask.mgz", "mri/norm.mgz", "mri/nu.mgz", "mri/orig_nu.mgz", "mri/mask.mgz", "mri/transforms/talairach.xfm"),
+        "segmentation": ("mri/aseg.mgz", "mri/aparc+aseg.mgz", "mri/aparc.a2009s+aseg.mgz", "mri/aparc.DKTatlas+aseg.mgz", "mri/aparc.DKTatlas+aseg.deep.mgz", "mri/aparc.DKTatlas+aseg.mapped.mgz",
+                         "mri/wmparc.mgz", "mri/ribbon.mgz", "mri/lh.ribbon.mgz", "mri/rh.ribbon.mgz", "mri/wm.mgz", "mri/filled.mgz",
+                         "stats/aseg.stats", "stats/wmparc.stats", "stats/lh.aparc.stats", "stats/rh.aparc.stats", "stats/lh.aparc.DKTatlas.stats", "stats/rh.aparc.DKTatlas.stats"),
+        "surfaces": tuple(f"surf/{hemi}.{name}" for name in ("white", "pial", "orig", "smoothwm", "inflated", "sphere", "sphere.reg", "thickness", "curv", "sulc", "area") for hemi in ("lh", "rh"))
+                    + tuple(f"label/{hemi}.{name}" for name in ("aparc.annot", "aparc.DKTatlas.annot", "aparc.a2009s.annot", "cortex.label") for hemi in ("lh", "rh")),
+    }
+    requiredFiles = {"anatomy": ("mri/orig.mgz",), "segmentation": ("mri/aseg.mgz",), "surfaces": ("surf/lh.white", "surf/rh.white", "surf/lh.pial", "surf/rh.pial")}
+
+    # ==============================================================
+    def _plan(self, session):
+        """The input scan: inputScan, else the session's alignment scan; a single-volume image."""
+        from .pglSession import pglSession
+
+        if not isinstance(session, pglSession) or session.mri is None or not session.mri.scans:
+            raise ValueError("A surface reconstruction needs a session with MRI scans.")
+        scans = list(session.mri.scans)
+        if self.inputScan is not None:
+            if not 0 <= self.inputScan < len(scans): raise ValueError(f"inputScan {self.inputScan} is out of range; valid scans are 0 through {len(scans) - 1}.")
+            index, source = self.inputScan, "inputScan"
+        else:
+            index = session.mri.getAlignmentScan()
+            if index is None: raise _pglNoAlignmentScan("The session has no alignment scan to reconstruct. Run pglActionsMRI.mriSetAlignmentScan first (it chooses the T1-weighted anatomy), or set inputScan.")
+            source = "alignmentScan"
+            # an MP2RAGE INV2 aligns well but has little gray/white contrast: reconstruct its UNI image (same grid) instead
+            uniIndex = self._mp2rageUNI(scans, index)
+            if uniIndex is not None: index, source = uniIndex, "alignmentScanUNI"
+        summary = scans[index].getScanSummary(readHeaders=True)
+        dims = summary["scanDims"]
+        if dims is None: raise ValueError(f"The size of scan {index} is unknown: its NIfTI header could not be read.")
+        if dims[3] > 1: raise ValueError(f"Scan {index} is a time series ({dims[3]} volumes); a reconstruction needs a single T1-weighted anatomy.")
+        voxel = [float(value) for value in (summary["voxelDims"] or [1.0, 1.0, 1.0])[:3]]
+        highResolution = min(voxel) < 0.95 if self.highResolution is None else bool(self.highResolution)
+        name = (scans[index].name or f"Scan {index}").replace("\n", " ").replace("\r", " ").split(": ")[0]
+        return {"scanIndex": index, "scanUUID": scans[index].uuid, "name": name, "source": source, "shape": [int(value) for value in dims[:3]], "voxelMM": voxel, "highResolution": highResolution}
+
+    # ==============================================================
+    @staticmethod
+    def _mp2rageUNI(scans, index):
+        """The index of the MP2RAGE UNI image on the same voxel grid as scan index when that scan is an MP2RAGE INV2, preferring
+        the denoised UNI-DEN image; None otherwise."""
+        import numpy as np
+
+        def kind(scan):
+            sidecar = scan.sidecar or {}
+            text = " ".join(str(value) for value in (scan.name, sidecar.get("SeriesDescription"), sidecar.get("ProtocolName")) if value).lower()
+            return text, pglActionsMRI.exportBIDS._anatomyKindFromText(text)
+
+        def grid(scan):
+            summary = scan.getScanSummary(readHeaders=True)
+            if summary["scanDims"] is None or summary.get("qform") is None: return None
+            return [int(value) for value in summary["scanDims"][:3]], np.asarray(summary["qform"], dtype=float)
+
+        if kind(scans[index])[1] != ("MP2RAGE", (("inv", "2"),)): return None
+        reference = grid(scans[index])
+        if reference is None: return None
+        matches = []
+        for candidate, scan in enumerate(scans):
+            text, candidateKind = kind(scan)
+            if candidateKind != ("UNIT1", ()): continue
+            other = grid(scan)
+            if other is None or other[0] != reference[0] or not np.allclose(other[1], reference[1], atol=1e-3): continue
+            matches.append((0 if "den" in text else 1, candidate))
+        return min(matches)[1] if matches else None
+
+    # ==============================================================
+    def _printPlan(self, plan, tool, details):
+        pglMessages.printHeader(f"{tool} plan")
+        size = "×".join(str(value) for value in plan["shape"])
+        voxel = "×".join(f"{value:g}" for value in plan["voxelMM"])
+        source = {"alignmentScan": "the session's alignment scan", "alignmentScanUNI": "the UNI image of the session's alignment scan, an MP2RAGE INV2"}.get(plan["source"], "inputScan")
+        pglMessages.print(f"Reconstruct scan {plan['scanIndex']}: {plan['name']} ({size}, {voxel} mm voxels; {source})")
+        pglMessages.print(f"  {'Keeps its sub-millimeter voxels' if plan['highResolution'] else 'Resampled to 1 mm voxels'}; subject {self.subjectID!r}; {details}.")
+        pglMessages.print(f"  Products: anatomy, segmentation, surfaces, freesurferSubject{' (and set as the canonical anatomy)' if self.setCanonical else ''}.")
+
+    # ==============================================================
+    def _reconstruct(self, session, tool, runReconstruction, toolVersion, settings):
+        """Run the reconstruction on the planned scan, then attach and register the products. Returns the products by name."""
+        plan = self._plan(session)
+        self._printPlan(plan, tool, settings)
+        self._executionApplication = {"schemaVersion": 1, "operation": "surfaceReconstruction", "tool": tool, "applicationStatus": "notStarted", "scanIndex": plan["scanIndex"], "scanUUID": plan["scanUUID"]}
+
+        source = pglActionsMRI._resolveImageSource(session, {"schemaVersion": 1, "kind": "acquisition", "scanUUID": plan["scanUUID"]})
+        workspace = session._workingFolder(tool.lower())
+        subjects = workspace / "subjects"
+        result = runReconstruction(source["localPath"], subjects, plan["highResolution"], workspace)
+        if result is None: raise RuntimeError(f"{tool} did not finish.")
+        subjectDirectory = subjects / self.subjectID
+
+        inputRecord = {"scanIndex": plan["scanIndex"], "scanUUID": plan["scanUUID"], "name": plan["name"], "sourceStageID": source.get("sourceStageID"), "voxelMM": plan["voxelMM"], "selectedBy": plan["source"]}
+        products = self._registerProducts(session, subjectDirectory, workspace, tool=tool, toolVersion=toolVersion, inputRecord=inputRecord, highResolution=plan["highResolution"], settings=settings, invocationIDs=[result.invocationID])
+
+        productIDs = {name: record["productID"] for name, record in products.items()}
+        if self.setCanonical:
+            session.mri.canonicalAnatomy = {"schemaVersion": 1, "tool": tool, "toolVersion": toolVersion, "subjectID": self.subjectID, "scanUUID": plan["scanUUID"], "productIDs": productIDs}
+        self._executionApplication.update(applicationStatus="applied", productIDs=productIDs, canonical=bool(self.setCanonical))
+        self._productIDs = productIDs
+        return products
+
+    # ==============================================================
+    @staticmethod
+    def _attachmentName(session, productName, role):
+        """A new session attachment name for a product file, versioned when the name is taken."""
+        name = f"{productName}_{role.replace('/', '_')}"
+        extension = next((ending for ending in (".tar.gz", ".nii.gz", ".mgz", ".annot", ".stats", ".label", ".png", ".xfm") if name.endswith(ending)), "")
+        stem = name[:len(name) - len(extension)]
+        candidate, suffix = name, 2
+        while candidate in session.derivedFiles:
+            candidate = f"{stem}_v{suffix}{extension}"
+            suffix += 1
+        return candidate
+
+    # ==============================================================
+    def _attach(self, session, productName, role, path, mediaType="application/octet-stream"):
+        """Attach one file (following symlinks, such as lh.pial) and return its attachment name."""
+        from .pglExternalTools import pglExternalTool
+
+        path = path.resolve()
+        name = self._attachmentName(session, productName, role)
+        identity = pglExternalTool._fileIdentity(path)
+        session.addDerivedFile(name, path, mediaType=mediaType)
+        if any(session.derivedFiles[name][key] != identity[key] for key in ("sha256", "size_bytes")):
+            raise ValueError(f"{role} changed while it was attached.")
+        return name
+
+    # ==============================================================
+    @staticmethod
+    def _coordinates(subjectDirectory):
+        """The matrices of the subject's orig.mgz: voxels to scanner RAS, voxels to tkregister RAS, and tkregister to scanner RAS."""
+        import nibabel as nib
+        import numpy as np
+
+        image = nib.load(str(subjectDirectory / "mri" / "orig.mgz"))
+        vox2ras, vox2rasTkr = image.header.get_vox2ras(), image.header.get_vox2ras_tkr()
+        return {
+            "frame": "FreeSurfer orig.mgz",
+            "shape": [int(value) for value in image.shape[:3]],
+            "orientation": "".join(nib.aff2axcodes(vox2ras)),
+            "vox2ras": vox2ras.tolist(),
+            "vox2rasTkr": vox2rasTkr.tolist(),
+            "tkrToScanner": (vox2ras @ np.linalg.inv(vox2rasTkr)).tolist(),
+            "note": "Surface vertices are in tkregister RAS; scanner RAS = tkrToScanner · tkrRAS = vox2ras · inv(vox2rasTkr) · tkrRAS. Scanner RAS is the frame of the input anatomy.",
+        }
+
+    # ==============================================================
+    def _registerProducts(self, session, subjectDirectory, workspace, *, tool, toolVersion, inputRecord, highResolution, settings, invocationIDs):
+        """Attach each product's files and register the four products, replacing earlier ones with the same names."""
+        import tarfile
+
+        from .pglPipeline import pglActionStatus
+
+        coordinates = self._coordinates(subjectDirectory)
+        common = {"schemaVersion": 1, "operation": "surfaceReconstruction", "tool": tool, "toolVersion": toolVersion, "subjectID": self.subjectID, "inputScan": inputRecord, "highResolution": highResolution, "settings": settings, "coordinates": coordinates}
+
+        pending = {}
+        for productName, roles in self.productFiles.items():
+            missing = [role for role in self.requiredFiles[productName] if not (subjectDirectory / role).exists()]
+            if missing: raise ValueError(f"{tool} did not make {', '.join(missing)}.")
+            pending[productName] = [(role, subjectDirectory / role, "application/octet-stream") for role in roles if (subjectDirectory / role).exists()]
+
+        pglMessages.message("Drawing the white and pial surfaces on slices")
+        figure = workspace / "surfaces.png"
+        self._surfaceFigure(subjectDirectory, figure, title=f"{tool}: white (yellow) and pial (red) surfaces, scan {inputRecord['scanIndex']} ({inputRecord['name']})")
+        pending["surfaces"].append(("figures/surfaces.png", figure, "image/png"))
+
+        pglMessages.message(f"Archiving the subject folder {subjectDirectory.name}")
+        archive = workspace / f"{self.subjectID}.tar.gz"
+        with tarfile.open(archive, "w:gz", compresslevel=6) as bundle: bundle.add(subjectDirectory, arcname=self.subjectID)
+        pending["freesurferSubject"] = [(f"{self.subjectID}.tar.gz", archive, "application/gzip")]
+
+        products = {}
+        for productName, items in pending.items():
+            files = {role: self._attach(session, productName, role, path, mediaType) for role, path, mediaType in items}
+            kind = self.productKinds[productName]
+            previous = next((record["productID"] for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS for record in entry.actionProducts
+                             if record.get("name") == productName and record.get("kind") == kind and record.get("recordStatus") == "committed"), None)
+            metadata = {**common, "product": productName}
+            if productName == "surfaces": metadata["supportArtifacts"] = [{"role": "figures/surfaces.png", "relativePath": "figures/surfaces.png"}]
+            if productName == "freesurferSubject": metadata["archive"] = {"role": f"{self.subjectID}.tar.gz", "format": "tar.gz", "topFolder": self.subjectID}
+            labels = {"anatomy": f"{tool} anatomy", "segmentation": f"{tool} segmentation", "surfaces": f"{tool} surfaces", "freesurferSubject": f"{tool} subject folder"}
+            products[productName] = self.registerProduct(productName, kind, session=session, files=files, metadata=metadata, invocationIDs=invocationIDs, supersedesProductID=previous, label=labels[productName])
+        return products
+
+    # ==============================================================
+    @staticmethod
+    def _surfaceFigure(subjectDirectory, path, *, title):
+        """Draw the white (yellow) and pial (red) outlines on coronal, axial and sagittal slices of the subject's T1 (or orig)."""
+        import nibabel as nib
+        import numpy as np
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.collections import LineCollection
+        from matplotlib.figure import Figure
+
+        from .pglMRI import pglMRISurface
+
+        mri = subjectDirectory / "mri"
+        image = nib.load(str(mri / "T1.mgz" if (mri / "T1.mgz").exists() else mri / "orig.mgz"))
+        volume = np.asarray(image.dataobj, dtype=np.float32)
+        worldToVoxel = np.linalg.inv(image.affine)
+        tkrToScanner = pglMRISurface.tkrToScanner(mri / "orig.mgz")
+        surfaces = [(pglMRISurface.load(subjectDirectory / "surf" / f"{hemi}.{name}", tkrToScanner), color) for name, color in (("white", "#ffd400"), ("pial", "#ff2a2a")) for hemi in ("lh", "rh")]
+
+        segmentation = np.asarray(nib.load(str(mri / "aseg.mgz")).dataobj) if (mri / "aseg.mgz").exists() else volume > np.percentile(volume, 75)
+        inside = np.argwhere(segmentation > 0)
+        low, high = inside.min(axis=0), inside.max(axis=0)
+        codes = nib.aff2axcodes(image.affine)
+        axisOf = {letter: next(axis for axis, code in enumerate(codes) if code in pair) for letter, pair in (("x", "LR"), ("y", "AP"), ("z", "SI"))}
+        # Each view: the fixed axis, the image's column and row axes, and whether each runs against the voxel order
+        # (left on the left, superior at the top, anterior at the top of axial and on the right of sagittal slices).
+        views = [("Coronal", axisOf["y"], axisOf["x"], axisOf["z"]), ("Axial", axisOf["z"], axisOf["x"], axisOf["y"]), ("Sagittal", axisOf["x"], axisOf["y"], axisOf["z"])]
+        flipColumn = {axisOf["x"]: codes[axisOf["x"]] == "L", axisOf["y"]: codes[axisOf["y"]] == "P"}
+        flipRow = {axisOf["z"]: codes[axisOf["z"]] == "S", axisOf["y"]: codes[axisOf["y"]] == "A"}
+
+        finite = volume[segmentation > 0]
+        vmax = float(np.percentile(finite, 99.5)) if finite.size else float(volume.max() or 1)
+        columns = 4
+        figure = Figure(figsize=(12, 9.6))
+        FigureCanvasAgg(figure)
+        for row, (viewName, fixed, columnAxis, rowAxis) in enumerate(views):
+            positions = np.linspace(low[fixed], high[fixed], columns + 2)[1:-1].round().astype(int)
+            for column, position in enumerate(positions):
+                axis = figure.add_axes([column / columns, 1 - (row + 1) * 0.31 - 0.03, 1 / columns - 0.004, 0.30])
+                index = [slice(None)] * 3
+                index[fixed] = int(position)
+                plane = volume[tuple(index)]
+                remaining = [axis for axis in range(3) if axis != fixed]
+                if remaining.index(rowAxis) != 0: plane = plane.T
+                axis.imshow(plane, cmap="gray", vmin=0, vmax=vmax, interpolation="nearest")
+                segments = []
+                colors = []
+                for surface, color in surfaces:
+                    lines = surface.sliceSegments(worldToVoxel, fixed, float(position))
+                    if len(lines):
+                        segments.append(lines[..., [columnAxis, rowAxis]])
+                        colors += [color] * len(lines)
+                if segments: axis.add_collection(LineCollection(np.concatenate(segments), colors=colors, linewidths=0.6))
+                margin = 8
+                columnRange, rowRange = (low[columnAxis] - margin, high[columnAxis] + margin), (low[rowAxis] - margin, high[rowAxis] + margin)
+                axis.set_xlim(columnRange[::-1] if flipColumn.get(columnAxis) else columnRange)
+                axis.set_ylim(rowRange if flipRow.get(rowAxis) else rowRange[::-1])
+                axis.set_axis_off()
+                axis.text(0.02, 0.97, f"{viewName} {position}", transform=axis.transAxes, color="white", fontsize=8, va="top", bbox={"facecolor": "black", "alpha": 0.6, "edgecolor": "none", "pad": 1.5})
+        figure.suptitle(title, fontsize=11, y=0.995, color="white")
+        figure.savefig(str(path), dpi=150, facecolor="black")
+
+    # ==============================================================
+    def _showSurfaceFigure(self, session):
+        """Show the surface figure in a notebook, or say where it is."""
+        productID = (getattr(self, "_productIDs", None) or {}).get("surfaces")
+        product = session.getProduct(productID=productID) if productID else None
+        path = product.getFile("figures/surfaces.png") if product is not None else None
+        if path is None: return
+        try:
+            from IPython import get_ipython
+            from IPython.display import Image, display
+            if get_ipython() is not None:
+                display(Image(filename=str(path)))
+                return
+        except ImportError:
+            pass
+        pglMessages.message(f"Surface figure: {path}")
+
+
+################################################################
 # MRI actions
 ################################################################
 class pglActionsMRI(pglActionCollection):
@@ -5052,75 +5353,53 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if figures: plt.show(block=False)
 
     ################################################################
-    # Compute a brain mask with AFNI and carry it to each scan
+    # Choose the scan used for alignments
     ################################################################
-    class mriBrainMaskAFNI(pglAction):
-        """Compute a brain mask in one scan and carry it to other scans.
+    class mriSetAlignmentScan(pglAction):
+        """Set the session's alignment scan: the anatomy other scans are aligned and masked through.
 
-        The mask is computed with AFNI in one scan:
-            With maskScan=None (default), the scan is chosen when the action
-            runs, from the scans' headers (see _chooseMaskScan). Only single-
-            volume images that cover the scans being masked are considered,
-            not localizers, B1 maps, phase images or the MP2RAGE UNI image
-            and T1 map (noisy background). T1-weighted images come first
-            (by name, or a 3D inversion recovery with short TE), then the
-            highest resolution among those covering the scans about as well
-            as the best, then the most coverage. The choice and the reasons
-            are printed in the log and kept in the product (maskSource).
-            If no scan qualifies, the action stops; set maskScan.
-            A scan given as maskScan is used as is: an EPI uses its current
-            data (the latest committed replacement, such as motion-corrected
-            data, otherwise raw), averaged over time; an anatomy uses its
-            acquisition image. For an MP2RAGE, choose the INV2 image.
+        The alignment scan is stored in the session (session.mri.alignmentScan;
+        read it with session.mri.getAlignmentScan()) and saved with it. Actions
+        that need a reference anatomy use it unless told otherwise:
+        pglActionsMRI.mriBrainMaskAFNI computes its mask there, and alignment
+        to a FreeSurfer anatomy registers it and carries the result to the
+        scans acquired with it.
 
-        method="automask" (default) uses 3dAutomask, which keeps the scalp
-        on a T1 image and so gives a generous mask. method="skullstrip" uses
-        3dSkullStrip, which keeps brain only but is slower.
+        With scan=None (default), the scan is chosen when the action runs,
+        from the scans' headers: only single-volume images that cover the
+        functional scans are considered, not localizers, B1 maps, phase images
+        or the MP2RAGE UNI image and T1 map (noisy background). T1-weighted
+        images come first (by name, or a 3D inversion recovery with short TE),
+        then the highest resolution among those covering the scans about as
+        well as the best, then the most coverage. The choice and the reasons
+        are printed and kept in the session history. If no scan qualifies,
+        the action stops; set scan. For an MP2RAGE, the INV2 image is chosen.
 
-        Each scan in scanIndices gets its own mask on its own voxel grid.
-        For every voxel of that scan, its qform gives the position in magnet
-        space, and the inverse qform of the mask scan gives the nearest mask
-        voxel. Positions outside the mask scan count as outside the mask.
-        Qforms record where the scanner placed each image, so head motion
-        between the mask scan and a scan is not accounted for.
+        scanIndices are the scans the alignment scan must cover; None uses the
+        scans matched to runs, or every time series when none are matched.
 
-        The product holds a uint8 NIfTI mask for each scan, the mask on the
-        mask scan's grid, and a figure for each: every slice, with voxels
-        inside the mask tinted green and outside red. product.display()
-        shows the figures with a menu to choose the scan.
-
-        Configuring with a session prints the plan as a preview; the mask
-        scan and the scans are chosen again when it runs. Running again with
-        the same outputName replaces the earlier mask; history keeps the
-        earlier version.
+        Configuring with a session prints the choice as a preview; it is made
+        again when the action runs, from the session as it is then.
 
         Usage:
-            session.configure(pglActionsMRI.mriBrainMaskAFNI)
+            session.configure(pglActionsMRI.mriSetAlignmentScan)
             session = session.run()
-            session.getProduct("brainMask").display()
+            session.mri.getAlignmentScan()
         """
 
-        maskScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to compute the mask in: an EPI (current data averaged over time) or an anatomy. None chooses one when it runs (a T1-weighted, high-resolution, single-volume scan covering the scans).")
-        scanIndices = Union([Int(min=0), List(Int(min=0))], default_value=None, allow_none=True, help="Scan or list of scans to make masks for. None uses all scans matched to runs.")
-        method = Enum(["automask", "skullstrip"], default_value="automask", help="AFNI method: automask (3dAutomask) or skullstrip (3dSkullStrip).")
-        dilate = Int(1, min=0, help="Number of voxels to grow the AFNI mask by.")
-        outputName = Unicode("brainMask", help="Name of the brain-mask product.")
-        outputLabel = Unicode("Brain mask", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
-        showMask = Bool(True, help="Display the mask figures after success.")
-        afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory.")
-        timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for each AFNI command.")
+        scan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to use for alignments. None chooses one when it runs (a T1-weighted, high-resolution, single-volume anatomy covering the functional scans).")
+        scanIndices = Union([Int(min=0), List(Int(min=0))], default_value=None, allow_none=True, help="Scan or list of scans the alignment scan must cover. None uses the scans matched to runs, or every time series when none are matched.")
 
-        # a candidate mask scan must cover at least this fraction of every scan being masked (voxel centers inside its
-        # field of view): an anatomy often has a narrower field of view than an EPI (air beside the head), a slab far less
+        # a candidate must cover at least this fraction of every scan it must cover (voxel centers inside its field of view):
+        # an anatomy often has a narrower field of view than an EPI (air beside the head), a slab far less
         minimumCoverage = 0.6
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
-            self.version = "1.1"
-            self._productID = None
+            self.version = "1.0"
 
         ################################################################
-        # Configure: a preview of the plan
+        # Configure: a preview of the choice
         ################################################################
         def configure(self, *, session=None, **kwargs) -> None:
             from .pglPipeline import pglActionStatus
@@ -5130,52 +5409,51 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if session is None:
                 super().configure()
                 return
-
-            # a preview only: the mask scan (when maskScan is None) and the scans are chosen again when it runs
+            # a preview only: the scan is chosen again when the action runs
             try:
-                plan = self._plan(session)
+                choice = self._choose(session)
             except (TypeError, ValueError) as error:
-                pglMessages.warning(f"mriBrainMaskAFNI: {error}")
+                pglMessages.warning(f"mriSetAlignmentScan: {error}")
                 return
-
-            self._printPlan(plan)
+            self._printChoice(choice)
             super().configure(session=session)
 
         ################################################################
-        # Resolve the mask scan and the scans that receive masks
+        # Resolve the scans to cover and choose the alignment scan
         ################################################################
-        def _plan(self, session):
+        def _choose(self, session):
             from .pglSession import pglSession
 
             if not isinstance(session, pglSession) or session.mri is None or not session.mri.scans:
-                raise ValueError("A brain mask needs a session with MRI scans.")
+                raise ValueError("An alignment scan needs a session with MRI scans.")
             scans = list(session.mri.scans)
-            if self.maskScan is not None and not 0 <= self.maskScan < len(scans):
-                raise ValueError(f"maskScan {self.maskScan} is out of range; valid scans are 0 through {len(scans) - 1}.")
-
             if self.scanIndices is None:
                 matches = session.getScanRunMatches() if session.scanRunCorrespondence is not None else []
-                if not matches:
-                    raise ValueError("No scans are matched to runs. Supply scanIndices, or match them first with pglActionsMRI.matchScansToRuns.")
-                indices = [scanIndex for scanIndex, _ in matches]
-            elif isinstance(self.scanIndices, int):
-                indices = [self.scanIndices]
+                targets = [scanIndex for scanIndex, _ in matches]
+                if not targets:
+                    targets = [index for index, scan in enumerate(scans) if ((self._safeSummary(scan) or {}).get("scanDims") or [0, 0, 0, 1])[3] > 1]
             else:
-                indices = list(self.scanIndices)
-            pglActionsMRI._selectAcquisitionScans(session.mri, indices)
+                targets = [self.scanIndices] if isinstance(self.scanIndices, int) else list(self.scanIndices)
+            for index in targets:
+                if not 0 <= index < len(scans): raise ValueError(f"scanIndices contains {index}; valid scans are 0 through {len(scans) - 1}.")
 
-            def describe(index):
-                dims = self._scanSummary(scans[index], index)["scanDims"]
-                return {"scanIndex": index, "scanUUID": scans[index].uuid, "name": scans[index].name.replace("\n", " ").replace("\r", " "), "shape": [int(value) for value in dims[:3]], "nVolumes": int(dims[3])}
-
-            if self.maskScan is None:
-                selection = self._chooseMaskScan(session, indices)
-                mask = describe(selection["scanIndex"])
+            if self.scan is None:
+                selection = self._chooseAlignmentScan(session, targets)
+                index = selection["scanIndex"]
             else:
-                selection = {"automatic": False}
-                mask = describe(self.maskScan)
-            mask["selection"] = selection
-            return {"mask": mask, "scans": [describe(index) for index in indices]}
+                if not 0 <= self.scan < len(scans): raise ValueError(f"scan {self.scan} is out of range; valid scans are 0 through {len(scans) - 1}.")
+                index, selection = self.scan, {"automatic": False}
+            name = (scans[index].name or f"Scan {index}").replace("\n", " ").replace("\r", " ").split(": ")[0]
+            return {"scanIndex": index, "scanUUID": scans[index].uuid, "name": name, "targets": targets, "selection": selection}
+
+        # ==============================================================
+        @staticmethod
+        def _safeSummary(scan):
+            """The scan's header summary, or None when its header cannot be read."""
+            try:
+                return scan.getScanSummary(readHeaders=True)
+            except Exception:
+                return None
 
         # ==============================================================
         @staticmethod
@@ -5186,14 +5464,14 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             return summary
 
         ################################################################
-        # Choose the scan to compute the mask in, from the scans' headers
+        # Choose the alignment scan, from the scans' headers
         ################################################################
         @classmethod
-        def _chooseMaskScan(cls, session, targets):
-            """Choose the scan to compute the mask in for the scans in targets, from headers only.
+        def _chooseAlignmentScan(cls, session, targets):
+            """Choose the alignment scan for the scans in targets, from headers only.
 
             Considered: single-volume images, not localizers, B1 maps, phase images or the MP2RAGE UNI image and T1 map (their
-            noisy background defeats the mask), with a coded qform, covering at least minimumCoverage of every target scan.
+            noisy background defeats masks and registration), with a coded qform, covering at least minimumCoverage of every target scan.
             Ranked by contrast (T1-weighted first, then other anatomies, then unknown), then, among the scans covering the targets
             within 0.1 of the best coverage, the smallest voxels, then the most coverage. Returns the selection record kept in the
             product: the scan, why, and the leading candidates. Raises ValueError, with why each scan was not used, when none qualifies.
@@ -5219,7 +5497,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if dims[3] > 1 or any(size > 1 for size in summary["extraDims"]):
                     rejected.append((index, name, f"{dims[3]} volumes"))
                     continue
-                rank, contrast = cls._maskContrast(scan)
+                rank, contrast = cls._scanContrast(scan)
                 if rank is None:
                     rejected.append((index, name, contrast))
                     continue
@@ -5229,25 +5507,25 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                     continue
                 coverage = cls._coverage(grid, targetGrids)
                 if coverage is not None and coverage < cls.minimumCoverage:
-                    rejected.append((index, name, f"covers only {coverage:.0%} of the scans to mask"))
+                    rejected.append((index, name, f"covers only {coverage:.0%} of the scans it must cover"))
                     continue
                 candidates.append({"scanIndex": index, "name": name, "contrast": contrast, "rank": rank, "shape": [int(value) for value in dims[:3]], "voxelMM": [round(float(value), 3) for value in voxel], "voxelVolume": math.prod(voxel), "coverage": coverage})
 
             if not candidates:
                 reasons = "; ".join(f"{index} ({name}): {reason}" for index, name, reason in rejected) or "the session has no scans"
-                raise ValueError(f"No scan is suitable to compute the brain mask in. A single-volume anatomy (preferably T1-weighted) covering the scans is needed. Scans: {reasons}. Set maskScan to the scan to use.")
+                raise ValueError(f"No scan is suitable as the alignment scan. A single-volume anatomy (preferably T1-weighted) covering the scans is needed. Scans: {reasons}. Set scan to the scan to use.")
             best = max((candidate["coverage"] or 0.0) for candidate in candidates)
             candidates.sort(key=lambda candidate: (candidate["rank"], (candidate["coverage"] or 0.0) < best - 0.1, round(candidate["voxelVolume"], 2), -(candidate["coverage"] or 0.0), candidate["scanIndex"]))
             chosen = candidates[0]
             voxel = "×".join(f"{value:g}" for value in chosen["voxelMM"])
-            covered = f", covering {chosen['coverage']:.0%} of the scans to mask" if chosen["coverage"] is not None else ""
+            covered = f", covering {chosen['coverage']:.0%} of the scans" if chosen["coverage"] is not None else ""
             others = [{key: candidate[key] for key in ("scanIndex", "name", "contrast", "voxelMM", "coverage")} for candidate in candidates[:5]]
             return {"automatic": True, "scanIndex": chosen["scanIndex"], "reason": f"{chosen['contrast']}, {voxel} mm voxels{covered}", "candidates": others, "notUsed": [{"scanIndex": index, "name": name, "reason": reason} for index, name, reason in rejected]}
 
         # ==============================================================
         @staticmethod
-        def _maskContrast(scan):
-            """(rank, description) of a scan's contrast for computing a mask in: 0 T1-weighted (by name, or a 3D inversion recovery
+        def _scanContrast(scan):
+            """(rank, description) of a scan's contrast as an alignment scan: 0 T1-weighted (by name, or a 3D inversion recovery
             with short TE and TI), 1 another anatomy, 2 unknown; rank None (description says why) for images not to use."""
             import math
             import re
@@ -5306,6 +5584,174 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             return min(fractions) if fractions else None
 
         # ==============================================================
+        def _printChoice(self, choice):
+            pglMessages.printHeader("alignment scan")
+            pglMessages.print(f"Alignment scan {choice['scanIndex']}: {choice['name']}")
+            selection = choice["selection"]
+            if selection.get("automatic"):
+                pglMessages.print(f"  Chosen automatically (scan=None): {selection['reason']}.")
+                for candidate in selection["candidates"][1:]:
+                    covered = f", covers {candidate['coverage']:.0%}" if candidate["coverage"] is not None else ""
+                    pglMessages.print(f"  Also considered {candidate['scanIndex']}: {candidate['name']} ({candidate['contrast']}, {'×'.join(f'{value:g}' for value in candidate['voxelMM'])} mm{covered})")
+                reasons = {}
+                for record in selection["notUsed"]: reasons.setdefault(record["reason"] if "volumes" not in record["reason"] else "time series", []).append(record["scanIndex"])
+                for reason, indices in reasons.items(): pglMessages.print(f"  Not used ({reason}): {', '.join(str(index) for index in indices)}")
+            else:
+                pglMessages.print("  Set explicitly (scan parameter).")
+            if choice["targets"]: pglMessages.print(f"  Covers scans: {', '.join(str(index) for index in choice['targets'])}")
+
+        ################################################################
+        # Store the choice in the session
+        ################################################################
+        def _run(self, session):
+            self._executionApplication = {"schemaVersion": 1, "operation": "setAlignmentScan", "applicationStatus": "notStarted"}
+            try:
+                choice = self._choose(session)
+            except (TypeError, ValueError) as error:
+                self.setError(f"The alignment scan was not set: {error}")
+                return None
+            self._printChoice(choice)
+            previous = session.mri.getAlignmentScan()
+            session.mri.alignmentScan = choice["scanUUID"]
+            self._executionApplication.update(applicationStatus="applied", scanIndex=choice["scanIndex"], scanUUID=choice["scanUUID"], name=choice["name"], previousScanIndex=previous, targets=choice["targets"], selection=choice["selection"])
+            return session
+
+        # ==============================================================
+        def _afterSuccess(self, session):
+            record = self._executionApplication
+            pglMessages.message(f"The alignment scan is now scan {record['scanIndex']} ({record['name']}). Save it with session.saveSession().")
+
+    ################################################################
+    # Compute a brain mask with AFNI and carry it to each scan
+    ################################################################
+    class mriBrainMaskAFNI(pglAction):
+        """Compute a brain mask in one scan and carry it to other scans.
+
+        The mask is computed with AFNI in one scan:
+            With maskScan=None (default), the session's alignment scan
+            (session.mri.getAlignmentScan(), set by
+            pglActionsMRI.mriSetAlignmentScan, which normally chooses a
+            T1-weighted anatomy covering the functional scans). The action
+            stops if none is set; run mriSetAlignmentScan first or set
+            maskScan. The scan used is kept in the product (maskSource).
+            A scan given as maskScan is used as is: an EPI uses its current
+            data (the latest committed replacement, such as motion-corrected
+            data, otherwise raw), averaged over time; an anatomy uses its
+            acquisition image. For an MP2RAGE, choose the INV2 image.
+
+        method="automask" (default) uses 3dAutomask, which keeps the scalp
+        on a T1 image and so gives a generous mask. method="skullstrip" uses
+        3dSkullStrip, which keeps brain only but is slower.
+
+        Each scan in scanIndices gets its own mask on its own voxel grid.
+        For every voxel of that scan, its qform gives the position in magnet
+        space, and the inverse qform of the mask scan gives the nearest mask
+        voxel. Positions outside the mask scan count as outside the mask.
+        Qforms record where the scanner placed each image, so head motion
+        between the mask scan and a scan is not accounted for.
+
+        The product holds a uint8 NIfTI mask for each scan, the mask on the
+        mask scan's grid, and a figure for each: every slice, with voxels
+        inside the mask tinted green and outside red. product.display()
+        shows the figures with a menu to choose the scan.
+
+        Configuring with a session prints the plan as a preview; the mask
+        scan and the scans are resolved again when it runs. Running again with
+        the same outputName replaces the earlier mask; history keeps the
+        earlier version.
+
+        Usage:
+            session.configure(pglActionsMRI.mriSetAlignmentScan)
+            session.configure(pglActionsMRI.mriBrainMaskAFNI)
+            session = session.run()
+            session.getProduct("brainMask").display()
+        """
+
+        maskScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to compute the mask in: an EPI (current data averaged over time) or an anatomy. None uses the session's alignment scan (set by mriSetAlignmentScan).")
+        scanIndices = Union([Int(min=0), List(Int(min=0))], default_value=None, allow_none=True, help="Scan or list of scans to make masks for. None uses all scans matched to runs.")
+        method = Enum(["automask", "skullstrip"], default_value="automask", help="AFNI method: automask (3dAutomask) or skullstrip (3dSkullStrip).")
+        dilate = Int(1, min=0, help="Number of voxels to grow the AFNI mask by.")
+        outputName = Unicode("brainMask", help="Name of the brain-mask product.")
+        outputLabel = Unicode("Brain mask", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
+        showMask = Bool(True, help="Display the mask figures after success.")
+        afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory.")
+        timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for each AFNI command.")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.2"
+            self._productID = None
+
+        ################################################################
+        # Configure: a preview of the plan
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            from .pglPipeline import pglActionStatus
+
+            self.status = pglActionStatus.INITIALIZED
+            self.configureTraits(**kwargs)
+            if session is None:
+                super().configure()
+                return
+
+            # a preview only: the mask scan and the scans are resolved again when it runs (an earlier queued action may set the alignment scan)
+            try:
+                self._printPlan(self._plan(session))
+            except _pglNoAlignmentScan:
+                _noteNoAlignmentScanYet("mriBrainMaskAFNI")
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"mriBrainMaskAFNI: {error}")
+                return
+            super().configure(session=session)
+
+        ################################################################
+        # Resolve the mask scan and the scans that receive masks
+        ################################################################
+        def _plan(self, session):
+            from .pglSession import pglSession
+
+            if not isinstance(session, pglSession) or session.mri is None or not session.mri.scans:
+                raise ValueError("A brain mask needs a session with MRI scans.")
+            scans = list(session.mri.scans)
+            if self.maskScan is not None and not 0 <= self.maskScan < len(scans):
+                raise ValueError(f"maskScan {self.maskScan} is out of range; valid scans are 0 through {len(scans) - 1}.")
+
+            if self.scanIndices is None:
+                matches = session.getScanRunMatches() if session.scanRunCorrespondence is not None else []
+                if not matches:
+                    raise ValueError("No scans are matched to runs. Supply scanIndices, or match them first with pglActionsMRI.matchScansToRuns.")
+                indices = [scanIndex for scanIndex, _ in matches]
+            elif isinstance(self.scanIndices, int):
+                indices = [self.scanIndices]
+            else:
+                indices = list(self.scanIndices)
+            pglActionsMRI._selectAcquisitionScans(session.mri, indices)
+
+            def describe(index):
+                dims = self._scanSummary(scans[index], index)["scanDims"]
+                return {"scanIndex": index, "scanUUID": scans[index].uuid, "name": scans[index].name.replace("\n", " ").replace("\r", " "), "shape": [int(value) for value in dims[:3]], "nVolumes": int(dims[3])}
+
+            if self.maskScan is None:
+                alignmentScan = session.mri.getAlignmentScan()
+                if alignmentScan is None:
+                    raise _pglNoAlignmentScan("The session has no alignment scan to compute the mask in. Run pglActionsMRI.mriSetAlignmentScan first, or set maskScan.")
+                selection = {"automatic": False, "source": "alignmentScan"}
+                mask = describe(alignmentScan)
+            else:
+                selection = {"automatic": False}
+                mask = describe(self.maskScan)
+            mask["selection"] = selection
+            return {"mask": mask, "scans": [describe(index) for index in indices]}
+
+        # ==============================================================
+        @staticmethod
+        def _scanSummary(scan, scanIndex):
+            """The scan's header summary (pglMRIScan.getScanSummary), reading the header from its file when the session holds none."""
+            summary = scan.getScanSummary(readHeaders=True)
+            if summary["scanDims"] is None: raise ValueError(f"The size of scan {scanIndex} is unknown: its NIfTI header could not be read.")
+            return summary
+
+        # ==============================================================
         def _printPlan(self, plan):
             mask = plan["mask"]
             size = lambda record: "×".join(str(value) for value in record["shape"]) + (f", {record['nVolumes']} volumes" if record["nVolumes"] > 1 else "")
@@ -5315,14 +5761,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             # Scan names may end with the source filename after ": ".
             pglMessages.print(f"Compute the mask in scan {mask['scanIndex']}: {mask['name'].split(': ')[0]} ({size(mask)})")
             selection = mask.get("selection") or {}
-            if selection.get("automatic"):
-                pglMessages.print(f"  Chosen automatically (maskScan=None): {selection['reason']}.")
-                for candidate in selection["candidates"][1:]:
-                    covered = f", covers {candidate['coverage']:.0%}" if candidate["coverage"] is not None else ""
-                    pglMessages.print(f"  Also considered {candidate['scanIndex']}: {candidate['name']} ({candidate['contrast']}, {'×'.join(f'{value:g}' for value in candidate['voxelMM'])} mm{covered})")
-                reasons = {}
-                for record in selection["notUsed"]: reasons.setdefault(record["reason"] if "volumes" not in record["reason"] else "time series", []).append(record["scanIndex"])
-                for reason, indices in reasons.items(): pglMessages.print(f"  Not used ({reason}): {', '.join(str(index) for index in indices)}")
+            if selection.get("source") == "alignmentScan": pglMessages.print("  The session's alignment scan (maskScan=None; set by mriSetAlignmentScan).")
             pglMessages.print(f"  Uses its {image}, {tool}, dilated by {self.dilate} voxel(s).")
             pglMessages.print(f"Carry the mask to {len(plan['scans'])} scan(s) by qform, nearest voxel:")
             for record in plan["scans"]:
@@ -5602,6 +6041,204 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             display(widgets.VBox([menu, output]))
             show(first)
             return None
+
+    ################################################################
+    # Gray and white matter surfaces and segmentation with FreeSurfer
+    ################################################################
+    class mriFreeSurfer(_pglSurfaceReconstruction, pglAction):
+        """Reconstruct the cortical surfaces and segment the brain with FreeSurfer's recon-all.
+
+        Runs recon-all -all on one T1-weighted anatomy: inputScan, or with
+        inputScan=None (default) the session's alignment scan (set by
+        pglActionsMRI.mriSetAlignmentScan). The action stops if neither is
+        available. FreeSurfer must be installed and licensed
+        (pglFreeSurfer().install(); pglFreeSurfer.validate()). It takes about
+        2 hours with FreeSurfer 8 and about 24 GB of memory.
+
+        Products (the same as pglActionsMRI.mriFastSurfer makes):
+            anatomy: orig.mgz (the anatomy the surfaces were built on) and
+                rawavg, T1, brainmask, norm, with the matrices between voxels,
+                scanner RAS and FreeSurfer's tkregister RAS in its metadata.
+            segmentation: aseg, aparc+aseg, aparc.a2009s+aseg, wmparc,
+                ribbon, wm, filled and the statistics.
+            surfaces: lh/rh white, pial, orig, smoothwm, inflated, sphere,
+                sphere.reg, thickness, curv, sulc, area and the parcellation
+                labels, with a figure of the white and pial outlines.
+            freesurferSubject: the whole subject folder as a .tar.gz.
+        By default the session's canonical anatomy (session.mri.
+        getCanonicalAnatomy()) is set to these products: the anatomy that
+        other sessions are aligned to. Running again replaces the products;
+        history keeps the earlier ones.
+
+        highResolution=None keeps sub-millimeter voxels (-cm) when the input
+        voxels are smaller than 0.95 mm, and resamples to 1 mm otherwise.
+
+        Usage:
+            session.configure(pglActionsMRI.mriSetAlignmentScan)
+            session.configure(pglActionsMRI.mriFreeSurfer)
+            session = session.run()
+            session.getProduct("surfaces")
+        """
+
+        inputScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to reconstruct (a T1-weighted anatomy). None uses the session's alignment scan (set by mriSetAlignmentScan), or, when that is an MP2RAGE INV2, its UNI image.")
+        subjectID = Unicode("subject", help="FreeSurfer subject name: the subject folder's name in freesurferSubject.")
+        threads = Int(default_value=None, min=1, allow_none=True, help="Threads for recon-all (-threads). None lets recon-all decide.")
+        highResolution = Bool(default_value=None, allow_none=True, help="Keep sub-millimeter voxels (-cm). None: when the input voxels are smaller than 0.95 mm.")
+        threeTesla = Bool(True, help="Use FreeSurfer's 3T atlas and settings (-3T).")
+        extraArguments = List(Unicode(), default_value=[], help="More recon-all options, appended as given.")
+        setCanonical = Bool(True, help="Make these products the session's canonical anatomy (the anatomy other sessions align to).")
+        showSurfaces = Bool(True, help="Show the figure of the surfaces on slices after success.")
+        freesurferDirectory = Unicode(default_value=None, allow_none=True, help="FreeSurfer home folder. None uses the configured or installed FreeSurfer.")
+        timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for recon-all. None has no limit.")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+            self._productIDs = None
+
+        ################################################################
+        # Configure: a preview of the plan
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            from .pglPipeline import pglActionStatus
+
+            self.status = pglActionStatus.INITIALIZED
+            self.configureTraits(**kwargs)
+            if session is None:
+                super().configure()
+                return
+            # a preview only: the input scan is resolved again when it runs (an earlier queued action may set the alignment scan)
+            try:
+                self._printPlan(self._plan(session), "FreeSurfer", self._settingsText())
+            except _pglNoAlignmentScan:
+                _noteNoAlignmentScanYet("mriFreeSurfer")
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"mriFreeSurfer: {error}")
+                return
+            super().configure(session=session)
+
+        # ==============================================================
+        def _settingsText(self):
+            return f"recon-all -all{' -3T' if self.threeTesla else ''}, {self.threads or 'default'} thread(s)" + (f", {' '.join(self.extraArguments)}" if self.extraArguments else "")
+
+        ################################################################
+        # Run recon-all and register the products
+        ################################################################
+        def _run(self, session):
+            from .pglExternalTools import pglFreeSurfer
+
+            self._productIDs = None
+            tool = pglFreeSurfer(directory=self.freesurferDirectory)
+            home, _ = tool._checkReady()
+            toolVersion = (home / "build-stamp.txt").read_text(encoding="utf-8", errors="replace").strip()
+
+            def runReconstruction(inputImage, subjects, highResolution, workspace):
+                return tool.reconAll(inputImage, subjectsDirectory=subjects, subjectID=self.subjectID, threads=self.threads, highResolution=highResolution, threeTesla=self.threeTesla, extraArguments=self.extraArguments, timeout=self.timeout, cacheDirectory=workspace)
+
+            self._reconstruct(session, "FreeSurfer", runReconstruction, toolVersion, self._settingsText())
+            return session
+
+        # ==============================================================
+        def _afterSuccess(self, session):
+            if self.setCanonical: pglMessages.message("These surfaces are now the session's canonical anatomy. Save it with session.saveSession().")
+            if self.showSurfaces: self._showSurfaceFigure(session)
+
+    ################################################################
+    # Gray and white matter surfaces and segmentation with FastSurfer
+    ################################################################
+    class mriFastSurfer(_pglSurfaceReconstruction, pglAction):
+        """Segment the brain and reconstruct the cortical surfaces with FastSurfer.
+
+        FastSurfer segments with a deep network (minutes, on the Apple-silicon
+        GPU) and builds FreeSurfer-compatible surfaces (roughly 20-60 minutes
+        in all). pgl runs it on Apple-silicon Macs (pglFastSurfer().install());
+        elsewhere use pglActionsMRI.mriFreeSurfer. The surfaces need the
+        FreeSurfer license.
+
+        The input is inputScan, or with inputScan=None (default) the session's
+        alignment scan (set by pglActionsMRI.mriSetAlignmentScan). The products
+        are the same as mriFreeSurfer's (anatomy, segmentation, surfaces,
+        freesurferSubject), so later actions use either. With
+        freesurferParcellation=True (default) FastSurfer also makes
+        FreeSurfer's Desikan aparc and ribbon (--fsaparc), so the files match
+        recon-all's; its own DKT parcellation is aparc.DKTatlas+aseg. By
+        default the session's canonical anatomy is set to these products.
+
+        Usage:
+            session.configure(pglActionsMRI.mriSetAlignmentScan)
+            session.configure(pglActionsMRI.mriFastSurfer)
+            session = session.run()
+            session.getProduct("surfaces")
+        """
+
+        inputScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to reconstruct (a T1-weighted anatomy). None uses the session's alignment scan (set by mriSetAlignmentScan), or, when that is an MP2RAGE INV2, its UNI image.")
+        subjectID = Unicode("subject", help="FreeSurfer subject name: the subject folder's name in freesurferSubject.")
+        threads = Int(default_value=None, min=1, allow_none=True, help="Thread budget (--threads). None lets FastSurfer decide.")
+        device = Enum(["auto", "mps", "cpu"], default_value="auto", help="Where the segmentation network runs: auto (the GPU when available), mps or cpu.")
+        highResolution = Bool(default_value=None, allow_none=True, help="Keep sub-millimeter voxels (--vox_size min). None: when the input voxels are smaller than 0.95 mm.")
+        threeTesla = Bool(True, help="Use the 3T atlas for the talairach registration (--3T).")
+        freesurferParcellation = Bool(True, help="Also make FreeSurfer's Desikan aparc and ribbon (--fsaparc), so the files match recon-all's.")
+        extraArguments = List(Unicode(), default_value=[], help="More run_fastsurfer.sh options, appended as given.")
+        setCanonical = Bool(True, help="Make these products the session's canonical anatomy (the anatomy other sessions align to).")
+        showSurfaces = Bool(True, help="Show the figure of the surfaces on slices after success.")
+        fastsurferDirectory = Unicode(default_value=None, allow_none=True, help="FastSurfer folder. None uses the configured or installed FastSurfer.")
+        timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for FastSurfer. None has no limit.")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+            self._productIDs = None
+
+        ################################################################
+        # Configure: a preview of the plan
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            from .pglPipeline import pglActionStatus
+
+            self.status = pglActionStatus.INITIALIZED
+            self.configureTraits(**kwargs)
+            if session is None:
+                super().configure()
+                return
+            # a preview only: the input scan is resolved again when it runs (an earlier queued action may set the alignment scan)
+            try:
+                self._printPlan(self._plan(session), "FastSurfer", self._settingsText())
+            except _pglNoAlignmentScan:
+                _noteNoAlignmentScanYet("mriFastSurfer")
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"mriFastSurfer: {error}")
+                return
+            super().configure(session=session)
+
+        # ==============================================================
+        def _settingsText(self):
+            options = [f"device {self.device}", f"{self.threads or 'default'} thread(s)"]
+            if self.threeTesla: options.append("--3T")
+            if self.freesurferParcellation: options.append("--fsaparc")
+            return "run_fastsurfer.sh, " + ", ".join(options) + (f", {' '.join(self.extraArguments)}" if self.extraArguments else "")
+
+        ################################################################
+        # Run FastSurfer and register the products
+        ################################################################
+        def _run(self, session):
+            from .pglExternalTools import pglFastSurfer
+
+            self._productIDs = None
+            tool = pglFastSurfer(directory=self.fastsurferDirectory)
+            home, _ = tool._checkReady()
+            build = home / "BUILD.info"
+            toolVersion = build.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip() if build.is_file() else tool.release
+
+            def runReconstruction(inputImage, subjects, highResolution, workspace):
+                return tool.run(inputImage, subjectsDirectory=subjects, subjectID=self.subjectID, threads=self.threads, device=self.device, highResolution=highResolution, threeTesla=self.threeTesla, freesurferParcellation=self.freesurferParcellation, extraArguments=self.extraArguments, timeout=self.timeout, cacheDirectory=workspace)
+
+            self._reconstruct(session, "FastSurfer", runReconstruction, toolVersion, self._settingsText())
+            return session
+
+        # ==============================================================
+        def _afterSuccess(self, session):
+            if self.setCanonical: pglMessages.message("These surfaces are now the session's canonical anatomy. Save it with session.saveSession().")
+            if self.showSurfaces: self._showSurfaceFigure(session)
 
     ############################            
     # GLMsingle

@@ -8823,3 +8823,1062 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
                 "Downloaded files, if any, were retained. Nothing was automatically deleted.",
             )
             return None
+
+
+################################################################################
+################################################################################
+# FreeSurfer and FastSurfer: cortical surfaces and segmentations
+################################################################################
+################################################################################
+
+# ============================================================================
+def _getSurferPlatform():
+    """The platform key the FreeSurfer/FastSurfer installers know: 'darwin_arm64', 'darwin_x86_64', 'linux_x86_64' or None."""
+    import platform
+    import sys
+
+    machine = platform.machine().lower()
+    if sys.platform == "darwin": return {"arm64": "darwin_arm64", "x86_64": "darwin_x86_64"}.get(machine)
+    if sys.platform.startswith("linux") and machine in ("x86_64", "amd64"): return "linux_x86_64"
+    return None
+
+
+################################################################
+# Shared installation helpers (not registered as a tool itself)
+################################################################
+class _pglSurferTool(pglExternalTool):
+    """Installation and license helpers shared by pglFreeSurfer and pglFastSurfer.
+
+    Both install by unpacking the official package into a user folder (no
+    administrator password, so the same steps work over ssh on a remote
+    computer), both need the FreeSurfer license, and both run their commands
+    with the environment their own setup script makes.
+    """
+
+    defaultLicenseFile = "~/.pgl/freesurfer/license.txt"
+    registrationURL = "https://surfer.nmr.mgh.harvard.edu/registration.html"
+    defaultInstallPath = None
+    _environmentCache = {}
+
+    # ========================================================================
+    def __init__(self, *, directory=None, installation=None):
+        """Select an installation without probing or installing anything."""
+        super().__init__(executable=None, directory=directory, installation=installation)
+        self.lastResult = None
+        self.lastAvailability = None
+
+    # ========================================================================
+    @classmethod
+    def _isHome(cls, path):
+        """True when path is a complete installation folder (each subclass says what that means)."""
+        raise NotImplementedError
+
+    # ========================================================================
+    @classmethod
+    def _installedVersion(cls):
+        """The version folder name a fresh installation uses."""
+        raise NotImplementedError
+
+    # ========================================================================
+    @classmethod
+    def _resolveHome(cls, directory=None):
+        """The installation folder: the configured one, else the managed default, else (FreeSurfer) $FREESURFER_HOME; None when none is complete."""
+        from pathlib import Path
+
+        if directory is not None and str(directory).strip():
+            path = Path(directory).expanduser().absolute()
+            return path if cls._isHome(path) else None
+        for candidate in cls._homeCandidates():
+            if candidate is not None and cls._isHome(candidate): return candidate
+        return None
+
+    # ========================================================================
+    @classmethod
+    def _homeCandidates(cls):
+        """Folders checked, in order, when no folder is configured."""
+        from pathlib import Path
+
+        return [Path(cls.defaultInstallPath).expanduser().absolute() / cls._installedVersion()]
+
+    # ========================================================================
+    @classmethod
+    def _licensePath(cls, configured=""):
+        """The license file to use: the configured one, else $FS_LICENSE, else the pgl default; the first that exists, or the first candidate."""
+        import os
+        from pathlib import Path
+
+        candidates = [text for text in (configured.strip(), os.environ.get("FS_LICENSE", "").strip(), cls.defaultLicenseFile) if text]
+        paths = [Path(text).expanduser().absolute() for text in candidates]
+        return next((path for path in paths if path.is_file()), paths[0])
+
+    # ========================================================================
+    @classmethod
+    def _checkLicense(cls, path):
+        """(usable, problem) for a FreeSurfer license file; problem says what is wrong or None."""
+        if not path.is_file():
+            return False, (
+                f"No FreeSurfer license at {path}. Register (free) at {cls.registrationURL}; "
+                f"the license arrives by email. Save it as {path}."
+            )
+        try:
+            if path.stat().st_size > 16 * 1024: return False, f"{path} is too large to be a FreeSurfer license."
+            lines = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+        except OSError as error:
+            return False, f"Could not read the FreeSurfer license {path}: {error}"
+        # FreeSurfer 6 and later need 4 values; a 3-line license (FreeSurfer 5.3 and earlier) is rejected when a run starts
+        if len(lines) < 4:
+            return False, (f"{path} is not a current FreeSurfer license: it has {len(lines)} line{'' if len(lines) == 1 else 's'} and FreeSurfer 6 and later "
+                           f"need 4 (licenses issued for FreeSurfer 5.3 and earlier have 3). Register (free) at {cls.registrationURL} for a new one.")
+        return True, None
+
+    # ========================================================================
+    @classmethod
+    def _sourcedEnvironment(cls, script, variables, *, timeout=60):
+        """The environment a setup script makes, as overrides for running commands.
+
+        Sources script in a clean bash (no profile or rc files) with variables
+        set, and keeps every variable it adds or changes. PATH keeps the
+        caller's entries after the ones the script added. Cached per script
+        and variables, since the script does not change once installed.
+        """
+        import os
+        import subprocess
+
+        key = (str(script), tuple(sorted(variables.items())))
+        if key in cls._environmentCache: return dict(cls._environmentCache[key])
+
+        cleanPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+        base = {"HOME": os.path.expanduser("~"), "PATH": cleanPath, "LANG": os.environ.get("LANG", "C.UTF-8"), **variables}
+        code = 'source "$1" >/dev/null 2>&1; env -0'
+        completed = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", code, "pglSetup", str(script)], env=base, capture_output=True, timeout=timeout, check=True)
+        sourced = dict(item.split("=", 1) for item in completed.stdout.decode("utf-8", errors="replace").split("\0") if "=" in item)
+        ignored = {"PWD", "OLDPWD", "SHLVL", "_"}
+        overrides = {name: value for name, value in sourced.items() if base.get(name) != value and name not in ignored}
+        added = [entry for entry in sourced.get("PATH", "").split(":") if entry and entry not in cleanPath.split(":")]
+        overrides["PATH"] = ":".join(added + [os.environ.get("PATH", cleanPath)])
+        environment = {**variables, **overrides}
+        cls._environmentCache[key] = dict(environment)
+        return environment
+
+    # ========================================================================
+    @staticmethod
+    def _readText(result, limit=65536):
+        """A command's stdout and stderr text (each up to limit bytes)."""
+        parts = []
+        for path in (result.stdoutPath, result.stderrPath):
+            if path is None: continue
+            try:
+                with path.open("rb") as stream: parts.append(stream.read(limit).decode("utf-8", errors="replace"))
+            except OSError:
+                pass
+        return "\n".join(part for part in parts if part.strip())
+
+    # ========================================================================
+    @staticmethod
+    def _remoteSize(url, timeout=30):
+        """The size in bytes the server reports for url (following redirects), or None."""
+        import urllib.request
+
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=timeout) as response:
+                length = response.headers.get("Content-Length")
+                return int(length) if length is not None else None
+        except (OSError, ValueError):
+            return None
+
+    # ========================================================================
+    @staticmethod
+    def _sha256(path):
+        """The SHA-256 hex digest of a file, read in chunks."""
+        import hashlib
+
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(16 * 1024 * 1024), b""): digest.update(chunk)
+        return digest.hexdigest()
+
+    # ========================================================================
+    @staticmethod
+    def _freeBytes(path):
+        """Free space on the filesystem that holds path (or its nearest existing parent)."""
+        import shutil
+
+        path = path.absolute()
+        while not path.exists() and path != path.parent: path = path.parent
+        return shutil.disk_usage(path).free
+
+    # ========================================================================
+    def _download(self, url, destination, *, size=None, sha256=None, timeout=None, cacheDirectory=None):
+        """Download url to destination with curl, resuming a partial download.
+
+        The file is written as destination.partial and renamed only after
+        its size (and SHA-256, when known) match, so an interrupted download
+        resumes next time and an incomplete file is never used. An existing
+        destination that matches is reused without downloading.
+        """
+        from .pglMessages import pglMessages
+
+        def matches(path):
+            if size is not None and path.stat().st_size != size: return False
+            return sha256 is None or self._sha256(path) == sha256
+
+        if destination.is_file():
+            if matches(destination): return destination
+            destination.unlink()
+
+        partial = destination.with_name(destination.name + ".partial")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if not (partial.is_file() and size is not None and partial.stat().st_size == size):
+            pglMessages.message(f"Downloading {url}\n  to {destination}" + (f" ({size / 1e9:.1f} GB)" if size else ""))
+            curl = pglExternalTool(executable="curl")
+            arguments = ["--fail", "--location", "--retry", "5", "--retry-delay", "10", "--continue-at", "-", "--progress-bar", "--output", str(partial), url]
+            self.lastResult = curl._runCommand(arguments=arguments, timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True)
+
+        if size is not None and partial.stat().st_size != size:
+            raise ValueError(f"The download is {partial.stat().st_size} bytes; the server reports {size}. Run install() again to resume it.")
+        if sha256 is not None:
+            pglMessages.message("Checking the download's SHA-256")
+            if self._sha256(partial) != sha256:
+                partial.unlink()
+                raise ValueError(f"The download from {url} does not match its published SHA-256, so it was deleted. Run install() again.")
+        partial.replace(destination)
+        return destination
+
+    # ========================================================================
+    def _expandPackage(self, package, staging, *, timeout=None, cacheDirectory=None):
+        """Unpack a macOS .pkg (pkgutil --expand-full) or a Linux .rpm (bsdtar) into staging; returns the folder holding its files."""
+        import shutil
+
+        expanded = staging / "expanded"
+        if package.suffix == ".pkg":
+            self.lastResult = pglExternalTool(executable="/usr/sbin/pkgutil")._runCommand(arguments=["--expand-full", str(package), str(expanded)], timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True)
+            return expanded
+        bsdtar = shutil.which("bsdtar")
+        if bsdtar is None: raise FileNotFoundError("Unpacking the FreeSurfer RPM needs bsdtar. Install it with: conda install -c conda-forge libarchive")
+        expanded.mkdir(parents=True)
+        self.lastResult = pglExternalTool(executable=bsdtar)._runCommand(arguments=["-x", "-f", str(package), "-C", str(expanded)], timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True)
+        return expanded
+
+    # ========================================================================
+    def _saveDirectory(self, directory):
+        """Save directory as this tool's installation folder in the tool settings."""
+        from copy import deepcopy
+
+        adapter = type(self)
+        path = adapter._toolSettingsPath()
+        document = deepcopy(adapter._readToolSettings(path))
+        entry = adapter._getInstallationProfiles(document)
+        profile = self.installation or entry["defaultInstallation"]
+        entry["installations"][profile] = {**entry["installations"].get(profile, {}), "directory": str(directory)}
+        document["tools"][adapter.toolName] = entry
+        adapter._writeToolSettings(path, document)
+        self.directory = str(directory)
+
+    # ========================================================================
+    @classmethod
+    def _chooseInstallPath(cls, summary, details, installPath, *, confirm=True):
+        """Confirm installing into installPath, or let the user type another folder; returns the folder or None (cancelled)."""
+        from pathlib import Path
+
+        from .pglDialog import pglDialogs
+
+        if not confirm: return installPath
+
+        def checkFolder(text):
+            text = text.strip()
+            if not text: return "Enter a folder."
+            if "://" in text or "::" in text: return "Enter an ordinary local folder."
+            path = Path(text).expanduser()
+            if not path.is_absolute(): return "Enter a full path, such as ~/proj/freesurfer."
+            if path.exists() and not path.is_dir(): return f"{path} is a file, not a folder."
+            return None
+
+        while True:
+            result = pglDialogs.confirm(summary, title=f"Install {cls.toolLabel}", details=details(installPath), confirmButtonText="Install",
+                                        additionalButtons=[pglDialogs.textButton("Install in another folder:", str(installPath), validator=checkFolder)])
+            if result is True: return installPath
+            if not isinstance(result, tuple): return None
+            installPath = Path(result[1].strip()).expanduser().absolute()
+
+    # ========================================================================
+    @classmethod
+    def _missingInstallationReport(cls, report, candidates):
+        """Fill report for a tool that is not installed."""
+        checked = "\n".join(f"  {path}" for path in candidates)
+        report.update(status="Not installed", available=False, diagnostic=(
+            f"{cls.toolLabel} was not found. Checked:\n{checked}\n"
+            f"Install it with: from pgl.pglExternalTools import {cls.__name__}; {cls.__name__}().install()"))
+        return report
+
+    # ========================================================================
+    def _checkReady(self):
+        """(home, licenseFile) when installed and licensed; raises ValueError saying what to fix otherwise."""
+        home = self.home()
+        if home is None: raise ValueError(f"{self.toolLabel} is not installed. Install it with {type(self).__name__}().install(), then check it with {type(self).__name__}.validate().")
+        licensePath = self.licenseFile()
+        usable, problem = self._checkLicense(licensePath)
+        if not usable: raise ValueError(problem)
+        return home, licensePath
+
+    # ========================================================================
+    @staticmethod
+    def _checkInputImage(inputImage):
+        """The input as an absolute path to an existing NIfTI or MGZ file."""
+        from pathlib import Path
+
+        path = Path(inputImage).expanduser().absolute()
+        if not path.is_file() or not path.name.lower().endswith((".nii", ".nii.gz", ".mgz")):
+            raise ValueError(f"The input must be an existing .nii, .nii.gz or .mgz file: {path}")
+        return path
+
+    # ========================================================================
+    def _stopBeforeRunning(self, label, error):
+        """A problem found before running: raise within an action, otherwise warn and return None."""
+        from .pglMessages import pglMessages
+
+        recorder = getExecutionRecorder()
+        if recorder is not None and recorder.actionID is not None: raise error
+        pglMessages.warning(f"{label} did not start: {error}")
+        return None
+
+    # ========================================================================
+    def _runReconstruction(self, executable, arguments, *, subjectDirectory, required, environment, timeout=None, cacheDirectory=None, label):
+        """Run a reconstruction command, then require its essential outputs.
+
+        Prints its output as it runs and keeps the full logs. Within an action,
+        failures raise so the action stops; otherwise they warn and return None.
+        """
+        from .pglMessages import pglMessages
+
+        self.lastResult = None
+        recorder = getExecutionRecorder()
+        try:
+            if subjectDirectory.exists(): raise ValueError(f"{subjectDirectory} already exists; choose another subjectID or subjectsDirectory.")
+            subjectDirectory.parent.mkdir(parents=True, exist_ok=True)
+            result = pglExternalTool(executable=str(executable))._runCommand(arguments=arguments, environment=environment, timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True)
+            self.lastResult = result
+            missing = [name for name in required if not (subjectDirectory / name).exists()]
+            if missing: raise ValueError(f"{label} finished but did not make: {', '.join(missing)}. See its log in {subjectDirectory / 'scripts'}.")
+            return result
+        except Exception as error:
+            if isinstance(error, pglToolExecutionError): self.lastResult = error.result
+            if recorder is not None and recorder.actionID is not None: raise
+            pglMessages.warning(f"{label} stopped: {type(error).__name__}: {error}")
+            return None
+
+################################################################
+# FreeSurfer
+################################################################
+class pglFreeSurfer(_pglSurferTool):
+    """FreeSurfer: recon-all surfaces and segmentations, and its command-line tools.
+
+    directory:
+        FreeSurfer's home folder (FREESURFER_HOME), e.g. ~/proj/freesurfer/8.2.0.
+        Blank checks ~/proj/freesurfer/8.2.0, then $FREESURFER_HOME.
+
+    install() downloads the official package (about 11 GB; 18 GB installed)
+    and unpacks it into a user folder, without an administrator password, then
+    applies FreeSurfer's published patches for the release. FreeSurfer itself
+    supports only its system installer; unpacking gives the same files.
+
+    FreeSurfer needs a free license: register at
+    https://surfer.nmr.mgh.harvard.edu/registration.html and save the emailed
+    license.txt at ~/.pgl/freesurfer/license.txt (or set licenseFile).
+
+    Commands run with the environment FreeSurfer's SetUpFreeSurfer.sh makes,
+    plus FS_LICENSE; validation runs recon-all -version and reads a template
+    volume with mri_info.
+    """
+
+    toolName = "freesurfer"
+    toolLabel = "FreeSurfer"
+    multipleInstallations = False
+    resolvedLocationField = "directory"
+    installationURL = "https://surfer.nmr.mgh.harvard.edu/fswiki/rel7downloads"
+
+    configurationFields = {
+        "directory": {
+            "type": "path",
+            "default": "",
+            "label": "FreeSurfer home",
+            "help": "FreeSurfer's home folder (FREESURFER_HOME), such as ~/proj/freesurfer/8.2.0. Blank checks ~/proj/freesurfer/8.2.0, then $FREESURFER_HOME.",
+        },
+        "licenseFile": {
+            "type": "path",
+            "default": "",
+            "label": "License file",
+            "help": "The FreeSurfer license.txt (free; register at surfer.nmr.mgh.harvard.edu/registration.html). Blank uses $FS_LICENSE, then ~/.pgl/freesurfer/license.txt.",
+        },
+    }
+
+    version = "8.2.0"
+    defaultInstallPath = "~/proj/freesurfer"
+    downloadRoot = "https://surfer.nmr.mgh.harvard.edu/pub/dist/freesurfer"
+    packageNames = {
+        "darwin_arm64": "freesurfer-macOS-darwin_arm64-{version}.pkg",
+        "darwin_x86_64": "freesurfer-macOS-darwin_x86_64-{version}.pkg",
+        "linux_x86_64": "freesurfer-Rocky8-{version}-1.x86_64.rpm",
+    }
+    # Published patches for a release, by the platform names FreeSurfer's fs820_updates.sh uses.
+    patchRoots = {"8.2.0": "https://surfer.nmr.mgh.harvard.edu/pub/dist/freesurfer/.fs820_updates"}
+    patchContexts = {"darwin_arm64": "darwin_arm64", "darwin_x86_64": "darwin_x86_64", "linux_x86_64": "rocky8_x86_64"}
+
+    # ========================================================================
+    @classmethod
+    def _installedVersion(cls): return cls.version
+
+    # ========================================================================
+    @classmethod
+    def _isHome(cls, path):
+        """A FreeSurfer home folder has its build stamp, setup script and recon-all."""
+        return all((path / name).is_file() for name in ("build-stamp.txt", "SetUpFreeSurfer.sh", "bin/recon-all"))
+
+    # ========================================================================
+    @classmethod
+    def _homeCandidates(cls):
+        """~/proj/freesurfer/<version>, then $FREESURFER_HOME."""
+        import os
+        from pathlib import Path
+
+        candidates = super()._homeCandidates()
+        if os.environ.get("FREESURFER_HOME", "").strip(): candidates.append(Path(os.environ["FREESURFER_HOME"]).expanduser().absolute())
+        return candidates
+
+    # ========================================================================
+    def home(self):
+        """This installation's FreeSurfer home folder, or None when it is not installed."""
+        return type(self)._resolveHome(self.directory)
+
+    # ========================================================================
+    def licenseFile(self):
+        """The license file this installation uses (it may not exist yet)."""
+        settings = type(self)._settingsFromValues(type(self).getConfiguration(installation=self.installation))
+        return type(self)._licensePath(settings.licenseFile)
+
+    # ========================================================================
+    def environment(self, subjectsDirectory=None):
+        """The environment overrides for running FreeSurfer commands: SetUpFreeSurfer.sh's variables, FS_LICENSE and (optionally) SUBJECTS_DIR."""
+        home = self.home()
+        if home is None: raise FileNotFoundError("FreeSurfer is not installed. Run pglFreeSurfer().install().")
+        environment = type(self)._sourcedEnvironment(home / "SetUpFreeSurfer.sh", {"FREESURFER_HOME": str(home)})
+        environment["FS_LICENSE"] = str(self.licenseFile())
+        if subjectsDirectory is not None: environment["SUBJECTS_DIR"] = str(subjectsDirectory)
+        return environment
+
+    # ========================================================================
+    @classmethod
+    def _validateConfiguration(cls, *, configuration=None, timeout=10.0, cacheDirectory=None):
+        """Check FreeSurfer: find its home, run recon-all -version, read a template volume with mri_info, and check the license.
+
+        Does not install anything or run a reconstruction.
+        """
+        import math
+
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite.")
+        configuration = cls.getConfiguration() if configuration is None else _copyProvenance(configuration)
+        settings = cls._settingsFromValues(configuration)
+        report = {"toolName": cls.toolName, "label": cls.toolLabel, "status": "Unavailable", "available": False, "version": None, "location": None, "diagnostic": None, "details": {"platform": _getSurferPlatform()}}
+
+        directory = settings.directory.strip() or None
+        home = cls._resolveHome(directory)
+        if home is None:
+            from pathlib import Path
+            candidates = [Path(directory).expanduser().absolute()] if directory else cls._homeCandidates()
+            return cls._missingInstallationReport(report, candidates)
+
+        report["location"] = str(home)
+        report["details"]["buildStamp"] = (home / "build-stamp.txt").read_text(encoding="utf-8", errors="replace").strip()
+        licensePath = cls._licensePath(settings.licenseFile)
+        report["details"]["licenseFile"] = str(licensePath)
+
+        try:
+            tool = cls(directory=str(home))
+            environment = tool.environment()
+            environment["FS_LICENSE"] = str(licensePath)
+            probeTimeout = max(timeout, 60.0)
+            result = pglExternalTool(executable=str(home / "bin" / "recon-all"))._runCommand(arguments=["-version"], environment=environment, timeout=probeTimeout, cacheDirectory=cacheDirectory)
+            report["version"] = cls._readText(result).strip().splitlines()[-1].strip() if cls._readText(result).strip() else report["details"]["buildStamp"]
+            report["details"]["versionProbe"] = result.provenance
+
+            # Reading a template volume shows the binaries and their libraries load.
+            template = home / "subjects" / "fsaverage" / "mri" / "orig.mgz"
+            if template.is_file():
+                result = pglExternalTool(executable=str(home / "bin" / "mri_info"))._runCommand(arguments=[str(template)], environment=environment, timeout=probeTimeout, cacheDirectory=cacheDirectory)
+                text = cls._readText(result)
+                if "256 x 256 x 256" not in text: raise ValueError(f"mri_info did not read the fsaverage template as expected:\n{text[-2000:]}")
+                report["details"]["templateProbe"] = result.provenance
+        except Exception as error:
+            if isinstance(error, pglToolExecutionError): report["details"]["probe"] = error.result.provenance
+            report.update(status="Check failed", diagnostic=f"{type(error).__name__}: {error}")
+            if isinstance(error, pglToolExecutionError): report["diagnostic"] += "\n" + cls._readText(error.result)[-2000:]
+            return _copyProvenance(report)
+
+        usable, problem = cls._checkLicense(licensePath)
+        if not usable:
+            report.update(status="No license", diagnostic=problem)
+            return _copyProvenance(report)
+        report.update(status="Available", available=True)
+        return _copyProvenance(report)
+
+    # ========================================================================
+    def install(self, installPath=None, *, confirm=True, keepDownload=False, timeout=None, cacheDirectory=None):
+        """Download FreeSurfer and unpack it into a user folder, then patch, save and validate it.
+
+        installPath:
+            Parent folder; FreeSurfer goes in its <version> subfolder.
+            None uses ~/proj/freesurfer (so ~/proj/freesurfer/8.2.0).
+            The confirmation dialog offers to type another folder.
+
+        confirm:
+            False installs without asking, for scripted or remote setup.
+
+        keepDownload:
+            Keep the downloaded package (about 11 GB) after unpacking.
+
+        The download resumes if interrupted, and is checked against the
+        size the server reports (FreeSurfer publishes no checksums for its
+        packages). An existing complete installation is reused: it is only
+        patched, saved in the tool settings and validated. Nothing outside
+        installPath is changed. Returns the validation report, or None when
+        cancelled or stopped.
+        """
+        import os
+        import shutil
+        import uuid
+        from pathlib import Path
+
+        from .pglMessages import pglMessages
+
+        recorder = getExecutionRecorder()
+        if recorder is not None and recorder.actionID is not None:
+            raise RuntimeError("Install FreeSurfer before starting scientific actions.")
+
+        platformKey = _getSurferPlatform()
+        if platformKey not in self.packageNames:
+            pglMessages.warning(f"pgl can install FreeSurfer on macOS (Apple silicon or Intel) and x86_64 Linux, not on this computer. See {self.installationURL}.")
+            return None
+        packageName = self.packageNames[platformKey].format(version=self.version)
+        url = f"{self.downloadRoot}/{self.version}/{packageName}"
+        installPath = Path(installPath or self.defaultInstallPath).expanduser().absolute()
+
+        size = self._remoteSize(url)
+        licensePath = self.licenseFile()
+
+        def details(parent):
+            destination = parent / self.version
+            needed = (size or 11e9) * 2.8
+            lines = [
+                f"Package: {url}",
+                f"Size: {size / 1e9:.1f} GB download, about 18 GB installed" if size else "Size: about 11 GB download, about 18 GB installed",
+                f"Install into: {destination}",
+                f"Free space there: {self._freeBytes(parent) / 1e9:.0f} GB (needs about {needed / 1e9:.0f} GB while unpacking)",
+                "",
+                "The package is unpacked into this folder without an administrator password, then FreeSurfer's published patches for the release are applied.",
+                "FreeSurfer officially supports only its system installer; unpacking installs the same files.",
+                "",
+                f"License: {licensePath}" + ("" if licensePath.is_file() else f" (not there yet: register at {self.registrationURL} and save the emailed license.txt there)"),
+            ]
+            return "\n".join(lines)
+
+        if not self._isHome(installPath / self.version):
+            installPath = self._chooseInstallPath(f"Install FreeSurfer {self.version}?", details, installPath, confirm=confirm)
+            if installPath is None: return None
+        destination = installPath / self.version
+        downloads = installPath / "downloads"
+
+        try:
+            if not self._isHome(destination):
+                if destination.exists() and any(destination.iterdir()):
+                    pglMessages.warning(f"{destination} already has files but is not a complete FreeSurfer installation. Move it aside or choose another folder, then run install() again.")
+                    return None
+                needed = (size or 11e9) * 1.8 if (downloads / packageName).is_file() else (size or 11e9) * 2.8
+                if self._freeBytes(installPath) < needed:
+                    pglMessages.warning(f"Installing FreeSurfer needs about {needed / 1e9:.0f} GB free at {installPath}; there is {self._freeBytes(installPath) / 1e9:.0f} GB.")
+                    return None
+
+                package = self._download(url, downloads / packageName, size=size, timeout=timeout, cacheDirectory=cacheDirectory)
+
+                # Unpack beside the destination, so moving it into place is a rename.
+                staging = installPath / f".staging-{self.version}-{uuid.uuid4().hex[:8]}"
+                staging.mkdir(parents=True)
+                try:
+                    pglMessages.message(f"Unpacking {package.name} (this takes several minutes)")
+                    expanded = self._expandPackage(package, staging, timeout=timeout, cacheDirectory=cacheDirectory)
+                    pattern = f"*/Payload/freesurfer/{self.version}" if package.suffix == ".pkg" else f"usr/local/freesurfer/{self.version}*"
+                    found = [path for path in expanded.glob(pattern) if self._isHome(path)]
+                    if len(found) != 1: raise ValueError(f"Could not find one FreeSurfer {self.version} folder in the unpacked package (found {len(found)}).")
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    if destination.exists(): destination.rmdir()
+                    os.rename(found[0], destination)
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
+
+                # curl does not quarantine downloads, but a package copied in from a browser download would be.
+                if platformKey.startswith("darwin"): _subprocessQuiet(["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(destination)])
+                if not keepDownload: package.unlink(missing_ok=True)
+
+            updated = self._applyPatches(destination, platformKey, timeout=timeout, cacheDirectory=cacheDirectory)
+            self._saveDirectory(destination)
+            type(self)._environmentCache.clear()
+        except Exception as error:
+            pglMessages.warning(f"FreeSurfer installation stopped: {type(error).__name__}: {error}\nA partial download is kept in {downloads} and resumes when you run install() again.")
+            return None
+
+        report = type(self)._validateConfiguration(configuration=type(self).getConfiguration(installation=self.installation), timeout=120.0, cacheDirectory=cacheDirectory)
+        self.lastAvailability = report
+        patched = f"\nPatched {len(updated)} file(s): " + ", ".join(updated) if updated else ""
+        if report["available"]:
+            pglMessages.message(f"FreeSurfer {self.version} is installed and validated at {destination}.{patched}")
+        elif report["status"] == "No license":
+            pglMessages.message(f"FreeSurfer {self.version} is installed at {destination}.{patched}\n{report['diagnostic']}\nThen check it with pglFreeSurfer.validate().")
+        else:
+            pglMessages.warning(f"FreeSurfer was installed at {destination} but did not validate: {report['diagnostic']}")
+        return report
+
+    # ========================================================================
+    def reconAll(self, inputImage, *, subjectsDirectory, subjectID="subject", threads=None, highResolution=False, threeTesla=True, extraArguments=(), timeout=None, cacheDirectory=None):
+        """Run recon-all -all on one T1-weighted image, making subjectsDirectory/subjectID.
+
+        threads:
+            OpenMP threads for recon-all (-threads); None lets recon-all decide.
+        highResolution:
+            Keep sub-millimeter voxels (-cm, conform to the smallest voxel size)
+            instead of resampling to 1 mm.
+        threeTesla:
+            Use the 3T atlas and N3 settings (-3T).
+        extraArguments:
+            More recon-all options, appended as given.
+
+        Takes about 2 hours on one CPU with FreeSurfer 8 and needs about 24 GB
+        of memory. Prints recon-all's output as it runs; its own log is
+        subjectID/scripts/recon-all.log. Returns the pglToolResult, after
+        checking that the white and pial surfaces and aseg were made. Within an
+        action, failures raise; otherwise they warn and return None.
+        """
+        from pathlib import Path
+
+        try:
+            home, licensePath = self._checkReady()
+            source = self._checkInputImage(inputImage)
+            subjectsDirectory = Path(subjectsDirectory).expanduser().absolute()
+            arguments = ["-s", subjectID, "-sd", str(subjectsDirectory), "-i", str(source), "-all"]
+            if threads is not None: arguments += ["-threads", str(int(threads))]
+            if highResolution: arguments.append("-cm")
+            if threeTesla: arguments.append("-3T")
+            arguments += [str(argument) for argument in extraArguments]
+            environment = self.environment(subjectsDirectory=subjectsDirectory)
+            environment["FS_LICENSE"] = str(licensePath)
+            required = ["mri/orig.mgz", "mri/aseg.mgz", "surf/lh.white", "surf/rh.white", "surf/lh.pial", "surf/rh.pial"]
+            return self._runReconstruction(home / "bin" / "recon-all", arguments, subjectDirectory=subjectsDirectory / subjectID, required=required, environment=environment, timeout=timeout, cacheDirectory=cacheDirectory, label="recon-all")
+        except (ValueError, OSError) as error:
+            return self._stopBeforeRunning("recon-all", error)
+
+    # ========================================================================
+    def _applyPatches(self, home, platformKey, *, timeout=None, cacheDirectory=None):
+        """Apply FreeSurfer's published patches for this release, as its fs8XX_updates.sh does, without its yes/no prompts.
+
+        Reads the current patch archive's name from the release's update
+        folder, downloads it, and for each file the archive lists for this
+        platform: checks the file against the MD5 checksum the archive gives,
+        and replaces the installed copy when it differs (or adds it when the
+        archive marks it to force). Returns the relative paths replaced.
+        """
+        import hashlib
+        import re
+        import shutil
+        import tarfile
+        import tempfile
+        import urllib.request
+        from pathlib import Path
+
+        from .pglMessages import pglMessages
+
+        root = self.patchRoots.get(self.version)
+        if root is None or not home.name.startswith(self.version): return []
+
+        def md5(path):
+            digest = hashlib.md5()
+            with open(path, "rb") as stream:
+                for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""): digest.update(chunk)
+            return digest.hexdigest()
+
+        with urllib.request.urlopen(f"{root}/default", timeout=60) as response: name = response.read(256).decode("ascii", errors="replace").strip()
+        if re.fullmatch(r"patch_data_\d{8}\.tgz", name) is None: raise ValueError(f"Unexpected FreeSurfer patch name {name!r}.")
+
+        updated = []
+        with tempfile.TemporaryDirectory(prefix="pgl-fspatch-") as working:
+            working = Path(working)
+            archive = self._download(f"{root}/{name}", working / name, size=self._remoteSize(f"{root}/{name}"), timeout=timeout, cacheDirectory=cacheDirectory)
+            with tarfile.open(archive) as bundle: bundle.extractall(working, filter="data")
+            patchDirectory = working / name.removesuffix(".tgz") / self.patchContexts[platformKey]
+            if not patchDirectory.is_dir(): return []
+
+            for checksumFile in sorted(patchDirectory.rglob("*.checksum")):
+                patchFile = checksumFile.with_suffix("")
+                relative = patchFile.relative_to(patchDirectory)
+                expected = checksumFile.read_text(encoding="ascii", errors="replace").strip()
+                if not patchFile.is_file() or md5(patchFile) != expected:
+                    pglMessages.warning(f"Skipping FreeSurfer patch {relative}: it does not match its checksum.", level=1)
+                    continue
+                target = home / relative
+                forced = Path(str(patchFile) + ".force").exists()
+                if not target.exists() and not forced: continue
+                if target.exists() and md5(target) == expected: continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.is_symlink() or target.exists(): target.unlink()
+                shutil.copy2(patchFile, target)
+                if md5(target) != expected: raise ValueError(f"Patching {target} failed: its checksum does not match after copying.")
+                updated.append(str(relative))
+        return updated
+
+
+# ============================================================================
+def _subprocessQuiet(command):
+    """Run a small housekeeping command, ignoring its output and failure."""
+    import subprocess
+
+    try:
+        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+################################################################
+# FastSurfer
+################################################################
+class pglFastSurfer(_pglSurferTool):
+    """FastSurfer: fast deep-learning segmentation and FreeSurfer-compatible surfaces.
+
+    directory:
+        The FastSurfer folder (FASTSURFER_HOME), e.g. ~/proj/fastsurfer/2.6.1.
+        Blank checks ~/proj/fastsurfer/2.6.1.
+
+    pgl installs FastSurfer only on Apple-silicon Macs, from its macOS
+    package, which bundles Python with PyTorch (using the GPU through MPS),
+    the network checkpoints and a pruned FreeSurfer for the surface steps.
+    Elsewhere, use pglFreeSurfer.
+
+    install() downloads the package (about 0.8 GB; 2 GB installed), checks its
+    published SHA-256, unpacks it into a user folder without an administrator
+    password, and repeats the package's post-installation steps for that
+    folder. The surface steps need the FreeSurfer license, the same file
+    pglFreeSurfer uses (~/.pgl/freesurfer/license.txt by default).
+    """
+
+    toolName = "fastsurfer"
+    toolLabel = "FastSurfer"
+    multipleInstallations = False
+    resolvedLocationField = "directory"
+    installationURL = "https://deep-mi.org/FastSurfer/stable/overview/install/MACOS.html"
+
+    configurationFields = {
+        "directory": {
+            "type": "path",
+            "default": "",
+            "label": "FastSurfer folder",
+            "help": "The FastSurfer folder (FASTSURFER_HOME), such as ~/proj/fastsurfer/2.6.1. Blank checks ~/proj/fastsurfer/2.6.1.",
+        },
+        "licenseFile": {
+            "type": "path",
+            "default": "",
+            "label": "FreeSurfer license file",
+            "help": "The FreeSurfer license.txt, needed for the surface steps. Blank uses FreeSurfer's license setting, $FS_LICENSE, then ~/.pgl/freesurfer/license.txt.",
+        },
+    }
+
+    release = "2.6.1"
+    defaultInstallPath = "~/proj/fastsurfer"
+    packageURL = "https://github.com/Deep-MI/FastSurfer/releases/download/v{release}/FastSurfer-macos-darwin_arm64.pkg"
+    packageSHA256 = "35c306712911e4a9b7cf777cda6e171f9e86a379d0dfafde3c1ba3b179055e5f"
+    packageSize = 825129000
+    # The package installs here; its scripts and python/bin entry points name this folder.
+    packagedHomePrefix = "/Applications/FastSurfer"
+
+    # ========================================================================
+    @classmethod
+    def _installedVersion(cls): return cls.release
+
+    # ========================================================================
+    @classmethod
+    def _isHome(cls, path):
+        """A FastSurfer folder has run_fastsurfer.sh, its bundled Python and the pruned FreeSurfer."""
+        return (path / "run_fastsurfer.sh").is_file() and (path / "fs-pruned" / "SetUpFreeSurfer.sh").is_file() and any((path / "python" / "bin").glob("python3.*"))
+
+    # ========================================================================
+    def home(self):
+        """This installation's FastSurfer folder, or None when it is not installed."""
+        return type(self)._resolveHome(self.directory)
+
+    # ========================================================================
+    def licenseFile(self):
+        """The license file: FastSurfer's own setting, else FreeSurfer's, else $FS_LICENSE or the pgl default."""
+        settings = type(self)._settingsFromValues(type(self).getConfiguration(installation=self.installation))
+        configured = settings.licenseFile.strip() or pglFreeSurfer._settingsFromValues(pglFreeSurfer.getConfiguration()).licenseFile
+        return type(self)._licensePath(configured)
+
+    # ========================================================================
+    def environment(self, subjectsDirectory=None):
+        """The environment for running FastSurfer, as its macos_setup_fastsurfer.sh makes it, for this folder.
+
+        That script names the /Applications folder, so pgl builds the same
+        environment: FASTSURFER_HOME, the bundled Python first on PATH,
+        PYTHONPATH, and the pruned FreeSurfer's SetUpFreeSurfer.sh variables,
+        plus FS_LICENSE and (optionally) SUBJECTS_DIR.
+        """
+        home = self.home()
+        if home is None: raise FileNotFoundError("FastSurfer is not installed. Run pglFastSurfer().install().")
+        environment = type(self)._sourcedEnvironment(home / "fs-pruned" / "SetUpFreeSurfer.sh", {"FREESURFER_HOME": str(home / "fs-pruned")})
+        environment.update(FASTSURFER_HOME=str(home), PYTHONPATH=str(home), FS_LICENSE=str(self.licenseFile()))
+        environment["PATH"] = ":".join([str(home / "python" / "bin"), str(home), environment["PATH"]])
+        if subjectsDirectory is not None: environment["SUBJECTS_DIR"] = str(subjectsDirectory)
+        return environment
+
+    # ========================================================================
+    @classmethod
+    def _validateConfiguration(cls, *, configuration=None, timeout=10.0, cacheDirectory=None):
+        """Check FastSurfer: find its folder, run run_fastsurfer.sh --version, check its Python and GPU, read a template with the pruned FreeSurfer, and check the license.
+
+        Does not install anything or segment an image.
+        """
+        import math
+
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite.")
+        configuration = cls.getConfiguration() if configuration is None else _copyProvenance(configuration)
+        settings = cls._settingsFromValues(configuration)
+        report = {"toolName": cls.toolName, "label": cls.toolLabel, "status": "Unavailable", "available": False, "version": None, "location": None, "diagnostic": None, "details": {"platform": _getSurferPlatform()}}
+
+        directory = settings.directory.strip() or None
+        home = cls._resolveHome(directory)
+        if home is None:
+            if _getSurferPlatform() != "darwin_arm64":
+                report.update(status="Not supported", diagnostic="pgl runs FastSurfer only on Apple-silicon Macs. Use pglFreeSurfer on this computer.")
+                return report
+            from pathlib import Path
+            candidates = [Path(directory).expanduser().absolute()] if directory else cls._homeCandidates()
+            return cls._missingInstallationReport(report, candidates)
+
+        report["location"] = str(home)
+        try:
+            tool = cls(directory=str(home))
+            licensePath = tool.licenseFile()
+            report["details"]["licenseFile"] = str(licensePath)
+            environment = tool.environment()
+            probeTimeout = max(timeout, 120.0)
+
+            result = pglExternalTool(executable="/bin/bash")._runCommand(arguments=[str(home / "run_fastsurfer.sh"), "--version"], environment=environment, timeout=probeTimeout, cacheDirectory=cacheDirectory)
+            text = cls._readText(result).strip()
+            report["version"] = text.splitlines()[0].strip() if text else None
+            report["details"]["versionProbe"] = result.provenance
+
+            # The bundled Python must import PyTorch; MPS is FastSurfer's GPU on a Mac.
+            python = sorted((home / "python" / "bin").glob("python3.*"))[0]
+            probe = "import torch, nibabel; print('torch', torch.__version__, 'mps', torch.backends.mps.is_available())"
+            result = pglExternalTool(executable=str(python))._runCommand(arguments=["-s", "-c", probe], environment=environment, timeout=probeTimeout, cacheDirectory=cacheDirectory)
+            report["details"]["python"] = cls._readText(result).strip()
+
+            # The pruned FreeSurfer has no template volume, so read a small one written here.
+            import tempfile
+            from pathlib import Path
+            import nibabel as nib
+            import numpy as np
+            with tempfile.TemporaryDirectory(prefix="pgl-fastsurfer-") as working:
+                volume = Path(working) / "probe.nii.gz"
+                nib.save(nib.Nifti1Image(np.zeros((7, 8, 9), np.uint8), np.diag([2.0, 2.0, 2.0, 1.0])), str(volume))
+                result = pglExternalTool(executable=str(home / "fs-pruned" / "bin" / "mri_info"))._runCommand(arguments=[str(volume)], environment=environment, timeout=probeTimeout, cacheDirectory=cacheDirectory)
+                if "7 x 8 x 9" not in cls._readText(result): raise ValueError("The pruned FreeSurfer's mri_info did not read a test volume as expected.")
+        except Exception as error:
+            report.update(status="Check failed", diagnostic=f"{type(error).__name__}: {error}")
+            if isinstance(error, pglToolExecutionError): report["diagnostic"] += "\n" + cls._readText(error.result)[-2000:]
+            return _copyProvenance(report)
+
+        usable, problem = cls._checkLicense(licensePath)
+        if not usable:
+            report.update(status="No license", diagnostic=problem + "\nFastSurfer can segment without it (seg_only), but its surface steps need it.")
+            return _copyProvenance(report)
+        report.update(status="Available", available=True)
+        return _copyProvenance(report)
+
+    # ========================================================================
+    def install(self, installPath=None, *, confirm=True, keepDownload=False, timeout=None, cacheDirectory=None):
+        """Download FastSurfer's macOS package and unpack it into a user folder, then finish, save and validate it.
+
+        installPath:
+            Parent folder; FastSurfer goes in its <release> subfolder.
+            None uses ~/proj/fastsurfer (so ~/proj/fastsurfer/2.6.1).
+            The confirmation dialog offers to type another folder.
+
+        confirm:
+            False installs without asking, for scripted or remote setup.
+
+        keepDownload:
+            Keep the downloaded package after unpacking.
+
+        After unpacking, repeats the package's post-installation steps for
+        this folder: clears quarantine, points the bundled Python scripts at
+        this folder, checks that Python imports its packages, precompiles it,
+        and links the pruned FreeSurfer's unused programs as the package does.
+        Returns the validation report, or None when cancelled or stopped.
+        """
+        import os
+        import shutil
+        import uuid
+        from pathlib import Path
+
+        from .pglMessages import pglMessages
+
+        recorder = getExecutionRecorder()
+        if recorder is not None and recorder.actionID is not None:
+            raise RuntimeError("Install FastSurfer before starting scientific actions.")
+        if _getSurferPlatform() != "darwin_arm64":
+            pglMessages.warning("pgl installs FastSurfer only on Apple-silicon Macs. Use pglFreeSurfer on this computer.")
+            return None
+
+        url = self.packageURL.format(release=self.release)
+        installPath = Path(installPath or self.defaultInstallPath).expanduser().absolute()
+        licensePath = self.licenseFile()
+
+        def details(parent):
+            lines = [
+                f"Package: {url}",
+                f"Size: {self.packageSize / 1e9:.1f} GB download, about 2 GB installed (checked against its published SHA-256)",
+                f"Install into: {parent / self.release}",
+                f"Free space there: {self._freeBytes(parent) / 1e9:.0f} GB",
+                "",
+                "The package is unpacked into this folder without an administrator password, and its post-installation steps are repeated for that folder.",
+                "",
+                f"FreeSurfer license (for the surface steps): {licensePath}" + ("" if licensePath.is_file() else f" (not there yet: register at {self.registrationURL})"),
+            ]
+            return "\n".join(lines)
+
+        if not self._isHome(installPath / self.release):
+            installPath = self._chooseInstallPath(f"Install FastSurfer {self.release}?", details, installPath, confirm=confirm)
+            if installPath is None: return None
+        destination = installPath / self.release
+        downloads = installPath / "downloads"
+
+        try:
+            if not self._isHome(destination):
+                if destination.exists() and any(destination.iterdir()):
+                    pglMessages.warning(f"{destination} already has files but is not a complete FastSurfer installation. Move it aside or choose another folder, then run install() again.")
+                    return None
+                if self._freeBytes(installPath) < 4e9:
+                    pglMessages.warning(f"Installing FastSurfer needs about 4 GB free at {installPath}.")
+                    return None
+                package = self._download(url, downloads / Path(url).name, size=self.packageSize, sha256=self.packageSHA256, timeout=timeout, cacheDirectory=cacheDirectory)
+                staging = installPath / f".staging-{self.release}-{uuid.uuid4().hex[:8]}"
+                staging.mkdir(parents=True)
+                try:
+                    pglMessages.message(f"Unpacking {package.name}")
+                    expanded = self._expandPackage(package, staging, timeout=timeout, cacheDirectory=cacheDirectory)
+                    found = [path for path in expanded.glob("*/Payload/FastSurfer*") if path.is_dir() and self._isHome(path)]
+                    if len(found) != 1: raise ValueError(f"Could not find one FastSurfer folder in the unpacked package (found {len(found)}).")
+                    scripts = found[0].parent.parent / "Scripts"
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    if destination.exists(): destination.rmdir()
+                    os.rename(found[0], destination)
+                    self._finishInstallation(destination, packagedHome=self.packagedHomePrefix + found[0].name.removeprefix("FastSurfer"), scripts=scripts, timeout=timeout, cacheDirectory=cacheDirectory)
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
+                if not keepDownload: package.unlink(missing_ok=True)
+            self._saveDirectory(destination)
+            type(self)._environmentCache.clear()
+        except Exception as error:
+            pglMessages.warning(f"FastSurfer installation stopped: {type(error).__name__}: {error}")
+            return None
+
+        report = type(self)._validateConfiguration(configuration=type(self).getConfiguration(installation=self.installation), timeout=120.0, cacheDirectory=cacheDirectory)
+        self.lastAvailability = report
+        if report["available"]:
+            pglMessages.message(f"FastSurfer {self.release} is installed and validated at {destination}.\n{report['details'].get('python', '')}")
+        elif report["status"] == "No license":
+            pglMessages.message(f"FastSurfer {self.release} is installed at {destination}.\n{report['diagnostic']}\nThen check it with pglFastSurfer.validate().")
+        else:
+            pglMessages.warning(f"FastSurfer was installed at {destination} but did not validate: {report['diagnostic']}")
+        return report
+
+    # ========================================================================
+    def run(self, inputImage, *, subjectsDirectory, subjectID="subject", threads=None, device="auto", highResolution=False, threeTesla=True, segmentationOnly=False, freesurferParcellation=True, extraArguments=(), timeout=None, cacheDirectory=None):
+        """Run FastSurfer (run_fastsurfer.sh) on one T1-weighted image, making subjectsDirectory/subjectID.
+
+        threads:
+            Thread budget (--threads); None lets FastSurfer decide.
+        device:
+            "auto" (the Apple-silicon GPU through MPS when available), "mps" or "cpu".
+        highResolution:
+            Keep sub-millimeter voxels (--vox_size min) instead of 1 mm.
+        threeTesla:
+            Use the 3T atlas for the talairach registration (--3T).
+        segmentationOnly:
+            Only the segmentation (--seg_only): minutes, and no license needed.
+        freesurferParcellation:
+            Also make FreeSurfer's Desikan aparc and ribbon (--fsaparc), so
+            the outputs have the same files as recon-all.
+        extraArguments:
+            More run_fastsurfer.sh options, appended as given.
+
+        The surfaces need the FreeSurfer license; a full run takes roughly
+        20-60 minutes. Returns the pglToolResult, after checking the
+        segmentation (and surfaces) were made. Within an action, failures
+        raise; otherwise they warn and return None.
+        """
+        from pathlib import Path
+
+        try:
+            if device not in ("auto", "mps", "cpu"): raise ValueError("device must be 'auto', 'mps' or 'cpu'.")
+            if segmentationOnly:
+                home = self.home()
+                if home is None: raise ValueError("FastSurfer is not installed. Install it with pglFastSurfer().install().")
+                licensePath = self.licenseFile()
+            else:
+                home, licensePath = self._checkReady()
+            source = self._checkInputImage(inputImage)
+            subjectsDirectory = Path(subjectsDirectory).expanduser().absolute()
+            arguments = [str(home / "run_fastsurfer.sh"), "--t1", str(source), "--sid", subjectID, "--sd", str(subjectsDirectory), "--device", device, "--vox_size", "min" if highResolution else "1"]
+            if licensePath.is_file(): arguments += ["--fs_license", str(licensePath)]
+            if threads is not None: arguments += ["--threads", str(int(threads))]
+            if threeTesla: arguments.append("--3T")
+            if segmentationOnly: arguments.append("--seg_only")
+            elif freesurferParcellation: arguments.append("--fsaparc")
+            arguments += [str(argument) for argument in extraArguments]
+            required = ["mri/orig.mgz", "mri/aparc.DKTatlas+aseg.deep.mgz"]
+            if not segmentationOnly: required += ["mri/aseg.mgz", "surf/lh.white", "surf/rh.white", "surf/lh.pial", "surf/rh.pial"]
+            return self._runReconstruction("/bin/bash", arguments, subjectDirectory=subjectsDirectory / subjectID, required=required, environment=self.environment(subjectsDirectory=subjectsDirectory), timeout=timeout, cacheDirectory=cacheDirectory, label="FastSurfer")
+        except (ValueError, OSError) as error:
+            return self._stopBeforeRunning("FastSurfer", error)
+
+    # ========================================================================
+    def _finishInstallation(self, home, *, packagedHome, scripts, timeout=None, cacheDirectory=None):
+        """Repeat the package's postinstall script for home instead of its /Applications folder."""
+        from .pglMessages import pglMessages
+
+        _subprocessQuiet(["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(home)])
+
+        # Entry-point scripts in python/bin start with #!<packagedHome>/python/bin/python3.x.
+        oldPrefix, newPrefix = f"#!{packagedHome}/".encode(), f"#!{home}/".encode()
+        for path in (home / "python" / "bin").iterdir():
+            if not path.is_file() or path.is_symlink(): continue
+            with path.open("rb") as stream: first = stream.read(len(oldPrefix))
+            if first != oldPrefix: continue
+            content = path.read_bytes()
+            path.write_bytes(newPrefix + content[len(oldPrefix):])
+
+        python = sorted((home / "python" / "bin").glob("python3.*"))[0]
+        runner = pglExternalTool(executable=str(python))
+        runner._runCommand(arguments=["-s", "-c", "import torch, numpy, nibabel"], timeout=600, cacheDirectory=cacheDirectory)
+
+        pglMessages.message("Precompiling FastSurfer's Python (a few minutes)")
+        folders = [str(home / name) for name in ("python/lib", "FastSurferCNN", "CerebNet", "HypVINN", "CorpusCallosum", "recon_surf") if (home / name).exists()]
+        try:
+            runner._runCommand(arguments=["-s", "-m", "compileall", "-q", *folders], timeout=timeout, cacheDirectory=cacheDirectory)
+        except pglToolExecutionError:
+            pass  # As in the package: precompiling only saves startup time.
+
+        freesurferHome = home / "fs-pruned"
+        linkScript = scripts / "link_fs.sh"
+        if linkScript.is_file():
+            pglExternalTool(executable="/bin/bash")._runCommand(arguments=[str(linkScript), str(freesurferHome)], timeout=600, cacheDirectory=cacheDirectory)
+        for link, target in ((freesurferHome / "bin" / "fspython", python), (freesurferHome / "bin" / "fs_time", home / "recon_surf" / "fs_time")):
+            if link.is_symlink() or link.exists(): link.unlink()
+            link.symlink_to(target)

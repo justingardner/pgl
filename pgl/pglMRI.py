@@ -1724,6 +1724,8 @@ class pglMRI(pglActionable, pglHelp):
     scans = List(Instance(pglMRIScan), help="Ordered MRI scans")
     dataMatrices = Dict(default_value={},help="MRI-owned scientific matrices, including retained image stages and analysis results; persisted explicitly through session checkpoint integration",serialize=False)
     mlrDirectory = Unicode(default_value=None, allow_none=True, help="Last verified local mrTools session folder. Saved with derived MRI checkpoints.")
+    alignmentScan = Unicode(default_value=None, allow_none=True, help="UUID of the scan used for alignments (set by pglActionsMRI.mriSetAlignmentScan; read it with getAlignmentScan()). Saved with derived MRI checkpoints.")
+    canonicalAnatomy = Dict(default_value=None, allow_none=True, help="The FreeSurfer/FastSurfer reconstruction other sessions align to: its tool, input scan and product IDs (set by pglActionsMRI.mriFreeSurfer or mriFastSurfer; read it with getCanonicalAnatomy()). Saved with derived MRI checkpoints.")
     _sessionReference = Any(default_value=None, allow_none=True, help="Runtime weak reference to the owning session", serialize=False)
 
     def add(self, filename, *, name=None, sourceMetadata=None, sidecar=None):
@@ -1786,7 +1788,48 @@ class pglMRI(pglActionable, pglHelp):
     def loadAcquisitionBundle(cls, dataPath, *, filesystem=None, cacheDirectory):
         """Storage: Restore acquisition metadata and deferred MRI file references."""
         return pglMRIBundle.loadAcquisition(dataPath, filesystem=filesystem, cacheDirectory=cacheDirectory)
-    
+
+    # ========================================================================
+    def getAlignmentScan(self):
+        """Information: The zero-based index of the scan used for alignments, or None when none is set.
+
+        The alignment scan is set by pglActionsMRI.mriSetAlignmentScan
+        (normally a T1-weighted anatomy covering the functional scans). Actions
+        that need a reference anatomy, such as pglActionsMRI.mriBrainMaskAFNI
+        and alignment to a FreeSurfer anatomy, use it unless told otherwise.
+        None also when the scan it named is no longer in the session.
+        """
+        if self.alignmentScan is None: return None
+        return next((index for index, scan in enumerate(self.scans) if scan.uuid == self.alignmentScan), None)
+
+    # ========================================================================
+    def getCanonicalAnatomy(self):
+        """Information: The reconstruction other sessions align to, or None.
+
+        A FreeSurfer or FastSurfer reconstruction made in this session
+        (pglActionsMRI.mriFreeSurfer or mriFastSurfer) sets it by default.
+        Returns a copy of the record: tool ("FreeSurfer" or "FastSurfer"),
+        toolVersion, subjectID, scanUUID (the input scan) and productIDs, the
+        IDs of its anatomy, segmentation, surfaces and freesurferSubject
+        products (session.getProduct(productID=...) returns each).
+        """
+        from copy import deepcopy
+
+        return deepcopy(self.canonicalAnatomy)
+
+    # ========================================================================
+    @staticmethod
+    def _checkCanonicalAnatomy(record):
+        """Raise ValueError unless record is a valid canonical-anatomy record."""
+        roles = {"anatomy", "segmentation", "surfaces", "freesurferSubject"}
+        if (
+            type(record) is not dict or record.get("schemaVersion") != 1 or record.get("tool") not in ("FreeSurfer", "FastSurfer")
+            or type(record.get("productIDs")) is not dict or set(record["productIDs"]) != roles
+            or not all(type(value) is str and value for value in record["productIDs"].values())
+            or any(type(record.get(key)) is not str for key in ("subjectID", "scanUUID"))
+        ):
+            raise ValueError("The canonical anatomy must name its tool, subject, input scan and the product IDs of its anatomy, segmentation, surfaces and freesurferSubject products.")
+
     # ========================================================================
     def print(self, *, match=None, scanNum=None, verbose=False, displayXform=False, readHeaders=True):
         """Information: Print aligned geometry summaries for all or matching scans.
@@ -4398,6 +4441,8 @@ class pglMRIBundle:
         mri = pglMRI()
         mri.scans = scans
         mri.mlrDirectory = descriptor.get("mlrDirectory")
+        mri.alignmentScan = descriptor.get("alignmentScan")
+        mri.canonicalAnatomy = deepcopy(descriptor.get("canonicalAnatomy"))
         return mri
     
     ################################################################
@@ -4439,6 +4484,8 @@ class pglMRIBundle:
         scans = list(mri.scans)
         if not scans: raise ValueError("Derived MRI export requires at least one scan.")
         mlrDirectory = mri.mlrDirectory
+        alignmentScan = mri.alignmentScan
+        canonicalAnatomy = deepcopy(mri.canonicalAnatomy)
 
         pathText = os.fspath(dataPath)
         if not isinstance(pathText, str) or not pathText.strip():
@@ -4537,6 +4584,10 @@ class pglMRIBundle:
             """Detect collection, metadata, and source-binding replacement."""
             if mri.mlrDirectory != mlrDirectory:
                 raise ValueError("The mrTools session folder changed during MRI export.")
+            if mri.alignmentScan != alignmentScan:
+                raise ValueError("The alignment scan changed during MRI export.")
+            if mri.canonicalAnatomy != canonicalAnatomy:
+                raise ValueError("The canonical anatomy changed during MRI export.")
             current = list(mri.scans)
             if len(current) != len(scans) or any(left is not right for left, right in zip(current, scans)):
                 raise ValueError("MRI collection changed during export.")
@@ -4621,6 +4672,9 @@ class pglMRIBundle:
             "scans": records,
         }
         if mlrDirectory is not None: descriptor["mlrDirectory"] = mlrDirectory
+        # Kept only while that scan is still in the session.
+        if alignmentScan is not None and any(record["uuid"] == alignmentScan for record in records): descriptor["alignmentScan"] = alignmentScan
+        if canonicalAnatomy is not None: descriptor["canonicalAnatomy"] = canonicalAnatomy
         cls.validateDerivedDescriptor(descriptor)
         requireUnchanged()
 
@@ -4659,10 +4713,14 @@ class pglMRIBundle:
         from copy import deepcopy
         from pathlib import PurePosixPath, PureWindowsPath
 
-        if type(descriptor) is not dict or set(descriptor) not in (
-            {"contract", "scans"}, {"contract", "scans", "mlrDirectory"},
-        ):
+        if type(descriptor) is not dict or not {"contract", "scans"} <= set(descriptor) <= {"contract", "scans", "mlrDirectory", "alignmentScan", "canonicalAnatomy"}:
             raise ValueError("Invalid derived MRI descriptor fields.")
+        if "canonicalAnatomy" in descriptor: pglMRI._checkCanonicalAnatomy(descriptor["canonicalAnatomy"])
+        if "alignmentScan" in descriptor and (
+            type(descriptor["alignmentScan"]) is not str or type(descriptor["scans"]) is not list
+            or not any(type(record) is dict and record.get("uuid") == descriptor["alignmentScan"] for record in descriptor["scans"])
+        ):
+            raise ValueError("The saved alignment scan must be the UUID of one of the scans.")
         if "mlrDirectory" in descriptor:
             directory = descriptor["mlrDirectory"]
             if (
@@ -7982,3 +8040,90 @@ class pglMRIData:
             # Never remove acquisition sources or an existing cache directory.
             shutil.rmtree(directory, ignore_errors=True)
             raise
+
+
+################################################################################
+# FreeSurfer surfaces: vertices in scanner space and their outlines on slices
+################################################################################
+class pglMRISurface:
+    """A FreeSurfer surface (such as lh.white or rh.pial) as triangles in scanner coordinates.
+
+    FreeSurfer stores surface vertices in tkregister RAS; scanner RAS is
+    vox2ras · inv(vox2ras-tkr) · tkrRAS, with both matrices from the subject's
+    orig.mgz (FreeSurfer's CoordinateSystems page). Scanner RAS is shared with
+    the anatomy the surfaces were built from, so a scan aligned to that
+    anatomy (its sform) can show the surface outlines on its own slices.
+
+    vertices:
+        (n, 3) vertex positions in scanner RAS millimeters.
+    faces:
+        (m, 3) zero-based vertex indices of each triangle.
+    """
+
+    def __init__(self, vertices, faces, *, name=None):
+        import numpy as np
+
+        self.vertices = np.asarray(vertices, dtype=float)
+        self.faces = np.asarray(faces, dtype=np.int64)
+        self.name = name
+        if self.vertices.ndim != 2 or self.vertices.shape[1] != 3 or self.faces.ndim != 2 or self.faces.shape[1] != 3:
+            raise ValueError("A surface needs (n, 3) vertices and (m, 3) faces.")
+
+    # ========================================================================
+    @staticmethod
+    def tkrToScanner(origFile):
+        """The 4x4 matrix from FreeSurfer tkregister RAS to scanner RAS, from the subject's orig.mgz."""
+        import nibabel as nib
+        import numpy as np
+
+        header = nib.load(str(origFile)).header
+        return header.get_vox2ras() @ np.linalg.inv(header.get_vox2ras_tkr())
+
+    # ========================================================================
+    @classmethod
+    def load(cls, surfaceFile, tkrToScanner, *, name=None):
+        """Read a FreeSurfer surface file and place its vertices in scanner RAS with the tkrToScanner matrix (see tkrToScanner())."""
+        import nibabel as nib
+        import numpy as np
+
+        vertices, faces = nib.freesurfer.read_geometry(str(surfaceFile))
+        matrix = np.asarray(tkrToScanner, dtype=float)
+        vertices = vertices @ matrix[:3, :3].T + matrix[:3, 3]
+        return cls(vertices, faces, name=name)
+
+    # ========================================================================
+    def sliceSegments(self, worldToVoxel, axis, position):
+        """The outline of the surface on one slice of a voxel grid.
+
+        worldToVoxel:
+            4x4 matrix from scanner RAS millimeters to the grid's voxel
+            coordinates (the inverse of its sform, or qform).
+        axis, position:
+            The slice is the plane where voxel coordinate axis (0, 1 or 2)
+            equals position.
+
+        Returns an (n, 2, 3) array: each row is one line segment (its two
+        ends) in voxel coordinates, where a triangle crosses the plane.
+        """
+        import numpy as np
+
+        matrix = np.asarray(worldToVoxel, dtype=float)
+        voxels = self.vertices @ matrix[:3, :3].T + matrix[:3, 3]
+        side = voxels[:, axis] >= position
+        faceSides = side[self.faces]
+        crossing = faceSides.any(axis=1) & ~faceSides.all(axis=1)
+        if not crossing.any(): return np.zeros((0, 2, 3))
+        faces = self.faces[crossing]
+        distance = voxels[faces, axis] - position
+        corners = voxels[faces]
+
+        # A crossing triangle has exactly two edges whose ends lie on opposite sides.
+        points = []
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            cut = (distance[:, a] >= 0) != (distance[:, b] >= 0)
+            fraction = np.where(cut, distance[:, a] / np.where(cut, distance[:, a] - distance[:, b], 1.0), np.nan)
+            points.append(corners[:, a] + fraction[:, None] * (corners[:, b] - corners[:, a]))
+        points = np.stack(points, axis=1)
+        valid = ~np.isnan(points[..., 0])
+        order = np.argsort(~valid, axis=1, kind="stable")[:, :2]
+        return np.take_along_axis(points, order[..., None], axis=1)
