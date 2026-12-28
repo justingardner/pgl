@@ -18,6 +18,83 @@ import time
 from .pglMessages import pglMessages
 
 
+class _pglBarOutput:
+    """While a progress bar is drawn in a terminal (or a log): sys.stdout and sys.stderr, so that what is printed goes on lines
+    of its own above the bar, as tqdm.write does, rather than after the bar on its line: each line printed clears the bar,
+    is written, and the bar is drawn again below it. Text not ended by a newline yet is held until its line ends (or the bar
+    closes). Only what the bar's own thread prints: other threads' printing goes straight on (it may be routed elsewhere, e.g.
+    to a pane of the database viewer, _pglThreadOutput, where the bar is not). Output written to the file descriptors directly
+    (e.g. a subprocess's, such as AFNI's) is not seen."""
+    _lock = threading.RLock()
+    # the root progress whose bar is drawn, its thread, and the streams it replaced ([stdout, stderr] wrappers)
+    _owner, _thread, _wrappers = None, None, []
+
+    # =====================================================================
+    def __init__(self, stream):
+        self.stream, self.held, self.active = stream, "", True
+
+    # =====================================================================
+    @classmethod
+    def install(cls, progress):
+        """Route printing around progress's bar (one bar at a time: another's stays as it is)."""
+        import sys
+        with cls._lock:
+            if cls._owner is not None: return
+            cls._owner, cls._thread = progress, threading.get_ident()
+            cls._wrappers = [cls(sys.stdout), cls(sys.stderr)]
+            sys.stdout, sys.stderr = cls._wrappers
+
+    # =====================================================================
+    @classmethod
+    def remove(cls, progress):
+        """Print straight to the streams again, once progress's bar is gone, with what was held; a stream replaced meanwhile
+        (e.g. redirected and not put back) is left as it is, its wrapper passing everything straight on."""
+        import sys
+        with cls._lock:
+            if cls._owner is not progress: return
+            for wrapper in cls._wrappers:
+                wrapper.active = False
+                if wrapper.held:
+                    held, wrapper.held = wrapper.held, ""
+                    try:
+                        wrapper.stream.write(held)
+                        wrapper.stream.flush()
+                    except Exception:
+                        pass
+            if sys.stdout is cls._wrappers[0]: sys.stdout = cls._wrappers[0].stream
+            if sys.stderr is cls._wrappers[1]: sys.stderr = cls._wrappers[1].stream
+            cls._owner, cls._thread, cls._wrappers = None, None, []
+
+    # =====================================================================
+    def write(self, text):
+        with _pglBarOutput._lock:
+            owner = _pglBarOutput._owner
+            bar = owner._bar if owner is not None else None
+            if not self.active or bar is None or not text or threading.get_ident() != _pglBarOutput._thread: return self.stream.write(text)
+            self.held += text
+            if "\n" not in self.held: return len(text)
+            lines, _, self.held = self.held.rpartition("\n")
+            try:
+                bar.clear()
+                self.stream.write(lines + "\n")
+                self.stream.flush()
+                bar.refresh()
+            except Exception:
+                # a rendering failure must not lose what was printed
+                self.stream.write(lines + "\n")
+            return len(text)
+
+    # =====================================================================
+    def flush(self):
+        try: self.stream.flush()
+        except Exception: pass
+
+    # =====================================================================
+    def __getattr__(self, name):
+        # everything else (encoding, fileno, isatty, buffer, ...) as the stream has it
+        return getattr(self.stream, name)
+
+
 class pglProgress:
     """One tqdm display with weighted child progress sections.
 
@@ -80,6 +157,8 @@ class pglProgress:
             return
 
         if not notebookDisplay:
+            # what is printed meanwhile goes on lines of its own above the bar (_pglBarOutput), not after it
+            _pglBarOutput.install(self)
             return
 
         try:
@@ -203,6 +282,7 @@ class pglProgress:
         """Stop rendering without replacing a scientific or SQL outcome."""
         bar = self._bar
         self._bar = None
+        _pglBarOutput.remove(self)
 
         if bar is not None:
             try:
@@ -310,6 +390,9 @@ class pglProgress:
         except Exception:
             # A rendering/close failure must not replace the scientific error.
             pass
+        finally:
+            # printing goes straight on again (after the bar's last line), with anything held for a line not ended yet
+            _pglBarOutput.remove(root)
 
     def __enter__(self): return self
 
