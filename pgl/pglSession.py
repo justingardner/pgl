@@ -599,6 +599,173 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
         pglMessages.warning(f"The movie {filename or name or stimulusNum} was not saved with this run (its task has no movie database) and is not on this computer.")
         return None
 
+    # ================================================================
+    def getFrameTimeline(self):
+        """
+        Recording #5: The run's frames over time, as a dict: when pgl drew each frame, when the renderer played each movie,
+        which frames were shown later than planned (pglPresentationLog.lateBy: pgl's frames, and new movie frames), which had
+        no presentation time reported by macOS, and when the main task's trials and segments started. What the database
+        viewer's Recording view and plotFrameTimeline() draw. None if the run has no recording, or it has no frame times.
+
+        Returns:
+            dict: origin (pgl.getSecs of the first frame; every other time is in seconds from it), duration, frames (when each of
+            pgl's frames was shown), late and movieLate ([(time, ms late)]), noTime (when each frame with no presentation time
+            was planned), movies ([(start, end, name)]), trials ([(trialNum, start)]), segments ([(trialNum, segmentNum, start)]),
+            taskName (the task whose trials they are), frameRate (the display's), and rows ([{label, start, end, trialNum}]:
+            one per trial, with one before the first if frames were drawn then; without trials, rows of a round length)
+
+        Example:
+            timeline = session.runs[0].getFrameTimeline()
+            len(timeline["late"]), len(timeline["noTime"])
+        """
+        from .pglPresentationLog import pglPresentationLog
+        recording = self.getRecording(commands=False)
+        if recording is None: return None
+        presentations = recording.get("presentations") or {}
+        playbacks = recording.get("moviePlaybacks") or []
+        frameRate = presentations.get("allocationFrameRate") or (presentations.get("metadata") or {}).get("allocationFrameRate")
+
+        def times(measured, planned):
+            """When each frame was shown: the measured time, else the planned one (NaN if neither)."""
+            measured = np.asarray(measured, dtype=float) if measured is not None else np.full(len(planned), np.nan)
+            planned = np.asarray(planned, dtype=float)
+            return np.where(np.isfinite(measured) & (measured > 0), measured, np.where(np.isfinite(planned) & (planned > 0), planned, np.nan))
+
+        def lateTimes(planned, measured, among=None):
+            """[(time, ms late)] of the frames shown later than planned (among: a mask of the frames that count)."""
+            if not frameRate or planned is None or measured is None: return np.zeros((0, 2))
+            late = pglPresentationLog.lateBy(planned, measured, frameRate)
+            chosen = np.isfinite(late) & (late > 0) & (among if among is not None else True)
+            return np.column_stack([np.asarray(measured, dtype=float)[chosen], late[chosen] * 1000])
+
+        def unreported(measured, planned):
+            """When the frames macOS gave no presentation time for were planned to be shown."""
+            if measured is None or planned is None: return np.zeros(0)
+            measured, planned = np.asarray(measured, dtype=float), np.asarray(planned, dtype=float)
+            return planned[~(np.isfinite(measured) & (measured > 0)) & np.isfinite(planned) & (planned > 0)]
+
+        planned, measured = presentations.get("presentationTarget"), presentations.get("presentationMeasured")
+        frames = times(measured, planned) if planned is not None else np.zeros(0)
+        late = lateTimes(planned, measured)
+        noTime = [unreported(measured, planned)]
+        spans, movieLate = [], []
+        for playback in playbacks:
+            presented, target = playback.get("presentedTimes"), playback.get("targetPresentationTimestamps")
+            if presented is None: continue
+            shown = times(presented, target if target is not None else np.full(len(presented), np.nan))
+            if not np.isfinite(shown).any(): continue
+            name = Path(str((playback.get("metadata") or {}).get("filename") or "")).name or "movie"
+            spans.append((float(np.nanmin(shown)), float(np.nanmax(shown)), name))
+            movieTimes = playback.get("movieTimes")
+            movieLate.append(lateTimes(target, presented, np.asarray(movieTimes, dtype=float) >= 0 if movieTimes is not None else None))
+            noTime.append(unreported(presented, target))
+        frames = frames[np.isfinite(frames)]
+        movieLate = np.concatenate(movieLate) if movieLate else np.zeros((0, 2))
+        starts = [value for value in (frames.min() if len(frames) else None, min((span[0] for span in spans), default=None)) if value is not None]
+        if not starts: return None
+        origin = float(min(starts))
+        duration = float(max([frames.max() if len(frames) else origin] + [span[1] for span in spans]) - origin)
+
+        # the main task's trial starts (else the first task with trials), on the same clock
+        trials, segments, taskName = [], [], None
+        try:
+            with pglMessages.collectWarnings():
+                found, _ = self._trialStarts([task.settings.taskName for task in self.tasks or []])
+            mainNames = {task.settings.taskName for task in self.tasks or [] if getattr(task.settings, "isMainTask", False)}
+            chosen = next((item for item in found if item[0] in mainNames and item[1]), next((item for item in found if item[1]), None))
+            if chosen is not None:
+                taskName, trials = chosen[0], [(int(trialNum), float(start - origin)) for trialNum, start in chosen[1]]
+                segments = [(int(trialNum), int(segmentNum), float(start - origin)) for trialNum, segmentNum, start in chosen[2]]
+        except Exception:
+            trials, segments = [], []
+
+        # the rows: one per trial (from its start to the next one's), else of a round length (at most 8)
+        trials.sort(key=lambda item: item[1])
+        rows = []
+        if trials:
+            if trials[0][1] > 0.05: rows.append({"label": "start", "start": 0.0, "end": trials[0][1], "trialNum": None})
+            for index, (trialNum, start) in enumerate(trials):
+                end = trials[index + 1][1] if index + 1 < len(trials) else duration
+                rows.append({"label": f"trial {trialNum}", "start": start, "end": max(end, start + 1e-3), "trialNum": trialNum})
+        else:
+            length = next((value for value in (1, 2, 5, 10, 15, 20, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 7200) if duration / value <= 8), max(duration, 1e-3) / 8)
+            for index in range(max(int(np.ceil(duration / length)), 1)):
+                start = index * length
+                rows.append({"label": f"{int(start // 60)}:{int(start % 60):02d}" if length >= 5 else f"{start:g} s", "start": start, "end": min(start + length, max(duration, 1e-3)), "trialNum": None})
+        def shift(array): return np.column_stack([array[:, 0] - origin, array[:, 1]]) if len(array) else np.zeros((0, 2))
+        return {"origin": origin, "duration": duration, "frames": frames - origin, "late": shift(late), "movieLate": shift(movieLate),
+                "noTime": np.concatenate(noTime) - origin, "movies": [(start - origin, stop - origin, name) for start, stop, name in spans],
+                "trials": trials, "segments": segments, "taskName": taskName, "frameRate": float(frameRate) if frameRate else None, "rows": rows}
+
+    # ================================================================
+    def plotFrameTimeline(self, ax=None, marks=None, timeline=None):
+        """
+        Recording #6: Plot the run's frames over time (getFrameTimeline), one row per trial of its main task on one time scale,
+        as the database viewer's Recording view shows them: white where pgl drew a frame, blue while the renderer played a
+        movie, red where a frame was shown later than planned, orange where macOS reported no presentation time, and dark
+        where nothing was drawn. Segment starts are ticked above each row.
+
+        Args:
+            ax (matplotlib Axes, optional): where to plot; None makes a figure sized to the rows
+            marks (list, optional): more to mark above the rows: [(time, color, label)], time on pgl.getSecs (e.g. frames a
+                photodiode showed at another time than recorded); each label once in the legend
+            timeline (dict, optional): getFrameTimeline()'s result, if already read
+
+        Returns:
+            matplotlib Figure, or None if the run has no frame times
+
+        Example:
+            session.runs[0].plotFrameTimeline()
+        """
+        from matplotlib.patches import Patch
+        from matplotlib.lines import Line2D
+        timeline = timeline if timeline is not None else self.getFrameTimeline()
+        if timeline is None:
+            pglMessages.warning("This run's recording has no frame times to plot.", level=1)
+            return None
+        rows = timeline["rows"]
+        if ax is None:
+            # rows, plus room above for the title and below for the axis label and legend (inches)
+            figureHeight = 0.32 * len(rows) + 0.5 + 1.3
+            figure, ax = plt.subplots(figsize=(11, figureHeight))
+            figure.subplots_adjust(left=0.08, right=0.98, top=1 - 0.5 / figureHeight, bottom=1.3 / figureHeight)
+        colors = {"empty": "#34363b", "frame": "#e6e6e6", "movie": "#4a8cff", "late": "#ff4d4d", "noTime": "#ff9f1a"}
+        frames, late, movieLate, noTime = timeline["frames"], timeline["late"], timeline["movieLate"], timeline["noTime"]
+        lateTimes = np.concatenate([late[:, 0], movieLate[:, 0]]) if len(late) or len(movieLate) else np.zeros(0)
+        marks = [(markTime - timeline["origin"], color, label) for markTime, color, label in (marks or [])]
+        refresh = 1.0 / timeline["frameRate"] if timeline.get("frameRate") else 0.0
+        height = 0.6
+        for index, row in enumerate(rows):
+            y, start, end = -index, row["start"], row["end"]
+            def inside(times): return np.asarray(times)[(np.asarray(times) >= start) & (np.asarray(times) < end)] - start
+            ax.broken_barh([(0, end - start)], (y - height / 2, height), facecolors=colors["empty"])
+            spans = [(max(movieStart, start) - start, min(movieEnd, end) - max(movieStart, start)) for movieStart, movieEnd, _ in timeline["movies"] if movieEnd >= start and movieStart < end]
+            if spans: ax.broken_barh(spans, (y - height / 2, height), facecolors=colors["movie"])
+            shown = inside(frames)
+            if len(shown): ax.broken_barh([(frameTime, max(refresh, 1e-4)) for frameTime in shown], (y - height / 2, height), facecolors=colors["frame"])
+            for times, color in ((noTime, colors["noTime"]), (lateTimes, colors["late"])):
+                chosen = inside(times)
+                if len(chosen): ax.vlines(chosen, y - height / 2, y + height / 2, colors=color, linewidth=1.6)
+            for markTime, color, _ in marks:
+                if start <= markTime < end: ax.plot(markTime - start, y + height / 2 + 0.12, marker="v", markersize=4, color=color, linestyle="none")
+            if row["trialNum"] is not None:
+                ticks = [segmentStart - start for trialNum, segmentNum, segmentStart in timeline["segments"] if trialNum == row["trialNum"] and segmentNum > 0]
+                ax.vlines(ticks, y + height / 2, y + height / 2 + 0.08, colors="#8b9099", linewidth=0.8)
+        ax.set_yticks([-index for index in range(len(rows))], [row["label"] for row in rows], fontsize=8)
+        ax.set_ylim(-len(rows) + 0.4, 0.75)
+        ax.set_xlim(0, max(row["end"] - row["start"] for row in rows))
+        ax.set_xlabel("Time from the start of the trial (s)" if timeline["trials"] else "Time from the start of the row (s)")
+        ax.set_title("Frame timeline" + (f": {timeline['taskName']}, one row per trial" if timeline["taskName"] else ""))
+        for side in ("top", "right", "left"): ax.spines[side].set_visible(False)
+        handles = [Patch(facecolor=colors[name], edgecolor="#34363b", label=label) for name, label in (("frame", "pgl drew a frame"), ("movie", "a movie playing"), ("late", "later than planned"), ("noTime", "no presentation time reported"), ("empty", "nothing drawn (no change)"))]
+        labelled = {}
+        for _, color, label in marks: labelled.setdefault(label, color)
+        handles += [Line2D([], [], marker="v", color=color, linestyle="none", label=label) for label, color in labelled.items()]
+        # under the axis label, at a fixed distance whatever the axes' height
+        from matplotlib.transforms import offset_copy
+        ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0), bbox_transform=offset_copy(ax.transAxes, ax.figure, y=-32, units="points"), ncol=min(len(handles), 4), fontsize=8, frameon=False)
+        return ax.figure
+
     #=================================================================
     #=================================================================
     # Save

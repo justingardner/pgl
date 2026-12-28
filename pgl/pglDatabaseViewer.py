@@ -742,7 +742,7 @@ class _pglFrameTimeline(QWidget):
         self.trials = sorted(block.get("trials") or [], key=lambda item: item[1])
         self.segments = list(block.get("segments") or [])
         self.taskName = block.get("taskName")
-        self.rows = self.makeRows()
+        self.rows = block.get("rows") or self.makeRows()
         self.font = QFont(["Menlo", "Monaco", "monospace"])
         self.font.setPixelSize(10)
         self.label = max(QFontMetrics(self.font).horizontalAdvance(row["label"]) for row in self.rows) + 12
@@ -756,7 +756,7 @@ class _pglFrameTimeline(QWidget):
 
     # =====================================================================
     def makeRows(self):
-        """The rows: [{label, start, end, trialNum}], one per trial (with a row before the first if frames were drawn then), or
+        """The rows, when the block does not have them (run.getFrameTimeline does): [{label, start, end, trialNum}], one per trial (with a row before the first if frames were drawn then), or
         rows of a round length (as few as fit the run in MAX_ROWS) when the run has no trials."""
         if self.trials:
             rows = []
@@ -7399,75 +7399,9 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     @staticmethod
     def runFrameTimelineBlock(run):
-        """Worker: a run's frames over time, for _pglFrameTimeline: when pgl drew each frame, when the renderer played each
-        movie, which frames (pgl's, and new movie frames) were shown later than planned (pglPresentationLog.lateBy), which had no
-        presentation time reported (at the times they were planned for), and when
-        the main task's trials and their segments started. Times in seconds from the first frame. None if the recording has no frame times."""
-        import numpy as np
-        from .pglPresentationLog import pglPresentationLog
-        recording = run.getRecording(commands=False)
-        if recording is None: return None
-        presentations = recording.get("presentations") or {}
-        playbacks = recording.get("moviePlaybacks") or []
-        frameRate = presentations.get("allocationFrameRate") or (presentations.get("metadata") or {}).get("allocationFrameRate")
-
-        def times(measured, planned):
-            """When each frame was shown: the measured time, else the planned one (NaN if neither)."""
-            measured = np.asarray(measured, dtype=float) if measured is not None else np.full(len(planned), np.nan)
-            planned = np.asarray(planned, dtype=float)
-            return np.where(np.isfinite(measured) & (measured > 0), measured, np.where(np.isfinite(planned) & (planned > 0), planned, np.nan))
-
-        def lateTimes(planned, measured, among=None):
-            """[(time, ms late)] of the frames shown later than planned (among: a mask of the frames that count)."""
-            if not frameRate or planned is None or measured is None: return np.zeros((0, 2))
-            late = pglPresentationLog.lateBy(planned, measured, frameRate)
-            chosen = np.isfinite(late) & (late > 0) & (among if among is not None else True)
-            return np.column_stack([np.asarray(measured, dtype=float)[chosen], late[chosen] * 1000])
-
-        def unreported(measured, planned):
-            """When the frames macOS gave no presentation time for were planned to be shown."""
-            if measured is None or planned is None: return np.zeros(0)
-            measured, planned = np.asarray(measured, dtype=float), np.asarray(planned, dtype=float)
-            return planned[~(np.isfinite(measured) & (measured > 0)) & np.isfinite(planned) & (planned > 0)]
-
-        planned, measured = presentations.get("presentationTarget"), presentations.get("presentationMeasured")
-        frames = times(measured, planned) if planned is not None else np.zeros(0)
-        late = lateTimes(planned, measured)
-        noTime = [unreported(measured, planned)]
-        spans, movieLate = [], []
-        for playback in playbacks:
-            presented, target = playback.get("presentedTimes"), playback.get("targetPresentationTimestamps")
-            if presented is None: continue
-            shown = times(presented, target if target is not None else np.full(len(presented), np.nan))
-            if not np.isfinite(shown).any(): continue
-            name = Path(str((playback.get("metadata") or {}).get("filename") or "")).name or "movie"
-            spans.append((float(np.nanmin(shown)), float(np.nanmax(shown)), name))
-            movieTimes = playback.get("movieTimes")
-            movieLate.append(lateTimes(target, presented, np.asarray(movieTimes, dtype=float) >= 0 if movieTimes is not None else None))
-            noTime.append(unreported(presented, target))
-        frames = frames[np.isfinite(frames)]
-        movieLate = np.concatenate(movieLate) if movieLate else np.zeros((0, 2))
-        starts = [value for value in (frames.min() if len(frames) else None, min((span[0] for span in spans), default=None)) if value is not None]
-        if not starts: return None
-        origin = min(starts)
-        end = max([frames.max() if len(frames) else origin] + [span[1] for span in spans])
-
-        # the main task's trial starts (else the first task with trials), on the same clock
-        trials, segments, taskName = [], [], None
-        try:
-            with pglMessages.collectWarnings():
-                found, _ = run._trialStarts([task.settings.taskName for task in run.tasks or []])
-            mainNames = {task.settings.taskName for task in run.tasks or [] if getattr(task.settings, "isMainTask", False)}
-            chosen = next((item for item in found if item[0] in mainNames and item[1]), next((item for item in found if item[1]), None))
-            if chosen is not None:
-                taskName, trials = chosen[0], [(trialNum, start - origin) for trialNum, start in chosen[1]]
-                segments = [(trialNum, segmentNum, start - origin) for trialNum, segmentNum, start in chosen[2]]
-        except Exception:
-            trials, segments = [], []
-        def shift(array): return np.column_stack([array[:, 0] - origin, array[:, 1]]) if len(array) else np.zeros((0, 2))
-        return {"type": "frameTimeline", "duration": float(end - origin), "frames": frames - origin, "late": shift(late),
-                "movies": [(start - origin, stop - origin, name) for start, stop, name in spans], "movieLate": shift(movieLate),
-                "noTime": np.concatenate(noTime) - origin, "trials": trials, "segments": segments, "taskName": taskName}
+        """Worker: a run's frames over time (run.getFrameTimeline), as a block for _pglFrameTimeline; None if it has no frame times."""
+        timeline = run.getFrameTimeline()
+        return None if timeline is None else {"type": "frameTimeline", **timeline}
 
     # =====================================================================
     LOG_LINES = 200  # the end of each log the History view shows (session.getLogs(tail=))

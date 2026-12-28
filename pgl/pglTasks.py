@@ -995,3 +995,174 @@ class pglTemporalSinusoidTask(pglTask):
         phase = 2 * np.pi * self.currentParams["frequency"] * self._segmentFrame / self.pgl.frameRate
         level = 0.5 + 0.5 * self.contrast * np.sin(phase)
         self.pgl.rect(0, 0, self.pgl.screenWidth.deg, self.pgl.screenHeight.deg, [level, level, level])
+
+##############################################
+# Temporal validation task: the flash, sinusoid and frame rate tests, played as movies
+##############################################
+class pglTemporalMovieTask(pglTask):
+    """Plays a full screen movie in each trial, for the movie temporal validation.
+
+    Each trial shows one movie of the design (in order): half a second of the movie's
+    background gray level, the movie (played by the renderer, as a movie task does), then
+    half a second of background. The movies are uniform gray, made with ffmpeg (makeMovies)
+    from each entry of the design:
+
+    - "flash": white at the entry's contrast and black, alternating every flashLength
+      seconds, at the display's frame rate (background black)
+    - "sinusoid": 0.5 + 0.5 * contrast * sin(2 pi frequency n / frameRate) in frame n, at the
+      display's frame rate, as pglTemporalSinusoidTask draws it (background mid gray)
+    - "frameRate": a staircase of gray levels (0.2, 0.4, 0.6, 0.8, then again), one step per
+      movie frame, at the entry's frame rate, so each movie frame's onset can be seen and a
+      dropped frame (a skipped level) told from a held one (background black)
+
+    They are shown without color conversion (colorSpace "raw"), so with the run's linear gamma
+    table the photodiode follows the gray levels. The movies are the task's stimulus database
+    (a pglMovieDatabase), saved with the run with a manifest of what each one is. Used by
+    pglDisplayCalibration.validateTemporalMovie, which records the screen with a photodiode.
+    """
+
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
+    taskName = Unicode("Temporal Movie Task")
+    # the frame rate staircase's gray levels, one per movie frame in turn
+    STAIRCASE = (0.2, 0.4, 0.6, 0.8)
+    # the movies' size: uniform gray, stretched over the screen
+    MOVIE_PIXELS = 128
+
+    ########################
+    def __init__(self, pgl, design, movieDirectory, displayFrameRate, backgroundLength=0.5):
+        super().__init__(pgl)
+        from .pglImage import pglMovieDatabase
+        if not design: raise ValueError("design must list at least one movie.")
+        if not np.isfinite(displayFrameRate) or displayFrameRate <= 0: raise ValueError("displayFrameRate must be a positive number of frames per second.")
+
+        # set as main task for detecting aborted runs
+        self.settings.isMainTask = True
+
+        # background, the movie (as long as it plays), background
+        self.backgroundLength = float(backgroundLength)
+        self.settings.seglen = [self.backgroundLength, float("inf"), self.backgroundLength]
+
+        # the movies, and the database that shows them (saved with the run)
+        self.makeMovies(movieDirectory, design, displayFrameRate)
+        self.stimulusDatabase = pglMovieDatabase(str(movieDirectory))
+        self.stimulusDatabase.useManifest(filenameColumn="filename", indexColumn="index", conditionColumn="part")
+        self.stimulusDatabase.setTrialOrder(range(len(design)))
+        self.addParameter(pglParameter("movieNum", np.arange(len(design)), randomize=False, description="The movie of the trial (its number in the design)"))
+        self.settings.nTrials = len(design)
+        self.movie, self._currentStimulusTrial, self.background = None, None, 0.0
+
+    ########################
+    @staticmethod
+    def movieRate(entry, displayFrameRate):
+        """A design entry's frame rate, as a fraction (fractions.Fraction): its own (frame rate test), else the display's.
+        Rates like 29.97 become 30000/1001, as video makes them."""
+        from fractions import Fraction
+        rate = float(entry.get("rate") or displayFrameRate)
+        for base in (24, 30, 48, 60, 120):
+            if abs(rate - base * 1000 / 1001) < 0.005: return Fraction(base * 1000, 1001)
+        return Fraction(rate).limit_denominator(1000)
+
+    ########################
+    @classmethod
+    def movieLevels(cls, entry, displayFrameRate):
+        """The gray level (normalized 0-1) of each frame of a design entry's movie, and its background level."""
+        rate = float(cls.movieRate(entry, displayFrameRate))
+        frames = np.arange(max(int(round(float(entry["length"]) * rate)), 1))
+        if entry["part"] == "flash":
+            half = max(int(round(float(entry["flashLength"]) * rate)), 1)
+            return np.where((frames // half) % 2 == 0, float(entry["contrast"]), 0.0), 0.0
+        if entry["part"] == "sinusoid":
+            return 0.5 + 0.5 * float(entry["contrast"]) * np.sin(2 * np.pi * float(entry["frequency"]) * frames / rate), 0.5
+        if entry["part"] == "frameRate":
+            return np.asarray(cls.STAIRCASE)[frames % len(cls.STAIRCASE)], 0.0
+        raise ValueError(f"Unknown movie validation part {entry['part']!r}: use flash, sinusoid or frameRate.")
+
+    ########################
+    @classmethod
+    def makeMovies(cls, directory, design, displayFrameRate):
+        """Make each design entry's movie in directory (H.264, Rec.709 tagged, video range, as movies usually are), with a
+        manifest.csv saying what each one is (part, frame rate, levels, background ...). Raises RuntimeError if ffmpeg can't."""
+        import csv
+        import subprocess
+        from pathlib import Path
+        from .pglImage import pglMovieFile
+        ffmpeg = pglMovieFile.toolPath("ffmpeg")
+        if ffmpeg is None: raise RuntimeError("ffmpeg, which makes the validation movies, was not found. Install it (brew install ffmpeg, or conda install ffmpeg in the pgl environment).")
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        size = cls.MOVIE_PIXELS
+        rows = []
+        for index, entry in enumerate(design):
+            rate = cls.movieRate(entry, displayFrameRate)
+            levels, background = cls.movieLevels(entry, displayFrameRate)
+            name = entry.get("name") or f"{entry['part']}{index:02d}"
+            filename = f"{index:02d}_{name}.mp4"
+            # uniform gray frames in Rec.709 video range, written as Y'CbCr directly (luma 16 + 219 * level, neutral chroma), so
+            # no conversion rounds them; players decode them back to the levels ((Y' - 16) / 219, decodeLevels)
+            luma = np.round(16 + 219 * np.clip(levels, 0, 1)).astype(np.uint8)
+            frames = np.concatenate([np.repeat(luma[:, None], size * size, axis=1), np.full((len(levels), size * size // 2), 128, dtype=np.uint8)], axis=1)
+            command = [ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-color_range", "tv", "-s", f"{size}x{size}", "-r", f"{rate.numerator}/{rate.denominator}", "-i", "-",
+                       "-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+                       "-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-crf", "1", "-movflags", "+faststart", str(directory / filename)]
+            result = subprocess.run(command, input=frames.tobytes(), capture_output=True)
+            if result.returncode != 0: raise RuntimeError(f"ffmpeg could not make the validation movie {filename}: {result.stderr.decode(errors='replace').strip()[:300]}")
+            rows.append({"filename": filename, "index": index, "part": entry["part"], "name": name, "frameRate": float(rate), "frameRateFraction": f"{rate.numerator}/{rate.denominator}",
+                         "nFrames": len(levels), "lengthSeconds": len(levels) / float(rate), "background": background, "contrast": entry.get("contrast", ""),
+                         "frequency": entry.get("frequency", ""), "flashLength": entry.get("flashLength", ""), "nominalRate": entry.get("rate", "")})
+        with open(directory / "manifest.csv", "w", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        return directory
+
+    ########################
+    @staticmethod
+    def decodeLevels(filename):
+        """Each frame's gray level (normalized 0-1) in a uniform gray movie, as a player decodes it: from the mean luma of the
+        frame's center, (Y' - 16) / 219 (Rec.709 video range). An array, one per movie frame; raises RuntimeError if ffmpeg can't."""
+        import subprocess
+        from .pglImage import pglMovieFile
+        ffmpeg = pglMovieFile.toolPath("ffmpeg")
+        if ffmpeg is None: raise RuntimeError("ffmpeg, which reads the validation movies, was not found. Install it (brew install ffmpeg, or conda install ffmpeg in the pgl environment).")
+        # the center 16 x 16 pixels of each frame, as 8 bit luma (the movie's own values, not converted)
+        result = subprocess.run([ffmpeg, "-v", "error", "-i", str(filename), "-vf", "crop=16:16,extractplanes=y", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True)
+        if result.returncode != 0: raise RuntimeError(f"ffmpeg could not read the movie {filename}: {result.stderr.decode(errors='replace').strip()[:300]}")
+        luma = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, 16 * 16).mean(axis=1)
+        return np.clip((luma - 16) / 219, 0, 1)
+
+    ########################
+    def configure(self, e):
+        # start tracking the movie trials (each is completed as its task trial ends, endTrial)
+        self._currentStimulusTrial = None
+        self.stimulusDatabase.startRun(reset=True)
+
+    ########################
+    def startSegment(self, startTime):
+        super().startSegment(startTime)
+        if self.state.currentSegment == 0:
+            # this trial's movie: loaded during the background, so it is ready to play
+            trial = self.stimulusDatabase.getTrial(self.state.currentTrial)
+            if trial is not self.stimulusDatabase.nextTrial() or trial.stimulusNum != self.currentParams["movieNum"]:
+                pglMessages.warning("Task trial and movie sequence are out of sync")
+            self._currentStimulusTrial = trial
+            self.background = float((trial.stimulus.metadata or {}).get("background", 0.0))
+            self.movie = self.pgl.movie(str(trial.stimulus.filename), colorSpace="raw")
+        elif self.state.currentSegment == 1:
+            # over the whole screen; play returns when the movie has ended
+            if self.movie is not None and self.movie.movieNum is not None:
+                self.movie.play(x=0, y=0, displayWidth=self.pgl.screenWidth.deg, displayHeight=self.pgl.screenHeight.deg)
+            self.jumpSegment()
+
+    ########################
+    def updateScreen(self):
+        # the movie's background before and after it (the renderer draws the movie itself)
+        if self.state.currentSegment != 1:
+            self.pgl.rect(0, 0, self.pgl.screenWidth.deg, self.pgl.screenHeight.deg, [self.background] * 3)
+
+    ########################
+    def endTrial(self, endTime):
+        super().endTrial(endTime)
+        if self.movie is not None: self.movie.delete()
+        self.movie = None
+        if self._currentStimulusTrial is not None: self.stimulusDatabase.completeTrial(self._currentStimulusTrial.trialId)
+        self._currentStimulusTrial = None

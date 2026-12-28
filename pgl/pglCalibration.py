@@ -1941,7 +1941,7 @@ class pglDisplayCalibration():
 
         columns = ["sourceTrialNum", "trialStartTime", "parameterContrast"] + [f"segmentStart{index:02d}" for index in range(nSegments)]
         run = self._runTemporalValidation(
-            settingsName, lambda: pglTemporalValidationTask(self.pgl, contrasts=contrasts, nTrials=nTrials, nSegments=nSegments, segmentLength=segmentLength),
+            settingsName, lambda experiment: pglTemporalValidationTask(self.pgl, contrasts=contrasts, nTrials=nTrials, nSegments=nSegments, segmentLength=segmentLength),
             experimentName="temporalValidation", duration=nTrials * nSegments * segmentLength, columns=columns,
             photodiodeChannel=photodiodeChannel, scanRate=scanRate, voltageRange=voltageRange, temporalCalibration=temporalCalibration,
             description=f"{nTrials} trials of {nSegments} segments of {segmentLength * 1000:g} ms")
@@ -1979,15 +1979,16 @@ class pglDisplayCalibration():
         return record
 
     # ================================================================
-    def _runTemporalValidation(self, settingsName, makeTask, *, experimentName, duration, columns, photodiodeChannel, scanRate, description, voltageRange=10.0, temporalCalibration=None, backgroundColor=None):
+    def _runTemporalValidation(self, settingsName, makeTask, *, experimentName, duration, columns, photodiodeChannel, scanRate, description, voltageRange=10.0, temporalCalibration=None, backgroundColor=None, recordCommands=True):
         """Run a temporal validation experiment while the LabJack records the photodiode.
 
         Shared by validateTemporal and validateTemporalSinusoid. Uses the display's selected
         temporal calibration and saves the run in validations/<date_time> of its folder.
-        makeTask() makes the task (after the experiment exists); the run records every drawing
-        command. Afterwards it relates the LabJack's clock to the computer's, reads the run's
-        behavior table (columns) through pglSession, and reconstructs the stimulus's center
-        pixel at each frame's display time (presentation + display delay) in a hidden window.
+        makeTask(experiment) makes the task (after the experiment exists); the run records every
+        drawing command (unless recordCommands is False). Afterwards it relates the LabJack's clock
+        to the computer's, reads the run's behavior table (columns) through pglSession, and (with
+        recordCommands) reconstructs the stimulus's center pixel at each frame's display time
+        (presentation + display delay) in a hidden window.
 
         Returns:
             dict: settings, temporal calibration, delay, IDs and paths, the photodiode trace
@@ -2015,7 +2016,7 @@ class pglDisplayCalibration():
         localSettings.manualPreStart = False
         localSettings.saveAbortedRunsToTrash = False
         # its drawing commands are recorded, for the analysis that follows (only for this run)
-        localSettings.recordFrameTimes, localSettings.recordDisplayCommands = True, True
+        localSettings.recordFrameTimes, localSettings.recordDisplayCommands = True, bool(recordCommands)
         if backgroundColor is not None: localSettings.backgroundColor = [float(value) for value in backgroundColor]
         # a linear gamma (1.0), so the photodiode follows the gray levels drawn (only for this run)
         localSettings.calibrateForGamma = [1.0] + [float(gamma) for gamma in localSettings.calibrateForGamma if float(gamma) != 1.0]
@@ -2045,7 +2046,7 @@ class pglDisplayCalibration():
         if not experiment.isInitialized:
             pglMessages.warning("The temporal validation experiment did not initialize; see the messages above.")
             return None
-        experiment.addTask(makeTask())
+        experiment.addTask(makeTask(experiment))
 
         ################################################################
         # Run the experiment while recording the photodiode
@@ -2126,10 +2127,13 @@ class pglDisplayCalibration():
             centerValues.append(float(np.mean(image[height // 2, width // 2, :3])))
         reconstruction = {}
         try:
+            if not recordCommands: raise StopIteration
             recording = pglRecordingFile.load(runPath / "recording.h5")
             # only the center pixel is used, so reconstruct at low resolution for fast readback
             # (in a hidden window of a second pgl while the screen is kept open, see keepScreenOpen)
             reconstruction = self._getReconstructionPGL().recordingReconstruct(recording, onFrame=keepCenter, scale=0.05)
+        except StopIteration:
+            pass  # not recorded: the caller makes the expected stimulus (validateTemporalMovie, from the movies)
         except Exception as error:
             pglMessages.warning(f"Could not reconstruct the stimulus from the validation run's recording ({type(error).__name__}: {error}); the photodiode results are still saved.", level=1)
 
@@ -2240,7 +2244,7 @@ class pglDisplayCalibration():
         frequencies = [float(value) for value in frequencies]
         columns = ["sourceTrialNum", "trialStartTime", "parameterFrequency", "segmentStart00"]
         run = self._runTemporalValidation(
-            settingsName, lambda: pglTemporalSinusoidTask(self.pgl, frequencies=frequencies, nRepeats=nRepeats, segmentLength=segmentLength, contrast=contrast),
+            settingsName, lambda experiment: pglTemporalSinusoidTask(self.pgl, frequencies=frequencies, nRepeats=nRepeats, segmentLength=segmentLength, contrast=contrast),
             experimentName="temporalSinusoidValidation", duration=len(frequencies) * nRepeats * segmentLength, columns=columns,
             photodiodeChannel=photodiodeChannel, scanRate=scanRate, voltageRange=voltageRange, temporalCalibration=temporalCalibration, backgroundColor=[0.5, 0.5, 0.5],
             description=f"{len(frequencies)} frequencies ({', '.join(f'{value:g}' for value in frequencies)} Hz) x {nRepeats} repeats of {segmentLength:g} s")
@@ -2262,6 +2266,119 @@ class pglDisplayCalibration():
         if save: self._saveTemporalValidation(run, record)
         pglDisplayTemporalCalibrationData.plotTemporalSinusoidValidation(record, run["hostTimes"], run["values"], run["frameTimes"], run["centerValues"])
         pglDisplayTemporalCalibrationData.plotTemporalSinusoidReconstruction(record, run["hostTimes"], run["values"], run["frameTimes"], run["centerValues"])
+        return record
+
+    # ================================================================
+    def validateTemporalMovie(self, settingsName=None, *, parts=("flash", "sinusoid", "frameRate"), photodiodeChannel="AIN0", scanRate=5000.0, voltageRange=10.0, movieLength=10.0, contrasts=(0.2, 0.4, 0.6, 0.8, 1.0), flashLength=0.1, frequencies=(0.5, 1, 2, 3, 5, 10), contrast=1.0, frameRates=(23.976, 24, 25, 29.97, 30, 50, 59.94, 60), minimumAmplitude=0.01, save=True, temporalCalibration=None):
+        '''
+        Validate movie timing with a photodiode: the flash and sinusoid validations played as
+        movies, and a test of movies at the common video frame rates. Checks that the times a
+        run records for each movie frame (run.getMovieShowings) are when the display showed it.
+
+        Runs pglTemporalMovieTask through pglExperiment, using the display's selected temporal
+        calibration (with a linear gamma table, gamma 1.0): one trial per movie, each a full
+        screen uniform gray movie of movieLength seconds between half a second of background,
+        played by the renderer as a movie task's are. The parts (any of them, in this order):
+
+        - "flash": a movie per contrast alternating white (at the contrast) and black every
+          flashLength seconds, at the display's frame rate. Each change's photodiode onset is
+          compared with its movie frame's recorded time plus the display delay, as
+          validateTemporal compares segment times, and with its nominal time (the movie's start
+          plus its frame number over the frame rate), which assumes the movie played perfectly
+        - "sinusoid": a movie per frequency of 0.5 + 0.5 * contrast * sin(2 pi f n / frameRate),
+          at the display's frame rate, analyzed as validateTemporalSinusoid does
+        - "frameRate": a movie per frame rate (23.976 ... 60) stepping through 4 gray levels, one
+          per movie frame. Reports the playback speed (from the recording and the photodiode),
+          the cadence (display refreshes per movie frame), dropped frames, and each frame's onset
+          against its recorded time; the photodiode's level tells a dropped frame from a held one
+
+        The expected stimulus comes from the movies themselves (each frame's gray level, decoded),
+        at the times the recording says each frame was shown. Frames the photodiode shows at
+        another time (or level) than recorded are marked on a frame timeline of the run (as the
+        database viewer's Recording view draws it, run.plotFrameTimeline). The run (with its
+        movies), the photodiode recording and the results are saved with the temporal calibration
+        (in validations/<date_time> of its folder) and plotted; displayTemporalValidation()
+        plots them again.
+
+        Args:
+            settingsName (str or pglSettings): PGL settings that open the display, by name or themselves. None (default) uses the default settings.
+            parts: which tests to run: "flash", "sinusoid" and "frameRate" (default all, about 3.5 minutes)
+            photodiodeChannel (str): LabJack analog input of the photodiode amplifier (default "AIN0")
+            scanRate (float): photodiode samples per second (default 5000)
+            voltageRange (float): photodiode input range, +/- volts (default 10)
+            movieLength (float): seconds of each movie (default 10)
+            contrasts: gray level of the flash movies' white, one movie each (normalized 0-1)
+            flashLength (float): seconds of each white and black in the flash movies (default 0.1)
+            frequencies: temporal frequencies of the sinusoid movies, one each (Hz)
+            contrast (float): the sinusoids' modulation around mid gray (default 1)
+            frameRates: frame rates of the staircase movies, one each (frames per second; 23.976,
+                29.97 and 59.94 are made as 24000/1001, 30000/1001 and 60000/1001, as video is)
+            minimumAmplitude (float): smallest light change, in volts, accepted as a change (default 0.01)
+            save (bool): save the results with the temporal calibration (default True)
+            temporalCalibration (str, optional): the temporal calibration to validate, by directory
+                name; default the one selected for the display in pgl.displaySettings()
+
+        Returns:
+            dict: the validation results (one entry of the calibration's validations), or None
+        '''
+        import shutil
+        import tempfile
+        from .pglSession import pglSession
+        from .pglTasks import pglTemporalMovieTask
+
+        requested = [parts] if isinstance(parts, str) else list(parts or [])
+        unknown = set(requested) - {"flash", "sinusoid", "frameRate"}
+        parts = [part for part in ("flash", "sinusoid", "frameRate") if part in requested]
+        if not parts or unknown:
+            pglMessages.warning("parts must name one or more of the movie validation's tests: \"flash\", \"sinusoid\" and \"frameRate\".")
+            return None
+        movieLength = float(movieLength)
+        design = []
+        if "flash" in parts: design += [{"part": "flash", "name": f"flash{value * 100:03.0f}", "contrast": float(value), "flashLength": float(flashLength), "length": movieLength} for value in contrasts]
+        if "sinusoid" in parts: design += [{"part": "sinusoid", "name": f"sinusoid{value:g}Hz".replace(".", "p"), "frequency": float(value), "contrast": float(contrast), "length": movieLength} for value in frequencies]
+        if "frameRate" in parts: design += [{"part": "frameRate", "name": f"rate{value:g}".replace(".", "p"), "rate": float(value), "length": movieLength} for value in frameRates]
+
+        # the movies are made for the display's frame rate (the screen it opens on), in a folder of their own: the run saves them
+        movieDirectory = Path(tempfile.mkdtemp(prefix="pglMovieValidation-"))
+        made = {}
+        def makeTask(experiment):
+            display = experiment.settings.displays[0]
+            if self.pgl.isOpen(): rate = self.pgl.frameRate
+            else:
+                screen = display.currentDisplayNum if display.currentDisplayNum >= 0 else self.pgl.getNumDisplaysAndDefault()[1]
+                rate = self.pgl.getFrameRate(screen)
+            if not rate or rate <= 0:
+                pglMessages.warning(f"Could not read the frame rate of display {display.name}; making the movies for 60 Hz.", level=1)
+                rate = 60.0
+            made["frameRate"] = float(rate)
+            print(f"Making {len(design)} validation movies for {float(rate):g} Hz")
+            return pglTemporalMovieTask(self.pgl, design, movieDirectory, float(rate))
+
+        try:
+            run = self._runTemporalValidation(
+                settingsName, makeTask, experimentName="temporalMovieValidation", duration=len(design) * (movieLength + 1.0), columns=["sourceTrialNum", "trialStartTime", "parameterMovieNum"],
+                photodiodeChannel=photodiodeChannel, scanRate=scanRate, voltageRange=voltageRange, temporalCalibration=temporalCalibration, recordCommands=False,
+                description=f"{len(design)} movies of {movieLength:g} s ({', '.join(parts)})")
+        finally:
+            # the run has its own copy of the movies (its movie database)
+            shutil.rmtree(movieDirectory, ignore_errors=True)
+        if run is None: return None
+
+        # the run as saved, with its movies, and the analysis
+        with pglMessages.collectWarnings():
+            savedRun = pglSession(runList=[str(run["runPath"])]).runs[0]
+        record = self._temporalValidationRecord(run)
+        record.update({"validationType": "movie", "parts": parts, "movieLength": movieLength, "movieFrameRate": made.get("frameRate"), "contrasts": [float(value) for value in contrasts],
+                       "flashLength": float(flashLength), "frequencies": [float(value) for value in frequencies], "contrast": float(contrast), "frameRates": [float(value) for value in frameRates],
+                       "minimumAmplitude": float(minimumAmplitude)})
+        analysis = pglDisplayTemporalCalibrationData._analyzeMovieValidation(record, savedRun, run["hostTimes"], run["values"])
+        if analysis is None: return None
+        run["frameTimes"], run["centerValues"] = analysis.pop("frameTimes"), analysis.pop("centerValues")
+        record.update(analysis)
+        record["reconstructedFrames"] = int(len(run["frameTimes"]))
+        pglDisplayTemporalCalibrationData.printTemporalMovieValidation(record)
+        if save: self._saveTemporalValidation(run, record)
+        pglDisplayTemporalCalibrationData.plotTemporalMovieValidation(record, run["hostTimes"], run["values"], run["frameTimes"], run["centerValues"], savedRun)
         return record
 
     def calibrateLuminance(self, settingsName=None, nRepeats=4, nSteps=128, runValidation=True, nStepsValidation=None, nRepeatsValidation=None, runGammaValidation=True, runSpectrum=None, extrapolateLowLuminance=True, runColorValidation=True, runBitDepthValidation=True, lowestMeasurableValue=None, runImageValidation=True, nChannelSteps=None, nChannelRepeats=None, nRepeatsColorValidation=None):
@@ -4281,7 +4398,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         for axis in axes:
             axis.grid(True, alpha=0.3)
             axis.set_axisbelow(True)
-        title = fig.suptitle(f"Display temporal validation {record['validationID']}\n{cls._luminanceCalibrationLine(record)}\nSegment times against the photodiode\nDisplay delay: {delay * 1000:.3f} ms", fontsize=13, y=0.995)
+        title = fig.suptitle(f"{record.get('plotTitle') or 'Display temporal validation'} {record['validationID']}\n{cls._luminanceCalibrationLine(record)}\n{record.get('plotSubtitle') or 'Segment times against the photodiode'}\nDisplay delay: {delay * 1000:.3f} ms", fontsize=13, y=0.995)
         # tight_layout leaves room for the figure title (all three lines), whatever the figure's size
         fig.tight_layout()
         return fig
@@ -4569,7 +4686,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         # the spectrum column's shared scale: up to its largest peak in any row
         if columns["spectrum"]: columns["spectrum"][0].set_ylim(0, 1.25 * max(tops) if tops else 1)
 
-        name = "Display sinusoid stimulus reconstruction" if reconstruction else "Display sinusoid temporal validation"
+        name = (record.get("reconstructionTitle") or "Display sinusoid stimulus reconstruction") if reconstruction else (record.get("plotTitle") or "Display sinusoid temporal validation")
         fig.suptitle(f"{name} {record['validationID']}\n{cls._luminanceCalibrationLine(record)}\nDisplay delay: {delay * 1000:.3f} ms", fontsize=13)
         cls._layoutBelowTitle(fig, hPad=0.3)
         return fig
@@ -4600,11 +4717,265 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
             return
         if plotsTop > titleBottom - pad: fig.subplots_adjust(top=fig.subplotpars.top - (plotsTop - titleBottom + pad))
 
+    ################################################################
+    # Movie temporal validation (validateTemporalMovie)
+    ################################################################
     # ================================================================
-    def displayTemporalValidation(self, validationID=None, fig=None, reconstruction=False):
+    @classmethod
+    def _analyzeMovieValidation(cls, record, run, hostTimes, values):
+        """Analyze a movie temporal validation run: each part's results, the frames the photodiode showed at another time or
+        level than recorded (photodiodeDisagreements), and the expected stimulus (frameTimes, centerValues: each movie frame's
+        decoded gray level at its recorded time plus the display delay, and the background between movies at pgl's frames).
+
+        run is the saved run (pglRun). Returns a dict of the record's results, with frameTimes and centerValues, or None.
+        """
+        from .pglImage import pglMovieDatabase
+        from .pglTasks import pglTemporalMovieTask
+        delay, minimumAmplitude = record["displayDelaySeconds"], record["minimumAmplitude"]
+        table = run.getMovieShowings(displayDelay=delay)
+        database = next((task.stimulusDatabase for task in run.tasks or [] if isinstance(getattr(task, "stimulusDatabase", None), pglMovieDatabase)), None)
+        timeline = run.getFrameTimeline()
+        if table is None or not len(table) or database is None or timeline is None:
+            pglMessages.warning("The movie validation run has no movie frame times (its recording) or no movies saved with it, so it cannot be analyzed; see the messages above.")
+            return None
+        displayRate = timeline.get("frameRate") or record.get("movieFrameRate") or 60.0
+        refresh = 1.0 / float(displayRate)
+
+        # each movie shown: what it is (its manifest row), its frames' decoded levels, and the frames the recording says were shown
+        movies = []
+        for _, rows in table.groupby("showing", sort=True):
+            rows = rows.sort_values("getSecs")
+            first = rows.iloc[0]
+            meta = dict(database.stimuli[int(first["stimulusNum"])].metadata or {})
+            levels = pglTemporalMovieTask.decodeLevels(run.getMovieFile(first))
+            frames = rows["movieFrame"].to_numpy(dtype=int)
+            rate = float(meta["frameRate"])
+            movies.append({"meta": meta, "part": meta["part"], "rate": rate, "levels": levels, "background": float(meta["background"]), "trial": int(first["trialNum"]),
+                           "frames": frames, "shownLevels": levels[np.clip(frames, 0, len(levels) - 1)], "times": rows["getSecs"].to_numpy(dtype=float),
+                           "measured": rows["timeMeasured"].to_numpy(dtype=bool), "durations": rows["durationSeconds"].to_numpy(dtype=float), "refreshes": rows["refreshes"].to_numpy(dtype=float),
+                           # when movie frame 0 was (or would have been) shown, on the presentation clock
+                           "start": float(first["getSecs"] - first["movieFrame"] / rate)})
+
+        # the expected stimulus: the movies' frames, and the background at pgl's own frames (between movies)
+        backgrounds = {movie["trial"]: movie["background"] for movie in movies}
+        trialStarts = sorted(timeline["trials"], key=lambda item: item[1])
+        pglTimes = timeline["frames"] + timeline["origin"]
+        def backgroundAt(time):
+            relative = time - timeline["origin"]
+            trialNum = next((trialNum for trialNum, start in reversed(trialStarts) if start <= relative), trialStarts[0][0] if trialStarts else None)
+            return backgrounds.get(trialNum, movies[0]["background"])
+        frameTimes = np.concatenate([movie["times"] for movie in movies] + [pglTimes]) + delay
+        centerValues = np.concatenate([movie["shownLevels"] for movie in movies] + [np.array([backgroundAt(time) for time in pglTimes])])
+        order = np.argsort(frameTimes, kind="stable")
+        frameTimes, centerValues = frameTimes[order], centerValues[order]
+        disagreements = []
+        results = {"frameTimes": frameTimes, "centerValues": centerValues, "displayFrameRate": float(displayRate)}
+
+        # flash: each change of level, against its recorded time and its nominal one
+        flashMovies = [movie for movie in movies if movie["part"] == "flash"]
+        if flashMovies:
+            segments = []
+            for movie in flashMovies:
+                previous, previousFrame, count = movie["background"], -1, 0
+                for frame, level, time, measured in zip(movie["frames"], movie["shownLevels"], movie["times"], movie["measured"]):
+                    if abs(level - previous) > 0.02:
+                        # the movie frame the design changes at (a dropped frame shows the change late)
+                        changed = next((index for index in range(previousFrame + 1, frame + 1) if abs(movie["levels"][index] - previous) > 0.02), frame)
+                        segments.append({"trial": movie["trial"], "segment": count, "contrast": float(movie["meta"]["contrast"]), "white": bool(level > previous),
+                                         "segmentTime": float(time), "expectedOnsetTime": float(time + delay), "nominalOnsetTime": float(movie["start"] + changed / movie["rate"] + delay),
+                                         "movieFrame": int(frame), "timeMeasured": bool(measured)})
+                        count += 1
+                    previous, previousFrame = level, frame
+            flashLength = record["flashLength"]
+            segments = cls._analyzeTemporalValidation(segments, hostTimes, values, flashLength, minimumAmplitude)
+            for row in segments:
+                row["nominalErrorSeconds"] = row["transitionTime"] - row["nominalOnsetTime"] if row.get("transitionTime") is not None else None
+                if row.get("errorSeconds") is not None and abs(row["errorSeconds"]) > refresh / 2: disagreements.append({"time": row["segmentTime"], "kind": "flash change", "errorSeconds": row["errorSeconds"]})
+            summary = cls._summarizeTemporalValidation(segments)
+            for row in summary:
+                nominal = np.array([item["nominalErrorSeconds"] for item in segments if item["contrast"] == row["contrast"] and item["white"] == (row["transition"] == "onset") and item["status"] == "valid"], dtype=float)
+                row.update(medianNominalErrorSeconds=float(np.median(nominal)) if len(nominal) else None, sdNominalErrorSeconds=float(np.std(nominal, ddof=1)) if len(nominal) > 1 else None)
+            results["flash"] = {"segments": segments, "summary": summary, "segmentLength": flashLength, "plotTitle": "Movie flash temporal validation",
+                                "plotSubtitle": "Movie frame times (as recorded) against the photodiode"}
+
+        # sinusoid: each movie's phase, from the movie frames' levels at their recorded times
+        sinusoidMovies = [movie for movie in movies if movie["part"] == "sinusoid"]
+        if sinusoidMovies:
+            trials = [{"trial": movie["trial"], "frequency": float(movie["meta"]["frequency"]), "trialTime": movie["start"]} for movie in sinusoidMovies]
+            sub = dict(record, segmentLength=float(min(len(movie["levels"]) / movie["rate"] for movie in sinusoidMovies)), contrast=record["contrast"])
+            analysis = cls._analyzeSinusoidValidation(sub, trials, hostTimes, values, frameTimes, centerValues)
+            results["sinusoid"] = {"trials": analysis["trials"], "summary": analysis["summary"], "expectedBasis": analysis["expectedBasis"], "segmentLength": sub["segmentLength"],
+                                   "contrast": record["contrast"], "frequencies": sorted({trial["frequency"] for trial in trials}), "nRepeats": 1,
+                                   "expectedToPhotodiodeCoefficients": sub.get("expectedToPhotodiodeCoefficients"), "plotTitle": "Movie sinusoid temporal validation",
+                                   "reconstructionTitle": "Movie sinusoid stimulus (the movies' frames, as recorded)"}
+
+        # frame rates: playback speed, cadence, dropped frames, and each frame's onset and level from the photodiode
+        rateMovies = [movie for movie in movies if movie["part"] == "frameRate"]
+        if rateMovies:
+            staircase = np.asarray(pglTemporalMovieTask.STAIRCASE)
+            rows = []
+            for movie in rateMovies:
+                frames, times, durations = movie["frames"], movie["times"], movie["durations"]
+                nFrames = len(movie["levels"])
+                recordedRate = float(1.0 / np.polyfit(frames, times, 1)[0]) if len(frames) > 2 else None
+                # each frame's onset: the change from the frame before (each frame steps the staircase)
+                onsets = np.full(len(frames), np.nan)
+                for index, time in enumerate(times):
+                    length = durations[index] if index == 0 else min(durations[index - 1], durations[index])
+                    if not np.isfinite(length) or length <= 0: length = 1.0 / movie["rate"]
+                    result = cls._analyzeTemporalValidation([{"segmentTime": float(time), "expectedOnsetTime": float(time + delay)}], hostTimes, values, float(length), minimumAmplitude)[0]
+                    if result["status"] == "valid": onsets[index] = result["transitionTime"]
+                errors = onsets - (times + delay)
+                found = np.isfinite(errors)
+                photodiodeRate = float(1.0 / np.polyfit(frames[found], onsets[found], 1)[0]) if np.sum(found) > 2 else None
+                # each frame's level: the photodiode halfway through it, classified to the nearest of the levels' typical voltages
+                middles = np.interp(times + delay + durations / 2, hostTimes, values, left=np.nan, right=np.nan)
+                stepIndex = np.argmin(np.abs(movie["shownLevels"][:, None] - staircase[None, :]), axis=1)
+                volts = np.array([np.nanmedian(middles[stepIndex == step]) if np.any(stepIndex == step) else np.nan for step in range(len(staircase))])
+                observed = np.argmin(np.abs(middles[:, None] - volts[None, :]), axis=1) if np.all(np.isfinite(volts)) else stepIndex
+                levelMatch = (observed == stepIndex) | ~np.isfinite(middles)
+                # how long the photodiode shows each frame (to the next one's onset), against the recording: more than half a refresh apart is another length
+                measuredDurations = np.full(len(frames), np.nan)
+                measuredDurations[:-1] = np.diff(onsets)
+                durationMatch = ~np.isfinite(measuredDurations) | ~np.isfinite(durations) | (np.abs(measuredDurations - durations) <= refresh / 2)
+                for index in np.flatnonzero((found & (np.abs(np.nan_to_num(errors)) > refresh / 2)) | ~levelMatch):
+                    disagreements.append({"time": float(times[index]), "kind": "frame rate onset" if levelMatch[index] else "frame rate level", "errorSeconds": float(errors[index]) if found[index] else None})
+                cadence = {int(value): int(count) for value, count in zip(*np.unique(movie["refreshes"][np.isfinite(movie["refreshes"])], return_counts=True))}
+                rows.append({"rate": float(movie["meta"].get("nominalRate") or movie["rate"]), "frameRate": movie["rate"], "frameRateFraction": movie["meta"].get("frameRateFraction"), "trial": movie["trial"],
+                             "nFrames": int(nFrames), "shown": int(len(np.unique(frames))), "dropped": int(nFrames - len(np.unique(frames))),
+                             "recordedRate": recordedRate, "photodiodeRate": photodiodeRate,
+                             "speedErrorPercent": (recordedRate / movie["rate"] - 1) * 100 if recordedRate else None,
+                             "photodiodeSpeedErrorPercent": (photodiodeRate / movie["rate"] - 1) * 100 if photodiodeRate else None,
+                             "expectedRefreshes": float(displayRate / movie["rate"]), "cadence": cadence,
+                             "onsetsFound": int(np.sum(found)), "onsetErrorMedianSeconds": float(np.median(errors[found])) if np.any(found) else None,
+                             "onsetErrorSDSeconds": float(np.std(errors[found], ddof=1)) if np.sum(found) > 1 else None,
+                             "onsetErrorMaxSeconds": float(np.max(np.abs(errors[found]))) if np.any(found) else None,
+                             "levelMismatches": int(np.sum(~levelMatch)), "durationMismatches": int(np.sum(~durationMatch)),
+                             # per frame, for the plots: seconds from the movie's start, and the onset error (NaN where not found)
+                             "frameTimesSeconds": [float(value) for value in times - movie["start"]], "onsetErrorsSeconds": [float(value) for value in errors]})
+            results["frameRate"] = {"movies": rows}
+        results["photodiodeDisagreements"] = disagreements
+        return results
+
+    # ================================================================
+    @staticmethod
+    def printTemporalMovieValidation(record):
+        """Print a movie temporal validation's results, part by part."""
+        from .pglPresentationLog import pglPresentationLog
+        def ms(value, width=8, sign=True): return f"{'—':>{width}}" if value is None else f"{value * 1000:{'+' if sign else ''}{width}.2f}"
+        print(f"Movie validation {record['validationID']} of temporal calibration {record['temporalCalibration']} (display delay {record['displayDelaySeconds'] * 1000:.3f} ms)")
+        print(f"Movies of {record['movieLength']:g} s; the flash and sinusoid movies at the display's {record.get('displayFrameRate') or record.get('movieFrameRate'):g} Hz")
+        if record.get("presentationTiming"): print(f"Presentation timing: {pglPresentationLog.describeTiming(record['presentationTiming'])}")
+        if record.get("flash"):
+            print("\nFlash movies: change of level, photodiode minus expected (ms), from the recorded frame times and from the nominal ones")
+            print(f"{'contrast':>8} {'change':>7} {'recorded':>9} {'SD':>7} {'nominal':>9} {'SD':>7} {'n':>4}")
+            for row in record["flash"]["summary"]:
+                print(f"{row['contrast']:>8.2f} {row['transition']:>7} {ms(row['medianErrorSeconds'], 9)} {ms(row['sdErrorSeconds'], 7, False)} {ms(row.get('medianNominalErrorSeconds'), 9)} {ms(row.get('sdNominalErrorSeconds'), 7, False)} {row['n']:>4}")
+        if record.get("sinusoid"):
+            print("\nSinusoid movies: photodiode lag behind the expected stimulus (ms), and the expected stimulus's own lag behind an ideal sinusoid")
+            for row in record["sinusoid"]["summary"]:
+                print(f"{row['frequency']:>6g} Hz: {ms(row['phaseShiftMeanSeconds'])} ms   expected vs ideal {ms(row['expectedIdealShiftMeanSeconds'])} ms   n {row['n']}")
+        if record.get("frameRate"):
+            print("\nFrame rate movies (4 level staircase, one step per frame)")
+            print(f"{'rate':>7} {'shown':>9} {'speed error (%)':>16} {'refreshes per frame':>32} {'onset error (ms)':>17} {'not as recorded':>16}")
+            print(f"{'':>7} {'':>9} {'record':>7} {'photo':>8} {'expected':>9} {'shown (count)':>22} {'median':>8} {'SD':>8} {'level':>7} {'length':>8}")
+            for row in record["frameRate"]["movies"]:
+                def percent(value): return f"{'—':>7}" if value is None else f"{value:+7.2f}"
+                cadence = " ".join(f"{refreshes}:{count}" for refreshes, count in sorted(row["cadence"].items(), key=lambda item: int(item[0])))
+                print(f"{row['rate']:>7g} {row['shown']:>4}/{row['nFrames']:<4} {percent(row['speedErrorPercent'])} {percent(row['photodiodeSpeedErrorPercent'])} {row['expectedRefreshes']:>9.2f} {cadence[:22]:>22} {ms(row['onsetErrorMedianSeconds'])} {ms(row['onsetErrorSDSeconds'], 8, False)} {row['levelMismatches']:>7} {row['durationMismatches']:>8}")
+        disagreements = record.get("photodiodeDisagreements") or []
+        print(f"\nFrames the photodiode showed at another time (more than half a refresh) or level than recorded: {len(disagreements)}")
+
+    # ================================================================
+    @classmethod
+    def plotTemporalMovieFrameRates(cls, record, fig=None):
+        """Plot the frame rate part of a movie validation: each rate's playback speed error, cadence (refreshes per movie frame),
+        onset error (photodiode minus recorded), and the frames dropped or shown at another level or length than recorded."""
+        rows = (record.get("frameRate") or {}).get("movies") or []
+        if not rows:
+            pglMessages.warning("This movie validation has no frame rate test to plot.", level=1)
+            return None
+        rows = sorted(rows, key=lambda row: row["rate"])
+        if fig is None: fig = plt.figure(figsize=(13, 9))
+        axes = fig.subplots(2, 2)
+        positions = np.arange(len(rows))
+        labels = [f"{row['rate']:g}" for row in rows]
+        def finish(ax, ylabel):
+            ax.set_xticks(positions, labels)
+            ax.set_xlabel("Movie frame rate (frames per second)")
+            ax.set_ylabel(ylabel)
+            for side in ("top", "right"): ax.spines[side].set_visible(False)
+        # playback speed
+        ax = axes[0, 0]
+        ax.axhline(0, color="#8c8c8c", linewidth=0.8)
+        ax.plot(positions, [np.nan if row["speedErrorPercent"] is None else row["speedErrorPercent"] for row in rows], "o", color="#257de0", label="recorded frame times")
+        ax.plot(positions, [np.nan if row["photodiodeSpeedErrorPercent"] is None else row["photodiodeSpeedErrorPercent"] for row in rows], "s", markerfacecolor="none", color="#d62728", label="photodiode")
+        ax.set_title("Playback speed")
+        ax.legend(frameon=False, fontsize=9)
+        finish(ax, "Playback speed error\n(% of the frame rate)")
+        # cadence
+        ax = axes[0, 1]
+        for position, row in zip(positions, rows):
+            total = max(sum(row["cadence"].values()), 1)
+            for refreshes, count in row["cadence"].items():
+                ax.scatter(position, int(refreshes), s=10 + 400 * count / total, color="#257de0", alpha=0.6, edgecolors="none")
+            ax.plot([position - 0.3, position + 0.3], [row["expectedRefreshes"]] * 2, color="black", linewidth=1.2)
+        ax.set_title("Cadence (dot area: share of frames;\nline: refreshes per frame expected)")
+        finish(ax, "Display refreshes per movie frame (count)")
+        # onset error
+        ax = axes[1, 0]
+        errors = [np.asarray(row["onsetErrorsSeconds"], dtype=float) * 1000 for row in rows]
+        ax.axhline(0, color="#8c8c8c", linewidth=0.8)
+        ax.boxplot([values[np.isfinite(values)] if np.any(np.isfinite(values)) else [np.nan] for values in errors], positions=positions, widths=0.5, showfliers=True, flierprops={"markersize": 2})
+        ax.set_title("Movie frame onsets: photodiode minus recorded time")
+        finish(ax, "Onset error (ms)")
+        # frames not as recorded
+        ax = axes[1, 1]
+        width = 0.27
+        for offset, key, label, color in ((-width, "dropped", "dropped (recording)", "#8c8c8c"), (0, "levelMismatches", "other level (photodiode)", "#d62728"), (width, "durationMismatches", "other length (photodiode)", "#ff9f1a")):
+            ax.bar(positions + offset, [row[key] for row in rows], width=width, color=color, label=label)
+        ax.set_title("Movie frames not shown as recorded")
+        ax.yaxis.set_major_locator(plt.MaxNLocator(integer=True))
+        ax.legend(frameon=False, fontsize=9)
+        finish(ax, "Movie frames (count)")
+        fig.suptitle(f"Movie frame rate validation {record['validationID']}\n{cls._luminanceCalibrationLine(record)}\nDisplay {record.get('displayFrameRate') or record.get('movieFrameRate'):g} Hz; display delay {record['displayDelaySeconds'] * 1000:.3f} ms", fontsize=13)
+        cls._layoutBelowTitle(fig)
+        return fig
+
+    # ================================================================
+    @staticmethod
+    def movieValidationMarks(record):
+        """The frames a movie validation's photodiode showed at another time or level than recorded, as plotFrameTimeline marks."""
+        colors = {"flash change": "#9467bd", "frame rate onset": "#9467bd", "frame rate level": "#d62728"}
+        labels = {"flash change": "photodiode: other time than recorded", "frame rate onset": "photodiode: other time than recorded", "frame rate level": "photodiode: other level than recorded"}
+        return [(item["time"], colors.get(item["kind"], "#9467bd"), labels.get(item["kind"], item["kind"])) for item in record.get("photodiodeDisagreements") or []]
+
+    # ================================================================
+    @classmethod
+    def plotTemporalMovieValidation(cls, record, hostTimes, values, frameTimes, centerValues, run=None):
+        """Plot each part of a movie validation (the flash and sinusoid plots of validateTemporal and validateTemporalSinusoid,
+        the frame rate plot), and the run's frame timeline with the photodiode's disagreements marked (with run). Returns the figures."""
+        figures = []
+        if record.get("flash"): figures.append(cls.plotTemporalValidation({**record, **record["flash"]}, hostTimes, values, frameTimes, centerValues))
+        if record.get("sinusoid"):
+            figures.append(cls.plotTemporalSinusoidValidation({**record, **record["sinusoid"]}, hostTimes, values, frameTimes, centerValues))
+            figures.append(cls.plotTemporalSinusoidReconstruction({**record, **record["sinusoid"]}, hostTimes, values, frameTimes, centerValues))
+        if record.get("frameRate"): figures.append(cls.plotTemporalMovieFrameRates(record))
+        if run is not None:
+            figure = run.plotFrameTimeline(marks=cls.movieValidationMarks(record))
+            if figure is not None:
+                figure.axes[0].set_title(f"Movie validation {record['validationID']}: frame timeline, one row per movie")
+                figures.append(figure)
+        return [figure for figure in figures if figure is not None]
+
+    # ================================================================
+    def displayTemporalValidation(self, validationID=None, fig=None, reconstruction=False, part=None):
         """Plot a saved temporal validation of this calibration (the latest one by default).
         reconstruction=True plots a sinusoid validation's stimulus reconstruction against the
-        ideal sinusoid instead (plotTemporalSinusoidReconstruction)."""
+        ideal sinusoid instead (plotTemporalSinusoidReconstruction). For a movie validation
+        (validateTemporalMovie), part chooses what to plot: "flash", "sinusoid" (with
+        reconstruction), "frameRate" or "timeline" (the run's frame timeline, with the frames the
+        photodiode showed at another time or level marked); default its first part."""
         if not self.validations:
             pglMessages.warning("This temporal calibration has no validations. Run pglDisplayCalibration.validateTemporal() to make one.", level=1)
             return None
@@ -4622,6 +4993,7 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         values = self._photodiodeValues(trace)
         hostTimes = record["sampleTimeOrigin"] + np.arange(len(values)) * record["sampleSpacingSeconds"]
         frameTimes, centerValues = np.asarray(frames["frameDisplayTime"]), np.asarray(frames["frameCenterValue"])
+        if record.get("validationType") == "movie": return self._displayMovieValidation(record, Path(directory), hostTimes, values, frameTimes, centerValues, fig=fig, reconstruction=reconstruction, part=part)
         if record.get("validationType") == "sinusoid":
             if reconstruction: return self.plotTemporalSinusoidReconstruction(record, hostTimes, values, frameTimes, centerValues, fig=fig)
             self.printTemporalSinusoidValidation(record)
@@ -4631,6 +5003,31 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
             return None
         self.printTemporalValidation(record)
         return self.plotTemporalValidation(record, hostTimes, values, frameTimes, centerValues, fig=fig)
+
+    # ================================================================
+    def _displayMovieValidation(self, record, directory, hostTimes, values, frameTimes, centerValues, fig=None, reconstruction=False, part=None):
+        """Plot one part of a saved movie validation (see displayTemporalValidation)."""
+        part = part or next((name for name in ("flash", "sinusoid", "frameRate") if record.get(name)), "timeline")
+        if part == "timeline":
+            from .pglSession import pglSession
+            runPath = Path(record["runPath"]) if Path(record["runPath"]).is_absolute() else directory / record["runPath"]
+            if not runPath.is_dir():
+                pglMessages.warning(f"The run of movie validation {record['validationID']} is not in {runPath}, so its frame timeline cannot be plotted.")
+                return None
+            with pglMessages.collectWarnings():
+                run = pglSession(runList=[str(runPath)]).runs[0]
+            figure = run.plotFrameTimeline(ax=fig.add_subplot(1, 1, 1) if fig is not None else None, marks=self.movieValidationMarks(record))
+            if figure is not None: figure.axes[0].set_title(f"Movie validation {record['validationID']}: frame timeline, one row per movie")
+            return figure
+        if not record.get(part):
+            pglMessages.warning(f"Movie validation {record['validationID']} has no {part} test; it has {', '.join(name for name in ('flash', 'sinusoid', 'frameRate') if record.get(name))}.", level=1)
+            return None
+        self.printTemporalMovieValidation(record)
+        if part == "flash": return self.plotTemporalValidation({**record, **record["flash"]}, hostTimes, values, frameTimes, centerValues, fig=fig)
+        if part == "sinusoid":
+            plot = self.plotTemporalSinusoidReconstruction if reconstruction else self.plotTemporalSinusoidValidation
+            return plot({**record, **record["sinusoid"]}, hostTimes, values, frameTimes, centerValues, fig=fig)
+        return self.plotTemporalMovieFrameRates(record, fig=fig)
 
     def _displayLegacyTemporal(self, fig=None):
         '''
@@ -5790,20 +6187,29 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
         when = self.creationDateTime
         return f"Calibration {when:%b} {when.day}, {when:%Y}" if when is not None else "Calibration"
 
+    # the views of each kind of validation ((validationType, part), name), in the order listed: a movie validation's of
+    # its parts (displayTemporalValidation's part), its sinusoid reconstruction and its frame timeline
+    VALIDATION_VIEWS = ((("flash", None), "Validation"), (("sinusoid", None), "Sinusoid validation"), (("sinusoid", None), "Sinusoid reconstruction"),
+                        (("movie", "flash"), "Movie flash validation"), (("movie", "sinusoid"), "Movie sinusoid validation"), (("movie", "sinusoid"), "Movie sinusoid reconstruction"),
+                        (("movie", "frameRate"), "Movie frame rates"), (("movie", "timeline"), "Movie frame timeline"))
+
     # ================================================================
     def _validationViews(self):
         """Map each validation's view name to its validationID (see getDisplayViews): flash
         validations are "Validation" and sinusoid ones "Sinusoid validation", with their
-        stimulus reconstructions "Sinusoid reconstruction", each with the date (and the time,
-        for ones that share a date) when there is more than one of a kind."""
+        stimulus reconstructions "Sinusoid reconstruction"; movie validations have a view for
+        each of their parts ("Movie flash validation", "Movie sinusoid validation" and its
+        reconstruction, "Movie frame rates") and "Movie frame timeline" (VALIDATION_VIEWS). Each
+        has the date (and the time, for ones that share a date) when there is more than one of a kind."""
         def viewName(base, validationID, detail):
             if detail is None: return base
             try: when = datetime.strptime(validationID, "%Y%m%d_%H%M%S")
             except (TypeError, ValueError): return f"{base} {validationID}"
             return f"{base} {when:%b} {when.day}" + {"date": "", "minute": f" {when:%H:%M}", "second": f" {when:%H:%M:%S}"}[detail]
         views = {}
-        for kind, base in (("flash", "Validation"), ("sinusoid", "Sinusoid validation"), ("sinusoid", "Sinusoid reconstruction")):
-            validationIDs = [record.get("validationID") for record in (self.validations or []) if record.get("validationID") and record.get("validationType", "flash") == kind]
+        for kind, base in self.VALIDATION_VIEWS:
+            validationIDs = [record.get("validationID") for record in (self.validations or []) if record.get("validationID") and record.get("validationType", "flash") == kind[0]
+                             and (kind[1] is None or kind[1] == "timeline" or record.get(kind[1]))]
             if len(validationIDs) == 1:
                 views[base] = validationIDs[0]
                 continue
@@ -5812,8 +6218,16 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
             for detail in ("minute", "second"):
                 names = [viewName(base, validationID, detail) if names.count(name) > 1 else name for validationID, name in zip(validationIDs, names)]
             views.update(zip(names, validationIDs))
-        # oldest first, whatever their kind (a sinusoid validation's reconstruction after it)
-        return dict(sorted(views.items(), key=lambda item: (item[1], item[0].startswith("Sinusoid reconstruction"))))
+        # oldest first, whatever their kind (a validation's views in the order of VALIDATION_VIEWS)
+        bases = [base for _, base in self.VALIDATION_VIEWS]
+        return dict(sorted(views.items(), key=lambda item: (item[1], next(index for index, base in enumerate(bases) if item[0].startswith(base)))))
+
+    # ================================================================
+    def _validationViewPart(self, view):
+        """What a validation view (see _validationViews) shows: (reconstruction, part) for displayTemporalValidation."""
+        base = max((base for _, base in self.VALIDATION_VIEWS if view.startswith(base)), key=len, default="")
+        kind = next(kind for kind, name in self.VALIDATION_VIEWS if name == base) if base else ("flash", None)
+        return base.endswith("reconstruction"), kind[1]
 
     # ================================================================
     def display(self, fig=None, view="calibration"):
@@ -5828,7 +6242,8 @@ class pglDisplayTemporalCalibrationData(pglTraitSettings):
             if validationID is None:
                 pglMessages.warning(f"No {view} to display for this temporal calibration. Views available: {', '.join(self.getDisplayViews())}")
                 return None
-            return self.displayTemporalValidation(validationID, fig=fig, reconstruction=view.startswith("Sinusoid reconstruction"))
+            reconstruction, part = self._validationViewPart(view)
+            return self.displayTemporalValidation(validationID, fig=fig, reconstruction=reconstruction, part=part)
         if self.analysisMethod == "photodiodeThresholdRelativeToDrawablePresented":
             self.printTemporalTimingReport()
             return self.plotPresentationLatency(fig=fig)
