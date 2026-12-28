@@ -597,7 +597,9 @@ class _pglTraitsDialog(QDialog):
         _dialog.set(traitName, value)
 
     Trait metadata fullWidth=True shows a control without its label, spanning the
-    row at the height and font of the full width action buttons (isButton=True).
+    row at the height and font of the full width action buttons (isButton=True);
+    an action button with fieldWidth=True is instead as wide as the other controls,
+    with nothing to its left.
     An action button with valueTrait="name" sets that trait (in the caller): it
     shows the trait's value once it has one, and until then is highlighted
     (green) as something still to do. A text trait with pattern=r"..." (a regular
@@ -2462,8 +2464,10 @@ class _pglTraitsDialog(QDialog):
             self._onOk()
 
         button.clicked.connect(onClick)
-        self._register(traitName, trait, button, lambda value: None, layout, settingsKey, fullWidth=True)
-        button.setMinimumHeight(2 * self.fullWidthHeight if isRun else self.fullWidthHeight)
+        # fieldWidth: in the field column, as wide as the other controls, with nothing to its left; else across the row
+        fieldWidth = bool(trait.metadata.get("fieldWidth", False))
+        self._register(traitName, trait, button, lambda value: None, layout, settingsKey, fullWidth=not fieldWidth)
+        if not fieldWidth: button.setMinimumHeight(2 * self.fullWidthHeight if isRun else self.fullWidthHeight)
 
         # valueTrait: a button that sets another trait shows that trait's value once it has
         # one, and until then is highlighted as something still to do (see _refreshValueButtons)
@@ -3608,7 +3612,8 @@ class _pglTraitsDialog(QDialog):
 
         label = None
         if not fullWidth:
-            label = QLabel(traitLabel)
+            # an action button in the field column (fieldWidth) has its name on it, and nothing to its left
+            label = QLabel("" if trait is not None and trait.metadata.get("isButton") and trait.metadata.get("fieldWidth") else traitLabel)
             label.setObjectName("traitLabel")
             label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if trait is not None:

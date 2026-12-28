@@ -4099,9 +4099,9 @@ class pglDisplaySettings(pglTraitSettings):
     spectrumCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotSpectrumCalibration", viewsFunction="getSpectrumCalibrationViews", default_value=['None'], help="Which spectrum calibration to use")
     # Calibrate buttons, each under the calibrations it makes: pgl.displaySettings() clears them
     # (so they are never saved pressed), saves the changes, then opens that calibration launcher
-    calibrateLuminanceSpectrum = Bool(False, isButton=True, traitDisplayName="Calibrate luminance and spectrum", help="Calibrate the luminance and spectrum of this display: saves the changes made here, then opens the luminance and spectrum calibration launcher (pgl.luminanceCalibrationLauncher()) with this display")
+    calibrateLuminanceSpectrum = Bool(False, isButton=True, fieldWidth=True, traitDisplayName="Calibrate luminance and spectrum", help="Calibrate the luminance and spectrum of this display: saves the changes made here, then opens the luminance and spectrum calibration launcher (pgl.luminanceCalibrationLauncher()) with this display")
     temporalCalibration = List(Unicode(), hasPlotButton=True, itemLabelsFunction="getCalibrationLabels", buttonFunction="plotTemporalCalibration", viewsFunction="getTemporalCalibrationViews", default_value=['None'], help="Which temporal calibration to use")
-    calibrateTemporal = Bool(False, isButton=True, traitDisplayName="Calibrate temporal", help="Calibrate the timing of this display: saves the changes made here, then opens the temporal calibration launcher (pgl.temporalCalibrationLauncher()) with this display")
+    calibrateTemporal = Bool(False, isButton=True, fieldWidth=True, traitDisplayName="Calibrate temporal", help="Calibrate the timing of this display: saves the changes made here, then opens the temporal calibration launcher (pgl.temporalCalibrationLauncher()) with this display")
     
     @classmethod
     def load(cls, filename, filesystem=None, filesystemPrefix=None):
