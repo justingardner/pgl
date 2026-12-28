@@ -46,7 +46,7 @@ from copy import deepcopy
 #####################################################################
 # Wrapping layout for compact trait controls
 #####################################################################
-from PySide6.QtWidgets import QLayout
+from PySide6.QtWidgets import QLayout, QSpacerItem
 from PySide6.QtCore import QRect, QSize
 
 
@@ -605,7 +605,8 @@ class _pglTraitsDialog(QDialog):
     empty) refuses characters that can't lead to a match and keeps the dialog
     from closing with OK until it matches. contingentOn="name" enables a control
     while that trait is True (Bool) or not empty (text or list), or, for a choice
-    (Enum), while it is one of the control's contingentValues (a list). displayFormat
+    (Enum), while it is one of the control's contingentValues (a list); with
+    contingentHide=True it is hidden, rather than gray, while not enabled. displayFormat
     (e.g. "Task: {}") is how a dropdown shows its choice (the list of choices is
     plain) and how a valueTrait button shows its value. section="Title" on a trait
     starts a section: a header with the title and a thin line above it (an empty
@@ -633,7 +634,8 @@ class _pglTraitsDialog(QDialog):
     in a window showing what it prints, leaving the dialog open; ask(question) asks
     yes or no there, and a False result is shown as not ready. An action button
     with clickFunction="method" calls that method of the settings (with no
-    arguments) and leaves the dialog open, e.g. to open another dialog from it.
+    arguments) and leaves the dialog open, e.g. to open another dialog from it
+    (if it returns True, it changed the settings, which are then shown again).
     Settings with okButtonLabel (e.g. "Run") show it on the OK button. A List of
     numbers with textList=True is typed as text, e.g. "4, 5, 6" (blank: None,
     shown as its patternHint). A List of numbers with dimensions=["width",
@@ -677,6 +679,8 @@ class _pglTraitsDialog(QDialog):
             self._checkButtons = []
             # buttons with disabledLabel metadata, shown while they are disabled (see _refreshContingencies)
             self._disabledLabelButtons = []
+            # buttons at the bottom left (settings.buttons) enabled by a check of the settings (see _refreshCustomButtons)
+            self._customButtonChecks = []
             self._checkSignal = _pglButtonCheckSignal()
             self._checkSignal.finished.connect(self._onButtonCheck)
             # the control with initialFocus=True metadata, focused when the dialog opens (see showEvent)
@@ -919,22 +923,48 @@ class _pglTraitsDialog(QDialog):
         buttonBox.accepted.connect(self._onOk)
         buttonBox.rejected.connect(self._onCancel)
 
-        # Left-side custom actions
-        customButtonBox = QDialogButtonBox()
-
-        # create extra buttons that have callbacks
-        for label, callbackName in getattr(self.settings, "buttons", []):
+        # Left-side custom actions: settings.buttons, a list of (label, callback name) or
+        # (label, callback name, check name); None between entries starts a new group of
+        # buttons, set off by a gap one button wide. A check is a method of the settings
+        # returning whether the button is enabled, or (enabled, tooltip): it is run again
+        # after every change in the dialog (_refreshCustomButtons), so e.g. a button for an
+        # eye tracker's settings is gray until an eye tracker is chosen
+        buttonGroups, buttonGaps = [QDialogButtonBox()], []
+        for entry in getattr(self.settings, "buttons", []):
+            if entry is None:
+                if buttonGroups[-1].buttons(): buttonGroups.append(QDialogButtonBox())
+                continue
+            label, callbackName, checkName = (tuple(entry) + (None,))[:3]
             button = QPushButton(label)
+            if checkName: self._customButtonChecks.append({"button": button, "checkName": checkName})
             callback = getattr(self.settings, callbackName)
             def makeWrappedCallback(callback):
                 def wrapped():
-                    callback()
+                    # a callback returns True when it changed the settings (e.g. reloaded their
+                    # displays after editing them): show the current values again
+                    if callback() is True: self._reshowSelections()
                     # raise the gui back up after we have run the callback
                     QTimer.singleShot(750, self.raiseAndActivate)
                 return wrapped
 
             button.clicked.connect(makeWrappedCallback(callback))
-            customButtonBox.addButton(button, QDialogButtonBox.ActionRole)
+            buttonGroups[-1].addButton(button, QDialogButtonBox.ActionRole)
+        if len(buttonGroups) > 1 and not buttonGroups[-1].buttons(): buttonGroups.pop()
+        if len(buttonGroups) == 1:
+            customButtonBox = buttonGroups[0]
+        else:
+            customButtonBox = QWidget()
+            groupsLayout = QHBoxLayout(customButtonBox)
+            groupsLayout.setContentsMargins(0, 0, 0, 0)
+            groupsLayout.setSpacing(0)
+            for number, group in enumerate(buttonGroups):
+                # a gap one button wide (the widest of the group before it) between groups: sized once the buttons have the dialog's style (below)
+                if number:
+                    gap = QSpacerItem(0, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+                    groupsLayout.addSpacerItem(gap)
+                    buttonGaps.append((gap, buttonGroups[number - 1].buttons(), groupsLayout))
+                groupsLayout.addWidget(group)
+        self._refreshCustomButtons()
             
         mainLayout = QVBoxLayout(self)
         mainLayout.setContentsMargins(0, 0, 0, 0)
@@ -962,6 +992,12 @@ class _pglTraitsDialog(QDialog):
         bl.addWidget(buttonBox)
 
         mainLayout.addWidget(buttonBar)
+
+        # the gaps between groups of custom buttons, one button wide now that the buttons have the dialog's style
+        for gap, buttons, groupsLayout in buttonGaps:
+            for button in buttons: button.ensurePolished()
+            gap.changeSize(max(button.sizeHint().width() for button in buttons), 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+            groupsLayout.invalidate()
 
         # Set overall dimensions
         self.setMinimumWidth(560)
@@ -1136,6 +1172,7 @@ class _pglTraitsDialog(QDialog):
                     "owner": settingsObject,
                     "traitName": traitName,
                     "widget": entry["row"],
+                    "entry": entry,
                     "dependentRows": dependentRows,
                 })
                 self._refreshContingencies()
@@ -2070,6 +2107,8 @@ class _pglTraitsDialog(QDialog):
         childTraits={}
         
         state["retargetList"] = retargetList
+        # shows the selection's values again (_reshowSelections)
+        state["showSelection"] = showSelection
 
         # get the build class
         builtClassName = current[0].__class__.__name__
@@ -2405,7 +2444,8 @@ class _pglTraitsDialog(QDialog):
                 if not callable(method):
                     pglMessages.warning(f"Button {traitName}: clickFunction {clickFunction} is not a method of {type(owner).__name__}. Add that method, or remove clickFunction.")
                     return
-                method()
+                # True: it changed these settings (e.g. reloaded their presets after editing them): show them again
+                if method() is True: self._reshowSelections()
                 self._refreshContingencies()
                 return
             if runFunction:
@@ -4110,6 +4150,42 @@ class _pglTraitsDialog(QDialog):
 
 
     ################################################################
+    # Show each settings list's selection again
+    ################################################################
+    def _reshowSelections(self):
+        """Show the selected settings' values again, after a button callback changed them
+        (e.g. reloaded their displays from disk after they were edited in their own dialog).
+        Nested lists (a settings' displays) follow their settings, which come first. A list
+        of the dialog's own settings the callback replaced (e.g. presets reloaded from disk)
+        is shown as it is now."""
+        rootName = type(self.settings).__name__
+        for state in list(self._selectedSettings.values()):
+            key = state.get("key") or ()
+            if len(key) == 2 and key[0] == rootName and self.settings.has_trait(key[1]) and state.get("retargetList") is not None:
+                current = getattr(self.settings, key[1])
+                if current and current is not state.get("list"):
+                    state["retargetList"](current)
+                    continue
+            showSelection = state.get("showSelection")
+            if showSelection is not None and state.get("list"): showSelection(0)
+
+    ################################################################
+    # Enable the buttons at the bottom left that have a check
+    ################################################################
+    def _refreshCustomButtons(self):
+        """Enable each button of settings.buttons that names a check (a method of the settings returning
+        whether it is enabled, or (enabled, tooltip)) as its check says now; a failed check leaves it enabled."""
+        for entry in getattr(self, "_customButtonChecks", []):
+            button = entry["button"]
+            try:
+                result = getattr(self.settings, entry["checkName"])()
+            except Exception as error:
+                result = (True, f"Could not check whether this applies: {type(error).__name__}: {error}")
+            enabled, tooltip = (tuple(result) + ("",))[:2] if isinstance(result, (tuple, list)) else (bool(result), "")
+            button.setEnabled(bool(enabled))
+            button.setToolTip(str(tooltip or ""))
+
+    ################################################################
     # Refresh Boolean-dependent fields
     ################################################################
     def _refreshContingencies(self):
@@ -4173,6 +4249,11 @@ class _pglTraitsDialog(QDialog):
 
             widget = field["widget"]
             enabledByWidget[widget] = enabledByWidget.get(widget, True) and enabled
+            # contingentHide: hidden (with its section header) rather than gray while not enabled
+            if trait.metadata.get("contingentHide") and field.get("entry") is not None:
+                entry = field["entry"]
+                entry["layout"].setRowVisible(entry["widget"], enabled)
+                if entry.get("sectionHeader") is not None: entry["layout"].setRowVisible(entry["sectionHeader"], enabled)
             for entry in field["dependentRows"]:
                 widget = entry["row"]
                 childEnabled = bool(entry["trait"].metadata.get("enabled", True))
@@ -4183,6 +4264,8 @@ class _pglTraitsDialog(QDialog):
 
         # buttons that show the value they set follow edits too
         self._refreshValueButtons()
+        # and so do the buttons at the bottom left with a check
+        self._refreshCustomButtons()
         # buttons that say why they are disabled
         for entry in getattr(self, "_disabledLabelButtons", []):
             entry["button"].setText(entry["label"] if entry["button"].isEnabled() else entry["disabledLabel"])
@@ -5032,10 +5115,9 @@ class CheckableComboBox(QComboBox):
         option = QStyleOptionComboBox()
         self.initStyleOption(option)
 
-        count = len(self.checkedItems())
-        option.currentText = (
-            "None selected" if count == 0 else f"{count} selected"
-        )
+        # what is selected, by name, shortened to fit (summaryText)
+        width = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option, QStyle.SubControl.SC_ComboBoxEditField, self).width()
+        option.currentText = self.summaryText(self.checkedItems(), width)
 
         # Do not display the current item's icon in the summary.
         option.currentIcon = type(option.currentIcon)()
@@ -5049,6 +5131,26 @@ class CheckableComboBox(QComboBox):
             QStyle.ControlElement.CE_ComboBoxLabel,
             option,
         )
+
+    # ================================================================
+    def summaryText(self, names, width):
+        """What the closed combo box shows for the names selected, in width pixels: "LabJack, DATAPixx", or when that
+        does not fit, "2 selected: LabJack, ..." with as many names as fit (the first shortened if even it does not)."""
+        if not names: return "None selected"
+        metrics = self.fontMetrics()
+        full = ", ".join(names)
+        if metrics.horizontalAdvance(full) <= width: return full
+        prefix = f"{len(names)} selected: "
+        for shown in range(len(names) - 1, 0, -1):
+            text = prefix + ", ".join(names[:shown]) + ", ..."
+            if metrics.horizontalAdvance(text) <= width: return text
+        # not even one name with the rest elided: the first, shortened (with the rest elided, if any)
+        rest = ", ..." if len(names) > 1 else ""
+        room = width - metrics.horizontalAdvance(prefix + rest)
+        first = metrics.elidedText(names[0], Qt.TextElideMode.ElideRight, max(0, room))
+        # too narrow for even a letter of it: just how many
+        if len(first) < 2: return metrics.elidedText(f"{len(names)} selected", Qt.TextElideMode.ElideRight, width)
+        return prefix + first + rest
 
     def showPopup(self):
         self._pressedIndex = None

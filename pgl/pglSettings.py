@@ -1697,6 +1697,94 @@ class pglSettingsManager:
         # Like the existing editors, this is not a multi-file transaction.
         cls._saveModifiedSettings(modified, original)
 
+    ################################################################
+    # DATAPixx settings storage
+    ################################################################
+    @classmethod
+    def getDatapixxSettingsDir(cls):
+        """Get the directory containing the named DATAPixx settings."""
+        settingsDir = cls.getPGLSettingsDir() / "datapixx"
+        settingsDir.mkdir(parents=True, exist_ok=True)
+        return settingsDir
+
+    # ========================================================================
+    @classmethod
+    def getDatapixxSettings(cls, settingsName=None, returnSettingsList=False):
+        """
+        Load the named DATAPixx settings: the default (or those named settingsName), or with
+        returnSettingsList=True all of them, the default first. None (or an empty list) if
+        none are saved. Reads never save or repair them; edit them with datapixxSettings().
+        """
+        settingsList, identities = [], set()
+        for settingsPath in sorted(cls.getDatapixxSettingsDir().glob("*.json")):
+            loaded = pglDatapixxSettings.load(filename=settingsPath)
+            if not isinstance(loaded, pglDatapixxSettings) or not loaded.uuid or loaded.uuid in identities:
+                pglMessages.warning(f"Skipping DATAPixx settings {settingsPath.name}: not DATAPixx settings, or a missing or duplicate UUID.", level=1)
+                continue
+            identities.add(loaded.uuid)
+            settingsList.append(loaded)
+        # the default first (else as sorted)
+        settingsList.sort(key=lambda settings: not settings.isDefault)
+        if returnSettingsList: return settingsList
+        if settingsName is not None: return next((settings for settings in settingsList if settings.name == settingsName), None)
+        return settingsList[0] if settingsList else None
+
+    ################################################################
+    # Edit the named DATAPixx settings
+    ################################################################
+    @classmethod
+    def datapixxSettings(cls, settings=None, settingsName=None):
+        """
+        Add, copy, delete and edit the named DATAPixx settings; Cancel leaves them unchanged.
+
+        Args:
+            settings (pglSettings, optional): settings whose DATAPixx settings are shown
+                first (e.g. the ones selected in pgl.settings())
+            settingsName (str, optional): name of saved settings whose DATAPixx settings
+                are shown first, if settings is not given
+        """
+        savedSettings = cls.getDatapixxSettings(returnSettingsList=True)
+
+        # the DATAPixx settings of the settings asked for first
+        if settings is None and settingsName is not None: settings = cls.getSettings(settingsName=settingsName)
+        if settings is not None and getattr(settings, "datapixx", None): cls._moveToTop(savedSettings, settings.datapixx[0])
+        original = pglDatapixxSettingsList(savedSettings)
+
+        modified = pglDialogs.traitsDialog(original)
+        if modified is None: return
+        if not modified.settingsList:
+            pglMessages.warning("At least one DATAPixx settings is required. Nothing was saved.")
+            return
+
+        # names become filenames: each must be one, and distinct
+        filenames = set()
+        for each in modified.settingsList:
+            filename = pglStorage.makeValidFilename(each.name)
+            if not filename or filename.casefold() == "none" or filename.casefold() in filenames:
+                pglMessages.warning(f"DATAPixx settings {each.name!r}: give each a distinct name (it is its filename), other than 'None'. Nothing was saved.")
+                return
+            filenames.add(filename.casefold())
+        if sum(each.isDefault for each in modified.settingsList) != 1:
+            pglMessages.warning("Select exactly one default DATAPixx settings. Nothing was saved.")
+            return
+
+        # a starter draft is new even if accepted without editing
+        if not savedSettings: original.settingsList = []
+        cls._saveModifiedSettings(modified, original)
+
+    ################################################################
+    # Saved settings to choose from, the chosen one first
+    ################################################################
+    @staticmethod
+    def _chosenFirst(available, chosen, kind):
+        """available (saved settings, e.g. DATAPixx settings) with chosen first: its saved version, matched by
+        UUID; one no longer saved is kept as it is (said), so settings that used it still do. None chosen: as they are."""
+        if chosen is None: return list(available)
+        matching = next((each for each in available if each.uuid == chosen.uuid), None)
+        if matching is None and available: pglMessages.message(f"Keeping {kind} settings {chosen.name!r}: they are no longer among the saved {kind} settings.")
+        chosen = matching if matching is not None else chosen
+        return [chosen] + [each for each in available if each.uuid != chosen.uuid]
+
 
     ################################################################
     # Calibration device (photometer) settings
@@ -2832,6 +2920,83 @@ class pglLabJackSettingsList(pglTraitSettings):
             if settingsList
             else [pglLabJackSettings(name="Default LabJack", isDefault=True)]
         )
+
+##################################################
+# DATAPixx settings
+##################################################
+class pglDatapixxSettings(pglTraitSettings):
+    """Named DATAPixx settings, chosen in pgl.settings() (DigitalIO settings) and edited with pgl.datapixxSettings().
+    None are needed yet beyond its name: settings the DATAPixx uses are added here."""
+    name = Unicode("New DATAPixx", help="Name of these DATAPixx settings")
+
+    # ================================================================
+    def save(self, filename=None, filesystem=None, filesystemPrefix=None):
+        """Save these settings, by default to their own file (saveDir)."""
+        if filename is None: filename = self.saveDir()
+        return super().save(filename=filename, filesystem=filesystem, filesystemPrefix=filesystemPrefix)
+
+    # ================================================================
+    def saveDir(self):
+        """Return these settings' JSON path."""
+        filename = pglStorage.makeValidFilename(self.name)
+        if not filename or filename.casefold() == "none":
+            raise ValueError("DATAPixx settings need a filename-compatible name other than 'None'")
+        return pglSettingsManager.getDatapixxSettingsDir() / f"{filename}.json"
+
+
+##################################################
+# DATAPixx settings editor
+##################################################
+class pglDatapixxSettingsList(pglTraitSettings):
+    settingsList = List(Instance(pglDatapixxSettings), buttons=True, setDefault=True, settingsListKey="name", traitDisplayName="Choose DATAPixx settings",
+                        help="Add, copy, delete, and edit DATAPixx settings. The default is used when settings have none chosen.")
+
+    def __init__(self, settingsList=None):
+        super().__init__()
+        # empty storage creates only an editor draft: Cancel must not save it
+        self.settingsList = list(settingsList) if settingsList else [pglDatapixxSettings(name="Default DATAPixx", isDefault=True)]
+
+
+##################################################
+# The settings of each digitalIO device chosen
+##################################################
+class pglDigitalIOSettings(pglTraitSettings):
+    """
+    Which saved settings each digitalIO device chosen in pglSettings uses (pgl.settings(), DigitalIO settings):
+    for each device chosen, its saved settings, the one used first, with a button below to add or edit them.
+    Only the devices chosen are shown (useLabJack, useDatapixx). More digitalIO devices are added the same way.
+    """
+    useLabJack = Bool(False, visible=False, help="Whether a LabJack is chosen under digitalIO (its settings are shown)")
+    labJack = List(Instance(pglLabJackSettings), settingsListKey="name", highlightSelector=False, hideAll=True, section="LabJack", traitDisplayName="use settings", contingentOn="useLabJack", contingentHide=True,
+                   help="The LabJack settings these settings use (for trigger acquisition: select LabJack digital trigger under digitalIO). Add or edit them with LabJack settings below.")
+    editLabJack = Bool(False, isButton=True, clickFunction="editLabJackSettings", traitDisplayName="LabJack settings", contingentOn="useLabJack", contingentHide=True,
+                       help="Add, copy, delete and edit the LabJack settings (pgl.labJackSettings()). They are saved when you click OK there.")
+    useDatapixx = Bool(False, visible=False, help="Whether a DATAPixx is chosen under digitalIO (its settings are shown)")
+    datapixx = List(Instance(pglDatapixxSettings), settingsListKey="name", highlightSelector=False, hideAll=True, section="DATAPixx", traitDisplayName="use settings", contingentOn="useDatapixx", contingentHide=True,
+                    help="The DATAPixx settings these settings use. Add or edit them with DATAPixx settings below.")
+    editDatapixx = Bool(False, isButton=True, clickFunction="editDatapixxSettings", traitDisplayName="DATAPixx settings", contingentOn="useDatapixx", contingentHide=True,
+                        help="Add, copy, delete and edit the DATAPixx settings (pgl.datapixxSettings()). They are saved when you click OK there.")
+
+    # ================================================================
+    def editLabJackSettings(self):
+        """Edit the LabJack settings, the one used first; then choose from them as saved (True: the dialog shows them again)."""
+        try:
+            pglSettingsManager.labJackSettings(settings=self)
+            self.labJack = pglSettingsManager._chosenFirst(pglSettingsManager.getLabJackSettings(returnSettingsList=True), self.labJack[0] if self.labJack else None, "LabJack")
+        except Exception as error:
+            pglMessages.warning(f"Could not edit the LabJack settings. Error {type(error).__name__}: {error}")
+        return True
+
+    # ================================================================
+    def editDatapixxSettings(self):
+        """Edit the DATAPixx settings, the one used first; then choose from them as saved (True: the dialog shows them again)."""
+        try:
+            pglSettingsManager.datapixxSettings(settings=self)
+            self.datapixx = pglSettingsManager._chosenFirst(pglSettingsManager.getDatapixxSettings(returnSettingsList=True), self.datapixx[0] if self.datapixx else None, "DATAPixx")
+        except Exception as error:
+            pglMessages.warning(f"Could not edit the DATAPixx settings. Error {type(error).__name__}: {error}")
+        return True
+
 
 ##################################################
 # Calibration device (photometer) settings
@@ -4423,7 +4588,9 @@ class pglSettings(pglTraitSettings):
     shieldWindow = Bool(True, help="Keep the screen above other apps' windows, dialogs and notifications, so that a pop-up (an update or permission prompt, for example) can't cover the stimulus. A shielded screen also covers pgl's own dialogs and other apps on its display, so turn this off for a window on the display you work on. See pgl.setWindowShield")
     closeScreenOnEnd = Bool(True, rowLabel='end experiment', help="Whether to close the screen when the experiment ends")
     _digitalIO = List(Instance(pglItem),settingsListKey="name",multiSelect=True,style="dropdown",traitDisplayName="digitalIO",group="Devices", help="Select digital output devices and scanner-trigger acquisition.",visible=True)
-    labJack = List(Instance(pglLabJackSettings),settingsListKey="name",highlightSelector=False,hideAll=True,traitDisplayName="LabJack preset",help="LabJack trigger-acquisition preset. Edit presets with pgl.labJackSettings(). Selecting a preset does not enable acquisition; select LabJack digital trigger under digitalIO.")        
+    # the settings each digitalIO device uses, the one used first: chosen with DigitalIO settings (pglDigitalIOSettings), not shown here
+    labJack = List(Instance(pglLabJackSettings),settingsListKey="name",highlightSelector=False,hideAll=True,visible=False,traitDisplayName="LabJack preset",help="LabJack trigger-acquisition preset. Choose it with DigitalIO settings in pgl.settings(); edit presets with pgl.labJackSettings(). Selecting a preset does not enable acquisition; select LabJack digital trigger under digitalIO.")
+    datapixx = List(Instance(pglDatapixxSettings),settingsListKey="name",highlightSelector=False,hideAll=True,visible=False,traitDisplayName="DATAPixx settings",help="DATAPixx settings. Choose them with DigitalIO settings in pgl.settings(); edit them with pgl.datapixxSettings().")
     _devices = List(Instance(pglItem), settingsListKey="name", multiSelect=True, style="dropdown", traitDisplayName="devices", help="Select input devices for responses and scanner triggers", visible=True)
     eyetracker = List(Unicode(), default_value=['None', 'Eyelink', 'TRACKPixx', 'TestEyeTracker'], help="Eyetracker (TestEyeTracker simulates one, with the gaze following the mouse, for running without an eye tracker)")
     startKey = Unicode("space", allow_none=True, rowLabel="keys", traitDisplayName="start", contingentOn="enableStartKey", inlineContingent=True, group="Keys", help="Key to start experiment. Editable only when enable is checked. With startOnVolumeTrigger, the experiment starts on whichever comes first: a volume trigger or this key. With manualPreStart, this key ends the manual pre-start")
@@ -4453,6 +4620,7 @@ class pglSettings(pglTraitSettings):
             self.reloadDisplays()
             self.reloadStencils()
             self.reloadLabJackSettings()
+            self.reloadDatapixxSettings()
 
     @classmethod
     def load(cls, filename, filesystem=None, refresh=True):
@@ -4466,6 +4634,7 @@ class pglSettings(pglTraitSettings):
             obj.reloadDisplays()
             obj.reloadStencils()
             obj.reloadLabJackSettings()
+            obj.reloadDatapixxSettings()
             obj.reconcileDefaults("_digitalIO")
             obj.reconcileDefaults("_devices")
             obj.reconcileDefaults("eyetracker")
@@ -4827,6 +4996,14 @@ class pglSettings(pglTraitSettings):
         ]
 
     ################################################################
+    # Refresh the DATAPixx settings to choose from
+    ################################################################
+    def reloadDatapixxSettings(self):
+        """The saved DATAPixx settings to choose from, the one chosen first (matched by UUID; one no longer saved is kept),
+        or with none chosen the default. Does not save anything."""
+        self.datapixx = pglSettingsManager._chosenFirst(pglSettingsManager.getDatapixxSettings(returnSettingsList=True), self.datapixx[0] if self.datapixx else None, "DATAPixx")
+
+    ################################################################
     # Resolve a validated acquisition snapshot
     ################################################################
     def getLabJackPreset(self):
@@ -4856,7 +5033,96 @@ class pglSettingsList(pglTraitSettings):
     # the dialog (pgl.settings()): its settings' groups in two columns
     dialogColumns = 2
     settingsList = List(Instance(pglSettings), buttons=True, setDefault=True, settingsListKey="name", traitDisplayName="Choose settings", help="List of settings")
-    buttons = [("Test", "testDisplay")]
+    # Test, then (a button's width apart) the dialogs for what these settings choose from; the eye tracker's and the
+    # digitalIO devices' are gray until one is chosen (their checks: see _pglTraitsDialog._refreshCustomButtons)
+    buttons = [("Test", "testDisplay"), None, ("Display settings", "editDisplaySettings"), ("Eye tracker settings", "editEyeTrackerSettings", "canEditEyeTrackerSettings"),
+               ("DigitalIO settings", "editDigitalIOSettings", "canEditDigitalIOSettings")]
+
+    ##########################
+    # edit the display settings
+    ##########################
+    def editDisplaySettings(self):
+        """Edit the display settings (pgl.displaySettings()), the shown settings' display first.
+        These settings then use what was saved; True tells the dialog to show them again."""
+        try:
+            pglSettingsManager.displaySettings(settings=self.settingsList[0])
+            for settings in self.settingsList: settings.reloadDisplays()
+        except Exception as error:
+            pglMessages.warning(f"Could not edit the display settings. Error {type(error).__name__}: {error}")
+        return True
+
+    ##########################
+    # edit the eye tracker settings
+    ##########################
+    def canEditEyeTrackerSettings(self):
+        """Whether Eye tracker settings is enabled: the shown settings' eye tracker has settings to edit. Returns (enabled, tooltip)."""
+        eyeTracker = (list(self.settingsList[0].eyetracker) or ["None"])[0] if self.settingsList else "None"
+        if str(eyeTracker).lower() in pglSettingsManager._eyeTrackerSettingsClasses(): return True, f"Edit the {eyeTracker} settings (pgl.eyeTrackerSettings())"
+        if str(eyeTracker) == "None": return False, "Choose an eyetracker (under Devices) to edit its settings"
+        return False, f"{eyeTracker} has no settings to edit"
+
+    # ========================================================================
+    def editEyeTrackerSettings(self):
+        """Edit the settings of the shown settings' eye tracker (pgl.eyeTrackerSettings()).
+        They are saved in the eye tracker's own file, so nothing here changes."""
+        eyeTracker = (list(self.settingsList[0].eyetracker) or ["None"])[0]
+        enabled, why = self.canEditEyeTrackerSettings()
+        if not enabled:
+            pglMessages.warning(f"{why}.", level=1)
+            return None
+        try:
+            pglSettingsManager.eyeTrackerSettings(eyeTracker=eyeTracker)
+        except Exception as error:
+            pglMessages.warning(f"Could not edit the {eyeTracker} settings. Error {type(error).__name__}: {error}")
+        return None
+
+    ##########################
+    # choose the digitalIO devices' settings
+    ##########################
+    @staticmethod
+    def _digitalIODevices(settings):
+        """The digitalIO devices with settings that settings choose (LabJack, which also does LabJack digital trigger, and DATAPixx), as (useLabJack, useDatapixx)."""
+        chosen = [name.casefold() for name in settings.digitalIO]
+        return any(name.startswith("labjack") for name in chosen), any(name.startswith("datapixx") for name in chosen)
+
+    # ========================================================================
+    def canEditDigitalIOSettings(self):
+        """Whether DigitalIO settings is enabled: the shown settings choose a digitalIO device. Returns (enabled, tooltip)."""
+        chosen = self.settingsList[0].digitalIO if self.settingsList else []
+        if not chosen: return False, "Choose a digitalIO device (under Devices) to choose its settings"
+        return True, f"Choose which settings {', '.join(chosen)} use{'s' if len(chosen) == 1 else ''}, and edit them"
+
+    # ========================================================================
+    def editDigitalIOSettings(self):
+        """
+        Choose which saved settings each digitalIO device chosen uses (pglDigitalIOSettings), the one used kept first in
+        these settings (labJack, datapixx), with a button for each device to edit its settings. A device chosen with no saved
+        settings gets a default saved first, to choose. True tells the dialog to show the settings again.
+        """
+        settings = self.settingsList[0]
+        useLabJack, useDatapixx = self._digitalIODevices(settings)
+        try:
+            # each device shown needs saved settings to choose from
+            if useLabJack and not pglSettingsManager.getLabJackSettings(returnSettingsList=True):
+                pglLabJackSettings(name="Default LabJack", isDefault=True).save()
+                pglMessages.message("Saved default LabJack settings (Default LabJack) to choose from; edit them with LabJack settings.")
+            if useDatapixx and not pglSettingsManager.getDatapixxSettings(returnSettingsList=True):
+                pglDatapixxSettings(name="Default DATAPixx", isDefault=True).save()
+                pglMessages.message("Saved default DATAPixx settings (Default DATAPixx) to choose from; edit them with DATAPixx settings.")
+            settings.reloadLabJackSettings()
+            settings.reloadDatapixxSettings()
+            chosen = pglDigitalIOSettings(useLabJack=useLabJack, labJack=list(settings.labJack), useDatapixx=useDatapixx, datapixx=list(settings.datapixx))
+            modified = pglDialogs.traitsDialog(chosen)
+            # settings edited there are saved: every settings here chooses from them as saved, the one chosen there first
+            for each in self.settingsList:
+                each.reloadLabJackSettings()
+                each.reloadDatapixxSettings()
+            if modified is not None:
+                if useLabJack and modified.labJack: pglSettingsManager._moveToTop(settings.labJack, modified.labJack[0])
+                if useDatapixx and modified.datapixx: pglSettingsManager._moveToTop(settings.datapixx, modified.datapixx[0])
+        except Exception as error:
+            pglMessages.warning(f"Could not choose the digitalIO settings. Error {type(error).__name__}: {error}")
+        return True
 
     ##########################
     # test display settings
