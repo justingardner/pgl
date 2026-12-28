@@ -366,7 +366,7 @@ class pglActionRunner(HasTraits):
     # =====================================================================
     @classmethod
     def _readLog(cls, record, maxBytes=16000):
-        """The end of the run's log (at most maxBytes of it, as text), if it can be read from here; else None.
+        """The end of the run's log (at most maxBytes of it, as text; all of it when it is shorter), if it can be read from here; else None.
         Here: a log on this computer (subclasses that run elsewhere read theirs there)."""
         if not record.get("logPath") or record.get("host") != socket.gethostname(): return None
         try:
@@ -531,6 +531,9 @@ class pglActionRunner(HasTraits):
         if record is None:
             pglMessages.warning(f"Run {runID} is not waiting to start (it has started already, or ended).")
             return None
+        # a copy of its log in the database's storage, kept up to date as it goes (the last copy is stored as it ends, below)
+        logStore = _pglRunLogStore(postgres, runID, logPath, interval=cls.HEARTBEAT_SECONDS)
+        logStore.start()
         # its actions' history records who started it (the username of the settings it was started with, handed to it here), not this
         # process's login, and the kind of runner that ran it (pglExternalTools._ranByAndOn)
         if str(profile.username or "").strip(): os.environ["PGL_RAN_BY"] = str(profile.username).strip()
@@ -625,7 +628,7 @@ class pglActionRunner(HasTraits):
                     session._configuredPipeline, pipeline._configuredCompleted, first = pipeline, 0, 0
                     save(session)
                 working = session
-                with _pglRunActivity.listen(reporter.event):
+                with _pglRunActivity.listen(reporter.event), _pglRunActivity.listen(logStore.event):
                     for index in range(first, len(pipeline.actions)):
                         action = pipeline.actions[index]
                         attempts = 0
@@ -683,6 +686,8 @@ class pglActionRunner(HasTraits):
         if state == "interrupted": state = "cancelled" if reporter.cancelRequested else "failed"
         if error: pglMessages.warning(f"Run {runID} {state}: {error}")
         else: pglMessages.message(f"Run {runID} {state}" + (f": checkpoint {resultSessionID}" + (" holds what was done, with the rest waiting to run." if state != "succeeded" else " saved.") if resultSessionID is not None else "."))
+        # the whole log, with how the run ended, stored as the last copy (before the run's login ends: see _main)
+        logStore.finish()
         return resultSessionID if state == "succeeded" else None
 
     # =====================================================================
@@ -2202,6 +2207,130 @@ class pglActionRunnerSettingsList(pglTraitSettings):
 ###########################################################################
 # Reporting what a run is doing, from its process
 ###########################################################################
+class _pglRunLogStore:
+    """Keeps a copy of a run's log in the database's storage, so the database viewer shows it from any computer
+    (pglDatabase._storeActionRunLog, migration 0034): from a thread of its own while the run goes on, about every
+    interval seconds when the log has changed, but never sooner than PACING times as long as the last copy took to store
+    after it (so it takes little of a slow link), and soon after a step ends; then once more, from the run's own thread,
+    as it ends (finish). A database without migration 0034 stores nothing. Nothing here prints (the log would record it),
+    and a copy that cannot be stored is tried again later; the copy stored before stays meanwhile."""
+
+    PACING = 10.0
+    # a step ending asks for a copy at least this soon (still paced)
+    STEP_SECONDS = 10.0
+    # the last copy, as the run ends: how long each try may take, and how many tries
+    FINAL_SECONDS = 120.0
+    FINAL_TRIES = 2
+
+    # =====================================================================
+    def __init__(self, postgres, runID, logPath, *, interval):
+        self.postgres, self.runID, self.logPath, self.interval = postgres, runID, logPath, interval
+        self.store, self.access, self.prepared = None, None, False
+        self.lock, self.wake, self.stopping, self.soon = threading.Lock(), threading.Event(), False, False
+        self.thread, self.lastError, self.stored = None, None, 0
+
+    # =====================================================================
+    def start(self):
+        """Start keeping copies (if the run writes a log)."""
+        if not self.logPath: return
+        self.thread = threading.Thread(target=self.work, name=f"pglActionRun{self.runID}Log", daemon=True)
+        self.thread.start()
+
+    # =====================================================================
+    def event(self, event):
+        """A _pglRunActivity event: a step ending asks for a copy soon."""
+        if event.get("kind") == "step" and event.get("state") != "started":
+            with self.lock: self.soon = True
+            self.wake.set()
+
+    # =====================================================================
+    def snapshot(self):
+        """The log as written so far (what is buffered flushed first); None if it cannot be read."""
+        for stream in (sys.stdout, sys.stderr):
+            try: stream.flush()
+            except Exception: pass
+        try:
+            with open(self.logPath, "rb") as log:
+                return log.read(os.path.getsize(self.logPath))
+        except OSError:
+            return None
+
+    # =====================================================================
+    def storeNow(self):
+        """Store a copy if the log changed; returns whether one was stored. Raises on errors."""
+        from .pglDatabase import pglDatabase, pglDatabaseAccess
+        if not self.prepared:
+            self.store = pglDatabase._prepareActionRunLogStore(self.postgres, self.runID)
+            self.prepared = True
+        if self.store is None: return False
+        content = self.snapshot()
+        if content is None: return False
+        if self.access is None: self.access = pglDatabaseAccess(self.postgres)
+        try:
+            stored = pglDatabase._storeActionRunLog(self.postgres, self.store, self.access, content)
+        except Exception:
+            # storage reached afresh next time
+            self.closeAccess()
+            raise
+        if stored: self.stored += 1
+        return stored
+
+    # =====================================================================
+    def closeAccess(self):
+        access, self.access = self.access, None
+        if access is not None:
+            try: access.close()
+            except Exception: pass
+
+    # =====================================================================
+    def work(self):
+        # the next copy is due interval seconds after the last one was stored (the first: after the run started), or after a
+        # step ends, STEP_SECONDS; either way, at least PACING times as long as storing the last one took
+        lastEnd, took = time.monotonic(), 0.0
+        while not self.stopping:
+            with self.lock: soon = self.soon
+            paced = max(self.STEP_SECONDS, self.PACING * took)
+            wait = lastEnd + (paced if soon else max(self.interval, paced)) - time.monotonic()
+            if wait > 0:
+                # woken early by a step ending (or stopping): work out the wait again
+                self.wake.wait(wait)
+                self.wake.clear()
+                continue
+            with self.lock: self.soon = False
+            started = time.monotonic()
+            try:
+                self.storeNow()
+                self.lastError = None
+            except Exception as error:
+                self.lastError = error
+            lastEnd = time.monotonic()
+            took = lastEnd - started
+            # a database with nowhere to point a run at its log (before migration 0034): nothing more to do
+            if self.prepared and self.store is None: break
+
+    # =====================================================================
+    def finish(self):
+        """Stop the thread, then store the last copy (the whole log as the run ends), tried FINAL_TRIES times; a copy that cannot
+        be stored is left as the one stored before. Says so (level 1) only if no copy could be stored at all."""
+        self.stopping = True
+        self.wake.set()
+        if self.thread is not None: self.thread.join(timeout=self.FINAL_SECONDS)
+        if not self.logPath or (self.thread is not None and self.thread.is_alive()): return
+        error = None
+        for attempt in range(self.FINAL_TRIES):
+            try:
+                self.storeNow()
+                error = None
+                break
+            except Exception as exception:
+                error = exception
+                if attempt + 1 < self.FINAL_TRIES: time.sleep(2)
+        self.closeAccess()
+        if error is not None and not self.stored:
+            pglMessages.warning(f"Run {self.runID}'s log could not be kept in the database (it is still at {self.logPath}): {pglMessages.formatError(error)}", level=1)
+
+
+# =========================================================================
 class _pglRunReporter:
     """Keeps a run's row up to date from its process: claims it, then from a thread of its own reports what the run is
     doing (its steps, progress and stages, from _pglRunActivity) over one connection (reopened if it drops). Progress

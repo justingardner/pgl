@@ -12,6 +12,7 @@ from io import StringIO
 from itertools import count
 import json
 import os
+import socket
 from queue import PriorityQueue
 import re
 from pathlib import Path
@@ -1359,15 +1360,18 @@ class _pglSessionGraph(QGraphicsView):
 
     # =====================================================================
     def drawnRuns(self, byID):
-        """The runs drawn as boxes (byID: the sessions shown, by sessionID): those at work, and those that ended with nothing else
-        to say so. Not those cancelled, failed or lost on a checkpoint with steps waiting: it says how they ended instead (red, "Failed:
-        <name>"; its tooltip has the error, its menu Show run), and Continue running goes on from it. A run that failed before saving
-        anything (or with nothing waiting on its checkpoint) stays, until removed (Remove running)."""
+        """The runs drawn as boxes (byID: the sessions shown, by sessionID): those at work, and those that failed (or were lost), so
+        that what made them fail can be read in their details, until dismissed (Dismiss this message; the checkpoint it left
+        with steps waiting still says "Failed: <name>" then, see endedRun, and its menu brings them back: restoreActionRun). Not those cancelled
+        (the checkpoint a cancelled run saved last says so instead), nor those that failed on a checkpoint no longer there
+        (continued, so replaced, or deleted). A checkpoint a failed run left with steps waiting says so too (red, "Failed: <name>"),
+        and Continue running goes on from it."""
         def drawn(run):
-            if run["condition"] == "cancelled": return False
+            # dismissed (Dismiss this message): read only so that the checkpoint it left says how it ended (endedRun)
+            if run.get("dismissed") or run["condition"] == "cancelled": return False
             if run["condition"] not in ("failed", "lost"): return True
             home = run.get("resultSessionID") if run.get("resultSessionID") is not None else (run["inputSessionID"] if self.resumed(run) else None)
-            return home is None or (home in byID and not byID[home].get("deleted") and not byID[home].get("pending"))
+            return home is None or (home in byID and not byID[home].get("deleted"))
         return [run for run in self.actionRuns if drawn(run)]
 
     # =====================================================================
@@ -3634,17 +3638,24 @@ class _pglActionRunView(QWidget):
     A pipeline run's details, shown in the right pane when its box is clicked:
     where it runs, its steps (done, running, still to do), what it is doing,
     how it ended, and the end of its log (read where it runs), with Cancel run…
-    while it runs and Remove running once it has ended (for one whose box stays
-    shown: see _pglSessionGraph.drawnRuns). It shows the run as the viewer last
+    while it runs and, once it has ended, Dismiss this message at the bottom
+    (a failed run's box stays until then: see _pglSessionGraph.drawnRuns). It shows the run as the viewer last
     read it (setRecord), with its times counting on in between.
     """
     cancelRequested = Signal(int)
     dismissRequested = Signal(int)
     # the end of a run's log, read on a thread (it may be on another computer): runID, text (None if it could not be read)
     logRead = Signal(int, object)
+    # once a run has ended: its box and these details go, for everyone (the run stays recorded in the database)
+    DISMISSTEXT = "Dismiss this message"
+    DISMISSTIP = ("Hide this run's box and its messages, for everyone (the run stays recorded in the database; a failed run's messages "
+                  "come back with Show run … again in the menu of the checkpoint it left)")
     STEPMARKS = {"pending": ("·", "#7d838c"), "running": ("▶", "#e0b050"), "SUCCESS": ("✓", "#7ee787"), "FAILED": ("✗", "#ff7b72"),
                  "INTERRUPTED": ("■", "#8b9099"), "SKIPPED": ("–", "#8b9099")}
-    LOGLINES = 30
+    # how much of a run's log is read: all of it (up to FULLLOGBYTES, from its end) once the run has ended, read once; the end of
+    # it (RUNNINGLOGBYTES) each time a run still going is read again
+    FULLLOGBYTES = 8 * 1024 * 1024
+    RUNNINGLOGBYTES = 256 * 1024
 
     # =====================================================================
     def __init__(self, parent=None, record=None):
@@ -3691,12 +3702,14 @@ class _pglActionRunView(QWidget):
         # without a log, the details stay at the top (see showLog)
         layout.addStretch(0)
         self.boxLayout = layout
+        # Copy buffer copies what is shown, its log in full (copiedText)
+        self.setProperty("copyText", self.copiedText)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         self.cancelButton = QPushButton("Cancel run…")
         self.cancelButton.setToolTip("Stop the run: keep what it has done, or abandon it")
-        self.dismissButton = QPushButton("Remove running")
-        self.dismissButton.setToolTip("Stop showing this run's box, for everyone (it stays recorded)")
+        self.dismissButton = QPushButton(self.DISMISSTEXT)
+        self.dismissButton.setToolTip(self.DISMISSTIP)
         for button in (self.cancelButton, self.dismissButton):
             button.setAutoDefault(False)
             button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + 40)
@@ -3710,6 +3723,12 @@ class _pglActionRunView(QWidget):
         self.clock.timeout.connect(self.showTimes)
         self.clock.start()
         self.readingLog = False
+        # what is shown: (runID, logFileID) of a whole log read once the run had ended, so it is not read again
+        self.fullLog = None
+        # the database the runs are in (the viewer's connection: set by it), to read logs stored there (migration 0034); stored
+        # logs read, by file ID (a stored copy never changes), so one is not read again
+        self.postgresProvider = lambda: None
+        self.storedLogs = {}
         self.logRead.connect(self.showLog)
         if record is not None: self.setRecord(record)
 
@@ -3749,12 +3768,30 @@ class _pglActionRunView(QWidget):
         self.progressLabel.setVisible(bool(record["progressText"]) and condition in _pglActionRunBox.ACTIVE)
         self.errorText.setPlainText(record["error"] or "")
         self.errorText.setVisible(bool(record["error"]))
+        # while it runs: Cancel run…; once it has ended: Dismiss this message
+        ended = condition in ("succeeded", "failed", "cancelled", "lost")
+        self.cancelButton.setVisible(not ended)
         self.cancelButton.setEnabled(condition in ("starting", "running", "silent"))
-        self.dismissButton.setEnabled(condition in ("succeeded", "failed", "cancelled", "lost"))
-        if record["runID"] < 0: self.dismissButton.setToolTip("Stop showing this box (the run was not recorded)")
-        else: self.dismissButton.setToolTip("Stop showing this run's box, for everyone (it stays recorded)")
+        self.dismissButton.setVisible(ended)
+        if record["runID"] < 0: self.dismissButton.setToolTip("Stop showing this box and its message (the run was not recorded)")
+        else: self.dismissButton.setToolTip(self.DISMISSTIP)
         self.readLog(record)
         self.showTimes()
+
+    # =====================================================================
+    def copiedText(self):
+        """What Copy buffer copies: the run's details as shown (heading, state, where, time, steps, what it is doing, its error), then
+        its log as read, all of it (not only what is scrolled to)."""
+        if self.record is None: return ""
+        labelText = pglDatabaseViewer.labelText
+        parts = [labelText(self.heading)]
+        if self.noteLabel.isVisibleTo(self) and self.noteLabel.text(): parts.append(labelText(self.noteLabel))
+        parts.append("\n".join(f"{name}: {labelText(label)}" for name, label in (("State", self.stateLabel), ("Running on", self.whereLabel), ("Time", self.timeLabel))))
+        parts.append("Steps:\n" + labelText(self.stepsLabel).replace("\u00a0", " "))
+        if self.progressLabel.isVisibleTo(self) and self.progressLabel.text(): parts.append(labelText(self.progressLabel))
+        if self.errorText.isVisibleTo(self) and self.errorText.toPlainText(): parts.append(self.errorText.toPlainText())
+        if self.logText.isVisibleTo(self): parts.append(labelText(self.logHeading) + "\n" + self.logText.toPlainText())
+        return "\n\n".join(part.strip("\n") for part in parts if part and part.strip())
 
     # =====================================================================
     def showTimes(self):
@@ -3767,49 +3804,96 @@ class _pglActionRunView(QWidget):
 
     # =====================================================================
     def readLog(self, record):
-        """Read the end of the run's log on a thread (showLog): on this computer, or on the one it runs on (pglActionRunnerSSH, over SSH). One read at a time."""
+        """Read the run's log on a thread (showLog), one read at a time, from where it is fullest: the file it is written to, on this
+        computer; else the copy stored in the database (pglActionRunner keeps one up to date while the run goes on, and stores the
+        whole log as it ends: migration 0034), from any computer; else the file, on the computer it runs on (pglActionRunnerSSH, over
+        SSH). Once the run has ended, all of it (a file up to FULLLOGBYTES), read once; while it goes on, the stored copy whenever a
+        newer one is stored, or the file's end (RUNNINGLOGBYTES)."""
         if self.readingLog or not record["logPath"]:
             if not record["logPath"]: self.showLog(record["runID"], None, reading=False)
             return
+        ended = record["condition"] not in _pglActionRunBox.ACTIVE
+        if ended and self.fullLog == (record["runID"], record.get("logFileID")): return
         self.readingLog = True
-        runID = record["runID"]
+        runID, maxBytes, postgres = record["runID"], self.FULLLOGBYTES if ended else self.RUNNINGLOGBYTES, self.postgresProvider()
+        storedLogs = self.storedLogs
 
         def read():
             from .pglActionRunner import pglActionRunner
+            from .pglDatabase import pglDatabase
+            runner = pglActionRunner._runners.get(record["runner"], pglActionRunner)
+            result = None
+
+            def fromFile():
+                text = runner._readLog(record, maxBytes=maxBytes)
+                return None if text is None else (text, maxBytes, ended, None)
+
             try:
-                text = pglActionRunner._runners.get(record["runner"], pglActionRunner)._readLog(record)
+                # written here: the file, as it is now
+                if record.get("host") == socket.gethostname(): result = fromFile()
+                # stored in the database: whole, as of when it was stored
+                if result is None and record.get("logFileID") is not None and postgres is not None:
+                    text = storedLogs.get(record["logFileID"])
+                    if text is None:
+                        text = pglDatabase._readActionRunLog(postgres, record)
+                        if text is not None:
+                            # the few read last (each is a whole log)
+                            while len(storedLogs) >= 4: storedLogs.pop(next(iter(storedLogs)))
+                            storedLogs[record["logFileID"]] = text
+                    if text is not None: result = (text, None, ended, record.get("logStoredAt") or True)
             except Exception:
-                text = None
+                result = None
             try:
-                self.logRead.emit(runID, text)
+                # else the file, where it is written (over SSH for a run elsewhere)
+                if result is None: result = fromFile()
+            except Exception:
+                result = None
+            try:
+                self.logRead.emit(runID, result)
             except RuntimeError:
                 pass  # The window closed meanwhile.
         Thread(target=read, name="pglActionRunLog", daemon=True).start()
 
     # =====================================================================
     @Slot(int, object)
-    def showLog(self, runID, text, reading=True):
-        """The end of the run's log (readLog), shown if it could be read."""
+    def showLog(self, runID, read, reading=True):
+        """The run's log (readLog: (text, the most read from a file or None for a stored copy, whether the run had ended, when the
+        stored copy was stored), or None), shown if it could be read: scrolled to its last message, and scrollable up through the
+        rest. Read again while the run goes on, it stays where it was scrolled to, unless that was the end."""
         if reading: self.readingLog = False
         if self.record is None or runID != self.record["runID"]: return
-        log = self.logTail(text)
-        self.logHeading.setText(f"End of its log ({os.path.basename(self.record['logPath'])}" + (f" on {self.record['host']}" if self.record["runner"] != "local" else "") + "):" if log is not None else "")
+        text, maxBytes, ended, storedAt = read if read is not None else (None, 0, False, None)
+        log, whole = self.logLines(text, maxBytes)
+        if log is not None and ended and whole: self.fullLog = (runID, self.record.get("logFileID") if storedAt else None)
+        where = os.path.basename(self.record["logPath"] or "") + (f" on {self.record['host']}" if self.record["runner"] != "local" else "")
+        if storedAt:
+            when = storedAt.astimezone().strftime("%Y-%m-%d %H:%M:%S") if hasattr(storedAt, "astimezone") else ""
+            heading = f"Its log, as stored in the database{' at ' + when if when else ''}{'' if ended else ' (stored again about once a minute while it runs)'}, scrolled to its last message:"
+        else:
+            heading = f"Its log ({where}), scrolled to its last message:" if whole else f"The end of its log ({where}; the last {maxBytes // 1024:,} KB), scrolled to its last message:"
+        self.logHeading.setText("" if log is None else heading)
         self.logHeading.setToolTip(self.record["logPath"] or "")
         self.logHeading.setVisible(log is not None)
         self.logText.setVisible(log is not None)
         self.boxLayout.setStretch(self.boxLayout.count() - 1, 0 if log is not None else 1)
         if log is not None and log != self.logText.toPlainText():
+            bar = self.logText.verticalScrollBar()
+            atEnd, position = bar.value() >= bar.maximum() - 2 or not self.logText.toPlainText(), bar.value()
             self.logText.setPlainText(log)
-            self.logText.verticalScrollBar().setValue(self.logText.verticalScrollBar().maximum())
+            bar.setValue(bar.maximum() if atEnd else min(position, bar.maximum()))
 
     # =====================================================================
-    @classmethod
-    def logTail(cls, text):
-        """The last lines of a log's end (as _readLog gives it), or None."""
-        if text is None: return None
-        # progress bars rewrite their line: keep what each line ended as
+    @staticmethod
+    def logLines(text, maxBytes):
+        """A log as read (_readLog: at most maxBytes from its end) as shown, and whether it is all of it; (None, False) if not read.
+        Progress bars rewrite their line: each line is kept as it ended. Read from part way, the first, partial, line is left out."""
+        if text is None: return None, False
+        # a stored copy (maxBytes None) is the whole log
+        whole = maxBytes is None or len(text.encode("utf-8", errors="replace")) < maxBytes
         lines = [line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n")]
-        return "\n".join(lines[-cls.LOGLINES:])
+        if not whole and len(lines) > 1: lines = lines[1:]
+        # ending with its last message, not the blank line after it
+        return "\n".join(lines).rstrip("\n"), whole
 
 
 ###########################################################################
@@ -4372,6 +4456,7 @@ class pglDatabaseViewer(QDialog):
         self.historyShown, self.historyTarget = None, None
         # a pipeline run's details (its box clicked)
         self.actionRunPage = _pglActionRunView()
+        self.actionRunPage.postgresProvider = lambda: self.connectedPostgres
         self.actionRunPage.setContentsMargins(8, 8, 8, 8)
         self.actionRunPage.cancelRequested.connect(self.cancelActionRun)
         self.actionRunPage.dismissRequested.connect(self.dismissActionRun)
@@ -4724,10 +4809,12 @@ class pglDatabaseViewer(QDialog):
                     summary = f"{first} · {who} ({', '.join(account['groups']) or 'no groups'}){newline}{rest}"
                 return summary, False, ("connected", postgres, experiments, account)
             detail = startError or (warnings[-1] if warnings else "Database status could not be verified.")
-            # pending migrations can be applied from here (Update schema)
+            # pending migrations can be applied from here (Update schema) by an admin; others are told whom to ask
             if detail.startswith("Schema is not up to date"):
                 pending = [line.strip() for line in detail.splitlines()[1:] if line.startswith("    ")]
-                return detail, True, ("migrate", postgres, pending)
+                admins = pglDatabaseViewer.migrationAdmins(postgres)
+                if admins is None: return detail, True, ("migrate", postgres, pending)
+                return pglDatabaseViewer.askAdminText(postgres, pending, admins), True, None
             # signing in with Stanford (the profile's stanfordSignIn): not signed in, or the sign-in refused (Sign in with Stanford)
             if getattr(postgres, "_stanfordSignIn", False) and pglStanfordSignIn.cached(postgres) is None:
                 reason = re.sub(r"^\(.*?\)\s*", "", detail).strip()
@@ -4741,6 +4828,40 @@ class pglDatabaseViewer(QDialog):
                 host = f" on {postgres.sshHost}" if postgres.connectionTransport == "ssh" else ""
                 return startError or f"PostgreSQL is stopped{host}.", True, ("start", postgres)
             return detail, True, None
+
+    # =====================================================================
+    @staticmethod
+    def migrationAdmins(postgres):
+        """Who may apply a database's pending migrations (in the status thread): None if this person may (Update schema): the database
+        administrator's password is saved here (e.g. they made the database), or their account is an admin's (the accounts
+        permission), or the database has no accounts to tell (the administrator's password, asked for, decides). Otherwise the
+        admins to ask (pglAccounts._admins; empty if there are none)."""
+        try:
+            if postgres._readSavedPassword(postgres.adminUser, local=postgres.connectionTransport != "ssh") is not None: return None
+            with postgres.connect() as connection:
+                if connection is None: return None
+                account = pglDatabase._myAccount(connection, postgres)
+                if account is None or "accounts" in account["permissions"]: return None
+                return pglDatabase._admins(connection, postgres)
+        except Exception:
+            return None  # not known: Update schema is offered, and the administrator's password still decides
+
+    # =====================================================================
+    @staticmethod
+    def askAdminText(postgres, pending, admins):
+        """The status for a schema behind this PGL, for someone who is not an admin: whom to ask to apply its migrations (first line,
+        shown in the status bar), then the migrations and the admins in full (its tooltip)."""
+        count = len(pending)
+        def contact(admin): return f"{admin['displayName'] or admin['name']}" + (f" ({admin['email']})" if admin["email"] else "")
+        if not admins: who = f"whoever administers this database (its PostgreSQL administrator, {postgres.adminUser})"
+        elif len(admins) <= 2: who = " or ".join(contact(admin) for admin in admins)
+        else: who = f"{contact(admins[0])}, {contact(admins[1])} or another admin"
+        lines = [f"Schema is not up to date · {count or 'some'} migration{'s' if count != 1 else ''} to apply: ask {who}"]
+        lines += [f"    {name}" for name in pending]
+        lines.append("Only an admin of this database can apply its migrations (Update schema in the database viewer). "
+                     "Until they do, this PGL cannot use it: it needs those changes to the database.")
+        if len(admins) > 2: lines.append("Its admins: " + "; ".join(contact(admin) for admin in admins))
+        return "\n".join(lines)
 
     # =====================================================================
     @classmethod
@@ -4847,6 +4968,7 @@ class pglDatabaseViewer(QDialog):
         # A slow check can finish after a profile change or a Settings edit.
         # action: ("start", postgres) when PostgreSQL is stopped, ("migrate",
         # postgres, pending migration names) when the schema is not up to date
+        # and this person may apply them (an admin: see migrationAdmins)
         if generation != self.statusGeneration: return
         self.action = action
         kind = action[0] if action is not None else None
@@ -9815,9 +9937,13 @@ class pglDatabaseViewer(QDialog):
         # the run that stopped on it (its box is not drawn: this checkpoint says how it ended), for its error and log
         endedRun = self.sessionGraph.endedRun(record) if record.get("pending") and self.sessionGraph.isStopped(record) else None
         showRun = None
+        # dismissed (Dismiss this message) after it failed: its box and messages come back, for everyone (restoreActionRun)
+        restore = endedRun is not None and endedRun.get("dismissed") and endedRun["condition"] == "failed"
         if endedRun is not None:
-            showRun = menu.addAction(f"Show run {endedRun['runID']}")
-            showRun.setToolTip(f"How run {endedRun['runID']} ended, with its error and log")
+            showRun = menu.addAction(f"Show run {endedRun['runID']}'s messages again" if restore else f"Show run {endedRun['runID']}")
+            showRun.setToolTip(f"Bring back run {endedRun['runID']}'s box, with its error and log, for everyone (it was dismissed)" if restore
+                               else f"How run {endedRun['runID']} ended, with its error and log")
+            showRun.setEnabled(not restore or self.connectedPostgres is not None)
         # Apply action…, set apart: one action from PGL's action collections, run on the session as a pipeline is
         menu.addSeparator()
         applyAction = menu.addAction("Apply action…")
@@ -9862,6 +9988,7 @@ class pglDatabaseViewer(QDialog):
         elif chosen is applyPipeline: self.applyPipeline(record)
         elif chosen is applyAction: self.applyAction(record)
         elif chosen is not None and chosen is continueRun: self.continueRun(record)
+        elif chosen is not None and chosen is showRun and restore: self.restoreActionRun(endedRun)
         elif chosen is not None and chosen is showRun: self.showActionRunSession(endedRun)
         elif chosen is not None and chosen is deleteSession: self.deleteSessionFromMenu(record)
         elif chosen is not None and chosen is undeleteSession: self.askUndelete(record)
@@ -10048,7 +10175,8 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     def readActionRuns(self):
         """Read the pipeline runs to show (pglActionRunner._readRuns) on a thread, then draw them (receiveActionRuns): those not
-        dismissed that have not succeeded, and those whose windows are open. One read at a time: one query (two with a window
+        dismissed that have not succeeded (and those dismissed that ended on a checkpoint with steps waiting, which says how they
+        ended), and those whose windows are open. One read at a time: one query (two with a window
         open on a run no longer shown), every ACTION_RUN_POLL_MS while runs are active, else every ACTION_RUN_IDLE_POLL_MS (runs
         started elsewhere), and after a run is started, cancelled or dismissed here."""
         postgres = self.connectedPostgres
@@ -10165,8 +10293,8 @@ class pglDatabaseViewer(QDialog):
         details = menu.addAction("Show details")
         cancel = menu.addAction("Cancel run…")
         cancel.setEnabled(condition in ("starting", "running", "silent"))
-        dismiss = menu.addAction("Remove running")
-        dismiss.setToolTip("Stop showing this run's box after its checkpoint, for everyone (it stays recorded)")
+        dismiss = menu.addAction(_pglActionRunView.DISMISSTEXT)
+        dismiss.setToolTip(_pglActionRunView.DISMISSTIP)
         dismiss.setEnabled(condition in ("succeeded", "failed", "cancelled", "lost"))
         chosen = menu.exec(position)
         if chosen is details: self.showActionRunSession(record)
@@ -10211,7 +10339,7 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def dismissActionRun(self, runID):
-        """Remove running (an ended run's details or menu): stop showing it, for everyone (it stays recorded), and its details. A run
+        """Dismiss this message (an ended run's details or menu): stop showing it, for everyone (it stays recorded), and its details. A run
         that did not start here and was never recorded (startRun: a negative runID) just stops being shown."""
         if runID < 0:
             if self.shownActionRecord() is not None and self.shownActionRecord()["runID"] == runID: self.showPaneMessage("")
@@ -10233,6 +10361,26 @@ class pglDatabaseViewer(QDialog):
             except RuntimeError:
                 pass  # The viewer closed meanwhile.
         Thread(target=dismiss, name="pglDismissActionRun", daemon=True).start()
+
+    # =====================================================================
+    def restoreActionRun(self, record):
+        """Show run …'s messages again (the menu of the checkpoint a failed run left, once dismissed): its box comes back, for everyone,
+        with its details shown in the right pane (as when it is clicked); undone on a thread, then the runs are read again."""
+        postgres = self.connectedPostgres
+        if postgres is None: return
+        runID, generation = record["runID"], self.sessionGeneration
+        self.showActionRunSession(dict(record, dismissed=False))
+
+        def restore():
+            try:
+                problem = "" if pglDatabase._dismissActionRun(postgres, runID, dismissed=False) else "The connection was cancelled."
+            except Exception as error:
+                problem = pglMessages.formatError(error)
+            try:
+                self.actionRunRequestDone.emit(generation, f"Run {runID}'s messages were not brought back", problem)
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        Thread(target=restore, name="pglRestoreActionRun", daemon=True).start()
 
     # =====================================================================
     def saveSessionPipeline(self, record):

@@ -6154,6 +6154,8 @@ class pglDatabase(pglAccounts):
             rows.append(["Removed checkpoints (records only)", f"{totals['removed']['checkpoints']:,}", f"{totals['removed']['fileCount']:,}", formatBytes(totals["removed"]["sizeBytes"])])
         if totals["datasetMatrices"]["count"]:
             rows.append(["Dataset-only matrices", "", f"{totals['datasetMatrices']['count']:,} bundles", formatBytes(totals["datasetMatrices"]["sizeBytes"])])
+        if (totals.get("runLogs") or {}).get("fileCount"):
+            rows.append(["Pipeline run logs", "", f"{totals['runLogs']['fileCount']:,}", formatBytes(totals["runLogs"]["sizeBytes"])])
         if totals["unattributed"]["fileCount"]:
             rows.append(["Registered, no checkpoint", "", f"{totals['unattributed']['fileCount']:,}", formatBytes(totals["unattributed"]["sizeBytes"])])
         rows.append(["Orphaned files (no catalog record)", "", f"{totals['orphaned']['fileCount']:,}", formatBytes(totals["orphaned"]["sizeBytes"])])
@@ -7193,6 +7195,7 @@ class pglDatabase(pglAccounts):
         datasetOnly = [record for record in matrixRecords.values() if record["owner"] is None]
         totals["datasetMatrices"] = {"count": len(datasetOnly), "sizeBytes": known(record["sizeBytes"] for record in datasetOnly)}
         totals["unattributed"] = {"fileCount": len(unattributed), "sizeBytes": sum(record["sizeBytes"] for record in unattributed)}
+        totals["runLogs"] = {"fileCount": len(classified["runLogs"]), "sizeBytes": sum(record["sizeBytes"] for record in classified["runLogs"])}
         totals["orphaned"] = {"fileCount": sum(not record["recent"] for record in orphans), "sizeBytes": sum(record["sizeBytes"] for record in orphans if not record["recent"])}
         totals["recent"] = {"fileCount": sum(record["recent"] for record in orphans), "sizeBytes": sum(record["sizeBytes"] for record in orphans if record["recent"])}
         totals["missing"] = {"fileCount": len(missing), "sizeBytes": sum(record["sizeBytes"] or 0 for record in missing)}
@@ -7208,7 +7211,9 @@ class pglDatabase(pglAccounts):
             if orphan["protected"]:
                 folderNotes[folder] = orphan["protected"]
             elif match is None:
-                folderNotes[folder] = {"staging": "staging area"}.get(folder, "unregistered matrix bundle" if folder.startswith("matrices/") else "")
+                runLog = re.search(r"(?:^|/)actionRuns/run(\d{6})$", folder)
+                folderNotes[folder] = (f"replaced copies of the log of run {int(runLog.group(1))}" if runLog else
+                                       {"staging": "staging area"}.get(folder, "unregistered matrix bundle" if folder.startswith("matrices/") else ""))
             else:
                 sessionID = int(match.group(1))
                 folderNotes[folder] = f"checkpoint {sessionID} is {state[sessionID]}" if sessionID in state else f"checkpoint {sessionID} was never recorded (failed save)"
@@ -7258,6 +7263,10 @@ class pglDatabase(pglAccounts):
             "liveAttemptPrefixes": [], "reservedBackends": [],
         }
 
+        # the logs pipeline runs point at (migration 0034), stored as files of their own: kept while their run is recorded
+        cursor.execute("SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = %s AND table_name = 'action_runs' AND column_name = 'log_file_id')", (schema,))
+        catalog["runLogFiles"] = {fileID for (fileID,) in rows("SELECT log_file_id FROM {} WHERE log_file_id IS NOT NULL", "action_runs")} if cursor.fetchone()[0] else set()
+
         # Durable publication attempts still running own their object prefix.
         cursor.execute("SELECT to_regclass(%s)", (f"{schema}.publication_attempts",))
         if cursor.fetchone()[0] is not None:
@@ -7296,11 +7305,15 @@ class pglDatabase(pglAccounts):
         (keptAsRecord), so a removed checkpoint still documents what it held
         and how it was made.
 
+        A copy that no checkpoint owns, of a log a pipeline run points at
+        (action_runs.log_file_id, migration 0034), is a run log: needed while
+        its run is recorded, and listed under runLogs, not unattributed.
+
         A matrix belongs to the first checkpoint linking it, and is needed
         while a protected checkpoint or any dataset links it. Its state is
         removed when every linking checkpoint is removed.
 
-        Pure: no I/O. Returns state, checkpoints, copies, matrices, unattributed.
+        Pure: no I/O. Returns state, checkpoints, copies, matrices, unattributed, runLogs.
         """
         import re
 
@@ -7344,10 +7357,12 @@ class pglDatabase(pglAccounts):
 
         protectedCopyFiles = {record["fileID"] for record in copies if record["owner"] in protected}
         keptFiles = set()
-        unattributed = []
+        unattributed, runLogs = [], []
+        runLogFiles = set(catalog.get("runLogFiles") or ())
         for record in copies:
             record["keptAsRecord"] = state.get(record["owner"]) in ("deleted", "removed") and (record["owner"], record["fileID"]) in recordFiles
-            if record["owner"] in protected or record["keptAsRecord"]:
+            record["runLog"] = record["owner"] is None and record["fileID"] in runLogFiles
+            if record["owner"] in protected or record["keptAsRecord"] or record["runLog"]:
                 record["needed"] = True
             else:
                 # Keep one copy of content a protected checkpoint still links.
@@ -7355,7 +7370,7 @@ class pglDatabase(pglAccounts):
                 if record["needed"]: keptFiles.add(record["fileID"])
 
             if record["owner"] is None:
-                unattributed.append({key: record[key] for key in ("backendID", "objectKey", "sizeBytes", "needed")})
+                (runLogs if record["runLog"] else unattributed).append({key: record[key] for key in ("backendID", "objectKey", "sizeBytes", "needed")})
                 continue
 
             checkpoint = checkpoints[record["owner"]]
@@ -7379,7 +7394,7 @@ class pglDatabase(pglAccounts):
                 "needed": bool(linkers & protected) or bool(datasets), "fileCount": 0, "sizeBytes": None,
             }
 
-        return {"state": state, "checkpoints": checkpoints, "copies": copies, "matrices": matrices, "unattributed": unattributed}
+        return {"state": state, "checkpoints": checkpoints, "copies": copies, "matrices": matrices, "unattributed": unattributed, "runLogs": runLogs}
 
     # ++++++++++++++++++++++++++ _listStorageRoot +++++++++++++++++++++++++++++
     @staticmethod
@@ -8758,25 +8773,37 @@ class pglDatabase(pglAccounts):
     # ==============================================================
     @classmethod
     def _readActionRuns(cls, postgres, *, runIDs=None, shown=True, sslRootCert=None):
-        """Action runs, newest first: those given (runIDs), else those to show (shown: not dismissed, and not succeeded). Returns
+        """Action runs, newest first: those given (runIDs), else those to show (shown: not dismissed, and not succeeded; and those
+        dismissed that failed or were cancelled on a checkpoint still holding steps waiting to run, which says how they ended). Returns
         a list of records (ACTION_RUN_COLUMNS names, plus, by the database's clock: silenceSeconds since its last heartbeat, or since it
-        was created if it has none; runSeconds since it started, to its end if it ended; stepSeconds since its step started), or None if
-        the connection was cancelled. Raises on errors."""
+        was created if it has none; runSeconds since it started, to its end if it ended; stepSeconds since its step started; and its log
+        as last stored (migration 0034; all None before it, or until it is first stored): logFileID, logSHA256, logSizeBytes (gzip),
+        logStoredAt), or None if the connection was cancelled. Raises on errors."""
         table = sql.Identifier(postgres.databaseSchema, "action_runs")
-        columns = sql.SQL(", ").join(sql.Identifier(column) for _, column in cls.ACTION_RUN_COLUMNS)
-        if runIDs is not None: condition, parameters = sql.SQL("run_id = ANY(%s)"), [list(runIDs)]
-        elif shown: condition, parameters = sql.SQL("NOT dismissed AND state <> 'succeeded'"), []
+        files = sql.Identifier(postgres.databaseSchema, "files")
+        sessions = sql.Identifier(postgres.databaseSchema, "session")
+        columns = sql.SQL(", ").join(sql.Identifier("run", column) for _, column in cls.ACTION_RUN_COLUMNS)
+        if runIDs is not None: condition, parameters = sql.SQL("run.run_id = ANY(%s)"), [list(runIDs)]
+        elif shown:
+            # a dismissed run is no longer drawn, but the checkpoint it left with steps waiting (its result, or, resumed, its input)
+            # still says how it ended (red, "Failed: <name>"), so it is read while that checkpoint holds them
+            condition, parameters = sql.SQL("""(NOT run.dismissed AND run.state <> 'succeeded') OR (run.dismissed AND run.state IN ('failed', 'cancelled') AND EXISTS (
+                SELECT 1 FROM {} AS checkpoint WHERE checkpoint.session_id IN (run.result_session_id, run.input_session_id) AND checkpoint.deleted_at IS NULL
+                    AND coalesce(jsonb_typeof(checkpoint.meta -> 'pgl_pending'), 'null') <> 'null'))""").format(sessions), []
         else: condition, parameters = sql.SQL("true"), []
+        # the log's columns read through to_jsonb, so the same query works before migration 0034
         statement = sql.SQL("""
-            SELECT {}, extract(epoch FROM statement_timestamp() - coalesce(heartbeat_at, created_at)),
-                extract(epoch FROM coalesce(finished_at, statement_timestamp()) - coalesce(started_at, created_at)),
-                extract(epoch FROM statement_timestamp() - step_started_at)
-            FROM {} WHERE {} ORDER BY run_id DESC
-        """).format(columns, table, condition)
+            SELECT {}, content.file_id, content.sha256, content.size_bytes, (to_jsonb(run) ->> 'log_stored_at')::timestamptz,
+                extract(epoch FROM statement_timestamp() - coalesce(run.heartbeat_at, run.created_at)),
+                extract(epoch FROM coalesce(run.finished_at, statement_timestamp()) - coalesce(run.started_at, run.created_at)),
+                extract(epoch FROM statement_timestamp() - run.step_started_at)
+            FROM {} AS run LEFT JOIN {} AS content ON content.file_id = (to_jsonb(run) ->> 'log_file_id')::bigint
+            WHERE {} ORDER BY run.run_id DESC
+        """).format(columns, table, files, condition)
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None: return None
             rows = connection.execute(statement, parameters).fetchall()
-        names = [name for name, _ in cls.ACTION_RUN_COLUMNS] + ["silenceSeconds", "runSeconds", "stepSeconds"]
+        names = [name for name, _ in cls.ACTION_RUN_COLUMNS] + ["logFileID", "logSHA256", "logSizeBytes", "logStoredAt", "silenceSeconds", "runSeconds", "stepSeconds"]
         return [dict(zip(names, row[:-3] + tuple(None if value is None else float(value) for value in row[-3:]))) for row in rows]
 
     # ==============================================================
@@ -8818,13 +8845,163 @@ class pglDatabase(pglAccounts):
         return True
 
     # ==============================================================
+    # A run's log, stored as a file of its own (migration 0034)
+    # ==============================================================
+    # Direct callers: pglActionRunner (_pglRunLogStore, while a run goes on and as it ends), pglDatabaseViewer (a run's details).
+    # A copy is a gzip of the whole log, uploaded as a new object (never overwritten) with no transaction open, then registered
+    # (files, storage_locations), the run pointed at it and the copy it replaces unregistered, in one short transaction; the
+    # replaced object is deleted once that commits. Stopped at any point, at most an unregistered object is left, which storage
+    # cleanup deletes once it is a day old.
+    # the most of a log a stored copy holds (from its end), and the largest stored copy read back (gzip)
+    ACTION_RUN_LOG_BYTES = 64 * 1024 * 1024
+    ACTION_RUN_LOG_READ_BYTES = 64 * 1024 * 1024
+
+    # ==============================================================
     @classmethod
-    def _dismissActionRun(cls, postgres, runID, *, sslRootCert=None):
-        """Stop showing an ended run (it stays recorded)."""
-        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+    def _prepareActionRunLogStore(cls, postgres, runID, *, sslRootCert=None):
+        """Where a run's log is stored (one short transaction): {runID, databaseID, backendID, registeredRoot, fileID (of the copy
+        stored last, or None), objectKey (its key, or None), version (the number of the copy stored last)}; None if this database
+        has nowhere to point a run at its log (before migration 0034), or the connection was cancelled. Raises on errors."""
+        schema = postgres.databaseSchema
+        def table(name): return sql.Identifier(schema, name)
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None: return None
-            connection.execute(sql.SQL("UPDATE {} SET dismissed=true WHERE run_id=%s AND state IN ('succeeded', 'failed', 'cancelled')").format(table), (runID,))
+            with connection.transaction():
+                connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                connection.execute("SET LOCAL lock_timeout = '10s'")
+                exists = connection.execute("SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = %s AND table_name = 'action_runs' AND column_name = 'log_file_id')", (schema,)).fetchone()[0]
+                if not exists: return None
+                databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
+                backendID = cls._getConfiguredStorageBackend(connection, postgres)
+                backend = connection.execute(sql.SQL("SELECT url_prefix, is_active FROM {} WHERE backend_id = %s").format(table("storage_backends")), (backendID,)).fetchone()
+                if backend is None or not backend[1]: raise ValueError("The main storage root is missing or inactive.")
+                current = connection.execute(sql.SQL("""
+                    SELECT run.log_file_id, location.object_key FROM {} AS run
+                    LEFT JOIN {} AS location ON location.file_id = run.log_file_id AND location.backend_id = %s AND location.object_key LIKE %s
+                    WHERE run.run_id = %s
+                """).format(table("action_runs"), table("storage_locations")), (backendID, f"database-{databaseID}/actionRuns/run{int(runID):06d}/%", runID)).fetchone()
+        if current is None: raise ValueError(f"There is no run {runID}.")
+        fileID, objectKey = current
+        match = re.search(r"/log-(\d+)\.txt\.gz$", objectKey or "")
+        return {"runID": int(runID), "databaseID": databaseID, "backendID": backendID, "registeredRoot": backend[0], "fileID": fileID, "objectKey": objectKey,
+                "version": int(match.group(1)) if match else 0, "sha256": None}
+
+    # ==============================================================
+    @classmethod
+    def _storeActionRunLog(cls, postgres, store, access, content, *, sslRootCert=None):
+        """Store a run's log (content: its bytes, as read) as a new copy and point the run at it, replacing the copy stored before
+        (store: from _prepareActionRunLogStore, updated here; access: a pglDatabaseAccess kept open by the caller). Returns whether a
+        new copy was stored (False if it is the same as the one stored last, or empty). Raises on errors, leaving the copy stored
+        before in place. Prints nothing (the log would record it)."""
+        import gzip
+
+        if not content: return False
+        if len(content) > cls.ACTION_RUN_LOG_BYTES:
+            # the end of a log too long to keep whole, saying so
+            dropped = len(content) - cls.ACTION_RUN_LOG_BYTES
+            content = f"[The first {dropped:,} bytes of this log are not stored.]\n".encode() + content[dropped:]
+        payload = gzip.compress(content, mtime=0)
+        identity = {"sha256": hashlib.sha256(payload).hexdigest(), "size_bytes": len(payload)}
+        if identity["sha256"] == store.get("sha256"): return False
+
+        # ---- upload a new object, with no transaction open ----
+        version = store["version"] + 1
+        objectKey = f"database-{store['databaseID']}/actionRuns/run{store['runID']:06d}/log-{version:06d}.txt.gz"
+        filesystem, root = access.resolve(store["backendID"], store["registeredRoot"])
+        path = posixpath.join(root, objectKey)
+
+        def remove(target):
+            try: filesystem.rm(target)
+            except Exception: pass
+
+        filesystem.makedirs(posixpath.dirname(path), exist_ok=True)
+        with filesystem.open(path, "xb") as target:
+            if target.write(payload) != len(payload): raise OSError("Incomplete write of the run's log.")
+        store["version"] = version
+        try:
+            stored = pglStorage.hashFile(filesystem, path, expectedSize=identity["size_bytes"])
+            if stored != identity: raise ValueError("The stored copy of the run's log does not match what was written.")
+
+            # ---- register it, point the run at it, unregister the copy it replaces (one short transaction) ----
+            def table(name): return sql.Identifier(postgres.databaseSchema, name)
+            previousFileID, previousKey = store.get("fileID"), store.get("objectKey")
+            with postgres.connect(sslRootCert=sslRootCert) as connection:
+                if connection is None: raise RuntimeError("The database connection was refused.")
+                with connection.transaction():
+                    connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    connection.execute("SET LOCAL lock_timeout = '10s'")
+                    if cls._requireStableDatabaseIdentity(connection, postgres) != store["databaseID"]: raise ValueError("The database UUID changed while storing the run's log.")
+                    fileID = cls.getOrCreateFile(connection, postgres, identity["sha256"], identity["size_bytes"])
+                    cls.verifyAndRegisterStorageLocation(connection, postgres, fileID, store["backendID"], objectKey, accessContext=access, storedIdentity=stored)
+                    pointed = connection.execute(sql.SQL("""
+                        UPDATE {} SET log_file_id = %s, log_stored_at = statement_timestamp() WHERE run_id = %s AND log_file_id IS NOT DISTINCT FROM %s RETURNING 1
+                    """).format(table("action_runs")), (fileID, store["runID"], previousFileID)).fetchone()
+                    if pointed is None: raise ValueError("The run's stored log was changed by something else meanwhile.")
+                    if previousKey is not None:
+                        connection.execute(sql.SQL("DELETE FROM {} WHERE backend_id = %s AND object_key = %s AND file_id = %s").format(table("storage_locations")),
+                                           (store["backendID"], previousKey, previousFileID))
+        except BaseException:
+            remove(path)
+            raise
+        # ---- the replaced copy is no longer registered: delete it (if this fails, storage cleanup does) ----
+        if previousKey is not None and previousKey != objectKey: remove(posixpath.join(root, previousKey))
+        store.update(fileID=fileID, objectKey=objectKey, sha256=identity["sha256"])
+        return True
+
+    # ==============================================================
+    @classmethod
+    def _readActionRunLog(cls, postgres, record, *, access=None, sslRootCert=None):
+        """A run's log as last stored (record: from _readActionRuns, with logFileID, logSHA256 and logSizeBytes), as text; None if
+        none is stored. The bytes read are checked against the file's registered identity. access: a pglDatabaseAccess to reuse
+        (one is opened and closed here otherwise). Raises if a stored log cannot be read."""
+        import gzip
+
+        fileID, digest, size = record.get("logFileID"), record.get("logSHA256"), record.get("logSizeBytes")
+        if fileID is None: return None
+        if type(size) is not int or not 0 < size <= cls.ACTION_RUN_LOG_READ_BYTES: raise ValueError(f"The stored log of run {record.get('runID')} has an unexpected size ({size}).")
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: raise RuntimeError("The database connection was refused.")
+            # a log whose bytes match content a deleted checkpoint links is marked deleted with it, but is still this run's log
+            locations = cls._readFileLocations(connection, postgres, [fileID], includeDeleted=True).get(fileID, [])
+        candidates = [(location["backend_id"], location["url_prefix"], location["object_key"]) for location in locations]
+        owned = access is None
+        if owned: access = pglDatabaseAccess(postgres)
+        try:
+            content = cls._readVerifiedCopy(access, candidates, digest, size, what=f"the stored log of run {record.get('runID')}")
+        finally:
+            if owned: access.close()
+        return gzip.decompress(content).decode("utf-8", errors="replace")
+
+    # ==============================================================
+    @staticmethod
+    def _readVerifiedCopy(access, candidates, digest, size, *, what):
+        """The bytes of a registered file from the first of its copies (candidates: (backendID, registeredRoot, objectKey)) whose bytes
+        match its identity (sha256 digest, size); a copy that cannot be read or does not match is passed over. Raises OSError if
+        none can be read."""
+        failures = []
+        for backendID, registeredRoot, objectKey in candidates:
+            if not isinstance(objectKey, str) or objectKey.startswith("/") or "\\" in objectKey or "\x00" in objectKey or any(part in {"", ".", ".."} for part in objectKey.split("/")):
+                raise ValueError(f"The database holds an invalid object key for {what}.")
+            try:
+                filesystem, root = access.resolve(backendID, registeredRoot)
+                with filesystem.open(posixpath.join(root, objectKey), "rb") as source:
+                    content = source.read(size + 1)
+                if len(content) != size or hashlib.sha256(content).hexdigest() != digest: raise ValueError("content identity mismatch")
+                return content
+            except (OSError, ValueError) as error:
+                failures.append(f"backend {backendID}: {type(error).__name__}")
+        raise OSError(f"Cannot read {what}: {'; '.join(failures) or 'no stored copy'}")
+
+    # ==============================================================
+    @classmethod
+    def _dismissActionRun(cls, postgres, runID, *, dismissed=True, sslRootCert=None):
+        """Stop showing an ended run (it stays recorded); dismissed=False: show a failed run again (its box and messages). Only failed
+        runs come back: a cancelled run's checkpoint says how it ended, and one abandoned stays dismissed (_actionRunAbandoned)."""
+        table = sql.Identifier(postgres.databaseSchema, "action_runs")
+        states = ("succeeded", "failed", "cancelled") if dismissed else ("failed",)
+        with postgres.connect(sslRootCert=sslRootCert) as connection:
+            if connection is None: return None
+            connection.execute(sql.SQL("UPDATE {} SET dismissed=%s WHERE run_id=%s AND state = ANY(%s)").format(table), (bool(dismissed), runID, list(states)))
         return True
 
     # =========================================================================

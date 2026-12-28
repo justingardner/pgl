@@ -4231,11 +4231,18 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
     # Apply explicitly selected transforms
     ################################################################
     class mriApplyTransforms(pglAction):
-        """Apply explicit within-run motion, optionally with run alignment.
+        """Apply within-run motion, optionally with run alignment.
 
         transforms:
             One rigidMotion selector, or a list containing exactly one
             rigidMotion selector and one runAlignment selector.
+            None (the default) applies the transforms estimated for the
+            session's scans, found when it runs: its within-run motion
+            product (mriEstimateMotionAFNI) and, if there is one, its
+            run-alignment product (mriEstimateRunAlignmentAFNI), which must
+            have been estimated from that motion. It stops, saying why, if
+            there are none, or more than one product of either kind (then
+            supply transforms to choose).
 
         Composite application verifies that runAlignment was estimated from
         the exact supplied motion product.
@@ -4251,23 +4258,86 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             [Instance(pglProductSelector), List(Instance(pglProductSelector))],
             default_value=None,
             allow_none=True,
-            help="Explicit motion selector, or motion and run-alignment selectors.",
+            help="Motion selector, or motion and run-alignment selectors; None applies the session's own motion and, if any, run alignment.",
         )
         outputName = Unicode("motionCorrected", help="Name of the corrected-image product.")
         outputLabel = Unicode("Motion-corrected images", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
 
-        def _run(self, session):
-            """Resolve explicit products and apply their validated sampling maps."""
-            if self.transforms is None:
-                raise ValueError("Supply transforms explicitly.")
+        # ==============================================================
+        # The transforms estimated for the session's scans (transforms None)
+        # ==============================================================
+        # the kinds of transform products applied, in the order applied: within-run motion, then run alignment
+        TRANSFORMKINDS = (("rigidMotion", "within-run motion", "mriEstimateMotionAFNI"), ("runAlignment", "run alignment", "mriEstimateRunAlignmentAFNI"))
 
-            selectors = self.transforms if isinstance(self.transforms, list) else [self.transforms]
-            if len(selectors) not in (1, 2):
-                raise ValueError("Supply one motion selector, or one motion and one run-alignment selector.")
+        @staticmethod
+        def _productNames(session, kind):
+            """The names of the committed products of kind in session's history, in the order they were first made, each with the
+            productID of its newest version."""
+            from .pglPipeline import pglActionStatus
+
+            names = {}
+            for entry in session.actionHistory:
+                if entry.actionStatus != pglActionStatus.SUCCESS: continue
+                for record in entry.actionProducts:
+                    if record.get("recordStatus") == "committed" and record.get("kind") == kind: names[record.get("name")] = record.get("productID")
+            return names
+
+        @staticmethod
+        def _madeBy(session, productID):
+            """e.g. "made by history entry 3, mriEstimateMotionAFNI, on 2026-12-27 21:45": the action that made a product, and when."""
+            from datetime import datetime
+
+            for index, entry in enumerate(session.actionHistory):
+                if any(record.get("productID") == productID for record in entry.actionProducts):
+                    try: when = datetime.fromisoformat(str(entry.runDateTime)).strftime("%Y-%m-%d %H:%M")
+                    except (TypeError, ValueError): when = None
+                    return f"made by history entry {index}, {entry.actionName}" + (f", on {when}" if when else "")
+            return "made by an action not in this history"
+
+        def _sessionTransforms(self, session):
+            """The transforms estimated for the session's scans, resolved (recorded as inputs): its motion product and, if any, its
+            run alignment (estimated from that motion). Raises, saying what to do, when there are none or which to apply is not clear."""
+            from .pglMRI import pglMRITransforms
+
+            resolved = {}
+            for kind, what, producer in self.TRANSFORMKINDS:
+                names = self._productNames(session, kind)
+                if len(names) > 1:
+                    made = "; ".join(f"{name!r}, {self._madeBy(session, productID)}" for name, productID in names.items())
+                    raise ValueError(f"The session has more than one {what} product: {made}. Choose which to apply in transforms, e.g. "
+                                     f"pglProductSelector({list(names)[-1]!r}, kind={kind!r}).")
+                if not names:
+                    if kind == "rigidMotion":
+                        raise ValueError(f"The session has no transforms to apply: estimate its within-run motion first ({producer}), or supply transforms.")
+                    continue
+                resolved[kind] = pglProductSelector(next(iter(names)), kind=kind).resolve(session)
+
+            alignment = resolved.get("runAlignment")
+            if alignment is not None:
+                estimatedFrom = pglMRITransforms.validateRunAlignmentProduct(alignment.record)["withinRunMotionProductID"]
+                if estimatedFrom != resolved["rigidMotion"].productID:
+                    raise ValueError(f"The run alignment {alignment.record.get('name')!r} was estimated from an earlier version of the motion product "
+                                     f"{resolved['rigidMotion'].record.get('name')!r}. Estimate run alignment again (mriEstimateRunAlignmentAFNI), or supply transforms.")
+            return list(resolved.values())
+
+        # ==============================================================
+        def _run(self, session):
+            """Resolve the transform products (supplied, or the session's own) and apply their validated sampling maps."""
+            if self.transforms is None: chosen = self._sessionTransforms(session)
+            else:
+                selectors = self.transforms if isinstance(self.transforms, list) else [self.transforms]
+                if len(selectors) not in (1, 2):
+                    raise ValueError("Supply one motion selector, or one motion and one run-alignment selector.")
+                chosen = [selector.resolve(session) for selector in selectors]
+
+            # what is applied: each transform, the action that made it, and when
+            if all(product is not None for product in chosen):
+                what = dict((kind, text) for kind, text, _ in self.TRANSFORMKINDS)
+                lines = [f"  {what.get(product.kind, product.kind)} {product.record.get('name')!r}, {self._madeBy(session, product.productID)}" for product in chosen]
+                pglMessages.print(("Applying the transforms estimated for the session's scans:" if self.transforms is None else "Applying the transforms supplied:") + "\n" + "\n".join(lines))
 
             products = {}
-            for selector in selectors:
-                product = selector.resolve(session)
+            for product in chosen:
                 if product is None:
                     raise ValueError("A required transform product could not be resolved.")
                 if product.kind not in ("rigidMotion", "runAlignment"):

@@ -541,6 +541,19 @@ class pglAccounts:
 
     # =====================================================================
     @classmethod
+    def _admins(cls, connection, postgres):
+        """The database's admins (enabled accounts whose groups give the accounts permission), for who to ask: a list of dicts
+        with name, displayName and email; None for a database without accounts. Any account may read them (account_list)."""
+        try:
+            with connection.transaction():
+                rows = connection.execute(sql.SQL("SELECT account_name, display_name, email FROM {} WHERE 'accounts' = ANY (permissions) AND disabled_at IS NULL "
+                                                  "AND NOT shared ORDER BY account_name").format(sql.Identifier(postgres.databaseSchema, "account_list"))).fetchall()
+        except (psycopg.errors.UndefinedTable, psycopg.errors.InsufficientPrivilege):
+            return None
+        return [dict(name=name, displayName=displayName or "", email=email or "") for name, displayName, email in rows]
+
+    # =====================================================================
+    @classmethod
     def _noteSeen(cls, connection, postgres):
         """Record that the logged-in account is using the database (for the Accounts page's last seen); nothing on a database without accounts."""
         try:
