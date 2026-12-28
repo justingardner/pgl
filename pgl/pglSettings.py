@@ -4406,41 +4406,43 @@ class pglDisplaySettingsWindowed(pglDisplaySettings):
 ##################################################
 class pglSettings(pglTraitSettings):
     
+    # pgl.settings() sets its groups out in two columns
+    dialogColumns = 2
+
     name = Unicode("default", help="Display name for these settings")
-    displays = List(Instance(pglDisplaySettings), settingsListKey="name", highlightSelector=False, traitDisplayName="choose display", hideAll=True, help="Display - to edit display settings run pgl.displaySettings")
+    displays = List(Instance(pglDisplaySettings), settingsListKey="name", highlightSelector=False, traitDisplayName="choose display", hideAll=True, group="Display", help="Display - to edit display settings run pgl.displaySettings")
     stencil = List(Instance(pglStencilSettings),settingsListKey="name",highlightSelector=False,hideAll=True,traitDisplayName="stencil",help="Stencil to use to mask portions of the screen (used for example in the scanner bore where you may want to mask out regions of the projection beyond the projection screen).\n\nEdit stencils with pgl.stencilSettings().\n\nNone disables stenciling.")
     calibrateForGamma = List(Float, default_value=[0, 1.0, 2.2, 2.4], rowLabel="display settings", help="What gamma to target calibration for:\n\n0.0 = No calibration\n\n1.0=linear\n\n2.2 typical for images/movies\n\n2.4 the BT.1886 video standard\n\nWith colorManagement 'pgl', images and movies look the same whatever is chosen, because they are converted for the gamma table in use.")
     colorBitDepth = Enum(["8 bit", "10 bit", "16 bit float"], sameRow=True, default_value="8 bit", help="Bits per color of the frame buffer.\n\n8 bit (bgra8Unorm) gives 256 levels per primary. \n\n10 bit (bgr10a2Unorm: 10 bits each for red, green and blue plus 2 bits of alpha) gives 1024 levels per primary, if the display chain (GPU, cable and display) supports it; check with pglDisplayCalibration.validateBitDepth. Particular useful for threshold contrast displays. The 2 bits of alpha likely does not matter in practice because alpha blending of a texture for instance happens before the quatization to 2bits. The 2 bits of alpha is not used by mglMetal at all, it would only affect if mglMetal rendered on a semi-transparent background so that you could see other apps and the desktop through, which it does not.\n\n16 bit float (rgba16Float, half float per channel, steps of about 1/2048 near 1) is experimental: macOS may color manage it, and the display connection and panel still limit what is shown. See pgl.setColorBitDepth")
     colorManagement = Enum(["pgl", "macOS"], sameRow=True, default_value="pgl", traitDisplayName="color management", help="Who manages colors on the display.\n\npgl (default): macOS does not color manage what pgl draws, so drawn values go to the display unchanged (apart from the gamma table) and pgl's calibrations fully describe what is shown. Images and movies in a color space such as sRGB are converted to the display on the GPU, using the display's spectral calibration (or its macOS color profile if it has none); see imageColorProfile.\n\nmacOS: frames are tagged as sRGB and macOS (ColorSync) converts them to the display's color profile, mixing the primaries. Luminance calibrations still work if measured in this mode, but color conversions (XYZ, Lab, DKL) are not accurate. Images and movies look as they do in other Mac apps.\n\nCalibrate in the mode you run in.")
     imageColorProfile = Enum(["automatic", "sRGB", "raw"], rowLabel="image/movie color", default_value="automatic", traitDisplayName="color profile", help="Color space of images and movies loaded from files, used to convert them to the display when colorManagement is 'pgl' (ignored for 'macOS').\n\nautomatic: the color profile embedded in the image (or the color tags of the movie); untagged images are taken as sRGB and untagged movies as Rec.709.\n\nsRGB: take every image and movie as sRGB.\n\nraw: no conversion; values go to the display unchanged, like other pgl stimuli.\n\nImages made from numpy arrays are raw unless a colorSpace is given. Override for a single image or movie with the colorSpace argument of pgl.imageCreate or pgl.movie.")
     imageGamma = Enum(["automatic", "1.0", "2.2", "2.4"], sameRow=True, default_value="automatic", traitDisplayName="gamma", help="Tone curve used to decode image and movie values to light (ignored for raw).\n\nautomatic: the curve of the color profile (the sRGB curve for sRGB images, a 2.4 power (BT.1886) for Rec.709 movies).\n\n1.0: values are linear in light.\n\n2.2 or 2.4: a power function.\n\nOverride for a single image or movie with the gamma argument of pgl.imageCreate or pgl.movie.")
-    dataPath = Unicode("~/data",help="Path to data directory").tag(isPath=True)
-    startKey = Unicode("space", allow_none=True, rowLabel="keys", traitDisplayName="start", contingentOn="enableStartKey", inlineContingent=True, help="Key to start experiment. Editable only when enable is checked. With startOnVolumeTrigger, the experiment starts on whichever comes first: a volume trigger or this key. With manualPreStart, this key ends the manual pre-start")
+    backgroundColor = List(trait=Float(min=0.0, max=1.0), default_value=[0.5, 0.5, 0.5],minlen=3,maxlen=3,group="Screen", help="Background color as a list of RGB values").tag(isRGB=True)
+    startScreen = List(Unicode(), default_value=["fixation cross", "blank", "waiting message"],help="What to show on the screen before the experiment starts.")
+    hideCursor = Bool(False, rowLabel="screen", help="Hide cursor when screen initializes")
+    shieldWindow = Bool(True, help="Keep the screen above other apps' windows, dialogs and notifications, so that a pop-up (an update or permission prompt, for example) can't cover the stimulus. A shielded screen also covers pgl's own dialogs and other apps on its display, so turn this off for a window on the display you work on. See pgl.setWindowShield")
+    closeScreenOnEnd = Bool(True, rowLabel='end experiment', help="Whether to close the screen when the experiment ends")
+    _digitalIO = List(Instance(pglItem),settingsListKey="name",multiSelect=True,style="dropdown",traitDisplayName="digitalIO",group="Devices", help="Select digital output devices and scanner-trigger acquisition.",visible=True)
+    labJack = List(Instance(pglLabJackSettings),settingsListKey="name",highlightSelector=False,hideAll=True,traitDisplayName="LabJack preset",help="LabJack trigger-acquisition preset. Edit presets with pgl.labJackSettings(). Selecting a preset does not enable acquisition; select LabJack digital trigger under digitalIO.")        
+    _devices = List(Instance(pglItem), settingsListKey="name", multiSelect=True, style="dropdown", traitDisplayName="devices", help="Select input devices for responses and scanner triggers", visible=True)
+    eyetracker = List(Unicode(), default_value=['None', 'Eyelink', 'TRACKPixx', 'TestEyeTracker'], help="Eyetracker (TestEyeTracker simulates one, with the gaze following the mouse, for running without an eye tracker)")
+    startKey = Unicode("space", allow_none=True, rowLabel="keys", traitDisplayName="start", contingentOn="enableStartKey", inlineContingent=True, group="Keys", help="Key to start experiment. Editable only when enable is checked. With startOnVolumeTrigger, the experiment starts on whichever comes first: a volume trigger or this key. With manualPreStart, this key ends the manual pre-start")
     enableStartKey = Bool(True, traitDisplayName="enable", help="Whether startKey starts the experiment. When checked, startKey starts it even with startOnVolumeTrigger set. When unchecked, startKey is ignored: without startOnVolumeTrigger the experiment starts immediately")
     endKey = Unicode("escape", allow_none=True, sameRow=True, traitDisplayName="end", help="Key to end experiment")
     volumeTriggerKey = Unicode("`", allow_none=True, rowLabel='keyboard inputs', traitDisplayName="volume trigger", help="Key press that signals scanner volume acquisition trigger")
     responseKeys = Unicode("1234", sameRow=True, traitDisplayName="response", help="Keys used for subject responses. Use compact characters such as 1234 or asdf, or comma-separated key names such as left,right,up,down,space,return. Other examples include tab,escape,delete,enter,f1,f2. A recognized single name such as left or space denotes one key. Listed order maps to response 0,1,2,etc.")
-    
-    ignoreInitialVolumes = Int(0, min=0, step=1, help="Number of initial volumes to ignore")
-
     specialKeysToEat = Unicode("", rowLabel="eat keys", traitDisplayName="Special keys", contingentOn="eatSpecialKeys", inlineContingent=True, help="Additional keys to suppress from other applications. Use compact characters such as asdf, or comma-separated key names such as a,s,d,f,left,right,up,down,space,return,tab,escape,delete,f1. A recognized single name such as left or space denotes one key. Keys remain available to the experiment; Escape retains its fail-safe behavior.")
     eatSpecialKeys = Bool(False, traitDisplayName="Special", help="Suppress the additional keys entered beside this checkbox.")
     eatKeys = Bool(True, traitDisplayName="Experiment", help="Suppress configured start, end, scanner-volume, and response keys from other applications. Keys remain available to the experiment.")
     eatAllKeys = Bool(False, traitDisplayName="All", rowBreakAfter=True, help="Suppress all captured keyboard keys from other applications. Escape still releases suppression and remains available to end the experiment.")
-
-    startOnVolumeTrigger = Bool(False, rowLabel='start experiment', help="Whether to start the experiment on a keyboard or digital scanner-volume trigger. If enableStartKey is checked, startKey also starts it")
+    startOnVolumeTrigger = Bool(False, rowLabel='start experiment', group="Starting", help="Whether to start the experiment on a keyboard or digital scanner-volume trigger. If enableStartKey is checked, startKey also starts it")
     manualPreStart = Bool(False, help="Whether to manually start the experiment before the volume trigger")
-    verbose = Bool(False, help="Typically set to False so that only essential messages and warnings are printed during experiment run")
-    hideCursor = Bool(False, help="Hide cursor when screen initializes")
-    shieldWindow = Bool(True, help="Keep the screen above other apps' windows, dialogs and notifications, so that a pop-up (an update or permission prompt, for example) can't cover the stimulus. A shielded screen also covers pgl's own dialogs and other apps on its display, so turn this off for a window on the display you work on. See pgl.setWindowShield")
-    startScreen = List(Unicode(), default_value=["fixation cross", "blank", "waiting message"],help="What to show on the screen before the experiment starts.")
-    closeScreenOnEnd = Bool(True, rowLabel='end experiment', help="Whether to close the screen when the experiment ends")
-    saveAbortedRunsToTrash = Bool(True, help="When a run is detected as aborted, saves that run into trash of the session directory")
-    backgroundColor = List(trait=Float(min=0.0, max=1.0), default_value=[0.5, 0.5, 0.5],minlen=3,maxlen=3,help="Background color as a list of RGB values").tag(isRGB=True)
-    _digitalIO = List(Instance(pglItem),settingsListKey="name",multiSelect=True,style="dropdown",traitDisplayName="digitalIO",help="Select digital output devices and scanner-trigger acquisition.",visible=True)
-    labJack = List(Instance(pglLabJackSettings),settingsListKey="name",highlightSelector=False,hideAll=True,traitDisplayName="LabJack preset",help="LabJack trigger-acquisition preset. Edit presets with pgl.labJackSettings(). Selecting a preset does not enable acquisition; select LabJack digital trigger under digitalIO.")        
-    _devices = List(Instance(pglItem), settingsListKey="name", multiSelect=True, style="dropdown", traitDisplayName="devices", help="Select input devices for responses and scanner triggers", visible=True)
-    eyetracker = List(Unicode(), default_value=['None', 'Eyelink', 'TRACKPixx', 'TestEyeTracker'], help="Eyetracker (TestEyeTracker simulates one, with the gaze following the mouse, for running without an eye tracker)")
+    ignoreInitialVolumes = Int(0, min=0, step=1, help="Number of initial volumes to ignore")
+    dataPath = Unicode("~/data",group="Data and recording", help="Path to data directory").tag(isPath=True)
+    saveAbortedRunsToTrash = Bool(True, rowLabel="aborted runs", traitDisplayName="save to trash", help="When a run is detected as aborted, saves that run into trash of the session directory")
+    verbose = Bool(False, rowLabel="messages", traitDisplayName="verbose", help="Typically set to False so that only essential messages and warnings are printed during experiment run")
+    recordFrameTimes = Bool(True, rowLabel="record", traitDisplayName="frame times", help="Record when each frame was presented (and which were dropped), saved with each run in recording.h5. Movie frame times are recorded either way.")
+    recordDisplayCommands = Bool(False, traitDisplayName="display commands", help="Also record every drawing command sent to the display, saved with each run in recording.h5, so that the run can be replayed: for example, made into a stimulus movie (makeStimulusMovie). Off by default: it makes each run's recording larger.")
     
     def __init__(self, refreshDisplays=True):
         super().__init__()
@@ -4851,6 +4853,8 @@ class pglSettings(pglTraitSettings):
                         
 class pglSettingsList(pglTraitSettings):
 
+    # the dialog (pgl.settings()): its settings' groups in two columns
+    dialogColumns = 2
     settingsList = List(Instance(pglSettings), buttons=True, setDefault=True, settingsListKey="name", traitDisplayName="Choose settings", help="List of settings")
     buttons = [("Test", "testDisplay")]
 

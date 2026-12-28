@@ -34,6 +34,9 @@ class pglCommandReplayer:
         self.commandLog = np.empty(0, dtype=np.uint16)
         self.commandLogTimes = np.empty(0, dtype=np.float64)
         self.commandLogData = np.empty(0, dtype=object)
+        # filled blocks of the log (values, times, data), before the one being filled (commandLog...): it grows by blocks,
+        # never copying what it holds (see logCommandValue); _blockStart is the index of the current block's first command
+        self._commandBlocks, self._blockStart = [], 0
 
         # Segments use half-open command ranges: [start, stop).
         self.commandSegments = []
@@ -98,6 +101,7 @@ class pglCommandReplayer:
             self.commandLog = commandLog
             self.commandLogTimes = commandLogTimes
             self.commandLogData = commandLogData
+            self._commandBlocks, self._blockStart = [], 0
             self.logSize = capacity
             self.commandRecordingMetadata = metadata
 
@@ -123,27 +127,24 @@ class pglCommandReplayer:
     def logCommandValue(self, commandValue):
         """Called by _pglComm before sending the command-code bytes."""
         if self.logEntryIndex >= self.logSize:
-            # Growth is a fallback. Do not print during presentation.
-            capacity = max(1, self.logSize * 2)
-            commandLog = np.empty(capacity, dtype=np.uint16)
-            commandLogTimes = np.empty(capacity, dtype=np.float64)
-            commandLogData = np.full(capacity, None, dtype=object)
-
-            commandLog[:self.logEntryIndex] = self.commandLog[:self.logEntryIndex]
-            commandLogTimes[:self.logEntryIndex] = self.commandLogTimes[:self.logEntryIndex]
-            commandLogData[:self.logEntryIndex] = self.commandLogData[:self.logEntryIndex]
-
-            self.commandLog = commandLog
-            self.commandLogTimes = commandLogTimes
-            self.commandLogData = commandLogData
-            self.logSize = capacity
+            # Growth is a fallback (the log is sized for the run: see commandRecord's commandsPerFrame). Do not print during
+            # presentation. The full block is kept as it is and another as big started, so growing never copies what was
+            # recorded (copying a long log mid-run held up frames); the blocks are joined after the run (_joinedCommandLog).
+            size = max(1, len(self.commandLog))
+            self._commandBlocks.append((self.commandLog, self.commandLogTimes, self.commandLogData))
+            self.commandLog = np.empty(size, dtype=np.uint16)
+            self.commandLogTimes = np.empty(size, dtype=np.float64)
+            # an object array starts filled with None
+            self.commandLogData = np.empty(size, dtype=object)
+            self._blockStart = self.logEntryIndex
+            self.logSize += size
             self.commandLogGrowthCount += 1
 
         # This is client logging time, not presentation time.
-        index = self.logEntryIndex
+        index = self.logEntryIndex - self._blockStart
         self.commandLogTimes[index] = self.getSecs()
         self.commandLog[index] = commandValue
-        self.logEntryIndex = index + 1
+        self.logEntryIndex += 1
 
     ################################################################
     # Retain already-packed payload bytes
@@ -154,11 +155,23 @@ class pglCommandReplayer:
         if segment is None or self.logEntryIndex <= segment["commandStartIndex"]:
             raise RuntimeError("Command payload received without a command in the active segment.")
 
-        index = self.logEntryIndex - 1
-        if self.commandLogData[index] is None: self.commandLogData[index] = []
+        # the command it belongs to was just logged, in the current block
+        index = self.logEntryIndex - 1 - self._blockStart
 
-        # Keep the existing bytes object; do not duplicate its contents.
-        self.commandLogData[index].append(commandData)
+        # Keep the existing bytes object; do not duplicate its contents. One chunk is kept as itself, more as a tuple of
+        # them (not a list for each command): Python's garbage collector stops tracking a tuple that holds only bytes, so a
+        # long recording does not make its collections slower and slower, pausing frames (_payloadChunks reads them back)
+        held = self.commandLogData[index]
+        if held is None: self.commandLogData[index] = commandData
+        elif isinstance(held, tuple): self.commandLogData[index] = held + (commandData,)
+        else: self.commandLogData[index] = (held, commandData)
+
+    # ================================================================
+    @staticmethod
+    def _payloadChunks(held):
+        """A command's payload as logged (logCommandData: None, one bytes chunk, or a tuple of them), as a list of chunks, or None."""
+        if held is None: return None
+        return list(held) if isinstance(held, tuple) else [held]
 
     ################################################################
     # Get the current recorded command index
@@ -222,10 +235,11 @@ class pglCommandReplayer:
         if self.commandRecordingMetadata is None: return None
 
         count = self.logEntryIndex
+        values, times, data = self._joinedCommandLog()
         return {
-            "commandValues": self.commandLog[:count].copy(),
-            "commandTimes": self.commandLogTimes[:count].copy(),
-            "commandData": [None if chunks is None else list(chunks) for chunks in self.commandLogData[:count]],
+            "commandValues": values,
+            "commandTimes": times,
+            "commandData": [self._payloadChunks(held) for held in data],
             "segments": deepcopy(self.commandSegments),
             "resources": deepcopy(self.commandResources),
             "metadata": deepcopy(self.commandRecordingMetadata),
@@ -252,42 +266,59 @@ class pglCommandReplayer:
         self.commandLog = np.empty(0, dtype=np.uint16)
         self.commandLogTimes = np.empty(0, dtype=np.float64)
         self.commandLogData = np.empty(0, dtype=object)
+        self._commandBlocks, self._blockStart = [], 0
         self.commandSegments = []
         self.commandResources = []
         self.commandRecordingMetadata = None
         self._activeCommandSegment = None
 
+    def _joinedCommandLog(self):
+        """The commands logged, as one copy of each array (values, times, data), joined from the log's blocks."""
+        blocks = self._commandBlocks + [(self.commandLog, self.commandLogTimes, self.commandLogData)]
+        remaining, parts = self.logEntryIndex, []
+        for block in blocks:
+            if remaining <= 0: break
+            take = min(remaining, len(block[0]))
+            parts.append(tuple(array[:take] for array in block))
+            remaining -= take
+        if not parts: return np.empty(0, dtype=np.uint16), np.empty(0, dtype=np.float64), np.empty(0, dtype=object)
+        return tuple(np.concatenate([part[i] for part in parts]) for i in range(3))
+
     def commandList(self):
         '''
         List all recorded pgl commands.
         '''
+        commandLog, _, commandLogData = self._joinedCommandLog()
         for iCommand in range(self.logEntryIndex):
-            commandValue = self.commandLog[iCommand]
+            commandValue = commandLog[iCommand]
             commandName = self.s.getCommandName(commandValue)
-            print(f"Command {iCommand}: {commandName} (Value: {commandValue}, Data length: {len(self.commandLogData[iCommand]) if self.commandLogData[iCommand] is not None else 0})")
+            chunks = self._payloadChunks(commandLogData[iCommand])
+            print(f"Command {iCommand}: {commandName} (Value: {commandValue}, Data length: {len(chunks) if chunks is not None else 0})")
 
     def commandReplay(self, frameGrab=False):
         '''
         Replay all recorded pgl commands.
         '''
+        # the log, joined from its blocks
+        commandLog, _, commandLogData = self._joinedCommandLog()
         # if we are going to frame grab
         mglFlushCommandValue = self.s.getCommandValue("mglFlush")
         if frameGrab:
             # init frame grab mode (which makes an offscreen context)
             self.frameGrabInit()
             # count the number of mglFlush commands
-            mglFlushCount = np.sum(self.commandLog == mglFlushCommandValue)
+            mglFlushCount = np.sum(commandLog[:self.logEntryIndex] == mglFlushCommandValue)
             frames = np.zeros((mglFlushCount, self.screenHeight.pix, self.screenWidth.pix, 4), dtype=np.float32)
         iFrame = 0
 
         for iCommand in range(self.logEntryIndex):
             # display commands in verbose mode
-            if self.verbose>1: print(f"(pglCommandReplayer) Replaying command {iCommand}: {self.s.getCommandName(self.commandLog[iCommand])} ")
+            if self.verbose>1: print(f"(pglCommandReplayer) Replaying command {iCommand}: {self.s.getCommandName(commandLog[iCommand])} ")
             # replay the command (just need to pass command data, which includes
             # the command value and any associated data)
-            self.s.replayCommand(self.commandLogData[iCommand])
+            self.s.replayCommand(self._payloadChunks(commandLogData[iCommand]))
             # if the command was flush, and we are frame grabbing, grab the frame
-            if frameGrab and self.commandLog[iCommand] == mglFlushCommandValue:
+            if frameGrab and commandLog[iCommand] == mglFlushCommandValue:
                 # grab the frame
                 frames[iFrame,:,:,:] = self.frameGrab()
                 iFrame += 1      
@@ -549,10 +580,12 @@ class pglCommandReplayer:
     ################################################################
     # Start a run-level recording session
     ################################################################
-    def recordingStart(self, estimatedDuration=600, recordFlush=True, recordCommands=False):
+    def recordingStart(self, estimatedDuration=600, recordFlush=True, recordCommands=False, commandsPerFrame=20):
         """Start a fresh recording session without discarding existing data.
 
         estimatedDuration controls initial capacity, not recording duration.
+        commandsPerFrame sizes the command log with it (the log grows if the
+        run sends more, by blocks, without copying what it holds).
         Movie timing is retained during the session independently of the
         command and flush recording options.
         """
@@ -600,6 +633,7 @@ class pglCommandReplayer:
             "allocationFrameRate": frameRate,
             "recordFlush": recordFlush,
             "recordCommandsInitially": recordCommands,
+            "commandsPerFrame": max(1, int(math.ceil(commandsPerFrame))),
             "recordMovies": True,
             "startTime": float(self.getSecs()),
             "stopTime": None,
@@ -620,7 +654,7 @@ class pglCommandReplayer:
         # release only the new, still-empty buffers created by this call.
         try:
             if recordFlush: self.flushRecord(estimatedDuration=estimatedDuration)
-            if recordCommands: self.commandRecord(estimatedDuration=estimatedDuration)
+            if recordCommands: self.commandRecord(estimatedDuration=estimatedDuration, commandsPerFrame=max(1, int(math.ceil(commandsPerFrame))))
         except BaseException:
             self.flushRecordStop()
             self.commandRecordStop()

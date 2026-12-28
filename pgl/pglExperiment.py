@@ -1219,14 +1219,12 @@ class pglExperiment(pglExperimentBase):
     class _EyeTrackerSettingsUnusable(RuntimeError):
         """The eye tracker settings can't work on this screen (e.g. calibration targets off the screen); screen initialization must abort."""
 
-    def initScreen(self, backgroundColor=-1, recordFlush=True, recordCommands=False, estimatedDuration=600, startRecording=True, screenFrom=None):
+    def initScreen(self, backgroundColor=-1, estimatedDuration=600, startRecording=True, screenFrom=None):
         '''
         Initialize the screen, start recording, and configure tasks.
 
         Args:
             backgroundColor: RGB background color; -1 uses settings.
-            recordFlush: Retain flush presentation timing.
-            recordCommands: Begin command buffering immediately.
             estimatedDuration: Initial recording capacity estimate in seconds.
             screenFrom: An earlier pglExperiment whose screen is still open on the same
                 display (it ended with settings.closeScreenOnEnd False). This experiment
@@ -1235,7 +1233,14 @@ class pglExperiment(pglExperimentBase):
                 gamma table) when it closes the screen. A screen on another display, or
                 none, is closed and a new one opened as usual.
 
-        Movie timing is retained independently of the two recording flags.
+        What is recorded comes from the settings: recordFrameTimes (when each frame was
+        presented) and recordDisplayCommands (every drawing command, for replay, e.g.
+        makeStimulusMovie). A task that needs its drawing commands recorded sets
+        recordDisplayCommands = True on its class, which turns them on whatever the
+        settings say. Movie timing is recorded either way.
+        The command buffer is sized from this experiment's most recent run that recorded
+        commands (its commands per frame x 1.5), else from the tasks' commandsPerFrame
+        estimates, else 20 per frame; it grows if a run needs more.
         Existing recordings must be explicitly saved/exported and cleared.
         '''
 
@@ -1257,8 +1262,6 @@ class pglExperiment(pglExperimentBase):
 
 
         if self.settings is None: raise RuntimeError("No settings found to open screen.")
-        if not isinstance(recordFlush, bool) or not isinstance(recordCommands, bool):
-            raise TypeError("recordFlush and recordCommands must be Boolean.")
         if isinstance(estimatedDuration, (bool, np.bool_)):
             raise ValueError("estimatedDuration must be a positive number of seconds.")
         estimatedDuration = float(estimatedDuration)
@@ -1472,7 +1475,14 @@ class pglExperiment(pglExperimentBase):
 
             # Start before configure(), which may create stimulus resources.
             if startRecording:
-                self._startExperimentRecording(estimatedDuration, recordFlush, recordCommands)
+                # what is recorded: the settings' choice (pgl.settings(), Data and recording),
+                # with display commands also on when a task needs them (recordDisplayCommands = True)
+                needCommands = [task.settings.taskName for task in self.tasks if getattr(task, "recordDisplayCommands", None) is True]
+                recordCommands = bool(self.settings.recordDisplayCommands) or bool(needCommands)
+                if needCommands and not self.settings.recordDisplayCommands:
+                    pglMessages.message(f"Recording display commands for this run: {', '.join(needCommands)} needs them (recordDisplayCommands).")
+                commandsFrom = "settings" if self.settings.recordDisplayCommands else needCommands
+                self._startExperimentRecording(estimatedDuration, bool(self.settings.recordFrameTimes), recordCommands, commandsFrom=commandsFrom)
 
             # Record mask creation so command replay can recreate the stencil.
             # Visual-angle coordinates and display flips are already configured.
@@ -3569,19 +3579,33 @@ class pglExperiment(pglExperimentBase):
     ################################################################
     # Start this experiment's recording
     ################################################################
-    def _startExperimentRecording(self, estimatedDuration, recordFlush, recordCommands):
-        """Start capture before task configuration and bind it to this experiment."""
+    def _startExperimentRecording(self, estimatedDuration, recordFlush, recordCommands, commandsFrom=None):
+        """Start capture before task configuration and bind it to this experiment.
+
+        commandsFrom says why display commands are recorded ("settings", or the
+        names of the tasks that need them), and is kept in the recording metadata.
+        """
         if getattr(self, "_recordingId", None) is not None:
             raise RuntimeError("This experiment already owns a recording. Create a new experiment for another run.")
+
+        # size the command buffer only when commands are recorded (it reads earlier runs)
+        commandsPerFrame, commandsPerFrameFrom = 20, {"source": "default"}
+        if recordCommands: commandsPerFrame, commandsPerFrameFrom = self._estimateCommandsPerFrame()
 
         self.pgl.recordingStart(
             estimatedDuration=estimatedDuration,
             recordFlush=recordFlush,
             recordCommands=recordCommands,
+            commandsPerFrame=commandsPerFrame,
         )
 
         metadata = self.pgl._recordingMetadata
         self._recordingId = metadata["recordingId"]
+
+        # why commands were recorded, and where the buffer size came from
+        if recordCommands:
+            metadata["displayCommandsFrom"] = commandsFrom if commandsFrom is not None else "settings"
+            metadata["commandsPerFrameFrom"] = commandsPerFrameFrom
 
         # how long frames take to appear on the display, so reconstruction can time them
         metadata["displayDelay"] = self._getDisplayDelayRecord()
@@ -3603,6 +3627,68 @@ class pglExperiment(pglExperimentBase):
             "formatVersion": None,
             "saveStatus": "notAttempted",
         }
+
+    ################################################################
+    # Estimate how many drawing commands each frame will send
+    ################################################################
+    # factor over the last run's measured rate, so a run a little busier than the last still fits
+    commandsPerFrameMargin = 1.5
+
+    def _estimateCommandsPerFrame(self):
+        """Commands per frame to size the command buffer with, and where it came from.
+
+        In order: the most recent saved run of this experiment that recorded its
+        commands (measured rate x commandsPerFrameMargin); the sum of the tasks'
+        own commandsPerFrame estimates; 20. A short buffer is not an error, it
+        grows by blocks, but a well-sized one avoids that work during the run.
+        """
+        measured, filename = self._previousCommandsPerFrame()
+        if measured is not None:
+            value = max(1, int(math.ceil(measured * self.commandsPerFrameMargin)))
+            return value, {"source": "previousRun", "recording": filename, "measured": round(float(measured), 3), "margin": self.commandsPerFrameMargin}
+
+        # the tasks' own estimates, for those that give one
+        estimates = {task.settings.taskName: float(task.commandsPerFrame) for task in self.tasks if getattr(task, "commandsPerFrame", None)}
+        if estimates:
+            return max(1, int(math.ceil(sum(estimates.values())))), {"source": "tasks", "tasks": estimates}
+
+        return 20, {"source": "default"}
+
+    # ================================================================
+    def _previousCommandsPerFrame(self, maxFiles=20):
+        """Commands per frame measured in this experiment's newest saved run that recorded them.
+
+        Looks at this session's runs first, then the experiment's other subjects and
+        sessions, newest first, reading only command codes. Returns (rate, path of
+        the recording relative to the experiment's folder), or (None, None).
+        """
+        from .pglRecordingFile import pglRecordingFile
+        try:
+            experimentPath = Path(self.settings.dataPath).expanduser() / self.experimentSettings.experimentSaveName
+            sessionPath = experimentPath / self.experimentSettings.subjectID / self.experimentSettings.sessionName
+            if not experimentPath.is_dir(): return None, None
+        except Exception:
+            return None, None
+
+        def newestFirst(paths):
+            dated = []
+            for path in paths:
+                try: dated.append((path.stat().st_mtime, path))
+                except OSError: pass
+            return [path for _, path in sorted(dated, reverse=True)]
+
+        tried = set()
+        for candidates in (lambda: sessionPath.glob("*/recording.h5"), lambda: experimentPath.glob("*/*/*/recording.h5")):
+            try: files = newestFirst(candidates())
+            except OSError: continue
+            for filename in files:
+                if filename in tried or len(tried) >= maxFiles: continue
+                tried.add(filename)
+                # an unreadable or partly written file is just skipped
+                try: rate = pglRecordingFile.readCommandsPerFrame(filename)
+                except Exception: continue
+                if rate: return rate, str(filename.relative_to(experimentPath))
+        return None, None
 
     ################################################################
     # Verify recording ownership without exporting the buffers
@@ -5987,6 +6073,15 @@ class pglTask(pglTaskBase):
     # taskName = Unicode("Bar Mapping Task"). It is copied to settings.taskName (which is saved),
     # shown in the pgl.launcher() task chooser, and its camelCase form ("barMappingTask") names saved data.
     taskName = Unicode("", serialize=False, help="Human readable name of the task, shown in pgl.launcher(); its camelCase form names saved data")
+
+    # Display-command recording (every drawing command, for replay such as makeStimulusMovie).
+    # A task whose analysis needs it sets recordDisplayCommands = True at the top of its class:
+    # that records the commands of any run it is in, whatever pgl.settings() says (None follows
+    # the settings). commandsPerFrame is the task's own estimate of the drawing commands it sends
+    # each frame, a little inflated; it sizes the recording buffer when no earlier run of the
+    # experiment recorded commands to measure from (the buffer grows if it is short).
+    recordDisplayCommands = None
+    commandsPerFrame = None
 
     # ================================================================
     def __init__(self, pgl=None, phaseNum=0):

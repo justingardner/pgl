@@ -127,6 +127,12 @@ class pglBarTask(pglTask):
     # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("Bar Mapping Task")
 
+    # Record the drawing commands, so a stimulus movie can be made from each run
+    # (e.g. for pRF fitting). Each frame draws one bar: about 4 commands (two
+    # transforms, the quad, the flush); 6 allows for a little more.
+    recordDisplayCommands = True
+    commandsPerFrame = 6
+
     ########################
     def __init__(self, pgl, volumePeriod=1.0, barSweepPeriod=24.0, sweepWidth=None, sweepHeight=None, randomSeed=None):
         super().__init__(pgl)

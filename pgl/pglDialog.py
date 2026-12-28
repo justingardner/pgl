@@ -138,6 +138,18 @@ class _pglTraitFlowLayout(QLayout):
             margins.top() + margins.bottom(),
         )
 
+    def lineWidth(self):
+        """The width that puts all its controls on one line (no wrapping): theirs, the gaps between them and the margins."""
+        width, previousGap = 0, 0
+        for item in self._items:
+            if item.isEmpty(): continue
+            size, gap = self._itemMetrics(item)
+            if width: width += max(previousGap, gap)
+            width += size.width()
+            previousGap = gap
+        margins = self.contentsMargins()
+        return width + margins.left() + margins.right()
+
     def sizeHint(self):
         """
         Report at least the natural height of the tallest control.
@@ -597,7 +609,12 @@ class _pglTraitsDialog(QDialog):
     (e.g. "Task: {}") is how a dropdown shows its choice (the list of choices is
     plain) and how a valueTrait button shows its value. section="Title" on a trait
     starts a section: a header with the title and a thin line above it (an empty
-    title adds only space). initialFocus=True gives a control the keyboard focus
+    title adds only space). group="Title" on a trait starts a group: it and the
+    traits after it, up to the next with group metadata (group="" ends one),
+    in a rounded box with the title at its top. A settings class with
+    dialogColumns = 2 sets its groups out in two columns, in order down each,
+    a group never split between columns; rows before its first group go
+    across the top. initialFocus=True gives a control the keyboard focus
     when the dialog opens. startText is what an empty text field starts with
     (e.g. "s", with the cursor after it). An action button with
     checkFunction="method" starts disabled (gray) while that method of the settings
@@ -677,8 +694,10 @@ class _pglTraitsDialog(QDialog):
             self._selectedSettings = {}
 
             self._buildUI()
-            self._compactTraitRows()
+            self._compactAllRows()
             self._refreshContingencies()
+            # groups and columns (group, dialogColumns): the blocks into their columns, once their rows are as shown
+            self._arrangeBlocks()
             if not readOnly: self._startButtonChecks()
 
             # Scope this change to consolidated checkbox descriptions.
@@ -695,7 +714,7 @@ class _pglTraitsDialog(QDialog):
             if readOnly:
                 self._blankMissingFields()
                 # disabling the form disables every control in it, whatever enables them
-                self.formLayout.parentWidget().setEnabled(False)
+                self._formWidget.setEnabled(False)
                 return
 
             # First fit immediately, then repeat once Qt has resolved widget
@@ -831,15 +850,20 @@ class _pglTraitsDialog(QDialog):
         # drawn dark by the dialog's style (QWidget#traitForm), not by the system's appearance
         formWidget.setObjectName("traitForm")
         formWidget.setAttribute(Qt.WA_StyledBackground, True)
-        self.formLayout = QFormLayout(formWidget)
-
-        # give the form real breathing room
-        self.formLayout.setContentsMargins(24, 16, 24, 16)
-        self.formLayout.setHorizontalSpacing(20)
-        self.formLayout.setVerticalSpacing(6)
-        self.formLayout.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.formLayout.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        self.formLayout.setRowWrapPolicy(QFormLayout.DontWrapRows)
+        self._formWidget = formWidget
+        # groups (group metadata) and columns (dialogColumns): the rows go in blocks, each a form of its own (_startBlock),
+        # set out in columns once built (_arrangeBlocks); otherwise one form, as always
+        self._columns = max(1, int(getattr(self.settings, "dialogColumns", 1) or 1))
+        self._blocks = []
+        if self._columns > 1 or self._usesGroups(type(self.settings)):
+            outer = QVBoxLayout(formWidget)
+            outer.setContentsMargins(24, 16, 24, 16)
+            outer.setSpacing(8)
+            self._startBlock(None)
+        else:
+            self.formLayout = self._newFormLayout(formWidget)
+            # give the form real breathing room
+            self.formLayout.setContentsMargins(24, 16, 24, 16)
 
         for traitName, trait in self._getOrderedTraits().items():
             if traitName.startswith('_') and not trait.metadata.get("property", None) and trait.metadata.get("visible") is not True:
@@ -1514,7 +1538,7 @@ class _pglTraitsDialog(QDialog):
         # Show/hide everything, respecting nested visibility too
         #------------------------------
         def setVisible(visible):
-            layout.setRowVisible(container, visible)
+            self._rowLayout(container, layout).setRowVisible(container, visible)
 
             obj = state["focused"]
             for name in childNames:
@@ -1777,7 +1801,7 @@ class _pglTraitsDialog(QDialog):
         #------------------------------
         def setVisible(visible):
             # hide/show the combo row itself
-            layout.setRowVisible(combo, visible)
+            self._rowLayout(combo, layout).setRowVisible(combo, visible)
 
             # hide/show the button row
             if buttons:
@@ -1804,7 +1828,7 @@ class _pglTraitsDialog(QDialog):
         def showSelection(index):
 
             # height of the form before, to refit the dialog if the new selection shows different rows
-            heightBefore = self.formLayout.totalSizeHint().height()
+            heightBefore = self._formWidget.layout().totalSizeHint().height()
 
             # first commit selection order
             state["object"] = state["list"][index]
@@ -1818,8 +1842,8 @@ class _pglTraitsDialog(QDialog):
 
             # refit the dialog height when the visible rows changed (e.g. the windowed display
             # shows window position and size, other displays show their display modes)
-            self.formLayout.invalidate()
-            if self.formLayout.totalSizeHint().height() != heightBefore: QTimer.singleShot(0, self._fitDialogToContents)
+            self._formWidget.layout().invalidate()
+            if self._formWidget.layout().totalSizeHint().height() != heightBefore: QTimer.singleShot(0, self._fitDialogToContents)
             # refresh plot if it's currently shown 
             if hasPlotButton and self.settingsListPlotButtonState:
                 try:
@@ -3357,12 +3381,184 @@ class _pglTraitsDialog(QDialog):
         self._register(traitName, trait, row, setter, layout, settingsKey)
             
     #########################################
+    # Groups and columns
+    #########################################
+    # ================================================================
+    @staticmethod
+    def _newFormLayout(parent=None):
+        """A form as the dialog's rows use: labels right aligned beside their controls, which grow to fill the row."""
+        form = QFormLayout(parent) if parent is not None else QFormLayout()
+        form.setHorizontalSpacing(20)
+        form.setVerticalSpacing(6)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.DontWrapRows)
+        return form
+
+    # ================================================================
+    @classmethod
+    def _usesGroups(cls, settingsClass, depth=2):
+        """Whether a settings class, or one its settings lists hold (depth levels down), has traits with group metadata."""
+        for klass in reversed(settingsClass.__mro__):
+            for trait in klass.__dict__.values():
+                if not isinstance(trait, TraitType): continue
+                if trait.metadata.get("group") is not None: return True
+                item = getattr(trait, "_trait", None)
+                if depth > 0 and isinstance(trait, List) and isinstance(item, Instance) and isinstance(item.klass, type) and issubclass(item.klass, HasTraits):
+                    if cls._usesGroups(item.klass, depth - 1): return True
+        return False
+
+    # ================================================================
+    def _startBlock(self, title):
+        """Start a block of rows: a group (title, from group metadata: a rounded box around its rows with the title at its top),
+        or rows outside any group (title None, or an empty one: group="" ends a group). Rows go in its form from now on."""
+        if title:
+            block = QFrame()
+            block.setObjectName("dialogGroup")
+            outer = QVBoxLayout(block)
+            outer.setContentsMargins(14, 6, 14, 8)
+            outer.setSpacing(2)
+            heading = QLabel(str(title))
+            heading.setObjectName("groupTitle")
+            outer.addWidget(heading)
+        else:
+            block = QWidget()
+            block.setObjectName("dialogBlock")
+            outer = QVBoxLayout(block)
+            # its labels line up with those in the groups beside it
+            outer.setContentsMargins(15, 0, 15, 0)
+        form = self._newFormLayout()
+        outer.addLayout(form)
+        self._formWidget.layout().addWidget(block)
+        self._blocks.append({"widget": block, "form": form, "group": bool(title)})
+        self.formLayout = form
+
+    # ================================================================
+    def _rowLayout(self, widget, layout):
+        """The form holding widget's row: layout, or the block's it went in (a trait with group metadata starts a block of its own,
+        so a control's row can be in another form than the one it was asked for in)."""
+        forms = [layout] + [block["form"] for block in (getattr(self, "_blocks", None) or [])]
+        for form in forms:
+            try:
+                if form is not None and form.getWidgetPosition(widget)[0] >= 0: return form
+            except Exception:
+                pass
+        return layout
+
+    # ================================================================
+    def _compactAllRows(self):
+        """Put the controls asked to share rows on their rows (_compactTraitRows), in each block's form."""
+        if not self._blocks:
+            self._compactTraitRows()
+            return
+        current = self.formLayout
+        try:
+            for block in self._blocks:
+                self.formLayout = block["form"]
+                self._compactTraitRows()
+        finally:
+            self.formLayout = current
+
+    # ================================================================
+    def _arrangeBlocks(self):
+        """Set the blocks out: those before the first group across the top (e.g. a settings list's selector), then the rest in
+        columns (dialogColumns), in order down each column, each block whole (never split between columns), the columns as
+        nearly the same height as they can be. In each column the labels share one width, so its controls line up."""
+        if not self._blocks: return
+        outer = self._formWidget.layout()
+        blocks = [block for block in self._blocks if block["form"].rowCount() > 0]
+        for block in self._blocks:
+            if block not in blocks: block["widget"].hide()
+        firstGroup = next((index for index, block in enumerate(blocks) if block["group"]), len(blocks))
+        top, rest = blocks[:firstGroup], blocks[firstGroup:]
+        for block in self._blocks: outer.removeWidget(block["widget"])
+        for block in top: outer.addWidget(block["widget"])
+        heights = [block["widget"].sizeHint().height() for block in rest]
+        columns = self._splitColumns(heights, self._columns)
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        start = 0
+        for count in columns:
+            column = QVBoxLayout()
+            column.setSpacing(8)
+            members = rest[start:start + count]
+            for block in members: column.addWidget(block["widget"])
+            column.addStretch(1)
+            row.addLayout(column, 1)
+            self._alignLabels([block["form"] for block in members])
+            start += count
+        outer.addLayout(row)
+        self._alignLabels([block["form"] for block in top])
+        outer.addStretch(1)
+        # the width the dialog opens at (_fitDialogToContents): every column as wide as the widest one needs to keep its
+        # rows on one line (the columns share the width equally); narrower, the rows wrap
+        widest = max([self._oneLineWidth(block) for block in rest] or [0])
+        margins = outer.contentsMargins()
+        self._preferredFormWidth = margins.left() + margins.right() + len(columns) * widest + max(0, len(columns) - 1) * row.spacing()
+        self.formLayout = (top or rest or self._blocks)[-1]["form"]
+
+    # ================================================================
+    @staticmethod
+    def _oneLineWidth(block):
+        """How wide a block must be for each of its rows to fit on one line (a row of several controls not wrapping)."""
+        form = block["form"]
+        labelWidth, fieldWidth = 0, 0
+        for row in range(form.rowCount()):
+            label = form.itemAt(row, QFormLayout.ItemRole.LabelRole)
+            field = form.itemAt(row, QFormLayout.ItemRole.FieldRole) or form.itemAt(row, QFormLayout.ItemRole.SpanningRole)
+            if label is not None and label.widget() is not None and not label.widget().isHidden():
+                labelWidth = max(labelWidth, label.widget().minimumWidth(), label.widget().sizeHint().width())
+            widget = field.widget() if field is not None else None
+            if widget is None or widget.isHidden(): continue
+            flow = widget.layout()
+            width = flow.lineWidth() if isinstance(flow, _pglTraitFlowLayout) else widget.sizeHint().width()
+            fieldWidth = max(fieldWidth, width)
+        margins = block["widget"].layout().contentsMargins()
+        # a few pixels to spare: the form's own rounding can leave a row a pixel or two short, and it would wrap
+        return margins.left() + margins.right() + labelWidth + form.horizontalSpacing() + fieldWidth + 8
+
+    # ================================================================
+    @staticmethod
+    def _splitColumns(heights, columns):
+        """How many blocks (heights, in order) go in each of up to columns columns, so that the tallest column is as short as
+        it can be (blocks stay in order and whole)."""
+        count = len(heights)
+        columns = max(1, min(columns, count))
+        if columns == 1: return [count]
+        best = None
+        # every way of cutting the blocks into that many runs: few blocks, so all of them are tried
+        from itertools import combinations
+        for cuts in combinations(range(1, count), columns - 1):
+            edges = (0,) + cuts + (count,)
+            tallest = max(sum(heights[edges[i]:edges[i + 1]]) for i in range(columns))
+            if best is None or tallest < best[0]: best = (tallest, [edges[i + 1] - edges[i] for i in range(columns)])
+        return best[1]
+
+    # ================================================================
+    @staticmethod
+    def _alignLabels(forms):
+        """Give the labels of these forms (one column) one width, the widest's."""
+        labels = []
+        for form in forms:
+            for row in range(form.rowCount()):
+                item = form.itemAt(row, QFormLayout.ItemRole.LabelRole)
+                if item is not None and item.widget() is not None: labels.append(item.widget())
+        if not labels: return
+        width = max(label.sizeHint().width() for label in labels)
+        for label in labels: label.setMinimumWidth(width)
+
+    #########################################
     # Helpers
     #########################################
     def _register(self, traitName, trait, widget, setter, layout=None, settingsKey=None, fullWidth=False):
         # fullWidth: no label; the widget spans the label and field columns. A trait asks
         # for it with fullWidth=True metadata (e.g. a dropdown shown like the action buttons)
-        if layout is None:
+        # group: this trait starts a group (a block of its own, see _startBlock); "" ends one
+        blocks = getattr(self, "_blocks", None) or []
+        if blocks and trait is not None and trait.metadata.get("group") is not None:
+            self._startBlock(trait.metadata["group"])
+        # in blocks, a row asked for in one of the blocks' forms (e.g. a settings list's, for its rows) goes in the current block
+        if layout is None or any(layout is block["form"] for block in blocks):
             layout = self.formLayout
         if trait is not None and trait.metadata.get("fullWidth", False): fullWidth = True
 
@@ -3750,6 +3946,9 @@ class _pglTraitsDialog(QDialog):
             letter-spacing: 1px;
         }
         QFrame#sectionLine { background-color: #c8cacd; border: none; }
+        /* groups (group metadata): a rounded box, a little lighter than the dialog, with its name at the top */
+        QFrame#dialogGroup { background-color: #25272b; border: 1px solid #383b40; border-radius: 8px; }
+        QLabel#groupTitle { color: #8b9099; font-size: 11px; font-weight: 700; letter-spacing: 1px; background: transparent; }
         /* text that does not match its pattern yet */
         QLineEdit[invalid="true"] { border: 1px solid #e5534b; }
 
@@ -4324,8 +4523,9 @@ class _pglTraitsDialog(QDialog):
         """
         import math
 
-        formWidget = self.formLayout.parentWidget()
-        if formWidget is None: return
+        formWidget = self._formWidget
+        formLayout = formWidget.layout()
+        if formLayout is None: return
 
         # Find this form's scroll area, not a nested multi-select scroll area.
         scroll = formWidget.parentWidget()
@@ -4354,7 +4554,8 @@ class _pglTraitsDialog(QDialog):
 
         # Widen, never narrow, so the form's labels and fields fit without a
         # horizontal scrollbar. The current or requested width is a floor.
-        contentWidth = formWidget.minimumSizeHint().width() + 2 * scroll.frameWidth()
+        # in columns (dialogColumns), wide enough for their rows on one line (_arrangeBlocks), if the screen allows
+        contentWidth = max(formWidget.minimumSizeHint().width(), getattr(self, "_preferredFormWidth", 0)) + 2 * scroll.frameWidth()
         targetWidth = min(max(self.width(), contentWidth), maxClientWidth)
         self.resize(targetWidth, min(self.height(), maxClientHeight))
 
@@ -4369,14 +4570,14 @@ class _pglTraitsDialog(QDialog):
         )
 
         def formHeightForWidth(width):
-            self.formLayout.invalidate()
-            if self.formLayout.hasHeightForWidth():
-                height = self.formLayout.totalHeightForWidth(width)
+            formLayout.invalidate()
+            if formLayout.hasHeightForWidth():
+                height = formLayout.totalHeightForWidth(width)
             else:
-                height = self.formLayout.totalSizeHint().height()
+                height = formLayout.totalSizeHint().height()
 
             if height < 0:
-                height = self.formLayout.totalSizeHint().height()
+                height = formLayout.totalSizeHint().height()
 
             return max(formWidget.minimumHeight(), int(math.ceil(height)))
 

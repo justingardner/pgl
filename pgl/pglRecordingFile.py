@@ -918,6 +918,30 @@ class pglRecordingFile:
         }
 
     ################################################################
+    # Commands per frame in a saved recording
+    ################################################################
+    @classmethod
+    def readCommandsPerFrame(cls, filename):
+        """Average number of drawing commands per frame (per mglFlush) in a saved recording.
+
+        Reads only the command codes and their names, not the payloads, so it
+        is quick even for a large recording. Returns None when the file did not
+        record display commands (or recorded no frames).
+        """
+        with h5py.File(Path(filename).expanduser(), "r") as file:
+            if file.attrs.get("formatName") != cls.formatName or "commands" not in file: return None
+            group = file["commands"]
+            mapping = (cls._readMetadata(group).get("metadata") or {}).get("commandValues") or {}
+            flush = mapping.get("mglFlush")
+            if flush is None or "commandValues" not in group: return None
+            values = group["commandValues"][...]
+
+        # each frame ends with a flush; commands before the first frame count toward it
+        frames = int(np.count_nonzero(values == int(flush)))
+        if frames == 0: return None
+        return len(values) / frames
+
+    ################################################################
     # Prepare movie data before opening the destination
     ################################################################
     @classmethod

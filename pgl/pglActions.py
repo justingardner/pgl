@@ -1101,7 +1101,7 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
     class makeStimulusMovie(pglAction):
         """Make a movie of what was on the display in each run, from its recorded display commands, saved as a product.
 
-        Needs runs recorded with their display commands (pglExperiment.initScreen(recordCommands=True), which saves recording.h5
+        Needs runs recorded with their display commands (the settings' recordDisplayCommands, in pgl.settings(), which saves recording.h5
         with each run). The commands are replayed in a hidden renderer (mglMetal, so the action runs on a Mac with a display; on
         other computers it stops at once and says so) and sampled at the movie's frame times; movies are previews, not lossless
         archives, nor a check of what physically appeared.
@@ -1359,7 +1359,7 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                 if run.filesystem is None or run.fullDataPath is None: raise ValueError(f"Run {runIndex} has no files to read its recording from.")
                 sourcePath = posixpath.join(run.fullDataPath, "recording.h5")
                 if not run.filesystem.isfile(sourcePath):
-                    raise ValueError(f"Run {runIndex} has no recording of its display commands (recording.h5). Record them when running the experiment: pglExperiment.initScreen(recordCommands=True). "
+                    raise ValueError(f"Run {runIndex} has no recording of its display commands (recording.h5). Record them when running the experiment: check display commands under Data and recording in pgl.settings() (recordDisplayCommands). "
                                      "If it was recorded, this checkpoint may have been derived before PGL kept recordings in derived checkpoints: apply the action to the raw checkpoint, or a checkpoint derived from it now.")
                 jobs.append({"runIndex": runIndex, "run": run, "sourcePath": sourcePath, "name": str(getattr(getattr(run, "experimentSettings", None), "runName", "") or f"Run {runIndex}")})
 

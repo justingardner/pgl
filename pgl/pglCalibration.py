@@ -1904,7 +1904,7 @@ class pglDisplayCalibration():
         temporal calibration: nTrials trials of nSegments segments of segmentLength seconds,
         alternating white (at the trial's contrast, stepping through contrasts in order) and
         black. While it runs, the LabJack records the photodiode, and the experiment records
-        every drawing command (initScreen(recordCommands=True)). Then, from the saved run:
+        every drawing command (settings recordDisplayCommands). Then, from the saved run:
 
         - segment times come from the behavior table (session.getBehaviorTable()): the
           measured presentation time of each segment's first frame. The expected stimulus
@@ -2014,6 +2014,8 @@ class pglDisplayCalibration():
         localSettings.startOnVolumeTrigger = False
         localSettings.manualPreStart = False
         localSettings.saveAbortedRunsToTrash = False
+        # its drawing commands are recorded, for the analysis that follows (only for this run)
+        localSettings.recordFrameTimes, localSettings.recordDisplayCommands = True, True
         if backgroundColor is not None: localSettings.backgroundColor = [float(value) for value in backgroundColor]
         # a linear gamma (1.0), so the photodiode follows the gray levels drawn (only for this run)
         localSettings.calibrateForGamma = [1.0] + [float(gamma) for gamma in localSettings.calibrateForGamma if float(gamma) != 1.0]
@@ -2050,7 +2052,7 @@ class pglDisplayCalibration():
         ################################################################
         trace, beginning, started, failure, actualRate = None, None, False, None, None
         try:
-            experiment.initScreen(recordCommands=True, estimatedDuration=duration + 30, screenFrom=screenFrom)
+            experiment.initScreen(estimatedDuration=duration + 30, screenFrom=screenFrom)
             if not self.pgl.isOpen(): raise RuntimeError("The display did not open.")
 
             # clock calibration, then the photodiode, with a quarter second of background before the run
