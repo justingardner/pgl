@@ -1137,7 +1137,7 @@ class pglActionRunnerSSH(pglActionRunner):
     # how long verify() waits for the check in the desktop session (it validates external tools, which can take a while)
     CHECK_SECONDS = 300
     # files whose uncommitted changes start() warns about: code the run would use (not notebooks or documents)
-    CODE_SUFFIXES = (".py", ".pyx", ".c", ".cpp", ".h", ".m", ".yml", ".yaml", ".toml", ".cfg")
+    CODE_SUFFIXES = (".py", ".pyx", ".c", ".cpp", ".h", ".m", ".yml", ".yaml", ".toml", ".cfg", ".sql")
     # what the environment is made from: its definition in a commit (install.py renders it from this file)
     ENVIRONMENT_DEFINITION = "scripts/makeEnvironments.py"
     # the commit a run started here runs (set by start())
