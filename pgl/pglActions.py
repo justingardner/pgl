@@ -1449,6 +1449,315 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             display(Video(str(path), embed=False, width=min(960, 2 * record["widthPixels"])))
             return None
 
+    ################################################################
+    # extractMovieFrames
+    ################################################################
+    class extractMovieFrames(pglAction):
+        """Grab every movie frame the runs showed, as RGB images in one data matrix, with when and where each was shown.
+
+        One row (frame) per movie frame shown, in the order shown, from run.getMovieShowings(): the movie's timing is always
+        recorded (recording.h5), and the movies themselves are saved with the run by the task's movie database
+        (task.stimulusDatabase, a pglMovieDatabase) or, failing that, read from where they were played, if on this computer.
+        A frame shown twice (in two showings) is a row each time.
+
+        Frames are decoded from the movie files with FFmpeg and scaled down: by default to frameWidth=256 pixels wide, keeping
+        the movie's shape. Set frameWidth and/or frameHeight (pixels; both: fit within, keeping the shape), or scale (a
+        fraction of the movie's size, instead of both); all blank keeps each movie's size. Frames are never enlarged.
+        resample chooses how pixels are combined ("area" averages, best for reducing). Movies of different sizes are
+        placed at the top left of the largest frame, the rest black: frameWidthPixels and frameHeightPixels say each
+        frame's own size. The RGB values are the movie's, converted from its YCbCr with its tagged matrix (BT.601 for
+        untagged movies under 720 lines, else BT.709): what the movie file holds, not what the display measured.
+
+        The product (outputName, default "movieFrames") holds the matrix "frames": values (frame, y, x, channel) uint8,
+        channel R, G, B, and on the frame dimension the table's columns, among them runIndex, trialNum and trialTime (s
+        into the trial), segmentNum and segmentTime, experimentTime (s from the start of the first task, with the
+        display delay), getSecs (when it appeared on the experiment's clock, to compare with other recorded events),
+        movieName, movieFrame, durationSeconds and refreshes it was shown for, and the movie's size, rate, codec and color
+        tags. Missing whole numbers are -1, missing times NaN, missing text "". Before extracting, the action prints how
+        much storage the matrix needs.
+
+        Usage:
+            session.configure(pglActions.extractMovieFrames)
+            session = session.run()
+            frames = session.getProduct("movieFrames").getMatrix("frames").data
+            frames.sel(frame=frames.trialNum == 3)
+        """
+
+        runIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, patternHint="blank: every run with movies", help="Zero-based runs whose movie frames to extract; None: every run that showed movies.")
+        taskName = Unicode(default_value=None, allow_none=True, help="Task whose trials and segments label the frames. None: the task with the movie database, else the main task.")
+        frameWidth = Int(256, min=1, allow_none=True, help="Width of the extracted frames in pixels, keeping the movie's shape. None: from frameHeight, or the movie's.")
+        frameHeight = Int(default_value=None, min=1, allow_none=True, help="Height of the extracted frames in pixels, keeping the movie's shape (with frameWidth: fit within both). None: from frameWidth, or the movie's.")
+        scale = Float(default_value=None, allow_none=True, help="Size of the extracted frames as a fraction of the movie's (0 to 1), instead of frameWidth and frameHeight. None: use those.")
+        resample = Enum(["area", "bilinear", "bicubic", "lanczos", "nearest"], default_value="area", help="How pixels are combined when frames are scaled down: area averages them (best for reducing).")
+        outputName = Unicode("movieFrames", help="Name of the movie-frames product.")
+        outputLabel = Unicode("Movie frames", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
+
+        # FFmpeg's names of the resampling methods
+        _scaleFlags = {"area": "area", "bilinear": "bilinear", "bicubic": "bicubic", "lanczos": "lanczos", "nearest": "neighbor"}
+        # FFmpeg's names of the YCbCr matrices, from those ffprobe reports
+        _colorMatrices = {"bt709": "bt709", "smpte170m": "bt601", "bt470bg": "bt601", "bt601": "bt601", "fcc": "fcc", "smpte240m": "smpte240m", "bt2020nc": "bt2020", "bt2020c": "bt2020"}
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+
+        ################################################################
+        # Configure extraction settings
+        ################################################################
+        def configure(self, *, session=None, **kwargs):
+            self.configureTraits(**kwargs)
+            self._validateOptions()
+            super().configure(session=session)
+
+        # ==============================================================
+        def _validateOptions(self):
+            """Validate again at execution because traits can be edited later."""
+            import math
+
+            if self.scale is not None and (not math.isfinite(self.scale) or not 0 < self.scale <= 1):
+                raise ValueError("scale must be more than 0 and at most 1, or None.")
+            if self.runIndices is not None:
+                if not self.runIndices: raise ValueError("runIndices must not be empty; use None for every run with movies.")
+                if len(set(self.runIndices)) != len(self.runIndices): raise ValueError("runIndices must not contain duplicates.")
+            if not self.outputName.strip() or any(character in self.outputName for character in ("\x00", "\n", "\r", "/")):
+                raise ValueError("outputName must be nonblank and contain no slashes, NULs, or newlines.")
+
+        # ==============================================================
+        def frameSize(self, width, height):
+            """The (width, height) in pixels frames of a movie width×height pixels are extracted at: scale, else within
+            frameWidth and frameHeight keeping the movie's shape; never larger than the movie."""
+            if self.scale is not None: factor = self.scale
+            else:
+                factors = [limit / size for limit, size in ((self.frameWidth, width), (self.frameHeight, height)) if limit is not None]
+                factor = min(factors) if factors else 1.0
+            factor = min(factor, 1.0)
+            return max(1, int(round(width * factor))), max(1, int(round(height * factor)))
+
+        ################################################################
+        # Decode the frames wanted from one movie, scaled, into rows
+        ################################################################
+        def _decodeMovie(self, path, movie, size, wanted, frames, progress):
+            """Decode the movie at path (movie: its row's facts) with FFmpeg at size, as 8-bit RGB, writing each decoded frame k
+            into frames[row] for each row in wanted[k]. Returns (frames decoded, the YCbCr matrix used)."""
+            import subprocess
+
+            from .pglImage import pglMovieFile
+
+            ffmpeg = pglMovieFile.toolPath("ffmpeg")
+            if ffmpeg is None: raise RuntimeError("FFmpeg (ffmpeg) was not found, so the movies cannot be decoded. Install it in this Python environment (conda install ffmpeg) or with Homebrew.")
+            width, height = size
+            # the tagged YCbCr matrix, else the usual guess for an untagged movie by its size
+            tagged = self._colorMatrices.get(str(movie.get("colorMatrix") or "").lower())
+            matrix = tagged or ("bt709" if (movie.get("heightPixels") or 0) >= 720 else "bt601")
+            scale = f"scale=w={width}:h={height}:flags={self._scaleFlags[self.resample]}+accurate_rnd+full_chroma_int:in_color_matrix={matrix}"
+            command = [ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-map", "0:v:0", "-vf", scale, "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+            frameBytes, last = width * height * 3, max(wanted)
+            decoded = 0
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                while decoded <= last:
+                    block = process.stdout.read(frameBytes)
+                    if len(block) < frameBytes: break
+                    if decoded in wanted:
+                        image = np.frombuffer(block, dtype=np.uint8).reshape(height, width, 3)
+                        for row in wanted[decoded]: frames[row, :height, :width, :] = image
+                    decoded += 1
+                    if decoded % 30 == 0: progress(decoded)
+            finally:
+                # stopped once the last frame wanted is read
+                if process.poll() is None: process.kill()
+                _, problem = process.communicate()
+            if decoded == 0: raise RuntimeError(f"FFmpeg decoded no frames from {path}: {problem.decode(errors='replace').strip()[-400:]}")
+            return decoded, matrix
+
+        ################################################################
+        # Per-frame table columns as matrix coordinates
+        ################################################################
+        @staticmethod
+        def _coordinate(values):
+            """A table column as a portable array: whole numbers int64 (missing -1), true/false bool, numbers float64 (missing NaN), else text ("" missing)."""
+            series = pd.Series(values)
+            if pd.api.types.is_bool_dtype(series) and not series.isna().any(): return series.to_numpy(dtype=bool)
+            if pd.api.types.is_integer_dtype(series): return series.astype("Int64").fillna(-1).to_numpy(dtype=np.int64)
+            present = series.dropna()
+            if len(present) and all(isinstance(value, (bool, np.bool_)) for value in present):
+                return series.map({True: 1, False: 0}).fillna(-1).to_numpy(dtype=np.int64)
+            if pd.api.types.is_numeric_dtype(series): return series.to_numpy(dtype=np.float64, na_value=np.nan)
+            if len(present) and all(isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool) for value in present):
+                return pd.to_numeric(series).to_numpy(dtype=np.float64, na_value=np.nan)
+            return np.asarray(["" if value is None or (isinstance(value, float) and np.isnan(value)) else str(value) for value in series], dtype=str)
+
+        ################################################################
+        # Extract the frames, then attach the matrix and register the product
+        ################################################################
+        def _run(self, session: pglSession) -> pglSession:
+            import shutil
+            from uuid import uuid4
+
+            import xarray as xr
+
+            from .pglData import pglDataMatrix
+            from .pglExternalTools import getExecutionRecorder
+            from .pglPipeline import pglActionStatus
+            from .pglProgress import pglProgress
+            from .pglStorage import pglStorage
+
+            self._validateOptions()
+            if not isinstance(session, pglSession): raise TypeError("extractMovieFrames requires a pglSession.")
+            runs = list(session.runs or [])
+            if not runs: raise ValueError("The session has no behavioral runs.")
+            indices = list(range(len(runs))) if self.runIndices is None else list(self.runIndices)
+            if any(index >= len(runs) for index in indices): raise ValueError(f"runIndices is outside this session's {len(runs)} runs (0 through {len(runs) - 1}).")
+
+            # the frames each run showed (from its recording, as it is now), and the file of each movie
+            tables, movies, skipped = [], {}, []
+            for runIndex in indices:
+                run = runs[runIndex]
+                with pglMessages.collectWarnings() as warned:
+                    shown = run.getMovieShowings(taskName=self.taskName) if run.filesystem is not None else None
+                if shown is None or not len(shown):
+                    why = " ".join(str(warning) for warning in warned) or "it showed no movies"
+                    if self.runIndices is not None: raise ValueError(f"Run {runIndex}: no movie frames to extract: {why}")
+                    skipped.append(f"run {runIndex} ({why})")
+                    continue
+                shown.insert(0, "runIndex", runIndex)
+                for movieFile, rows in shown.groupby("movieFile", sort=False):
+                    first = rows.iloc[0]
+                    path = run.getMovieFile(first)
+                    if path is None: raise ValueError(f"Run {runIndex}: the movie {first['movieName']!r} it showed cannot be read (see the warning above), so its frames cannot be extracted.")
+                    width, height = first["widthPixels"], first["heightPixels"]
+                    if pd.isna(width) or pd.isna(height): raise ValueError(f"Run {runIndex}: the size of the movie {first['movieName']!r} is not known, so its frames cannot be scaled.")
+                    movies[(runIndex, movieFile)] = {"path": path, "movie": first.to_dict(), "size": self.frameSize(int(width), int(height))}
+                tables.append(shown)
+            if not tables: raise ValueError("No run showed movies, so there are no frames to extract: " + "; ".join(skipped))
+            if skipped: pglMessages.message("Runs without movie frames, left out: " + "; ".join(skipped))
+            table = pd.concat(tables, ignore_index=True)
+            if table["movieFrame"].isna().any(): raise ValueError("Some frames shown have no movie frame number in the recording, so they cannot be extracted.")
+
+            # one frame size for all: the largest of each movie's
+            frameWidth = max(item["size"][0] for item in movies.values())
+            frameHeight = max(item["size"][1] for item in movies.values())
+            table["frameWidthPixels"] = [movies[(runIndex, movieFile)]["size"][0] for runIndex, movieFile in zip(table["runIndex"], table["movieFile"])]
+            table["frameHeightPixels"] = [movies[(runIndex, movieFile)]["size"][1] for runIndex, movieFile in zip(table["runIndex"], table["movieFile"])]
+
+            # how much storage the frames need, said before they are extracted
+            nFrames = len(table)
+            matrixBytes = nFrames * frameHeight * frameWidth * 3
+            def sizeText(count): return next(f"{count / scale:.1f} {unit}" for scale, unit in ((1024**3, "GB"), (1024**2, "MB"), (1024, "KB"), (1, "bytes")) if count >= scale or unit == "bytes")
+            pglMessages.print()
+            pglMessages.printHeader("STORAGE REQUIRED: extractMovieFrames")
+            pglMessages.message(f"About {sizeText(matrixBytes)} for the movie-frames matrix", highlight=True)
+            pglMessages.print(f"    Frames shown   : {nFrames:,} (from {len(movies)} movie files, in {len(tables)} runs)")
+            pglMessages.print(f"    Frame size     : {frameWidth}×{frameHeight} pixels, RGB, 8 bits per channel ({sizeText(frameWidth * frameHeight * 3)} each)")
+            pglMessages.print(f"    Matrix         : about {sizeText(matrixBytes)} uncompressed; saved compressed with the session's checkpoint, usually smaller")
+            pglMessages.print(f"    While extracting: about {sizeText(2 * matrixBytes)} more in the session's working folder in the cache")
+            pglMessages.printHeader()
+            pglMessages.print()
+
+            # decoded into a working file, then written as a chunked Zarr matrix that the session reads lazily
+            workspace = session._workingFolder("movieFrames")
+            try:
+                frames = np.lib.format.open_memmap(workspace / "frames.npy", mode="w+", dtype=np.uint8, shape=(nFrames, frameHeight, frameWidth, 3))
+                decodedOK = np.zeros(nFrames, dtype=bool)
+                movieRecords = []
+                with pglProgress("Extracting movie frames") as progress:
+                    for position, ((runIndex, movieFile), item) in enumerate(movies.items()):
+                        rows = table.index[(table["runIndex"] == runIndex) & (table["movieFile"] == movieFile)]
+                        wanted = {}
+                        for row in rows: wanted.setdefault(int(table.at[row, "movieFrame"]), []).append(int(row))
+                        label = f"Movie {position + 1}/{len(movies)}: {item['movie']['movieName']}"
+                        total = max(wanted) + 1
+                        def report(count, label=label, total=total, position=position): progress((position + min(count / total, 1)) / len(movies), f"{label}, frame {count:,}/{total:,}")
+                        report(0)
+                        decoded, matrix = self._decodeMovie(item["path"], item["movie"], item["size"], wanted, frames, report)
+                        decodedOK[[row for frame, frameRows in wanted.items() if frame < decoded for row in frameRows]] = True
+                        movie = item["movie"]
+                        movieRecords.append({
+                            "runIndex": int(runIndex), "movieName": movie["movieName"], "movieFile": movieFile, "stimulusNum": None if pd.isna(movie["stimulusNum"]) else int(movie["stimulusNum"]),
+                            "widthPixels": int(movie["widthPixels"]), "heightPixels": int(movie["heightPixels"]), "frameWidthPixels": item["size"][0], "frameHeightPixels": item["size"][1],
+                            "fps": None if pd.isna(movie["fps"]) else float(movie["fps"]), "codec": movie["codec"], "pixelFormat": movie["pixelFormat"], "colorMatrixUsed": matrix,
+                            "framesShown": len(rows), "framesDecoded": decoded})
+                    progress.finish(f"Extracted {nFrames:,} frames")
+                frames.flush()
+                if not decodedOK.all():
+                    pglMessages.warning(f"{int((~decodedOK).sum())} frames shown are past the end of their movie as decoded; they are left black (frameDecoded False).", level=1)
+                table["frameDecoded"] = decodedOK
+
+                # the matrix: frames by y, x and channel, each frame's facts on the frame dimension
+                productID = str(uuid4())
+                recorder = getExecutionRecorder()
+                coordinates = {"frame": np.arange(nFrames, dtype=np.int64), "y": np.arange(frameHeight, dtype=np.int64), "x": np.arange(frameWidth, dtype=np.int64), "channel": np.asarray(["R", "G", "B"])}
+                coordinates.update({name: ("frame", self._coordinate(table[name])) for name in table.columns})
+                data = xr.DataArray(frames, dims=("frame", "y", "x", "channel"), coords=coordinates, attrs={
+                    "description": "Each movie frame shown, in the order shown: 8-bit RGB from the movie file (not display-calibrated), scaled down; smaller frames at the top left.",
+                    "missingValues": "whole numbers -1, times NaN, text empty", "resample": self.resample, "clock": "getSecs is the experiment's clock (pgl.getSecs); experimentTime is seconds from the start of the first task, with the display delay"})
+                existing = set(session.dataMatrices) | set(getattr(getattr(session, "mri", None), "dataMatrices", None) or {})
+                matrixName, suffix = self.outputName, 2
+                while matrixName in existing: matrixName, suffix = f"{self.outputName}_v{suffix}", suffix + 1
+                output = pglDataMatrix(data, name=matrixName)
+                output.provenance = {"operation": "movieFrames", "productID": productID, "producerActionID": recorder.actionID if recorder is not None else None, "outputRole": "frames",
+                                     "runIndices": sorted({int(index) for index in table["runIndex"]}), "frameWidthPixels": frameWidth, "frameHeightPixels": frameHeight, "resample": self.resample}
+                # chunks of whole frames, about 4 MB each, so a frame is read on its own
+                chunkFrames = int(max(1, min(nFrames, (4 * 1024**2) // max(1, frameWidth * frameHeight * 3))))
+                with pglProgress("Writing the movie-frames matrix") as progress:
+                    progress(0, "Writing")
+                    savedPath = pglStorage.saveDataMatrix(output, str(workspace / "matrices"), chunks={"frame": chunkFrames})
+                    progress.finish("Written")
+                restored = pglStorage.loadDataMatrix(savedPath)
+                stored = restored.requireData()
+                if restored.uuid != output.uuid or stored.shape != data.shape or stored.dtype != data.dtype: raise ValueError("The movie-frames matrix changed when it was written.")
+                del frames, data, output
+                (workspace / "frames.npy").unlink()
+            except BaseException:
+                shutil.rmtree(workspace, ignore_errors=True)
+                raise
+
+            session.dataMatrices = {**session.dataMatrices, matrixName: restored}
+            declaration = {"role": "frames", "matrixName": matrixName, "matrixUUID": restored.uuid, "dimensions": list(stored.dims), "shape": list(stored.shape), "dtype": str(stored.dtype)}
+
+            # running again with the same name replaces the earlier product
+            previous = next((record["productID"] for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS for record in entry.actionProducts
+                             if record.get("name") == self.outputName and record.get("kind") == "movieFrames" and record.get("recordStatus") == "committed"), None)
+            runRecords = [{"runIndex": int(runIndex), "name": str(getattr(getattr(runs[runIndex], "experimentSettings", None), "runName", "") or f"Run {runIndex}"),
+                           "taskName": str(rows["taskName"].iloc[0] or ""), "nFrames": len(rows), "nShowings": int(rows["showing"].nunique()),
+                           "nTrials": int(rows["trialNum"].dropna().nunique())} for runIndex, rows in table.groupby("runIndex")]
+            self.registerProduct(self.outputName, "movieFrames", session=session, productID=productID, supersedesProductID=previous, metadata={
+                "schemaVersion": 1, "operation": "movieFrames", "matrices": [declaration], "nFrames": nFrames, "frameWidthPixels": frameWidth, "frameHeightPixels": frameHeight,
+                "resample": self.resample, "matrixBytes": matrixBytes, "nRuns": len(runRecords), "runs": runRecords, "movies": movieRecords,
+                "description": "Each movie frame shown (RGB), with when it was shown: its trial, segment and times, and what the movie is."})
+            # the replaced product's frames are released, so the checkpoint does not save them twice (history keeps its record)
+            if previous is not None:
+                record = next(record for entry in session.actionHistory for record in entry.actionProducts if record.get("productID") == previous)
+                released = [item["matrixName"] for item in (record.get("metadata") or {}).get("matrices", []) if isinstance(item, dict) and item.get("matrixName") in session.dataMatrices]
+                if released:
+                    session.dataMatrices = {name: matrix for name, matrix in session.dataMatrices.items() if name not in released}
+                    pglMessages.message(f"Released the frames of the {self.outputName!r} product this replaces (matrix {', '.join(released)})")
+            pglMessages.message(f"Extracted {nFrames:,} movie frames ({frameWidth}×{frameHeight}) from {len(movies)} movies into matrix {matrixName!r}")
+            return session
+
+        ################################################################
+        # Show a frame (in a notebook) with when it was shown
+        ################################################################
+        @classmethod
+        def displayProduct(cls, product, *, frame=0, cacheDirectory=None):
+            """Show frame number frame (default the first) of the movie-frames matrix, with its trial, times and how long it
+            was shown. The database viewer shows them one at a time, by trial, movie and frame."""
+            matrix = product.getMatrix("frames")
+            if matrix is None: return None
+            data = matrix.requireData()
+            if not 0 <= frame < data.sizes["frame"]: return pglMessages.warning(f"frame must be from 0 to {data.sizes['frame'] - 1}.")
+            shown = data.isel(frame=frame)
+            facts = {name: np.asarray(shown.coords[name].values).item() for name in ("runIndex", "trialNum", "trialTime", "segmentNum", "segmentTime", "experimentTime", "getSecs", "movieName", "movieFrame", "durationSeconds", "refreshes")}
+            text = (f"Frame {frame} of {data.sizes['frame']}: run {facts['runIndex']}, trial {facts['trialNum']} at {facts['trialTime']:.3f} s, segment {facts['segmentNum']} at {facts['segmentTime']:.3f} s; "
+                    f"{facts['movieName']} frame {facts['movieFrame']}, shown {facts['durationSeconds'] * 1000:.0f} ms ({facts['refreshes']} refreshes); experiment {facts['experimentTime']:.3f} s, getSecs {facts['getSecs']:.3f}")
+            pglMessages.print(text)
+            width, height = int(shown.coords["frameWidthPixels"].values), int(shown.coords["frameHeightPixels"].values)
+            figure, axis = plt.subplots(figsize=(6, 6 * height / width))
+            axis.imshow(np.asarray(shown.values)[:height, :width])
+            axis.set_axis_off()
+            axis.set_title(f"{facts['movieName']} frame {facts['movieFrame']} (trial {facts['trialNum']})")
+            return figure
+
     #+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+
     # action stub
     #+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+

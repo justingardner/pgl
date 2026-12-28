@@ -869,11 +869,15 @@ class pglRecordingFile:
     # Load
     ################################################################
     @classmethod
-    def load(cls, filename):
+    def load(cls, filename, commands=True):
         """Load supported recording versions without executing commands.
 
         Older files without session metadata return metadata=None.
+        commands=False leaves out the display commands (commands is then None),
+        which is much quicker for a recording that has them, when only the frame
+        and movie timing are wanted.
         """
+        readCommands = commands
         metadata = None
         commands = None
         presentations = None
@@ -891,7 +895,7 @@ class pglRecordingFile:
             if version == cls.formatVersion and "metadata" in file:
                 metadata = cls._readMetadata(file)
 
-            if "commands" in file: commands = cls._readCommands(file["commands"])
+            if readCommands and "commands" in file: commands = cls._readCommands(file["commands"])
 
             if "presentations" in file:
                 group = file["presentations"]
@@ -940,6 +944,153 @@ class pglRecordingFile:
         frames = int(np.count_nonzero(values == int(flush)))
         if frames == 0: return None
         return len(values) / frames
+
+    ################################################################
+    # What a saved recording holds
+    ################################################################
+    @classmethod
+    def summarize(cls, filename):
+        """What a saved recording holds, without reading its command payloads: a small dict (JSON).
+
+        Returns:
+            dict: sizeBytes, formatVersion; frameTimes (None if not recorded): frames,
+            notShown (frames macOS did not show), measured (whether the times are the
+            measured ones), medianIntervalMs, longestIntervalMs; displayCommands (None
+            if not recorded): commands, frames, commandsPerFrame; movies: playbacks
+            (movies played by the renderer), draws (frames a task drew a movie on), and
+            files [{filename, widthPixels, heightPixels, fps, durationSeconds, times
+            (how many times it was played or placed)}].
+        """
+        filename = Path(filename).expanduser()
+        summary = {"sizeBytes": filename.stat().st_size, "formatVersion": None, "frameTimes": None, "displayCommands": None,
+                   "movies": {"playbacks": 0, "draws": 0, "files": []}}
+        files = {}
+
+        def addFile(metadata):
+            """Count a movie (by its filename), keeping what was known about it."""
+            name = str(metadata.get("filename") or "")
+            entry = files.setdefault(name, {"filename": name, "widthPixels": metadata.get("widthPixels"), "heightPixels": metadata.get("heightPixels"),
+                                            "fps": metadata.get("sourceFrameRate"), "durationSeconds": metadata.get("duration"), "times": 0})
+            entry["times"] += 1
+
+        with h5py.File(filename, "r") as file:
+            if file.attrs.get("formatName") != cls.formatName: raise ValueError("Not a PGL recording file.")
+            summary["formatVersion"] = int(file.attrs.get("formatVersion"))
+
+            # when each frame was presented: the measured times when the log has them
+            if "presentations" in file:
+                group = file["presentations"]
+                measured = "presentationMeasured" in group
+                times = np.asarray(group["presentationMeasured" if measured else "drawablePresented"][...], dtype=float)
+                shown = times[np.isfinite(times) & (times > 0)]
+                intervals = np.diff(shown)
+                summary["frameTimes"] = {"frames": int(len(times)), "notShown": int(len(times) - len(shown)), "measured": bool(measured),
+                                         "medianIntervalMs": float(np.median(intervals) * 1000) if len(intervals) else None,
+                                         "longestIntervalMs": float(intervals.max() * 1000) if len(intervals) else None}
+
+            # the display commands: how many, and per frame (each frame ends with a flush)
+            if "commands" in file:
+                group = file["commands"]
+                values = group["commandValues"][...]
+                flush = ((cls._readMetadata(group).get("metadata") or {}).get("commandValues") or {}).get("mglFlush")
+                frames = int(np.count_nonzero(values == int(flush))) if flush is not None else 0
+                summary["displayCommands"] = {"commands": int(len(values)), "frames": frames, "commandsPerFrame": float(len(values) / frames) if frames else None}
+
+            # the movies: played by the renderer (playbacks) or drawn frame by frame by a task (draws)
+            movies = file["movies"] if "movies" in file else None
+            if movies is not None and "playbacks" in movies:
+                playbacks = movies["playbacks"]
+                summary["movies"]["playbacks"] = int(playbacks.attrs["count"])
+                for index in range(int(playbacks.attrs["count"])): addFile(cls._readMetadata(playbacks[str(index)]).get("metadata") or {})
+            if movies is not None and "draws" in movies:
+                metadata = cls._readMetadata(movies["draws"])
+                summary["movies"]["draws"] = len(metadata.get("statuses") or [])
+                for source in metadata.get("sources") or []: addFile(source)
+        summary["movies"]["files"] = list(files.values())
+        return summary
+
+    ################################################################
+    # Each movie frame shown
+    ################################################################
+    @classmethod
+    def movieShowings(cls, recording):
+        """Each movie frame a recording shows, in the order shown: a list of dicts, one per movie frame.
+
+        Movies played by the renderer (moviePlaybacks) report every frame they drew, with
+        movie time -1 when no new movie frame came; a task's own draws (movieDraws) the
+        same. A movie frame is shown from the first drawn frame that brought it until the
+        next one that brought a new frame.
+
+        Each row: showing (the movie's showing in the run, from 0: a playback, or a run of
+        draws of one placement), kind ("playback" or "draw"), metadata (what the recording
+        says about the movie: filename, size, fps, color ...), movieFrame (from 0) and
+        movieTime (s into the movie), presentedTime (when it appeared, on the recording's
+        clock, pgl.getSecs: the measured time where there is one), timeMeasured (False when
+        the time is the predicted one), displayFrames (drawn frames that showed it) and
+        durationSeconds (until the next movie frame; for a movie's last frame, its last
+        drawn frame plus one frame interval).
+        """
+        rows = []
+        metadata = (recording or {}).get("metadata") or {}
+        refresh = metadata.get("allocationFrameRate")
+        framePeriod = 1.0 / float(refresh) if isinstance(refresh, (int, float)) and refresh and np.isfinite(refresh) else None
+
+        def addShowing(kind, movie, movieTimes, presented, predicted, showing):
+            """Rows for one showing: per-drawn-frame movie times (-1: no new frame), presented and predicted times (0 or NaN: none)."""
+            movieTimes, presented, predicted = (np.asarray(values, dtype=float) for values in (movieTimes, presented, predicted))
+            presented = np.where(np.isfinite(presented) & (presented > 0), presented, np.nan)
+            predicted = np.where(np.isfinite(predicted) & (predicted > 0), predicted, np.nan)
+            fps = movie.get("sourceFrameRate")
+            fps = float(fps) if isinstance(fps, (int, float)) and fps and np.isfinite(fps) else None
+            starts = np.flatnonzero(np.isfinite(movieTimes) & (movieTimes >= 0))
+            period = framePeriod
+            if period is None:
+                gaps = np.diff(presented[np.isfinite(presented)])
+                period = float(np.median(gaps)) if len(gaps) else 0.0
+            added = []
+            for position, start in enumerate(starts):
+                stop = starts[position + 1] if position + 1 < len(starts) else len(movieTimes)
+                shownTimes = presented[start:stop][np.isfinite(presented[start:stop])]
+                if len(shownTimes): onset, measured = float(shownTimes[0]), True
+                else:
+                    guesses = predicted[start:stop][np.isfinite(predicted[start:stop])]
+                    onset, measured = (float(guesses[0]), False) if len(guesses) else (float("nan"), False)
+                movieTime = float(movieTimes[start])
+                added.append({"showing": showing, "kind": kind, "metadata": movie, "movieFrame": int(round(movieTime * fps)) if fps else None, "movieTime": movieTime,
+                              "presentedTime": onset, "timeMeasured": measured, "displayFrames": int(len(shownTimes)),
+                              "lastTime": float(shownTimes[-1]) if len(shownTimes) else onset})
+            # how long each was up: until the next one appeared (the last: its last drawn frame, plus one frame)
+            for index, row in enumerate(added):
+                following = added[index + 1]["presentedTime"] if index + 1 < len(added) else row.pop("lastTime") + period
+                row.pop("lastTime", None)
+                row["durationSeconds"] = float(following - row["presentedTime"]) if np.isfinite(following) and np.isfinite(row["presentedTime"]) else None
+            rows.extend(added)
+
+        showing = 0
+        for playback in (recording or {}).get("moviePlaybacks") or []:
+            arrays = [playback.get(name) for name in ("movieTimes", "presentedTimes", "targetPresentationTimestamps")]
+            if any(values is None for values in arrays) or len({len(values) for values in arrays}) != 1: continue
+            addShowing("playback", playback.get("metadata") or {}, *arrays, showing)
+            showing += 1
+
+        draws = (recording or {}).get("movieDraws") or {}
+        sources, samples = draws.get("sources") or [], draws.get("samples") or []
+        # consecutive draws of one placement of a movie are one showing of it
+        run = []
+        def flushRun():
+            nonlocal showing
+            if not run: return
+            def value(sample, name): return sample.get(name) if sample.get(name) is not None else float("nan")
+            addShowing("draw", sources[run[0]["sourceIndex"]], [value(sample, "movieTime") for sample in run],
+                       [value(sample, "drawablePresented") if sample.get("flushTimingRecorded") else float("nan") for sample in run],
+                       [value(sample, "targetPresentationTimestamp") for sample in run], showing)
+            showing += 1
+            run.clear()
+        for sample in samples:
+            if run and sample["sourceIndex"] != run[-1]["sourceIndex"]: flushRun()
+            run.append(sample)
+        flushRun()
+        return rows
 
     ################################################################
     # Prepare movie data before opening the destination

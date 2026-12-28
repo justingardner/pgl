@@ -853,37 +853,115 @@ class pglImageFileNSDMini(pglImageFileH5):
 ################################################
 class pglMovieFile(pglStimulusFile):
 
+    # what the movie file says about itself (info()), kept once read (a saved run's from its manifest)
+    movieInfo = Dict(default_value={}, help="What the movie file says about itself: size, frame rate, frames, codec, color", visible=False)
+
+    # ================================================================
+    def localFile(self):
+        '''
+        The movie as a local file (a Path), as imageio and FFmpeg need it: the file itself, or
+        for a movie saved with a run in the database, its verified copy in the session cache
+        (downloaded if needed). Raises ValueError for a movie on another computer that has no
+        such copy.
+        '''
+        filesystem, filename, _ = pglStorage.validateFilesystem(filesystem=self.filesystem, dataPath=self.filename, filesystemPrefix=self.filesystemPrefix)
+        if filesystem is None: raise ValueError(f"Could not resolve the movie's file: {self.filename}")
+
+        # a database checkpoint's file: its copy in the session cache
+        localFile = getattr(filesystem, "localFile", None)
+        if callable(localFile): return Path(localFile(filename))
+
+        # fsspec filesystems generally identify local files with protocol="file"
+        protocol = filesystem.protocol
+        isLocal = "file" in protocol if isinstance(protocol, (tuple, list)) else protocol == "file"
+        if not isLocal: raise ValueError(f"Cannot read a movie from a nonlocal filesystem ({protocol}): {filename}")
+        return Path(filesystem._strip_protocol(filename))
+
+    # ================================================================
     def get(self):
         '''
         Get movie-stimulus reader
 
-        Args:
-            stimulusNum (int): number of stimulus to get
-
         Returns:
-            imageio reader, or None if unavailable/nonlocal.
+            imageio reader, or None if unavailable.
         '''
-        filesystem, filename, _ = pglStorage.validateFilesystem(filesystem=self.filesystem, dataPath=self.filename, filesystemPrefix=self.filesystemPrefix)
-
-        # fsspec filesystems generally identify local files with protocol="file".
-        protocol = filesystem.protocol
-        if isinstance(protocol, (tuple, list)):
-            isLocal = "file" in protocol
-        else:
-            isLocal = protocol == "file"
-
-        if not isLocal:
-            pglMessages.warning(
-                f"Cannot yet read movie from nonlocal filesystem "
-                f"({protocol}): {filename}"
-            )
+        try:
+            localFilename = self.localFile()
+        except (ValueError, OSError) as error:
+            pglMessages.warning(f"Cannot read movie {self.name}: {error}")
             return None
 
         # Do not open it with filesystem.open(): imageio/FFmpeg wants the
         # actual local filename, and it manages the file handle itself.
-        localFilename = filesystem._strip_protocol(filename)
+        return imageio.get_reader(str(localFilename))
 
-        return imageio.get_reader(localFilename)
+    # ================================================================
+    def info(self):
+        '''
+        What the movie file says about itself (read once, then kept in movieInfo): a dict of
+        widthPixels, heightPixels, fps, frameCount, durationSeconds, codec, pixelFormat,
+        colorSpace (the matrix, e.g. bt709), colorPrimaries, colorTransfer, colorRange,
+        bitRate and sizeBytes (None where the file does not say). Read with ffprobe, or
+        imageio's FFmpeg when ffprobe is not found.
+
+        Example:
+            stimuli = session.runs[0].getMainTask().stimulusDatabase
+            stimuli.stimuli[0].info()
+        '''
+        if self.movieInfo: return dict(self.movieInfo)
+        self.movieInfo = self.probe(self.localFile())
+        return dict(self.movieInfo)
+
+    # ================================================================
+    @staticmethod
+    def toolPath(name="ffmpeg"):
+        '''The path of FFmpeg's ffmpeg or ffprobe: with this Python, on PATH, or Homebrew's; None if not found.'''
+        import shutil
+        import sys
+        candidates = [os.path.join(sys.prefix, "bin", name), shutil.which(name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"]
+        return next((path for path in candidates if path and os.path.isfile(path) and os.access(path, os.X_OK)), None)
+
+    # ================================================================
+    @staticmethod
+    def probe(filename):
+        '''What a local movie file says about itself (see info()).'''
+        import subprocess
+        from fractions import Fraction
+
+        filename = Path(filename)
+        def number(value, kind=float):
+            try:
+                value = kind(Fraction(str(value))) if kind is float else kind(value)
+                return value if value and (kind is not float or np.isfinite(value)) else None
+            except (TypeError, ValueError, ZeroDivisionError): return None
+        info = {name: None for name in ("widthPixels", "heightPixels", "fps", "frameCount", "durationSeconds", "codec", "pixelFormat", "colorSpace", "colorPrimaries", "colorTransfer", "colorRange", "bitRate")}
+        info["sizeBytes"] = filename.stat().st_size
+
+        ffprobe = pglMovieFile.toolPath("ffprobe")
+        if ffprobe is not None:
+            entries = "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,codec_name,pix_fmt,color_space,color_primaries,color_transfer,color_range,bit_rate:format=duration"
+            result = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json", str(filename)], capture_output=True, text=True, timeout=60)
+            if result.returncode == 0:
+                document = json.loads(result.stdout or "{}")
+                stream = (document.get("streams") or [{}])[0]
+                info.update(widthPixels=number(stream.get("width"), int), heightPixels=number(stream.get("height"), int),
+                            fps=number(stream.get("avg_frame_rate")) or number(stream.get("r_frame_rate")), frameCount=number(stream.get("nb_frames"), int),
+                            durationSeconds=number(stream.get("duration")) or number((document.get("format") or {}).get("duration")),
+                            codec=stream.get("codec_name"), pixelFormat=stream.get("pix_fmt"), colorSpace=stream.get("color_space"),
+                            colorPrimaries=stream.get("color_primaries"), colorTransfer=stream.get("color_transfer"), colorRange=stream.get("color_range"),
+                            bitRate=number(stream.get("bit_rate"), int))
+                if info["frameCount"] is None and info["fps"] and info["durationSeconds"]: info["frameCount"] = int(round(info["fps"] * info["durationSeconds"]))
+                return info
+
+        # imageio's FFmpeg: size, frame rate, duration and codec
+        reader = imageio.get_reader(str(filename))
+        try: metadata = reader.get_meta_data()
+        finally: reader.close()
+        size = metadata.get("size") or (None, None)
+        info.update(widthPixels=size[0], heightPixels=size[1], fps=number(metadata.get("fps")), durationSeconds=number(metadata.get("duration")),
+                    codec=metadata.get("codec"), pixelFormat=metadata.get("pix_fmt"))
+        if info["fps"] and info["durationSeconds"]: info["frameCount"] = int(round(info["fps"] * info["durationSeconds"]))
+        return info
 
     def display(self, ax=None):
         '''
@@ -1320,6 +1398,19 @@ class pglStimulusDatabase(pglTraitSettings):
         for label, text in lines: pglMessages.print(f"{label:<{width}} : {text}")
 
     # ================================================================
+    @staticmethod
+    def fromRunDirectory(taskDirectory, filesystem=None, filesystemPrefix=None):
+        '''
+        Load the stimulus bundle saved in a task directory (its stimuli/manifest.json), with
+        the database class that saved it: pglMovieDatabase for movies, else pglImageDatabase.
+        '''
+        resolved, directory, prefix = pglStorage.validateFilesystem(filesystem=filesystem, dataPath=str(taskDirectory), filesystemPrefix=filesystemPrefix)
+        if resolved is None: raise ValueError(f"Could not resolve task directory: {taskDirectory}")
+        with resolved.open(posixpath.join(directory, "stimuli", "manifest.json"), "rt", encoding="utf-8") as handle: formatName = (json.load(handle) or {}).get("formatName")
+        databaseClass = pglMovieDatabase if formatName == pglMovieDatabase.runFormatName else pglImageDatabase
+        return databaseClass.fromRun(taskDirectory=directory, filesystem=resolved, filesystemPrefix=prefix)
+
+    # ================================================================
     def _summaryLines(self):
         '''
         The lines print shows, as [(label, text)]. Also used by the database viewer's
@@ -1382,6 +1473,15 @@ class pglStimulusDatabase(pglTraitSettings):
 # pglMovieDatabse
 ############################################
 class pglMovieDatabase(pglStimulusDatabase):
+    '''
+    A task's movies, from a directory of .mp4 files (optionally ordered and described by a CSV
+    manifest, useManifest), with the trial order that shows them (setTrialOrder, startRun,
+    completeTrial), as pglImageDatabase does for images. Attached as task.stimulusDatabase, it is
+    saved with each run (saveRun: the movies the trials show, copied into the run's task
+    directory with their hashes), so analyses and the database viewer have the movies themselves.
+    '''
+    runFormatName = "pglMovieDatabaseRun"
+
     def __init__(self, dataPath=None, filesystem=None):
         '''
         Initialize a movie database
@@ -1412,6 +1512,215 @@ class pglMovieDatabase(pglStimulusDatabase):
     
     def display(self, stimulusNum=0, ax=None):
         self.stimuli[stimulusNum].display(ax=ax)
+
+    # ================================================================
+    def findStimulus(self, filename=None, name=None):
+        '''
+        The stimulus (pglMovieFile) a movie filename or name refers to, or None: by its original
+        filename (as it was played, sourceInfo), its current filename, or its name.
+        '''
+        def same(left, right): return bool(left) and bool(right) and os.path.normpath(str(left)) == os.path.normpath(str(right))
+        for stimulus in self.stimuli:
+            original = (stimulus.sourceInfo or {}).get("filename")
+            if same(filename, original) or same(filename, stimulus.filename): return stimulus
+        base = os.path.basename(str(filename)) if filename else name
+        return next((stimulus for stimulus in self.stimuli if base and stimulus.name == base), None)
+
+    # ================================================================
+    def checkPlayable(self, pgl):
+        '''
+        Whether pgl's renderer (mglMetal) can play the movies the trials show (all of them if
+        there are no trials): each is there, this account can read it, and mglMetal may read it,
+        as it may not if it is sandboxed and the movie is outside the folders its sandbox allows
+        (pgl.getMetalSandbox, pgl.metalReadProblem). pglExperiment checks each task's
+        stimulusDatabase this way before it opens the screen, so a run does not start with
+        movies that cannot be shown.
+
+        Args:
+            pgl: the pgl whose renderer will play them
+
+        Returns:
+            None if every movie can be played, else what is wrong, as text to show.
+
+        Example:
+            problem = task.stimulusDatabase.checkPlayable(e.pgl)
+        '''
+        movies = {trial.stimulusNum: trial.stimulus for trial in self.trials if not trial.isBlank} if self.trials else dict(enumerate(self.stimuli))
+        missing, blocked, sandboxed = [], [], None
+        for _, stimulus in sorted(movies.items()):
+            problem = pgl.metalReadProblem(stimulus.filename)
+            if problem is None: continue
+            # outside a sandbox: said once for them all
+            if "sandboxed mglMetal" in problem: blocked.append(str(stimulus.filename))
+            else: missing.append(problem)
+        if not missing and not blocked: return None
+        lines = [f"{len(missing) + len(blocked)} of the {len(movies)} movies cannot be played:"]
+        if missing: lines += [f"  {problem}" for problem in missing[:5]] + ([f"  ... and {len(missing) - 5} more"] if len(missing) > 5 else [])
+        if blocked:
+            sandboxed = pgl.getMetalSandbox()
+            folders = ", ".join(folder.replace(os.path.expanduser("~"), "~", 1) for folder in sandboxed["readableFolders"] or []) or "no folders"
+            lines += [f"  {len(blocked)} are outside the folders the sandboxed mglMetal may read ({folders}), e.g. {blocked[0]}",
+                      f"  mglMetal should not be sandboxed. Sign it again without its sandbox: codesign --force --deep --sign - {sandboxed['appPath']}",
+                      "  (or rebuild it from the mgl project, which is not sandboxed)."]
+        return "\n".join(lines)
+
+    # ================================================================
+    def saveRun(self, taskDirectory):
+        '''
+        Save the movies the trials show (all of them if there are no trials) and the trial order
+        into a local task directory: stimuli/movies/<movie>.mp4 and stimuli/manifest.json, with
+        each movie's SHA-256, size and what it says about itself (info()). Repeated trials share
+        one copy; a file already there with the same contents is kept. The manifest is written
+        last. Returns its path. Errors propagate for experiment recovery.
+        '''
+        taskDirectory = Path(taskDirectory).expanduser()
+        bundlePath = taskDirectory / "stimuli"
+        moviePath = bundlePath / "movies"
+
+        # the trials and the movies they show (checked before anything is written)
+        trialRecords, referenced = [], {}
+        for trialNum, trial in enumerate(self.trials):
+            if trial.trialNum != trialNum: raise ValueError("Trial numbers must match their positions in the sequence")
+            if trial.status not in ("pending", "completed"): raise ValueError(f"Unsupported status for trial {trialNum}: {trial.status}")
+            if not trial.isBlank:
+                if not 0 <= trial.stimulusNum < len(self.stimuli) or trial.stimulus is not self.stimuli[trial.stimulusNum]:
+                    raise ValueError("Stimulus inventory changed after trial ordering was configured")
+                referenced[trial.stimulusNum] = trial.stimulus
+            trialRecords.append({"trialNum": trial.trialNum, "trialId": trial.trialId, "stimulusNum": trial.stimulusNum, "status": trial.status,
+                                 "completedAt": trial.completedAt, "metadata": trial.metadata})
+        if not self.trials: referenced = dict(enumerate(self.stimuli))
+        if len({record["trialId"] for record in trialRecords}) != len(trialRecords): raise ValueError("Trial IDs must be unique")
+
+        stimulusRecords = []
+        for stimulusNum, stimulus in sorted(referenced.items()):
+            if not stimulus.stimulusId: stimulus.stimulusId = uuid.uuid4().hex
+            sourceInfo = dict(stimulus.sourceInfo) or {"filename": stimulus.filename, "filesystemPrefix": stimulus.filesystemPrefix, "originalStimulusNum": stimulusNum}
+            stimulusRecords.append({"stimulusNum": stimulusNum, "stimulusId": stimulus.stimulusId, "name": stimulus.name, "metadata": dict(stimulus.metadata),
+                                    "caption": stimulus.caption, "condition": stimulus.condition, "conditionNum": stimulus.conditionNum, "sourceInfo": sourceInfo})
+        manifest = {"formatName": self.runFormatName, "formatVersion": 1, "runStarted": self._runStarted, "stimuli": stimulusRecords, "trials": trialRecords}
+        json.dumps(manifest, default=pglImageDatabase._manifestJsonDefault, allow_nan=False)
+
+        moviePath.mkdir(parents=True, exist_ok=True)
+        existing = {path.name.casefold(): path for path in moviePath.iterdir()}
+        def fileHash(path):
+            digest = hashlib.sha256()
+            with open(path, "rb") as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b""): digest.update(block)
+            return digest.hexdigest()
+
+        for record in stimulusRecords:
+            stimulus = referenced[record["stimulusNum"]]
+            source = stimulus.localFile()
+            info = stimulus.info()
+            # a copy in the bundle (hashed as it is written), then published under a free name
+            with tempfile.NamedTemporaryFile(dir=moviePath, prefix=".pgl-", delete=False) as target:
+                temporary = Path(target.name)
+                digest, size = hashlib.sha256(), 0
+                try:
+                    with open(source, "rb") as handle:
+                        for block in iter(lambda: handle.read(1024 * 1024), b""):
+                            digest.update(block); size += len(block); target.write(block)
+                    target.flush(); os.fsync(target.fileno())
+                except BaseException:
+                    temporary.unlink(missing_ok=True); raise
+            movieHash = digest.hexdigest()
+            stem = self._portableStem(record["sourceInfo"].get("filename") or stimulus.filename, record["stimulusNum"])
+            extension = os.path.splitext(str(stimulus.filename))[1].lower() or ".mp4"
+            candidate, suffix = f"{stem}{extension}", 2
+            while True:
+                found = existing.get(candidate.casefold())
+                if found is None:
+                    filename = moviePath / candidate
+                    os.replace(temporary, filename)
+                    existing[candidate.casefold()] = filename
+                    break
+                if found.is_file() and found.stat().st_size == size and fileHash(found) == movieHash:
+                    temporary.unlink(missing_ok=True)
+                    filename = found
+                    break
+                candidate, suffix = f"{stem}_{suffix}{extension}", suffix + 1
+            record.update({"filename": f"movies/{filename.name}", "sha256": movieHash, "sizeBytes": size, "movie": info})
+
+        manifestPath = bundlePath / "manifest.json"
+        pglImageDatabase._writeRunFile(manifestPath, (json.dumps(manifest, indent=2, default=pglImageDatabase._manifestJsonDefault, allow_nan=False) + "\n").encode("utf-8"))
+        total = sum(record["sizeBytes"] for record in stimulusRecords)
+        pglMessages.message(f"Saved {len(trialRecords)} trials and {len(stimulusRecords)} movies ({total / 1e6:.1f} MB) to {bundlePath}")
+        return manifestPath
+
+    # ================================================================
+    @staticmethod
+    def _portableStem(filename, stimulusNum):
+        '''A portable file name (without extension) for a saved movie, from its original filename.'''
+        stem = posixpath.splitext(str(filename or "").replace("\\", "/").rsplit("/", 1)[-1])[0]
+        stem = "".join("_" if ord(character) < 32 or character in '<>:"/\\|?*' else character for character in stem).strip(" .")
+        if not stem: stem = f"movie{stimulusNum + 1:04d}"
+        if stem.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10))}: stem = f"movie_{stem}"
+        return stem
+
+    # ================================================================
+    @classmethod
+    def fromRun(cls, taskDirectory, filesystem=None, filesystemPrefix=None):
+        '''
+        Load a saved movie bundle (saveRun) without the original movie files: the movies are read
+        from the run (movie.localFile() gets a local copy when one is needed), with their saved
+        trial order and progress.
+        '''
+        filesystem, taskDirectory, filesystemPrefix = pglStorage.validateFilesystem(filesystem=filesystem, dataPath=str(taskDirectory), filesystemPrefix=filesystemPrefix)
+        if filesystem is None: raise ValueError(f"Could not resolve task directory: {taskDirectory}")
+        bundlePath = posixpath.join(taskDirectory, "stimuli")
+        with filesystem.open(posixpath.join(bundlePath, "manifest.json"), "rt", encoding="utf-8") as handle: manifest = json.load(handle)
+        if not isinstance(manifest, dict) or manifest.get("formatName") != cls.runFormatName or manifest.get("formatVersion") != 1:
+            raise ValueError("Unsupported movie manifest format or version")
+        stimulusRecords, trialRecords, runStarted = manifest.get("stimuli"), manifest.get("trials"), manifest.get("runStarted")
+        if not isinstance(stimulusRecords, list) or not isinstance(trialRecords, list) or not isinstance(runStarted, bool):
+            raise ValueError("Movie manifest must contain stimulus and trial lists and runStarted")
+
+        database = cls()
+        database.filesystem, database.dataPath, database.filesystemPrefix = filesystem, bundlePath, filesystemPrefix
+        stimuli, localNum, identifiers = [], {}, set()
+        for record in stimulusRecords:
+            savedNum, stimulusId, relative = record.get("stimulusNum"), record.get("stimulusId"), record.get("filename")
+            if type(savedNum) is not int or savedNum < 0 or savedNum in localNum: raise ValueError(f"Invalid or duplicate saved stimulus number: {savedNum}")
+            if not isinstance(stimulusId, str) or not stimulusId or stimulusId in identifiers: raise ValueError("Stimulus IDs must be unique nonempty strings")
+            identifiers.add(stimulusId)
+            movieHash = record.get("sha256")
+            if not isinstance(movieHash, str) or len(movieHash) != 64 or any(character not in "0123456789abcdef" for character in movieHash): raise ValueError("Invalid movie SHA-256")
+            # only a direct child of movies/, never an arbitrary path
+            parts = relative.split("/") if isinstance(relative, str) else []
+            if len(parts) != 2 or parts[0] != "movies" or not parts[1] or any(character in relative for character in ("\\", "\x00", ":")): raise ValueError("Invalid saved movie path")
+            filename = posixpath.join(bundlePath, relative)
+            if not filesystem.isfile(filename): raise FileNotFoundError(f"Saved movie is missing: {filename}")
+            localNum[savedNum] = len(stimuli)
+            stimuli.append(pglMovieFile(name=record["name"], metadata=record.get("metadata", {}), filename=filename, filesystem=filesystem, filesystemPrefix=filesystemPrefix,
+                                        stimulusId=stimulusId, sourceInfo=record["sourceInfo"], caption=record["caption"], condition=record["condition"],
+                                        conditionNum=record["conditionNum"], movieInfo=dict(record.get("movie") or {})))
+        database.stimuli, database.nStimuli = stimuli, len(stimuli)
+
+        order, metadata = [], []
+        for trialNum, record in enumerate(trialRecords):
+            if record.get("trialNum") != trialNum: raise ValueError("Saved trial numbers must be consecutive and zero-based")
+            savedNum = record.get("stimulusNum")
+            if savedNum == blankStimulusNum: order.append(blankStimulusNum)
+            elif savedNum in localNum: order.append(localNum[savedNum])
+            else: raise ValueError(f"Trial {trialNum} references an unknown movie")
+            if record.get("status") not in ("pending", "completed"): raise ValueError(f"Unsupported trial status: {record.get('status')}")
+            metadata.append(record.get("metadata") or {})
+        database.setTrialOrder(order, metadata=metadata)
+        for trial, record in zip(database.trials, trialRecords): trial.trialId, trial.status, trial.completedAt = record["trialId"], record["status"], record["completedAt"]
+        database._runStarted = runStarted
+        return database
+
+    # ================================================================
+    def _summaryLines(self):
+        '''The lines print shows: the stimulus database's, then the movies' sizes, frame rates and lengths.'''
+        lines = super()._summaryLines()
+        infos = [dict(stimulus.movieInfo) for stimulus in self.stimuli if stimulus.movieInfo]
+        if infos:
+            sizes = sorted({f"{info.get('widthPixels')} x {info.get('heightPixels')}" for info in infos})
+            rates = sorted({f"{info.get('fps'):g} fps" for info in infos if info.get("fps")})
+            seconds = [info["durationSeconds"] for info in infos if info.get("durationSeconds")]
+            lines.append(("Movies", ", ".join(sizes + rates) + (f", {min(seconds):.1f} to {max(seconds):.1f} s long" if seconds else "")))
+        return lines
 
 ############################################
 # pglImageDatabase

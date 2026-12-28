@@ -1219,6 +1219,9 @@ class pglExperiment(pglExperimentBase):
     class _EyeTrackerSettingsUnusable(RuntimeError):
         """The eye tracker settings can't work on this screen (e.g. calibration targets off the screen); screen initialization must abort."""
 
+    class _StimuliUnavailable(RuntimeError):
+        """A task's stimuli can't be shown (e.g. movies mglMetal can't read); screen initialization must abort before a screen opens."""
+
     def initScreen(self, backgroundColor=-1, estimatedDuration=600, startRecording=True, screenFrom=None):
         '''
         Initialize the screen, start recording, and configure tasks.
@@ -1306,6 +1309,13 @@ class pglExperiment(pglExperimentBase):
             if len(self.settings.displays) < 1:
                 raise RuntimeError(f"Settings {self.settings.name} is not associated with a display.")
             self.state.display = self.settings.displays[0]
+
+            # The movies each task will show can be played (pglMovieDatabase.checkPlayable: e.g. not blocked by a
+            # sandboxed mglMetal), checked before a screen opens so a participant never sees a run without them
+            for task in self.tasks:
+                checkPlayable = getattr(getattr(task, "stimulusDatabase", None), "checkPlayable", None)
+                problem = checkPlayable(self.pgl) if callable(checkPlayable) else None
+                if problem: raise self._StimuliUnavailable(f"task {task.settings.taskName}: {problem}")
 
             # Make PGL quieter.
             self.setVerbose()
@@ -1541,6 +1551,9 @@ class pglExperiment(pglExperimentBase):
                 return None
             if isinstance(error, self._EyeTrackerSettingsUnusable):
                 pglMessages.warning(f"The experiment was not started: {error} Cleanup was attempted.", level=2)
+                return None
+            if isinstance(error, self._StimuliUnavailable):
+                pglMessages.warning(f"The experiment was not started, as the stimuli of {error}", level=2, wrapText=False)
                 return None
             if isinstance(error, self._RequiredDeviceUnavailable):
                 pglMessages.warning(
@@ -2415,6 +2428,7 @@ class pglExperiment(pglExperimentBase):
                     if task.done(): phaseDone = True
 
                 if self.flush: self._flushTaskFrame()
+                else: self._releaseUnflushedPresentations()
 
                 if phaseDone:
                     phaseEndTime = self.pgl.getSecs()
@@ -3778,6 +3792,10 @@ class pglExperiment(pglExperimentBase):
             "formatVersion": pglRecordingFile.formatVersion,
             "saveStatus": "complete",
         }
+        # what it holds (frame times, display commands, movies: counts only), so it can be told without
+        # reading the file (run.recordingSummary); left out if it cannot be read, as the file is saved
+        try: reference["contents"] = pglRecordingFile.summarize(filename)
+        except Exception as error: pglMessages.warning(f"Could not summarize the saved recording ({type(error).__name__}: {error}); it is saved without its summary.", level=1)
         self.data.recording = dict(reference)
 
         # Retain only publication bookkeeping, not a copy of captured data.
@@ -4579,6 +4597,19 @@ class pglExperiment(pglExperimentBase):
             "frameInterval": interval,
         }
         
+    def _releaseUnflushedPresentations(self):
+        """With flushing off (self.flush False, e.g. a task that flushes only when what it draws changes), release the
+        trial and segment starts waiting for a flush: the experiment will not flush, so none would come, and a segment
+        waiting for one would never end. They are timed from the host clock (no presentation time)."""
+        for task in self.currentTasks:
+            pending = list(task._pendingPresentationEvents)
+            if not pending: continue
+            task._pendingPresentationEvents.clear()
+            task._resolveTaskPresentation(pending, None, "notFlushed", None)
+
+    ################################################################
+    # Flush the tasks' frame
+    ################################################################
     def _flushTaskFrame(self):
         """Flush once, accepting optional presentation timing.
 
@@ -5740,12 +5771,13 @@ class pglTaskBase(pglTraitSettings):
         ################################################################
         stimulusPath = posixpath.join(taskPath, "stimuli")
         if filesystem.exists(stimulusPath):
-            from .pglImage import pglImageDatabase
+            from .pglImage import pglStimulusDatabase
 
             # An incomplete/corrupt bundle is not equivalent to an older task
             # with no stimulus bundle. Preserve the task data but report failure.
+            # Images or movies: the class that saved the bundle reloads it.
             try:
-                obj.stimulusDatabase = pglImageDatabase.fromRun(
+                obj.stimulusDatabase = pglStimulusDatabase.fromRunDirectory(
                     taskDirectory=taskPath,
                     filesystem=filesystem,
                     filesystemPrefix=filesystemPrefix

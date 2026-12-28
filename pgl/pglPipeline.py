@@ -1705,7 +1705,7 @@ class pglActionable(pglTraitSettings):
         # File and matrix counts, noting anything no longer attached here.
         derivedFiles = getattr(self, "derivedFiles", {})
         mri = getattr(self, "mri", None)
-        attachedMatrices = getattr(mri, "dataMatrices", {}) if mri is not None else getattr(self, "dataMatrices", {})
+        attachedMatrices = {**getattr(self, "dataMatrices", {}), **getattr(mri, "dataMatrices", {})}
         matrices = sorted(
             (item for item in metadata.get("matrices", []) if isinstance(item, dict) and "matrixUUID" in item and "role" in item),
             key=lambda item: item["role"],
@@ -2206,14 +2206,15 @@ class pglActionable(pglTraitSettings):
             if isinstance(replacements, dict): matrices = [*matrices, *replacements.get("stages", [])]
 
             mri = getattr(self, "mri", None)
-            mriMatrices = getattr(mri, "dataMatrices", {}) if mri is not None else getattr(self, "dataMatrices", {})
+            mriMatrices = getattr(mri, "dataMatrices", {})
+            sessionMatrices = getattr(self, "dataMatrices", {})
             for declaration in matrices:
                 if not isinstance(declaration, dict) or not declaration.get("matrixName"): continue
                 matrixName = declaration["matrixName"]
                 shape = declaration.get("shape")
                 dimensions = declaration.get("dimensions")
                 dtype = declaration.get("dtype")
-                retained = matrixName in mriMatrices
+                retained = matrixName in mriMatrices or matrixName in sessionMatrices
                 description = []
                 if shape is not None: description.append(f"shape={tuple(shape)}")
                 if dimensions is not None: description.append(f"dimensions={tuple(dimensions)}")
@@ -2221,7 +2222,7 @@ class pglActionable(pglTraitSettings):
                 description.append("attached" if retained else "not attached here")
                 pglMessages.print(f"            {self._productDisplayText(matrixName)} | matrix | {'; '.join(description)}")
                 if retained:
-                    container = "session.mri.dataMatrices" if mri is not None else "session.dataMatrices"
+                    container = "session.mri.dataMatrices" if matrixName in mriMatrices else "session.dataMatrices"
                     pglMessages.print(f"                Matrix: {container}[{matrixName!r}]")
                 if verbose: pglMessages.print(f"                UUID: {declaration.get('matrixUUID', '(not recorded)')}")
 
@@ -2835,6 +2836,8 @@ class pglDerivedProduct:
             if matrices: contents.append(plural(len(matrices), "matrix") if len(matrices) == 1 else f"{len(matrices)} matrices")
         status = record.get("recordStatus") or "unspecified"
         if status != "committed": contents.append(status.replace("_", " "))
+        # extracted movie frames (pglActions.extractMovieFrames): its matrix of frames is shown like a movie, frame by frame
+        if kind == "movieFrames" and "frames" in matrices: movies.append(("frames", "Frames shown, by trial"))
 
         # what it is, then what was recorded about it
         facts = [("Name", f"{name} (session.getProduct({name!r}))"), ("Kind", kind)]
@@ -3038,13 +3041,13 @@ class pglDerivedProduct:
 
     # ================================================================
     def listMatrices(self):
-        """Return the recorded roles of MRI matrix outputs without loading them."""
+        """Return the recorded roles of matrix outputs (MRI or session) without loading them."""
         return sorted(item["role"] for item in self._record["metadata"].get("matrices", [])
                       if isinstance(item, dict) and "matrixUUID" in item and "role" in item)
 
     # ================================================================
     def getMatrix(self, role):
-        """Return a verified MRI matrix attachment by role or zero-based index."""
+        """Return a verified matrix attachment (MRI or session) by role or zero-based index."""
         from numbers import Integral
 
         try:
@@ -3058,7 +3061,7 @@ class pglDerivedProduct:
 
     # ================================================================
     def _getMatrix(self, role):
-        """Resolve a recorded MRI matrix using its UUID, provenance, and schema."""
+        """Resolve a recorded matrix (MRI or session) using its UUID, provenance, and schema."""
         owner = self._requireOwner()
         self._findProducingAction(owner)
         declared = next(
@@ -3066,8 +3069,10 @@ class pglDerivedProduct:
              if isinstance(item, dict) and item.get("role") == role and "matrixUUID" in item),
             None,
         )
+        # MRI-owned matrices, then the session's own (e.g. extractMovieFrames')
         mri = getattr(owner, "mri", None)
-        matrix = None if declared is None or mri is None else mri.dataMatrices.get(declared["matrixName"])
+        collections = [getattr(mri, "dataMatrices", None), getattr(owner, "dataMatrices", None)]
+        matrix = None if declared is None else next((collection[declared["matrixName"]] for collection in collections if isinstance(collection, dict) and declared["matrixName"] in collection), None)
         if matrix is None:
             superseded = self._supersededText(owner)
             if superseded is not None: raise ValueError(f"Matrix {role!r} was released because {superseded}")
@@ -3308,7 +3313,7 @@ class pglDerivedProduct:
         released = None
         if owner is not None and self._supersession(owner)[1] is not None:
             mri = getattr(owner, "mri", None)
-            attachedMatrices = {} if mri is None else mri.dataMatrices
+            attachedMatrices = {**getattr(owner, "dataMatrices", {}), **({} if mri is None else mri.dataMatrices)}
             filesGone = sum(1 for artifact in artifacts.values() if artifact.get("attachmentName") not in getattr(owner, "derivedFiles", {}))
             matricesGone = sum(1 for item in metadata.get("matrices", []) if isinstance(item, dict) and item.get("matrixName") not in attachedMatrices)
             if filesGone or matricesGone:

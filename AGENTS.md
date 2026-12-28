@@ -78,3 +78,13 @@
   an operation must stop, explain what went wrong, include a fix when known,
   and return cleanly. Reserve `level=1` for very minor issues that callers can
   safely ignore and where processing can continue.
+- Do not sandbox mglMetal. A sandboxed build can read only ~/Movies,
+  ~/Pictures and ~/Downloads, so stimuli kept elsewhere (e.g. /Users/Shared,
+  the Desktop) fail to load with "No permission for file". The mgl project
+  (~/proj/mgl, metal/mglMetal.xcodeproj) builds with ENABLE_APP_SANDBOX = NO,
+  and metal/mglMetal/mglMetal.entitlements has no
+  com.apple.security.app-sandbox key. Keep them that way, and before
+  committing a rebuilt metal/mglMetal.app, check that
+  `pgl().getMetalSandbox(appPath)["sandboxed"]` is False (or that
+  `codesign -d --entitlements - <app>` lists no app-sandbox). An app that is
+  sandboxed can be fixed with `codesign --force --deep --sign - <app>`.

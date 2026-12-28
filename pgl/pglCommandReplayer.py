@@ -408,6 +408,16 @@ class pglCommandReplayer:
         # deletion cannot discard earlier playback timing.
         if not hasattr(self, "_moviePlaybacks"): self._moviePlaybacks = []
 
+        # command results as JSON can hold them (the recording saves them as JSON): times not known
+        # yet (NaN, e.g. presentationMeasured until the measured time arrives) become None
+        def jsonSafe(value):
+            if isinstance(value, np.ndarray): value = value.tolist()
+            if isinstance(value, dict): return {str(key): jsonSafe(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)): return [jsonSafe(item) for item in value]
+            if isinstance(value, np.generic): value = value.item()
+            if isinstance(value, float) and not np.isfinite(value): return None
+            return value
+
         record = {
             "playbackIndex": len(self._moviePlaybacks),
             "metadata": deepcopy(metadata),
@@ -415,7 +425,7 @@ class pglCommandReplayer:
             "movieTimes": movieTimes,
             "targetPresentationTimestamps": targetPresentationTimestamps,
             "drawFrameTimes": drawFrameTimes,
-            "commandResults": commandResults,
+            "commandResults": jsonSafe(commandResults),
         }
         self._moviePlaybacks.append(record)
         return record["playbackIndex"]
@@ -482,6 +492,8 @@ class pglCommandReplayer:
                 "movieTimeUnits": "seconds",
                 "movieTimeBasis": "sourceMovie",
                 "movieTimeMinusOneMeaning": "noNewSourceFrame",
+                # how the movie's values were interpreted (pglStimulusMovie.recordColor)
+                **(movie.recordColor() if callable(getattr(movie, "recordColor", None)) else {}),
             }
 
             sourceIndex = len(self._movieDrawSources)

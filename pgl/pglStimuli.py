@@ -1956,6 +1956,8 @@ class pglStimulusMovie(_pglStimulus):
             "hostClockBasis": "assumedSameAsGetSecs",
             "movieTimeUnits": "seconds",
             "movieTimeBasis": "sourceMovie",
+            # how the movie's values were interpreted (recordColor)
+            **self.recordColor(),
         }
 
         # Send the existing playback command.
@@ -2263,6 +2265,26 @@ class pglStimulusMovie(_pglStimulus):
             resolved = pglColorSpace.resolve(colorSpace)
         if resolved is None: return None
         return resolved.withGamma(self.pgl.imageGamma if gamma is None else gamma)
+
+    # ================================================================
+    def recordColor(self):
+        '''
+        How the movie's values were interpreted, for its recording (JSON): colorSpace (the
+        pglColorSpace applied: its name and description; None for raw), colorTags (what the
+        movie file is tagged with, getColorTags), the color space and gamma asked for, and
+        the color management in use.
+        '''
+        def plain(value):
+            if value is None or isinstance(value, (bool, int, float, str)): return value
+            return str(getattr(value, "name", value))
+        colorSpace = self.colorSpace
+        return {
+            "colorSpace": None if colorSpace is None else {"name": str(colorSpace.name), "description": str(colorSpace.description)},
+            "colorTags": dict(self.colorTags) if self.colorTags else None,
+            "requestedColorSpace": plain(self.requestedColorSpace),
+            "requestedGamma": plain(self.requestedGamma),
+            "colorManagement": plain(getattr(self.pgl, "colorManagement", None)),
+        }
 
     # ================================================================
     def setColorSpace(self, colorSpace=None, gamma=None):

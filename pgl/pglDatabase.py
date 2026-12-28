@@ -14585,6 +14585,91 @@ class pglDatabase(pglAccounts):
             "reusedFiles": reusedFiles,
         }
     
+    # ++++++++++++++++++ _stageDerivedMovieStimuliCheckpoint +++++++++++++++++++
+    @classmethod
+    def _stageDerivedMovieStimuliCheckpoint(cls, database, filesystem, destination, *, taskPath, progress=None):
+        """Stage a movie database (pglMovieDatabase) for a derived checkpoint: its manifest, and its movies.
+
+        Movies held by a checkpoint (pglCheckpointFilesystem) are reused by reference,
+        without reading them; others (e.g. a run saved from the experiment computer)
+        are copied into staging, hashed as they are written. Returns directories,
+        files and reusedFiles as _stageDerivedStimuliCheckpoint does.
+        """
+        from copy import deepcopy
+        from .pglImage import pglImageDatabase, pglMovieDatabase, pglMovieFile
+
+        if type(database) is not pglMovieDatabase: raise TypeError("Movie staging requires an exact pglMovieDatabase.")
+        if (not isinstance(taskPath, str) or not taskPath or taskPath.startswith("/") or "\\" in taskPath or "\x00" in taskPath
+                or any(part in ("", ".", "..") for part in taskPath.split("/"))):
+            raise ValueError("taskPath must be a valid relative POSIX path.")
+        if not filesystem.isdir(destination): raise ValueError("Stimulus staging requires an existing checkpoint directory.")
+        bundleName = posixpath.join(taskPath, "stimuli")
+        movieDirectory = posixpath.join(bundleName, "movies")
+        if filesystem.exists(posixpath.join(destination, bundleName)): raise FileExistsError(posixpath.join(destination, bundleName))
+
+        # the trials and the movies they show (all of them without trials), as saveRun saves them
+        trials, stimuli = list(database.trials), list(database.stimuli)
+        trialRecords, referenced = [], {}
+        for index, trial in enumerate(trials):
+            if type(trial.trialNum) is not int or trial.trialNum != index: raise ValueError("Trial numbers must match their sequence positions.")
+            if trial.status not in ("pending", "completed"): raise ValueError("Unsupported stimulus trial status.")
+            if trial.stimulusNum != -1:
+                if not 0 <= trial.stimulusNum < len(stimuli) or trial.stimulus is not stimuli[trial.stimulusNum]: raise ValueError("Stimulus inventory and trial references disagree.")
+                referenced[trial.stimulusNum] = trial.stimulus
+            trialRecords.append({"trialNum": trial.trialNum, "trialId": trial.trialId, "stimulusNum": trial.stimulusNum, "status": trial.status,
+                                 "completedAt": trial.completedAt, "metadata": deepcopy(trial.metadata)})
+        if not trials: referenced = dict(enumerate(stimuli))
+        if len({record["trialId"] for record in trialRecords}) != len(trialRecords): raise ValueError("Trial IDs must be unique.")
+
+        filesystem.makedirs(posixpath.join(destination, movieDirectory), exist_ok=False)
+        files, reusedFiles, allocated, stimulusRecords = [], {}, {}, []
+        for position, (stimulusNum, stimulus) in enumerate(sorted(referenced.items())):
+            if type(stimulus) is not pglMovieFile: raise TypeError("Unsupported movie stimulus class for checkpoint staging.")
+            if progress is not None: progress(position / max(len(referenced), 1), f"Staging movie {position + 1}/{len(referenced)}")
+            sourceFS = stimulus.filesystem
+            reference = None
+            if isinstance(sourceFS, pglCheckpointFilesystem):
+                reference = sourceFS.getPublicationReference(sourceFS._logicalPath(stimulus.filename))
+                identity = {"sha256": reference["sha256"], "size_bytes": reference["size_bytes"]}
+            info = dict(stimulus.movieInfo) if stimulus.movieInfo else stimulus.info()
+
+            stem = pglMovieDatabase._portableStem((stimulus.sourceInfo or {}).get("filename") or stimulus.filename, stimulusNum)
+            extension = posixpath.splitext(str(stimulus.filename))[1].lower() or ".mp4"
+            candidate, suffix = f"{stem}{extension}", 2
+            if reference is None:
+                # copied into staging, hashed as written, under a name of its own
+                while candidate.casefold() in allocated: candidate, suffix = f"{stem}_{suffix}{extension}", suffix + 1
+                logicalName = posixpath.join(movieDirectory, candidate)
+                digest, size = hashlib.sha256(), 0
+                with open(stimulus.localFile(), "rb") as source, filesystem.open(posixpath.join(destination, logicalName), "xb") as target:
+                    for block in iter(lambda: source.read(1024 * 1024), b""):
+                        digest.update(block); size += len(block); target.write(block)
+                identity = {"sha256": digest.hexdigest(), "size_bytes": size}
+                if pglStorage.hashFile(filesystem, posixpath.join(destination, logicalName)) != identity: raise ValueError("Movie staging verification failed.")
+                allocated[candidate.casefold()] = identity
+                files.append({"name": logicalName, **identity})
+            else:
+                # identical movies share one reference; a different one gets a name of its own
+                while candidate.casefold() in allocated and allocated[candidate.casefold()] != identity: candidate, suffix = f"{stem}_{suffix}{extension}", suffix + 1
+                logicalName = posixpath.join(movieDirectory, candidate)
+                if candidate.casefold() not in allocated:
+                    allocated[candidate.casefold()] = identity
+                    reusedFiles[logicalName] = deepcopy(reference)
+                    files.append({"name": logicalName, **identity})
+            sourceInfo = deepcopy(stimulus.sourceInfo) or {"filename": stimulus.filename, "filesystemPrefix": stimulus.filesystemPrefix, "originalStimulusNum": stimulusNum}
+            stimulusRecords.append({"stimulusNum": stimulusNum, "stimulusId": stimulus.stimulusId or uuid.uuid4().hex, "name": stimulus.name, "metadata": deepcopy(stimulus.metadata),
+                                    "caption": stimulus.caption, "condition": stimulus.condition, "conditionNum": stimulus.conditionNum, "sourceInfo": sourceInfo,
+                                    "filename": f"movies/{candidate}", "sha256": identity["sha256"], "sizeBytes": identity["size_bytes"], "movie": info})
+
+        manifest = {"formatName": pglMovieDatabase.runFormatName, "formatVersion": 1, "runStarted": database._runStarted, "stimuli": stimulusRecords, "trials": trialRecords}
+        content = (json.dumps(manifest, indent=2, default=pglImageDatabase._manifestJsonDefault, allow_nan=False) + "\n").encode("utf-8")
+        if len(content) > 16 * 1024 * 1024: raise ValueError("Stimulus manifest exceeds the supported metadata limit.")
+        manifestName = posixpath.join(bundleName, "manifest.json")
+        with filesystem.open(posixpath.join(destination, manifestName), "xb") as target: target.write(content)
+        files.append({"name": manifestName, "sha256": hashlib.sha256(content).hexdigest(), "size_bytes": len(content)})
+        if progress is not None: progress(1, f"Movies staged: {len(reusedFiles)} reused")
+        return {"directories": sorted([bundleName, movieDirectory]), "files": sorted(files, key=lambda record: record["name"]), "reusedFiles": reusedFiles}
+
     # ++++++++++++++++++++++ _stageDerivedRunCheckpoint +++++++++++++++++++++++
     @classmethod
     def _stageDerivedRunCheckpoint(cls, run, filesystem, destination, *, runPath, progress=None):
@@ -14980,8 +15065,11 @@ class pglDatabase(pglAccounts):
 
             stimulusDatabase = task.stimulusDatabase
             if stimulusDatabase is not None:
+                from .pglImage import pglMovieDatabase
                 stimulusProgress = taskProgress.section(0.2, 1) if taskProgress is not None else None
-                parts = cls._stageDerivedStimuliCheckpoint(
+                # movies: by reference to the checkpoint's copies where they have them (_stageDerivedMovieStimuliCheckpoint)
+                stage = cls._stageDerivedMovieStimuliCheckpoint if type(stimulusDatabase) is pglMovieDatabase else cls._stageDerivedStimuliCheckpoint
+                parts = stage(
                     stimulusDatabase,
                     filesystem,
                     destination,

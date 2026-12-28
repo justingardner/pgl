@@ -1359,6 +1359,109 @@ class pglBase:
                 pglMessages.message(f"Using latest build: {latestBuildPath}")
             return latestBuildPath
         return stableAppPath
+
+    ###################################
+    # whether mglMetal is sandboxed
+    ###################################
+    # the folders a sandboxed app's entitlements let it read (home-relative), by entitlement
+    _sandboxFolders = {"com.apple.security.assets.movies.read-only": "Movies", "com.apple.security.assets.movies.read-write": "Movies",
+                       "com.apple.security.assets.pictures.read-only": "Pictures", "com.apple.security.assets.pictures.read-write": "Pictures",
+                       "com.apple.security.assets.music.read-only": "Music", "com.apple.security.assets.music.read-write": "Music",
+                       "com.apple.security.files.downloads.read-only": "Downloads", "com.apple.security.files.downloads.read-write": "Downloads"}
+    # what was read of each app ((path, its binary's modification time): result)
+    _sandboxCache = {}
+
+    def getMetalSandbox(self, appPath=None):
+        '''
+        Whether the mglMetal app is sandboxed by macOS, and so which files it can read.
+
+        mglMetal should not be sandboxed: a sandboxed build can read only the folders its
+        entitlements name (usually ~/Movies, ~/Pictures and ~/Downloads), so movies kept
+        anywhere else (/Users/Shared, the Desktop, another drive) fail to load with "No
+        permission for file". Builds of the mgl project (~/proj/mgl, metal/mglMetal.xcodeproj)
+        are not sandboxed (ENABLE_APP_SANDBOX = NO, and no app-sandbox entitlement); an app
+        that is can be unsandboxed by signing it again without entitlements:
+            codesign --force --deep --sign - <app>
+
+        Args:
+            appPath (str, optional): the app to check. None: the one this pgl runs (the one
+                open() uses, see getMetalAppName)
+
+        Returns:
+            dict: appPath; sandboxed (True or False, None if it could not be told);
+            readableFolders (for a sandboxed app, the folders it can read; None when it is not
+            sandboxed: it reads whatever this account can); entitlements (as signed); and
+            problem (why it could not be told, else None).
+
+        Example:
+            p = pgl()
+            p.getMetalSandbox()["sandboxed"]
+        '''
+        import plistlib
+        # the one open() uses; before it opens, the one it would (found once)
+        if appPath is None:
+            appPath = getattr(self, "metalAppName", None)
+            if not appPath:
+                if not getattr(self, "_defaultMetalAppName", None): self._defaultMetalAppName = self.getMetalAppName()
+                appPath = self._defaultMetalAppName
+        appPath = str(appPath)
+        binary = os.path.join(appPath, "Contents", "MacOS", "mglMetal")
+        try: stamp = os.path.getmtime(binary if os.path.exists(binary) else appPath)
+        except OSError: return {"appPath": appPath, "sandboxed": None, "readableFolders": None, "entitlements": {}, "problem": f"The mglMetal app {appPath} was not found."}
+        if (appPath, stamp) in self._sandboxCache: return dict(self._sandboxCache[(appPath, stamp)])
+
+        # its entitlements, as signed (an app not signed has none, so it is not sandboxed)
+        result = {"appPath": appPath, "sandboxed": None, "readableFolders": None, "entitlements": {}, "problem": None}
+        try:
+            signed = subprocess.run(["codesign", "-d", "--entitlements", "-", "--xml", appPath], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            result["problem"] = f"Could not read the entitlements of {appPath} with codesign: {error}"
+            return result
+        said = signed.stderr.decode(errors="replace")
+        if signed.returncode != 0 and "not signed at all" not in said:
+            result["problem"] = f"Could not read the entitlements of {appPath} with codesign: {said.strip()[-300:]}"
+            return result
+        try:
+            entitlements = plistlib.loads(signed.stdout) if signed.stdout.strip() else {}
+        except Exception as error:
+            result["problem"] = f"Could not read the entitlements of {appPath}: {error}"
+            return result
+        result["entitlements"] = entitlements
+        result["sandboxed"] = bool(entitlements.get("com.apple.security.app-sandbox"))
+        if result["sandboxed"]:
+            folders = [os.path.join(self.homeDir, folder) for key, folder in self._sandboxFolders.items() if entitlements.get(key)]
+            # folders allowed by exception, absolute or from home
+            for key, base in (("com.apple.security.temporary-exception.files.absolute-path.read-only", ""), ("com.apple.security.temporary-exception.files.absolute-path.read-write", ""),
+                              ("com.apple.security.temporary-exception.files.home-relative-path.read-only", self.homeDir), ("com.apple.security.temporary-exception.files.home-relative-path.read-write", self.homeDir)):
+                paths = entitlements.get(key) or []
+                folders += [os.path.join(base, str(path).lstrip("/")) if base else str(path) for path in (paths if isinstance(paths, list) else [paths])]
+            result["readableFolders"] = list(dict.fromkeys(folders))
+        self._sandboxCache[(appPath, stamp)] = dict(result)
+        return result
+
+    def metalReadProblem(self, filename, appPath=None):
+        '''
+        Why mglMetal could not read a file, or None if it can: the file is missing, this
+        account cannot read it, or mglMetal is sandboxed (getMetalSandbox) and the file is
+        outside the folders it may read.
+
+        Args:
+            filename (str): the file (e.g. a movie to play)
+            appPath (str, optional): the mglMetal app; None: the one this pgl runs
+
+        Example:
+            problem = p.metalReadProblem("/Users/Shared/digital/1024/008.mp4")
+        '''
+        path = os.path.realpath(os.path.expanduser(str(filename)))
+        if not os.path.isfile(path): return f"{filename} was not found"
+        if not os.access(path, os.R_OK): return f"{filename} cannot be read by this account (check its permissions)"
+        sandbox = self.getMetalSandbox(appPath)
+        if not sandbox["sandboxed"]: return None
+        folders = [os.path.realpath(folder) for folder in sandbox["readableFolders"] or []]
+        if any(path == folder or path.startswith(folder.rstrip(os.sep) + os.sep) for folder in folders): return None
+        where = ", ".join(folder.replace(self.homeDir, "~", 1) for folder in sandbox["readableFolders"] or []) or "no folders"
+        return (f"{filename} is outside the folders the sandboxed mglMetal may read ({where}). mglMetal should not be sandboxed: "
+                f"sign it again without its sandbox (codesign --force --deep --sign - {sandbox['appPath']}), or rebuild it from the mgl project, which is not sandboxed")
     #################################################################
     # validate which screen
     #################################################################

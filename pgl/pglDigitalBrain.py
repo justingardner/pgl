@@ -24,6 +24,7 @@ class pglChooseBlock(pglTraitSettings):
     subjectID = Unicode(default_value="s000", help="Subject ID")
     descriptionLength = Int(12, help="description length in seconds", min=0)
     displayWidth = Int(50, help="Size of movie width in deg", min=0)
+    moviePath = Unicode("/Users/justin/Desktop/digitalbrain/digital", help="Folder holding each block's folder of movies (1<subject><day><block>)")
 
     def __init__(self, subjectMax=5, dayMax=2, blockMax=5, **kwargs):
         super().__init__(**kwargs)
@@ -69,7 +70,7 @@ def pglDigitalBrainConfigure(e, currentRun):
     e.addTask(calibrationTask)
 
     # description task
-    descriptionTask = pglDigitalBrainMemoryTask(pgl, subjectNum=currentRun.subjectNum, dayNum=currentRun.dayNum, blockNum=currentRun.blockNum, descriptionLength=descriptionLength, displayWidth=displayWidth)
+    descriptionTask = pglDigitalBrainMemoryTask(pgl, subjectNum=currentRun.subjectNum, dayNum=currentRun.dayNum, blockNum=currentRun.blockNum, descriptionLength=descriptionLength, displayWidth=displayWidth, moviePath=getattr(currentRun, "moviePath", "/Users/justin/Desktop/digitalbrain/digital"))
     descriptionTask.settings.phaseNum = 2
     e.addTask(descriptionTask)
 
@@ -92,7 +93,21 @@ class pglDigitalBrainMemoryTask(pglTask):
     taskName = Unicode("Memory description task")
 
     ########################
-    def __init__(self, pgl, subjectNum, dayNum, blockNum, descriptionLength=12, displayWidth=30):
+    def __init__(self, pgl, subjectNum, dayNum, blockNum, descriptionLength=12, displayWidth=30, moviePath='/Users/justin/Desktop/digitalbrain/digital', nTrials=None):
+        '''
+        Args:
+            subjectNum (int): the subject's number in the movie blocks (the block folder is 1<subject><day><block>)
+            dayNum (int): the day's number in the movie blocks
+            blockNum (int): the block's number in the movie blocks
+            descriptionLength (int): seconds to type a description of each movie
+            displayWidth (int): width of the movie on the display (degrees)
+            moviePath (str): the folder holding each block's folder of movies (1<subject><day><block>, with one CSV manifest giving each movie's trial_index and condition)
+            nTrials (value): how many trials to run: the block's first nTrials movies, in its manifest's order. None: every movie of the block
+
+        The movies are the task's stimulus database (task.stimulusDatabase, a pglMovieDatabase), one trial per
+        movie in the manifest's order, so the movies each run shows are saved with it, for analyses and the
+        database viewer (run.getMovieShowings(), run.getMovieFile()).
+        '''
         super().__init__(pgl)
         
         # initialize the key buffer
@@ -106,7 +121,7 @@ class pglDigitalBrainMemoryTask(pglTask):
             #'moviePath':'/Users/Shared/digital-assets/stimulus/digital/0008',
             #'moviePath':'/Users/justin/Desktop/testvideos',
             #'moviePath':'/Users/Shared/digital',
-            'moviePath':'/Users/justin/Desktop/digitalbrain/digital',
+            'moviePath': str(moviePath),
             'displayWidth': displayWidth,
             'subjectNum': subjectNum,
             'dayNum': dayNum,
@@ -134,15 +149,21 @@ class pglDigitalBrainMemoryTask(pglTask):
         # create the blockPath
         self.state.blockPath = Path(p['moviePath']) / f"1{subjectNum}{dayNum}{blockNum}"
 
-        # load movie database
-        self.mdb = pglMovieDatabase(self.state.blockPath)
-        self.mdb.useManifest(filenameColumn="filename", indexColumn="trial_index", conditionColumn="condition")
+        # load movie database: the task's stimulus database, so the movies shown are saved with the run
+        self.stimulusDatabase = pglMovieDatabase(self.state.blockPath)
+        self.stimulusDatabase.useManifest(filenameColumn="filename", indexColumn="trial_index", conditionColumn="condition")
+        self.mdb = self.stimulusDatabase
+        # one trial per movie, in the manifest's order (movieNum below follows it): the first nTrials, or all of them
+        if nTrials is not None and not 1 <= int(nTrials) <= self.mdb.nStimuli:
+            raise ValueError(f"nTrials must be from 1 to the {self.mdb.nStimuli} movies of block {self.state.blockPath.name}, or None for all of them.")
+        nTrials = self.mdb.nStimuli if nTrials is None else int(nTrials)
+        self.stimulusDatabase.setTrialOrder(range(nTrials))
         
         # get number of trials to run for 
-        self.settings.nTrials=self.mdb.nStimuli
+        self.settings.nTrials = nTrials
         
         # add parameters
-        self.addParameter(pglParameter('movieNum',np.arange(self.mdb.nStimuli),randomize=False))
+        self.addParameter(pglParameter('movieNum',np.arange(nTrials),randomize=False))
         self.addParameter(pglParameter('description',["description"]))
         
         # print
@@ -151,11 +172,19 @@ class pglDigitalBrainMemoryTask(pglTask):
         print("=!"*40)
         
         # print out the trials
-        for iStimulus in range(self.mdb.nStimuli):
+        for iStimulus in range(nTrials):
             m = self.mdb.stimuli[iStimulus]
             print(f"{iStimulus}: filename: {m.filename} condition: {m.condition}")
                     
                     
+    ########################
+    def configure(self, e):
+        '''
+        Start tracking the movie trials (each is completed as its task trial ends, endTrial).
+        '''
+        self._currentStimulusTrial = None
+        self.stimulusDatabase.startRun(reset=True)
+
     ########################
     def startSegment(self, startTime):
         '''
@@ -167,9 +196,14 @@ class pglDigitalBrainMemoryTask(pglTask):
             self.e.flush = True
             # do not eat keys
             self.e.setEatAllKeys(False)
+            # this trial's movie (the stimulus database's trial, which movieNum follows)
+            trial = self.stimulusDatabase.getTrial(self.state.currentTrial)
+            if trial is not self.stimulusDatabase.nextTrial() or trial.stimulusNum != self.currentParams['movieNum']:
+                pglMessages.warning("Task trial and movie sequence are out of sync")
+            self._currentStimulusTrial = trial
             # load the movie
-            moviePath = self.mdb.stimuli[self.currentParams['movieNum']].filename
-            condition = self.mdb.stimuli[self.currentParams['movieNum']].condition
+            moviePath = trial.stimulus.filename
+            condition = trial.stimulus.condition
             self.m = self.pgl.movie(filename=str(moviePath),displayWidth=self.settings.fixedParameters['displayWidth'])
             pglMessages.message(f"{self.state.currentTrial}: {self.m} moviePath: {moviePath} condition: {condition}")
         
@@ -249,13 +283,26 @@ class pglDigitalBrainMemoryTask(pglTask):
         return response
     
     ########################
-    # handleSubjectResponse
+    # endTrial
+    ########################
+    def endTrial(self, endTime):
+        '''
+        Record the movie trial completed only after all segments of this trial finish.
+        '''
+        super().endTrial(endTime)
+        trial = getattr(self, "_currentStimulusTrial", None)
+        if trial is None: return
+        self.stimulusDatabase.completeTrial(trial.trialId)
+        self._currentStimulusTrial = None
+
+    ########################
+    # end
     ########################    
-    def end(self):
+    def end(self, **kwargs):
         '''
         end of task
         '''
-        super().end()
+        super().end(**kwargs)
         # make sure flush is set back to normal
         self.e.flush = True
         # do not eat keys

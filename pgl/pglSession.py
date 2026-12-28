@@ -41,7 +41,7 @@ from .pglMRI import pglMRI
 class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
     """One behavioral run: its experiment settings, events, and tasks.
 
-    Help order: Information, Tasks, Volumes, Save
+    Help order: Information, Tasks, Volumes, Recording, Save
 
     Get a run from a session, for example run = session.runs[0].
     """
@@ -352,9 +352,254 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
 
         except Exception as e:
             pglMessages.warning(f"error: {e}")
-    
 
-        
+    #=================================================================
+    #=================================================================
+    # Recording: what was presented, and the movies shown
+    #=================================================================
+    #=================================================================
+
+    # ================================================================
+    def _recordingFile(self):
+        """The run's recording.h5 as a local file (a Path: for a database run, its verified copy in the session cache), or None if it has none."""
+        if self.filesystem is None or not self.fullDataPath: return None
+        path = posixpath.join(self.fullDataPath, "recording.h5")
+        if not self.filesystem.isfile(path): return None
+        localFile = getattr(self.filesystem, "localFile", None)
+        if callable(localFile): return Path(localFile(path))
+        protocol = self.filesystem.protocol
+        if ("file" in protocol) if isinstance(protocol, (tuple, list)) else protocol == "file": return Path(self.filesystem._strip_protocol(path))
+        # another filesystem: a copy in a temporary folder, named by where it came from
+        import hashlib
+        import tempfile
+        local = Path(tempfile.gettempdir()) / "pglRecordings" / (hashlib.sha256(f"{self.filesystemPrefix}{path}".encode()).hexdigest()[:24] + ".h5")
+        if not local.is_file():
+            local.parent.mkdir(parents=True, exist_ok=True)
+            partial = local.with_suffix(".partial")
+            with self.filesystem.open(path, "rb") as source, open(partial, "wb") as target: shutil.copyfileobj(source, target, 1024 * 1024)
+            partial.replace(local)
+        return local
+
+    # ================================================================
+    def getRecording(self, commands=True):
+        """
+        Recording #1: The run's recording (recording.h5, pglRecordingFile.load): when each frame was presented, the
+        display commands (if recorded) and the timing of the movies shown. None if the run has no recording.
+
+        Args:
+            commands (bool): False leaves out the display commands (much quicker when only the timing is wanted)
+
+        Example:
+            recording = session.runs[0].getRecording(commands=False)
+            recording["presentations"]["presentationMeasured"]
+        """
+        from .pglRecordingFile import pglRecordingFile
+        path = self._recordingFile()
+        if path is None:
+            pglMessages.warning("This run has no recording (recording.h5).", level=1)
+            return None
+        return pglRecordingFile.load(path, commands=commands)
+
+    # ================================================================
+    def recordingSummary(self, read=True):
+        """
+        Recording #2: What the run's recording holds, as a small dict: its reference (filename, saveStatus,
+        recordingId), frameTimes (frames, notShown, interval statistics), displayCommands (commands, per frame) and
+        movies (playbacks, draws and the files played), as pglRecordingFile.summarize reports them. Runs saved
+        since this summary was kept with them answer without reading the file; for earlier ones, read=True reads
+        it (read=False leaves contents out). None if the run has no recording.
+
+        Example:
+            session.runs[0].recordingSummary()
+        """
+        from .pglRecordingFile import pglRecordingFile
+        reference = dict(getattr(self.data, "recording", None) or {}) if self.data is not None else {}
+        if not reference: return None
+        contents = reference.pop("contents", None)
+        if contents is None and read:
+            path = self._recordingFile()
+            contents = pglRecordingFile.summarize(path) if path is not None else None
+        reference.update(contents or {})
+        reference["contentsKnown"] = contents is not None
+        return reference
+
+    # ================================================================
+    def _movieDatabases(self):
+        """The run's tasks that show movies from a movie database (task.stimulusDatabase a pglMovieDatabase): [(task, database)]."""
+        from .pglImage import pglMovieDatabase
+        return [(task, task.stimulusDatabase) for task in (self.tasks or []) if isinstance(getattr(task, "stimulusDatabase", None), pglMovieDatabase)]
+
+    # ================================================================
+    def _trialStarts(self, taskNames):
+        """For each named task with trials: (taskName, [(trialNum, onset)], [(trialNum, segmentNum, onset)]), onsets on the
+        recording's clock (pgl.getSecs: run.getTrialsInfo's onset timestamps), and the time origin (the start of the first)."""
+        import contextlib
+        import io
+        import math
+        found = []
+        # the counts of trials each segment omits are printed for each segment asked for: not wanted here
+        with contextlib.redirect_stdout(io.StringIO()), pglMessages.collectWarnings():
+            for name in taskNames:
+                info = self.getTrialsInfo(taskName=name, groupAll=True, includeBlank=True)
+                if info is None or not info.nTrialsTotal: continue
+                def starts(result): return [(int(trial), float(stamp)) for group in range(result.nGroups) for trial, stamp in zip(result.trialNums[group], result.onsetTimestamps[group]) if math.isfinite(stamp)]
+                segments = []
+                # segments in turn, until one no trial has (a cap keeps a malformed recording from looping on)
+                for segmentNum in range(256):
+                    result = self.getTrialsInfo(taskName=name, segmentNum=segmentNum, groupAll=True, includeBlank=True)
+                    if result is None or not result.nTrialsTotal: break
+                    segments += [(trial, segmentNum, start) for trial, start in starts(result)]
+                found.append((info.taskName, float(info.timeOrigin), sorted(starts(info), key=lambda item: item[1]), sorted(segments, key=lambda item: (item[2], item[1]))))
+        origin = min((item[1] for item in found), default=None)
+        return [(name, trials, segments) for name, _, trials, segments in found], origin
+
+    # ================================================================
+    def getMovieShowings(self, taskName=None, displayDelay=None):
+        """
+        Recording #3: Each movie frame the run showed, one row per frame, in the order shown (a pandas DataFrame).
+
+        From the movies' timing in the run's recording (always recorded) and its trials and segments. Columns:
+            showing: the movie's showing in the run (from 0); kind: "playback" (played by the renderer) or "draw" (by the task)
+            movieName, movieFile (as it was played), stimulusNum and stimulusId (in the task's movie database, if it has one)
+            movieFrame (from 0) and movieTime (s into the movie)
+            getSecs: when it appeared, on the experiment's clock (pgl.getSecs), as the renderer reported it, to compare with
+                other recorded events; timeMeasured: False where only the predicted time is known
+            experimentTime (s from the start of the first task), taskName, trialNum, trialTime (s into the trial),
+                segmentNum, segmentTime (s into the segment); experimentTime adds the display delay (the display's
+                calibrated delay, displayDelaySeconds), as trial and segment times compare like with like
+            displayFrames (drawn frames that showed it), durationSeconds (until the next frame), refreshes (display
+                refreshes it was up for)
+            widthPixels, heightPixels, fps, frameCount, movieDurationSeconds, codec, pixelFormat, colorPrimaries,
+                colorTransfer, colorMatrix, colorRange (from the movie file), colorSpace (how pgl showed its values),
+                and where it was placed (positionX, positionY, displayWidth, displayHeight, in degrees)
+
+        Args:
+            taskName (str, optional): the task whose trials and segments label the frames. None: the task with the
+                movie database, else the main task
+            displayDelay (float, optional): seconds from presentation to the display; None uses the recording's
+
+        Example:
+            frames = session.runs[0].getMovieShowings()
+            frames[["trialNum", "movieFrame", "trialTime", "durationSeconds"]]
+        """
+        from bisect import bisect_right
+        from .pglRecordingFile import pglRecordingFile
+
+        recording = self.getRecording(commands=False)
+        if recording is None: return None
+        rows = pglRecordingFile.movieShowings(recording)
+        delay = pglRecordingFile.getDisplayDelay(recording, displayDelay)
+        refresh = (recording.get("metadata") or {}).get("allocationFrameRate")
+        refresh = float(refresh) if isinstance(refresh, (int, float)) and refresh and np.isfinite(refresh) else None
+
+        # the task labelling the frames, and the start of the first task (for experiment time)
+        databases = self._movieDatabases()
+        if taskName is None:
+            task = databases[0][0] if databases else self.getMainTask()
+            taskName = task.settings.taskName if task is not None else None
+        allNames = [str(name) for name in (getattr(self.experimentSettings, "tasks", None) or [])]
+        timelines, origin = self._trialStarts(allNames)
+        timeline = next((item for item in timelines if item[0] == taskName), None)
+        if timeline is None and taskName is not None:
+            named = self._trialStarts([taskName])[0]
+            timeline = named[0] if named else None
+        trialOnsets = [start for _, start in timeline[1]] if timeline else []
+        segmentOnsets = [start for _, _, start in timeline[2]] if timeline else []
+
+        # what is known about each movie: its stimulus in the movie database, and what its file says
+        known = {}
+        def aboutMovie(metadata):
+            filename = str(metadata.get("filename") or "")
+            if filename in known: return known[filename]
+            stimulus, stimulusNum = None, None
+            for _, database in databases:
+                stimulus = database.findStimulus(filename=filename)
+                if stimulus is not None:
+                    stimulusNum = database.stimuli.index(stimulus)
+                    break
+            info = dict(stimulus.movieInfo) if stimulus is not None and stimulus.movieInfo else {}
+            if stimulus is not None and not info:
+                try: info = stimulus.info()
+                except Exception: info = {}
+            colorSpace = metadata.get("colorSpace") or {}
+            position = metadata.get("positionParameters") or {}
+            known[filename] = {
+                "movieName": stimulus.name if stimulus is not None else os.path.basename(filename), "movieFile": filename,
+                "stimulusNum": stimulusNum, "stimulusId": stimulus.stimulusId if stimulus is not None else None,
+                "widthPixels": info.get("widthPixels") or metadata.get("widthPixels"), "heightPixels": info.get("heightPixels") or metadata.get("heightPixels"),
+                "fps": info.get("fps") or metadata.get("sourceFrameRate"), "frameCount": info.get("frameCount") or metadata.get("totalFrames"),
+                "movieDurationSeconds": info.get("durationSeconds") or metadata.get("duration"), "codec": info.get("codec"), "pixelFormat": info.get("pixelFormat"),
+                "colorPrimaries": info.get("colorPrimaries") or (metadata.get("colorTags") or {}).get("colorPrimaries"),
+                "colorTransfer": info.get("colorTransfer") or (metadata.get("colorTags") or {}).get("transferFunction"),
+                "colorMatrix": info.get("colorSpace") or (metadata.get("colorTags") or {}).get("yCbCrMatrix"), "colorRange": info.get("colorRange"),
+                "colorSpace": colorSpace.get("name") if isinstance(colorSpace, dict) else None,
+                "positionX": position.get("x"), "positionY": position.get("y"), "displayWidth": position.get("displayWidth"), "displayHeight": position.get("displayHeight"),
+            }
+            # untagged values (empty) are not known
+            known[filename] = {key: (None if value == "" else value) for key, value in known[filename].items()}
+            return known[filename]
+
+        table = []
+        for row in rows:
+            shown = row["presentedTime"]
+            trial = segment = None
+            if np.isfinite(shown) and timeline:
+                position = bisect_right(trialOnsets, shown) - 1
+                if position >= 0: trial = timeline[1][position]
+                position = bisect_right(segmentOnsets, shown) - 1
+                if position >= 0 and trial is not None and timeline[2][position][0] == trial[0]: segment = timeline[2][position]
+            duration = row["durationSeconds"]
+            table.append({
+                "showing": row["showing"], "kind": row["kind"], **aboutMovie(row["metadata"]), "movieFrame": row["movieFrame"], "movieTime": row["movieTime"],
+                "getSecs": shown, "timeMeasured": row["timeMeasured"],
+                "experimentTime": shown + delay - origin if origin is not None and np.isfinite(shown) else None,
+                "taskName": taskName, "trialNum": trial[0] if trial else None, "trialTime": shown - trial[1] if trial else None,
+                "segmentNum": segment[1] if segment else None, "segmentTime": shown - segment[2] if segment else None,
+                "displayFrames": row["displayFrames"], "durationSeconds": duration,
+                "refreshes": int(round(duration * refresh)) if refresh and duration is not None else None,
+                "displayDelaySeconds": delay,
+            })
+        columns = ["showing", "kind", "movieName", "movieFile", "stimulusNum", "stimulusId", "movieFrame", "movieTime", "getSecs", "timeMeasured", "experimentTime",
+                   "taskName", "trialNum", "trialTime", "segmentNum", "segmentTime", "displayFrames", "durationSeconds", "refreshes", "displayDelaySeconds",
+                   "widthPixels", "heightPixels", "fps", "frameCount", "movieDurationSeconds", "codec", "pixelFormat", "colorPrimaries", "colorTransfer",
+                   "colorMatrix", "colorRange", "colorSpace", "positionX", "positionY", "displayWidth", "displayHeight"]
+        frame = pd.DataFrame(table, columns=columns)
+        # whole numbers stay whole where some are missing (e.g. frames before the first trial)
+        for name in ("stimulusNum", "movieFrame", "trialNum", "segmentNum", "refreshes", "widthPixels", "heightPixels", "frameCount"): frame[name] = frame[name].astype("Int64")
+        return frame
+
+    # ================================================================
+    def getMovieFile(self, movie):
+        """
+        Recording #4: A movie the run showed, as a local file (a Path): the copy saved with the run (its movie database,
+        downloaded to the session cache if needed), else the file it was played from, if it is on this computer.
+
+        Args:
+            movie: a row of getMovieShowings(), a movie's filename (as played) or name, or a stimulus number in the
+                task's movie database
+
+        Example:
+            frames = session.runs[0].getMovieShowings()
+            session.runs[0].getMovieFile(frames.iloc[0])
+        """
+        filename = name = stimulusNum = None
+        if hasattr(movie, "get") and not isinstance(movie, str):
+            filename, name, stimulusNum = movie.get("movieFile"), movie.get("movieName"), movie.get("stimulusNum")
+            stimulusNum = None if stimulusNum is None or pd.isna(stimulusNum) else int(stimulusNum)
+        elif isinstance(movie, (int, np.integer)) and not isinstance(movie, bool): stimulusNum = int(movie)
+        else: filename = name = str(movie)
+        for _, database in self._movieDatabases():
+            stimulus = database.stimuli[stimulusNum] if stimulusNum is not None and filename is None and 0 <= stimulusNum < len(database.stimuli) else database.findStimulus(filename=filename, name=name)
+            if stimulus is not None: return stimulus.localFile()
+        if filename and Path(filename).expanduser().is_file(): return Path(filename).expanduser()
+        pglMessages.warning(f"The movie {filename or name or stimulusNum} was not saved with this run (its task has no movie database) and is not on this computer.")
+        return None
+
+    #=================================================================
+    #=================================================================
+    # Save
+    #=================================================================
+    #=================================================================
     def saveDerivedRun(self, dataPath, filesystem=None, filesystemPrefix=None):
         """Save: Export current behavioral contents to a fresh directory.
 

@@ -490,6 +490,226 @@ class _pglMoviePlayer(QWidget):
         super().hideEvent(event)
 
 
+# =========================================================================
+class _pglShownMoviePlayer(QWidget):
+    """The movie frames a run showed, frame by frame: a trial slider, a movie slider when the trial showed more than one movie,
+    a frame slider with steps back and forward, the frame, and under it, in a fixed-width font, which movie frame it is, when it
+    was shown (from the start of its trial and segment, of the experiment, and on the experiment's clock) and for how long.
+
+    block (see pglDatabaseViewer.runShownMovieBlocks, productShownMovieBlocks): rows, one per frame shown, in the order shown
+    (run.getMovieShowings' columns); and the frames, either decoded from the movie files (files: {(runIndex, movieFile): (path,
+    width, height, fps, frameCount)}) or read from an extractMovieFrames matrix (matrix: its DataArray, frame by y, x, channel)."""
+    NAME_WIDTH = 7
+
+    def __init__(self, block, parent=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QSlider
+        self.rows, self.files, self.matrix = block["rows"], block.get("files") or {}, block.get("matrix")
+        self.decoders, self.image, self.shown = {}, None, None
+        # trials in the order shown, each with its movies (showings) in order, each with its rows (frames shown)
+        trials = {}
+        for position, row in enumerate(self.rows):
+            showings = trials.setdefault((row.get("runIndex"), row["trialNum"]), {})
+            showings.setdefault(row["showing"], []).append(position)
+        self.trials = [(key, list(showings.values())) for key, showings in trials.items()]
+        self.manyRuns = len({row.get("runIndex") for row in self.rows}) > 1
+        self.formats = self.fixedFormats()
+
+        fixedFont = QFont(["Menlo", "Monaco", "monospace"])
+        fixedFont.setPixelSize(12)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(6)
+        # a slider for each of trial, movie and frame, with steps back and forward and what it is at
+        sliders = QGridLayout()
+        sliders.setContentsMargins(0, 0, 0, 0)
+        sliders.setHorizontalSpacing(6)
+        sliders.setVerticalSpacing(4)
+        self.sliders = {}
+        for row, (name, title, tip) in enumerate((("trial", "Trial", "trial"), ("movie", "Movie", "movie of the trial"), ("frame", "Frame", "frame"))):
+            label = QLabel(title)
+            label.setObjectName("factLabel")
+            slider = QSlider(Qt.Horizontal)
+            slider.setToolTip(f"Drag to a {tip}; the arrow keys step one at a time")
+            slider.valueChanged.connect(partial(self.onSlider, name))
+            parts = {"label": label, "slider": slider}
+            for column, (direction, text) in enumerate(((-1, "◀"), (1, "▶")), 2):
+                button = QToolButton()
+                button.setText(text)
+                button.setAutoRaise(False)
+                button.setToolTip(f"{'Back' if direction < 0 else 'Forward'} one {tip}")
+                button.clicked.connect(partial(self.step, name, direction))
+                sliders.addWidget(button, row, column)
+                parts["back" if direction < 0 else "forward"] = button
+            value = QLabel()
+            value.setObjectName("factValue")
+            value.setFont(fixedFont)
+            sliders.addWidget(label, row, 0)
+            sliders.addWidget(slider, row, 1)
+            sliders.addWidget(value, row, 4)
+            parts["value"] = value
+            self.sliders[name] = parts
+        sliders.setColumnStretch(1, 1)
+        layout.addLayout(sliders)
+
+        self.screen = QLabel()
+        self.screen.setAlignment(Qt.AlignCenter)
+        self.screen.setMinimumHeight(120)
+        self.screen.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.screen.setStyleSheet("background-color: black;")
+        layout.addWidget(self.screen)
+        self.facts = QLabel()
+        self.facts.setObjectName("factValue")
+        self.facts.setFont(fixedFont)
+        self.facts.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.facts.setContentsMargins(4, 0, 4, 0)
+        layout.addWidget(self.facts)
+
+        # the decoders stop with the player (the pane replaces its page with each view)
+        decoders = self.decoders
+        self.destroyed.connect(lambda *_: [decoder.stop() for decoder in decoders.values()])
+        self.sliders["trial"]["slider"].setRange(0, max(0, len(self.trials) - 1))
+        self.chooseTrial(0)
+
+    # =====================================================================
+    @staticmethod
+    def missing(value):
+        """Whether a row's value is not known (None, NaN, or pandas' NA)."""
+        try: return value is None or bool(value != value)
+        except (TypeError, ValueError): return True
+
+    # =====================================================================
+    def fixedFormats(self):
+        """The widths that keep each line under the frame one length from frame to frame: of the trial, segment and frame numbers,
+        and of the times."""
+        def width(name, format="{}"):
+            values = [format.format(row[name]) for row in self.rows if not self.missing(row.get(name))]
+            return max((len(value) for value in values), default=1)
+        times = max(width(name, "{:.3f}") for name in ("trialTime", "segmentTime", "experimentTime"))
+        frames = max(width("movieFrame"), width("frameCount"))
+        return {"trial": width("trialNum"), "segment": width("segmentNum"), "frame": frames, "time": times, "getSecs": width("getSecs", "{:.4f}"),
+                "refreshes": width("refreshes"), "milliseconds": max((len(f"{row['durationSeconds'] * 1000:.1f}") for row in self.rows if not self.missing(row.get("durationSeconds"))), default=1), "trials": len(str(len(self.trials)))}
+
+    # =====================================================================
+    def trialText(self, position):
+        """What the trial slider is at: e.g. "3 of 12 (trial 2)", with its run if the frames are from several."""
+        (runIndex, trialNum), _ = self.trials[position]
+        what = "before the first trial" if self.missing(trialNum) else f"trial {trialNum:>{self.formats['trial']}}"
+        return f"{position + 1:>{self.formats['trials']}} of {len(self.trials)}: " + (f"run {runIndex}, " if self.manyRuns else "") + what
+
+    # =====================================================================
+    def describe(self, row, showingPosition, showings):
+        """What is said under the frame (row: its table row), each value at a fixed width (fixedFormats) so the lines keep their length."""
+        formats, name = self.formats, self.NAME_WIDTH + 4
+        def seconds(value): return f"{value:>{formats['time']}.3f} s"
+        frameCount = "?" if self.missing(row.get("frameCount")) else f"{int(row['frameCount']):<{formats['frame']}}"
+        lines = [f"{'Movie frame':<{name}} {int(row['movieFrame']):>{formats['frame']}} of {frameCount} (from 0) · {row['movieName']}" + (f" (movie {showingPosition + 1} of {showings} in the trial)" if showings > 1 else "")]
+        if self.missing(row.get("trialNum")): lines.append(f"{'Trial':<{name}} before the first trial")
+        else: lines.append(f"{'Trial':<{name}} {seconds(row['trialTime'])} from its start (trial {int(row['trialNum']):>{formats['trial']}})")
+        if not self.missing(row.get("segmentNum")): lines.append(f"{'Segment':<{name}} {seconds(row['segmentTime'])} from its start (segment {int(row['segmentNum']):>{formats['segment']}})")
+        if not self.missing(row.get("experimentTime")): lines.append(f"{'Experiment':<{name}} {seconds(row['experimentTime'])} from the start of the first task")
+        if not self.missing(row.get("getSecs")): lines.append(f"{'getSecs':<{name}} {row['getSecs']:>{formats['getSecs']}.4f} s" + ("" if row.get("timeMeasured") in (True, 1) else " (predicted: not measured)"))
+        shown = []
+        if not self.missing(row.get("refreshes")): shown.append(f"{int(row['refreshes']):>{formats['refreshes']}} refreshes")
+        if not self.missing(row.get("durationSeconds")): shown.append(f"{row['durationSeconds'] * 1000:>{formats['milliseconds']}.1f} ms")
+        if not self.missing(row.get("displayFrames")): shown.append(f"{int(row['displayFrames'])} drawn")
+        if shown: lines.append(f"{'Shown for':<{name}} " + " · ".join(shown))
+        if self.manyRuns: lines.insert(0, f"{'Run':<{name}} {row.get('runIndex')}")
+        return "\n".join(lines)
+
+    # =====================================================================
+    def frameImage(self, row, position):
+        """The frame of row (the position'th) as a QImage, or None if it cannot be read."""
+        import numpy as np
+        if self.matrix is not None:
+            width, height = int(row["frameWidthPixels"]), int(row["frameHeightPixels"])
+            values = np.ascontiguousarray(np.asarray(self.matrix.isel(frame=position).values)[:height, :width], dtype=np.uint8)
+            return QImage(values.data, width, height, width * 3, QImage.Format_RGB888).copy()
+        key = (row.get("runIndex"), row["movieFile"])
+        if key not in self.files: return None
+        if key not in self.decoders:
+            path, width, height, fps, frameCount = self.files[key]
+            self.decoders[key] = _pglMovieFrames(path, width, height, fps, frameCount)
+        decoder = self.decoders[key]
+        data = decoder.frame(int(row["movieFrame"]))
+        return None if data is None else QImage(data, decoder.width, decoder.height, decoder.width * 3, QImage.Format_RGB888).copy()
+
+    # =====================================================================
+    def chooseTrial(self, position):
+        """Show the first frame of the first movie of the trial at position."""
+        self.setSlider("trial", position, len(self.trials), self.trialText(position) if self.trials else "")
+        self.chooseMovie(0)
+
+    def chooseMovie(self, position):
+        """Show the first frame of the movie at position in the trial shown."""
+        showings = self.trials[self.sliders["trial"]["slider"].value()][1] if self.trials else []
+        # the movie slider only for trials that showed more than one movie
+        for part in ("label", "slider", "back", "forward", "value"): self.sliders["movie"][part].setVisible(len(showings) > 1)
+        if not showings: return
+        first = self.rows[showings[position][0]]
+        self.setSlider("movie", position, len(showings), f"{position + 1} of {len(showings)}: {first['movieName']}")
+        self.chooseFrame(0)
+
+    def chooseFrame(self, position):
+        """Show the frame at position in the movie shown."""
+        trial, movie = self.sliders["trial"]["slider"].value(), self.sliders["movie"]["slider"].value()
+        showings = self.trials[trial][1]
+        rows = showings[movie]
+        position = min(max(0, position), len(rows) - 1)
+        rowIndex = rows[position]
+        row = self.rows[rowIndex]
+        self.setSlider("frame", position, len(rows), f"{position + 1:>{len(str(len(rows)))}} of {len(rows)} shown")
+        try:
+            self.image = self.frameImage(row, rowIndex)
+        except Exception as error:
+            self.image = None
+            self.facts.setText(f"Could not read the frame: {pglMessages.formatError(error)}")
+            self.drawImage()
+            return
+        self.shown = rowIndex
+        self.drawImage()
+        self.facts.setText(self.describe(row, movie, len(showings)) + ("" if self.image is not None else "\n(the frame could not be read from the movie)"))
+
+    # =====================================================================
+    def setSlider(self, name, position, count, text):
+        """Put a slider at position of count, saying text, without showing anything again; its steps grayed out at the ends."""
+        parts = self.sliders[name]
+        with QSignalBlocker(parts["slider"]):
+            parts["slider"].setRange(0, max(0, count - 1))
+            parts["slider"].setValue(position)
+        parts["back"].setEnabled(position > 0)
+        parts["forward"].setEnabled(position < count - 1)
+        parts["value"].setText(text)
+
+    def onSlider(self, name, value):
+        {"trial": self.chooseTrial, "movie": self.chooseMovie, "frame": self.chooseFrame}[name](value)
+
+    def step(self, name, direction):
+        slider = self.sliders[name]["slider"]
+        value = min(max(slider.minimum(), slider.value() + direction), slider.maximum())
+        if value != slider.value(): slider.setValue(value)
+
+    # =====================================================================
+    def drawImage(self):
+        """The frame, scaled to the player's width (at most three times its size), keeping its shape."""
+        if self.image is None:
+            self.screen.clear()
+            return
+        width = max(1, min(self.screen.width() - 4, 3 * self.image.width()))
+        pixmap = QPixmap.fromImage(self.image).scaledToWidth(width, Qt.SmoothTransformation)
+        self.screen.setPixmap(pixmap)
+        self.screen.setMinimumHeight(min(pixmap.height(), 720))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.drawImage()
+
+    def hideEvent(self, event):
+        # out of sight: stop decoding (the frames decoded stay)
+        for decoder in self.decoders.values(): decoder.stop()
+        super().hideEvent(event)
+
+
 ###########################################################################
 # Session graph: a rounded box per raw session and checkpoint
 ###########################################################################
@@ -4130,6 +4350,10 @@ class pglDatabaseViewer(QDialog):
     runsReady = Signal(int, object, object, str)
     runUpdated = Signal(int, object, object)
     runShown = Signal(int, object, object)
+    # the Recording section a run's Summary ends with, once its session is loaded: (generation, key of the Summary view, blocks)
+    runRecordingReady = Signal(int, object, object)
+    # the optional views a run has, once its session is loaded: (generation, (sessionID, runIndex), set of modes)
+    runModesKnown = Signal(int, object, object)
     # a session's history read for the History view: (generation, sessionID, (historyEntries or None, problem))
     historyRead = Signal(int, object, object)
     # something double-clicked in the History view, ready to show: (generation, (sessionID, target), view)
@@ -4172,7 +4396,10 @@ class pglDatabaseViewer(QDialog):
                      ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
                      ("session.history(showProducts=True)", "historyProducts"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
-    RUN_VIEWS = (("Summary", "summary"), ("Settings", "settings"), ("Task code", "code"), ("Stimuli", "stimuli"), ("Calibrations", "calibrations"), ("Cache", "cache"), ("Storage", "storage"), None, ("run.print()", "print"), ("run.display()", "display"))
+    RUN_VIEWS = (("Summary", "summary"), None, ("Task code", "code"), None, ("Recording", "recording"), ("Stimuli", "stimuli"), ("Movies", "movies"), None, ("Settings", "settings"), ("Calibrations", "calibrations"),
+                 None, ("Storage", "storage"), ("Cache", "cache"), None, ("run.print()", "print"), ("run.display()", "display"))
+    # the run views a run may not have (the others always apply): its dropdown lists them only if it has them, once its session is loaded (runViewModes)
+    OPTIONAL_RUN_VIEWS = ("code", "recording", "stimuli", "movies", "calibrations")
     SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # what the workspace shows, chosen at the right of the second line: (label, view)
     CATALOG_VIEWS = (("Sessions", "sessions"), ("Pipelines", "pipelines"), ("Experiment plans", "plans"), ("Accounts", "accounts"))
@@ -4594,6 +4821,8 @@ class pglDatabaseViewer(QDialog):
         # sessions being loaded, each run's plot and printout once made, and the run the pane shows
         self.loadingSessions = set()
         self.runViews = {}
+        # the optional views each run has ((sessionID, runIndex): set of modes, see runViewModes), once its session is loaded
+        self.runModes = {}
         self.shownRun = None
         # the task last chosen in the Task code view, shown for other runs that have it
         self.codeTaskName = None
@@ -4630,6 +4859,8 @@ class pglDatabaseViewer(QDialog):
         self.runsReady.connect(self.receiveRuns, Qt.QueuedConnection)
         self.runUpdated.connect(self.receiveRunUpdate, Qt.QueuedConnection)
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
+        self.runRecordingReady.connect(self.receiveRunRecording, Qt.QueuedConnection)
+        self.runModesKnown.connect(self.receiveRunModes, Qt.QueuedConnection)
         self.historyRead.connect(self.receiveHistory, Qt.QueuedConnection)
         self.historyOutputReady.connect(self.receiveHistoryOutput, Qt.QueuedConnection)
         self.historyPartReady.connect(self.receiveHistoryPart, Qt.QueuedConnection)
@@ -5032,6 +5263,8 @@ class pglDatabaseViewer(QDialog):
         self.scanMatchState = {}
         self.readingScanMatches = set()
         self.runViews = {}
+        # the optional views each run has ((sessionID, runIndex): set of modes, see runViewModes), once its session is loaded
+        self.runModes = {}
         self.historyData, self.historyOutputs = {}, {}
         # History outputs being made ((generation, sessionID, target): showHistoryOutput), and for each session the target whose
         # output was abandoned because it was no longer shown (made again if the History view comes back to it: showHistory)
@@ -6460,6 +6693,8 @@ class pglDatabaseViewer(QDialog):
         summary already read for the scans column.
         """
         mode = self.viewSelector(runIndex).currentData()
+        # a run: the view last chosen if it has it, else its Summary; its dropdown lists only the views it has
+        if self.viewKind(runIndex) == "run": mode = self.runViewFor(sessionID, runIndex)
         # leaving the History view of a checkpoint whose steps waiting were changed here: save them first, or not (Cancel stays on it)
         if self.pendingEdits and (sessionID, runIndex, mode) != (next(iter(self.pendingEdits)), None, "historyGraph") and not self.confirmLeavePending():
             self.returnToPendingEdits()
@@ -6493,7 +6728,7 @@ class pglDatabaseViewer(QDialog):
         if view is not None:
             self.displayView(key, view)
             return
-        what = {"summary": "summary", "settings": "settings", "code": "task code", "stimuli": "stimuli", "calibrations": "calibrations"}.get(mode, f"{mode}()")
+        what = {"summary": "summary", "settings": "settings", "code": "task code", "stimuli": "stimuli", "calibrations": "calibrations", "recording": "recording", "movies": "movies"}.get(mode, f"{mode}()")
         self.showPaneMessage(f"Loading {self.viewKind(runIndex)} {what}…", self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
         settingsName = self.databaseSelector.currentText() or None
@@ -6792,7 +7027,9 @@ class pglDatabaseViewer(QDialog):
     @staticmethod
     def historyMovieBlocks(product, role, title=None):
         """Worker: blocks playing a product's movie (role) in place: the movie and, for a stimulus movie, its run's timeline
-        (pglActions.makeStimulusMovie), which says what each frame shows; the files are fetched into the cache."""
+        (pglActions.makeStimulusMovie), which says what each frame shows; the files are fetched into the cache. Extracted movie frames
+        (pglActions.extractMovieFrames: its matrix, role "frames") are shown frame by frame (productShownMovieBlocks)."""
+        if product.kind == "movieFrames": return pglDatabaseViewer.productShownMovieBlocks(product, title)
         record = next((item for item in product.metadata.get("runs") or [] if item.get("movieRole") == role), None)
         if record is None or not record.get("timelineRole"): raise ValueError(f"{role} has no timeline saved with it, so it cannot be played here.")
         path = product.getFile(role=role)
@@ -6804,6 +7041,118 @@ class pglDatabaseViewer(QDialog):
                  ("Display", f"{record['displayWidthPixels']}×{record['displayHeightPixels']}" + (f" at {record['refreshRate']:g} Hz" if record.get("refreshRate") else "")),
                  *((f"Task {task['taskName']}", f"{task['nTrials']} trials, {task['nSegments']} segments") for task in record.get("tasks") or [])]
         return [{"type": "header", "text": title}, {"type": "facts", "rows": facts}, {"type": "movie", "path": str(path), "timeline": timeline, "title": title}]
+
+    # =====================================================================
+    @staticmethod
+    def shownMovieRows(table):
+        """Worker: the rows of a table of movie frames shown (run.getMovieShowings, or an extractMovieFrames matrix's frame coordinates)
+        as plain dicts for _pglShownMoviePlayer, with missing values None (the matrix's -1 whole numbers and empty text)."""
+        import pandas as pd
+        whole = ("trialNum", "segmentNum", "stimulusNum", "refreshes", "frameCount", "movieFrame", "displayFrames", "showing", "runIndex", "frameWidthPixels", "frameHeightPixels")
+        rows = []
+        for record in table.to_dict("records"):
+            row = {}
+            for name, value in record.items():
+                if value is pd.NA or (isinstance(value, float) and value != value) or value == "" or (name in whole and isinstance(value, (int, float)) and value == -1): value = None
+                elif hasattr(value, "item"): value = value.item()
+                row[name] = value
+            rows.append(row)
+        return rows
+
+    # =====================================================================
+    @classmethod
+    def runShownMovieBlocks(cls, run, runIndex):
+        """Worker: blocks showing the movies a run showed, frame by frame (_pglShownMoviePlayer), from its recording
+        (run.getMovieShowings) and the movies saved with it (run.getMovieFile, fetched into the cache); [] if it showed none."""
+        table = run.getMovieShowings()
+        if table is None or not len(table): return []
+        files, missing = {}, []
+        for movieFile, rows in table.groupby("movieFile", sort=False):
+            first = rows.iloc[0]
+            path = run.getMovieFile(first)
+            if path is None or any(first[name] is None or first[name] != first[name] for name in ("widthPixels", "heightPixels", "fps")):
+                missing.append(str(first["movieName"]))
+                continue
+            frameCount = first["frameCount"] if first["frameCount"] == first["frameCount"] and first["frameCount"] is not None else int(rows["movieFrame"].max()) + 1
+            files[(None, movieFile)] = (str(path), int(first["widthPixels"]), int(first["heightPixels"]), float(first["fps"]), int(frameCount))
+        rows = cls.shownMovieRows(table)
+        for row in rows: row["runIndex"] = None
+        nTrials = len({row["trialNum"] for row in rows if row["trialNum"] is not None})
+        movies = table["movieFile"].nunique()
+        facts = [("Frames shown", f"{len(rows):,}, from {table['showing'].nunique()} showings of {movies} movie{'s' if movies != 1 else ''}, in {nTrials} trial{'s' if nTrials != 1 else ''}" + (f" of {rows[0]['taskName']}" if rows[0].get("taskName") else "")),
+                 ("Times", "from the start of the trial and segment, of the experiment (its first task, with the display delay), and on the experiment's clock (getSecs)")]
+        if missing: facts.append(("Not shown here", f"{', '.join(missing)}: not saved with the run, nor on this computer"))
+        return [{"type": "header", "text": f"Movies of run {runIndex}"}, {"type": "facts", "rows": facts}, {"type": "shownMovies", "rows": rows, "files": files}]
+
+    # =====================================================================
+    @classmethod
+    def productShownMovieBlocks(cls, product, title=None):
+        """Worker: blocks showing an extractMovieFrames product's frames one by one (_pglShownMoviePlayer), read from its matrix."""
+        import numpy as np
+        import pandas as pd
+        matrix = product.getMatrix("frames")
+        if matrix is None: raise ValueError("Its matrix of frames could not be read (see the warning).")
+        data = matrix.requireData()
+        table = pd.DataFrame({name: np.asarray(coordinate.values) for name, coordinate in data.coords.items() if coordinate.dims == ("frame",) and name != "frame"})
+        metadata = product.metadata
+        facts = [("Frames", f"{data.sizes['frame']:,}, {metadata.get('frameWidthPixels')}×{metadata.get('frameHeightPixels')} pixels (RGB), resampled by {metadata.get('resample')}"),
+                 *((f"Run {item['runIndex']}", f"{item['nFrames']:,} frames from {item['nShowings']} showings in {item['nTrials']} trials" + (f" of {item['taskName']}" if item.get("taskName") else "")) for item in metadata.get("runs") or [])]
+        return [{"type": "header", "text": title or product.label}, {"type": "facts", "rows": facts}, {"type": "shownMovies", "rows": cls.shownMovieRows(table), "matrix": data}]
+
+    # =====================================================================
+    @staticmethod
+    def runProducts(session, runIndex, kind):
+        """The session's current committed products of kind (e.g. "stimulusMovie") that cover a run, newest first: [(product, its record for the run)]."""
+        from .pglPipeline import pglActionStatus
+        found, names = [], set()
+        for entry in reversed(session.actionHistory or []):
+            if entry.actionStatus != pglActionStatus.SUCCESS: continue
+            for record in entry.actionProducts:
+                if record.get("kind") != kind or record.get("recordStatus") != "committed" or record.get("name") in names: continue
+                names.add(record.get("name"))
+                runRecord = next((item for item in (record.get("metadata") or {}).get("runs") or [] if isinstance(item, dict) and item.get("runIndex") == runIndex), None)
+                if runRecord is None: continue
+                with pglMessages.collectWarnings(): product = session.getProduct(productID=record["productID"])
+                if product is not None: found.append((product, runRecord))
+        return found
+
+    # =====================================================================
+    @classmethod
+    def runRecordingBlocks(cls, session, runIndex, *, full):
+        """Worker: what a run's recording (recording.h5) holds, as blocks: its frame times, display commands and movies, with buttons
+        to the views that show more (Recording, Movies). full (the Recording view) reads the file if what it
+        holds was not kept with the run (runs saved before it was), and lists the movies; else (the end of the Summary) it is not read."""
+        def plural(count, word): return f"{count:,} {word}{'' if count == 1 else 's'}"
+        run = session.runs[runIndex]
+        summary = run.recordingSummary(read=full)
+        blocks = [{"type": "header", "text": "Recording"}]
+        if summary is None: return blocks + [{"type": "facts", "rows": [("Recording", "None saved with this run (recording.h5)")]}]
+        facts = [("File", "recording.h5" + (f", {summary['sizeBytes'] / 1024**2:.1f} MB" if summary.get("sizeBytes") else "") + (f" ({summary['saveStatus']})" if summary.get("saveStatus") not in (None, "complete") else ""))]
+        known = summary["contentsKnown"]
+        if not known: facts.append(("Holds", "Not summarized when the run was saved: the Recording view reads the file to say"))
+        times = summary.get("frameTimes") or {}
+        if times:
+            text = f"{plural(times['frames'], 'frame')} presented" + (f", {times['notShown']:,} not shown" if times.get("notShown") else "")
+            if times.get("medianIntervalMs"): text += f"; median interval {times['medianIntervalMs']:.2f} ms, longest {times['longestIntervalMs']:.1f} ms"
+            if times.get("measured") is False: text += " (predicted times only: not measured)"
+            facts.append(("Frame times", text))
+        commands = summary.get("displayCommands")
+        if known: facts.append(("Display commands", f"{plural(commands['commands'], 'command')} over {plural(commands['frames'], 'frame')} ({commands['commandsPerFrame']:.1f} per frame): the display can be replayed (makeStimulusMovie)" if commands else "Not recorded (recordDisplayCommands was off), so the display cannot be replayed"))
+        movies = summary.get("movies") or {}
+        files = movies.get("files") or []
+        if known: facts.append(("Movies", "None shown" if not (movies.get("playbacks") or movies.get("draws")) else ", ".join(part for part in (plural(movies["playbacks"], "playback") if movies.get("playbacks") else "", f"{plural(movies['draws'], 'movie')} drawn by tasks" if movies.get("draws") else "") if part) + f", from {plural(len(files), 'file')}"))
+        stimulusMovies = cls.runProducts(session, runIndex, "stimulusMovie")
+        frameProducts = cls.runProducts(session, runIndex, "movieFrames")
+        if stimulusMovies: facts.append(("Stimulus movie", ", ".join(f"{product.label} ({product.name}): {record['widthPixels']}×{record['heightPixels']} at {record['fps']:g} fps; played in the History view" for product, record in stimulusMovies)))
+        if frameProducts: facts.append(("Frames extracted", ", ".join(f"{product.label} ({product.name}): {record['nFrames']:,} frames; shown in the History view" for product, record in frameProducts)))
+        blocks.append({"type": "facts", "rows": facts})
+        if full and files:
+            rows = [(Path(str(item.get("filename") or "")).name or "(unnamed)", f"{item.get('widthPixels')}×{item.get('heightPixels')}" + (f", {item['fps']:g} fps" if item.get("fps") else "") + (f", {item['durationSeconds']:.2f} s" if item.get("durationSeconds") else "") + (f"; shown {plural(item['times'], 'time')}" if item.get("times") else "")) for item in files]
+            blocks += [{"type": "subheader", "text": "Movie files", "detail": "as played"}, {"type": "facts", "rows": rows}]
+        buttons = [] if full else [("Recording", "Recording", "What the recording holds: frame times, display commands and the movies shown", "Show the Recording view", ("runView", "recording"))]
+        if not known or files: buttons.append(("Movies", "Movies", "Frame by frame, by trial and movie, with when each frame was shown and for how long", "Show the Movies view", ("runView", "movies")))
+        if buttons: blocks.append({"type": "buttons", "rows": buttons})
+        return blocks
 
     # =====================================================================
     LOG_LINES = 200  # the end of each log the History view shows (session.getLogs(tail=))
@@ -6870,8 +7219,9 @@ class pglDatabaseViewer(QDialog):
     def historyBlocks(self, blocks, layout, parent):
         """Lay out a view's blocks (viewPage): {"type": "header"} a title over a rule; "subheader" (with detail) a smaller one; "facts" rows
         of label and value (code: values in a fixed-width font); "code" Python source, highlighted; "settings" a widget made then (make(parent)); "buttons" rows of (button text, or None for none, name, detail,
-        tooltip, target), each button showing its target (showHistoryOutput; ("details", ...): showHistoryDetails; ("copy", text) copies text), in columns (default 1: each with its detail beside it);
-        "figures" [(figure, rows)]; "text" printed text (ANSI colors)."""
+        tooltip, target), each button showing its target (showHistoryOutput; ("details", ...): showHistoryDetails; ("copy", text) copies text; ("runView", mode)
+        shows the run in that view), in columns (default 1: each with its detail beside it); "figures" [(figure, rows)]; "movie" a stimulus movie played in
+        place (_pglMoviePlayer); "shownMovies" the movie frames a run showed, frame by frame (_pglShownMoviePlayer); "text" printed text (ANSI colors)."""
         from PySide6.QtWidgets import QGridLayout
         for block in blocks:
             kind = block["type"]
@@ -6942,6 +7292,7 @@ class pglDatabaseViewer(QDialog):
                         button.setObjectName("productButton")
                         button.setAutoDefault(False)
                         if target[0] == "copy": button.clicked.connect(partial(self.copyText, button, target[1]))
+                        elif target[0] == "runView": button.clicked.connect(partial(self.chooseRunView, target[1]))
                         else: button.clicked.connect(partial(self.showHistoryDetails, target[1:]) if target[0] == "details" else partial(self.showHistoryOutput, target))
                     button.setToolTip(tooltip)
                     if columns > 1:
@@ -6961,6 +7312,8 @@ class pglDatabaseViewer(QDialog):
                     layout.addWidget(canvas)
             elif kind == "movie":
                 layout.addWidget(_pglMoviePlayer(block, parent))
+            elif kind == "shownMovies":
+                layout.addWidget(_pglShownMoviePlayer(block, parent))
             elif kind == "problem":
                 note = QLabel(block["text"])
                 note.setObjectName("runProblem")
@@ -7903,6 +8256,134 @@ class pglDatabaseViewer(QDialog):
         """Load a session ahead (preloadSessionJob) if it, or one of its runs, is still shown."""
         if generation != self.sessionGeneration or self.shownRun is None or self.shownRun[0] != sessionID: return
         self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.preloadSessionJob, generation, sessionID, settingsName))
+        # a run's Summary: then its Recording section (read from the loaded session, as the database does not keep it)
+        key = self.shownRun
+        if self.viewKind(key[1]) == "run" and key[2] == "summary": self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.makeRunRecordingJob, generation, key, settingsName))
+
+    # =====================================================================
+    def makeRunRecordingJob(self, generation, key, settingsName):
+        """Worker: the Recording section a run's Summary ends with (runRecordingBlocks), from its session, loaded ahead (preloadIfShown)."""
+        sessionID, runIndex, _ = key
+        if generation != self.sessionGeneration or self.shownRun != key: return
+        try:
+            session = self.workerSession(generation, sessionID, settingsName)
+            with pglMessages.collectWarnings(), _pglThreadOutput.capture(StringIO()):
+                blocks = self.runRecordingBlocks(session, runIndex, full=False)
+        except Exception:
+            return  # the session could not be loaded or read: the views that need it say why
+        if (sessionID, runIndex) not in self.runModes: self.emitRunModes(generation, session, sessionID, runIndex)
+        try:
+            self.runRecordingReady.emit(generation, key, blocks)
+        except RuntimeError:
+            pass  # The viewer closed meanwhile.
+
+    # =====================================================================
+    @Slot(int, object, object)
+    def receiveRunRecording(self, generation, key, blocks):
+        """A run Summary's Recording section is ready: kept with the Summary (after what it prints), and shown if it is."""
+        if generation != self.sessionGeneration: return
+        self.runViews[(*key, "recording")] = blocks
+        view = self.runViews.get(key)
+        if view is None or view.get("problem"): return
+        self.runViews[key] = view = {**view, "after": blocks}
+        if self.shownRun == key and self.displayedKey == key:
+            scrolled = self.runDisplay.verticalScrollBar().value()
+            self.displayView(key, view)
+            self.runDisplay.verticalScrollBar().setValue(scrolled)
+
+    # =====================================================================
+    @staticmethod
+    def runViewModes(run):
+        """Worker: which of the optional run views (OPTIONAL_RUN_VIEWS) a loaded run has: "code" if code was saved for one of its
+        tasks, "stimuli" if one has a stimulus database, "recording" if it has a recording, "movies" if that showed movies (or does
+        not say: runs saved before it was summarized), and "calibrations" if display calibrations were chosen for it."""
+        modes, tasks = set(), list(run.tasks or [])
+        with pglMessages.collectWarnings(), _pglThreadOutput.capture(StringIO()):
+            for task in tasks:
+                try:
+                    if task.getSource() is not None:
+                        modes.add("code")
+                        break
+                except Exception:
+                    continue
+            if any(getattr(task, "stimulusDatabase", None) is not None for task in tasks): modes.add("stimuli")
+            summary = run.recordingSummary(read=False)
+            if summary is not None:
+                modes.add("recording")
+                movies = summary.get("movies") or {}
+                if not summary.get("contentsKnown") or movies.get("files") or movies.get("playbacks") or movies.get("draws"): modes.add("movies")
+            try:
+                if any(name and name != "None" for name in (getattr(run._getSavedState(), "calibrations", None) or {}).values()): modes.add("calibrations")
+            except Exception:
+                modes.add("calibrations")  # not known: listed, and its view says
+        return modes
+
+    # =====================================================================
+    def emitRunModes(self, generation, session, sessionID, runIndex):
+        """Worker: send which optional views a loaded run has (runViewModes) to receiveRunModes."""
+        try:
+            modes = self.runViewModes(session.runs[runIndex])
+        except Exception:
+            return  # not known: its dropdown keeps listing every view
+        try:
+            self.runModesKnown.emit(generation, (sessionID, runIndex), modes)
+        except RuntimeError:
+            pass  # The viewer closed meanwhile.
+
+    # =====================================================================
+    @Slot(int, object, object)
+    def receiveRunModes(self, generation, key, modes):
+        """The optional views a run has are known: its dropdown lists only those (if it is shown), and a view it does not have gives way to its Summary."""
+        if generation != self.sessionGeneration: return
+        self.runModes[key] = set(modes)
+        shown = self.shownRun
+        if shown is None or shown[:2] != key: return
+        if shown[2] in self.OPTIONAL_RUN_VIEWS and shown[2] not in modes: self.showView(*key)
+        else: self.updateRunViews(*key)
+
+    # =====================================================================
+    def updateRunViews(self, sessionID, runIndex):
+        """List in the run view dropdown only the views the run has (runModes: until its session is loaded, every view), with a separator
+        only between groups that each list something."""
+        selector, modes = self.runViewSelector, self.runModes.get((sessionID, runIndex))
+        view, model = selector.view(), selector.model()
+        # the groups between separators: (the separator's row, or None for the first; the rows of its views)
+        groups, separator, rows = [], None, []
+        for row in range(selector.count()):
+            if selector.itemData(row) is None:
+                groups.append((separator, rows))
+                separator, rows = row, []
+            else: rows.append(row)
+        groups.append((separator, rows))
+        listedBefore = False
+        for separator, rows in groups:
+            listed = 0
+            for row in rows:
+                hidden = modes is not None and selector.itemData(row) in self.OPTIONAL_RUN_VIEWS and selector.itemData(row) not in modes
+                view.setRowHidden(row, hidden)
+                model.item(row).setEnabled(not hidden)
+                listed += not hidden
+            if separator is not None: view.setRowHidden(separator, not (listed and listedBefore))
+            listedBefore = listedBefore or bool(listed)
+
+    # =====================================================================
+    def runViewFor(self, sessionID, runIndex):
+        """The view to show a run in: the one last chosen, or its Summary if the run does not have that one (runModes). The dropdown
+        lists the run's views (updateRunViews) and is set to it, without changing the choice remembered."""
+        wanted = self.preferences.value("runView") or self.runViewSelector.currentData() or "summary"
+        modes = self.runModes.get((sessionID, runIndex))
+        mode = "summary" if modes is not None and wanted in self.OPTIONAL_RUN_VIEWS and wanted not in modes else wanted
+        self.updateRunViews(sessionID, runIndex)
+        index = self.runViewSelector.findData(mode)
+        if index < 0: mode, index = "summary", self.runViewSelector.findData("summary")
+        with QSignalBlocker(self.runViewSelector): self.runViewSelector.setCurrentIndex(index)
+        return mode
+
+    # =====================================================================
+    def chooseRunView(self, mode):
+        """Show the shown run in another view (a button's ("runView", mode)): its dropdown set to it (changeView shows it)."""
+        index = self.runViewSelector.findData(mode)
+        if index >= 0 and self.runViewSelector.currentIndex() != index: self.runViewSelector.setCurrentIndex(index)
 
     # =====================================================================
     def changeView(self, kind):
@@ -7951,6 +8432,8 @@ class pglDatabaseViewer(QDialog):
             return
         kind = self.viewKind(runIndex)
         output, figures, problems = StringIO(), [], []
+        # the run's optional views, so its dropdown lists only those it has
+        if kind == "run" and (sessionID, runIndex) not in self.runModes: self.emitRunModes(generation, session, sessionID, runIndex)
         if kind == "scan":
             # every parameter the scan's metadata records, or its recorded DICOM header, without reading its image file
             try:
@@ -8034,6 +8517,17 @@ class pglDatabaseViewer(QDialog):
                 tasks, problem = [], f"Could not read the stimuli of run {runIndex}: {pglMessages.formatError(error)}"
             if not tasks and not problem: problem = f"None of run {runIndex}'s tasks saved a stimulus database (task.stimulusDatabase), so there are no stimuli to show."
             self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "stimuli": tasks, "zone": zone})
+            return
+        if kind == "run" and mode in ("recording", "movies"):
+            # what the run's recording holds, or the movies it showed, frame by frame
+            blocks, problem = [], ""
+            try:
+                with pglMessages.collectWarnings() as warned, _pglThreadOutput.capture(output):
+                    blocks = self.runRecordingBlocks(session, runIndex, full=True) if mode == "recording" else self.runShownMovieBlocks(target, runIndex)
+                if not blocks and mode == "movies": problem = " ".join(str(warning) for warning in warned) or f"Run {runIndex} showed no movies."
+            except Exception as error:
+                problem = f"Could not show the {'recording' if mode == 'recording' else 'movies'} of run {runIndex}: {pglMessages.formatError(error)}"
+            self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "blocks": blocks})
             return
         if mode == "print":
             try:
@@ -8413,6 +8907,8 @@ class pglDatabaseViewer(QDialog):
         if generation != self.sessionGeneration: return
         # not read because the connection is lost: not kept (it is read again when asked for), and the pane keeps what it showed
         if view.get("problem") and self.keepShownView(key, view["problem"]): return
+        # a run Summary whose Recording section is already made (receiveRunRecording): it ends with it
+        if key[2] == "summary" and (*key, "recording") in self.runViews and not view.get("problem"): view = {**view, "after": self.runViews[(*key, "recording")]}
         self.runViews[key] = view
         if self.shownRun == key: self.displayView(key, view)
 
@@ -8547,6 +9043,7 @@ class pglDatabaseViewer(QDialog):
         printed.setTextInteractionFlags(Qt.TextSelectableByMouse)
         printed.setContentsMargins(8, 0, 8, 0)
         layout.addWidget(printed)
+        if view.get("after"): self.historyBlocks(view["after"], layout, details)
         layout.addStretch()
         return details
 
