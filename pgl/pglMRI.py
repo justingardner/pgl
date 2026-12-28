@@ -6621,12 +6621,10 @@ class pglMRITransforms:
                 axis.grid(True, alpha=0.2)
                 axis.legend(loc="best", fontsize=8)
 
-            labels = [
-                f"{index}: {name}" + (" [reference]" if index == referenceScanIndex else "")
-                for index, name in zip(summary["scanIndices"], summary["scanNames"])
-            ]
+            # short labels (scan names can be long enough to squeeze the plots into a corner)
+            labels = [f"scan {index}" + ("\n(reference)" if index == referenceScanIndex else "") for index in summary["scanIndices"]]
             axes[-1].set_xticks(positions)
-            axes[-1].set_xticklabels(labels, rotation=25, ha="right")
+            axes[-1].set_xticklabels(labels, rotation=0, ha="center")
             axes[-1].set_xlabel("MRI scans in selected order (zero-based session.mri.scans indices)")
             axes[-1].set_xlim(-0.5, max(0.5, len(positions) - 0.5))
 
