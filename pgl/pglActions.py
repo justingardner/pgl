@@ -1081,9 +1081,10 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
                 for parent in manifest.parents:
                     if not (parent / _pglCache.INDEX_NAME).is_file(): continue
                     cache, parts = _pglCache.at(parent), manifest.relative_to(parent).parts
-                    if len(parts) > 3 and parts[1] == "sessions": area = "/".join(parts[:3])
-                    elif len(parts) > 2 and parts[0] == "unsaved": area = "/".join(parts[:2])
-                    else: break
+                    # an unsaved area first: one made from a session is inside that session's folder
+                    area = cache.unsavedAreaOf(cache.root.joinpath(*parts)) if cache is not None else None
+                    if area is None and len(parts) > 3 and parts[1] == "sessions": area = "/".join(parts[:3])
+                    if area is None: break
                     if cache is not None: return cache, area, cache.path(f"{area}/derived/notebooks/{name}")
                     break
             try:

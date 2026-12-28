@@ -3644,9 +3644,10 @@ class pglSession(pglActionable, pglHelp):
     def _workingFolder(self, name):
         """A new folder of its own for files an action makes for this session (name says what, e.g. "steadyState"), in the
         session's working folder in the cache: one unsaved area (_pglCache.newUnsavedArea) for everything made for the checkpoint
-        this session will be saved as. It is <cacheDir>/unsaved/<database>-fromSession000005-1 for a session loaded from (or
-        saved to) a database, else newSession-1; the cache is the one the session was loaded through, else the default
-        database settings' cacheDir. When the session is saved, the files saved with it are linked into its checkpoint's
+        this session will be saved as. For a session loaded from (or saved to) a database it is inside that session's own
+        folder, <cacheDir>/<database>/sessions/session000005/unsaved/1, so work never saved is found and cleared with the
+        session it came from; else <cacheDir>/newSessions/newSession-1. The cache is the one the session was loaded through,
+        else the default database settings' cacheDir. When the session is saved, the files saved with it are linked into its checkpoint's
         folder (pglDatabase._cacheSavedLocalFiles) and the area is removed once this process ends; work after that goes in a
         new working folder, named for the checkpoint saved. The folder returned (a Path, name-<random>) is the caller's alone,
         so it may remove it. Raises ValueError if there is no usable cache (cacheDir in the database settings)."""
@@ -3679,9 +3680,9 @@ class pglSession(pglActionable, pglHelp):
         key = (str(cache.root), self.sessionID)
         working = getattr(self, "_workingCacheArea", None)
         if working is not None and working[0] == key and cache.path(working[1]).is_dir(): return cache, working[1]
-        if self.sessionID is None: name, purpose = "newSession", "files made for a new session"
-        else: name, purpose = f"{database + '-' if database else ''}fromSession{self.sessionID:06d}", f"files made for the checkpoint after session {self.sessionID}"
-        area, _ = cache.newUnsavedArea(purpose, name=name)
+        if self.sessionID is None: area, _ = cache.newUnsavedArea("files made for a new session", name="newSession")
+        elif database is None: area, _ = cache.newUnsavedArea(f"files made for the checkpoint after session {self.sessionID}", name=f"fromSession{self.sessionID:06d}")
+        else: area, _ = cache.newUnsavedArea(f"files made for the checkpoint after session {self.sessionID}", sessionArea=_pglCache.sessionArea(database, self.sessionID))
         self._workingCacheArea = (key, area)
         return cache, area
 

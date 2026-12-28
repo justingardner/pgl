@@ -4927,7 +4927,7 @@ class pglDatabaseViewer(QDialog):
                                            buttonText={"session": "Delete session…", "downstream": "Delete downstream…", "lineage": "Delete lineage…"})
         self.storageShown, self.storagePlan = None, None
         # the session the Cache view shows, and the cache areas of each of its groups (to clear)
-        self.cacheShown, self.cacheGroupAreas = None, {}
+        self.cacheShown, self.cacheGroupAreas, self.cacheGroupUnsaved = None, {}, {}
         # the History view: the session's actions and their products, with what a double-click shows below
         self.historyGraph = _pglHistoryGraph()
         self.historyGraph.boxClicked.connect(self.showHistoryDetails)
@@ -8111,7 +8111,7 @@ class pglDatabaseViewer(QDialog):
         if runIndex is None: self.updateSessionViews(sessionID)
         self.setPaneTitle("Cache", selector=self.viewSelector(runIndex))
         self.paneStack.setCurrentWidget(self.cachePage)
-        self.cacheShown, self.cacheGroupAreas = sessionID, {}
+        self.cacheShown, self.cacheGroupAreas, self.cacheGroupUnsaved = sessionID, {}, {}
         self.cacheHeading.setText(f"Cache used by session {sessionID} and its lineage")
         for title, size, button in self.cacheGroupRows.values(): size.setText(""); button.setEnabled(False)
         self.clearCacheButton.setEnabled(False)
@@ -8189,8 +8189,19 @@ class pglDatabaseViewer(QDialog):
         raw, isRaw, downstream, lineage = self.sessionLineage(sessionID)
         members = {"session": [sessionID], "downstream": downstream, "lineage": lineage}
         entries = {number: entryOf(number) for number in lineage + [sessionID]}
-        self.cacheGroupAreas = {key: [entries[number]["area"] for number in numbers if entries[number] is not None] for key, numbers in members.items()}
-        totals = {key: sum(entries[number]["bytes"] for number in numbers if entries[number] is not None) for key, numbers in members.items()}
+        # work made from each session and never saved (in use, or orphaned when its process ended), kept in the session's folder
+        unsavedBy = {}
+        for entry in summary["areas"]:
+            if entry["kind"] == "unsaved" and entry.get("origin"): unsavedBy.setdefault(entry["origin"], []).append(entry)
+        def areaOfNumber(number):
+            if namespace is not None: return _pglCache.sessionArea(namespace, number)
+            return entries[number]["area"] if entries[number] is not None else None
+        unsaved = {number: unsavedBy.get(areaOfNumber(number), []) for number in entries}
+        def present(number): return entries[number] is not None or bool(unsaved[number])
+        def sizeOf(number): return (entries[number]["bytes"] if entries[number] is not None else 0) + sum(entry["bytes"] for entry in unsaved[number])
+        self.cacheGroupAreas = {key: [areaOfNumber(number) for number in numbers if present(number)] for key, numbers in members.items()}
+        self.cacheGroupUnsaved = {key: [entry for number in numbers for entry in unsaved[number]] for key, numbers in members.items()}
+        totals = {key: sum(sizeOf(number) for number in numbers if present(number)) for key, numbers in members.items()}
 
         def count(numbers): return f"{len(numbers)} session{'s' if len(numbers) != 1 else ''}"
         rawText = f"raw session {raw}" if isRaw else f"session {raw} (the earliest read)"
@@ -8212,19 +8223,27 @@ class pglDatabaseViewer(QDialog):
             title = _pglCache.areaTitle(entry, databases=databases)
             if number in known: title += f" · {known[number][0]} · {', '.join(known[number][1]['subjects'] or [])}"
             return title
+        width = _pglCache.areaColumnWidth([entry for entry in entries.values() if entry is not None] + [entry for listed in unsaved.values() for entry in listed], items=True)
+
+        def sessionLines(number):
+            """A session's files, then the unsaved work made from it (indented below it)."""
+            entry = entries[number]
+            if entry is not None: lines = _pglCache.areaLines(entry, title=sessionTitle(number, entry), width=width, items=True, indent="    ")
+            else: lines = [f"    {sessionTitle(number, {'area': areaOfNumber(number), 'kind': 'session', 'label': {}})} — no files of its own cached"]
+            for work in unsaved[number]: lines += _pglCache.areaLines(work, title=_pglCache.areaTitle(work), width=width, items=True, indent="        ")
+            return lines
         rest = [number for number in lineage if number != sessionID and number not in downstream]
         sections = ((f"This session: session {sessionID}", [sessionID]), (f"Downstream of session {sessionID}", downstream),
                     (f"The rest of the lineage from {rawText} (upstream and other branches)", rest))
-        width = _pglCache.areaColumnWidth([entry for entry in entries.values() if entry is not None], items=True)
         line = "─" * 56
         blocks = []
         for heading, numbers in sections:
-            cached = [number for number in numbers if entries[number] is not None]
+            cached = [number for number in numbers if present(number)]
             # each section between rules, then its sessions (a blank line between them)
-            parts = [["\x1b[1m" + line, f"{heading} — {_pglCache.formatBytes(sum(entries[number]['bytes'] for number in cached))}", line + "\x1b[0m"]]
+            parts = [["\x1b[1m" + line, f"{heading} — {_pglCache.formatBytes(sum(sizeOf(number) for number in cached))}", line + "\x1b[0m"]]
             if not numbers: parts.append(["    No sessions."])
-            parts += [_pglCache.areaLines(entries[number], title=sessionTitle(number, entries[number]), width=width, items=True, indent="    ") for number in cached]
-            empty = [str(number) for number in numbers if entries[number] is None]
+            parts += [sessionLines(number) for number in cached]
+            empty = [str(number) for number in numbers if not present(number)]
             if empty: parts.append([f"    Nothing in the cache for session{'s' if len(empty) != 1 else ''} {', '.join(empty)}."])
             blocks.append("\n".join(parts[0]) + "\n" + "\n\n".join("\n".join(part) for part in parts[1:]))
         self.cacheText.setText(self.ansiToHtml("\n\n".join(blocks)))
@@ -8237,7 +8256,13 @@ class pglDatabaseViewer(QDialog):
         numbers = ", ".join(str(int(area.rsplit("session", 1)[1])) for area in areas)
         what = {"session": f"session {self.cacheShown}'s cache folder", "downstream": f"the cache folders of the sessions downstream of session {self.cacheShown}",
                 "lineage": f"the cache folders of every session in session {self.cacheShown}'s lineage"}[key]
-        answer = QMessageBox.question(self, "Clear cache", f"Remove {what}, with everything in them?\n\nSessions: {numbers}\n\nTheir files are downloaded again when next needed.")
+        work = self.cacheGroupUnsaved.get(key) or []
+        inUse = sum(entry.get("state") == "inUse" for entry in work)
+        workText = ""
+        if work:
+            workText = (f"\n\nThis includes {len(work)} folder{'s' if len(work) != 1 else ''} of work made from them and never saved"
+                        + (f"; {inUse} still in use by a running process {'is' if inUse == 1 else 'are'} kept." if inUse else "."))
+        answer = QMessageBox.question(self, "Clear cache", f"Remove {what}, with everything in them?\n\nSessions: {numbers}{workText}\n\nTheir files are downloaded again when next needed.")
         if answer != QMessageBox.Yes: return
         self.runCacheClear(cache, areas)
 

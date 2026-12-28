@@ -2386,12 +2386,16 @@ class _pglCache:
     session, by revision (matrices/matrix-<revision>), so that reading them
     later needs no download. A bundle is indexed, and removed by the limits,
     as one item (kind "matrix"). Other areas:
-    unsaved/<name>/ for files made for a session not yet saved: each
-    session's working folder (pglSession._workingFolder), e.g.
-    unsaved/lagavulin-fromSession000005-1 for the checkpoint after session 5
-    or unsaved/newSession-1, where its actions keep their files (DICOM
-    conversions, motion correction, logs, ...); localFiles/ for files that are
-    not from a database; and toolLogs/ for external tools' logs.
+    unsaved areas, for files made for a session not yet saved: each
+    session's working folder (pglSession._workingFolder), where its actions
+    keep their files (DICOM conversions, motion correction, logs, ...). One
+    made from a saved session is inside that session's folder, e.g.
+    lagavulin/sessions/session000005/unsaved/1 for the checkpoint after
+    session 5, so work never saved is found (and cleared) with the session it
+    came from; one for a new session is newSessions/newSession-1. (Earlier
+    versions kept them all in unsaved/<name>, still recognized.) Also
+    localFiles/ for files that are not from a database, and toolLogs/ for
+    external tools' logs.
 
     An index (pglCache.sqlite) records each file's area, size, SHA-256 and
     last use. A file is hashed once, when it is added, and trusted afterwards
@@ -2399,7 +2403,8 @@ class _pglCache:
     linked rather than copied. Limits (pglCache.json, set from the database
     viewer) remove the least recently used files when adding one would
     exceed them; the file just added is always kept, and unsaved areas (the
-    only copy of their files) are never removed.
+    only copy of their files) are never removed by them. Clearing (clear())
+    keeps an unsaved area while the process that made it runs.
 
     One instance per cache folder and process (at()); safe to use from any
     thread and alongside other processes using the same folder.
@@ -2746,8 +2751,36 @@ class _pglCache:
         return f"{namespace}/sessions/session{sessionID:06d}"
 
     # =====================================================================
-    # top-level folders of the cache that are not databases
-    RESERVED_FOLDERS = ("unsaved", "localFiles", "toolLogs")
+    # top-level folders of the cache that are not databases (unsaved: where earlier versions kept every unsaved area)
+    RESERVED_FOLDERS = ("newSessions", "unsaved", "localFiles", "toolLogs")
+    # unsaved areas for sessions not made from a saved one (new sessions, matrices being saved)
+    NEW_SESSIONS_FOLDER = "newSessions"
+
+    # =====================================================================
+    @staticmethod
+    def _unsavedAreaOfParts(parts):
+        """The unsaved area a cache-relative path (split at /) is in, or None: <database>/sessions/session000005/unsaved/<n>,
+        newSessions/<name>, or unsaved/<name> (earlier versions)."""
+        if len(parts) >= 5 and parts[1] == "sessions" and re.fullmatch(r"session\d{6}", parts[2]) and parts[3] == "unsaved": return "/".join(parts[:5])
+        if len(parts) >= 2 and parts[0] in ("newSessions", "unsaved"): return "/".join(parts[:2])
+        return None
+
+    # =====================================================================
+    @classmethod
+    def isUnsavedArea(cls, area):
+        """Whether area (as the index names it) is an unsaved area (see newUnsavedArea)."""
+        return isinstance(area, str) and cls._unsavedAreaOfParts(area.split("/")) == area
+
+    # =====================================================================
+    @classmethod
+    def originArea(cls, area):
+        """The session area an unsaved area was made from (<database>/sessions/session000005), or None (a new session's).
+        Earlier versions' unsaved/<database>-fromSession000005-1 count as made from that session too."""
+        if not cls.isUnsavedArea(area): return None
+        parts = area.split("/")
+        if len(parts) == 5: return "/".join(parts[:3])
+        legacy = re.fullmatch(r"(.+)-fromSession(\d{6})-\d+", parts[1]) if parts[0] == "unsaved" else None
+        return f"{legacy.group(1)}/sessions/session{legacy.group(2)}" if legacy else None
 
     # =====================================================================
     def databaseFolder(self, key, name, *, legacy=None):
@@ -2819,26 +2852,30 @@ class _pglCache:
             (area, json.dumps(label, sort_keys=True, default=str), time.time())))
 
     # =====================================================================
-    def newUnsavedArea(self, purpose, name="newSession"):
+    def newUnsavedArea(self, purpose, name="newSession", *, sessionArea=None):
         """A folder for files made for a session that is not saved yet (e.g. a session's working folder, see
         pglSession._workingFolder): returns (area, path).
 
-        It is named name-1, name-2, ... (e.g. unsaved/lagavulin-fromSession000005-1, unsaved/newSession-1), the first number
-        not in use, made at once so that processes sharing the cache never get the same folder. purpose says what it is for
-        (in summary()). Its files are linked into the session's folder when it is saved (see adoptLocalFile); the folder is
-        removed once it is saved and the process that made it has ended. One never saved is listed by summary() until cleared.
+        With sessionArea (the saved session it is made from, see sessionArea()), it is inside that session's folder:
+        <sessionArea>/unsaved/1, /2, ...; otherwise newSessions/name-1, name-2, ... (e.g. newSessions/newSession-1). The
+        first number not in use is taken, made at once so that processes sharing the cache never get the same folder.
+        purpose says what it is for (in summary()). Its files are linked into the saved session's folder when it is saved
+        (see adoptLocalFile); the folder is removed once it is saved and the process that made it has ended. One never
+        saved is listed by summary() (orphaned once its process has ended) until cleared, with its session or by itself.
         """
         import time
-        base = re.sub(r"[^A-Za-z0-9_-]+", "_", name or "").strip("_-")[:80] or "newSession"
+        if sessionArea is not None: parent, prefix = self.path(f"{sessionArea}/unsaved"), ""
+        else: parent, prefix = self.path(self.NEW_SESSIONS_FOLDER), (re.sub(r"[^A-Za-z0-9_-]+", "_", name or "").strip("_-")[:80] or "newSession") + "-"
+        parent.mkdir(parents=True, exist_ok=True)
         number = 1
         while True:
-            area = f"unsaved/{base}-{number}"
-            path = self.path(area)
+            path = parent / f"{prefix}{number}"
             try:
-                path.mkdir(parents=True, exist_ok=False)
+                path.mkdir(exist_ok=False)
                 break
             except FileExistsError:
                 number += 1
+        area = path.relative_to(self.root).as_posix()
         self._db().execute("INSERT OR REPLACE INTO areas (area, label, ownerPID, saved, created) VALUES (?, ?, ?, 0, ?)",
                            (area, json.dumps({"purpose": purpose}), os.getpid(), time.time()))
         return area, path
@@ -2850,7 +2887,9 @@ class _pglCache:
             parts = Path(path).absolute().relative_to(self.root).parts
         except ValueError:
             return None
-        return f"unsaved/{parts[1]}" if len(parts) > 2 and parts[0] == "unsaved" else None
+        # a path inside the area, not the area's folder itself
+        area = self._unsavedAreaOfParts(list(parts))
+        return area if area is not None and len(parts) > len(area.split("/")) else None
 
     # =====================================================================
     def adoptLocalFile(self, localPath, relative, *, area, sha256, size):
@@ -2971,7 +3010,7 @@ class _pglCache:
         if limits["sessionLimitBytes"] is not None:
             areas = [area] if area is not None else [row[0] for row in db.execute("SELECT DISTINCT area FROM files")]
             for each in areas:
-                if each.startswith("unsaved/"): continue
+                if self.isUnsavedArea(each): continue
                 rows = db.execute("SELECT path, size FROM files WHERE area = ? ORDER BY lastUsed", (each,)).fetchall()
                 total = sum(size for _, size in rows)
                 for relative, size in rows:
@@ -2986,7 +3025,7 @@ class _pglCache:
                 group = groups.setdefault(key, {"size": size, "lastUsed": 0, "paths": [], "pinned": False})
                 group["lastUsed"] = max(group["lastUsed"], lastUsed)
                 group["paths"].append(relative)
-                if relative == keep or each.startswith("unsaved/"): group["pinned"] = True
+                if relative == keep or self.isUnsavedArea(each): group["pinned"] = True
             total = sum(group["size"] for group in groups.values())
             for group in sorted(groups.values(), key=lambda group: group["lastUsed"]):
                 if total <= limits["totalLimitBytes"]: break
@@ -3006,20 +3045,27 @@ class _pglCache:
         "categories": {name: [count, bytes]}, "items": {name: [[item,
         bytes]]} (each item of a category, e.g. an MRI scan's folder, as a
         path within the area), "strays": [[path, bytes]]}], "strays": [[path,
-        bytes]]} (strays outside any area).
+        bytes]]} (strays outside any area). An unsaved area also has "origin"
+        (the session area it was made from, or None) and "state": "inUse" (its
+        process runs), "saved" (removed once its process ends) or "orphaned"
+        (never saved, and its process has ended: nothing can save it now).
         """
         import stat
         import time
         if not self.root.exists():
             return {"root": str(self.root), "diskBytes": 0, "limits": self.limits(), "areas": [], "strays": []}
         db = self._db()
-        labels = {area: (json.loads(label) if label else {}) for area, label in db.execute("SELECT area, label FROM areas")}
+        rows = db.execute("SELECT area, label, ownerPID, saved FROM areas").fetchall()
+        labels = {area: (json.loads(label) if label else {}) for area, label, _, _ in rows}
+        owners = {area: (ownerPID, bool(saved)) for area, _, ownerPID, saved in rows}
         areas, strays, seen, diskBytes = {}, [], set(), 0
         now = time.time()
 
         def areaOf(parts):
+            # an unsaved area first: one made from a session is inside that session's folder
+            unsaved = self._unsavedAreaOfParts(parts[:-1])
+            if unsaved is not None: return unsaved, "unsaved"
             if len(parts) >= 3 and parts[1] == "sessions" and re.fullmatch(r"session\d{6}", parts[2]): return "/".join(parts[:3]), "session"
-            if len(parts) >= 2 and parts[0] == "unsaved": return "/".join(parts[:2]), "unsaved"
             if parts[0] in ("localFiles", "toolLogs"): return parts[0], parts[0]
             return None, None
 
@@ -3057,6 +3103,7 @@ class _pglCache:
                     counts[0] += 1
         for entry in areas.values():
             entry.pop("_groups")
+            if entry["kind"] == "unsaved": entry.update(origin=self.originArea(entry["area"]), state=self._unsavedState(*owners.get(entry["area"], (None, False))))
             entry["items"] = {category: sorted([item, size] for item, size in items.items()) for category, items in entry["items"].items()}
         order = {"session": 0, "unsaved": 1, "localFiles": 2, "toolLogs": 3}
         return {"root": str(self.root), "diskBytes": diskBytes, "limits": self.limits(),
@@ -3067,7 +3114,9 @@ class _pglCache:
     def _category(kind, inArea):
         """(category, what counts as one item) for a file within an area."""
         parts = inArea.split("/")
-        if kind != "session": return {"unsaved": "Unsaved session files", "localFiles": "Files not from a database", "toolLogs": "External tool logs"}[kind], "/".join(parts[:2])
+        # in an unsaved area, each action's working folder is one item
+        if kind == "unsaved": return "Unsaved session files", parts[0]
+        if kind != "session": return {"localFiles": "Files not from a database", "toolLogs": "External tool logs"}[kind], "/".join(parts[:2])
         if parts[0] == "derived": return "Derived files", inArea
         if parts[0] == "matrices" and len(parts) > 2: return "Data matrices", "/".join(parts[:2])
         if parts[:3] == ["files", "mri", "scans"] and len(parts) > 4: return "MRI scans", "/".join(parts[:4])
@@ -3078,39 +3127,77 @@ class _pglCache:
 
     # =====================================================================
     def clear(self, areas=None):
-        """Remove areas (e.g. a session's folder, with everything in it), or with None everything in the cache folder; returns bytes freed."""
-        import shutil
+        """Remove areas (e.g. a session's folder, with everything in it, including work made from it and never saved), or with
+        None everything in the cache folder; returns bytes freed.
+
+        Unsaved areas whose process still runs (an action working, or a session not saved yet) are kept, with a message.
+        """
         if not self.root.exists(): return 0
         self.waitForBackground()
         db = self._db()
         if areas is None:
             targets = [path for path in self.root.iterdir() if not (path.name.startswith(self.INDEX_NAME) or path.name == self.SETTINGS_NAME)]
         else:
+            # with a session's folder, the work made from it that earlier versions kept in unsaved/<database>-fromSession...
+            legacy = self.root / "unsaved"
+            areas = list(areas) + ([f"unsaved/{path.name}" for path in legacy.iterdir() if path.is_dir() and self.originArea(f"unsaved/{path.name}") in areas] if legacy.is_dir() else [])
             targets = [self.path(area) for area in areas]
-        freed = 0
-        for target in targets:
-            freed += self._sizeOf(target)
-            if target.is_dir() and not target.is_symlink(): shutil.rmtree(target, ignore_errors=True)
-            else:
-                try: os.unlink(target)
-                except OSError: pass
+        kept = self.unsavedAreasInUse()
+        keptPaths = {self.path(area) for area in kept}
+        freed = sum(self._removeKeeping(target, keptPaths) for target in targets)
+        # the index rows of what was removed: the areas, and the unsaved areas inside them, except those kept
+        removed = [row[0] for row in db.execute("SELECT area FROM areas").fetchall() if row[0] not in kept and (areas is None or any(row[0] == area or row[0].startswith(area + "/") for area in areas))]
         if areas is None:
-            db.execute("DELETE FROM files")
-            db.execute("DELETE FROM areas")
+            db.execute("DELETE FROM files WHERE area NOT IN (SELECT value FROM json_each(?))", (json.dumps(sorted(kept)),))
         else:
             for area in areas:
-                db.execute("DELETE FROM files WHERE area = ?", (area,))
-                db.execute("DELETE FROM areas WHERE area = ?", (area,))
+                db.execute("DELETE FROM files WHERE (area = ? OR substr(area, 1, ?) = ?) AND area NOT IN (SELECT value FROM json_each(?))", (area, len(area) + 1, area + "/", json.dumps(sorted(kept))))
+        for area in removed: db.execute("DELETE FROM areas WHERE area = ?", (area,))
+        inside = [area for area in kept if areas is None or any(area.startswith(each + "/") or area == each for each in areas)]
+        if inside:
+            pglMessages.message(f"Kept {len(inside)} unsaved folder{'s' if len(inside) != 1 else ''} still in use by a running process: {', '.join(sorted(inside))}.")
         with self._lock:
             self._verified.clear()
             self._touched.clear()
         for area in areas or ():
-            # remove the database's folder too once its last session is gone
+            # remove the database's folder too once its last session is gone (and an unsaved area's folders once empty)
             parent = self.path(area).parent
-            for folder in (parent, parent.parent):
+            for folder in (parent, parent.parent, parent.parent.parent):
+                if folder == self.root: break
                 try: folder.rmdir()
                 except OSError: break
         return freed
+
+    # =====================================================================
+    def _removeKeeping(self, target, kept):
+        """Remove a file or folder, except the folders in kept (and what leads to them); returns bytes freed."""
+        import shutil
+        if target in kept: return 0
+        if target.is_dir() and not target.is_symlink():
+            if any(target in path.parents for path in kept):
+                freed = 0
+                for child in list(target.iterdir()): freed += self._removeKeeping(child, kept)
+                return freed
+            freed = self._sizeOf(target)
+            shutil.rmtree(target, ignore_errors=True)
+            return freed
+        freed = self._sizeOf(target)
+        try: os.unlink(target)
+        except OSError: pass
+        return freed
+
+    # =====================================================================
+    def unsavedAreasInUse(self):
+        """The unsaved areas whose process still runs (set of areas): kept by clear(), saved or not, since the process may still read them."""
+        rows = self._db().execute("SELECT area, ownerPID FROM areas").fetchall()
+        return {area for area, ownerPID in rows if self.isUnsavedArea(area) and ownerPID is not None and self._processAlive(ownerPID)}
+
+    # =====================================================================
+    @classmethod
+    def _unsavedState(cls, ownerPID, saved):
+        """An unsaved area's state (see summary()) from its process and whether it was saved."""
+        if ownerPID is not None and cls._processAlive(ownerPID): return "inUse"
+        return "saved" if saved else "orphaned"
 
     # =====================================================================
     @staticmethod
@@ -3150,7 +3237,11 @@ class _pglCache:
             return title + (f" ({label['checkpointName']})" if label.get("checkpointName") else "")
         if entry["kind"] == "unsaved":
             purpose = label.get("purpose", "files")
-            return f"Unsaved session: {purpose}"
+            state = {"inUse": "in use", "saved": "saved (removed when its process ends)", "orphaned": "orphaned: its process ended without saving it"}.get(entry.get("state"), "")
+            origin = entry.get("origin")
+            if origin is not None: title = f"Unsaved work from session {int(origin.rsplit('session', 1)[1])} (folder {entry['area'].rsplit('/', 1)[1]}): {purpose}"
+            else: title = f"Not saved: {purpose}"
+            return title + (f" [{state}]" if state else "")
         return {"localFiles": "Files not from a database", "toolLogs": "External tool logs"}[entry["kind"]]
 
     # =====================================================================
@@ -3241,11 +3332,15 @@ class _pglCache:
         import shutil
         import time
         db = self._db()
-        for area, ownerPID in db.execute("SELECT area, ownerPID FROM areas WHERE area LIKE 'unsaved/%' AND saved = 1").fetchall():
-            if ownerPID is not None and self._processAlive(ownerPID): continue
+        for area, ownerPID in db.execute("SELECT area, ownerPID FROM areas WHERE saved = 1").fetchall():
+            if not self.isUnsavedArea(area) or (ownerPID is not None and self._processAlive(ownerPID)): continue
             shutil.rmtree(self.path(area), ignore_errors=True)
             db.execute("DELETE FROM files WHERE area = ?", (area,))
             db.execute("DELETE FROM areas WHERE area = ?", (area,))
+            # a session's unsaved/ folder, once its last area is gone
+            if self.originArea(area) is not None:
+                try: self.path(area).parent.rmdir()
+                except OSError: pass
         now = time.time()
         logs = self.root / "toolLogs"
         if logs.is_dir():
