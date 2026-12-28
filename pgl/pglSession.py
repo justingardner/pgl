@@ -404,10 +404,12 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
     def recordingSummary(self, read=True):
         """
         Recording #2: What the run's recording holds, as a small dict: its reference (filename, saveStatus,
-        recordingId), frameTimes (frames, notShown, interval statistics), displayCommands (commands, per frame) and
-        movies (playbacks, draws and the files played), as pglRecordingFile.summarize reports them. Runs saved
-        since this summary was kept with them answer without reading the file; for earlier ones, read=True reads
-        it (read=False leaves contents out). None if the run has no recording.
+        recordingId), frameTimes (frames drawn, how many were shown later than planned, and how many have no
+        presentation time), displayCommands (commands, per frame) and movies (playbacks, draws, the renderer's
+        frames and how many new movie frames were late, and the files played), as pglRecordingFile.summarize
+        reports them. Runs saved since this summary was kept with them answer without reading the file; for
+        earlier ones, read=True reads it (read=False leaves contents out, or keeps what was saved). None if the
+        run has no recording.
 
         Example:
             session.runs[0].recordingSummary()
@@ -416,9 +418,11 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
         reference = dict(getattr(self.data, "recording", None) or {}) if self.data is not None else {}
         if not reference: return None
         contents = reference.pop("contents", None)
-        if contents is None and read:
+        # summaries saved before late frames were counted (frame times without lateFrames) are read again
+        stale = isinstance(contents, dict) and isinstance(contents.get("frameTimes"), dict) and "lateFrames" not in contents["frameTimes"]
+        if (contents is None or stale) and read:
             path = self._recordingFile()
-            contents = pglRecordingFile.summarize(path) if path is not None else None
+            contents = pglRecordingFile.summarize(path) if path is not None else contents
         reference.update(contents or {})
         reference["contentsKnown"] = contents is not None
         return reference

@@ -153,6 +153,27 @@ class pglPresentationLog:
 
     # ================================================================
     @staticmethod
+    def lateBy(predicted, measured, frameRate):
+        """How much later than planned each frame was shown (seconds): an array, one per frame.
+
+        A frame is late when the measured interval from the previous shown frame exceeds
+        the predicted interval between the same two frames by more than half the minimum
+        frame time (1 / frameRate), as summarizeTiming counts lateFrames. Gaps that were
+        planned (a task that draws only when something changes) are not late. 0 for a frame
+        on time, NaN for one with no measured time (not shown, or none arrived) and for the
+        first shown frame.
+        """
+        predicted = np.asarray(predicted, dtype=np.float64)
+        measured = np.asarray(measured, dtype=np.float64)
+        late = np.full(len(measured), np.nan)
+        shown = np.flatnonzero(np.isfinite(predicted) & (predicted > 0) & np.isfinite(measured) & (measured > 0))
+        if len(shown) < 2 or not frameRate: return late
+        excess = np.diff(measured[shown]) - np.diff(predicted[shown])
+        late[shown[1:]] = np.where(excess > 0.5 / float(frameRate), excess, 0.0)
+        return late
+
+    # ================================================================
+    @staticmethod
     def summarizeTiming(predicted, measured, frameRate, consecutive=True):
         """How the run's frames were shown, and how measured times compare with predicted ones.
 
@@ -177,9 +198,10 @@ class pglPresentationLog:
                 be compared; False (e.g. only trial and segment starts) skips lateFrames
 
         Returns:
-            dict: counts of frames (measured, notShown, missing), lateFrames and the measured
-                frame intervals (None without consecutive flushes), and the error measured
-                minus predicted (min, max, mean, median, SD in seconds).
+            dict: counts of frames (measured, notShown, missing), lateFrames, lateMaxSeconds
+                (the most a frame was late, None if none was) and the measured frame
+                intervals (None without consecutive flushes), and the error measured minus
+                predicted (min, max, mean, median, SD in seconds).
         """
         predicted = np.asarray(predicted, dtype=np.float64)
         measured = np.asarray(measured, dtype=np.float64)
@@ -189,16 +211,19 @@ class pglPresentationLog:
         frameTime = 1.0 / float(frameRate) if frameRate else None
         def stat(function, values): return float(function(values)) if len(values) else None
         # late frames: measured interval longer than the predicted interval between the same frames
-        lateFrames, intervals = None, np.array([])
+        lateFrames, lateMax, intervals = None, None, np.array([])
         if consecutive and frameTime:
             intervals = np.diff(measured[shown])
-            lateFrames = int(np.sum(intervals - np.diff(predicted[shown]) > frameTime / 2))
+            late = pglPresentationLog.lateBy(predicted, measured, frameRate)
+            lateFrames = int(np.sum(late > 0))
+            lateMax = float(np.max(late[late > 0])) if lateFrames else None
         return {
             "frames": int(np.sum(usable)),
             "measured": int(np.sum(shown)),
             "notShown": int(np.sum(usable & (measured == 0))),
             "missing": int(np.sum(usable & ~np.isfinite(measured))),
             "lateFrames": lateFrames,
+            "lateMaxSeconds": lateMax,
             "frameIntervalMinSeconds": stat(np.min, intervals),
             "frameIntervalMedianSeconds": stat(np.median, intervals),
             "frameIntervalMaxSeconds": stat(np.max, intervals),

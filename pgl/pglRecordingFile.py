@@ -16,6 +16,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from .pglPresentationLog import pglPresentationLog
 from .pglSerialize import pglSerialize
 
 
@@ -953,17 +954,29 @@ class pglRecordingFile:
         """What a saved recording holds, without reading its command payloads: a small dict (JSON).
 
         Returns:
-            dict: sizeBytes, formatVersion; frameTimes (None if not recorded): frames,
-            notShown (frames macOS did not show), measured (whether the times are the
-            measured ones), medianIntervalMs, longestIntervalMs; displayCommands (None
-            if not recorded): commands, frames, commandsPerFrame; movies: playbacks
-            (movies played by the renderer), draws (frames a task drew a movie on), and
-            files [{filename, widthPixels, heightPixels, fps, durationSeconds, times
-            (how many times it was played or placed)}].
+            dict: sizeBytes, formatVersion; frameTimes (None if not recorded): frames
+            (drawn by pgl's flushes), measured (whether the times are the measured ones),
+            lateFrames (shown later than planned; None without measured times),
+            longestLateMs (the most one was late; None if none was), noTimeReported
+            (frames macOS gave no presentation time for); displayCommands (None if not
+            recorded): commands, frames, commandsPerFrame; movies: playbacks (movies
+            played by the renderer), draws (frames a task drew a movie on), playbackFrames
+            (frames the renderer drew while playing them, between pgl's flushes),
+            playbackMovieFrames (those that brought a new movie frame),
+            lateMovieFrames and longestLateMovieMs (new movie frames shown later than
+            planned, and the most one was), and files [{filename, widthPixels,
+            heightPixels, fps, durationSeconds, times (how many times it was played or
+            placed)}].
+
+        Late means later than macOS planned when the frame was drawn (pglPresentationLog.lateBy),
+        so gaps that were planned, such as a task that flushes only when its text changes, or
+        the time a movie plays between flushes, are not counted. A renderer frame that only
+        redraws the same movie frame is not counted either: being late does not change what
+        is on screen.
         """
         filename = Path(filename).expanduser()
         summary = {"sizeBytes": filename.stat().st_size, "formatVersion": None, "frameTimes": None, "displayCommands": None,
-                   "movies": {"playbacks": 0, "draws": 0, "files": []}}
+                   "movies": {"playbacks": 0, "draws": 0, "playbackFrames": 0, "playbackMovieFrames": 0, "lateMovieFrames": None, "longestLateMovieMs": None, "files": []}}
         files = {}
 
         def addFile(metadata):
@@ -977,16 +990,31 @@ class pglRecordingFile:
             if file.attrs.get("formatName") != cls.formatName: raise ValueError("Not a PGL recording file.")
             summary["formatVersion"] = int(file.attrs.get("formatVersion"))
 
-            # when each frame was presented: the measured times when the log has them
+            # the display's frame rate sets how late counts as late (half a frame)
+            frameRate = None
+            if "presentations" in file:
+                metadata = cls._readMetadata(file["presentations"])
+                frameRate = metadata.get("allocationFrameRate", (metadata.get("metadata") or {}).get("allocationFrameRate"))
+            if not (isinstance(frameRate, (int, float)) and np.isfinite(frameRate) and frameRate > 0): frameRate = None
+
+            def lateness(planned, measured):
+                """Per frame, how much later than planned it was shown (s; NaN: no time); None without a frame rate."""
+                return pglPresentationLog.lateBy(planned, measured, frameRate) if frameRate else None
+
+            def worstMs(late, among):
+                """How many of the frames (among: a mask) were late, and the most one was (ms; None if none was)."""
+                late = late[among]; late = late[np.isfinite(late) & (late > 0)]
+                return int(len(late)), (float(late.max() * 1000) if len(late) else None)
+
+            # when each of pgl's frames was presented, compared with when macOS planned to
             if "presentations" in file:
                 group = file["presentations"]
                 measured = "presentationMeasured" in group
                 times = np.asarray(group["presentationMeasured" if measured else "drawablePresented"][...], dtype=float)
-                shown = times[np.isfinite(times) & (times > 0)]
-                intervals = np.diff(shown)
-                summary["frameTimes"] = {"frames": int(len(times)), "notShown": int(len(times) - len(shown)), "measured": bool(measured),
-                                         "medianIntervalMs": float(np.median(intervals) * 1000) if len(intervals) else None,
-                                         "longestIntervalMs": float(intervals.max() * 1000) if len(intervals) else None}
+                late = lateness(group["presentationTarget"][...], times) if measured and "presentationTarget" in group else None
+                lateFrames, longestLate = worstMs(late, np.ones(len(times), dtype=bool)) if late is not None else (None, None)
+                summary["frameTimes"] = {"frames": int(len(times)), "measured": bool(measured), "lateFrames": lateFrames, "longestLateMs": longestLate,
+                                         "noTimeReported": int(np.sum(~(np.isfinite(times) & (times > 0)))) if measured else None}
 
             # the display commands: how many, and per frame (each frame ends with a flush)
             if "commands" in file:
@@ -1001,7 +1029,23 @@ class pglRecordingFile:
             if movies is not None and "playbacks" in movies:
                 playbacks = movies["playbacks"]
                 summary["movies"]["playbacks"] = int(playbacks.attrs["count"])
-                for index in range(int(playbacks.attrs["count"])): addFile(cls._readMetadata(playbacks[str(index)]).get("metadata") or {})
+                lateMovieFrames, longestLate = 0, None
+                for index in range(int(playbacks.attrs["count"])):
+                    playback = playbacks[str(index)]
+                    addFile(cls._readMetadata(playback).get("metadata") or {})
+                    if "presentedTimes" not in playback: lateMovieFrames = None; continue
+                    # the renderer's frames, and those that brought a new movie frame (movie time -1: the same one again)
+                    presented = np.asarray(playback["presentedTimes"][...], dtype=float)
+                    newFrame = np.asarray(playback["movieTimes"][...], dtype=float) >= 0 if "movieTimes" in playback else np.ones(len(presented), dtype=bool)
+                    summary["movies"]["playbackFrames"] += int(len(presented))
+                    summary["movies"]["playbackMovieFrames"] += int(np.sum(newFrame))
+                    late = lateness(playback["targetPresentationTimestamps"][...], presented) if "targetPresentationTimestamps" in playback else None
+                    if late is None: lateMovieFrames = None
+                    if late is None or lateMovieFrames is None: continue
+                    count, worst = worstMs(late, newFrame)
+                    lateMovieFrames += count
+                    if worst is not None: longestLate = worst if longestLate is None else max(longestLate, worst)
+                if summary["movies"]["playbacks"]: summary["movies"]["lateMovieFrames"], summary["movies"]["longestLateMovieMs"] = lateMovieFrames, longestLate
             if movies is not None and "draws" in movies:
                 metadata = cls._readMetadata(movies["draws"])
                 summary["movies"]["draws"] = len(metadata.get("statuses") or [])

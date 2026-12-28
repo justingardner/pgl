@@ -25,7 +25,7 @@ from threading import Event, Lock, Thread, local
 
 from datetime import datetime
 
-from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QRegularExpression, QSettings, Qt, QSignalBlocker, Signal, Slot, QTimer
+from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QRegularExpression, QSettings, QSize, Qt, QSignalBlocker, Signal, Slot, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRegularExpressionValidator, QTextDocument
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
@@ -708,6 +708,233 @@ class _pglShownMoviePlayer(QWidget):
         # out of sight: stop decoding (the frames decoded stay)
         for decoder in self.decoders.values(): decoder.stop()
         super().hideEvent(event)
+
+
+###########################################################################
+# Frame timeline: when frames were drawn, movies played, and frames were late
+###########################################################################
+class _pglFrameTimeline(QWidget):
+    """A run's frames over time, one row per trial of its main task (from the trial's start to the next one's), on one time
+    scale so the same moment of each trial lines up: white where pgl drew a frame (each flush), blue while the renderer
+    played a movie, red where a frame was shown later than planned and orange where macOS reported no presentation time for
+    one (both marked wider than a frame lasts, so they can be seen; red on top), and dark where nothing was drawn (the screen did not change). Segment starts are ticked, with their numbers, above each
+    row; hovering says what happened there. Frames before the first trial get a row of their own; a run without trials
+    is cut into rows of a round length.
+
+    block (see pglDatabaseViewer.runFrameTimelineBlock): duration (s), frames (when each of pgl's frames was shown, s
+    from the first), late ([(time, ms late)] of pgl's frames), movies ([(start, end, name)]: playbacks), movieLate
+    ([(time, ms late)] of new movie frames), noTime (when frames with no presentation time were planned), trials ([(trialNum, time)]), segments ([(trialNum, segmentNum, time)])
+    and taskName."""
+    COLORS = {"empty": "#34363b", "frame": "#e6e6e6", "movie": "#4a8cff", "late": "#ff4d4d", "noTime": "#ff9f1a"}
+    ROW_SECONDS = (1, 2, 5, 10, 15, 20, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 7200)
+    MAX_ROWS, LANE, BAR, GAP, LATE_WIDTH, LEGEND = 8, 13, 16, 7, 3, 22
+    LEGEND_ITEMS = (("frame", "pgl drew a frame"), ("movie", "a movie playing"), ("late", "later than planned"), ("noTime", "no presentation time reported"), ("empty", "nothing drawn (no change)"))
+
+    def __init__(self, block, parent=None):
+        super().__init__(parent)
+        import numpy as np
+        self.duration = max(float(block["duration"]), 1e-3)
+        self.frames = np.asarray(block["frames"], dtype=float)
+        self.late = np.asarray(block["late"], dtype=float).reshape(-1, 2)
+        self.movies = list(block["movies"])
+        self.movieLate = np.asarray(block["movieLate"], dtype=float).reshape(-1, 2)
+        self.noTime = np.asarray(block.get("noTime", []), dtype=float)
+        self.trials = sorted(block.get("trials") or [], key=lambda item: item[1])
+        self.segments = list(block.get("segments") or [])
+        self.taskName = block.get("taskName")
+        self.rows = self.makeRows()
+        self.font = QFont(["Menlo", "Monaco", "monospace"])
+        self.font.setPixelSize(10)
+        self.label = max(QFontMetrics(self.font).horizontalAdvance(row["label"]) for row in self.rows) + 12
+        self.columns = None
+        self.setMouseTracking(True)
+        self.setMinimumWidth(self.label + 200)
+        policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setFixedHeight(self.heightForWidth(760))
+
+    # =====================================================================
+    def makeRows(self):
+        """The rows: [{label, start, end, trialNum}], one per trial (with a row before the first if frames were drawn then), or
+        rows of a round length (as few as fit the run in MAX_ROWS) when the run has no trials."""
+        if self.trials:
+            rows = []
+            first = self.trials[0][1]
+            if first > 0.05: rows.append({"label": "start", "start": 0.0, "end": first, "trialNum": None})
+            for index, (trialNum, start) in enumerate(self.trials):
+                end = self.trials[index + 1][1] if index + 1 < len(self.trials) else self.duration
+                rows.append({"label": f"trial {trialNum}", "start": start, "end": max(end, start + 1e-3), "trialNum": trialNum})
+            return rows
+        seconds = next((value for value in self.ROW_SECONDS if self.duration / value <= self.MAX_ROWS), self.duration / self.MAX_ROWS)
+        count = max(int(-(-self.duration // seconds)), 1)
+        return [{"label": self.clock(index * seconds) if seconds >= 5 else f"{index * seconds:g} s", "start": index * seconds,
+                 "end": min((index + 1) * seconds, self.duration), "trialNum": None} for index in range(count)]
+
+    # =====================================================================
+    def legendPlaces(self, width):
+        """Where each legend item goes at a width: [(x, line)], wrapping to more lines when they do not fit."""
+        metrics = QFontMetrics(self.font)
+        places, x, line = [], float(self.label), 0
+        for _, text in self.LEGEND_ITEMS:
+            itemWidth = 14 + metrics.horizontalAdvance(text)
+            if x > self.label and x + itemWidth > width: x, line = float(self.label), line + 1
+            places.append((x, line))
+            x += itemWidth + 16
+        return places
+
+    # =====================================================================
+    def hasHeightForWidth(self):
+        return True
+
+    # =====================================================================
+    def heightForWidth(self, width):
+        lines = self.legendPlaces(width)[-1][1] + 1
+        return self.rowTop(len(self.rows)) + 6 + lines * (self.LEGEND - 6)
+
+    # =====================================================================
+    def sizeHint(self):
+        return QSize(760, self.heightForWidth(760))
+
+    # =====================================================================
+    def barWidth(self):
+        return max(self.width() - self.label - 10, 50)
+
+    # =====================================================================
+    def columnState(self):
+        """What happened in each pixel column of each row: frames drawn, movie playing, and the most a pgl or movie frame there
+        was late (ms; 0 if none), with the seconds per column (the longest row fills the width). Recomputed when the width changes."""
+        import numpy as np
+        width = self.barWidth()
+        if self.columns is not None and self.columns[0] == width: return self.columns[1]
+        secondsPerColumn = max(row["end"] - row["start"] for row in self.rows) / width
+        rows = []
+        for row in self.rows:
+            used = max(int(np.ceil((row["end"] - row["start"]) / secondsPerColumn)), 1)
+            def column(times, row=row, used=used): return np.clip(((np.asarray(times, dtype=float) - row["start"]) / secondsPerColumn).astype(np.int64), 0, used - 1)
+            def inside(times, row=row): return (times >= row["start"]) & (times < row["end"])
+            frames = np.bincount(column(self.frames[inside(self.frames)]), minlength=used)
+            movie = np.zeros(used, dtype=bool)
+            for start, end, _ in self.movies:
+                if end >= row["start"] and start < row["end"]: movie[column([max(start, row["start"])])[0]:column([min(end, row["end"])])[0] + 1] = True
+            late = np.zeros(used)
+            for times in (self.late, self.movieLate):
+                chosen = times[inside(times[:, 0])] if len(times) else times
+                if len(chosen): np.maximum.at(late, column(chosen[:, 0]), chosen[:, 1])
+            noTime = np.zeros(used, dtype=bool)
+            noTime[column(self.noTime[inside(self.noTime)])] = True
+            rows.append({"used": used, "frames": frames, "movie": movie, "late": late, "noTime": noTime})
+        state = {"rows": rows, "secondsPerColumn": secondsPerColumn}
+        self.columns = (width, state)
+        return state
+
+    # =====================================================================
+    def rowTop(self, row):
+        return row * (self.LANE + self.BAR + self.GAP)
+
+    # =====================================================================
+    @staticmethod
+    def clock(seconds):
+        """A time in the run as m:ss."""
+        return f"{int(seconds // 60)}:{int(seconds % 60):02d}"
+
+    # =====================================================================
+    def paintEvent(self, event):
+        import numpy as np
+        state = self.columnState()
+        painter = QPainter(self)
+        painter.setFont(self.font)
+        metrics = QFontMetrics(self.font)
+        colors = {name: QColor(value) for name, value in self.COLORS.items()}
+        # labels and ticks in the pane's text color, a little dimmed
+        colors["text"] = self.palette().color(QPalette.WindowText)
+        colors["text"].setAlphaF(0.75)
+        # only the rows in sight are drawn (a run can have many trials)
+        visible = event.rect()
+        for index, (row, columns) in enumerate(zip(self.rows, state["rows"])):
+            top = self.rowTop(index)
+            if top > visible.bottom() or top + self.LANE + self.BAR < visible.top(): continue
+            barTop, used = top + self.LANE, columns["used"]
+            painter.setPen(colors["text"])
+            painter.drawText(QRectF(0, barTop, self.label - 6, self.BAR), Qt.AlignRight | Qt.AlignVCenter, row["label"])
+            painter.fillRect(QRectF(self.label, barTop, used, self.BAR), colors["empty"])
+            kinds = np.where(columns["frames"] > 0, 2, np.where(columns["movie"], 1, 0))
+            # runs of columns of one kind, as one rectangle each
+            edges = np.flatnonzero(np.diff(kinds)) + 1
+            for start, end in zip(np.r_[0, edges], np.r_[edges, used]):
+                if kinds[start]: painter.fillRect(QRectF(self.label + start, barTop, end - start, self.BAR), colors["frame" if kinds[start] == 2 else "movie"])
+            # frames with no presentation time, then late frames on top, wide enough to see
+            for column in np.flatnonzero(columns["noTime"]):
+                painter.fillRect(QRectF(self.label + column - (self.LATE_WIDTH - 1) / 2, barTop, self.LATE_WIDTH, self.BAR), colors["noTime"])
+            for column in np.flatnonzero(columns["late"] > 0):
+                painter.fillRect(QRectF(self.label + column - (self.LATE_WIDTH - 1) / 2, barTop, self.LATE_WIDTH, self.BAR), colors["late"])
+            # segment starts (trial rows), else trial starts: a tick, numbered where there is room
+            if row["trialNum"] is not None: marks = [(str(segmentNum), start) for trialNum, segmentNum, start in self.segments if trialNum == row["trialNum"] and segmentNum > 0]
+            else: marks = [(str(trialNum), start) for trialNum, start in self.trials]
+            lastLabel = -1e9
+            painter.setPen(colors["text"])
+            for text, start in sorted(marks, key=lambda item: item[1]):
+                if not row["start"] <= start < row["end"]: continue
+                x = self.label + (start - row["start"]) / state["secondsPerColumn"]
+                painter.drawLine(QPointF(x, barTop - 4), QPointF(x, barTop - 1))
+                if x - lastLabel >= metrics.horizontalAdvance(text) + 6:
+                    painter.drawText(QPointF(x + 2, barTop - 3), text)
+                    lastLabel = x + metrics.horizontalAdvance(text)
+        # what the colors mean (and the segment ticks)
+        for (name, text), (x, line) in zip(self.LEGEND_ITEMS, self.legendPlaces(self.width())):
+            top = self.rowTop(len(self.rows)) + 2 + line * (self.LEGEND - 6)
+            painter.fillRect(QRectF(x, top + 3, 10, 10), colors[name])
+            painter.setPen(QColor(self.COLORS["empty"])); painter.drawRect(QRectF(x, top + 3, 10, 10))
+            painter.setPen(colors["text"])
+            painter.drawText(QPointF(x + 14, top + 12), text)
+        painter.end()
+
+    # =====================================================================
+    def describeAt(self, position):
+        """What happened at a point of the widget, as lines of text: when (in the trial and segment, and in the run), and the
+        frames drawn, movie playing, late frames and frames with no presentation time there. None off the bars."""
+        import numpy as np
+        index = int(position.y() // (self.LANE + self.BAR + self.GAP))
+        x = position.x() - self.label
+        state = self.columnState()
+        if not 0 <= index < len(self.rows) or not 0 <= x < state["rows"][index]["used"]: return None
+        row, spc = self.rows[index], state["secondsPerColumn"]
+        center = row["start"] + x * spc
+        if center > row["end"]: return None
+        when = f"{self.clock(center)} into the run ({center:.2f} s)"
+        if row["trialNum"] is not None:
+            segment = next((item for item in sorted((item for item in self.segments if item[0] == row["trialNum"]), key=lambda item: item[2], reverse=True) if item[2] <= center), None)
+            when = f"Trial {row['trialNum']}" + (f" of {self.taskName}" if self.taskName else "") + f", {center - row['start']:.2f} s in" + (f"; segment {segment[1]}, {center - segment[2]:.2f} s in" if segment else "") + f"\n{when}"
+        lines = [when]
+        drawn = int(np.sum(np.abs(self.frames - center) <= spc / 2))
+        playing = next((name for start, end, name in self.movies if start <= center <= end), None)
+        if drawn: lines.append(f"{drawn} frame{'s' if drawn != 1 else ''} drawn by pgl here")
+        if playing: lines.append(f"Movie playing: {playing}")
+        # a few columns either side, as the late and no-time marks are wider than a column
+        reach = (self.LATE_WIDTH / 2 + 1) * spc
+        missing = int(np.sum(np.abs(self.noTime - center) <= reach))
+        if not drawn and not playing and not missing: lines.append("No frame drawn here: the screen did not change")
+        for label, times in (("frame", self.late), ("movie frame", self.movieLate)):
+            near = times[np.abs(times[:, 0] - center) <= reach] if len(times) else times
+            if len(near): lines.append(f"{len(near)} {label}{'s' if len(near) != 1 else ''} later than planned, by " + ", ".join(f"{ms:.1f}" for ms in near[:6, 1]) + (" ..." if len(near) > 6 else "") + " ms")
+        if missing: lines.append(f"{missing} frame{'s' if missing != 1 else ''} with no presentation time reported by macOS")
+        return lines
+
+    # =====================================================================
+    def mouseMoveEvent(self, event):
+        """Say what happened under the pointer (describeAt), in a tooltip."""
+        from PySide6.QtWidgets import QToolTip
+        lines = self.describeAt(event.position())
+        if lines is None: QToolTip.hideText()
+        else: QToolTip.showText(event.globalPosition().toPoint(), "\n".join(lines), self)
+
+    # =====================================================================
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.columns = None
+        # the legend may need another line (or one fewer) at this width
+        height = self.heightForWidth(self.width())
+        if height != self.height(): self.setFixedHeight(height)
 
 
 ###########################################################################
@@ -4396,10 +4623,10 @@ class pglDatabaseViewer(QDialog):
                      ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
                      ("session.history(showProducts=True)", "historyProducts"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
-    RUN_VIEWS = (("Summary", "summary"), None, ("Task code", "code"), None, ("Recording", "recording"), ("Stimuli", "stimuli"), ("Movies", "movies"), None, ("Settings", "settings"), ("Calibrations", "calibrations"),
+    RUN_VIEWS = (("Summary", "summary"), None, ("Task code", "code"), None, ("Recording", "recording"), ("Stimuli", "stimuli"), None, ("Settings", "settings"), ("Calibrations", "calibrations"),
                  None, ("Storage", "storage"), ("Cache", "cache"), None, ("run.print()", "print"), ("run.display()", "display"))
     # the run views a run may not have (the others always apply): its dropdown lists them only if it has them, once its session is loaded (runViewModes)
-    OPTIONAL_RUN_VIEWS = ("code", "recording", "stimuli", "movies", "calibrations")
+    OPTIONAL_RUN_VIEWS = ("code", "recording", "stimuli", "calibrations")
     SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # what the workspace shows, chosen at the right of the second line: (label, view)
     CATALOG_VIEWS = (("Sessions", "sessions"), ("Pipelines", "pipelines"), ("Experiment plans", "plans"), ("Accounts", "accounts"))
@@ -6728,7 +6955,7 @@ class pglDatabaseViewer(QDialog):
         if view is not None:
             self.displayView(key, view)
             return
-        what = {"summary": "summary", "settings": "settings", "code": "task code", "stimuli": "stimuli", "calibrations": "calibrations", "recording": "recording", "movies": "movies"}.get(mode, f"{mode}()")
+        what = {"summary": "summary", "settings": "settings", "code": "task code", "stimuli": "stimuli", "calibrations": "calibrations", "recording": "recording"}.get(mode, f"{mode}()")
         self.showPaneMessage(f"Loading {self.viewKind(runIndex)} {what}…", self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
         settingsName = self.databaseSelector.currentText() or None
@@ -7121,7 +7348,8 @@ class pglDatabaseViewer(QDialog):
     def runRecordingBlocks(cls, session, runIndex, *, full):
         """Worker: what a run's recording (recording.h5) holds, as blocks: its frame times, display commands and movies, with buttons
         to the views that show more (Recording, Movies). full (the Recording view) reads the file if what it
-        holds was not kept with the run (runs saved before it was), and lists the movies; else (the end of the Summary) it is not read."""
+        holds was not kept with the run (runs saved before it was), and lists the movies; else (the end of the Summary) it is not read,
+        and what is not known is left out."""
         def plural(count, word): return f"{count:,} {word}{'' if count == 1 else 's'}"
         run = session.runs[runIndex]
         summary = run.recordingSummary(read=full)
@@ -7129,16 +7357,24 @@ class pglDatabaseViewer(QDialog):
         if summary is None: return blocks + [{"type": "facts", "rows": [("Recording", "None saved with this run (recording.h5)")]}]
         facts = [("File", "recording.h5" + (f", {summary['sizeBytes'] / 1024**2:.1f} MB" if summary.get("sizeBytes") else "") + (f" ({summary['saveStatus']})" if summary.get("saveStatus") not in (None, "complete") else ""))]
         known = summary["contentsKnown"]
-        if not known: facts.append(("Holds", "Not summarized when the run was saved: the Recording view reads the file to say"))
+        # the Recording view reads the file when the run does not say what it holds: not known then means it was not found
+        if full and not known: facts[0] = ("File", facts[0][1] + ": not found with this run")
+        # late: shown later than macOS planned when the frame was drawn, so gaps a task planned (drawing only when something changes) are not counted
+        def lateText(count, longest): return "none later than planned" if count == 0 else f"{count:,} later than planned (longest {longest:.1f} ms late)"
         times = summary.get("frameTimes") or {}
+        movies = summary.get("movies") or {}
         if times:
-            text = f"{plural(times['frames'], 'frame')} presented" + (f", {times['notShown']:,} not shown" if times.get("notShown") else "")
-            if times.get("medianIntervalMs"): text += f"; median interval {times['medianIntervalMs']:.2f} ms, longest {times['longestIntervalMs']:.1f} ms"
+            text = f"{plural(times['frames'], 'frame')} drawn"
             if times.get("measured") is False: text += " (predicted times only: not measured)"
+            elif times.get("lateFrames") is not None: text += "; " + lateText(times["lateFrames"], times["longestLateMs"])
+            if times.get("noTimeReported"): text += f"; no presentation time reported for {times['noTimeReported']:,}"
             facts.append(("Frame times", text))
+        if movies.get("playbackMovieFrames"):
+            text = f"{plural(movies['playbackFrames'], 'frame')} drawn by the renderer while movies played, {movies['playbackMovieFrames']:,} with a new movie frame"
+            if movies.get("lateMovieFrames") is not None: text += "; of those, " + lateText(movies["lateMovieFrames"], movies["longestLateMovieMs"])
+            facts.append(("Movie frame times", text))
         commands = summary.get("displayCommands")
         if known: facts.append(("Display commands", f"{plural(commands['commands'], 'command')} over {plural(commands['frames'], 'frame')} ({commands['commandsPerFrame']:.1f} per frame): the display can be replayed (makeStimulusMovie)" if commands else "Not recorded (recordDisplayCommands was off), so the display cannot be replayed"))
-        movies = summary.get("movies") or {}
         files = movies.get("files") or []
         if known: facts.append(("Movies", "None shown" if not (movies.get("playbacks") or movies.get("draws")) else ", ".join(part for part in (plural(movies["playbacks"], "playback") if movies.get("playbacks") else "", f"{plural(movies['draws'], 'movie')} drawn by tasks" if movies.get("draws") else "") if part) + f", from {plural(len(files), 'file')}"))
         stimulusMovies = cls.runProducts(session, runIndex, "stimulusMovie")
@@ -7146,13 +7382,92 @@ class pglDatabaseViewer(QDialog):
         if stimulusMovies: facts.append(("Stimulus movie", ", ".join(f"{product.label} ({product.name}): {record['widthPixels']}×{record['heightPixels']} at {record['fps']:g} fps; played in the History view" for product, record in stimulusMovies)))
         if frameProducts: facts.append(("Frames extracted", ", ".join(f"{product.label} ({product.name}): {record['nFrames']:,} frames; shown in the History view" for product, record in frameProducts)))
         blocks.append({"type": "facts", "rows": facts})
+        if full and (times or movies.get("playbacks")):
+            # the timeline reads the file's frame times: if that fails, the facts are still shown
+            try: timeline, problem = cls.runFrameTimelineBlock(run), None
+            except Exception as error: timeline, problem = None, f"Could not draw the frame timeline: {pglMessages.formatError(error)}"
+            if timeline is not None: blocks += [{"type": "subheader", "text": "Frame timeline", "detail": "hover for details"}, timeline]
+            if problem: blocks.append({"type": "problem", "text": problem})
         if full and files:
             rows = [(Path(str(item.get("filename") or "")).name or "(unnamed)", f"{item.get('widthPixels')}×{item.get('heightPixels')}" + (f", {item['fps']:g} fps" if item.get("fps") else "") + (f", {item['durationSeconds']:.2f} s" if item.get("durationSeconds") else "") + (f"; shown {plural(item['times'], 'time')}" if item.get("times") else "")) for item in files]
             blocks += [{"type": "subheader", "text": "Movie files", "detail": "as played"}, {"type": "facts", "rows": rows}]
         buttons = [] if full else [("Recording", "Recording", "What the recording holds: frame times, display commands and the movies shown", "Show the Recording view", ("runView", "recording"))]
-        if not known or files: buttons.append(("Movies", "Movies", "Frame by frame, by trial and movie, with when each frame was shown and for how long", "Show the Movies view", ("runView", "movies")))
+        if (not known and not full) or files: buttons.append(("Movies", "Movies", "Frame by frame, by trial and movie, with when each frame was shown and for how long", "Show the movies in the Stimuli view", ("runView", "stimuli")))
         if buttons: blocks.append({"type": "buttons", "rows": buttons})
         return blocks
+
+    # =====================================================================
+    @staticmethod
+    def runFrameTimelineBlock(run):
+        """Worker: a run's frames over time, for _pglFrameTimeline: when pgl drew each frame, when the renderer played each
+        movie, which frames (pgl's, and new movie frames) were shown later than planned (pglPresentationLog.lateBy), which had no
+        presentation time reported (at the times they were planned for), and when
+        the main task's trials and their segments started. Times in seconds from the first frame. None if the recording has no frame times."""
+        import numpy as np
+        from .pglPresentationLog import pglPresentationLog
+        recording = run.getRecording(commands=False)
+        if recording is None: return None
+        presentations = recording.get("presentations") or {}
+        playbacks = recording.get("moviePlaybacks") or []
+        frameRate = presentations.get("allocationFrameRate") or (presentations.get("metadata") or {}).get("allocationFrameRate")
+
+        def times(measured, planned):
+            """When each frame was shown: the measured time, else the planned one (NaN if neither)."""
+            measured = np.asarray(measured, dtype=float) if measured is not None else np.full(len(planned), np.nan)
+            planned = np.asarray(planned, dtype=float)
+            return np.where(np.isfinite(measured) & (measured > 0), measured, np.where(np.isfinite(planned) & (planned > 0), planned, np.nan))
+
+        def lateTimes(planned, measured, among=None):
+            """[(time, ms late)] of the frames shown later than planned (among: a mask of the frames that count)."""
+            if not frameRate or planned is None or measured is None: return np.zeros((0, 2))
+            late = pglPresentationLog.lateBy(planned, measured, frameRate)
+            chosen = np.isfinite(late) & (late > 0) & (among if among is not None else True)
+            return np.column_stack([np.asarray(measured, dtype=float)[chosen], late[chosen] * 1000])
+
+        def unreported(measured, planned):
+            """When the frames macOS gave no presentation time for were planned to be shown."""
+            if measured is None or planned is None: return np.zeros(0)
+            measured, planned = np.asarray(measured, dtype=float), np.asarray(planned, dtype=float)
+            return planned[~(np.isfinite(measured) & (measured > 0)) & np.isfinite(planned) & (planned > 0)]
+
+        planned, measured = presentations.get("presentationTarget"), presentations.get("presentationMeasured")
+        frames = times(measured, planned) if planned is not None else np.zeros(0)
+        late = lateTimes(planned, measured)
+        noTime = [unreported(measured, planned)]
+        spans, movieLate = [], []
+        for playback in playbacks:
+            presented, target = playback.get("presentedTimes"), playback.get("targetPresentationTimestamps")
+            if presented is None: continue
+            shown = times(presented, target if target is not None else np.full(len(presented), np.nan))
+            if not np.isfinite(shown).any(): continue
+            name = Path(str((playback.get("metadata") or {}).get("filename") or "")).name or "movie"
+            spans.append((float(np.nanmin(shown)), float(np.nanmax(shown)), name))
+            movieTimes = playback.get("movieTimes")
+            movieLate.append(lateTimes(target, presented, np.asarray(movieTimes, dtype=float) >= 0 if movieTimes is not None else None))
+            noTime.append(unreported(presented, target))
+        frames = frames[np.isfinite(frames)]
+        movieLate = np.concatenate(movieLate) if movieLate else np.zeros((0, 2))
+        starts = [value for value in (frames.min() if len(frames) else None, min((span[0] for span in spans), default=None)) if value is not None]
+        if not starts: return None
+        origin = min(starts)
+        end = max([frames.max() if len(frames) else origin] + [span[1] for span in spans])
+
+        # the main task's trial starts (else the first task with trials), on the same clock
+        trials, segments, taskName = [], [], None
+        try:
+            with pglMessages.collectWarnings():
+                found, _ = run._trialStarts([task.settings.taskName for task in run.tasks or []])
+            mainNames = {task.settings.taskName for task in run.tasks or [] if getattr(task.settings, "isMainTask", False)}
+            chosen = next((item for item in found if item[0] in mainNames and item[1]), next((item for item in found if item[1]), None))
+            if chosen is not None:
+                taskName, trials = chosen[0], [(trialNum, start - origin) for trialNum, start in chosen[1]]
+                segments = [(trialNum, segmentNum, start - origin) for trialNum, segmentNum, start in chosen[2]]
+        except Exception:
+            trials, segments = [], []
+        def shift(array): return np.column_stack([array[:, 0] - origin, array[:, 1]]) if len(array) else np.zeros((0, 2))
+        return {"type": "frameTimeline", "duration": float(end - origin), "frames": frames - origin, "late": shift(late),
+                "movies": [(start - origin, stop - origin, name) for start, stop, name in spans], "movieLate": shift(movieLate),
+                "noTime": np.concatenate(noTime) - origin, "trials": trials, "segments": segments, "taskName": taskName}
 
     # =====================================================================
     LOG_LINES = 200  # the end of each log the History view shows (session.getLogs(tail=))
@@ -7221,7 +7536,8 @@ class pglDatabaseViewer(QDialog):
         of label and value (code: values in a fixed-width font); "code" Python source, highlighted; "settings" a widget made then (make(parent)); "buttons" rows of (button text, or None for none, name, detail,
         tooltip, target), each button showing its target (showHistoryOutput; ("details", ...): showHistoryDetails; ("copy", text) copies text; ("runView", mode)
         shows the run in that view), in columns (default 1: each with its detail beside it); "figures" [(figure, rows)]; "movie" a stimulus movie played in
-        place (_pglMoviePlayer); "shownMovies" the movie frames a run showed, frame by frame (_pglShownMoviePlayer); "text" printed text (ANSI colors)."""
+        place (_pglMoviePlayer); "shownMovies" the movie frames a run showed, frame by frame (_pglShownMoviePlayer); "frameTimeline" when a run's frames
+        were drawn, movies played and frames were late (_pglFrameTimeline); "text" printed text (ANSI colors)."""
         from PySide6.QtWidgets import QGridLayout
         for block in blocks:
             kind = block["type"]
@@ -7314,6 +7630,8 @@ class pglDatabaseViewer(QDialog):
                 layout.addWidget(_pglMoviePlayer(block, parent))
             elif kind == "shownMovies":
                 layout.addWidget(_pglShownMoviePlayer(block, parent))
+            elif kind == "frameTimeline":
+                layout.addWidget(_pglFrameTimeline(block, parent))
             elif kind == "problem":
                 note = QLabel(block["text"])
                 note.setObjectName("runProblem")
@@ -8295,8 +8613,8 @@ class pglDatabaseViewer(QDialog):
     @staticmethod
     def runViewModes(run):
         """Worker: which of the optional run views (OPTIONAL_RUN_VIEWS) a loaded run has: "code" if code was saved for one of its
-        tasks, "stimuli" if one has a stimulus database, "recording" if it has a recording, "movies" if that showed movies (or does
-        not say: runs saved before it was summarized), and "calibrations" if display calibrations were chosen for it."""
+        tasks, "stimuli" if one has a stimulus database or its recording showed movies (or does not say: runs saved before it was
+        summarized), "recording" if it has a recording, and "calibrations" if display calibrations were chosen for it."""
         modes, tasks = set(), list(run.tasks or [])
         with pglMessages.collectWarnings(), _pglThreadOutput.capture(StringIO()):
             for task in tasks:
@@ -8311,7 +8629,7 @@ class pglDatabaseViewer(QDialog):
             if summary is not None:
                 modes.add("recording")
                 movies = summary.get("movies") or {}
-                if not summary.get("contentsKnown") or movies.get("files") or movies.get("playbacks") or movies.get("draws"): modes.add("movies")
+                if not summary.get("contentsKnown") or movies.get("files") or movies.get("playbacks") or movies.get("draws"): modes.add("stimuli")
             try:
                 if any(name and name != "None" for name in (getattr(run._getSavedState(), "calibrations", None) or {}).values()): modes.add("calibrations")
             except Exception:
@@ -8371,6 +8689,8 @@ class pglDatabaseViewer(QDialog):
         """The view to show a run in: the one last chosen, or its Summary if the run does not have that one (runModes). The dropdown
         lists the run's views (updateRunViews) and is set to it, without changing the choice remembered."""
         wanted = self.preferences.value("runView") or self.runViewSelector.currentData() or "summary"
+        # the Movies view is now part of Stimuli
+        if wanted == "movies": wanted = "stimuli"
         modes = self.runModes.get((sessionID, runIndex))
         mode = "summary" if modes is not None and wanted in self.OPTIONAL_RUN_VIEWS and wanted not in modes else wanted
         self.updateRunViews(sessionID, runIndex)
@@ -8511,22 +8831,36 @@ class pglDatabaseViewer(QDialog):
                 try: started = datetime.fromisoformat(started)
                 except ValueError: started = None
             zone = started.tzinfo if isinstance(started, datetime) and started.tzinfo is not None else next((record["startDateTime"].tzinfo for record in self.runCache.get(sessionID, []) if record.get("startDateTime") is not None), None)
+            problems = []
             try:
-                tasks, problem = self.runStimuli(target), ""
+                tasks = self.runStimuli(target)
             except Exception as error:
-                tasks, problem = [], f"Could not read the stimuli of run {runIndex}: {pglMessages.formatError(error)}"
-            if not tasks and not problem: problem = f"None of run {runIndex}'s tasks saved a stimulus database (task.stimulusDatabase), so there are no stimuli to show."
-            self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "stimuli": tasks, "zone": zone})
+                tasks = []
+                problems.append(f"Could not read the image stimuli of run {runIndex}: {pglMessages.formatError(error)}")
+            # the movies, from the recording (it says which were shown, when, and for how long), below the images
+            movies, movieDatabases = [], target._movieDatabases()
+            summary = target.recordingSummary(read=False)
+            shown = (summary or {}).get("movies") or {}
+            if summary is not None and (not summary.get("contentsKnown") or shown.get("files") or shown.get("playbacks") or shown.get("draws")):
+                try:
+                    with pglMessages.collectWarnings() as warned, _pglThreadOutput.capture(output): movies = self.runShownMovieBlocks(target, runIndex)
+                    if not movies and movieDatabases: problems.append(" ".join(str(warning) for warning in warned) or f"Run {runIndex}'s recording shows no movies.")
+                except Exception as error:
+                    problems.append(f"Could not show the movies of run {runIndex}: {pglMessages.formatError(error)}")
+            elif movieDatabases: problems.append(f"Run {runIndex} showed movies ({', '.join(task.settings.taskName for task, _ in movieDatabases)}), but has no recording (recording.h5) to say which frames were shown when, so they cannot be shown frame by frame.")
+            if not tasks and not movies and not problems: problems.append(f"None of run {runIndex}'s tasks saved a stimulus database (task.stimulusDatabase), and its recording shows no movies, so there are no stimuli to show.")
+            view = {"figures": [], "problem": " ".join(problems), "printed": "", "stimuli": tasks, "zone": zone}
+            # with images, the movies go below them; else they are the view
+            view.update({"after": movies} if tasks else {"blocks": movies})
+            self.runShown.emit(generation, key, view)
             return
-        if kind == "run" and mode in ("recording", "movies"):
-            # what the run's recording holds, or the movies it showed, frame by frame
+        if kind == "run" and mode == "recording":
+            # what the run's recording holds
             blocks, problem = [], ""
             try:
-                with pglMessages.collectWarnings() as warned, _pglThreadOutput.capture(output):
-                    blocks = self.runRecordingBlocks(session, runIndex, full=True) if mode == "recording" else self.runShownMovieBlocks(target, runIndex)
-                if not blocks and mode == "movies": problem = " ".join(str(warning) for warning in warned) or f"Run {runIndex} showed no movies."
+                with pglMessages.collectWarnings(), _pglThreadOutput.capture(output): blocks = self.runRecordingBlocks(session, runIndex, full=True)
             except Exception as error:
-                problem = f"Could not show the {'recording' if mode == 'recording' else 'movies'} of run {runIndex}: {pglMessages.formatError(error)}"
+                problem = f"Could not show the recording of run {runIndex}: {pglMessages.formatError(error)}"
             self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "blocks": blocks})
             return
         if mode == "print":
@@ -8705,6 +9039,9 @@ class pglDatabaseViewer(QDialog):
     def runStimuli(run):
         """Worker: each of a run's tasks with a stimulus database (task.stimulusDatabase), for the Stimuli view.
 
+        Movie databases (pglMovieDatabase) are left out: the Stimuli view shows their movies frame by frame from
+        the recording (runShownMovieBlocks).
+
         Returns [{"name", "main", "database", "header" (what print() would
         say about it), "trials" [{"trialNum", "stimulusNum", "blank", "name",
         "source", "status", "completedAt", "elapsed", "presentation" (this
@@ -8712,10 +9049,11 @@ class pglDatabaseViewer(QDialog):
         it: (1, 2), ...)}]}]. Reads the first image (for its size); the
         viewer loads the rest.
         """
+        from .pglImage import pglMovieDatabase
         tasks = []
         for index, task in enumerate(run.tasks or []):
             database = getattr(task, "stimulusDatabase", None)
-            if database is None: continue
+            if database is None or isinstance(database, pglMovieDatabase): continue
             settings = getattr(task, "settings", None)
             name = getattr(settings, "taskName", "") or f"Task {index}"
             main = bool(getattr(settings, "isMainTask", False))
