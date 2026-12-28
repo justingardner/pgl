@@ -3886,14 +3886,52 @@ class _pglActionRunView(QWidget):
     @staticmethod
     def logLines(text, maxBytes):
         """A log as read (_readLog: at most maxBytes from its end) as shown, and whether it is all of it; (None, False) if not read.
-        Progress bars rewrite their line: each line is kept as it ended. Read from part way, the first, partial, line is left out."""
+        It is shown as a terminal shows it (terminalText): a progress bar that rewrites its line shows as that line, as it is now.
+        Read from part way, the first, partial, line is left out."""
         if text is None: return None, False
         # a stored copy (maxBytes None) is the whole log
         whole = maxBytes is None or len(text.encode("utf-8", errors="replace")) < maxBytes
-        lines = [line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n")]
-        if not whole and len(lines) > 1: lines = lines[1:]
+        if not whole and "\n" in text: text = text.split("\n", 1)[1]
         # ending with its last message, not the blank line after it
-        return "\n".join(lines).rstrip("\n"), whole
+        return _pglActionRunView.terminalText(text).rstrip("\n"), whole
+
+    # =====================================================================
+    # terminal output: an escape sequence (CSI: its numbers and final letter; OSC, e.g. a window title; or another), a control
+    # character the text is moved by, or a run of plain text
+    TERMINALTOKENS = re.compile(r"\x1b\[([0-9;?]*)[ -/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b.?|([\r\n\b])|([^\x1b\r\n\b]+)", re.S)
+
+    @staticmethod
+    def terminalText(text):
+        """Text written to a terminal as the terminal shows it: a carriage return goes back to the start of the line, and what follows
+        writes over it (progress bars redraw their line so); backspace goes back a character; the escape sequences that move
+        about and erase (cursor up, down, forward, back, to a column; erase in line) do so; others (colors) are left out."""
+        if not any(mark in text for mark in ("\r", "\b", "\x1b")): return text
+        lines, row, column = [""], 0, 0
+        for match in _pglActionRunView.TERMINALTOKENS.finditer(text):
+            numbers, final, control, plain = match.group(1), match.group(2), match.group(3), match.group(4)
+            if plain is not None:
+                line = lines[row].ljust(column)
+                lines[row] = line[:column] + plain + line[column + len(plain):]
+                column += len(plain)
+            elif control == "\n":
+                row, column = row + 1, 0
+                if row == len(lines): lines.append("")
+            elif control == "\r": column = 0
+            elif control == "\b": column = max(0, column - 1)
+            elif final is not None:
+                count = int((numbers or "").split(";")[0] or 0) if (numbers or "").split(";")[0].isdigit() else 0
+                if final == "K":
+                    # erase in line: to its end (0), from its start (1), all of it (2)
+                    lines[row] = lines[row][:column] if count == 0 else " " * column + lines[row][column:] if count == 1 else ""
+                elif final == "A": row = max(0, row - max(count, 1))
+                elif final == "B":
+                    row += max(count, 1)
+                    while row >= len(lines): lines.append("")
+                elif final == "C": column += max(count, 1)
+                elif final == "D": column = max(0, column - max(count, 1))
+                elif final == "G": column = max(count, 1) - 1
+        # a bar's padding is not kept
+        return "\n".join(line.rstrip() for line in lines)
 
 
 ###########################################################################

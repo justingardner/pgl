@@ -4501,6 +4501,11 @@ class _pglPaneSplitter(QSplitter):
 
         self.addWidget(pane if top else workspace)
         self.addWidget(workspace if top else pane)
+        # fully adjustable: the divider drags to any position, whatever the least size of what each side shows (it is clipped,
+        # or wraps, below that); a minimum set this way, only along the divider, replaces the one their layouts would give
+        for widget in (pane, workspace):
+            if vertical: widget.setMinimumHeight(1)
+            else: widget.setMinimumWidth(1)
         # a right or bottom pane can be pulled over the whole workspace, hiding it; the top pane cannot hide what is below it
         self.workspaceCollapsible = (not top) if workspaceCollapsible is None else workspaceCollapsible
         self.setCollapsible(1 - self.paneIndex, self.workspaceCollapsible)

@@ -1255,7 +1255,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         host = cls._recordConfiguration(record).get("host")
         if not host or not record.get("logPath"): return None
         try:
-            result = cls._remote(host, 'tail -c "$1" "$2"', [str(int(maxBytes)), record["logPath"]], timeout=20, interactive=False)
+            result = cls._remote(host, 'tail -c "$1" "$2"', [str(int(maxBytes)), record["logPath"]], timeout=20, interactive=False, raw=True)
         except Exception:
             return None
         return result.stdout if result.returncode == 0 else None
@@ -1367,9 +1367,11 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         if warn:
             changed = [line[3:].strip().strip('"') for line in status.splitlines() if line[3:].strip().strip('"').endswith(cls.CODE_SUFFIXES)]
             if changed:
-                shown = ", ".join(changed[:8]) + (f", and {len(changed) - 8} more" if len(changed) > 8 else "")
-                pglMessages.warning(f"These code files have changes that are not committed, so runs on another computer do not have them (they run commit {commit[:7]}): {shown}. "
-                                    "Commit them first if the run needs them.", level=1)
+                # the files, comma separated, set apart by a blank line before and after
+                listed = ", ".join(changed)
+                pglMessages.warning(f"The computer you are working on ({socket.gethostname()}) has PGL files that are not yet committed to the repository:\n\n{listed}\n\n"
+                                    f"Runs on other computers use the last commit ({commit[:7]}), so they do not have these changes. "
+                                    "If these are required to run the actions in this pipeline, you will need to commit and push the changes to the PGL GitHub repository.", level=1)
         return commit
 
     # =====================================================================
@@ -1473,14 +1475,17 @@ pgl_trylock() {
 
     # =====================================================================
     @classmethod
-    def _remote(cls, host, script, arguments=(), *, timeout=None, interactive=True):
+    def _remote(cls, host, script, arguments=(), *, timeout=None, interactive=True, raw=False):
         """Run a shell script on host (/bin/sh, whatever the login shell), with arguments ($1, $2, ...), over a shared SSH connection
         (see _sshCommand). interactive False: never log in with a password (and Duo) for it, raising instead when that is needed
         (for checks made in the background, e.g. whether a run is alive). Returns the subprocess.CompletedProcess (text; bytes that
-        are not UTF-8, e.g. a character cut in two by tail -c, read as \ufffd rather than failing the whole read)."""
+        are not UTF-8, e.g. a character cut in two by tail -c, read as \ufffd rather than failing the whole read). raw: its output
+        exactly as written, carriage returns kept (as a log's progress bars write them), not made newlines."""
         command, name = cls._sshCommand(host, interactive=interactive)
         command += [name, "/bin/sh -s -- " + shlex.join(arguments)]
-        return subprocess.run(command, input=script, capture_output=True, text=True, errors="replace", timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
+        if not raw: return subprocess.run(command, input=script, capture_output=True, text=True, errors="replace", timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
+        result = subprocess.run(command, input=script.encode(), capture_output=True, timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
+        return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode("utf-8", errors="replace"), result.stderr.decode("utf-8", errors="replace"))
 
     # =====================================================================
     @classmethod
