@@ -6082,7 +6082,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
         inputScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to reconstruct (a T1-weighted anatomy). None uses the session's alignment scan (set by mriSetAlignmentScan), or, when that is an MP2RAGE INV2, its UNI image.")
         subjectID = Unicode("subject", help="FreeSurfer subject name: the subject folder's name in freesurferSubject.")
-        threads = Int(default_value=None, min=1, allow_none=True, help="Threads for recon-all (-threads). None lets recon-all decide.")
+        threads = Int(default_value=None, min=1, allow_none=True, help="Threads for recon-all (-threads). None uses every CPU thread on the computer it runs on.")
         highResolution = Bool(default_value=None, allow_none=True, help="Keep sub-millimeter voxels (-cm). None: when the input voxels are smaller than 0.95 mm.")
         threeTesla = Bool(True, help="Use FreeSurfer's 3T atlas and settings (-3T).")
         extraArguments = List(Unicode(), default_value=[], help="More recon-all options, appended as given.")
@@ -6119,7 +6119,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
         # ==============================================================
         def _settingsText(self):
-            return f"recon-all -all{' -3T' if self.threeTesla else ''}, {self.threads or 'default'} thread(s)" + (f", {' '.join(self.extraArguments)}" if self.extraArguments else "")
+            import os
+
+            return f"recon-all -all{' -3T' if self.threeTesla else ''}, {self.threads or os.cpu_count() or 1} thread(s)" + (f", {' '.join(self.extraArguments)}" if self.extraArguments else "")
 
         ################################################################
         # Run recon-all and register the products
@@ -6173,7 +6175,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
         inputScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to reconstruct (a T1-weighted anatomy). None uses the session's alignment scan (set by mriSetAlignmentScan), or, when that is an MP2RAGE INV2, its UNI image.")
         subjectID = Unicode("subject", help="FreeSurfer subject name: the subject folder's name in freesurferSubject.")
-        threads = Int(default_value=None, min=1, allow_none=True, help="Thread budget (--threads). None lets FastSurfer decide.")
+        threads = Int(default_value=None, min=1, allow_none=True, help="Thread budget (--threads). None uses every CPU thread on the computer it runs on.")
         device = Enum(["auto", "mps", "cpu"], default_value="auto", help="Where the segmentation network runs: auto (the GPU when available), mps or cpu.")
         highResolution = Bool(default_value=None, allow_none=True, help="Keep sub-millimeter voxels (--vox_size min). None: when the input voxels are smaller than 0.95 mm.")
         threeTesla = Bool(True, help="Use the 3T atlas for the talairach registration (--3T).")
@@ -6212,7 +6214,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
         # ==============================================================
         def _settingsText(self):
-            options = [f"device {self.device}", f"{self.threads or 'default'} thread(s)"]
+            import os
+
+            options = [f"device {self.device}", f"{self.threads or os.cpu_count() or 1} thread(s)"]
             if self.threeTesla: options.append("--3T")
             if self.freesurferParcellation: options.append("--fsaparc")
             return "run_fastsurfer.sh, " + ", ".join(options) + (f", {' '.join(self.extraArguments)}" if self.extraArguments else "")

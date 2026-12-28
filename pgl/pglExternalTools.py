@@ -9441,7 +9441,7 @@ class pglFreeSurfer(_pglSurferTool):
         """Run recon-all -all on one T1-weighted image, making subjectsDirectory/subjectID.
 
         threads:
-            OpenMP threads for recon-all (-threads); None lets recon-all decide.
+            OpenMP threads for recon-all (-threads); None uses every CPU thread here (recon-all alone uses 1).
         highResolution:
             Keep sub-millimeter voxels (-cm, conform to the smallest voxel size)
             instead of resampling to 1 mm.
@@ -9456,6 +9456,7 @@ class pglFreeSurfer(_pglSurferTool):
         checking that the white and pial surfaces and aseg were made. Within an
         action, failures raise; otherwise they warn and return None.
         """
+        import os
         from pathlib import Path
 
         try:
@@ -9463,7 +9464,7 @@ class pglFreeSurfer(_pglSurferTool):
             source = self._checkInputImage(inputImage)
             subjectsDirectory = Path(subjectsDirectory).expanduser().absolute()
             arguments = ["-s", subjectID, "-sd", str(subjectsDirectory), "-i", str(source), "-all"]
-            if threads is not None: arguments += ["-threads", str(int(threads))]
+            arguments += ["-threads", str(int(threads) if threads is not None else (os.cpu_count() or 1))]
             if highResolution: arguments.append("-cm")
             if threeTesla: arguments.append("-3T")
             arguments += [str(argument) for argument in extraArguments]
@@ -9803,7 +9804,7 @@ class pglFastSurfer(_pglSurferTool):
         """Run FastSurfer (run_fastsurfer.sh) on one T1-weighted image, making subjectsDirectory/subjectID.
 
         threads:
-            Thread budget (--threads); None lets FastSurfer decide.
+            Thread budget (--threads); None uses every CPU thread here (FastSurfer alone uses 1).
         device:
             "auto" (the Apple-silicon GPU through MPS when available), "mps" or "cpu".
         highResolution:
@@ -9823,6 +9824,7 @@ class pglFastSurfer(_pglSurferTool):
         segmentation (and surfaces) were made. Within an action, failures
         raise; otherwise they warn and return None.
         """
+        import os
         from pathlib import Path
 
         try:
@@ -9837,7 +9839,7 @@ class pglFastSurfer(_pglSurferTool):
             subjectsDirectory = Path(subjectsDirectory).expanduser().absolute()
             arguments = [str(home / "run_fastsurfer.sh"), "--t1", str(source), "--sid", subjectID, "--sd", str(subjectsDirectory), "--device", device, "--vox_size", "min" if highResolution else "1"]
             if licensePath.is_file(): arguments += ["--fs_license", str(licensePath)]
-            if threads is not None: arguments += ["--threads", str(int(threads))]
+            arguments += ["--threads", str(int(threads) if threads is not None else (os.cpu_count() or 1))]
             if threeTesla: arguments.append("--3T")
             if segmentationOnly: arguments.append("--seg_only")
             elif freesurferParcellation: arguments.append("--fsaparc")
