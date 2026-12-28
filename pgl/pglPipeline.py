@@ -2981,6 +2981,17 @@ class pglDerivedProduct:
         raise ValueError(f"Unknown artifact {selection!r} in {self.name!r}. Use listArtifacts() for available roles.")
 
     # ================================================================
+    def _isFileLocal(self, role, session=None):
+        """Whether getFile(role) needs no download: already cached or on this computer (the viewer shows such files first). False when unsure."""
+        from .pglDatabase import pglDatabase
+        try:
+            session = self._requireOwner(session)
+            artifact = self._record["artifacts"][self._artifactRole(role)]
+            return pglDatabase._sessionDerivedFileIsLocal(session, artifact["attachmentName"])
+        except Exception:
+            return False
+
+    # ================================================================
     def _getFile(self, role, session=None, *, cacheDirectory=None):
         """Resolve an attachment with its recorded identity or raise one error."""
         session = self._requireOwner(session)

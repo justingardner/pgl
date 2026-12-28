@@ -13405,6 +13405,31 @@ class pglDatabase(pglAccounts):
         finally:
             if staging.exists(): shutil.rmtree(staging)
 
+    # ++++++++++++++++++++++ _sessionDerivedFileIsLocal +++++++++++++++++++++++
+    @classmethod
+    def _sessionDerivedFileIsLocal(cls, session, name, *, cacheDirectory=None):
+        """Whether getSessionDerivedFile(session, name) needs no download (e.g. for the viewer to show what is at hand first):
+        a local action output, or a checkpoint attachment already cached or in storage on this computer. False when unsure."""
+        try:
+            attachment = session.derivedFiles.get(name)
+            if not isinstance(attachment, dict): return False
+            if "localPath" in attachment: return True
+            backing = getattr(session, "_derivedFileBackings", {}).get(name)
+            if backing is None or backing["attachment"] != attachment: return False
+            # as getSessionDerivedFile reads it: through the checkpoint (its session cache, or storage here), else its own copy
+            filesystem = backing["filesystem"]
+            if callable(getattr(filesystem, "_isLocal", None)):
+                if filesystem._isLocal(backing["path"]): return True
+                if getattr(filesystem, "_fileCache", None) is not None: return False
+            cacheValue = backing["cacheDirectory"] if cacheDirectory is None else cacheDirectory
+            if cacheValue is None: return False
+            identity = json.dumps({"sha256": attachment["sha256"], "size_bytes": attachment["size_bytes"], "filename": attachment["filename"]},
+                                  sort_keys=True, separators=(",", ":")).encode("utf-8")
+            cacheRoot = Path(os.fspath(cacheValue)).expanduser().resolve() / "localFiles" / "derivedFiles"
+            return (cacheRoot / hashlib.sha256(identity).hexdigest() / attachment["filename"]).is_file()
+        except Exception:
+            return False
+
     ################################################################
     # Export session-owned derived files into checkpoint staging
     ################################################################
@@ -31057,6 +31082,27 @@ class pglCheckpointFilesystem(AbstractFileSystem):
             except OSError:
                 continue
         return None
+
+    # ++++++++++++++++++++++++++++++++ _isLocal +++++++++++++++++++++++++++++++
+    def _isLocal(self, path):
+        """Whether localFile(path) needs no download (e.g. for the viewer to show what is at hand first): a verified copy in the
+        session cache, another session's cached copy, or a copy of its size in storage on this computer (localFile verifies it)."""
+        from fsspec.implementations.local import LocalFileSystem
+
+        name = self._logicalPath(path)
+        record = self._payloads.get(name)
+        if record is None: return False
+        if self._cachedPath(name) is not None: return True
+        if self._fileCache is not None and self._fileCache[0].findCopy(record["sha256"], record["size_bytes"]) is not None: return True
+        for location in record["locations"]:
+            try: filesystem, root = self._resolveLocation(location)
+            except Exception: continue
+            if type(filesystem) is not LocalFileSystem: continue
+            try:
+                if os.stat(Path(filesystem._strip_protocol(posixpath.join(root, location["object_key"]))).expanduser()).st_size == record["size_bytes"]: return True
+            except OSError:
+                continue
+        return False
 
     # ++++++++++++++++++++++++++++++ localFile ++++++++++++++++++++++++++++++
     def localFile(self, path, *, uncompressed=False, inPlace=True):

@@ -4134,6 +4134,8 @@ class pglDatabaseViewer(QDialog):
     historyRead = Signal(int, object, object)
     # something double-clicked in the History view, ready to show: (generation, (sessionID, target), view)
     historyOutputReady = Signal(int, object, object)
+    # one place in what is being shown filled (a figure drawn): (generation, (sessionID, target), its place, its blocks)
+    historyPartReady = Signal(int, object, object, object)
     scansReady = Signal(int, object, object)
     scanMatchesKnown = Signal(int, object, object)
     volumesFetched = Signal(int, object, object)
@@ -4630,6 +4632,7 @@ class pglDatabaseViewer(QDialog):
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
         self.historyRead.connect(self.receiveHistory, Qt.QueuedConnection)
         self.historyOutputReady.connect(self.receiveHistoryOutput, Qt.QueuedConnection)
+        self.historyPartReady.connect(self.receiveHistoryPart, Qt.QueuedConnection)
         self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
         self.volumesFetched.connect(self.showVolumes, Qt.QueuedConnection)
         self.volumeScanStarted.connect(self.showVolumeScan, Qt.QueuedConnection)
@@ -5033,6 +5036,9 @@ class pglDatabaseViewer(QDialog):
         # History outputs being made ((generation, sessionID, target): showHistoryOutput), and for each session the target whose
         # output was abandoned because it was no longer shown (made again if the History view comes back to it: showHistory)
         self.historyLoading, self.historyAbandoned = set(), {}
+        # the places already filled in each History output being made ((generation, sessionID, target): {place: blocks}), kept if it is
+        # abandoned so they are not drawn again, and the page now shown filling ({"key": that, "slots": {place: its widget}}, or None)
+        self.historyParts, self.historyLive = {}, None
         self.pendingSteps, self.pendingEdits = {}, {}
         self.shownRun = None
         # plans and pipelines are read again; what was opened stays open, unless it belonged to another database (its IDs could be another's)
@@ -6955,6 +6961,21 @@ class pglDatabaseViewer(QDialog):
                     layout.addWidget(canvas)
             elif kind == "movie":
                 layout.addWidget(_pglMoviePlayer(block, parent))
+            elif kind == "problem":
+                note = QLabel(block["text"])
+                note.setObjectName("runProblem")
+                note.setWordWrap(True)
+                note.setContentsMargins(8, 0, 8, 0)
+                layout.addWidget(note)
+            elif kind == "slot":
+                # a place filled later (fillHistorySlot: a figure as it is drawn), meanwhile saying what it waits for; its widget kept in block["into"]
+                holder = QWidget(parent)
+                holderLayout = QVBoxLayout(holder)
+                holderLayout.setContentsMargins(0, 0, 0, 0)
+                holderLayout.setSpacing(6)
+                if block.get("text"): self.historyBlocks([{"type": "text", "text": block["text"]}], holderLayout, holder)
+                if block.get("into") is not None: block["into"][block["id"]] = holder
+                layout.addWidget(holder)
             elif kind == "text":
                 text = QLabel(self.ansiToHtml(self.withoutProgress(block["text"]).strip("\n")))
                 text.setObjectName("runPrint")
@@ -7149,7 +7170,7 @@ class pglDatabaseViewer(QDialog):
         """Show below the history what was double-clicked, or a button in the details asked for: an action (("action", index)): its details,
         parameters and its products' figures; a product (("product", index, productID)): its details, then all its figures (or its plot; a
         notebook opens in the browser); one of its figures (("product", index, productID, role)): its details, then that figure; or the
-        logs (("logs", index))."""
+        logs (("logs", index)). Figures are shown one by one as they are drawn, those whose files are at hand first (historyOutputLayout)."""
         sessionID = self.historyShown
         if sessionID is None: return
         self.historyTarget = target
@@ -7157,32 +7178,79 @@ class pglDatabaseViewer(QDialog):
         self.historyPage.showPane(minimumSize=160)
         view = self.historyOutputs.get((sessionID, target))
         if view is not None:
+            self.historyLive = None
             self.historyOutput.setWidget(self.viewPage(view))
             return
         # the details above the figures, from the history as read (the figures are drawn by the worker)
         entry = next((entry for entry in self.historyData.get(sessionID) or [] if not entry.get("pending") and entry["index"] == target[1]), None)
         product = next((product for product in entry["products"] if product["productID"] == target[2]), None) if entry is not None and target[0] == "product" else None
-        what = {"action": "action", "product": "figure" if len(target) > 3 else "product", "logs": "logs"}[target[0]]
-        # a movie (one of its own, or the first of a product of movies): played under the product's details, with a button per movie
-        movie = product is not None and self.historyMovieRole(product, target) is not None
-        if movie: what = "movie"
-        # one of its figures: just it, under a button back to the product (its details and all its figures); else the details above them
-        if product is not None and len(target) > 3 and not movie:
-            lead = [{"type": "buttons", "rows": [("◀  All figures", "", "", f"Back to {product['label']}: its details and all its figures", ("details", "product", target[1], target[2]))]}]
-        else: lead = self.historyProductBlocks(entry, product, buttons=movie) if product is not None else []
-        if lead: self.historyOutput.setWidget(self.viewPage({"heading": product["label"] if len(target) == 3 or movie else "", "blocks": lead + [{"type": "text", "text": f"Loading the {what}…"}]}))
-        else: self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": f"Loading the {what}…"}))
-        # already being made (asked for again before it was ready): it is shown when ready (receiveHistoryOutput)
         loading = (self.sessionGeneration, sessionID, target)
+        layout = self.historyOutputLayout(sessionID, target, entry, product)
+        self.historyLive = None
+        if layout is not None:
+            # the page, with a place for each figure: those already drawn (e.g. before the History view was left) in theirs
+            heading, blocks = layout
+            parts, slots = self.historyParts.get(loading, {}), {}
+            shown = []
+            for block in blocks:
+                if block["type"] != "slot": shown.append(block)
+                elif block["id"] in parts: shown += parts[block["id"]]
+                else: shown.append({**block, "into": slots})
+            self.historyOutput.setWidget(self.viewPage({"heading": heading, "blocks": shown}))
+            self.historyLive = {"key": loading, "slots": slots}
+        else:
+            what = {"action": "action", "product": "figure" if len(target) > 3 else "product", "logs": "logs"}[target[0]]
+            # a movie (one of its own, or the first of a product of movies): played under the product's details, with a button per movie
+            movie = product is not None and self.historyMovieRole(product, target) is not None
+            if movie: what = "movie"
+            # one of its figures: just it, under a button back to the product (its details and all its figures); else the details above them
+            if product is not None and len(target) > 3 and not movie:
+                lead = [{"type": "buttons", "rows": [("◀  All figures", "", "", f"Back to {product['label']}: its details and all its figures", ("details", "product", target[1], target[2]))]}]
+            else: lead = self.historyProductBlocks(entry, product, buttons=movie) if product is not None else []
+            if lead: self.historyOutput.setWidget(self.viewPage({"heading": product["label"] if len(target) == 3 or movie else "", "blocks": lead + [{"type": "text", "text": f"Loading the {what}…"}]}))
+            else: self.historyOutput.setWidget(self.viewPage({"figures": [], "problem": "", "printed": f"Loading the {what}…"}))
+            layout = ("", lead)
+        # already being made (asked for again before it was ready): it is shown when ready (receiveHistoryPart, receiveHistoryOutput)
         if loading in self.historyLoading: return
         self.historyLoading.add(loading)
         settingsName = self.databaseSelector.currentText() or None
-        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeHistoryOutputJob, self.sessionGeneration, sessionID, target, settingsName, shownEntry=entry, lead=lead))
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.makeHistoryOutputJob, self.sessionGeneration, sessionID, target, settingsName,
+                                                                               shownEntry=entry, layout=layout, done=dict(self.historyParts.get(loading, {}))))
 
     # =====================================================================
-    def makeHistoryOutputJob(self, generation, sessionID, target, settingsName, *, shownEntry=None, lead=()):
-        """Worker: what showHistoryOutput shows for target, as a view (heading, blocks: lead, the details above, then the figures; problem,
-        printed; notebook: whether it opened one). shownEntry: the target's action as the History view read it (historyEntries)."""
+    @staticmethod
+    def historyFigureSlots(product):
+        """The places a product's figures are drawn in, one at a time (product: as historyEntries describes it): (productID, role) for
+        each of its saved figures, or (productID, None) for its own display (a plot), or all it has when it lists none."""
+        if product.get("special") or not product.get("images"): return [((product["productID"], None), "Drawing its display…")]
+        return [((product["productID"], role), f"Loading {title}…") for role, title in product["images"]]
+
+    # =====================================================================
+    def historyOutputLayout(self, sessionID, target, entry, product):
+        """What showHistoryOutput shows of an action with its products' figures, or of a product with all its figures, as (heading,
+        blocks), with a place ({"type": "slot", "id": place}) for each figure (historyFigureSlots) and one at the end ("end") for what
+        went wrong or was printed; makeHistoryOutputJob fills them one by one. None for anything else (shown when all is ready)."""
+        if entry is None: return None
+        if target[0] == "action":
+            figures = {}
+            for shown in entry["products"]:
+                if not shown.get("displayable"): continue
+                # a notebook only opens in the browser, and movies are played one at a time: said
+                if shown["kind"] == "notebook": figures[shown["productID"]] = [{"type": "text", "text": "A notebook: click it in the history, then Open in browser."}]
+                elif shown.get("movies") and not shown.get("images"):
+                    figures[shown["productID"]] = [{"type": "text", "text": f"{len(shown['movies'])} movie{'s' if len(shown['movies']) > 1 else ''}: click the product in the history, then a movie, to play it here."}]
+                else: figures[shown["productID"]] = [{"type": "slot", "id": place, "text": text} for place, text in self.historyFigureSlots(shown)]
+            return f"#{entry['index']} {entry['name']}", self.historyActionBlocks(sessionID, entry, figures=figures) + [{"type": "slot", "id": "end", "text": ""}]
+        if target[0] != "product" or product is None or len(target) > 3 or product["notebook"] or self.historyMovieRole(product, target) is not None: return None
+        blocks = self.historyProductBlocks(entry, product) + [{"type": "header", "text": "Figures" if product["images"] and not product["special"] else "Display"}]
+        return product["label"], blocks + [{"type": "slot", "id": place, "text": text} for place, text in self.historyFigureSlots(product)] + [{"type": "slot", "id": "end", "text": ""}]
+
+    # =====================================================================
+    def makeHistoryOutputJob(self, generation, sessionID, target, settingsName, *, shownEntry=None, layout=("", []), done=None):
+        """Worker: what showHistoryOutput shows for target, as a view (heading, blocks; problem, printed; notebook: whether it opened one).
+        shownEntry: the target's action as the History view read it (historyEntries). layout: (heading, blocks) as historyOutputLayout
+        made it, each figure drawn into its place and sent as it is drawn (historyPartReady: those whose files are at hand first), and done
+        those already drawn; else (heading, the blocks above what is shown when ready)."""
         import warnings
         import matplotlib
         import matplotlib.pyplot as plt
@@ -7198,13 +7266,16 @@ class pglDatabaseViewer(QDialog):
         def stillWanted():
             if not wanted(): raise Abandoned()
 
-        def abandon():
-            """Say it was abandoned, so it is made again if asked for (receiveHistoryOutput)."""
-            try: self.historyOutputReady.emit(generation, (sessionID, target), None)
+        def send(signal, *values):
+            try: signal.emit(generation, (sessionID, target), *values)
             except RuntimeError: pass  # The viewer closed meanwhile.
 
-        if not wanted(): return abandon()
-        output, figures, problems, notebook, blocks = StringIO(), [], [], False, list(lead)
+        # abandoned: said, so it is made again if asked for (receiveHistoryOutput)
+        if not wanted(): return send(self.historyOutputReady, None)
+        heading, layoutBlocks = layout
+        places = [block["id"] for block in layoutBlocks if block["type"] == "slot" and block["id"] != "end"]
+        output, figures, problems, notebook = StringIO(), [], [], False
+        blocks = [] if places else list(layoutBlocks)
         # the products as the History view read them: their labels, figures and whether they display
         shownProducts = {product["productID"]: product for product in (shownEntry or {}).get("products", [])}
 
@@ -7216,20 +7287,14 @@ class pglDatabaseViewer(QDialog):
 
         def display(product, productID, role=None):
             """Draw a product's figures into the pane (pyplot here draws without windows: see main): its own display (a plot), else its saved
-            figures (all of them, or role's), returned as [(figure, rows)] and kept in figures."""
+            figures (role's, or all of them), returned as [(figure, rows)] and kept in figures."""
             special = shownProducts.get(productID, {}).get("special")
-            # all its saved figures: fetched one at a time, stopping if no longer shown
-            roles = [role] if role is not None or special else [image for image, _ in shownProducts.get(productID, {}).get("images") or []] or [None]
-            drawn = []
-            for each in roles:
-                stillWanted()
-                # without "FigureCanvasAgg is non-interactive, and thus cannot be shown", or "More than 20 figures have been opened" (the pane keeps them, not pyplot)
-                with self.displayLock, warnings.catch_warnings(), matplotlib.rc_context({"figure.max_open_warning": 0}):
-                    warnings.simplefilter("ignore", UserWarning)
-                    if special and each is None: made = collect(product.display())
-                    else: made = collect(product.displayArtifacts(role=each, show=False))
-                    for figure in made: plt.close(figure)  # the pane keeps the figure; pyplot need not
-                drawn += made
+            # without "FigureCanvasAgg is non-interactive, and thus cannot be shown", or "More than 20 figures have been opened" (the pane keeps them, not pyplot)
+            with self.displayLock, warnings.catch_warnings(), matplotlib.rc_context({"figure.max_open_warning": 0}):
+                warnings.simplefilter("ignore", UserWarning)
+                if special and role is None: drawn = collect(product.display())
+                else: drawn = collect(product.displayArtifacts(role=role, show=False))
+                for figure in drawn: plt.close(figure)  # the pane keeps the figure; pyplot need not
             # the pane's width, and a height to keep each figure's shape
             sized = [(figure, max(0.8, 2.3 * figure.get_figheight() / figure.get_figwidth())) for figure in drawn]
             figures.extend(sized)
@@ -7240,7 +7305,35 @@ class pglDatabaseViewer(QDialog):
             index = target[1]
             entry = session.actionHistory[index]
             with _pglThreadOutput.capture(output), pglMessages.collectWarnings() as warned:
-                if target[0] == "logs":
+                if places:
+                    # each figure drawn into its place and sent at once, those whose files are already here (cached) first; one already drawn kept
+                    filled, placeWarnings, products = dict(done or {}), [], {}
+                    def productOf(productID):
+                        if productID not in products: products[productID] = session.getProduct(productID=productID)
+                        return products[productID]
+                    def atHand(place):
+                        productID, role = place
+                        return role is not None and productOf(productID) is not None and productOf(productID)._isFileLocal(role)
+                    for place in sorted((place for place in places if place not in filled), key=lambda place: not atHand(place)):
+                        stillWanted()
+                        productID, role = place
+                        with pglMessages.collectWarnings() as placeWarned:
+                            drawn, failed = [], []
+                            try:
+                                product = productOf(productID)
+                                if product is None: raise ValueError("The product could not be found in this session.")
+                                drawn = display(product, productID, role)
+                            except Exception as error:
+                                failed.append(f"Could not show it: {pglMessages.formatError(error)}")
+                        placeWarnings += placeWarned
+                        said = list(placeWarned) + failed
+                        filled[place] = ([{"type": "figures", "figures": drawn}] if drawn else []) + ([{"type": "problem", "text": "\n".join(said)}] if said else [])
+                        if not filled[place]: filled[place] = [{"type": "text", "text": "(nothing to show)"}]
+                        send(self.historyPartReady, place, filled[place])
+                    for block in layoutBlocks:
+                        if block["type"] != "slot": blocks.append(block)
+                        else: blocks += filled.get(block["id"], [])
+                elif target[0] == "logs":
                     heading = f"#{index} {entry.actionName}: logs"
                     blocks = self.historyLogBlocks(session.getLogs(index, tail=self.LOG_LINES) or [])
                 elif target[0] == "product":
@@ -7257,48 +7350,58 @@ class pglDatabaseViewer(QDialog):
                         product.display()
                         print(f"Opened the notebook {product.name} in your browser.")
                     else:
-                        role = target[3] if len(target) > 3 else None
-                        images = shownProducts.get(target[2], {}).get("images") or []
-                        if role is None: blocks.append({"type": "header", "text": "Figures" if images and not shownProducts[target[2]].get("special") else "Display"})
-                        blocks.append({"type": "figures", "figures": display(product, target[2], role)})
-                else:
+                        blocks.append({"type": "figures", "figures": display(product, target[2], target[3] if len(target) > 3 else None)})
+                elif shownEntry is not None:
                     heading = f"#{index} {entry.actionName}"
-                    # each displayable product's figures under its heading (a notebook only opens in the browser: said)
-                    productFigures = {}
-                    for productID, shown in shownProducts.items():
-                        if not shown.get("displayable"): continue
-                        if shown["kind"] == "notebook":
-                            productFigures[productID] = [{"type": "text", "text": "A notebook: click it in the history, then Open in browser."}]
-                            continue
-                        if shown.get("movies") and not shown.get("images"):
-                            productFigures[productID] = [{"type": "text", "text": f"{len(shown['movies'])} movie{'s' if len(shown['movies']) > 1 else ''}: click the product in the history, then a movie, to play it here."}]
-                            continue
-                        stillWanted()
-                        product = session.getProduct(productID=productID)
-                        if product is not None: productFigures[productID] = [{"type": "figures", "figures": display(product, productID)}]
-                    if shownEntry is not None: blocks = self.historyActionBlocks(sessionID, shownEntry, figures=productFigures)
-            problems.extend(warned)
+                    blocks = self.historyActionBlocks(sessionID, shownEntry, figures={})
+            # what went wrong in a place is said there
+            problems.extend(warning for warning in warned if not places or warning not in placeWarnings)
         except Abandoned:
-            return abandon()
+            return send(self.historyOutputReady, None)
         except _pglSessionLoadFailed as failure:
             heading, problems = "", [str(failure)]
         except Exception as error:
-            heading = ""
             problems.append(f"Could not show it: {pglMessages.formatError(error)}")
-        if not blocks: view = {"heading": heading, "figures": figures, "problem": "\n".join(problems), "printed": output.getvalue(), "notebook": notebook}
+        if not blocks: view = {"heading": "" if problems else heading, "figures": figures, "problem": "\n".join(problems), "printed": output.getvalue(), "notebook": notebook}
         # the figures are in the blocks; what was printed (e.g. a note from the display) after them
         else: view = {"heading": heading, "blocks": blocks, "problem": "\n".join(problems), "printed": self.withoutProgress(output.getvalue()) if not notebook else output.getvalue(), "notebook": notebook}
+        send(self.historyOutputReady, view)
+
+    # =====================================================================
+    def historyLiveSlot(self, generation, key, place):
+        """The widget of a place on the History output page now shown filling (historyLive) for key, or None."""
+        live = self.historyLive
+        if live is None or live["key"] != (generation, *key) or (self.historyShown, self.historyTarget) != key: return None
+        return live["slots"].get(place)
+
+    # =====================================================================
+    def fillHistorySlot(self, holder, blocks):
+        """Put blocks in place of what a place on a History output page shows (historyBlocks: "slot")."""
         try:
-            self.historyOutputReady.emit(generation, (sessionID, target), view)
+            layout = holder.layout()
+            while layout.count():
+                item = layout.takeAt(0)
+                if item.widget() is not None: item.widget().deleteLater()
+            self.historyBlocks(blocks, layout, holder)
         except RuntimeError:
-            pass  # The viewer closed meanwhile.
+            pass  # its page was replaced meanwhile
+
+    # =====================================================================
+    @Slot(int, object, object, object)
+    def receiveHistoryPart(self, generation, key, place, blocks):
+        """A figure of a History output being made is drawn: kept (to show again), and put in its place if its page is shown."""
+        if generation != self.sessionGeneration: return
+        self.historyParts.setdefault((generation, *key), {})[place] = blocks
+        holder = self.historyLiveSlot(generation, key, place)
+        if holder is not None: self.fillHistorySlot(holder, blocks)
 
     # =====================================================================
     @Slot(int, object, object)
     def receiveHistoryOutput(self, generation, key, view):
         """What was double-clicked in the History view is ready: show it if it is still wanted (kept to show again, unless it opened a notebook).
+        On a page filled as it was drawn (historyLive), only what went wrong or was printed is added at its end, so it does not move.
         view None: it was abandoned, no longer shown (makeHistoryOutputJob): made again now if shown again meanwhile, else when the
-        History view comes back to it (showHistory)."""
+        History view comes back to it (showHistory); the figures drawn are kept, not drawn again."""
         self.historyLoading.discard((generation, *key))
         if generation != self.sessionGeneration: return
         sessionID, target = key
@@ -7307,9 +7410,17 @@ class pglDatabaseViewer(QDialog):
             if self.shownRun == (sessionID, None, "historyGraph"): self.showHistoryOutput(target)
             else: self.historyAbandoned[sessionID] = target
             return
+        self.historyParts.pop((generation, *key), None)
         if not view.get("notebook"): self.historyOutputs[key] = view
-        if (self.historyShown, self.historyTarget) == key and self.shownRun is not None and self.shownRun[2] == "historyGraph":
+        if (self.historyShown, self.historyTarget) != key or self.shownRun is None or self.shownRun[2] != "historyGraph": return
+        end = self.historyLiveSlot(generation, key, "end")
+        if end is None:
+            self.historyLive = None
             self.historyOutput.setWidget(self.viewPage(view))
+            return
+        printed = self.withoutProgress(view.get("printed", "")).strip("\n")
+        self.fillHistorySlot(end, ([{"type": "problem", "text": view["problem"]}] if view.get("problem") else []) + ([{"type": "text", "text": printed}] if printed.strip() else []))
+        self.historyLive = None
 
     # =====================================================================
     def cacheFolder(self):
