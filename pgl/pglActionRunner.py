@@ -1619,8 +1619,13 @@ code="$runner/code/$commit"
 pgl_lock "$runner/.lock-code" "making the checkout of commit $(echo "$commit" | cut -c1-7) ($(date '+%Y-%m-%d %H:%M'))" 600
 if [ ! -f "$code/pgl/__init__.py" ]; then
     mkdir -p "$runner/code"
-    git --git-dir="$runner/pgl.git" worktree prune
-    git --git-dir="$runner/pgl.git" worktree add --quiet --detach "$code" "$commit" || exit 4
+    # a clone sharing the repository's objects (nothing copied), a git checkout so runs can record their commit; made aside, then
+    # moved into place, so a stopped clone leaves no part made checkout. Not git worktree, which old git (Sherlock's 1.8) lacks
+    rm -rf "$code".part.*
+    git clone --quiet --shared --no-checkout "$runner/pgl.git" "$code.part.$$" || exit 4
+    (cd "$code.part.$$" && git checkout --quiet --detach "$commit") || { rm -rf "$code.part.$$"; exit 4; }
+    rm -rf "$code"
+    mv "$code.part.$$" "$code" || exit 4
     rebuild=yes
 fi
 touch "$code"
@@ -1642,7 +1647,8 @@ ls -1t "$runner/code" | tail -n +$((keep + 1)) | while read old; do
     case "$inuse" in *" $old "*) continue;; esac
     [ -n "$(find "$runner/code/$old" -maxdepth 0 -mtime +"$days")" ] && rm -rf "$runner/code/$old"
 done
-git --git-dir="$runner/pgl.git" worktree prune
+# the records of checkouts made as worktrees by earlier versions, where git has them
+git --git-dir="$runner/pgl.git" worktree prune 2>/dev/null
 # old environments: beyond the newest $keepEnvironments, those not used in $days days, unless a run uses them or one is being made
 # (its lock is held); environments left part made (their making failed or was stopped) too
 for old in $(ls -1t "$runner/envs" 2>/dev/null); do
@@ -2024,6 +2030,9 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     IMAGE_REGISTRY = "ghcr.io/justingardner"
     # the Slurm job that downloads an image (Setup): its limits; images kept besides the newest KEEP_IMAGES of each: those used in KEEP_DAYS
     PULL_TIME, PULL_CPUS, PULL_MEMORY = "2:00:00", 4, "16G"
+    # nodes the download asks for when its partition has them: Apptainer's mksquashfs crashes (exit status 139) on Sherlock's older
+    # Intel nodes as it makes the image, and not on its AMD ones
+    PULL_FEATURE = "CPU_MNF:AMD"
     KEEP_IMAGES = 2
     partition = Unicode("normal", help="Slurm partition the job runs in (e.g. normal, or your group's)")
     timeLimit = Unicode("12:00:00", help="Longest the job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
@@ -2271,6 +2280,8 @@ echo "Downloading $reference into $image (on $(hostname)) ..."
 part="$images/$imageName.download.sif"
 "$apptainer" pull --force "$part" "docker://$reference"
 status=$?
+# mksquashfs sometimes crashes as the image is made; once more, from the layers just downloaded (in the cache)
+if [ "$status" -ne 0 ]; then echo "Trying once more (exit status $status) ..."; "$apptainer" pull --force "$part" "docker://$reference"; status=$?; fi
 rm -rf "$APPTAINER_CACHEDIR"
 if [ "$status" -ne 0 ]; then rm -f "$part"; echo "The download failed (exit status $status)."; exit 3; fi
 mv -f "$part" "$image" && chmod g+r "$image"
@@ -2285,22 +2296,25 @@ exit 0
 
     # =====================================================================
     @classmethod
-    def _slurmJob(cls, host, script, arguments, label, *, partition, time, cpus, memory):
+    def _slurmJob(cls, host, script, arguments, label, *, partition, time, cpus, memory, feature=""):
         """Run a long script on Sherlock as a Slurm batch job (Sherlock's login nodes are not for heavy work), showing its output here as
         it goes, read once a minute (SLURM_CHECK_SECONDS) with the job's state; returns its exit status (None if this stopped following
-        it, e.g. Ctrl-C: it goes on there)."""
+        it, e.g. Ctrl-C: it goes on there). feature: a node feature (Slurm --constraint) the job asks for if the partition has such nodes."""
         import time as clock
         token = f"setup-{os.getpid()}-{int(clock.time() * 1000)}"
         delimiter = "PGL_JOB_SCRIPT_END"
         if delimiter in script: raise ValueError(f"A job script must not contain {delimiter}.")
         # the job's script, and a batch script running it that records its exit status (a job stopped by Slurm records none)
-        start = cls._remotePrelude + 'mkdir -p "$runner/jobs"; job="$runner/jobs/$1"; shift; partition="$1"; time="$2"; cpus="$3"; memory="$4"; shift 4\n' + \
+        start = cls._remotePrelude + 'mkdir -p "$runner/jobs"; job="$runner/jobs/$1"; shift; partition="$1"; time="$2"; cpus="$3"; memory="$4"; feature="$5"; shift 5\n' + \
             f"cat > \"$job.sh\" <<'{delimiter}'\n{script}\n{delimiter}\n" + r'''
 printf '#!/bin/sh\n/bin/sh "%s.sh" "$@"\necho $? > "%s.status"\n' "$job" "$job" > "$job.batch"
+# the feature asked for only if some of the partition's nodes have it (otherwise Slurm would refuse the job)
+constraint=""
+[ -n "$feature" ] && sinfo -h -p "$partition" -o %f 2>/dev/null | tr ',' '\n' | grep -qx "$feature" && constraint="--constraint=$feature"
 sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" --time="$time" --cpus-per-task="$cpus" --mem="$memory" \
-    --output="$job.log" --chdir="$HOME" "$job.batch" "$@"
+    ${constraint:+"$constraint"} --output="$job.log" --chdir="$HOME" "$job.batch" "$@"
 '''
-        result = cls._remote(host, start, [token, partition, time, str(cpus), memory, *arguments], timeout=120)
+        result = cls._remote(host, start, [token, partition, time, str(cpus), memory, feature, *arguments], timeout=120)
         jobID = result.stdout.strip().split(";")[0]
         if result.returncode != 0 or not jobID.isdigit():
             pglMessages.warning(f"{label} could not be submitted to Slurm on {host}: {(result.stderr or result.stdout).strip() or f'exit status {result.returncode}'}")
@@ -2380,7 +2394,8 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
                         f"It is a Slurm job in partition {partition} that takes 15-45 minutes (at most {cls.PULL_TIME}).")
             if not cls._confirm(ask, question): return again()
             code = cls._slurmJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container), str(cls.KEEP_IMAGES), str(cls.KEEP_DAYS)],
-                                 f"Downloading the {container} container", partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY)
+                                 f"Downloading the {container} container", partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY,
+                                 feature=cls.PULL_FEATURE)
             if code is None: return False
             if code != 0:
                 pglMessages.warning(f"The {container} container could not be downloaded on {host}: see the output above.")
