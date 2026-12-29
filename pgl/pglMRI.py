@@ -1752,7 +1752,7 @@ class pglMRIScan(pglTraitSettings):
         return result
 
     # ========================================================================
-    def setSform(self, sform, *, code=2):
+    def setSform(self, sform, *, code=2, canonical=None):
         """Data: Set the scan's sform in its current header: a 4×4 matrix in millimeters (voxel indices to RAS).
 
         code is the sform_code: 2 (default) for an aligned anatomy, as
@@ -1760,11 +1760,20 @@ class pglMRIScan(pglTraitSettings):
         kept in the session (the scan's current header, metadata["nifti"]),
         saved with it, and seen by getTransforms() and everything that reads
         a scan's position through it. The acquisition file is not changed.
-        Returns getTransforms() after the change.
+
+        canonical names the canonical anatomy the new sform maps the scan
+        into, {anatomyProductID, sessionID, databaseName} (see
+        getCanonical), as pglActionsMRI.mriAlignToCanonical passes it. The
+        sform and the anatomy it is aligned to change together: an sform set
+        without canonical leaves the scan in no canonical anatomy through
+        its sform. Returns getTransforms() after the change.
         """
         snapshot = self._currentHeader()
         if snapshot is None: raise ValueError(f"Scan {self.name!r} has no NIfTI header to set the sform in.")
         if type(code) is not int or not 0 <= code <= 4: raise ValueError("code must be a NIfTI sform code (0 to 4).")
+        if canonical is not None:
+            if code != 2: raise ValueError("An sform into a canonical anatomy has sform code 2 (aligned anatomy).")
+            self._checkCanonical({**canonical, "form": "sform"})
         units = (snapshot.get("fields") or {}).get("xyzt_units")
         scale = {1: 1000.0, 2: 1.0, 3: 0.001}.get(units & 0x07) if type(units) is int else None
         if scale is None: raise ValueError(f"Scan {self.name!r} has unknown spatial units, so an sform in millimeters cannot be set.")
@@ -1778,7 +1787,69 @@ class pglMRIScan(pglTraitSettings):
         self.updateMetadata("nifti", **pglMRINiftiMetadata.withSform(snapshot, headerMatrix, code))
         # An open image (scan.data) shows the same header.
         if self._data is not None: self._data.header.set_sform(headerMatrix, code=code)
+        # the canonical anatomy the sform maps into changes with it (a canonical qform, in the canonical session, stays)
+        if canonical is not None: self._setCanonical({**canonical, "form": "sform"})
+        elif (self.getCanonical() or {}).get("form") == "sform": self._setCanonical(None)
         return self.getTransforms()
+
+    # ========================================================================
+    def getCanonical(self):
+        """Information: The canonical anatomy this scan is placed in, or None.
+
+        Returns a copy of {anatomyProductID, sessionID, databaseName, form}:
+        anatomyProductID is the canonical anatomy's product (FreeSurfer's
+        orig.mgz, whose scanner RAS is canonical space), sessionID and
+        databaseName the checkpoint holding it (None for the session
+        holding it), and form which of the scan's transforms
+        (getTransforms) maps its voxels into canonical space: "sform" after
+        pglActionsMRI.mriAlignToCanonical (setSform), "qform" in the
+        session holding the canonical anatomy (pglMRI.setCanonicalSession).
+        getTransform("scan2canonical") and ROIs (pglMRIROI.getScanCoords)
+        read it here, and only here; ROIs are placed in a scan only when
+        they are on the same canonical anatomy.
+        """
+        from copy import deepcopy
+
+        record = self.metadata.get("canonical")
+        return deepcopy(record) if record else None
+
+    # ========================================================================
+    @staticmethod
+    def _checkCanonical(record):
+        """Raise ValueError unless record is a scan's canonical record (getCanonical)."""
+        if (type(record) is not dict or set(record) - {"anatomyProductID", "sessionID", "databaseName", "form"} or type(record.get("anatomyProductID")) is not str
+                or not record["anatomyProductID"] or record.get("form") not in ("sform", "qform") or type(record.get("sessionID")) not in (int, type(None))
+                or type(record.get("databaseName")) not in (str, type(None))):
+            raise ValueError("A scan's canonical anatomy names its anatomy product (anatomyProductID), the checkpoint holding it (sessionID, databaseName; None for this session) and which transform maps the scan into it (form: sform or qform).")
+
+    # ========================================================================
+    def _setCanonical(self, record):
+        """Set (or, with None, clear) the canonical anatomy the scan is placed in: by setSform(canonical=) and pglMRI.setCanonicalSession only."""
+        if record is not None: self._checkCanonical(record)
+        metadata = {key: value for key, value in self.metadata.items() if key != "canonical"}
+        if record is not None: metadata["canonical"] = dict(record)
+        self.metadata = self._copyMetadata(metadata)
+
+    # ========================================================================
+    def getTransform(self, name):
+        """Information: The 4×4 transform name ("from2to") between the scan's voxels and the spaces it is placed in, or None.
+
+        Spaces: scan (its voxel indices), scanner (its session's scanner RAS,
+        through the qform) and canonical (the canonical anatomy's scanner
+        RAS, through the transform getCanonical() names). Inverses and
+        compositions (canonical2scan, scanner2canonical) are made when asked
+        for, from getTransforms().
+
+        Example:
+            scan.getTransform("canonical2scan")
+        """
+        source, target = pglMRI._splitTransformName(name, ("scan", "scanner", "canonical"))
+        if source == target: return np.eye(4)
+        transforms, canonical = self.getTransforms(), self.getCanonical()
+        # each space reached from the scan's voxels: scan2space
+        toSpace = {"scan": np.eye(4), "scanner": transforms["qform"], "canonical": transforms[canonical["form"]] if canonical else None}
+        if toSpace[source] is None or toSpace[target] is None: return None
+        return np.asarray(toSpace[target], dtype=float) @ np.linalg.inv(np.asarray(toSpace[source], dtype=float))
 
     # ========================================================================
     def writeTransforms(self, target):
@@ -1976,6 +2047,8 @@ class pglMRI(pglActionable, pglHelp):
 
         # Assign a new list so trait observers see the attachment.
         self.scans = [*self.scans, scan]
+        # a scan added to the session holding the canonical anatomy is in canonical space through its qform
+        if self._holdsCanonical(): self._placeInOwnCanonical(scan)
         return scan
     
     def saveAcquisitionBundle(self, dataPath, *, filesystem=None):
@@ -2010,8 +2083,11 @@ class pglMRI(pglActionable, pglHelp):
         tool ("FreeSurfer" or "FastSurfer"), toolVersion, subjectID, scanUUID
         (the input scan), productIDs, the IDs of its anatomy, segmentation,
         surfaces and freesurferSubject products (session.getProduct(
-        productID=...) returns each), and setBy, the action that set it.
-        A session aligned to another session's anatomy names that session in
+        productID=...) returns each), setBy, the action that set it, and
+        scannerMatch, whether this session's scanner space is exactly the
+        canonical anatomy's ({match, differenceMM, reason};
+        _canonicalScannerMatch), so its scans are placed there by their
+        qforms. A session aligned to another session's anatomy names that session in
         getAnatomyAlignment() instead.
         """
         from copy import deepcopy
@@ -2029,7 +2105,77 @@ class pglMRI(pglActionable, pglHelp):
         from copy import deepcopy
 
         if record is not None: self._checkCanonicalSession(record)
-        self.canonicalSession = deepcopy(record)
+        record = deepcopy(record)
+        if record is not None:
+            # whether the session's scanner space is the canonical anatomy's exactly (the reconstruction's input scan, unchanged), checked
+            # once and kept with the record: then each scan's qform places it there; otherwise mriAlignToCanonical registers them (AFNI)
+            try:
+                with pglMessages.collectWarnings():
+                    session = self._getSession()
+                    anatomy = session.getProduct(productID=record["productIDs"]["anatomy"]) if session is not None else None
+                check = self._canonicalScannerMatch(record, anatomy)
+            except Exception as error:
+                check = {"match": False, "scanIndex": None, "differenceMM": None, "reason": f"it could not be checked ({pglMessages.formatError(error)})"}
+            record["scannerMatch"] = {key: check[key] for key in ("match", "differenceMM", "reason")}
+            if not check["match"]:
+                pglMessages.warning(f"This session's scans are not placed in its canonical anatomy by their qforms: {check['reason']}. "
+                                    "Run pglActionsMRI.mriAlignToCanonical to register them to it with AFNI.", level=1)
+        self.canonicalSession = record
+        # with its scanner space the canonical one, each scan's qform places it there (pglMRIScan.getCanonical)
+        for scan in self.scans: self._placeInOwnCanonical(scan)
+
+    # ========================================================================
+    def _placeInOwnCanonical(self, scan):
+        """Record in a scan (pglMRIScan.getCanonical) that its qform is canonical when this session holds the canonical anatomy and its
+        scanner space was found to be the canonical one (scannerMatch, setCanonicalSession), and clear a qform record otherwise (an sform
+        into an anatomy, set by mriAlignToCanonical, stays). By setCanonicalSession and add."""
+        current = scan.getCanonical()
+        matched = self.canonicalSession is not None and (self.canonicalSession.get("scannerMatch") or {}).get("match") is True
+        if matched and self.anatomyAlignment is None and scan.getTransforms()["qform"] is not None:
+            scan._setCanonical({"anatomyProductID": self.canonicalSession["productIDs"]["anatomy"], "sessionID": None, "databaseName": None, "form": "qform"})
+        elif current is not None and current.get("form") == "qform":
+            scan._setCanonical(None)
+
+    # ========================================================================
+    # how far (mm) a scan's qform may be from the reconstruction's record of its input's and still be the same
+    SCANNER_MATCH_MM = 1e-3
+
+    def _canonicalScannerMatch(self, canonicalRecord, anatomyProduct):
+        """Whether this session's scanner space is exactly the canonical anatomy's, so scanner2canonical is the identity and no
+        registration is needed: {match, scanIndex, differenceMM, reason}.
+
+        FreeSurfer and FastSurfer keep their input's scanner coordinates
+        (orig.mgz is resampled, but in the same space), so the space is the
+        same when this session has the scan the anatomy was made from
+        (canonicalRecord's scanUUID: the same acquisition, not merely one
+        placed alike) and that scan's qform (getTransforms) is still the
+        one the reconstruction was given: the vox2ras of its copy of its
+        input, mri/rawavg.mgz in anatomyProduct, on the same grid, within
+        SCANNER_MATCH_MM. Its header is read only to check that. Anything
+        else (another acquisition, a changed qform, no rawavg.mgz) is no
+        match, and the session is registered with AFNI.
+        """
+        import nibabel as nib
+
+        def result(match, reason, scanIndex=None, difference=None):
+            return {"match": match, "scanIndex": scanIndex, "differenceMM": None if difference is None else float(difference), "reason": reason}
+        if canonicalRecord is None or not canonicalRecord.get("scanUUID"): return result(False, "the canonical anatomy does not record the scan it was made from")
+        found = [index for index, scan in enumerate(self.scans) if scan.uuid == canonicalRecord["scanUUID"]]
+        if not found: return result(False, "this session does not have the scan the canonical anatomy was made from")
+        index = found[0]
+        qform = self.scans[index].getTransforms()["qform"]
+        if qform is None: return result(False, f"scan {index}, the one the canonical anatomy was made from, has no qform", index)
+        if anatomyProduct is None or "mri/rawavg.mgz" not in anatomyProduct.listArtifacts():
+            return result(False, "the canonical anatomy does not keep the reconstruction's copy of its input (mri/rawavg.mgz) to check the scan against", index)
+        path = anatomyProduct.getFile("mri/rawavg.mgz")
+        if path is None: return result(False, "the canonical anatomy's mri/rawavg.mgz could not be retrieved", index)
+        image = nib.load(str(path))
+        dims = self.scans[index].getScanSummary().get("scanDims")
+        if dims is not None and tuple(int(value) for value in dims[:3]) != tuple(int(value) for value in image.shape[:3]):
+            return result(False, f"scan {index} is {' × '.join(str(int(value)) for value in dims[:3])} voxels, but the reconstruction was given {' × '.join(str(value) for value in image.shape[:3])}", index)
+        difference = float(np.abs(np.asarray(qform, dtype=float) - np.asarray(image.affine, dtype=float)).max())
+        if difference > self.SCANNER_MATCH_MM: return result(False, f"scan {index}'s qform differs from the one the reconstruction was given (by up to {difference:.3g} mm)", index, difference)
+        return result(True, f"scan {index} is the scan the canonical anatomy was made from, with the qform it was given (within {max(difference, 1e-9):.1g} mm)", index, difference)
 
     # ========================================================================
     @staticmethod
@@ -2112,7 +2258,11 @@ class pglMRI(pglActionable, pglHelp):
         scanner2canonical, the rigid 4×4 transform (millimeters, RAS) from this
         session's scanner space to the canonical anatomy's; scanUUID, the
         scan that was registered; anatomy, the session and products of the
-        anatomy aligned to; and the cost function and the AFNI version.
+        anatomy aligned to; method, "AFNI 3dAllineate", or "identity" when
+        the session has the scan the anatomy was made from, unchanged, so its
+        scanner space is the anatomy's exactly (scannerMatch says how that
+        was checked); and the cost function and the AFNI version (None for
+        identity).
         The alignment set each scan's sform (scan2canonical) to
         scanner2canonical·qform (scan2scanner) with setSform; read them with
         getTransforms(scanIndex) or getTransform("scan2canonical", scanIndex).
@@ -2155,7 +2305,7 @@ class pglMRI(pglActionable, pglHelp):
     # Named transforms between spaces (from2to), computed when asked for
     ################################################################
     # the spaces getTransform knows (AGENTS.md lists what each is); pglMRIROI.getTransform adds roi
-    transformSpaces = ("scan", "scanner", "canonical")
+    transformSpaces = ("scan", "scanner", "canonical", "orig", "tkr")
 
     # ========================================================================
     @staticmethod
@@ -2171,16 +2321,21 @@ class pglMRI(pglActionable, pglHelp):
         """Information: The 4×4 transform name ("from2to") between two of a session's spaces, computed from the recorded ones.
 
         Spaces: scan (scanIndex's voxel indices), scanner (this session's
-        scanner RAS in mm, the space of its qforms) and canonical (the
-        canonical anatomy's scanner RAS, which ROIs are usually in). Only
-        scan2scanner (each scan's qform) and scan2canonical (each scan's
-        sform once mriAlignToCanonical aligned the session; its qform in the
-        session that holds the canonical anatomy itself) are recorded, with
-        scanner2canonical (getAnatomyAlignment()); every other transform,
-        such as canonical2scan or scanner2scan, is an inverse or composition
-        of those, made when asked for. Returns None when the session has no
-        such transform: scan2canonical of a session not aligned to a
-        canonical anatomy, or a scan with no qform in known units.
+        scanner RAS in mm, the space of its qforms), canonical (the
+        canonical anatomy's scanner RAS, which ROIs are in), orig (the voxel
+        indices of the canonical anatomy's FreeSurfer orig.mgz) and tkr
+        (FreeSurfer's tkregister RAS, the space of its surface vertices).
+        Only these are recorded: each scan's qform (scan2scanner) and the
+        transform its canonical record names (scan2canonical: the sform set
+        by mriAlignToCanonical, or the qform in the session holding the
+        canonical anatomy; pglMRIScan.getTransform reads both), the
+        alignment's scanner2canonical (getAnatomyAlignment()), and orig.mgz's
+        vox2ras and vox2ras-tkr (orig2canonical, orig2tkr), kept with the
+        canonical anatomy's product. Every other transform, such as
+        canonical2scan or tkr2canonical, is an inverse or composition of
+        those, made when asked for. Returns None when the session has no
+        such transform: scan2canonical of a scan not placed in a canonical
+        anatomy, or a scan with no qform in known units.
 
         Example:
             session.mri.getTransform("canonical2scan", 10)
@@ -2189,12 +2344,31 @@ class pglMRI(pglActionable, pglHelp):
         if "scan" in (source, target) and (type(scanIndex) is not int or not 0 <= scanIndex < len(self.scans)):
             raise ValueError(f"{name} needs scanIndex, a scan in the session (0 through {len(self.scans) - 1}).")
         if source == target: return np.eye(4)
-        # scan and scanner meet through the qform, which needs no alignment; anything with canonical goes through it
-        if {source, target} <= {"scan", "scanner"}: toHub = {"scan": lambda: self.getTransforms(scanIndex)["qform"], "scanner": lambda: np.eye(4)}
-        else: toHub = {"scan": lambda: self._scan2canonical(scanIndex), "scanner": self._scanner2canonical, "canonical": lambda: np.eye(4)}
-        sourceToHub, targetToHub = toHub[source](), toHub[target]()
-        if sourceToHub is None or targetToHub is None: return None
-        return np.linalg.inv(np.asarray(targetToHub, dtype=float)) @ np.asarray(sourceToHub, dtype=float)
+        # a scan's own spaces: from the scan (its qform, and the transform its canonical record names)
+        if "scan" in (source, target) and {source, target} <= {"scan", "scanner", "canonical"}: return self.scans[scanIndex].getTransform(name)
+        # anything else meets in canonical space
+        def toCanonical(space):
+            if space == "canonical": return np.eye(4)
+            if space == "scan": return self.scans[scanIndex].getTransform("scan2canonical")
+            if space == "scanner": return self._scanner2canonical()
+            found = self._canonicalAnatomyProducts()
+            return None if found is None else self._anatomyTransforms(found[1]["anatomy"])[space]
+        sourceToCanonical, targetToCanonical = toCanonical(source), toCanonical(target)
+        if sourceToCanonical is None or targetToCanonical is None: return None
+        return np.linalg.inv(np.asarray(targetToCanonical, dtype=float)) @ np.asarray(sourceToCanonical, dtype=float)
+
+    # ========================================================================
+    @staticmethod
+    def _anatomyTransforms(anatomyProduct):
+        """{orig: orig2canonical, tkr: tkr2canonical} of a canonical anatomy product (FreeSurfer's or FastSurfer's): orig.mgz's vox2ras
+        and vox2ras-tkr as the reconstruction recorded them (its metadata's coordinates), with tkr2canonical = orig2canonical · inv(orig2tkr).
+        The one place these are read: getTransform and pglMRIROI.getTransform use it."""
+        coordinates = (anatomyProduct.metadata or {}).get("coordinates") or {}
+        # reconstructions made before December 29, 2026 named them vox2ras and vox2rasTkr (FreeSurfer's names)
+        orig2scanner, orig2tkr = coordinates.get("orig2scanner", coordinates.get("vox2ras")), coordinates.get("orig2tkr", coordinates.get("vox2rasTkr"))
+        if orig2scanner is None or orig2tkr is None: raise ValueError(f"The canonical anatomy {anatomyProduct.name!r} does not record orig.mgz's transforms: run mriFreeSurfer or mriFastSurfer again.")
+        orig2canonical, orig2tkr = np.asarray(orig2scanner, dtype=float), np.asarray(orig2tkr, dtype=float)
+        return {"orig": orig2canonical, "tkr": orig2canonical @ np.linalg.inv(orig2tkr)}
 
     # ========================================================================
     def _holdsCanonical(self):
@@ -2202,18 +2376,24 @@ class pglMRI(pglActionable, pglHelp):
         return self.canonicalSession is not None and self.anatomyAlignment is None
 
     # ========================================================================
+    def _canonicalProductIDs(self):
+        """The product IDs of the canonical anatomy this session is in ({anatomy, surfaces, ...}): its own (getCanonicalSession), else
+        the one it is aligned to (getAnatomyAlignment), else {}. ROIs on that anatomy, and scans placed in it (pglMRIScan.getCanonical),
+        are shown together."""
+        if self._holdsCanonical(): return dict(self.canonicalSession["productIDs"])
+        if self.anatomyAlignment is not None: return dict(self.anatomyAlignment["anatomy"].get("productIDs") or {})
+        return {}
+
+    # ========================================================================
+    def _canonicalAnatomyID(self):
+        """The product ID of the canonical anatomy this session is in (_canonicalProductIDs), or None."""
+        return self._canonicalProductIDs().get("anatomy")
+
+    # ========================================================================
     def _scanner2canonical(self):
         """scanner2canonical: the alignment's (getAnatomyAlignment), the identity in the session holding the canonical anatomy, else None."""
         if self.anatomyAlignment is not None: return np.asarray(self.anatomyAlignment["scanner2canonical"], dtype=float)
         return np.eye(4) if self._holdsCanonical() else None
-
-    # ========================================================================
-    def _scan2canonical(self, scanIndex):
-        """scan2canonical: the scan's sform once the session is aligned (mriAlignToCanonical set it), its qform in the session holding
-        the canonical anatomy, else None. Read through getTransforms, the one place a scan's position is read from."""
-        transforms = self.getTransforms(scanIndex)
-        if self.anatomyAlignment is not None: return transforms["sform"] if transforms["sformCode"] == 2 else None
-        return transforms["qform"] if self._holdsCanonical() else None
 
     ################################################################
     # ROIs: by group and name, each in an ROI product
@@ -2857,10 +3037,11 @@ class pglMRI(pglActionable, pglHelp):
 
     # =====================================================================
     def _viewerROIs(self):
-        """The ROIs the volume viewer offers (pglMRIROI._viewerRecord: names, color, voxels, stored transform and what made them): this
+        """The ROIs the volume viewer offers (pglMRIROI._viewerRecord: names, color, kind, voxels or vertices and what made them): this
         session's, then those of the checkpoint holding its canonical anatomy when that is another one (_canonicalAnatomySession), each
-        with checkpoint, None for this session's, else that checkpoint's ID. Their voxels are retrieved from their products; an ROI that
-        cannot be read is left out, with a warning."""
+        with checkpoint, None for this session's, else that checkpoint's ID. Only ROIs on the canonical anatomy this session is in
+        (_canonicalProductIDs; for vertex ROIs, on its surfaces too) are offered, as its scans are placed in that one. Their voxels or
+        vertices are retrieved from their products; an ROI that cannot be read is left out, with a warning."""
         sources = [(self, None)]
         try:
             found = self._canonicalAnatomySession()
@@ -2868,7 +3049,7 @@ class pglMRI(pglActionable, pglHelp):
             pglMessages.warning(f"The canonical anatomy's ROIs are not offered in the viewer: {pglMessages.formatError(error)}", level=1)
             found = None
         if found is not None and found[0] is not self._getSession() and found[0].mri is not None: sources.append((found[0].mri, found[0].sessionID))
-        rois = []
+        rois, elsewhere, canonical = [], [], self._canonicalProductIDs()
         for mri, checkpoint in sources:
             where = "" if checkpoint is None else f" of checkpoint {checkpoint}"
             for group, names in mri.listROIs().items():
@@ -2876,10 +3057,15 @@ class pglMRI(pglActionable, pglHelp):
                     try:
                         with pglMessages.collectWarnings() as warnings:
                             roi = mri.getROI(group, name)
-                            if roi is not None: rois.append({**roi._viewerRecord(), "checkpoint": checkpoint})
+                            if roi is not None:
+                                record = roi._viewerRecord()
+                                onAnatomy = record["anatomyProductID"] is not None and record["anatomyProductID"] == canonical.get("anatomy")
+                                if onAnatomy and (record["roiType"] != "vertices" or record["surfacesProductID"] == canonical.get("surfaces")): rois.append({**record, "checkpoint": checkpoint})
+                                else: elsewhere.append(f"{group}.{name}{where}")
                         if roi is None and warnings: raise ValueError(warnings[-1])
                     except Exception as error:
                         pglMessages.warning(f"ROI {group}.{name}{where} is not offered in the viewer: {pglMessages.formatError(error)}", level=1)
+        if elsewhere: pglMessages.warning(f"ROIs {', '.join(elsewhere)} are on another canonical anatomy than the one this session is in, so they are not offered in the viewer.", level=1)
         return rois
 
     # =====================================================================
@@ -2925,15 +3111,13 @@ class pglMRI(pglActionable, pglHelp):
         """The canonical anatomy's white and pial surfaces for the volume viewer: [{name (e.g. lh.white), surface (white or pial), color
         (pglMRISurface.COLORS), vertices (canonical space), faces, curvature (?h.curv, or None), space}]. Empty, with a warning when
         they cannot be read, for a session neither holding nor aligned to a canonical anatomy (vertices are placed in canonical space
-        through orig.mgz's tkr2scanner, and each scan shows them through its scan2canonical)."""
+        through tkr2canonical (getTransform), and each scan shows them through its scan2canonical)."""
         try:
             found = self._canonicalAnatomyProducts()
             if found is None: return []
             anatomySession, products = found
-            origFile = products["anatomy"].getFile("mri/orig.mgz")
-            if origFile is None: raise ValueError("its anatomy's mri/orig.mgz could not be retrieved")
-            # the canonical space is orig.mgz's scanner RAS
-            tkr2canonical = pglMRISurface.tkr2scanner(origFile)
+            # the canonical space is orig.mgz's scanner RAS; the vertices are in its tkregister RAS
+            tkr2canonical = self._anatomyTransforms(products["anatomy"])["tkr"]
             present = set(products["surfaces"].listArtifacts())
             surfaces = []
             for name in ("white", "pial"):
@@ -2954,7 +3138,7 @@ class pglMRI(pglActionable, pglHelp):
     def _viewerItem(self, scanNum, *, cacheDirectory=None):
         """What the PGL volume viewer opens for a scan, for viewer() and the database viewer alike: {view (the local file read),
         source (the file shown in its header), name, transforms (pglMRIScan.getTransforms, so it shows where the session puts
-        the scan, e.g. its sform after mriAlignToCanonical), spaces (getTransform's scan2canonical, where ROIs are drawn)}. Retrieves the
+        the scan, e.g. its sform after mriAlignToCanonical), spaces (getTransform's scan2canonical, where ROIs and surfaces are drawn, for a scan placed in the session's canonical anatomy)}. Retrieves the
         scan's acquisition to the cache when needed."""
         view, source = self._viewerFile(scanNum, cacheDirectory=cacheDirectory)
         scan = self.scans[scanNum]
@@ -2962,8 +3146,10 @@ class pglMRI(pglActionable, pglHelp):
         label, fileName = scan._getScanLabel()
         if label == "(unlabeled)": label = re.sub(r"\.nii(\.gz)?$", "", fileName or "")
         name = " ".join(str(label or fileName or scan.name or "").split())
-        # where ROIs are drawn on it: the transform from its voxels to canonical space, when the session has one (getTransform)
-        scan2canonical = self.getTransform("scan2canonical", scanNum)
+        # where ROIs and surfaces are drawn on it: the transform from its voxels to canonical space, when it is placed in the canonical
+        # anatomy this session is in (pglMRIScan.getCanonical), the one whose ROIs and surfaces the viewer is given
+        placed = scan.getCanonical()
+        scan2canonical = self.getTransform("scan2canonical", scanNum) if placed is not None and placed["anatomyProductID"] == self._canonicalAnatomyID() else None
         return {"view": view, "source": source, "name": f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}", "transforms": scan.getTransforms(),
                 "spaces": {"canonical": scan2canonical} if scan2canonical is not None else {}}
 
@@ -8651,19 +8837,9 @@ class pglMRISurface:
         self._grids = OrderedDict()
 
     # ========================================================================
-    @staticmethod
-    def tkr2scanner(origFile):
-        """The 4x4 matrix from FreeSurfer tkregister RAS to scanner RAS, from the subject's orig.mgz."""
-        import nibabel as nib
-        import numpy as np
-
-        header = nib.load(str(origFile)).header
-        return header.get_vox2ras() @ np.linalg.inv(header.get_vox2ras_tkr())
-
-    # ========================================================================
     @classmethod
     def load(cls, surfaceFile, tkr2scanner, *, name=None, curvatureFile=None):
-        """Read a FreeSurfer surface file and place its vertices in scanner RAS with the tkr2scanner matrix (see tkr2scanner()).
+        """Read a FreeSurfer surface file and place its vertices in scanner RAS with the tkr2scanner matrix (pglMRI.getTransform("tkr2canonical") for the canonical anatomy's).
         curvatureFile: optionally, its curvature (e.g. surf/lh.curv, which serves both lh.white and lh.pial)."""
         import nibabel as nib
         import numpy as np
@@ -8754,26 +8930,69 @@ class pglMRISurface:
 # ROIs: voxels of the grid they were made on, placed by roi2<space>
 ################################################################
 class pglMRIROI:
-    """An ROI of a session (session.mri.getROI(group, name) or session.mri.rois.group.name), as mrTools keeps them.
+    """An ROI of a session (session.mri.getROI(group, name) or session.mri.rois.group.name).
 
-    An ROI is a list of voxels of the grid it was made on (coords, (n, 3)
-    zero-based voxel indices of that grid) and the transform from that grid
-    to a space (roi2canonical for the ROIs of an atlas on the canonical
-    anatomy). Both are kept in its ROI product (kind "rois"): the voxels in
-    a file, retrieved when first asked for, and the rest in the product's
-    metadata["rois"][key] (its label, hemisphere, color, grid shape, voxel
-    count and transform). Every other transform is made when asked for
-    (getTransform), so a scan whose alignment changes shows its ROIs where
-    the new alignment puts them.
+    An ROI is one of two kinds (roiType):
 
-    Attributes: group, name, productID, key; label, hemisphere, color, shape,
-    voxelCount, space (from its product).
+    - "vertices": vertices of the canonical anatomy's cortical surfaces
+      (FreeSurfer's white and pial surfaces of each hemisphere, which share
+      their vertices), as an atlas such as pglActionsMRI.mriBensonAtlas
+      labels them. getVertices() gives them, for drawing on a surface.
+    - "voxels": voxels of a grid (coords, zero-based voxel indices), with
+      the transform from that grid to canonical space (roi2canonical).
+
+    An ROI is on one canonical anatomy (canonical: its anatomy product, the
+    FreeSurfer orig.mgz whose scanner RAS is canonical space). It is placed
+    in a scan (getScanCoords, getMask, getScanOverlap) only when the scan is
+    placed in the same canonical anatomy (pglMRIScan.getCanonical: set by
+    pglActionsMRI.mriAlignToCanonical, or the scans of the session holding
+    the canonical anatomy), through the scan's canonical2scan.
+
+    Which of a scan's voxels are in the ROI is decided by how much of each
+    voxel the ROI accounts for, measured two ways (getScanOverlap gives both
+    for every voxel the ROI touches):
+
+    - cortexShare (vertex ROIs): of the cortex in this voxel, the share that
+      is the ROI. The cortex is sampled at depth (0 the white matter
+      surface, 1 the pial surface, 0.5 halfway) or across a depth range,
+      e.g. (0, 1). A voxel straddling V1 and V2 with 70% of its cortex in
+      V1 has cortexShare 0.7 for V1 and 0.3 for V2.
+    - volumeShare: of this voxel's volume, the share the ROI fills. For a
+      voxel ROI, how much of the scan voxel its voxels cover; for a vertex
+      ROI, how much its cortex fills (only with a depth range: at one depth
+      the cortex is a sheet with no volume). A voxel with a sliver of V1
+      cortex and the rest white matter has cortexShare 1 but volumeShare
+      about 0.1.
+
+    getScanCoords keeps the voxels whose shares are more than
+    minCortexShare (default 0.5: more than half, so ROIs that do not overlap
+    never share a voxel) and, if given, minVolumeShare (voxel ROIs: 0.5 when
+    not given). 0 keeps every voxel the ROI touches. How the shares are
+    computed: pglMRIROI.sampleCortex and pglMRIROI.voxelShares.
+
+    Each ROI is kept in an ROI product (kind "rois"): its vertices or voxels
+    in a file, retrieved when first asked for, and the rest in the
+    product's metadata["rois"][key] (label, hemisphere, color, type and
+    counts); an ROI made of others (V1 of lV1 and rV1) names them
+    (combines) instead of keeping its own. Every transform other than the
+    recorded ones is made when asked for (getTransform), so a scan whose
+    alignment changes shows its ROIs where the new alignment puts them.
+
+    Attributes: group, name, productID, key; label, hemisphere, color,
+    roiType, canonical, combines, voxelCount and shape (voxel ROIs),
+    vertexCount (vertex ROIs), space (from its product).
     """
+    TYPES = ("voxels", "vertices")
+    # the canonical anatomy's surfaces (by surfaces product) and the cortex sampled in a scan, kept for the last few
+    SURFACE_CACHE, SAMPLING_CACHE = 2, 4
+    _surfaceCache, _samplingCache = None, None
 
     # ========================================================================
     def __init__(self, mri, group, name, productID, key):
         self._mri, self.group, self.name, self.productID, self.key = mri, group, name, productID, key
-        self._product, self._coords = None, None
+        self._product, self._coords, self._vertices = None, None, None
+        # the checkpoint holding the canonical anatomy, when its products are read from there (kept while their files are read)
+        self._anatomySession = None
 
     # ========================================================================
     @property
@@ -8802,55 +9021,321 @@ class pglMRIROI:
     def color(self): return tuple(self._info.get("color", (1.0, 0.0, 0.0)))
 
     @property
-    def shape(self): return tuple(self._info["shape"])
+    def roiType(self):
+        """"vertices" (of the canonical anatomy's surfaces) or "voxels" (of a grid)."""
+        return self._info.get("type", "voxels")
 
     @property
-    def voxelCount(self): return int(self._info["voxelCount"])
+    def combines(self):
+        """The ROIs (keys in the same product) this ROI is made of, e.g. ["lV1", "rV1"] for V1; empty for an ROI kept on its own."""
+        return list(self._info.get("combines") or [])
+
+    @property
+    def shape(self): return tuple(self._info["shape"]) if self.roiType == "voxels" else None
+
+    @property
+    def voxelCount(self): return int(self._info["voxelCount"]) if self.roiType == "voxels" else None
+
+    @property
+    def vertexCount(self):
+        """How many vertices a vertex ROI has, over both hemispheres (None for a voxel ROI)."""
+        if self.roiType != "vertices": return None
+        return int(sum(len(vertices) for vertices in self.getVertices().values()))
 
     @property
     def space(self):
-        """The space its stored transform goes to (e.g. canonical, for roi2canonical)."""
+        """The space its points are in: canonical for a voxel ROI's roi2canonical; tkr (FreeSurfer's, the surfaces' space) for a vertex ROI."""
+        if self.roiType == "vertices": return "tkr"
         return next(iter(self._info["transforms"])).split("2")[1]
+
+    @property
+    def canonical(self):
+        """The canonical anatomy the ROI is on: {anatomyProductID, surfacesProductID, sessionID, databaseName} (the checkpoint holding it;
+        sessionID None for the session that made the ROI), from its product's anatomy record; None when that is not recorded."""
+        anatomy = self.product.metadata.get("anatomy") or {}
+        productIDs = anatomy.get("productIDs") or {}
+        if not productIDs.get("anatomy"): return None
+        return {"anatomyProductID": productIDs["anatomy"], "surfacesProductID": productIDs.get("surfaces"), "sessionID": anatomy.get("sessionID"), "databaseName": anatomy.get("databaseName")}
+
+    # ========================================================================
+    def _stored(self):
+        """The ROI product's file of vertices or voxels (an .npz), retrieved when first asked for."""
+        path = self.product.getFile(self._info["file"])
+        if path is None: raise ValueError(f"ROI {self.group}.{self.name}: its file ({self._info['file']}) could not be retrieved.")
+        return np.load(path)
 
     # ========================================================================
     @property
     def coords(self):
-        """(n, 3) zero-based voxel indices of the ROI's grid (retrieved from its product the first time)."""
+        """Data: A voxel ROI's (n, 3) zero-based voxel indices of its grid (retrieved from its product the first time); None, with a
+        warning, for a vertex ROI (getVertices, or getScanCoords for its voxels in a scan)."""
+        if self.roiType != "voxels":
+            pglMessages.warning(f"ROI {self.group}.{self.name} is made of surface vertices, not voxels: getVertices() gives them, and getScanCoords(scan) its voxels in a scan.", level=1)
+            return None
         if self._coords is None:
-            path = self.product.getFile(self._info["file"])
-            if path is None: raise ValueError(f"ROI {self.group}.{self.name}: its voxels ({self._info['file']}) could not be retrieved.")
-            with np.load(path) as stored: coords = np.asarray(stored[self.key], dtype=np.int32)
+            with self._stored() as stored: coords = np.asarray(stored[self.key], dtype=np.int32)
             if coords.ndim != 2 or coords.shape[1] != 3 or len(coords) != self.voxelCount: raise ValueError(f"ROI {self.group}.{self.name}: its saved voxels are not the {self.voxelCount} recorded.")
             self._coords = coords
         return self._coords.copy()
 
     # ========================================================================
-    def getTransform(self, name, scanIndex=None):
-        """Information: The 4×4 transform name ("from2to"), with roi (the ROI's voxel indices) as one of the spaces, or between two of
-        the session's (see pglMRI.getTransform). Only roi2<space> is stored (e.g. roi2canonical); its inverse (canonical2roi) and
-        compositions (roi2scan = canonical2scan · roi2canonical) are made when asked for. None when the session has no such transform
-        (e.g. roi2scan in a session not aligned to the canonical anatomy).
+    def getVertices(self, hemisphere=None):
+        """Data: A vertex ROI's vertices: {"lh": indices, "rh": indices} (zero-based vertex indices of that hemisphere's white and pial
+        surfaces, which share them), only the hemispheres it is on; with hemisphere ("lh" or "rh"), that hemisphere's indices (empty when it
+        has none). An ROI made of others (V1 of lV1 and rV1) has theirs. None, with a warning, for a voxel ROI.
 
         Example:
-            roi.getTransform("roi2scan", 10)
+            session.mri.rois.benson.V1.getVertices()["lh"]
+        """
+        if self.roiType != "vertices":
+            pglMessages.warning(f"ROI {self.group}.{self.name} is made of voxels, not surface vertices: coords gives them.", level=1)
+            return None
+        if self._vertices is None:
+            if self.combines:
+                merged = {}
+                for key in self.combines:
+                    if key not in (self.product.metadata.get("rois") or {}): raise ValueError(f"ROI {self.group}.{self.name} is made of {key!r}, which its product does not have.")
+                    for side, vertices in pglMRIROI(self._mri, self.group, key, self.productID, key).getVertices().items(): merged.setdefault(side, []).append(vertices)
+                self._vertices = {side: np.unique(np.concatenate(parts)).astype(np.int32) for side, parts in merged.items()}
+            else:
+                with self._stored() as stored: self._vertices = {side: np.asarray(stored[f"{self.key}.{side}"], dtype=np.int32) for side in ("lh", "rh") if f"{self.key}.{side}" in stored.files}
+        if hemisphere is None: return {side: vertices.copy() for side, vertices in self._vertices.items()}
+        if hemisphere not in ("lh", "rh"): raise ValueError("hemisphere is lh or rh.")
+        return self._vertices.get(hemisphere, np.zeros(0, np.int32)).copy()
+
+    # ========================================================================
+    def getSurfacePoints(self, depth=0.5, hemisphere=None):
+        """Data: Where a vertex ROI's vertices are in canonical space (mm), at depth through the cortex (0 the white matter surface, 1 the
+        pial surface, 0.5 halfway): {"lh": (n, 3), "rh": (m, 3)}, in getVertices' order; with hemisphere, that hemisphere's. For drawing it."""
+        vertices = self.getVertices()
+        if vertices is None: return None
+        low, high = self.depthRange(depth)
+        if low != high: raise ValueError("getSurfacePoints takes one depth (a number from 0 to 1).")
+        surfaces = self._surfaces()
+        points = {side: surfaces[side]["white"][indices] + low * (surfaces[side]["pial"][indices] - surfaces[side]["white"][indices]) for side, indices in vertices.items()}
+        return points if hemisphere is None else points.get(hemisphere, np.zeros((0, 3)))
+
+    # ========================================================================
+    def getTransform(self, name, scan=None):
+        """Information: The 4×4 transform name ("from2to") between the ROI's spaces and a scan's, or None when there is none.
+
+        Spaces: roi (a voxel ROI's voxel indices), orig and tkr (the voxel
+        indices of its canonical anatomy's orig.mgz, and FreeSurfer's
+        tkregister RAS, the space of the surfaces a vertex ROI is on),
+        canonical, and scan and scanner (scan's, a pglMRIScan or the index
+        of one of this session's scans). Only roi2canonical (a voxel ROI's)
+        and the canonical anatomy's orig2canonical and orig2tkr
+        (pglMRI.getTransform) are recorded, with the scan's own
+        (pglMRIScan.getTransform); the rest, e.g. roi2scan =
+        canonical2scan · roi2canonical, are made when asked for. A scan
+        placed in another canonical anatomy (pglMRIScan.getCanonical) has no
+        transform to the ROI: None.
+
+        Example:
+            roi.getTransform("tkr2scan", session.mri.scans[10])
         """
         spaces = ("roi",) + pglMRI.transformSpaces
         source, target = pglMRI._splitTransformName(name, spaces)
-        if "roi" not in (source, target): return self._mri.getTransform(name, scanIndex)
         if source == target: return np.eye(4)
-        stored = np.asarray(next(iter(self._info["transforms"].values())), dtype=float)
-        if source == "roi":
-            onward = self._mri.getTransform(f"{self.space}2{target}", scanIndex)
-            return None if onward is None else onward @ stored
-        forward = self.getTransform(f"roi2{source}", scanIndex)
-        return None if forward is None else np.linalg.inv(forward)
+        scanObject = self._scanArgument(scan) if scan is not None else None
+        if "scan" in (source, target) and scanObject is None: raise ValueError(f"{name} needs scan, a pglMRIScan (or the index of one of the session's scans).")
+
+        def toCanonical(space):
+            if space == "canonical": return np.eye(4)
+            if space == "roi":
+                if self.roiType != "voxels": raise ValueError(f"ROI {self.group}.{self.name} is made of surface vertices, in tkr space: roi is a voxel ROI's grid.")
+                if self.space != "canonical": raise ValueError(f"ROI {self.group}.{self.name} is in {self.space} space, not canonical.")
+                return np.asarray(next(iter(self._info["transforms"].values())), dtype=float)
+            if space in ("orig", "tkr"): return pglMRI._anatomyTransforms(self._anatomyProduct("anatomy"))[space]
+            if space == "scan": return scanObject.getTransform("scan2canonical") if self._sameCanonical(scanObject) else None
+            if scanObject is not None: return scanObject.getTransform("scanner2canonical") if self._sameCanonical(scanObject) else None
+            return self._mri._scanner2canonical()
+        sourceToCanonical, targetToCanonical = toCanonical(source), toCanonical(target)
+        if sourceToCanonical is None or targetToCanonical is None: return None
+        return np.linalg.inv(np.asarray(targetToCanonical, dtype=float)) @ np.asarray(sourceToCanonical, dtype=float)
+
+    # ========================================================================
+    def getScanOverlap(self, scan, depth=0.5):
+        """Data: How much of each voxel of scan the ROI accounts for: {coords, cortexShare, volumeShare}, or None with a warning when the
+        scan is not placed in the ROI's canonical anatomy.
+
+        coords: (m, 3) zero-based voxel indices of the scan voxels the ROI
+        touches. cortexShare: for each, of the cortex in this voxel, the
+        share that is the ROI (vertex ROIs; None for voxel ROIs).
+        volumeShare: of this voxel's volume, the share the ROI fills (voxel
+        ROIs, and vertex ROIs with a depth range; else None).
+
+        scan: a pglMRIScan (of any session placed in the ROI's canonical
+        anatomy), or the index of one of this session's scans. depth (vertex
+        ROIs): where through the cortex it is sampled, 0 (the white matter
+        surface) to 1 (the pial surface), default 0.5; or a range, e.g.
+        (0, 1), sampled across. Use the shares as weights, or getScanCoords
+        to keep the voxels above a share.
+        """
+        scan = self._scanArgument(scan)
+        canonical = self.canonical
+        if canonical is None:
+            pglMessages.warning(f"ROI {self.group}.{self.name} does not record the canonical anatomy it is on, so it cannot be placed in a scan: make it again.")
+            return None
+        if not self._sameCanonical(scan):
+            placed = scan.getCanonical()
+            where = "not placed in a canonical anatomy" if placed is None else f"placed in canonical anatomy {placed['anatomyProductID']}"
+            pglMessages.warning(f"ROI {self.group}.{self.name} is on canonical anatomy {canonical['anatomyProductID']}"
+                                f"{'' if canonical['sessionID'] is None else ' (checkpoint ' + str(canonical['sessionID']) + ')'}, but scan {scan.name!r} is {where}: "
+                                "align its session to that anatomy with pglActionsMRI.mriAlignToCanonical.")
+            return None
+        canonical2scan = scan.getTransform("canonical2scan")
+        dims = scan.getScanSummary()["scanDims"]
+        if canonical2scan is None or dims is None:
+            pglMessages.warning(f"Scan {scan.name!r} has no {'transform to canonical space' if canonical2scan is None else 'known size'}, so ROI {self.group}.{self.name} cannot be placed in it.")
+            return None
+        shape = tuple(int(value) for value in dims[:3])
+        if self.roiType == "voxels":
+            coords, volumeShare = self.voxelShares(self.coords, canonical2scan @ self.getTransform("roi2canonical"), shape)
+            return {"coords": coords, "cortexShare": None, "volumeShare": volumeShare}
+        coords, cortexShare, volumeShare = self.vertexShares(self._sampling(canonical2scan, shape, depth), self.getVertices())
+        return {"coords": coords, "cortexShare": cortexShare, "volumeShare": volumeShare}
+
+    # ========================================================================
+    def getScanCoords(self, scan, depth=0.5, minCortexShare=0.5, minVolumeShare=None):
+        """Data: The ROI's voxels in scan: unique (m, 3) zero-based voxel indices, or None with a warning when the scan is not placed in
+        the ROI's canonical anatomy (run pglActionsMRI.mriAlignToCanonical).
+
+        A voxel is in the ROI when its shares (getScanOverlap) are more
+        than these:
+            minCortexShare (vertex ROIs; default 0.5): of the cortex in this
+                voxel, the share that is the ROI. More than half (the
+                default) gives each voxel to at most one of ROIs that do not
+                overlap, e.g. V1 and V2; 0 keeps every voxel the ROI's
+                cortex passes through.
+            minVolumeShare (default None): of this voxel's volume, the share
+                the ROI fills. For a voxel ROI it is the only measure, 0.5
+                when None. For a vertex ROI it needs a depth range (at one
+                depth the cortex is a sheet with no volume) and is not
+                applied when None; e.g. depth=(0, 1), minVolumeShare=0.3
+                keeps V1's voxels that are at least 30% V1's cortex.
+        scan: a pglMRIScan, or the index of one of this session's scans.
+        depth (vertex ROIs): 0 (the white matter surface) to 1 (the pial
+        surface), default 0.5 (halfway), or a range sampled across, e.g.
+        (0, 1).
+
+        Example:
+            session.mri.rois.benson.V1.getScanCoords(session.mri.scans[10], depth=(0, 1))
+        """
+        overlap = self.getScanOverlap(scan, depth)
+        if overlap is None: return None
+        if minVolumeShare is not None and overlap["volumeShare"] is None:
+            pglMessages.warning("minVolumeShare is not applied: at one depth the cortex is a sheet with no volume, so a vertex ROI has a volume share only across a depth range, e.g. depth=(0, 1).", level=1)
+            minVolumeShare = None
+        return self.selectVoxels(overlap, minCortexShare=minCortexShare, minVolumeShare=minVolumeShare)
+
+    # ========================================================================
+    def getMask(self, scan, depth=0.5, minCortexShare=0.5, minVolumeShare=None):
+        """Data: A Boolean volume the size of scan, True in the ROI's voxels (getScanCoords, with the same choices), or None when it has none."""
+        coords = self.getScanCoords(scan, depth=depth, minCortexShare=minCortexShare, minVolumeShare=minVolumeShare)
+        if coords is None: return None
+        mask = np.zeros(tuple(int(value) for value in self._scanArgument(scan).getScanSummary()["scanDims"][:3]), dtype=bool)
+        mask[tuple(coords.T)] = True
+        return mask
+
+    # ========================================================================
+    def _scanArgument(self, scan):
+        """A pglMRIScan from scan: one, or the index of one of this session's scans."""
+        if isinstance(scan, pglMRIScan): return scan
+        if type(scan) is int and 0 <= scan < len(self._mri.scans): return self._mri.scans[scan]
+        raise ValueError(f"scan is a pglMRIScan, or the index of one of the session's scans (0 through {len(self._mri.scans) - 1}).")
+
+    # ========================================================================
+    def _sameCanonical(self, scan):
+        """Whether scan is placed in the canonical anatomy the ROI is on (pglMRIScan.getCanonical)."""
+        placed, canonical = scan.getCanonical(), self.canonical
+        return placed is not None and canonical is not None and placed["anatomyProductID"] == canonical["anatomyProductID"]
+
+    # ========================================================================
+    def _anatomyProduct(self, role):
+        """The canonical anatomy's product role ("anatomy" or "surfaces") the ROI is on: from its session, else from the checkpoint holding
+        the canonical anatomy its session is aligned to (kept while its files are read)."""
+        canonical = self.canonical
+        productID = None if canonical is None else canonical.get(f"{role}ProductID")
+        if productID is None: raise ValueError(f"ROI {self.group}.{self.name}: its product does not name the canonical anatomy's {role}.")
+        session = self._mri._getSession()
+        with pglMessages.collectWarnings():
+            product = session.getProduct(productID=productID) if session is not None else None
+        if product is None:
+            found = self._mri._canonicalAnatomySession()
+            if found is not None and productID in found[1].values():
+                self._anatomySession = found[0]
+                with pglMessages.collectWarnings(): product = found[0].getProduct(productID=productID)
+        if product is None: raise ValueError(f"ROI {self.group}.{self.name}: the canonical anatomy's {role} product ({productID}) is neither in its session nor in the checkpoint its session is aligned to.")
+        return product
+
+    # ========================================================================
+    def _surfaces(self):
+        """The canonical anatomy's white and pial surfaces in canonical space (mm): {hemisphere: {white, pial, faces}}, read once per surfaces product."""
+        from collections import OrderedDict
+
+        key = self.canonical["surfacesProductID"]
+        if pglMRIROI._surfaceCache is None: pglMRIROI._surfaceCache = OrderedDict()
+        surfaces = pglMRIROI._surfaceCache.pop(key, None)
+        if surfaces is None:
+            product, tkr2canonical = self._anatomyProduct("surfaces"), self.getTransform("tkr2canonical")
+            surfaces = {}
+            for side in ("lh", "rh"):
+                files = {name: product.getFile(f"surf/{side}.{name}") for name in ("white", "pial")}
+                missing = [name for name, path in files.items() if path is None]
+                if missing: raise ValueError(f"The canonical anatomy's surf/{side}.{missing[0]} could not be retrieved.")
+                white, pial = pglMRISurface.load(files["white"], tkr2canonical), pglMRISurface.load(files["pial"], tkr2canonical)
+                if white.vertices.shape != pial.vertices.shape: raise ValueError(f"The canonical anatomy's {side}.white and {side}.pial do not share their vertices.")
+                surfaces[side] = {"white": white.vertices, "pial": pial.vertices, "faces": white.faces}
+        pglMRIROI._surfaceCache[key] = surfaces
+        while len(pglMRIROI._surfaceCache) > self.SURFACE_CACHE: pglMRIROI._surfaceCache.popitem(last=False)
+        return surfaces
+
+    # ========================================================================
+    def _sampling(self, canonical2scan, shape, depth):
+        """sampleCortex of the canonical anatomy's surfaces in a scan grid, kept for the last few grids and depths."""
+        from collections import OrderedDict
+
+        key = (self.canonical["surfacesProductID"], np.round(np.asarray(canonical2scan, dtype=float), 6).tobytes(), tuple(shape), self.depthRange(depth))
+        if pglMRIROI._samplingCache is None: pglMRIROI._samplingCache = OrderedDict()
+        sampling = pglMRIROI._samplingCache.pop(key, None)
+        if sampling is None: sampling = self.sampleCortex(self._surfaces(), canonical2scan, shape, depth)
+        pglMRIROI._samplingCache[key] = sampling
+        while len(pglMRIROI._samplingCache) > self.SAMPLING_CACHE: pglMRIROI._samplingCache.popitem(last=False)
+        return sampling
+
+    ################################################################
+    # How the shares are computed (the volume viewer uses these too)
+    ################################################################
+    @staticmethod
+    def depthRange(depth):
+        """(low, high) of depth: a number from 0 (the white matter surface) to 1 (the pial surface), giving (depth, depth), or a range
+        (low, high) with 0 <= low <= high <= 1. ValueError otherwise."""
+        try:
+            low, high = (float(depth), float(depth)) if np.ndim(depth) == 0 else tuple(float(value) for value in depth)
+        except (TypeError, ValueError):
+            raise ValueError("depth is a number from 0 (the white matter surface) to 1 (the pial surface), or a range (low, high), e.g. (0, 1).") from None
+        if not 0 <= low <= high <= 1: raise ValueError("depth is from 0 (the white matter surface) to 1 (the pial surface); a range (low, high) has low no more than high.")
+        return round(low, 6), round(high, 6)
+
+    # ========================================================================
+    @staticmethod
+    def selectVoxels(overlap, minCortexShare=0.5, minVolumeShare=None):
+        """The (m, 3) voxels of overlap (getScanOverlap) whose shares are more than minCortexShare (when it has cortex shares) and
+        minVolumeShare (when it has volume shares; for a voxel ROI, which has no cortex share, 0.5 when None). See getScanCoords."""
+        coords, cortexShare, volumeShare = overlap["coords"], overlap["cortexShare"], overlap["volumeShare"]
+        keep = np.ones(len(coords), dtype=bool)
+        if cortexShare is not None and minCortexShare is not None: keep &= cortexShare > float(minCortexShare)
+        if minVolumeShare is None and cortexShare is None: minVolumeShare = 0.5
+        if minVolumeShare is not None and volumeShare is not None: keep &= volumeShare > float(minVolumeShare)
+        return np.asarray(coords[keep], dtype=np.int32)
 
     # ========================================================================
     @staticmethod
     def xformCoords(coords, roi2target, shape):
         """The voxels of a target grid (shape) that the ROI voxels coords (n, 3) fall in, through roi2target (ROI voxels to target
         voxels): unique (m, 3) indices inside the grid. ROI voxels larger than the target's are sampled at several points each, so
-        none of the target voxels they cover is missed (as mrTools' xformROIcoords does). The volume viewer uses this too."""
+        none of the target voxels they cover is missed (as mrTools' xformROIcoords does). voxelShares starts from these."""
         import math
 
         coords = np.asarray(coords, dtype=float).reshape(-1, 3)
@@ -8869,45 +9354,220 @@ class pglMRIROI:
         return np.unique(voxels, axis=0).astype(np.int32)
 
     # ========================================================================
-    def getScanCoords(self, scanIndex):
-        """Data: The ROI's voxels in scan scanIndex: unique (m, 3) zero-based voxel indices, through roi2scan made now (getTransform).
-        None with a warning when the session is not aligned to the space the ROI is in (run pglActionsMRI.mriAlignToCanonical)."""
-        roi2scan = self.getTransform("roi2scan", scanIndex)
-        if roi2scan is None:
-            pglMessages.warning(f"ROI {self.group}.{self.name} is in {self.space} space, and scan {scanIndex} has no scan2{self.space} transform: align the session to the canonical anatomy with pglActionsMRI.mriAlignToCanonical.")
-            return None
-        dims = self._mri.scans[scanIndex].getScanSummary()["scanDims"]
-        if dims is None: raise ValueError(f"The size of scan {scanIndex} is unknown.")
-        return self.xformCoords(self.coords, roi2scan, dims[:3])
+    @staticmethod
+    def voxelShares(coords, roi2scan, shape):
+        """The volume share of a voxel ROI in each scan voxel it touches: ((m, 3) scan voxels, (m,) shares from 0 to 1).
+
+        Each scan voxel that could touch the ROI (those its voxels fall in,
+        xformCoords, and their neighbors) is divided into k×k×k equal
+        sub-cells, k chosen so the sub-cells' centers are no more than half
+        an ROI voxel apart (at least 4: 64 points). Each center is taken into
+        the ROI's grid (scan2roi) and rounded to the ROI voxel it is in; the
+        share is the fraction of centers that land in ROI voxels, which is
+        the fraction of the scan voxel's volume the ROI covers, to within
+        about one sub-cell along each edge the ROI crosses.
+        """
+        import math
+
+        coords = np.asarray(coords, dtype=np.int64).reshape(-1, 3)
+        shape = np.asarray(shape[:3], dtype=np.int64)
+        if not len(coords): return np.zeros((0, 3), np.int32), np.zeros(0)
+        roi2scan = np.asarray(roi2scan, dtype=float)
+        scan2roi = np.linalg.inv(roi2scan)
+        # the scan voxels the ROI's voxels fall in, and their neighbors: every scan voxel that can touch the ROI
+        found = pglMRIROI.xformCoords(coords, roi2scan, shape).astype(np.int64)
+        steps = np.stack(np.meshgrid(*[np.arange(-1, 2)] * 3, indexing="ij"), axis=-1).reshape(-1, 3)
+        candidates = (found[:, None, :] + steps[None]).reshape(-1, 3)
+        candidates = np.unique(candidates[np.all((candidates >= 0) & (candidates < shape), axis=1)], axis=0)
+        # the ROI as a Boolean volume over its bounding box
+        low = coords.min(axis=0)
+        mask = np.zeros(tuple(coords.max(axis=0) - low + 1), dtype=bool)
+        mask[tuple((coords - low).T)] = True
+        # sub-cells no more than half an ROI voxel apart: k per scan voxel edge, from the scan voxel's size in ROI voxels
+        k = int(min(16, max(4, math.ceil(2 * float(np.linalg.norm(scan2roi[:3, :3], axis=0).max()) - 1e-6))))
+        offsets = (np.arange(k) + 0.5) / k - 0.5
+        grid = np.stack(np.meshgrid(offsets, offsets, offsets, indexing="ij"), axis=-1).reshape(-1, 3)
+        shares = np.zeros(len(candidates))
+        chunk = max(1, 4000000 // len(grid))
+        for start in range(0, len(candidates), chunk):
+            points = candidates[start:start + chunk, None, :] + grid[None]
+            inROI = np.rint(points @ scan2roi[:3, :3].T + scan2roi[:3, 3]).astype(np.int64) - low
+            inside = np.all((inROI >= 0) & (inROI < np.asarray(mask.shape)), axis=2)
+            hits = np.zeros(inside.shape, dtype=bool)
+            hits[inside] = mask[tuple(inROI[inside].T)]
+            shares[start:start + chunk] = hits.mean(axis=1)
+        touched = shares > 0
+        return candidates[touched].astype(np.int32), shares[touched]
 
     # ========================================================================
-    def getMask(self, scanIndex):
-        """Data: A Boolean volume the size of scan scanIndex, True in the ROI's voxels (getScanCoords), or None when it has none."""
-        coords = self.getScanCoords(scanIndex)
-        if coords is None: return None
-        mask = np.zeros(tuple(int(value) for value in self._mri.scans[scanIndex].getScanSummary()["scanDims"][:3]), dtype=bool)
-        mask[tuple(coords.T)] = True
-        return mask
+    @staticmethod
+    def sampleCortex(surfaces, canonical2scan, shape, depth=0.5):
+        """The cortex of the canonical anatomy sampled in a scan's grid, for vertexShares: which vertex's cortex is in which voxel, how much.
+
+        surfaces: {hemisphere: {white, pial (n, 3) vertex positions in
+        canonical space, mm; faces (m, 3)}}. depth: 0 (the white matter
+        surface) to 1 (the pial surface), or a range (low, high).
+
+        At each depth the cortex is the surface between the white and pial
+        surfaces at that fraction of the way (each vertex moved along the
+        line from its white to its pial position). Each triangle of it is
+        divided into smaller ones so sample points are no more than half
+        the scan's smallest voxel edge apart (so no voxel the cortex passes
+        through is missed), and each point stands for an equal part of the
+        triangle's area and belongs to the triangle corner it is nearest.
+        A range is sampled at depths spaced the same way through the
+        thickest cortex (each standing for its slab), and each point then
+        stands for a volume: its area × the cortex's thickness there × its
+        slab. Each point is rounded to the scan voxel it is in.
+
+        Returns {voxels (u, 3): the scan voxels with cortex; pairVoxel,
+        pairVertex, pairWeight: for each (voxel, vertex) pair, how much of
+        that vertex's cortex is in the voxel (mm², or mm³ across a depth
+        range); voxelTotal (u,): all the cortex in each voxel; offsets
+        ({hemisphere: its first vertex in pairVertex}); volumes (whether the
+        weights are volumes); voxelVolume (mm³); depths}.
+        """
+        import math
+
+        low, high = pglMRIROI.depthRange(depth)
+        matrix = np.asarray(canonical2scan, dtype=float)
+        scan2canonical = np.linalg.inv(matrix)
+        edges = np.linalg.norm(scan2canonical[:3, :3], axis=0)
+        spacing = 0.5 * float(edges.min())
+        voxelVolume = abs(float(np.linalg.det(scan2canonical[:3, :3])))
+        shape = np.asarray(shape[:3], dtype=np.int64)
+        sides = [side for side in ("lh", "rh") if side in surfaces]
+        offsets, count = {}, 0
+        for side in sides: offsets[side], count = count, count + len(surfaces[side]["white"])
+        thickness = {side: np.linalg.norm(np.asarray(surfaces[side]["pial"], float) - np.asarray(surfaces[side]["white"], float), axis=1) for side in sides}
+        volumes = high > low
+        if volumes:
+            # depths through the thickest cortex (its 95th percentile) no more than spacing apart, each the middle of its slab
+            thickest = float(np.percentile(np.concatenate(list(thickness.values())), 95)) if sides else 0.0
+            steps = max(1, math.ceil((high - low) * thickest / spacing - 1e-9))
+            slab = (high - low) / steps
+            depths = low + (np.arange(steps) + 0.5) * slab
+        else:
+            slab, depths = None, np.asarray([low])
+        # barycentric points of a triangle divided level times along each edge, and the corner each is nearest
+        patterns = {}
+        def pattern(level):
+            if level not in patterns:
+                weights = np.asarray([(level - i - j, i, j) for i in range(level + 1) for j in range(level + 1 - i)], dtype=np.float32) / level
+                patterns[level] = (weights, np.argmax(weights, axis=1))
+            return patterns[level]
+        def sampleSurface(side, fraction):
+            """One hemisphere's cortex at one depth: its (voxel, vertex) keys and how much of each vertex's cortex is in each voxel."""
+            white, pial = np.asarray(surfaces[side]["white"], dtype=float), np.asarray(surfaces[side]["pial"], dtype=float)
+            faces = np.asarray(surfaces[side]["faces"], dtype=np.int64)
+            vertices = white + fraction * (pial - white)
+            voxels = vertices @ matrix[:3, :3].T + matrix[:3, 3]
+            # triangles with a corner in (or next to) the scan's grid
+            near = np.all((voxels >= -1) & (voxels <= shape), axis=1)
+            keptFaces = near[faces].any(axis=1)
+            kept = faces[keptFaces]
+            if not len(kept): return None
+            a, b, c = vertices[kept[:, 0]], vertices[kept[:, 1]], vertices[kept[:, 2]]
+            areas = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+            longest = np.maximum(np.maximum(np.linalg.norm(b - a, axis=1), np.linalg.norm(c - b, axis=1)), np.linalg.norm(a - c, axis=1))
+            levels = np.clip(np.ceil(longest / spacing - 1e-9), 1, 8).astype(int)
+            faceWeights = areas * (thickness[side][kept].mean(axis=1) * slab if volumes else 1.0)
+            depthKeys, depthWeights = [], []
+            voxels32 = voxels.astype(np.float32)
+            for level in np.unique(levels):
+                barycentric, nearest = pattern(int(level))
+                chosen = np.flatnonzero(levels == level)
+                for start in range(0, len(chosen), 200000):
+                    part = kept[chosen[start:start + 200000]]
+                    # the points of each triangle (in scan voxels), each rounded to the voxel it is in; outside the grid (a negative
+                    # index is a huge unsigned one) left out
+                    index = np.rint(np.matmul(barycentric, voxels32[part])).astype(np.int64)
+                    inside = (index[..., 0].astype(np.uint64) < shape[0]) & (index[..., 1].astype(np.uint64) < shape[1]) & (index[..., 2].astype(np.uint64) < shape[2])
+                    linear = (index[..., 0] * shape[1] + index[..., 1]) * shape[2] + index[..., 2]
+                    vertex = part[:, nearest] + offsets[side]
+                    weight = np.broadcast_to((faceWeights[chosen[start:start + 200000]] / len(barycentric))[:, None], inside.shape)
+                    depthKeys.append(linear[inside] * count + vertex[inside])
+                    depthWeights.append(weight[inside])
+            return pglMRIROI._sumByKey(np.concatenate(depthKeys), np.concatenate(depthWeights)) if depthKeys else None
+        # the barycentric patterns are made before the threads start, so none is made twice at once
+        for level in range(1, 9): pattern(level)
+        # each hemisphere at each depth on a thread of its own (numpy works without holding Python's lock)
+        from concurrent.futures import ThreadPoolExecutor
+        import os
+        tasks = [(side, float(fraction)) for side in sides for fraction in depths]
+        with ThreadPoolExecutor(max_workers=max(1, min(len(tasks), os.cpu_count() or 1, 8))) as pool: results = [result for result in pool.map(lambda task: sampleSurface(*task), tasks) if result is not None]
+        keys, weights = [result[0] for result in results], [result[1] for result in results]
+        if keys:
+            unique, pairWeight = pglMRIROI._sumByKey(np.concatenate(keys), np.concatenate(weights))
+            order = np.argsort(unique, kind="stable")
+            unique, pairWeight = unique[order], pairWeight[order]
+        else:
+            unique, pairWeight = np.zeros(0, np.int64), np.zeros(0)
+        linear, pairVertex = unique // max(count, 1), (unique % max(count, 1)).astype(np.int64)
+        voxelLinear, pairVoxel = np.unique(linear, return_inverse=True)
+        voxels = np.stack(np.unravel_index(voxelLinear, tuple(shape)), axis=1).astype(np.int32) if len(voxelLinear) else np.zeros((0, 3), np.int32)
+        return {"voxels": voxels, "pairVoxel": pairVoxel, "pairVertex": pairVertex, "pairWeight": pairWeight, "voxelTotal": np.bincount(pairVoxel, weights=pairWeight, minlength=len(voxels)),
+                "offsets": offsets, "vertexCount": count, "volumes": volumes, "voxelVolume": voxelVolume, "depths": [float(value) for value in depths]}
+
+    # ========================================================================
+    @staticmethod
+    def _sumByKey(keys, values):
+        """The distinct keys and the sum of values for each (in the order first seen), by hashing (pandas.factorize), faster than sorting."""
+        import pandas as pd
+
+        codes, unique = pd.factorize(keys, sort=False)
+        return np.asarray(unique, dtype=np.int64), np.bincount(codes, weights=values, minlength=len(unique))
+
+    # ========================================================================
+    @staticmethod
+    def vertexShares(sampling, vertices):
+        """The shares of a vertex ROI (vertices: {hemisphere: indices}) in the scan voxels its cortex passes through, from sampleCortex:
+        ((m, 3) voxels, (m,) cortex shares, (m,) volume shares or None at one depth).
+
+        cortexShare: of the cortex in this voxel (all the cortex sampled in
+        it, of every ROI or none), the share that is the ROI's (its
+        vertices' cortex). volumeShare: of this voxel's volume, the share
+        the ROI's cortex fills (its cortex's volume in the voxel over the
+        voxel's), only across a depth range.
+        """
+        mask = np.zeros(sampling["vertexCount"], dtype=bool)
+        for side, indices in vertices.items():
+            if side in sampling["offsets"]: mask[sampling["offsets"][side] + np.asarray(indices, dtype=np.int64)] = True
+        chosen = mask[sampling["pairVertex"]]
+        roiWeight = np.bincount(sampling["pairVoxel"][chosen], weights=sampling["pairWeight"][chosen], minlength=len(sampling["voxels"]))
+        touched = roiWeight > 0
+        cortexShare = roiWeight[touched] / sampling["voxelTotal"][touched]
+        volumeShare = np.minimum(roiWeight[touched] / sampling["voxelVolume"], 1.0) if sampling["volumes"] else None
+        return sampling["voxels"][touched], cortexShare, volumeShare
 
     # ========================================================================
     def _viewerRecord(self):
-        """What the volume viewer needs to draw it and describe it (pglMRI._viewerROIs): names, hemisphere, color, its voxels and stored
-        transform (roi2space), and where it came from: its product (productID, productName, productLabel), the action that made it
-        (made: action, version, date) and details (the simple values of its product's and its own metadata, e.g. the atlas)."""
+        """What the volume viewer needs to draw it and describe it (pglMRI._viewerROIs): names, hemisphere, color, its kind (roiType) and
+        canonical anatomy (anatomyProductID, surfacesProductID), its voxels and stored transform (coords, roi2space: voxel ROIs) or vertices
+        (vertex ROIs), and where it came from: its product (productID, productName, productLabel), the action that made it (made: action,
+        version, date) and details (the simple values of its product's and its own metadata, e.g. the atlas)."""
         product = self.product
         with pglMessages.collectWarnings():
             entry = product.getProducingAction()
         made = None if entry is None else {"action": entry.actionName, "version": entry.actionVersion, "date": entry.runDateTime}
         simple = (str, int, float, bool)
-        skip = {"schemaVersion", "label", "hemisphere", "color", "voxelCount", "file", "group", "command"}
+        skip = {"schemaVersion", "label", "hemisphere", "color", "voxelCount", "file", "group", "command", "type"}
         details = {key: value for source in (product.metadata, self._info) for key, value in source.items() if isinstance(value, simple) and key not in skip}
-        return {"group": self.group, "name": self.name, "label": self.label, "hemisphere": self.hemisphere, "color": list(self.color), "coords": self.coords,
-                "space": self.space, "roi2space": np.asarray(next(iter(self._info["transforms"].values())), dtype=float), "voxelCount": self.voxelCount,
-                "productID": self.productID, "productName": product.name, "productLabel": product.label, "made": made, "details": details}
+        canonical = self.canonical or {}
+        record = {"group": self.group, "name": self.name, "label": self.label, "hemisphere": self.hemisphere, "color": list(self.color), "roiType": self.roiType,
+                  "anatomyProductID": canonical.get("anatomyProductID"), "surfacesProductID": canonical.get("surfacesProductID"), "combines": self.combines,
+                  "productID": self.productID, "productName": product.name, "productLabel": product.label, "made": made, "details": details}
+        if self.roiType == "voxels":
+            record.update({"coords": self.coords, "space": self.space, "roi2space": np.asarray(next(iter(self._info["transforms"].values())), dtype=float), "voxelCount": self.voxelCount})
+        else:
+            vertices = self.getVertices()
+            record.update({"vertices": vertices, "space": "canonical", "vertexCount": int(sum(len(indices) for indices in vertices.values()))})
+        return record
 
     # ========================================================================
     def __repr__(self):
         try:
+            if self.roiType == "vertices": return f"<pglMRIROI {self.group}.{self.name}: {self.label}, {self.vertexCount} surface vertices>"
             return f"<pglMRIROI {self.group}.{self.name}: {self.label}, {self.voxelCount} voxels in {self.space} space>"
         except Exception:
             return f"<pglMRIROI {self.group}.{self.name} (product {self.productID})>"

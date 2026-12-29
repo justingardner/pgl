@@ -307,7 +307,8 @@ class _pglSurfaceReconstruction:
         else:
             volume, affine = np.asarray(volume[0], dtype=np.float32), np.asarray(volume[1], dtype=float)
         worldToVoxel = np.linalg.inv(affine)
-        tkr2scanner = pglMRISurface.tkr2scanner(mri / "orig.mgz")
+        # orig.mgz's transforms, as the reconstruction records them
+        tkr2scanner = np.asarray(_pglSurfaceReconstruction._coordinates(subjectDirectory)["tkr2scanner"], dtype=float)
         surfaces = [(pglMRISurface.load(subjectDirectory / "surf" / f"{hemi}.{name}", tkr2scanner), color) for name, color in pglMRISurface.COLORS.items() for hemi in ("lh", "rh")]
 
         segmentation = np.asarray(nib.load(str(mri / "aseg.mgz")).dataobj) if (mri / "aseg.mgz").exists() else volume > np.percentile(volume, 75)
@@ -4678,8 +4679,13 @@ end
         brainmask.mgz with AFNI 3dAllineate: a rigid fit (shift and rotate)
         with the cost function cost. That gives scanner2canonical, the
         transform from this session's scanner space to the canonical anatomy's
-        (FreeSurfer's orig.mgz vox2ras). Every scan of the session shares the
-        scanner space, so it aligns each of them: each scan's sform
+        (FreeSurfer's orig.mgz vox2ras). When the session has the scan the
+        anatomy was made from, with the qform the reconstruction was given
+        (checked against its mri/rawavg.mgz; pglMRI._canonicalScannerMatch),
+        its scanner space is the anatomy's exactly: scanner2canonical is the
+        identity, and AFNI is not run (a registration would only come close).
+        Every scan of the session shares the scanner space, so it aligns each
+        of them: each scan's sform
         (scan2canonical) is set to scanner2canonical·qform_i (scan2scanner;
         pglMRIScan.setSform, sform_code 2), always from its own qform, in
         its current header, saved with the session. Everything that reads a
@@ -4764,7 +4770,8 @@ end
             anatomy = "this session's canonical anatomy" if canonicalSessionID is None else f"the canonical anatomy of checkpoint {canonicalSessionID}"
             pglMessages.printHeader("alignment to the canonical anatomy")
             pglMessages.print(f"Register scan {index}: {name} ({source})")
-            pglMessages.print(f"  to {anatomy} (its brainmask.mgz), with AFNI 3dAllineate: rigid, cost {self.cost}.")
+            pglMessages.print(f"  to {anatomy} (its brainmask.mgz), with AFNI 3dAllineate: rigid, cost {self.cost};")
+            pglMessages.print("  or, when the session has the scan the anatomy was made from with its qform unchanged, by the identity (no registration).")
             pglMessages.print(f"  Every scan's sform (scan2canonical) becomes scanner2canonical·qform (pglMRIScan.setSform); {len(session.mri.scans)} scans.")
 
         ################################################################
@@ -4849,12 +4856,20 @@ end
             sourcePath = workspace / "alignmentScan.nii.gz"
             pglActionsMRI.mriBrainMaskAFNI._writeNifti(source["volume"], source["qformMM"], sourcePath)
 
-            pglMessages.message(f"Registering scan {index} to the anatomy with AFNI 3dAllineate (cost {self.cost})")
-            result = pglAFNI(directory=self.afniDirectory).alignToAnatomy(sourcePath, basePath, cost=self.cost, cacheDirectory=workspace, timeout=self.timeout)
-            if result is None: raise RuntimeError("AFNI did not return an alignment.")
-            alignment = result.provenance["invocation"]["result"]["outputs"]["alignment"]
-            # this session's scanner space to the canonical anatomy's (the source is in scanner space, the base in canonical space)
-            scanner2canonical = np.asarray(alignment["source2base"], dtype=float)
+            # the same scanner space as the anatomy's (the scan it was made from, unchanged): the identity, exactly; else AFNI registers it
+            scannerMatch = session.mri._canonicalScannerMatch(canonical, anatomyProduct)
+            result = None
+            if scannerMatch["match"]:
+                pglMessages.message(f"No registration needed: {scannerMatch['reason']}, so this session's scanner space is the canonical anatomy's (scanner2canonical is the identity).")
+                scanner2canonical = np.eye(4)
+            else:
+                pglMessages.message(f"Registering scan {index} to the anatomy with AFNI 3dAllineate (cost {self.cost}): {scannerMatch['reason']}")
+                result = pglAFNI(directory=self.afniDirectory).alignToAnatomy(sourcePath, basePath, cost=self.cost, cacheDirectory=workspace, timeout=self.timeout)
+                if result is None: raise RuntimeError("AFNI did not return an alignment.")
+                alignment = result.provenance["invocation"]["result"]["outputs"]["alignment"]
+                # this session's scanner space to the canonical anatomy's (the source is in scanner space, the base in canonical space)
+                scanner2canonical = np.asarray(alignment["source2base"], dtype=float)
+            method = "identity" if result is None else "AFNI 3dAllineate"
             movement = self._movement(scanner2canonical)
 
             # The scan before (placed by its qform alone) and after alignment, on the anatomy's grid.
@@ -4864,7 +4879,8 @@ end
             match = {"before": self._match(anatomyValues, before), "after": self._match(anatomyValues, after)}
             subject = self._subjectFolder(products, workspace / "subject")
             pending = []
-            for state, values, text in (("after", after, "aligned"), ("before", before, "placed by its qform alone (before alignment)")):
+            afterText = "aligned" if result is not None else "placed by its qform: this session's scanner space is the anatomy's"
+            for state, values, text in (("after", after, afterText), ("before", before, "placed by its qform alone (before alignment)")):
                 path = workspace / "figures" / f"{state}.png"
                 correlation = f", correlation with the anatomy {match[state]:.3f}" if match[state] is not None else ""
                 _pglSurfaceReconstruction._surfaceFigure(subject, path, title=f"Scan {index} ({name}), {text}{correlation}\nwhite (yellow) and pial (red) surfaces of {label.lower()}'s canonical anatomy", volume=(values, anatomyAffine))
@@ -4874,8 +4890,9 @@ end
             matrixPath = workspace / "scanner2canonical.txt"
             np.savetxt(matrixPath, scanner2canonical, fmt="%.8f", header=f"scanner2canonical: scanner RAS (mm) of this session -> scanner RAS of the canonical anatomy ({label.lower()}); scan2canonical_i (sform_i) = scanner2canonical @ scan2scanner_i (qform_i)")
             pending.append(("scanner2canonical.txt", matrixPath, "text/plain"))
-            afniFile = result.provenance["invocation"]["result"]["outputs"]["aff12"]
-            pending.append(("alignment.aff12.1D", Path(afniFile["localPath"]), "text/plain"))
+            if result is not None:
+                afniFile = result.provenance["invocation"]["result"]["outputs"]["aff12"]
+                pending.append(("alignment.aff12.1D", Path(afniFile["localPath"]), "text/plain"))
 
             # Attach the files, keeping extensions at the end of versioned names.
             files = {}
@@ -4900,7 +4917,9 @@ end
                 "productIDs": {productName: product.productID for productName, product in products.items()},
                 "canonical": canonical is not None, "image": imageRole,
             }
-            record = {"schemaVersion": 1, "scanner2canonical": scanner2canonical.tolist(), "scanUUID": scan.uuid, "anatomy": anatomyRecord, "cost": self.cost, "afniVersion": result.provenance["invocation"]["result"].get("reportedVersion")}
+            record = {"schemaVersion": 1, "scanner2canonical": scanner2canonical.tolist(), "scanUUID": scan.uuid, "anatomy": anatomyRecord, "method": method,
+                      "scannerMatch": {key: scannerMatch[key] for key in ("match", "differenceMM", "reason")}, "cost": None if result is None else self.cost,
+                      "afniVersion": None if result is None else result.provenance["invocation"]["result"].get("reportedVersion")}
             type(session.mri)._checkAnatomyAlignment(record)
 
             # Running again with the same name replaces the earlier alignment product.
@@ -4911,29 +4930,31 @@ end
                 if productRecord.get("name") == self.outputName and productRecord.get("kind") == "anatomyAlignment" and productRecord.get("recordStatus") == "committed"
             ), None)
             product = self.registerProduct(
-                self.outputName, "anatomyAlignment", session=session, files=files, supersedesProductID=previous, invocationIDs=[result.invocationID], label=self.outputLabel,
+                self.outputName, "anatomyAlignment", session=session, files=files, supersedesProductID=previous, invocationIDs=[] if result is None else [result.invocationID], label=self.outputLabel,
                 metadata={
-                    "schemaVersion": 1, "operation": "anatomyAlignment", "backend": "AFNI 3dAllineate",
+                    "schemaVersion": 1, "operation": "anatomyAlignment", "backend": method, "scannerMatch": record["scannerMatch"],
                     "scan": {"scanIndex": index, "scanUUID": scan.uuid, "name": name, "sourceStageID": source["sourceStageID"], "qformMM": source["qformMM"].tolist()},
-                    "anatomy": anatomyRecord, "scanner2canonical": scanner2canonical.tolist(), "cost": self.cost, "movement": movement, "match": match,
+                    "anatomy": anatomyRecord, "scanner2canonical": scanner2canonical.tolist(), "cost": record["cost"], "movement": movement, "match": match,
                     "mapping": "scan2canonical_i (sform_i) = scanner2canonical · scan2scanner_i (qform_i, in millimeters) for every scan i of the session.",
                     "supportArtifacts": [{"role": role, "relativePath": role} for role in ("figures/after.png", "figures/before.png")],
                 },
             )
             self._productID = product["productID"]
-            # Each scan's sform: R·its qform, in its current header (the one place a scan's position is read from).
+            # Each scan's sform: R·its qform, in its current header (the one place a scan's position is read from), with the canonical
+            # anatomy it places the scan in (pglMRIScan.getCanonical), so ROIs on that anatomy are placed in it
+            placedIn = {"anatomyProductID": products["anatomy"].productID, "sessionID": anatomyRecord["sessionID"], "databaseName": anatomyRecord["databaseName"]}
             applied, unplaced = [], []
             for scanIndex, eachScan in enumerate(session.mri.scans):
                 qform = eachScan.getTransforms()["qform"]
                 if qform is None:
                     unplaced.append(scanIndex)
                     continue
-                eachScan.setSform(scanner2canonical @ qform, code=2)
+                eachScan.setSform(scanner2canonical @ qform, code=2, canonical=placedIn)
                 applied.append(scanIndex)
             if unplaced: pglMessages.warning(f"Scans {', '.join(str(value) for value in unplaced)} have no coded qform in known units, so their sforms were not set.", level=1)
             previousAlignment = session.mri.getAnatomyAlignment()
             session.mri.anatomyAlignment = record
-            self._executionApplication.update({"applicationStatus": "applied", "productID": self._productID, "scanIndex": index, "scanUUID": scan.uuid, "anatomy": anatomyRecord,
+            self._executionApplication.update({"applicationStatus": "applied", "productID": self._productID, "scanIndex": index, "scanUUID": scan.uuid, "anatomy": anatomyRecord, "method": method,
                                                "scanner2canonical": scanner2canonical.tolist(), "movement": movement, "match": match, "sformsSet": applied, "replacedAlignment": previousAlignment is not None})
 
             correlation = f" Correlation with the anatomy: {match['before']:.3f} before, {match['after']:.3f} after." if None not in match.values() else ""
@@ -4994,17 +5015,18 @@ end
         4.0; Benson & Winawer 2018) from fsaverage onto the canonical
         anatomy's surfaces through their sphere.reg: each vertex of visual
         cortex gets its visual area, eccentricity, polar angle and pRF size.
-        Each area of each hemisphere becomes an ROI, as mrTools'
-        mlrImportNeuropythy makes them: the voxels of FreeSurfer's orig.mgz
-        grid that the cortex between the white and pial surfaces passes
-        through (sampled at corticalDepths), with roi2canonical, orig.mgz's
-        vox2ras. Each area is an ROI of both hemispheres (V1, V2, V3, hV4,
-        VO1, VO2, LO1, LO2, TO1, TO2, V3b, V3a) and one of each hemisphere
-        (lV1, rV1, ...), in group group of the session's ROIs:
-        session.mri.rois.benson.V1 (or session.mri.getROI("benson", "V1")). Their voxels in any scan
-        are computed when asked for, through the scan's alignment
-        (roi.getScanCoords(scan)), so a session aligned to the canonical
-        anatomy (pglActionsMRI.mriAlignToCanonical) shows them in its scans.
+        Each area of each hemisphere becomes a vertex ROI (pglMRIROI): the
+        vertices of the canonical anatomy's white and pial surfaces that
+        neuropythy labels that area (lV1, rV1, ...), and each area of both
+        hemispheres an ROI made of those two (V1 of lV1 and rV1; V2, V3,
+        hV4, VO1, VO2, LO1, LO2, TO1, TO2, V3b, V3a), in group group of the
+        session's ROIs: session.mri.rois.benson.V1 (or
+        session.mri.getROI("benson", "V1")). Their voxels in a scan are
+        computed when asked for (roi.getScanCoords(scan, depth=...,
+        minCortexShare=...)), at the cortical depth and shares an analysis
+        chooses, through the scan's alignment, so a session aligned to the
+        canonical anatomy (pglActionsMRI.mriAlignToCanonical) shows them in
+        its scans.
 
         The anatomy is that of the canonical session: canonicalSessionID,
         or with None the session this one is aligned to, else this session
@@ -5020,12 +5042,12 @@ end
             session.configure(pglActionsMRI.mriBensonAtlas)
             session = session.run()
             session.mri.rois.benson.lV1.getScanCoords(10)
+            session.mri.rois.benson.V1.getVertices()
         """
 
         command = Unicode(default_value=None, allow_none=True, help="The neuropythy command line that runs. It follows the options below as they change; check Free edit to edit it as text instead (the options are then not used), and uncheck it to drop the edits. {subject} is the canonical anatomy's subject folder, filled in where it runs. None: the command the options make (pglNeuropythy.atlasCommand).").tag(commandFunction="optionsCommand", commandFrom=["volumeExport"], traitDisplayName="Command")
         canonicalSessionID = Int(default_value=None, min=0, allow_none=True, help="Checkpoint (session ID) with the canonical anatomy: the one saved after mriFreeSurfer or mriFastSurfer ran. None uses the anatomy this session is aligned to, else this session's own.")
         group = Unicode("benson", help="The ROI group the visual areas go in: session.mri.rois.<group>. An earlier group of this name is replaced.")
-        corticalDepths = List(Float(), default_value=[round(0.1 * step, 1) for step in range(11)], help="Where between the white (0) and pial (1) surfaces the cortex is sampled for each ROI's voxels (as mrTools' mlrMakeROIFromSurfaceVertices).")
         volumeExport = Bool(True, help="Also keep neuropythy's maps as volumes on the anatomy's grid (mri/benson14_*.mgz; --volume-export), e.g. for Freeview.")
         outputName = Unicode("bensonAtlas", help="Name of the ROI product.")
         outputLabel = Unicode("Benson atlas visual areas", help="Readable title of the product, shown in the database viewer's history.")
@@ -5074,12 +5096,11 @@ end
 
             if session.mri is None: raise ValueError("The Benson atlas needs a session with MRI data.")
             if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", self.group): raise ValueError(f"group must be an identifier (letters, digits, _), not {self.group!r}.")
-            if not self.corticalDepths or not all(0 <= depth <= 1 for depth in self.corticalDepths): raise ValueError("corticalDepths must be between 0 (white) and 1 (pial).")
             sessionID = self._canonicalSessionID(session)
             pglMessages.printHeader("Benson atlas")
             pglMessages.print(f"Put the Benson atlas on {'this session' if sessionID is None else f'checkpoint {sessionID}'}'s canonical anatomy with neuropythy.")
             pglMessages.print(f"  Command: {self.getCommand()}")
-            pglMessages.print(f"  ROIs V1, lV1, rV1, V2, ... (36) in session.mri.rois.{self.group}, sampled at {len(self.corticalDepths)} cortical depths.")
+            pglMessages.print(f"  ROIs V1, lV1, rV1, V2, ... (36) in session.mri.rois.{self.group}: the surface vertices of each area (V1 is lV1 and rV1).")
             if sessionID is None and not session.mri._holdsCanonical():
                 pglMessages.print("  This session holds no canonical anatomy and is not aligned to one: set canonicalSessionID, or run mriAlignToCanonical first.")
 
@@ -5117,46 +5138,49 @@ end
             result = tool.atlas(subject, command=self.getCommand(), cacheDirectory=workspace)
             if result is None: raise RuntimeError("neuropythy did not finish.")
 
-            # Each area of each hemisphere: the orig.mgz voxels the cortex passes through, from white (0) to pial (1)
-            orig = nib.load(str(subject / "mri" / "orig.mgz"))
-            orig2canonical, tkr2orig = orig.header.get_vox2ras(), np.linalg.inv(orig.header.get_vox2ras_tkr())
-            shape = [int(value) for value in orig.shape[:3]]
+            # Each area of each hemisphere: the vertices of the canonical anatomy's surfaces neuropythy gives that area. They are kept as
+            # vertices; their voxels in a scan are computed when asked for (pglMRIROI.getScanCoords), at the depth and shares asked for
+            from .pglMRI import pglMRI, pglMRIROI, pglMRISurface
             hues = matplotlib.colormaps["hsv"](np.linspace(0, 1, len(pglNeuropythy.bensonAreas), endpoint=False))[:, :3]
-            depths = np.asarray(self.corticalDepths, dtype=float)
-            coords, records = {}, {}
+            arrays, records, surfaces = {}, {}, {}
+            transforms = pglMRI._anatomyTransforms(products["anatomy"])
             for hemi, (prefix, side) in self.hemispheres.items():
                 varea = np.asarray(nib.load(str(subject / "surf" / f"{hemi}.benson14_varea.mgz")).get_fdata()).reshape(-1).round().astype(int)
-                white = nib.freesurfer.read_geometry(str(subject / "surf" / f"{hemi}.white"))[0]
-                pial = nib.freesurfer.read_geometry(str(subject / "surf" / f"{hemi}.pial"))[0]
-                if not len(varea) == len(white) == len(pial): raise ValueError(f"neuropythy's {hemi} map has {len(varea)} values for {len(white)} vertices.")
+                white, pial = (pglMRISurface.load(subject / "surf" / f"{hemi}.{name}", transforms["tkr"]) for name in ("white", "pial"))
+                if not len(varea) == len(white.vertices) == len(pial.vertices): raise ValueError(f"neuropythy's {hemi} map has {len(varea)} values for {len(white.vertices)} vertices.")
+                surfaces[hemi] = {"white": white.vertices, "pial": pial.vertices, "faces": white.faces}
                 for number, area in pglNeuropythy.bensonAreas.items():
-                    vertices = np.flatnonzero(varea == number)
+                    vertices = np.flatnonzero(varea == number).astype(np.int32)
                     if not len(vertices): continue
-                    points = (white[vertices][None] + depths[:, None, None] * (pial[vertices] - white[vertices])[None]).reshape(-1, 3)
-                    voxels = np.rint(points @ tkr2orig[:3, :3].T + tkr2orig[:3, 3]).astype(np.int64)
-                    voxels = np.unique(voxels[np.all((voxels >= 0) & (voxels < np.asarray(shape)), axis=1)], axis=0).astype(np.int16)
                     name = f"{prefix}{area}"
-                    coords[name] = voxels
-                    records[name] = {"label": f"{area} ({side})", "area": area, "hemisphere": side, "color": [round(float(value), 4) for value in hues[number - 1]],
-                                     "voxelCount": int(len(voxels)), "vertexCount": int(len(vertices)), "shape": shape, "file": "rois.npz",
-                                     "transforms": {"roi2canonical": orig2canonical.tolist()}}
-            if not coords: raise ValueError("neuropythy labeled no visual areas on the anatomy.")
-            hemisphereCoords, hemisphereRecords = dict(coords), dict(records)
+                    arrays[f"{name}.{hemi}"] = vertices
+                    records[name] = {"type": "vertices", "label": f"{area} ({side})", "area": area, "hemisphere": side, "color": [round(float(value), 4) for value in hues[number - 1]],
+                                     "vertexCount": {hemi: int(len(vertices))}, "file": "rois.npz"}
+            if not records: raise ValueError("neuropythy labeled no visual areas on the anatomy.")
+            hemisphereRecords = dict(records)
 
-            # Each area of both hemispheres (V1 is lV1 and rV1 together), listed before its hemispheres
-            ordered, orderedRecords = {}, {}
+            # Each area of both hemispheres (V1 is lV1 and rV1 together: it names them, combines), listed before its hemispheres
+            ordered = {}
             for number, area in pglNeuropythy.bensonAreas.items():
-                sides = [f"{prefix}{area}" for prefix, _ in self.hemispheres.values() if f"{prefix}{area}" in coords]
+                sides = [f"{prefix}{area}" for prefix, _ in self.hemispheres.values() if f"{prefix}{area}" in records]
                 if not sides: continue
-                ordered[area] = np.unique(np.concatenate([coords[name] for name in sides]), axis=0).astype(np.int16)
-                orderedRecords[area] = {**records[sides[0]], "label": f"{area} (both hemispheres)" if len(sides) == 2 else records[sides[0]]["label"], "hemisphere": "both" if len(sides) == 2 else records[sides[0]]["hemisphere"],
-                                        "voxelCount": int(len(ordered[area])), "vertexCount": sum(records[name]["vertexCount"] for name in sides)}
-                for name in sides: ordered[name], orderedRecords[name] = coords[name], records[name]
-            coords, records = ordered, orderedRecords
+                if len(sides) == 2:
+                    ordered[area] = {"type": "vertices", "label": f"{area} (both hemispheres)", "area": area, "hemisphere": "both", "color": records[sides[0]]["color"], "combines": sides,
+                                     "vertexCount": {hemi: count for name in sides for hemi, count in records[name]["vertexCount"].items()}}
+                for name in sides: ordered[name] = records[name]
+            records = ordered
             roiPath = workspace / "rois.npz"
-            np.savez_compressed(roiPath, **coords)
+            np.savez_compressed(roiPath, **arrays)
 
             pglMessages.message("Drawing the ROIs on slices")
+            # each hemisphere's areas as voxels of orig.mgz's grid, halfway through the cortex (as getScanCoords gives them by default)
+            orig = nib.load(str(subject / "mri" / "orig.mgz"))
+            sampling = pglMRIROI.sampleCortex(surfaces, np.linalg.inv(transforms["orig"]), orig.shape[:3], depth=0.5)
+            hemisphereCoords = {}
+            for name, record in hemisphereRecords.items():
+                hemi = next(iter(record["vertexCount"]))
+                coords, cortexShare, _ = pglMRIROI.vertexShares(sampling, {hemi: arrays[f"{name}.{hemi}"]})
+                hemisphereCoords[name] = pglMRIROI.selectVoxels({"coords": coords, "cortexShare": cortexShare, "volumeShare": None})
             figure = workspace / "rois.png"
             backdrop = subject / "mri" / ("T1.mgz" if (subject / "mri" / "T1.mgz").exists() else "orig.mgz")
             self._roiFigure(backdrop, hemisphereCoords, hemisphereRecords, figure, title=f"Benson atlas visual areas on {label.lower()}'s canonical anatomy")
@@ -5186,15 +5210,16 @@ end
             product = self.registerProduct(
                 self.outputName, "rois", session=session, files=files, supersedesProductID=previous, invocationIDs=[result.invocationID], label=self.outputLabel,
                 metadata={"schemaVersion": 1, "operation": "roiAtlas", "atlas": "benson14", "atlasVersion": "4.0", "tool": "neuropythy", "toolVersion": version or pglNeuropythy.release,
-                          "command": self.getCommand(), "group": self.group, "anatomy": anatomyRecord, "corticalDepths": [float(value) for value in depths], "rois": records,
+                          "command": self.getCommand(), "group": self.group, "anatomy": anatomyRecord, "rois": records,
                           "areas": {str(number): area for number, area in pglNeuropythy.bensonAreas.items()},
                           "supportArtifacts": [{"role": "figures/rois.png", "relativePath": "figures/rois.png"}]},
             )
             self._productID = product["productID"]
-            session.mri.setROIs(self.group, self._productID, list(coords))
+            session.mri.setROIs(self.group, self._productID, list(records))
+            vertexCounts = {name: sum(record["vertexCount"].values()) for name, record in records.items()}
             self._executionApplication = {"schemaVersion": 1, "operation": "roiAtlas", "applicationStatus": "applied", "productID": self._productID, "group": self.group,
-                                          "rois": {name: record["voxelCount"] for name, record in records.items()}, "anatomy": anatomyRecord}
-            pglMessages.message(f"{len(coords)} ROIs in session.mri.rois.{self.group}: " + ", ".join(f"{name} ({record['voxelCount']})" for name, record in records.items()))
+                                          "rois": vertexCounts, "anatomy": anatomyRecord}
+            pglMessages.message(f"{len(records)} ROIs in session.mri.rois.{self.group} (surface vertices): " + ", ".join(f"{name} ({count:,})" for name, count in vertexCounts.items()))
             if anatomySession is not session and not session.mri.getAnatomyAlignment():
                 pglMessages.warning("This session is not aligned to that canonical anatomy, so its scans cannot show these ROIs yet: run pglActionsMRI.mriAlignToCanonical.", level=1)
             return session

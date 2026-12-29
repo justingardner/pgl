@@ -50,7 +50,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglTraitsDialog
+from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglSidePanesSplitter, _pglTraitsDialog
 from .pglMessages import pglMessages
 
 
@@ -1737,16 +1737,17 @@ def _labColors(rgb):
 
 
 # =========================================================================
-def _roiNeighbors(rois, families):
-    """Which families of ROIs touch: pairs (a, b) of families[i] whose voxels are next to each other (26 neighbors) or overlap.
+def _roiNeighbors(rois, families, faces=None):
+    """Which families of ROIs touch: pairs (a, b) of families[i] whose voxels are next to each other (26 neighbors) or overlap, or
+    whose surface vertices are (vertex ROIs: on one triangle of the surfaces, faces {hemisphere: (m, 3)}, or shared).
 
-    The ROIs of each space are put on one grid (its finest voxel size,
-    through each ROI's roi2space) and compared there.
+    The voxel ROIs of each space are put on one grid (its finest voxel
+    size, through each ROI's roi2space) and compared there.
     """
-    pairs = set()
+    pairs = _vertexNeighbors(rois, families, faces or {})
     bySpace = {}
     for index, roi in enumerate(rois):
-        if len(roi["coords"]): bySpace.setdefault(roi["space"], []).append(index)
+        if roi.get("roiType", "voxels") == "voxels" and len(roi["coords"]): bySpace.setdefault(roi["space"], []).append(index)
     # half of the 26 neighbors (the other half is the same pairs the other way round)
     offsets = [offset for offset in np.ndindex(3, 3, 3) if offset > (1, 1, 1)]
     for indices in bySpace.values():
@@ -1780,12 +1781,35 @@ def _roiNeighbors(rois, families):
 
 
 # =========================================================================
-def _roiContrastColors(rois, pairHemispheres=True):
+def _vertexNeighbors(rois, families, faces):
+    """Pairs (a, b) of families[i] of vertex ROIs that share a vertex or a triangle edge of a hemisphere's surface (faces {hemisphere: (m, 3)})."""
+    from scipy import sparse
+    pairs, count = set(), max(families, default=-1) + 1
+    for side, sideFaces in faces.items():
+        members = [(index, np.asarray(roi["vertices"][side])) for index, roi in enumerate(rois) if roi.get("roiType") == "vertices" and len((roi.get("vertices") or {}).get(side, ()))]
+        if len({families[index] for index, _ in members}) < 2: continue
+        sideFaces = np.asarray(sideFaces, dtype=np.int64)
+        vertexCount = int(max(sideFaces.max(), max(int(vertices.max()) for _, vertices in members))) + 1
+        # each vertex's families (vertices × families), and which vertices are joined (an edge of a triangle, or the vertex itself)
+        rows = np.concatenate([vertices for _, vertices in members])
+        columns = np.concatenate([np.full(len(vertices), families[index]) for index, vertices in members])
+        membership = sparse.csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, columns)), shape=(vertexCount, count))
+        edges = sideFaces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+        joined = sparse.csr_matrix((np.ones(len(edges), dtype=np.float32), (edges[:, 0], edges[:, 1])), shape=(vertexCount, vertexCount))
+        joined = joined + joined.T + sparse.identity(vertexCount, dtype=np.float32, format="csr")
+        touching = (membership.T @ joined @ membership).tocoo()
+        pairs.update((int(a), int(b)) for a, b in zip(touching.row, touching.col) if a != b)
+    return pairs
+
+
+# =========================================================================
+def _roiContrastColors(rois, pairHemispheres=True, faces=None):
     """Default colors for ROIs (one (r, g, b) each), from _ROI_PALETTE, so that ROIs that touch look different.
 
     With pairHemispheres, the ROIs of a group whose names differ only by
     hemisphere (lV1, rV1 and V1: _roiStem) are one family with one color.
-    The families are colored most constrained first (the most colored
+    faces ({hemisphere: (m, 3)}, the surfaces' triangles) tells which vertex
+    ROIs touch. The families are colored most constrained first (the most colored
     neighbors), then the largest (so the largest get the palette's first
     colors), each with the palette color farthest (CIE L*a*b*) from its
     neighbors' (any far enough counts as far), then the one used least, so
@@ -1795,8 +1819,8 @@ def _roiContrastColors(rois, pairHemispheres=True):
     familyOf = {key: number for number, key in enumerate(dict.fromkeys(keys))}
     families = [familyOf[key] for key in keys]
     neighbors, sizes = [set() for _ in familyOf], np.zeros(len(familyOf))
-    for a, b in _roiNeighbors(rois, families): neighbors[a].add(b); neighbors[b].add(a)
-    for index, roi in enumerate(rois): sizes[families[index]] += len(roi["coords"])
+    for a, b in _roiNeighbors(rois, families, faces): neighbors[a].add(b); neighbors[b].add(a)
+    for index, roi in enumerate(rois): sizes[families[index]] += roi["vertexCount"] if roi.get("roiType") == "vertices" else len(roi["coords"])
     lab = _labColors(_ROI_PALETTE)
     chosen, used = {}, np.zeros(len(_ROI_PALETTE))
     remaining = set(range(len(familyOf)))
@@ -1828,13 +1852,13 @@ class _pglROIDialog(QDialog):
     """The ROIs dialog (the ROIs button): which ROIs are drawn, each one's color, and their opacity.
 
     The ROIs are listed by group, each checked to draw it, with its color
-    (click it to choose another) and its voxel count. A filter narrows the
+    (click it to choose another) and its size (voxels, or surface vertices). A filter narrows the
     list. With "Same color for both hemispheres", ROIs whose names differ only
     by hemisphere (lV1, rV1 and V1) share their color, by default and when
     one is changed. Reset colors gives every ROI its default color again,
     chosen so that ROIs that touch look different. Changes show at once.
     """
-    COLUMNS = ("ROI", "Color", "Voxels", "Label")
+    COLUMNS = ("ROI", "Color", "Size", "Label")
 
     # =====================================================================
     def __init__(self, viewer):
@@ -1896,8 +1920,8 @@ class _pglROIDialog(QDialog):
             self.tree.addTopLevelItem(parent)
             for index in indices:
                 roi = self.viewer.rois[index]
-                count = roi.get("voxelCount", len(roi["coords"]))
-                item = QTreeWidgetItem([roi["name"], "", f"{count:,}", roi.get("label") or ""])
+                size = f"{roi['vertexCount']:,} vertices" if roi.get("roiType") == "vertices" else f"{roi.get('voxelCount', len(roi['coords'])):,} voxels"
+                item = QTreeWidgetItem([roi["name"], "", size, roi.get("label") or ""])
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setData(0, Qt.UserRole, index)
                 item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
@@ -1964,12 +1988,93 @@ class _pglROIDialog(QDialog):
 
 
 ###########################################################################
+# what the ROI panel's ? button shows: how an ROI's voxels in a scan are found (pglMRIROI.getScanCoords; the viewer computes them the same way)
+_ROI_HELP = """
+<h2>How an ROI's voxels are found</h2>
+<p>An ROI is kept as what it was made from, and its voxels in a scan are worked out when the scan is shown, with the choices
+under <b>Voxels in the scan</b>. Your analyses get exactly the same voxels with
+<code>roi.getScanCoords(scan, depth=0.5, minCortexShare=0.5, minVolumeShare=None)</code>, and
+<code>roi.getScanOverlap(scan, depth)</code> gives the shares below for every voxel the ROI touches.</p>
+
+<h3>Two kinds of ROIs</h3>
+<p><b>Surface ROIs</b> (e.g. the Benson atlas areas) are patches of the cortical surface: vertices of the canonical anatomy's
+FreeSurfer surfaces. Every vertex has a position on the white matter surface and one on the pial surface, and the cortex lies
+between them. V1 is lV1 and rV1 together.</p>
+<p><b>Voxel ROIs</b> are voxels of a grid (e.g. drawn on an anatomy), with the transform from that grid into canonical space.</p>
+<p>Both are on one canonical anatomy, and a scan shows them only when it is aligned to that anatomy
+(<code>mriAlignToCanonical</code>), through its alignment.</p>
+
+<h3>Cortex share and volume share</h3>
+<p>For each voxel of the scan, the ROI's part of it is measured two ways, each from 0 to 1:</p>
+<ul>
+<li><b>Cortex share</b>: of the cortex in this voxel, the share that is the ROI. A voxel on the border of V1 and V2 with 70% of
+its cortex in V1 has cortex share 0.7 for V1 and 0.3 for V2.</li>
+<li><b>Volume share</b>: of this voxel's volume, the share the ROI fills. A voxel with a sliver of V1 cortex in one corner and
+the rest white matter has cortex share 1 (all its cortex is V1) but volume share about 0.1.</li>
+</ul>
+<p>A voxel is in the ROI when its cortex share is <i>more than</i> <b>Cortex share</b> and, with <b>Volume share</b> checked,
+its volume share is more than that too. More than half (0.5, the default) gives each voxel to at most one of ROIs that do not
+overlap, so V1 and V2 never share a voxel; 0 keeps every voxel the ROI touches. Checking <b>Volume share</b> also drops voxels
+that are mostly white matter or CSF.</p>
+
+<h3>Depth</h3>
+<p>Depth says where through the cortex it is sampled: 0 is the white matter surface, 1 the pial surface, 0.5 halfway (the
+default). At <b>one depth</b> the cortex is a sheet: a voxel counts when the sheet passes through it, and since a sheet has no
+volume there is no volume share. A <b>depth range</b> (e.g. 0 to 1) samples the cortex at several depths, no more than half a
+voxel apart through the thickest cortex, each standing for its slab of cortex; the cortex then has a volume, so the volume
+share applies.</p>
+
+<h3>How it is computed: surface ROIs</h3>
+<ol>
+<li>At each depth, every vertex is moved that fraction of the way from its white matter position to its pial position, giving
+a surface through the cortex.</li>
+<li>Each triangle of that surface is divided into smaller ones, so the sample points are no more than half the scan's smallest
+voxel edge apart; no voxel the cortex passes through is missed.</li>
+<li>Each point stands for an equal part of its triangle's area (across a depth range, that area × the cortex's thickness there ×
+its slab: a volume) and belongs to the triangle corner, the vertex, it is nearest.</li>
+<li>Each point is taken into the scan through its alignment and counted in the voxel it falls in.</li>
+<li>For each voxel: cortex share = the ROI's points' part / all the cortex's points' part there (of every ROI or none);
+volume share = the ROI's cortex volume there / the voxel's volume.</li>
+</ol>
+
+<h3>How it is computed: voxel ROIs</h3>
+<p>Each scan voxel near the ROI is divided into k×k×k equal sub-cells (k at least 4, so the sub-cells' centers are no more than
+half an ROI voxel apart). Each center is taken into the ROI's grid, and the volume share is the fraction of centers that land in
+ROI voxels: how much of the scan voxel the ROI covers. A voxel ROI has no cortex share and no depth; its voxels are those with
+volume share more than 0.5, or more than <b>Volume share</b> when that is checked.</p>
+"""
+
+
+###########################################################################
+class _pglROIHelp(QDialog):
+    """The ROI panel's ? button: how an ROI's voxels in a scan are found (_ROI_HELP), in a window of its own beside the viewer."""
+
+    # =====================================================================
+    def __init__(self, parent):
+        from PySide6.QtWidgets import QTextBrowser
+        super().__init__(parent)
+        self.setWindowTitle("How an ROI's voxels are found")
+        self.setPalette(_pglTraitsDialog._darkPalette())
+        self.resize(620, 720)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        text = QTextBrowser(); text.setObjectName("roiHelp"); text.setOpenExternalLinks(False)
+        text.setStyleSheet("QTextBrowser#roiHelp { background-color: #1e1f22; color: #dfe1e5; border: none; padding: 12px 16px; font-size: 13px; }")
+        text.document().setDefaultStyleSheet("h2 { color: #eaecef; } h3 { color: #eaecef; margin-top: 14px; } code { color: #f0c674; } li { margin-bottom: 4px; }")
+        text.setHtml(_ROI_HELP)
+        layout.addWidget(text)
+
+
+###########################################################################
 class _pglROIPanel(QWidget):
-    """The ROI tab of the side pane: an ROI chosen (or the one clicked in, with Follow the cursor) described, and a histogram of
-    its voxels' values in the shown scan (those of the overlay: tSNR, or another scan; with no overlay, the scan's own), with
-    arrows at its mean and median and thin lines one standard deviation either side of the mean."""
+    """The ROI pane, to the left of the views: an ROI chosen (or the one clicked in, with Follow the cursor) described; how its voxels
+    in the scan are found (depth, or a depth range, and the cortex share and volume share a voxel needs; ? explains them); and a
+    histogram of its voxels' values in the shown scan (those of the overlay: tSNR, or another scan; with no overlay, the scan's own),
+    with arrows at its mean and median and thin lines one standard deviation either side of the mean."""
     chosen = Signal(int)
     goTo = Signal(int)
+    # depth, the depth range or the shares a voxel needs changed (choices())
+    choicesChanged = Signal()
 
     # =====================================================================
     def __init__(self, parent=None):
@@ -1992,6 +2097,7 @@ class _pglROIPanel(QWidget):
         self.followCheck = QCheckBox("Follow the cursor"); self.followCheck.setChecked(True)
         self.followCheck.setToolTip("Clicking in an ROI drawn over the scan describes that ROI here")
         layout.addWidget(self.followCheck)
+        layout.addWidget(self.buildVoxelChoices())
         # the description above (scrolled when long) and the histogram below, with a divider between them to drag
         self.info = QLabel(); self.info.setObjectName("roiInfo"); self.info.setWordWrap(True); self.info.setTextFormat(Qt.RichText)
         self.info.setTextInteractionFlags(Qt.TextSelectableByMouse); self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -2015,6 +2121,131 @@ class _pglROIPanel(QWidget):
         self.canvas, self.axes = None, None
         self.selector.currentIndexChanged.connect(lambda row: self.chosen.emit(self.selector.itemData(row)) if self.selector.itemData(row) is not None else None)
         self.goButton.clicked.connect(lambda: self.goTo.emit(self.current()) if self.current() is not None else None)
+
+    # =====================================================================
+    def buildVoxelChoices(self):
+        """Voxels in the scan: depth (one, or a range), the cortex share and the volume share a voxel needs to be in an ROI, and ? for how."""
+        from PySide6.QtWidgets import QGridLayout
+        box = QWidget(); box.setObjectName("roiChoices")
+        grid = QGridLayout(box); grid.setContentsMargins(0, 6, 0, 2); grid.setHorizontalSpacing(8); grid.setVerticalSpacing(5)
+        title = QLabel("Voxels in the scan"); title.setObjectName("sectionTitle")
+        self.helpButton = QToolButton(); self.helpButton.setText("?"); self.helpButton.setObjectName("roiHelpButton")
+        self.helpButton.setToolTip("How an ROI's voxels in the scan are found: the cortex share, the volume share and depth, explained")
+        titleRow = QHBoxLayout(); titleRow.setSpacing(6); titleRow.addWidget(title); titleRow.addWidget(self.helpButton); titleRow.addStretch(1)
+        grid.addLayout(titleRow, 0, 0, 1, 2)
+        def spin(value, tip, low=0.0, high=1.0):
+            control = QDoubleSpinBox(); control.setRange(low, high); control.setSingleStep(0.05); control.setDecimals(2); control.setValue(value)
+            control.setKeyboardTracking(False); control.setFixedWidth(70); control.setToolTip(tip)
+            return control
+        depthTip = ("Where through the cortex surface ROIs are sampled: 0 is the white matter surface, 1 the pial surface, 0.5 halfway (the default).\n"
+                    "At one depth the cortex is a sheet: a voxel counts when the sheet passes through it.")
+        rangeTip = ("Sample the cortex across depths from the first to the second (0 the white matter surface, 1 the pial surface),\n"
+                    "at depths no more than half a voxel apart through the thickest cortex, each standing for its slab of cortex.\n"
+                    "The cortex then has a volume, so the volume share applies to surface ROIs.")
+        depthLabel = QLabel("Depth"); depthLabel.setToolTip(depthTip)
+        self.depthMode = QComboBox(); self.depthMode.setObjectName("barSelector")
+        self.depthMode.addItem("One depth", "one"); self.depthMode.addItem("Depth range", "range")
+        self.depthMode.setToolTip("One depth through the cortex, or a range of depths sampled across (surface ROIs only)")
+        self.depthSpin = spin(0.5, depthTip)
+        self.depthLow, self.depthHigh = spin(0.0, rangeTip), spin(1.0, rangeTip)
+        self.depthTo = QLabel("to")
+        depthRow = QHBoxLayout(); depthRow.setSpacing(6)
+        for widget in (self.depthMode, self.depthSpin, self.depthLow, self.depthTo, self.depthHigh): depthRow.addWidget(widget)
+        depthRow.addStretch(1)
+        grid.addWidget(depthLabel, 1, 0); grid.addLayout(depthRow, 1, 1)
+        cortexTip = ("Cortex share: of the cortex in this voxel, the share that is the ROI (0 to 1).\n"
+                     "A voxel is in a surface ROI when its cortex share is more than this. More than half (0.5, the default)\n"
+                     "gives each voxel to at most one of ROIs that do not overlap: a voxel on the border of V1 and V2 goes to\n"
+                     "whichever has most of its cortex. 0 keeps every voxel the ROI's cortex passes through. Surface ROIs only.")
+        cortexLabel = QLabel("Cortex share more than"); cortexLabel.setToolTip(cortexTip)
+        self.cortexSpin = spin(0.5, cortexTip, high=0.99)
+        grid.addWidget(cortexLabel, 2, 0); grid.addWidget(self.cortexSpin, 2, 1, alignment=Qt.AlignLeft)
+        volumeTip = ("Volume share: of this voxel's volume, the share the ROI fills (0 to 1).\n"
+                     "Checked, a voxel is in the ROI only when its volume share is more than this too, which drops voxels that are\n"
+                     "mostly white matter or CSF: a voxel with a sliver of V1 cortex has cortex share 1 but volume share about 0.1.\n"
+                     "Surface ROIs have a volume share only across a depth range (at one depth the cortex is a sheet with no volume).\n"
+                     "Voxel ROIs always use it: more than 0.5 when unchecked.")
+        self.volumeCheck = QCheckBox("Volume share more than"); self.volumeCheck.setToolTip(volumeTip)
+        self.volumeSpin = spin(0.5, volumeTip, high=0.99)
+        grid.addWidget(self.volumeCheck, 3, 0); grid.addWidget(self.volumeSpin, 3, 1, alignment=Qt.AlignLeft)
+        # the check box's text and its (styled, larger) box fit before the number
+        grid.setColumnMinimumWidth(0, self.volumeCheck.sizeHint().width() + 24)
+        self.choicesNote = QLabel(); self.choicesNote.setObjectName("note"); self.choicesNote.setWordWrap(True)
+        grid.addWidget(self.choicesNote, 4, 0, 1, 2)
+        grid.setColumnStretch(1, 1)
+        # changes settle before the voxels are worked out again (a depth range takes a moment)
+        self.choicesTimer = QTimer(self); self.choicesTimer.setSingleShot(True); self.choicesTimer.setInterval(250)
+        self.choicesTimer.timeout.connect(self.choicesChanged.emit)
+        self.depthMode.currentIndexChanged.connect(self.choiceEdited)
+        for control in (self.depthSpin, self.depthLow, self.depthHigh, self.cortexSpin, self.volumeSpin): control.valueChanged.connect(self.choiceEdited)
+        self.volumeCheck.toggled.connect(self.choiceEdited)
+        self.helpButton.clicked.connect(self.showHelp)
+        self.help = None
+        self.updateChoiceControls()
+        return box
+
+    # =====================================================================
+    def choiceEdited(self, *args):
+        """A choice changed: keep the range's ends in order, show the controls that apply, and tell the viewer once changes settle."""
+        if self.depthLow.value() > self.depthHigh.value():
+            sender = self.sender()
+            with QSignalBlocker(self.depthLow), QSignalBlocker(self.depthHigh):
+                if sender is self.depthLow: self.depthHigh.setValue(self.depthLow.value())
+                else: self.depthLow.setValue(self.depthHigh.value())
+        self.updateChoiceControls()
+        self.choicesTimer.start()
+
+    # =====================================================================
+    def updateChoiceControls(self):
+        ranged = self.depthMode.currentData() == "range"
+        self.depthSpin.setVisible(not ranged)
+        for widget in (self.depthLow, self.depthTo, self.depthHigh): widget.setVisible(ranged)
+        self.volumeSpin.setEnabled(self.volumeCheck.isChecked())
+        note = ""
+        if self.volumeCheck.isChecked() and not ranged:
+            note = "At one depth the cortex is a sheet with no volume, so the volume share applies to voxel ROIs only: choose a depth range for surface ROIs."
+        self.choicesNote.setText(note); self.choicesNote.setVisible(bool(note))
+
+    # =====================================================================
+    def choices(self):
+        """The choices as pglMRIROI.getScanCoords takes them: {depth (a number, or (low, high)), minCortexShare, minVolumeShare (None unchecked)}."""
+        depth = (self.depthLow.value(), self.depthHigh.value()) if self.depthMode.currentData() == "range" else self.depthSpin.value()
+        return {"depth": depth, "minCortexShare": self.cortexSpin.value(), "minVolumeShare": self.volumeSpin.value() if self.volumeCheck.isChecked() else None}
+
+    # =====================================================================
+    def setChoices(self, choices):
+        """Put choices (as choices() gives them, e.g. saved) in the controls, without telling the viewer."""
+        widgets = (self.depthMode, self.depthSpin, self.depthLow, self.depthHigh, self.cortexSpin, self.volumeCheck, self.volumeSpin)
+        blockers = [QSignalBlocker(widget) for widget in widgets]
+        try:
+            depth = choices.get("depth", 0.5)
+            if isinstance(depth, (list, tuple)) and len(depth) == 2:
+                self.depthMode.setCurrentIndex(1); self.depthLow.setValue(float(depth[0])); self.depthHigh.setValue(float(depth[1]))
+            else:
+                self.depthMode.setCurrentIndex(0); self.depthSpin.setValue(float(depth))
+            self.cortexSpin.setValue(float(choices.get("minCortexShare", 0.5)))
+            volume = choices.get("minVolumeShare")
+            self.volumeCheck.setChecked(volume is not None)
+            if volume is not None: self.volumeSpin.setValue(float(volume))
+        finally:
+            del blockers
+        self.updateChoiceControls()
+
+    # =====================================================================
+    def choicesText(self, roiType="vertices"):
+        """The choices that apply to an ROI of roiType ("vertices" or "voxels") in words, for the description of its voxels in the scan."""
+        choices = self.choices()
+        if roiType == "voxels": return f"Volume share more than {0.5 if choices['minVolumeShare'] is None else choices['minVolumeShare']:g} (voxel ROIs have no depth or cortex share)"
+        depth = choices["depth"]
+        ranged = isinstance(depth, tuple)
+        text = (f"Depths {depth[0]:g} to {depth[1]:g}" if ranged else f"Depth {depth:g}") + f", cortex share more than {choices['minCortexShare']:g}"
+        if choices["minVolumeShare"] is not None: text += f", volume share more than {choices['minVolumeShare']:g}" if ranged else " (the volume share needs a depth range)"
+        return text
+
+    # =====================================================================
+    def showHelp(self):
+        if self.help is None: self.help = _pglROIHelp(self.window())
+        self.help.show(); self.help.raise_(); self.help.activateWindow()
 
     # =====================================================================
     def resizeEvent(self, event):
@@ -2059,7 +2290,7 @@ class _pglROIPanel(QWidget):
         from matplotlib.figure import Figure
         figure = Figure(facecolor="#1e1f22", layout="constrained")
         self.canvas = FigureCanvasQTAgg(figure)
-        self.canvas.setMinimumHeight(120)
+        self.canvas.setMinimumHeight(220)
         self.axes = figure.add_subplot(111)
         self.canvasHolder.addWidget(self.canvas)
 
@@ -2152,25 +2383,31 @@ class pglVolumeViewer(QDialog):
             pointer) shows in the line at the bottom (another scan's at its
             nearest voxel).
         ROIs: the ROIs given (pglMRI._viewerROIs: the session's, and those of
-            the checkpoint holding its canonical anatomy) are chosen in a
-            dialog (the ROIs button), by group, each with its color (click it
-            to choose another) and drawn as colored voxels at the opacity
-            chosen there. By default touching ROIs get colors far apart, and
-            ROIs whose names differ only by hemisphere (lV1, rV1 and V1) share
-            one (unless unchecked). A scan shows them through its transform to
-            their space (scan2canonical), so it must be aligned to it.
-        Side pane: to the right of the views (the arrow on its divider, or
-            dragged; it can be pulled over the views, and from either end its
-            arrow opens it halfway). Its ROI tab describes an ROI (chosen, or
-            the one clicked in): what made it and when, its voxels and
-            volume on its own grid and in the shown scan, and a histogram of
-            its voxels' values in the shown scan (the overlay's, e.g. tSNR, or
-            with none the scan's own), with its mean and median marked by
-            arrows and lines one standard deviation either side of the mean.
-            Go to moves the cursor into it.
+            the checkpoint holding its canonical anatomy, voxel ROIs and
+            surface-vertex ROIs) are chosen in a dialog (the ROIs button), by
+            group, each with its color (click it to choose another) and drawn
+            as colored voxels at the opacity chosen there. By default touching
+            ROIs get colors far apart, and ROIs whose names differ only by
+            hemisphere (lV1, rV1 and V1) share one (unless unchecked). A scan
+            shows them through its transform to canonical space
+            (scan2canonical), so it must be placed in the canonical anatomy
+            they are on. Their voxels in the scan are found as
+            pglMRIROI.getScanCoords finds them, with the ROI pane's choices.
+        ROI pane: to the left of the views (the arrow on its divider, or
+            dragged; from either end its arrow opens it halfway; pulled
+            toward the header pane, it shrinks that one). It describes an
+            ROI (chosen, or the one clicked in): what made it and when, its
+            voxels or vertices, its voxels in the shown scan, and a histogram
+            of their values (the overlay's, e.g. tSNR, or with none the
+            scan's own), with its mean and median marked by arrows and lines
+            one standard deviation either side of the mean. Its choices set
+            how an ROI's voxels in the scan are found: the depth through the
+            cortex (one, or a range), the cortex share and the volume share a
+            voxel needs (? explains them). Go to moves the cursor into it.
         Header: the scan's size, voxel size, orientation, qform and sform
-            (editable), and adjustments to them, in the side pane's Header
-            tab (the Header button opens it). Changes stay in this viewer.
+            (editable), and adjustments to them, in the header pane to the
+            right of the views (the Header button opens it; pulled toward
+            the ROI pane, it shrinks that one). Changes stay in this viewer.
         Time series: double click a point to show its voxel's value in every
             frame, in a panel that drops down from the top (the arrow on its
             divider closes and reopens it). While it is open it follows the
@@ -2197,12 +2434,15 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def __init__(self, volumes, *, names=None, title=None, parent=None, rois=None, surfaces=None):
         super().__init__(parent)
-        # ROIs that can be drawn over the scans: [{group, name, label, coords (its voxels), space, roi2space, checkpoint, made, ...}]
+        # ROIs that can be drawn over the scans (pglMRI._viewerROIs): [{group, name, label, roiType, coords, space and roi2space (voxel
+        # ROIs) or vertices (vertex ROIs: {hemisphere: indices}), checkpoint, made, ...}]
         # (pglMRI._viewerROIs); those shown, by index, their opacity, and (cached) each ROI's voxels in each scan and each scan's
         # label volume of the ROIs shown
         self.rois = list(rois or [])
         self.roiShown, self.roiAlpha = set(), 0.5
         self._roiVoxels, self._roiLabels = {}, {}
+        # each ROI's shares in each scan (roiOverlap), and the cortex sampled in each scan for the vertex ROIs (cortexSampling)
+        self._roiOverlaps, self._cortexSamplings, self._cortexSurfaces = {}, {}, None
         # ROI colors: by default chosen so touching ROIs differ (_roiContrastColors, worked out when first needed, with and without
         # hemispheres sharing them), and those the user chose, by "group.name"; whether ROIs of both hemispheres share a color
         self.pairHemispheres = True
@@ -2376,8 +2616,12 @@ class pglVolumeViewer(QDialog):
     def _writeROIs(path, rois):
         """Save ROIs (as pglMRI._viewerROIs gives them) to an .npz file for a viewer in another process (_readROIs)."""
         import json
-        described = [{key: (np.asarray(value).tolist() if key == "roi2space" else value) for key, value in roi.items() if key != "coords"} for roi in rois]
-        np.savez_compressed(path, described=json.dumps(described), **{f"coords{index}": np.asarray(roi["coords"]) for index, roi in enumerate(rois)})
+        described = [{key: (np.asarray(value).tolist() if key == "roi2space" else value) for key, value in roi.items() if key not in ("coords", "vertices")} for roi in rois]
+        arrays = {}
+        for index, roi in enumerate(rois):
+            if roi.get("coords") is not None: arrays[f"coords{index}"] = np.asarray(roi["coords"])
+            for side, indices in (roi.get("vertices") or {}).items(): arrays[f"vertices{index}.{side}"] = np.asarray(indices)
+        np.savez_compressed(path, described=json.dumps(described), **arrays)
 
     # =====================================================================
     @staticmethod
@@ -2386,7 +2630,13 @@ class pglVolumeViewer(QDialog):
         import json
         with np.load(path) as stored:
             described = json.loads(str(stored["described"]))
-            return [{**roi, "roi2space": np.asarray(roi["roi2space"], dtype=float), "coords": stored[f"coords{index}"]} for index, roi in enumerate(described)]
+            rois = []
+            for index, roi in enumerate(described):
+                if f"coords{index}" in stored: roi = {**roi, "roi2space": np.asarray(roi["roi2space"], dtype=float), "coords": stored[f"coords{index}"]}
+                vertices = {key.split(".", 1)[1]: stored[key] for key in stored.files if key.startswith(f"vertices{index}.")}
+                if vertices: roi = {**roi, "vertices": vertices}
+                rois.append(roi)
+            return rois
 
     # =====================================================================
     @staticmethod
@@ -2457,14 +2707,9 @@ class pglVolumeViewer(QDialog):
             QSlider::handle:horizontal { background: #eaecef; width: 14px; margin: -6px 0; border-radius: 7px; }
             QTableWidget { background-color: #2b2d31; color: #eaecef; gridline-color: #3a3d42; font-family: Menlo, Monaco, monospace; font-size: 12px; }
             QHeaderView::section { background-color: #26282c; color: #9aa0a6; border: none; }
-            QScrollArea#headerPanel, QWidget#headerContents, QWidget#timeSeriesPanel, QScrollArea#roiScroll, QWidget#roiPanel { background-color: #1e1f22; }
-            QTabWidget#sidePanel, QTabWidget#sidePanel QTabBar { background-color: #26282c; }
-            QTabWidget#sidePanel::pane { border: none; }
+            QScrollArea#headerPanel, QWidget#headerContents, QWidget#timeSeriesPanel, QScrollArea#roiScroll, QWidget#roiPanel, QWidget#roiChoices { background-color: #1e1f22; }
+            QToolButton#roiHelpButton { padding: 0px 7px; font-weight: bold; }
             QLabel#roiInfo { background-color: #1e1f22; font-size: 12px; }
-            QTabWidget#sidePanel::tab-bar { left: 0px; }
-            QTabWidget#sidePanel QTabBar::tab { background-color: #26282c; color: #9aa0a6; padding: 4px 16px; border: none; border-bottom: 2px solid #26282c; }
-            QTabWidget#sidePanel QTabBar::tab:selected { color: #eaecef; border-bottom: 2px solid #4a8cff; }
-            QTabWidget#sidePanel QTabBar::tab:hover { color: #eaecef; }
             QTreeWidget { background-color: #2b2d31; color: #eaecef; border: 1px solid #3a3d42; font-size: 12px; }
             QLineEdit { background-color: #2b2d31; color: #eaecef; border: 1px solid #6b7078; border-radius: 4px; padding: 3px 6px; }
             QLabel#seriesTitle { color: #eaecef; font-size: 12px; }
@@ -2581,27 +2826,20 @@ class pglVolumeViewer(QDialog):
         # no parent and be left for Python to delete as the process ends, after Qt has gone, crashing the application on quitting
         for widget in list(self.sliceViews.values()) + [self.view3D, self.montage]: widget.setParent(self.viewArea); widget.hide()
         self.headerPanel = self.buildHeaderPanel()
-        # the side pane, to the right of the views: a tab describing an ROI (with ROIs given) and the header's. It retracts to the right
-        # (the arrow on its divider, or the Header button for the header), starting closed, and can be pulled over the views (as the
-        # database viewer's right pane: from either end its arrow opens it halfway)
-        from PySide6.QtWidgets import QTabWidget
-        self.sidePanel = QTabWidget(); self.sidePanel.setObjectName("sidePanel"); self.sidePanel.setDocumentMode(True)
-        # always the viewer's (hidden, without ROIs): a widget without a parent is left for Python to delete as the process ends,
-        # after Qt has gone, crashing the application on quitting
+        # the ROI pane to the left of the views (with ROIs given) and the header's to their right. Each retracts to its side (the arrow on
+        # its divider; the Header button for the header), starting closed, and can be pulled over the views (as the database viewer's
+        # right pane: from either end its arrow opens it halfway); pulled past the views, a pane shrinks the other to make room
         self.roiPanel = _pglROIPanel(self)
-        if self.rois: self.sidePanel.addTab(self.roiPanel, "ROI")
-        else: self.roiPanel.hide()
-        self.sidePanel.addTab(self.headerPanel, "Header")
-        self.sidePanel.tabBar().setVisible(self.sidePanel.count() > 1); self.sidePanel.tabBar().setDrawBase(False)
         # the computed overlay's colorbar, to the right of the views while an overlay is shown
         self.colorbar = _pglColorbar(); self.colorbar.hide()
         viewsAndColorbar = QWidget()
         viewsLayout = QHBoxLayout(viewsAndColorbar)
         viewsLayout.setContentsMargins(0, 0, 0, 0); viewsLayout.setSpacing(0)
         viewsLayout.addWidget(self.viewArea, stretch=1); viewsLayout.addWidget(self.colorbar)
-        self.splitter = _pglPaneSplitter(Qt.Horizontal, self.sidePanel, viewsAndColorbar, 440, paneName="side", workspaceName="the views")
-        self.splitter.setSizes([1440, 0])
-        self.splitter.updateTab()
+        self.splitter = _pglSidePanesSplitter(self.roiPanel, viewsAndColorbar, self.headerPanel, (420, 440), paneNames={"left": "ROI", "right": "header"},
+                                              workspaceName="the views", preferenceName="panes")
+        self.splitter.setSizes([0, 1440, 0])
+        self.splitter.setPaneAvailable("left", bool(self.rois))
         # the ROI panel is redrawn (after changes settle) only while it shows
         self.roiPanelTimer = QTimer(self); self.roiPanelTimer.setSingleShot(True); self.roiPanelTimer.setInterval(60)
         self.roiPanelTimer.timeout.connect(self.refreshROIPanel)
@@ -2756,14 +2994,12 @@ class pglVolumeViewer(QDialog):
         self.gammaSpin.valueChanged.connect(self.gammaChanged)
         self.crosshairButton.toggled.connect(self.displayOptionsChanged)
         self.headerButton.toggled.connect(self.headerToggled)
-        self.splitter.tab.clicked.connect(self.syncHeaderButton)
         self.splitter.splitterMoved.connect(self.syncHeaderButton)
-        self.splitter.fillTab.clicked.connect(self.syncHeaderButton)
-        self.sidePanel.currentChanged.connect(self.syncHeaderButton)
-        # the ROI panel: redrawn when it comes into view, and for the ROI chosen
-        for signal in (self.splitter.tab.clicked, self.splitter.fillTab.clicked, self.splitter.splitterMoved, self.sidePanel.currentChanged, self.roiPanel.chosen):
-            signal.connect(self.scheduleROIPanel)
+        for tab in self.splitter.tabs(): tab.clicked.connect(self.syncHeaderButton)
+        # the ROI pane: redrawn when it comes into view, and for the ROI chosen; its voxels worked out again when their choices change
+        for signal in [self.splitter.splitterMoved, self.roiPanel.chosen] + [tab.clicked for tab in self.splitter.arrows["left"]]: signal.connect(self.scheduleROIPanel)
         self.roiPanel.goTo.connect(self.goToROI)
+        self.roiPanel.choicesChanged.connect(self.roiChoicesChanged)
         for view in self.sliceViews.values():
             view.picked.connect(self.picked)
             view.hovered.connect(self.hovered)
@@ -2841,7 +3077,6 @@ class pglVolumeViewer(QDialog):
         with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
         with QSignalBlocker(self.orientationSelector): self.orientationSelector.setCurrentIndex(self.orientationSelector.findData(self.montageOrientation))
         self.splitter.restorePane(self.preferences)
-        if self.preferences.value("side/tab") == "header" or not self.rois: self.sidePanel.setCurrentWidget(self.headerPanel)
         self.syncHeaderButton()
         # the ROIs: their opacity, whether hemispheres share colors, the colors chosen and (by name) those drawn last time
         self.restoreROIPreferences()
@@ -2869,7 +3104,6 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("overlay/colormap", self.overlayColormap)
         self.preferences.setValue("overlay/opacity", self.overlayAlpha)
         self.splitter.savePane(self.preferences)
-        self.preferences.setValue("side/tab", "header" if self.sidePanel.currentWidget() is self.headerPanel else "roi")
         if self.rois:
             import json
             self.preferences.setValue("rois/opacity", self.roiAlpha)
@@ -2877,6 +3111,7 @@ class pglVolumeViewer(QDialog):
             self.preferences.setValue("rois/colors", json.dumps(self.roiCustomColors))
             self.preferences.setValue("rois/shown", json.dumps(sorted({self.roiKey(index) for index in self.roiShown})))
             self.preferences.setValue("rois/follow", self.roiPanel.followCheck.isChecked())
+            self.preferences.setValue("rois/voxelChoices", json.dumps(self.roiPanel.choices()))
         self.seriesSplitter.savePane(self.preferences)
         self.preferences.setValue("timeSeries/plot", self.timeSeries.plotMode())
         self.preferences.setValue("timeSeries/seriesRange", self.timeSeries.choices["series"])
@@ -2892,22 +3127,15 @@ class pglVolumeViewer(QDialog):
     # +++++++++++++++++++++++++++++++ layout ++++++++++++++++++++++++++++++++
     # =====================================================================
     def headerToggled(self, checked):
-        """The Header button: open the side pane at the header, or close it."""
-        if checked:
-            self.sidePanel.setCurrentWidget(self.headerPanel)
-            self.splitter.showPane(minimumSize=400)
-        elif self.sidePaneOpen(): self.splitter.togglePane()
+        """The Header button: open the header pane (to the right of the views), or close it."""
+        if checked: self.splitter.showPane("right", minimumSize=400)
+        elif self.splitter.paneOpen("right"): self.splitter.togglePane("right")
         self.syncHeaderButton()
 
     # =====================================================================
-    def sidePaneOpen(self):
-        """Whether the side pane (ROI and header) is open."""
-        return self.splitter.sizes()[self.splitter.paneIndex] > 0
-
-    # =====================================================================
     def syncHeaderButton(self, *args):
-        """Keep the Header button showing whether the side pane is open at the header (it can also be opened by its arrow or by dragging)."""
-        with QSignalBlocker(self.headerButton): self.headerButton.setChecked(self.sidePaneOpen() and self.sidePanel.currentWidget() is self.headerPanel)
+        """Keep the Header button showing whether the header pane is open (it can also be opened by its arrow or by dragging)."""
+        with QSignalBlocker(self.headerButton): self.headerButton.setChecked(self.splitter.paneOpen("right"))
     # =====================================================================
     def placeViews(self):
         """Put the views the mode shows in the grid, and hide the rest."""
@@ -3725,7 +3953,10 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def defaultROIColors(self):
         """Each ROI's default color, so that ROIs that touch look different (_roiContrastColors), with or without hemispheres sharing them."""
-        if self.pairHemispheres not in self._roiDefaultColors: self._roiDefaultColors[self.pairHemispheres] = _roiContrastColors(self.rois, self.pairHemispheres)
+        if self.pairHemispheres not in self._roiDefaultColors:
+            surfaces = self.cortexSurfaces() or {}
+            faces = {side: surface["faces"] for side, surface in surfaces.items()}
+            self._roiDefaultColors[self.pairHemispheres] = _roiContrastColors(self.rois, self.pairHemispheres, faces=faces or None)
         return self._roiDefaultColors[self.pairHemispheres]
 
     # =====================================================================
@@ -3802,6 +4033,11 @@ class pglVolumeViewer(QDialog):
             shown = set(json.loads(self.preferences.value("rois/shown") or "[]"))
         except (TypeError, ValueError):
             colors, shown = {}, set()
+        try:
+            choices = json.loads(self.preferences.value("rois/voxelChoices") or "null")
+            if isinstance(choices, dict): self.roiPanel.setChoices(choices)
+        except (TypeError, ValueError):
+            pass
         if isinstance(colors, dict): self.roiCustomColors = {key: [float(part) for part in value] for key, value in colors.items() if isinstance(value, list) and len(value) == 3}
         self.roiShown = {index for index in range(len(self.rois)) if self.roiKey(index) in shown}
         self.roiButton.setText(f"ROIs ({len(self.roiShown)})…" if self.roiShown else "ROIs…")
@@ -3823,8 +4059,8 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def scheduleROIPanel(self, *args):
-        """Redraw the ROI panel once changes settle, if it shows (the side pane open at it)."""
-        if self.rois and self.sidePaneOpen() and self.sidePanel.currentWidget() is not self.headerPanel: self.roiPanelTimer.start()
+        """Redraw the ROI pane once changes settle, if it shows."""
+        if self.rois and self.splitter.paneOpen("left"): self.roiPanelTimer.start()
 
     # =====================================================================
     def refreshROIPanel(self):
@@ -3865,15 +4101,24 @@ class pglVolumeViewer(QDialog):
         if made.get("action"): rows.append(("Made by", made["action"] + (f" (version {made['version']})" if made.get("version") else "")))
         if made.get("date"): rows.append(("Made on", self._readableDate(made["date"])))
         if roi.get("productLabel"): rows.append(("Product", f"{roi['productLabel']} ({roi.get('productName')})"))
-        matrix = np.asarray(roi["roi2space"], dtype=float)[:3, :3]
-        count = int(roi.get("voxelCount", len(roi["coords"])))
-        rows.append(("Voxels", f"{count:,} of {sizeText(np.linalg.norm(matrix, axis=0))} mm (its own grid, in {roi['space']} space)"))
-        rows.append(("Volume", volumeText(count * abs(float(np.linalg.det(matrix))))))
+        if roi.get("combines"): rows.append(("Made of", " and ".join(roi["combines"])))
+        if roi.get("roiType") == "vertices":
+            vertices = roi.get("vertices") or {}
+            perSide = ", ".join(f"{len(indices):,} {'left' if side == 'lh' else 'right'}" for side, indices in vertices.items())
+            rows.append(("Kind", "Surface vertices: placed in a scan by where its cortex passes through the scan's voxels"))
+            rows.append(("Vertices", f"{int(roi.get('vertexCount', 0)):,}" + (f" ({perSide})" if len(vertices) > 1 else "") + " of the canonical anatomy's surfaces"))
+        else:
+            matrix = np.asarray(roi["roi2space"], dtype=float)[:3, :3]
+            count = int(roi.get("voxelCount", len(roi["coords"])))
+            rows.append(("Kind", "Voxels: placed in a scan by how much of each scan voxel it fills"))
+            rows.append(("Voxels", f"{count:,} of {sizeText(np.linalg.norm(matrix, axis=0))} mm (its own grid, in {roi['space']} space)"))
+            rows.append(("Volume", volumeText(count * abs(float(np.linalg.det(matrix))))))
         voxels = self.roiVoxels(index, self.scanIndex)
-        if voxels is None: rows.append(("In this scan", f"Not placed: {vol.name} is not aligned to {roi['space']} space"))
+        if voxels is None: rows.append(("In this scan", f"Not placed: {self.notPlacedReason(index)}"))
         else:
             scan = np.asarray(vol.transform()[0], dtype=float)[:3, :3]
             rows.append(("In this scan", f"{len(voxels):,} voxels of {sizeText(np.linalg.norm(scan, axis=0))} mm, {volumeText(len(voxels) * abs(float(np.linalg.det(scan))))}"))
+            rows.append(("Voxels kept", self.roiPanel.choicesText(roi.get("roiType", "voxels"))))
         # anything else recorded with it or its product (e.g. its atlas), named in words
         for key, value in (roi.get("details") or {}).items(): rows.append((re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(key)).capitalize(), value))
         return rows
@@ -3892,8 +4137,11 @@ class pglVolumeViewer(QDialog):
         no overlay the shown scan's own at its frame shown."""
         roi, vol = self.rois[index], self.vol
         voxels = self.roiVoxels(index, self.scanIndex)
-        if voxels is None: return None, None, f"{vol.name} is not aligned to {roi['space']} space, so {roi['name']} cannot be placed in it."
-        if not len(voxels): return None, None, f"{roi['name']} falls outside {vol.name}."
+        if voxels is None: return None, None, f"{roi['name']} cannot be placed in {vol.name}: {self.notPlacedReason(index)}."
+        if not len(voxels):
+            touched = len(self.roiOverlap(index, self.scanIndex)["coords"])
+            if not touched: return None, None, f"{roi['name']} falls outside {vol.name}."
+            return None, None, f"None of the {touched:,} voxels of {vol.name} that {roi['name']} touches has shares above the choices above: lower them to keep some."
         where = f"{roi['name']}'s {len(voxels):,} voxels of {vol.name}"
         choice = self.overlayChoice
         if isinstance(choice, str):
@@ -3941,15 +4189,84 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def roiVoxels(self, roiIndex, volumeIndex):
-        """The voxels of a scan an ROI falls in, through roi2scan = inv(scan2space) · roi2space (made here, as pglMRIROI.getScanCoords makes
-        it, with pglMRIROI.xformCoords); None when the scan has no transform to the ROI's space."""
+        """The voxels of a scan in an ROI, with the ROI pane's choices (depth, cortex share, volume share): its shares in the scan
+        (roiOverlap) kept above those (pglMRIROI.selectVoxels), as pglMRIROI.getScanCoords keeps them. None when the scan is not placed
+        in the canonical space the ROI is in."""
+        from .pglMRI import pglMRIROI
         key = (roiIndex, volumeIndex)
         if key not in self._roiVoxels:
-            from .pglMRI import pglMRIROI
-            roi, volume = self.rois[roiIndex], self.volumes[volumeIndex]
-            scan2space = volume.spaces.get(roi["space"])
-            self._roiVoxels[key] = None if scan2space is None else pglMRIROI.xformCoords(roi["coords"], np.linalg.inv(scan2space) @ roi["roi2space"], volume.shape3)
+            overlap, choices = self.roiOverlap(roiIndex, volumeIndex), self.roiPanel.choices()
+            self._roiVoxels[key] = None if overlap is None else pglMRIROI.selectVoxels(overlap, minCortexShare=choices["minCortexShare"], minVolumeShare=choices["minVolumeShare"])
         return self._roiVoxels[key]
+
+    # =====================================================================
+    def notPlacedReason(self, roiIndex):
+        """Why an ROI cannot be placed in the shown scan, in words."""
+        roi = self.rois[roiIndex]
+        if self.vol.spaces.get(roi["space"]) is None: return f"{self.vol.name} is not placed in the canonical anatomy (align its session with mriAlignToCanonical)"
+        if roi.get("roiType") == "vertices" and self.cortexSurfaces() is None: return "the canonical anatomy's white and pial surfaces could not be read"
+        return "it could not be placed"
+
+    # =====================================================================
+    def roiOverlap(self, roiIndex, volumeIndex):
+        """How much of each voxel of a scan an ROI accounts for, {coords, cortexShare, volumeShare} (as pglMRIROI.getScanOverlap gives it),
+        computed by the same functions: pglMRIROI.voxelShares for a voxel ROI; for a vertex ROI, the canonical anatomy's cortex sampled in
+        the scan at the ROI pane's depth (cortexSampling) and pglMRIROI.vertexShares. None when the scan is not placed in canonical space
+        (or a vertex ROI has no surfaces to be placed with)."""
+        from .pglMRI import pglMRIROI
+        depth = pglMRIROI.depthRange(self.roiPanel.choices()["depth"])
+        roi, volume = self.rois[roiIndex], self.volumes[volumeIndex]
+        isVertex = roi.get("roiType") == "vertices"
+        # a voxel ROI's shares do not depend on depth
+        key = (roiIndex, volumeIndex, depth if isVertex else None)
+        if key not in self._roiOverlaps:
+            scan2space = volume.spaces.get(roi["space"])
+            if scan2space is None: overlap = None
+            elif isVertex:
+                sampling = self.cortexSampling(volumeIndex, depth)
+                if sampling is None: overlap = None
+                else:
+                    coords, cortexShare, volumeShare = pglMRIROI.vertexShares(sampling, roi["vertices"])
+                    overlap = {"coords": coords, "cortexShare": cortexShare, "volumeShare": volumeShare}
+            else:
+                coords, volumeShare = pglMRIROI.voxelShares(roi["coords"], np.linalg.inv(scan2space) @ roi["roi2space"], volume.shape3)
+                overlap = {"coords": coords, "cortexShare": None, "volumeShare": volumeShare}
+            self._roiOverlaps[key] = overlap
+        return self._roiOverlaps[key]
+
+    # =====================================================================
+    def cortexSurfaces(self):
+        """The canonical anatomy's white and pial surfaces as pglMRIROI.sampleCortex takes them, {hemisphere: {white, pial, faces}} (canonical
+        space), from the surfaces given (pglMRI._viewerSurfaces); None without both of a hemisphere's."""
+        if self._cortexSurfaces is None:
+            meshes = {surface["name"]: surface["mesh"] for surface in self.surfaces}
+            self._cortexSurfaces = {side: {"white": meshes[f"{side}.white"].vertices, "pial": meshes[f"{side}.pial"].vertices, "faces": meshes[f"{side}.white"].faces}
+                                    for side in ("lh", "rh") if f"{side}.white" in meshes and f"{side}.pial" in meshes} or False
+        return self._cortexSurfaces or None
+
+    # =====================================================================
+    def cortexSampling(self, volumeIndex, depth):
+        """The cortex sampled in a scan's grid at depth (pglMRIROI.sampleCortex), worked out once for all the vertex ROIs; the last few kept."""
+        from .pglMRI import pglMRIROI
+        key = (volumeIndex, depth)
+        if key not in self._cortexSamplings:
+            surfaces, volume = self.cortexSurfaces(), self.volumes[volumeIndex]
+            scan2canonical = volume.spaces.get("canonical")
+            if surfaces is None or scan2canonical is None: return None
+            # said on the info line while it works (directly: updateInfo would ask for the ROIs' voxels again)
+            self.infoLine.setText(f"Placing the surface ROIs in {volume.name} (depth {depth[0]:g}{'' if depth[0] == depth[1] else ' to ' + format(depth[1], 'g')})…")
+            self.infoLine.repaint()
+            self._cortexSamplings[key] = pglMRIROI.sampleCortex(surfaces, np.linalg.inv(scan2canonical), volume.shape3, depth)
+            while len(self._cortexSamplings) > 4: self._cortexSamplings.pop(next(iter(self._cortexSamplings)))
+        return self._cortexSamplings[key]
+
+    # =====================================================================
+    def roiChoicesChanged(self):
+        """The ROI pane's depth or shares changed: work out the ROIs' voxels again, redraw them and the pane."""
+        self._roiVoxels, self._roiLabels = {}, {}
+        if self.roiShown: self.render()
+        self.updateInfo()
+        self.scheduleROIPanel()
 
     # =====================================================================
     def roiLabels(self):

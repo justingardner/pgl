@@ -1533,6 +1533,30 @@ class _pglPinnedTop:
         # the items pinned, each with its place (y) at the top of the drawing; the band behind them, and its height
         self.pinned, self.pinnedBand, self.pinnedBottom = [], None, 0.0
         self.verticalScrollBar().valueChanged.connect(self.placePinned)
+        # what is drawn (e.g. ("runs", sessionID)), and where each drawing was last scrolled to (keepScroll)
+        self.drawnWhat, self.scrollPlaces = None, {}
+
+    # =====================================================================
+    def keepScroll(self, what):
+        """Before drawing what (e.g. ("sessions", database, experiment, subject), ("runs", sessionID)): note where the view is scrolled
+        for the drawing it shows now, and return where it was last scrolled for what (restoreScroll goes back there), so new state of
+        the same thing (or coming back to it) does not jump back to the top; None for what was not drawn before (or None)."""
+        if self.drawnWhat is not None:
+            self.scrollPlaces.pop(self.drawnWhat, None)
+            self.scrollPlaces[self.drawnWhat] = (self.horizontalScrollBar().value(), self.verticalScrollBar().value())
+            # the last few drawings
+            for old in list(self.scrollPlaces)[:-50]: self.scrollPlaces.pop(old, None)
+        self.drawnWhat = what
+        return None if what is None else self.scrollPlaces.get(what)
+
+    # =====================================================================
+    def restoreScroll(self, place):
+        """Scroll to place (keepScroll), or as near as the new drawing allows; again once the scroll bars have their new ranges."""
+        if place is None: return
+        def scroll():
+            self.horizontalScrollBar().setValue(place[0]); self.verticalScrollBar().setValue(place[1])
+        scroll()
+        QTimer.singleShot(0, self, scroll)
 
     # =====================================================================
     def clearPinned(self):
@@ -1754,6 +1778,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     # =====================================================================
     def showMessage(self, text):
         """Clear the boxes and show text instead (e.g. "Loading sessions…")."""
+        if text: self.keepScroll(None)
         self.clearPinned()
         self.scene().clear()
         self.boxes = {}
@@ -1773,9 +1798,11 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         self.placePinned()
 
     # =====================================================================
-    def setSessions(self, records):
+    def setSessions(self, records, what=None):
         """Draw records (from pglDatabase._readExperimentSessions), keeping the selection where possible, with the
-        pipeline runs (setActionRuns) after their input sessions."""
+        pipeline runs (setActionRuns) after their input sessions. what names them (e.g. ("sessions", database, experiment,
+        subject)): drawn again, they stay scrolled where they were (keepScroll)."""
+        place = self.keepScroll(what)
         self.shownRuns = None
         self.shownSessions = records
         selected = set(self.selectedSessionIDs())
@@ -1864,6 +1891,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
                 head.setPen(QPen(Qt.NoPen)); head.setBrush(color); head.setZValue(-1)
                 self.scene().addItem(head)
             self.fitScene()
+            self.restoreScroll(place)
             self.animateWhileRunning()
         finally:
             self.redrawing = False
@@ -1872,7 +1900,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     # =====================================================================
     def redrawOrphans(self):
         """Draw the sessions again with the orphaned saves as they are now (orphanProvider), if the sessions are drawn."""
-        if self.shownRuns is None and self.shownSessions is not None: self.setSessions(self.shownSessions)
+        if self.shownRuns is None and self.shownSessions is not None: self.setSessions(self.shownSessions, what=self.drawnWhat)
 
     # =====================================================================
     def setActionRuns(self, runs):
@@ -1888,7 +1916,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         stoppedChanged = any((box.stopped, box.ending) != (self.isStopped(box.record), self.endingOf(box.record) if self.isStopped(box.record) else None)
                              for box in self.boxes.values() if isinstance(box, _pglCheckpointBox))
         if stoppedChanged or set(wanted) != set(drawn) or any((self.runAnchor(drawn[key].record, byID), drawn[key].record["condition"]) != (self.runAnchor(run, byID), run["condition"]) for key, run in wanted.items()):
-            self.setSessions(self.shownSessions)
+            self.setSessions(self.shownSessions, what=self.drawnWhat)
             return
         for key, run in wanted.items(): drawn[key].setRecord(run)
         self.animateWhileRunning()
@@ -2003,7 +2031,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         chosen = menu.exec(corner)
         if chosen is None or chosen.data() == self.scanMode: return
         self.scanMode = chosen.data()
-        if self.shownRuns is not None: self.setRuns(*self.shownRuns)
+        if self.shownRuns is not None: self.setRuns(*self.shownRuns, what=self.drawnWhat)
         self.scanModeChanged.emit(self.scanMode)
 
     # =====================================================================
@@ -2041,7 +2069,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         return rows
 
     # =====================================================================
-    def setRuns(self, records, scans=None):
+    def setRuns(self, records, scans=None, what=None):
         """Draw the runs of one session (from pglDatabaseViewer.runRecord), one per row.
 
         scans (from pglDatabaseViewer.scanColumn) adds a column of the session's
@@ -2051,8 +2079,10 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         "alignmentScan": the alignment scan's index or None, "alignmentKnown":
         whether it has been read}.
         Matched runs and scans share a row inside a frame, with a two-headed
-        arrow between them.
+        arrow between them. what names them (e.g. ("runs", sessionID)): drawn
+        again, they stay scrolled where they were (keepScroll).
         """
+        place = self.keepScroll(what)
         self.shownRuns = (records, scans)
         self.redrawing = True
         try:
@@ -2122,6 +2152,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
                     run, scan = self.boxes.get(runIndex), self.boxes.get(("scan", scanIndex))
                     if run is not None and scan is not None: self.drawCurvedLink(run, scan)
             self.fitScene()
+            self.restoreScroll(place)
         finally:
             self.redrawing = False
         self.selectionChanged.emit(self.selectedKeys())
@@ -2326,6 +2357,7 @@ class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
     # =====================================================================
     def showMessage(self, text):
         """Clear the boxes and show text instead (e.g. "Loading the history…")."""
+        if text: self.keepScroll(None)
         self.clearPinned()
         self.scene().clear()
         if text:
@@ -2362,10 +2394,12 @@ class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
         self.scene().addItem(head)
 
     # =====================================================================
-    def setHistory(self, entries, edits=None, selected=None):
+    def setHistory(self, entries, edits=None, selected=None, what=None):
         """Draw entries (pglDatabaseViewer.historyEntries). edits, for a checkpoint with actions waiting to run: Save and Revert above
         them, as for a pipeline: (changed: whether they were changed here, enabled: whether they can be changed, tooltip when not).
-        selected: the key of a box to select (e.g. ("pending", step))."""
+        selected: the key of a box to select (e.g. ("pending", step)). what names them (e.g. ("history", sessionID)): drawn again,
+        they stay scrolled where they were (keepScroll)."""
+        place = self.keepScroll(what) if entries else None
         self.showMessage("" if entries else "This session has no history.")
         if not entries: return
         height = _pglBox.HEIGHT
@@ -2407,6 +2441,7 @@ class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
             previous = action
             y += max(1, len(boxes)) * (height + self.VGAP) - self.VGAP + self.STEP
         self.fitScene()
+        self.restoreScroll(place)
 
 
 ###########################################################################
@@ -5944,7 +5979,7 @@ class pglDatabaseViewer(QDialog):
         if experiment != self.experimentSelector.currentText(): return
         if reread and self.runSession is None:
             # read again (reloadSessions) while drawn: redrawn in place, the session shown in the right pane staying selected and shown
-            self.sessionGraph.setSessions(self.subjectSessions())
+            self.sessionGraph.setSessions(self.subjectSessions(), what=self.sessionsDrawn())
             shown = self.shownRun[0] if self.shownRun is not None and self.shownRun[1] is None else None
             box = self.sessionGraph.boxes.get(shown)
             if box is not None: box.setSelected(True)
@@ -5963,6 +5998,11 @@ class pglDatabaseViewer(QDialog):
         subject = self.subjectSelector.currentData()
         if subject is not None: records = [record for record in records if subject in record["subjects"]]
         return records
+
+    # =====================================================================
+    def sessionsDrawn(self):
+        """What the session graph draws as the sessions: those of the database, experiment and subject selected (where it stays scrolled)."""
+        return ("sessions", self.databaseSelector.currentData(), self.experimentSelector.currentText(), self.subjectSelector.currentData())
 
     # =====================================================================
     def checkpointKey(self):
@@ -5993,7 +6033,7 @@ class pglDatabaseViewer(QDialog):
             self.loadingSessions.discard(previous)
         if not keepDetails: self.showPaneMessage("" if sessionID is None else "Click a run to show it.")
         if sessionID is None and self.experimentSelector.currentText() in self.staleExperiments: self.reloadSessions()
-        elif sessionID is None: self.sessionGraph.setSessions(self.subjectSessions())
+        elif sessionID is None: self.sessionGraph.setSessions(self.subjectSessions(), what=self.sessionsDrawn())
         else: self.loadRuns(sessionID)
 
     # =====================================================================
@@ -6091,7 +6131,7 @@ class pglDatabaseViewer(QDialog):
         if not checked and self.shownRun is not None and self.deletedRecord(self.shownRun[0]) is not None:
             self.shownRun = None
             self.showPaneMessage("")
-        self.sessionGraph.setSessions(self.subjectSessions())
+        self.sessionGraph.setSessions(self.subjectSessions(), what=self.sessionsDrawn())
 
     # =====================================================================
     # Orphaned saves (Show orphaned saves): saves that never finished, to clean up
@@ -6407,7 +6447,7 @@ class pglDatabaseViewer(QDialog):
         the next time is fast.
         """
         if sessionID in self.runCache:
-            self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID))
+            self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID), what=("runs", sessionID))
             self.loadScans(sessionID)
             return
         # the number of runs, from the catalog: their boxes show at once, and it says whether every run has a summary
@@ -6416,7 +6456,7 @@ class pglDatabaseViewer(QDialog):
             self.sessionGraph.showMessage("Loading session…")
         else:
             self.runCache[sessionID] = [self.runRecord(runIndex) for runIndex in range(runCount)]
-            self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID))
+            self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID), what=("runs", sessionID))
         self.loadScans(sessionID)
         if sessionID in self.loadingSessions: return
         self.loadingSessions.add(sessionID)
@@ -6627,7 +6667,7 @@ class pglDatabaseViewer(QDialog):
         self.loadingAlignmentScans.discard(sessionID)
         if not found: return
         self.alignmentScanCache[sessionID] = index
-        if self.runSession == sessionID and sessionID in self.runCache and sessionID in self.scanCache: self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID))
+        if self.runSession == sessionID and sessionID in self.runCache and sessionID in self.scanCache: self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID), what=("runs", sessionID))
 
     # =====================================================================
     @staticmethod
@@ -6719,7 +6759,7 @@ class pglDatabaseViewer(QDialog):
         if state.get("note") and not state.get("scans") and self.checkConnection(): return
         self.scanCache[sessionID] = state
         if state.get("resolved") and state["scans"]: self.receiveScanMatchState(generation, sessionID, bool(state["matches"]))
-        if self.runSession == sessionID and sessionID in self.runCache: self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID))
+        if self.runSession == sessionID and sessionID in self.runCache: self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID), what=("runs", sessionID))
 
     # =====================================================================
     @Slot(int, object, object, str)
@@ -6749,7 +6789,7 @@ class pglDatabaseViewer(QDialog):
                 if current: self.sessionGraph.updateRun(record)
             return
         self.runCache[sessionID] = records
-        if current: self.sessionGraph.setRuns(records, self.scanColumn(sessionID))
+        if current: self.sessionGraph.setRuns(records, self.scanColumn(sessionID), what=("runs", sessionID))
 
     # =====================================================================
     @Slot(int, object, object)
@@ -7733,7 +7773,7 @@ class pglDatabaseViewer(QDialog):
         if steps is not None:
             editable, why = self.pendingEditable(sessionID)
             edits = (sessionID in self.pendingEdits, editable, why)
-        self.historyGraph.setHistory(self.historyEntriesShown(sessionID), edits, selected)
+        self.historyGraph.setHistory(self.historyEntriesShown(sessionID), edits, selected, what=("history", sessionID))
         self.displayedKey = (sessionID, None, "historyGraph")
 
     # =====================================================================

@@ -5541,6 +5541,190 @@ class _pglPaneSplitter(QSplitter):
 
 
 
+class _pglSidePanesSplitter(QSplitter):
+    """A workspace between a pane on its left and one on its right (e.g. the volume viewer's ROI pane, its views and its
+    header), each with arrows on its divider as _pglPaneSplitter's: one that collapses the pane and reopens it halfway,
+    and, while the pane is open, one pointing at the workspace that opens the pane over it (fillPane). Drag a divider to
+    resize; dragging a pane past the workspace shrinks the other pane to make room.
+
+    paneNames names the two panes ({"left": ..., "right": ...}) in tooltips; workspaceName names what is between them;
+    preferenceName is where the sizes are saved (savePane, restorePane). A pane may be hidden (setPaneAvailable).
+    """
+    SIDES = ("left", "right")
+
+    # =====================================================================
+    def __init__(self, left, workspace, right, initialSizes, *, paneNames=None, workspaceName="the views", preferenceName="panes"):
+        super().__init__(Qt.Horizontal)
+        self.panes, self.workspace = {"left": left, "right": right}, workspace
+        self.paneNames = {"left": "left", "right": "right", **(paneNames or {})}
+        self.workspaceName, self.preferenceName = workspaceName, preferenceName
+        # where each pane reopens (its size when last open, not filling the window)
+        self.savedSizes = {"left": initialSizes[0], "right": initialSizes[1]}
+        self.available = {"left": True, "right": True}
+        for widget in (left, workspace, right):
+            self.addWidget(widget)
+            # fully adjustable: the dividers drag to any position, whatever the least size of what each side shows
+            widget.setMinimumWidth(1)
+        for index in range(3): self.setCollapsible(index, True)
+        self.setStretchFactor(1, 1)
+        self.setHandleWidth(14)
+        self.arrows = {}
+        for side, handleIndex in (("left", 1), ("right", 2)):
+            handle = self.handle(handleIndex)
+            def arrow(handle=handle):
+                tab = QToolButton(handle)
+                tab.setObjectName("paneTab")
+                tab.setAutoRaise(True)
+                # the whole divider owns the drag gesture, including the arrows
+                tab.setAttribute(Qt.WA_TransparentForMouseEvents)
+                tab.setFixedSize(14, 36)
+                return tab
+            tab, fillTab = arrow(), arrow()
+            # the arrow that opens the pane over the workspace points at the workspace
+            fillTab.setArrowType(Qt.RightArrow if side == "left" else Qt.LeftArrow)
+            layout = QVBoxLayout(handle)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(4)
+            layout.addStretch(1)
+            layout.addWidget(fillTab, alignment=Qt.AlignCenter)
+            layout.addWidget(tab, alignment=Qt.AlignCenter)
+            layout.addStretch(1)
+            tab.clicked.connect(partial(self.togglePane, side))
+            fillTab.clicked.connect(partial(self.fillPane, side))
+            self.arrows[side] = (tab, fillTab)
+        self.splitterMoved.connect(self.updateTabs)
+        self.setSizes([initialSizes[0], 680, initialSizes[1]])
+        self.updateTabs()
+
+    # =====================================================================
+    def createHandle(self):
+        return _pglPaneHandle(self.orientation(), self)
+
+    # =====================================================================
+    def tabs(self):
+        """Every arrow (the handles look up the one clicked)."""
+        return [tab for pair in self.arrows.values() for tab in pair]
+
+    # =====================================================================
+    def index(self, side):
+        return 0 if side == "left" else 2
+
+    # =====================================================================
+    def paneOpen(self, side):
+        """Whether the pane on side is open."""
+        return self.sizes()[self.index(side)] > 0
+
+    # =====================================================================
+    def setPaneAvailable(self, side, available):
+        """Show or hide the pane on side with its divider (e.g. the ROI pane when there are no ROIs)."""
+        self.available[side] = bool(available)
+        handle = self.handle(1 if side == "left" else 2)
+        handle.setVisible(self.available[side])
+        if not self.available[side] and self.paneOpen(side):
+            sizes = self.sizes()
+            sizes[1] += sizes[self.index(side)]
+            sizes[self.index(side)] = 0
+            self.setSizes(sizes)
+        self.panes[side].setVisible(self.available[side])
+        self.updateTabs()
+
+    # =====================================================================
+    def rememberPaneSize(self):
+        """Where each open pane reopens: its size now, unless it fills the window (reopening would hide the workspace again)."""
+        sizes = self.sizes()
+        for side in self.SIDES:
+            if sizes[self.index(side)] > 0 and sizes[1] > 0: self.savedSizes[side] = sizes[self.index(side)]
+
+    # =====================================================================
+    def togglePane(self, side):
+        """The pane's first arrow: collapse it when open; from either end (collapsed, or over the whole workspace), open it halfway
+        (half of what it and the workspace share)."""
+        sizes = self.sizes()
+        index = self.index(side)
+        if sizes[index] and sizes[1]:
+            self.rememberPaneSize()
+            sizes[1], sizes[index] = sizes[1] + sizes[index], 0
+        else:
+            shared = sizes[index] + sizes[1]
+            sizes[index] = shared // 2
+            sizes[1] = shared - sizes[index]
+        self.setSizes(sizes)
+        self.updateTabs()
+
+    # =====================================================================
+    def fillPane(self, side):
+        """Open the pane over the whole workspace (its first arrow then opens it halfway); a collapsed pane opens halfway."""
+        sizes = self.sizes()
+        index = self.index(side)
+        if sizes[1] == 0: return
+        self.rememberPaneSize()
+        shared = sizes[index] + sizes[1]
+        sizes[index] = shared if sizes[index] else shared // 2
+        sizes[1] = shared - sizes[index]
+        self.setSizes(sizes)
+        self.updateTabs()
+
+    # =====================================================================
+    def showPane(self, side, minimumSize=0):
+        """Open the pane on side if it is collapsed, at least minimumSize wide (taken from the workspace); an open pane keeps its size."""
+        sizes = self.sizes()
+        index = self.index(side)
+        if sizes[index] > 0 or not self.available[side]: return
+        size = min(max(self.savedSizes[side], minimumSize), max(sizes[1] - 160, 0))
+        if size <= 0: return
+        sizes[index], sizes[1] = size, sizes[1] - size
+        self.setSizes(sizes)
+        self.rememberPaneSize()
+        self.updateTabs()
+
+    # =====================================================================
+    def savePane(self, preferences):
+        self.rememberPaneSize()
+        preferences.setValue(f"{self.preferenceName}/sizes", self.sizes())
+        preferences.setValue(f"{self.preferenceName}/expandedSizes", [self.savedSizes["left"], self.savedSizes["right"]])
+
+    # =====================================================================
+    def restorePane(self, preferences):
+        sizes, expanded = preferences.value(f"{self.preferenceName}/sizes"), preferences.value(f"{self.preferenceName}/expandedSizes")
+        if not isinstance(sizes, list) or len(sizes) != 3: return
+        try:
+            sizes = [int(size) for size in sizes]
+            expanded = [int(size) for size in expanded] if isinstance(expanded, list) and len(expanded) == 2 else None
+        except (TypeError, ValueError):
+            return
+        if min(sizes) < 0 or sum(sizes) == 0: return
+        if expanded is not None and min(expanded) > 0: self.savedSizes = {"left": expanded[0], "right": expanded[1]}
+        # a pane that is not available stays closed
+        for side in self.SIDES:
+            if not self.available[side]: sizes[1], sizes[self.index(side)] = sizes[1] + sizes[self.index(side)], 0
+        self.setSizes(sizes)
+        self.updateTabs()
+
+    # =====================================================================
+    def updateTabs(self, *args):
+        sizes = self.sizes()
+        for side in self.SIDES:
+            tab, fillTab = self.arrows[side]
+            index, name = self.index(side), self.paneNames[side]
+            expanded, filled = sizes[index] > 0, sizes[1] == 0 and sizes[index] > 0
+            # pointing the way the pane goes: toward its edge to collapse it, toward the workspace to open it
+            closing = Qt.LeftArrow if side == "left" else Qt.RightArrow
+            opening = Qt.RightArrow if side == "left" else Qt.LeftArrow
+            tab.setArrowType(closing if expanded else opening)
+            if filled:
+                label, tip = f"Show {self.workspaceName}", f"Drag to resize. Click the arrow to show {self.workspaceName} again, with the {name} pane halfway."
+            else:
+                action = "Collapse" if expanded else "Open"
+                label = f"{action} the {name} pane"
+                tip = (f"Drag to resize (dragging past {self.workspaceName} shrinks the other pane). Click the arrow to {'collapse' if expanded else 'open'} the {name} pane"
+                       f"{'' if expanded else ' halfway'}.")
+            tab.setAccessibleName(label)
+            fillTab.setVisible(expanded and not filled)
+            fillTab.setAccessibleName(f"Open the {name} pane over {self.workspaceName}")
+            if expanded and not filled: tip += f" Click the arrow pointing at {self.workspaceName} to open the {name} pane over them."
+            self.handle(1 if side == "left" else 2).setToolTip(tip)
+
+
 #####################################################################
 # Helper class uses by settingsList which retargets fields
 #####################################################################
