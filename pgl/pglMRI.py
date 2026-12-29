@@ -2089,29 +2089,19 @@ class pglMRI(pglActionable, pglHelp):
 
     # ========================================================================
     @staticmethod
-    def _anatomySummaryLines(summary):
-        """The summary lines of getAnatomySummary()'s record: {"Canonical session": text, "Alignment scan": text}."""
-        def scan(record):
-            return f"scan {record['scanIndex']} ({record['scanName']})" if record.get("scanIndex") is not None else "a scan no longer in the session"
-
+    def _anatomySummaryLines(summary, sessionID=None):
+        """The summary lines of getAnatomySummary()'s record, kept short: {"Canonical session": its session number (sessionID: this
+        session's, for one that is its own canonical session), "Alignment scan": its scan number and file name}."""
         # a checkpoint saved before the summary was kept with it (December 29, 2026): loading it shows them
-        if summary == "notRecorded":
-            text = "Not recorded with this checkpoint (it was saved before December 29, 2026); session.print() shows it"
-            return {"Canonical session": text, "Alignment scan": text}
+        if summary == "notRecorded": return {"Canonical session": "Not recorded", "Alignment scan": "Not recorded"}
         canonical, alignment = (summary or {}).get("canonicalSession"), (summary or {}).get("alignmentScan")
-        if canonical is None:
-            canonicalText = "Not set (mriFreeSurfer or mriFastSurfer makes a session canonical; mriAlignToCanonical aligns a session to one)"
-        elif canonical["session"] == "this":
-            setBy = f", set by {canonical['setBy']}" if canonical.get("setBy") else ""
-            canonicalText = f"This session: its {canonical['tool']} reconstruction of {scan(canonical)}{setBy}"
-        else:
-            which = "This session's own anatomy" if canonical["session"] is None else f"Session {canonical['session']}"
-            canonicalText = f"{which}: aligned to it through {scan(canonical)} by mriAlignToCanonical"
-        if alignment is None:
-            alignmentText = "Not set (mriSetAlignmentScan sets it)"
-        else:
-            how = "" if not alignment.get("setBy") else ", chosen automatically by mriSetAlignmentScan" if alignment.get("automatic") else ", chosen with mriSetAlignmentScan(scan=...)"
-            alignmentText = f"Scan {alignment['scanIndex']} ({alignment['scanName']}){how}"
+        if canonical is None: canonicalText = "Not set"
+        # this session (its own reconstruction, or aligned to its own anatomy)
+        elif canonical["session"] in ("this", None): canonicalText = str(sessionID) if sessionID is not None else "This session"
+        else: canonicalText = str(canonical["session"])
+        if alignment is None: alignmentText = "Not set"
+        elif alignment.get("scanIndex") is None: alignmentText = "A scan no longer in the session"
+        else: alignmentText = f"{alignment['scanIndex']} ({alignment['scanName']})"
         return {"Canonical session": canonicalText, "Alignment scan": alignmentText}
 
     # ========================================================================

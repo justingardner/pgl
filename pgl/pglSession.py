@@ -3593,7 +3593,7 @@ class pglSession(pglActionable, pglHelp):
         # an MRI session: its canonical session and alignment scan, each with what set it
         if sessionInfo["hasMRI"] and "anatomy" in sessionInfo:
             from .pglMRI import pglMRI
-            information.update(pglMRI._anatomySummaryLines(sessionInfo["anatomy"]))
+            information.update(pglMRI._anatomySummaryLines(sessionInfo["anatomy"], sessionInfo.get("sessionID")))
         if mlrExport is not None: information["mlrExport"] = mlrExport
         if notebookCounts is not None: information["Notebooks"] = displayText(", ".join(name + (f" (n={count})" if count > 1 else "") for name, count in notebookCounts.items())) if notebookCounts else "None"
 
