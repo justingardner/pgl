@@ -376,6 +376,18 @@ class _pglThreadOutput:
 
 
 # ================================================================
+def _pglTextColumns(view, width=None):
+    """(columns, wideColumns) for pglMessages.setThreadWidth: how many columns of view's font fit across view (a QPlainTextEdit or
+    QTextEdit; or width pixels, e.g. while it is hidden), room for its scroll bar always kept so it does not change as the bar comes
+    and goes, and how many columns an emoji takes in that font, so what a thread prints into it does not wrap."""
+    metrics = view.fontMetrics()
+    columnWidth = max(metrics.horizontalAdvance("0" * 10) / 10, 1)
+    wideColumns = max(metrics.horizontalAdvance(symbol * 10) / 10 for symbol in ("❌", "⚠️", "✅")) / columnWidth
+    room = (view.contentsRect().width() if width is None else width) - view.verticalScrollBar().sizeHint().width() - 2 * view.document().documentMargin() - 4
+    return max(int(room // columnWidth), 20), round(wideColumns, 3)
+
+
+# ================================================================
 def _pglSlideWindow(window, targetX, holder, onFinished=None):
     """Slide window sideways (animated, 250 ms) so its left edge is at targetX, kept on its screen: how a settings dialog moves
     over to make room for a window beside it (_PlotWindow, _pglRunOutputDialog) and back. holder owns the animation. Returns
@@ -406,15 +418,33 @@ class _pglRunOutputDialog(QDialog):
     Like a display's plot (_PlotWindow), it opens beside the dialog it was opened from: the dialog
     slides to the right edge of the screen and this window fills the screen to its left; the
     dialog slides back to the middle when the last such window closes.
+
+    notice: shown above the output in bold green while it runs (e.g. "Check Duo on your phone").
+    resultLabels (ok, failed): the line at the bottom says ok in bold green when function returns
+    anything but False, failed in bold red when it returns False or raises an error marked
+    rejected (error.rejected, e.g. a password refused), and that it did not finish (in red) for
+    other errors, which are shown as their message rather than a traceback. onFinished(ok) is
+    called (in the GUI) when it is done.
+
+    What the function prints is as wide as the output (pglMessages.setThreadWidth), so lines and
+    the rules around warnings do not wrap, and is colored: problems (✗ lines, warnings) red, minor
+    warnings orange, what is fine (✓ lines) green; the rules themselves and the callers' names are
+    left out. Something someone must do now (pglMessages.attention, e.g. approve a Duo push) comes
+    up as a dialog in front, which closes by itself when it is done (or can be dismissed).
     """
-    # the output's and status line's font size (points)
+    # the output's and status line's font size (points), and the colors of a result and of the output's lines
     FONT_SIZE = 14
+    OK_COLOR, FAILED_COLOR, MINOR_COLOR, QUIET_COLOR, TEXT_COLOR = "#3fb950", "#f85149", "#d29922", "#8b9099", "#d6d9de"
+    # rows of one symbol pglMessages prints around a warning or emphasized message (pglMessages.rule), and the color of what is inside
+    RULES = (("❌", FAILED_COLOR), ("⚠️", MINOR_COLOR), ("✅", OK_COLOR), ("+=", None), ("=", None))
     printed = Signal(str)
+    attentionShown = Signal(str, object)
+    attentionEnded = Signal(object)
     asked = Signal(str, object)
     finished = Signal(object, str)
 
     # ================================================================
-    def __init__(self, parent, title, function):
+    def __init__(self, parent, title, function, notice=None, resultLabels=None, onFinished=None):
         super().__init__(parent)
         from PySide6.QtWidgets import QPlainTextEdit
         from PySide6.QtGui import QFontDatabase
@@ -422,13 +452,18 @@ class _pglRunOutputDialog(QDialog):
         self.resize(760, 480)
         self.setStyleSheet(parent.styleSheet() if parent is not None else "")
         layout = QVBoxLayout(self)
+        self.notice = QLabel(notice or "")
+        self.notice.setWordWrap(True)
+        self.notice.setStyleSheet(f"font-size: {self.FONT_SIZE + 4}pt; font-weight: bold; color: {self.OK_COLOR};")
+        self.notice.setVisible(bool(notice))
+        layout.addWidget(self.notice)
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         font.setPointSize(self.FONT_SIZE)
         self.output.setFont(font)
         self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        self.output.setStyleSheet("QPlainTextEdit { background-color: #26282c; color: #d6d9de; border: 1px solid #3a3d42; }")
+        self.output.setStyleSheet(f"QPlainTextEdit {{ background-color: #26282c; color: {self.TEXT_COLOR}; border: 1px solid #3a3d42; }}")
         layout.addWidget(self.output, 1)
         row = QHBoxLayout()
         self.status = QLabel(f"{title} …")
@@ -441,25 +476,54 @@ class _pglRunOutputDialog(QDialog):
         row.addWidget(self.closeButton)
         layout.addLayout(row)
         self.title, self.running, self.placed, self.ownerAnimation = title, True, False, None
+        self.resultLabels, self.onFinished, self.rejected = resultLabels, onFinished, False
+        # the output's width in its font's columns, and an emoji's (for pglMessages), and the output not yet colored (a line not ended)
+        self.columns, self.pending, self.block, self.started, self.function = (100, 2.0), "", None, False, function
         # a settings dialog stays on top of other windows, so this window must too, or it opens hidden behind it
         self.onTop = parent is not None and bool(parent.window().windowFlags() & Qt.WindowStaysOnTopHint)
         if self.onTop: self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
         self.printed.connect(self._append)
         self.asked.connect(self._ask)
         self.finished.connect(self._done)
+        self.attentionShown.connect(self._showAttention)
+        self.attentionEnded.connect(self._endAttention)
         _pglThreadOutput.install()
+
+    # ================================================================
+    def _start(self):
+        """Run the function in a thread, printing at the output's width (once the window is placed, so its width is known)."""
+        if self.started: return
+        self.started = True
+        function = self.function
 
         def work():
             _pglThreadOutput.route(self._emitPrinted)
+            pglMessages.setThreadWidth(lambda: self.columns)
+            pglMessages.setAttentionHandler(self._attentionFromThread)
             try:
                 result, problem = function(ask=self._askFromThread), ""
-            except Exception:
-                result, problem = None, traceback.format_exc()
+            except Exception as error:
+                # with result labels, the error's message (the result line says what it means); else its traceback
+                self.rejected = bool(getattr(error, "rejected", False))
+                result, problem = None, (str(error) or type(error).__name__) if self.resultLabels else traceback.format_exc()
             finally:
                 _pglThreadOutput.route(None)
+                pglMessages.setThreadWidth(None)
+                pglMessages.setAttentionHandler(None)
             self._emit(self.finished, result, problem)
 
-        threading.Thread(target=work, name=f"pglRunOutput:{title}", daemon=True).start()
+        threading.Thread(target=work, name=f"pglRunOutput:{self.title}", daemon=True).start()
+
+    # ================================================================
+    def _measureColumns(self):
+        """The output's width in columns of its font (room for the scroll bar always kept, so it does not change as the bar comes and
+        goes), and how many columns an emoji takes in it, for what the thread prints (pglMessages.setThreadWidth)."""
+        self.columns = _pglTextColumns(self.output)
+
+    # ================================================================
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._measureColumns()
 
     # ================================================================
     def showEvent(self, event):
@@ -469,6 +533,9 @@ class _pglRunOutputDialog(QDialog):
         if not self.placed:
             self.placed = True
             self._placeBeside(self.parentWidget())
+            self.layout().activate()
+            self._measureColumns()
+            self._start()
         self.raise_()
         self.activateWindow()
 
@@ -518,12 +585,65 @@ class _pglRunOutputDialog(QDialog):
 
     # ================================================================
     def _append(self, text):
-        from PySide6.QtGui import QTextCursor
+        """Add what the thread printed, a line at a time once each line ends (see _appendLine)."""
+        lines = (self.pending + text).split("\n")
+        self.pending = lines.pop()
+        for line in lines: self._appendLine(line)
+
+    # ================================================================
+    def _appendLine(self, line, color=None, bold=False):
+        """Add a line in its color: a rule (a row of one symbol around a warning) is left out, starting or ending a block in its color;
+        ✗ lines are red, ✓ lines green, – lines gray. The caller's name pglMessages starts a message with is left out."""
+        from PySide6.QtGui import QTextCursor, QTextCharFormat, QColor, QFont
+        stripped = line.strip()
+        for unit, unitColor in self.RULES:
+            if len(stripped) >= 2 * len(unit) and stripped.replace(unit, "") == "":
+                self.block = None if self.block == unit else unit
+                return
+        if color is None:
+            blockColor = dict(self.RULES).get(self.block)
+            if blockColor is not None: color, bold = blockColor, blockColor == self.FAILED_COLOR
+            elif stripped.startswith("✗"): color, bold = self.FAILED_COLOR, True
+            elif stripped.startswith("✓"): color = self.OK_COLOR
+            elif stripped.startswith("–"): color = self.QUIET_COLOR
+            elif self.block is not None: bold = True
+        line = re.sub(r"^\((?:[\w.:<>-]+)\) (?:⚠️ )?", "", line)
+        textFormat = QTextCharFormat()
+        textFormat.setForeground(QColor(color or self.TEXT_COLOR))
+        if bold: textFormat.setFontWeight(QFont.Weight.Bold)
         cursor = self.output.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(text)
+        cursor.insertText(line + "\n", textFormat)
         self.output.setTextCursor(cursor)
         self.output.ensureCursorVisible()
+
+    # ================================================================
+    def _attentionFromThread(self, text):
+        """pglMessages.attention in the thread: a dialog in front saying text, closed (by the function returned) when its block ends."""
+        token = {}
+        if not self._emit(self.attentionShown, text, token): return None
+        return lambda: self._emit(self.attentionEnded, token)
+
+    # ================================================================
+    def _showAttention(self, text, token):
+        import html
+        box = QMessageBox(self)
+        box.setWindowTitle(self.title)
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(f"<p style='font-size: {self.FONT_SIZE + 8}pt; font-weight: bold; color: {self.OK_COLOR};'>{html.escape(text)}</p>"
+                    f"<p style='font-size: {self.FONT_SIZE}pt;'>This closes by itself when it is done.</p>")
+        box.setStandardButtons(QMessageBox.StandardButton.Close)
+        box.button(QMessageBox.StandardButton.Close).setText("Dismiss")
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        if self.onTop: box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
+        box.show()
+        box.raise_()
+        token["box"] = box
+
+    # ================================================================
+    def _endAttention(self, token):
+        box = token.get("box")
+        if box is not None and box.isVisible(): box.done(0)
 
     # ================================================================
     def _askFromThread(self, question):
@@ -549,6 +669,19 @@ class _pglRunOutputDialog(QDialog):
     # ================================================================
     def _done(self, result, problem):
         self.running = False
+        if self.pending: self._append("\n")
+        if self.resultLabels:
+            ok = not problem and result is not False
+            if problem: self._appendLine("\n" + problem, color=self.FAILED_COLOR, bold=True)
+            text = self.resultLabels[0] if ok else self.resultLabels[1] if (self.rejected or not problem) else f"{self.title} did not finish: see above."
+            self.status.setText(text)
+            self.status.setStyleSheet(f"font-size: {self.FONT_SIZE + 4}pt; font-weight: bold; color: {self.OK_COLOR if ok else self.FAILED_COLOR};")
+            self.notice.setVisible(False)
+            self.closeButton.setDefault(True)
+            if self.onFinished is not None:
+                try: self.onFinished(ok)
+                except Exception as error: pglMessages.warning(f"Could not update the settings after {self.title} ({type(error).__name__}: {error}).", level=1)
+            return
         if problem:
             self._append("\n" + problem)
             self.status.setText(f"{self.title} failed: see above.")
@@ -570,6 +703,16 @@ class _pglRunOutputDialog(QDialog):
         if owner is not None and owner.isVisible() and not any(window is not self and window.isVisible() for window in owner.findChildren(_pglRunOutputDialog)):
             screenRect = owner.screen().availableGeometry()
             _pglSlideWindow(owner, screenRect.left() + (screenRect.width() - owner.frameGeometry().width()) // 2, owner)
+
+
+class _pglFocusHint(QObject):
+    """A text field's gray hint (its pglHint property, see placeholderFunction): gone while the field has the focus, back when it
+    loses it (if still empty). The hint is placeholder text, so it is never selected, copied or saved."""
+    # ================================================================
+    def eventFilter(self, edit, event):
+        if event.type() == QEvent.Type.FocusIn: edit.setPlaceholderText("")
+        elif event.type() == QEvent.Type.FocusOut: edit.setPlaceholderText(str(edit.property("pglHint") or ""))
+        return False
 
 
 class _pglEnabledMirror(QObject):
@@ -652,7 +795,15 @@ class _pglTraitsDialog(QDialog):
     property="name" shows and edits that trait instead (e.g. the same value under
     another label, with contingentHide, and serialize=False so it is not saved
     twice). An edit that changes other traits (e.g. defaults filled in by an
-    @observe of the settings) shows their new values. displayFormat
+    @observe of the settings) shows their new values; rows that contingentHide shows or
+    hides refit the dialog's height. A text trait with a set button and
+    buttonWindow=True runs its buttonFunction in a window beside the dialog (as
+    Verify does), with the text of buttonNoticeFunction() above the output in bold
+    green while it runs (e.g. "Check Duo on your phone") and buttonResultLabels
+    (ok, failed) as its result, green or red (e.g. ["Password verified", "Password
+    rejected"]). A text trait with placeholderFunction="method" shows method()'s
+    text in gray while the field is empty and not being edited (e.g. "Password saved
+    (Dec 29, 2026)"), asked again when a trait in placeholderOn changes. displayFormat
     (e.g. "Task: {}") is how a dropdown shows its choice (the list of choices is
     plain) and how a valueTrait button shows its value. section="Title" on a trait
     starts a section: a header with the title and a thin line above it (an empty
@@ -735,6 +886,9 @@ class _pglTraitsDialog(QDialog):
             self.traitWidgets = {}
             self._contingentFields = []
             self._contingentWarnings = set()
+            # whether each contingentHide row is shown, to refit the dialog when that changes; fields with gray hints (placeholderFunction)
+            self._contingentShown = {}
+            self._placeholderFields = []
             self._compactGroups = []
             # text fields with a pattern (see _addText) and buttons showing a value (see _addActionButton)
             self._patternFields = []
@@ -2547,7 +2701,9 @@ class _pglTraitsDialog(QDialog):
                 if not callable(method):
                     pglMessages.warning(f"Button {traitName}: runFunction {runFunction} is not a method of {type(owner).__name__}. Add that method, or remove runFunction.")
                     return
-                window = _pglRunOutputDialog(self, button.text(), method)
+                # resultLabels (ok, failed): what the line at the bottom says, in green or red, when it is done
+                labels = trait.metadata.get("resultLabels")
+                window = _pglRunOutputDialog(self, button.text(), method, resultLabels=tuple(labels) if labels else None)
                 window.setAttribute(Qt.WA_DeleteOnClose)
                 # what it did (e.g. installing something) can change what a status box shows
                 window.finished.connect(lambda *values: self._refreshStatusBoxes())
@@ -3585,6 +3741,12 @@ class _pglTraitsDialog(QDialog):
         if isPassword:
             edit.setEchoMode(QLineEdit.EchoMode.Password)
 
+        # placeholderFunction: gray text in the empty field (e.g. "Password saved (Dec 29, 2026)"), gone while it has the focus
+        if trait.metadata.get("placeholderFunction"):
+            edit.installEventFilter(_pglFocusHint(edit))
+            self._placeholderFields.append({"edit": edit, "owner": settingsObject, "function": trait.metadata["placeholderFunction"],
+                                            "on": list(trait.metadata.get("placeholderOn") or []), "key": None})
+
         # Transient fields never populate from a stored settings value.
         if not transientInput:
             edit.setText(str(current) if current is not None else "")
@@ -3650,6 +3812,7 @@ class _pglTraitsDialog(QDialog):
 
             owner = currentOwner()
             button.setEnabled(False)
+            inWindow = False
 
             try:
                 if not isinstance(buttonFunc, str) or not buttonFunc:
@@ -3659,6 +3822,12 @@ class _pglTraitsDialog(QDialog):
 
                 if not callable(method):
                     raise TypeError("buttonFunction must name a callable method.")
+
+                # buttonWindow: run it in a window beside the dialog (it can take a while, e.g. a login waiting for Duo)
+                if trait.metadata.get("buttonWindow", False):
+                    inWindow = True
+                    self._runSetButtonInWindow(trait, owner, method, edit.text() if transientInput else None, transientInput, button)
+                    return
 
                 replacement = method(edit.text()) if transientInput else method()
 
@@ -3679,7 +3848,8 @@ class _pglTraitsDialog(QDialog):
                 if isPassword:
                     setEditorText("")
 
-                button.setEnabled(True)
+                # a run in a window turns the button back on when it is done
+                if not inWindow: button.setEnabled(True)
 
         def setter(value):
             # Used when refreshing fields or switching profiles.
@@ -3689,6 +3859,7 @@ class _pglTraitsDialog(QDialog):
 
         edit.textChanged.connect(onChange)
         button.clicked.connect(onButtonClicked)
+        self._refreshPlaceholders()
 
         row = QWidget()
         h = QHBoxLayout(row)
@@ -3700,6 +3871,57 @@ class _pglTraitsDialog(QDialog):
 
         self._register(traitName, trait, row, setter, layout, settingsKey)
 
+
+    # ================================================================
+    def _runSetButtonInWindow(self, trait, owner, method, text, transientInput, button):
+        """Run a set button's method (buttonWindow) in a window beside the dialog (_pglRunOutputDialog), with its notice
+        (buttonNoticeFunction) and result labels (buttonResultLabels). Typed input is cleared from the field at once, kept only
+        until the method has it, and never shown (an error message holding it is redacted)."""
+        edits = [child for child in button.parentWidget().findChildren(QLineEdit)] if button.parentWidget() is not None else []
+        if transientInput:
+            for edit in edits:
+                wasBlocked = edit.blockSignals(True)
+                edit.clear()
+                edit.blockSignals(wasBlocked)
+        noticeFunction = trait.metadata.get("buttonNoticeFunction")
+        try: notice = getattr(owner, noticeFunction)() if noticeFunction else None
+        except Exception: notice = None
+        held = [text]
+        def run(ask):
+            try:
+                return method(held[0]) if transientInput else method()
+            except Exception as error:
+                # never show what was typed
+                if held[0] and held[0] in str(error):
+                    redacted = type(error)(str(error).replace(held[0], "*********"))
+                    redacted.rejected = getattr(error, "rejected", False)
+                    raise redacted from None
+                raise
+            finally:
+                held[0] = None
+        def finished(ok):
+            button.setEnabled(True)
+            self._refreshPlaceholders(force=True)
+        labels = trait.metadata.get("buttonResultLabels")
+        button.setEnabled(False)
+        window = _pglRunOutputDialog(self, button.text(), run, notice=notice, resultLabels=tuple(labels) if labels else ("Done", "Did not succeed"), onFinished=finished)
+        window.show()
+
+    # ================================================================
+    def _refreshPlaceholders(self, force=False):
+        """Ask each field with placeholderFunction for its gray text again, when a trait it depends on (placeholderOn) or the
+        settings it shows (a settings list's selection) changed, or force. Shown while the field is empty and not being edited."""
+        for field in getattr(self, "_placeholderFields", []):
+            owner = field["owner"]
+            if isinstance(owner, _RetargetableProxy): owner = object.__getattribute__(owner, "_target")
+            key = (id(owner),) + tuple(str(getattr(owner, traitName, "")) for traitName in field["on"])
+            if not force and key == field["key"]: continue
+            field["key"] = key
+            try: hint = str(getattr(owner, field["function"])() or "")
+            except Exception: hint = ""
+            edit = field["edit"]
+            edit.setProperty("pglHint", hint)
+            if not edit.hasFocus(): edit.setPlaceholderText(hint)
 
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- RGB -----
@@ -4551,6 +4773,7 @@ class _pglTraitsDialog(QDialog):
         A dependent settings list also gates the editors for its selected item.
         """
         enabledByWidget = {}
+        rowsChanged = False
         for field in self._contingentFields:
             owner = field["owner"]
 
@@ -4603,6 +4826,8 @@ class _pglTraitsDialog(QDialog):
             # contingentHide: hidden (with its section header) rather than gray while not enabled
             if trait.metadata.get("contingentHide") and field.get("entry") is not None:
                 entry = field["entry"]
+                if self._contingentShown.get(id(entry["widget"]), enabled) != enabled: rowsChanged = True
+                self._contingentShown[id(entry["widget"])] = enabled
                 entry["layout"].setRowVisible(entry["widget"], enabled)
                 if entry.get("sectionHeader") is not None: entry["layout"].setRowVisible(entry["sectionHeader"], enabled)
             for entry in field["dependentRows"]:
@@ -4622,6 +4847,10 @@ class _pglTraitsDialog(QDialog):
         # buttons that say why they are disabled
         for entry in getattr(self, "_disabledLabelButtons", []):
             entry["button"].setText(entry["label"] if entry["button"].isEnabled() else entry["disabledLabel"])
+        # gray hints that depend on what changed
+        self._refreshPlaceholders()
+        # rows shown or hidden (e.g. another Runs on): fit the dialog's height to them, once the layout has them
+        if rowsChanged and self.isVisible(): QTimer.singleShot(0, self._fitDialogToContents)
 
     ################################################################
     # Compact rows explicitly started by existing layout metadata
@@ -6868,7 +7097,11 @@ class _pglProgressWindow(QWidget):
         layout.addWidget(self.summary)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
+        from PySide6.QtGui import QFontDatabase
+        self.log.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
         self.log.setMinimumHeight(180)
+        # what the work prints is as wide as the log (pglMessages.setThreadWidth; measured on the window while the log is hidden)
+        self.columns = (100, 2.0)
         self.log.hide()
         layout.addWidget(self.log, stretch=1)
         buttons = QHBoxLayout()
@@ -6926,6 +7159,13 @@ class _pglProgressWindow(QWidget):
     def resizeEvent(self, event):
         if self.settings is not None: self.saveTimer.start()
         super().resizeEvent(event)
+        self._measureColumns()
+
+    # =====================================================================
+    def _measureColumns(self):
+        """The log's width in columns, for what the work prints (the window's, less its margins, while the log is hidden)."""
+        margins = self.layout().contentsMargins() if self.layout() is not None else None
+        self.columns = _pglTextColumns(self.log, None if self.log.isVisible() else self.width() - (margins.left() + margins.right() if margins else 0))
 
     # =====================================================================
     def start(self):
@@ -6933,8 +7173,10 @@ class _pglProgressWindow(QWidget):
         import threading
         self.running = True
         sys.stdout, sys.stderr = _pglProgressStream(self.output, "out"), _pglProgressStream(self.output, "err")
+        self._measureColumns()
 
         def run():
+            pglMessages.setThreadWidth(lambda: self.columns)
             try:
                 result = self.work(lambda start, end, status: self.progressed.emit(float(start), float(end), str(status)), lambda: self.stopping)
             except Exception as error:
@@ -7003,6 +7245,8 @@ class _pglProgressWindow(QWidget):
         if not show:
             self.layout().activate()
             self.resize(self.width(), self.minimumSizeHint().height())
+        self.layout().activate()
+        self._measureColumns()
 
     # =====================================================================
     def cancelOrClose(self):

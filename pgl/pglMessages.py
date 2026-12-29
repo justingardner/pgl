@@ -99,23 +99,90 @@ class pglMessages:
     # columns an emoji or other wide character takes (2 in a terminal; a pglLogWindow
     # measures it in its font)
     wideColumns = 2
+    # a thread's own width (setThreadWidth), e.g. of a window showing what that thread prints, instead of the two above
+    _threadWidth = threading.local()
+
+    # ================================================================
+    @classmethod
+    def setThreadWidth(cls, width):
+        """
+        What this thread prints is as wide as width() says, instead of lineLength and wideColumns: a function
+        returning (lineLength, wideColumns), asked each time (so a window showing the thread's output can follow
+        its resizing), or None to go back to lineLength and wideColumns. Other threads are not affected.
+        """
+        cls._threadWidth.function = width
+
+    # ================================================================
+    # a thread's handler of attention() (setAttentionHandler), e.g. a window showing what that thread prints
+    _attentionHandler = threading.local()
+
+    @classmethod
+    def setAttentionHandler(cls, handler):
+        """
+        attention() in this thread calls handler(text), which shows text (e.g. in a dialog) and returns a function
+        to call when the block ends (e.g. closing that dialog), or None. handler None: attention() prints instead.
+        Other threads are not affected.
+        """
+        cls._attentionHandler.function = handler
+
+    # ================================================================
+    @classmethod
+    def attention(cls, text):
+        """
+        Context manager: while its block runs, text says something someone must do now (e.g. approve a Duo push on
+        their phone). This thread's attention handler (setAttentionHandler) shows it, e.g. in a dialog that closes
+        by itself when the block ends; without one it is printed, emphasized.
+
+        Example:
+            with pglMessages.attention("Check Duo on your phone: approve the push to log in."):
+                logIn()
+        """
+        from contextlib import contextmanager
+
+        @contextmanager
+        def attending():
+            handler, done = getattr(cls._attentionHandler, "function", None), None
+            if handler is not None:
+                try: done = handler(text)
+                except Exception: handler = None
+            if handler is None: cls.print(text, emphasize=True)
+            try:
+                yield
+            finally:
+                if callable(done):
+                    try: done()
+                    except Exception: pass
+        return attending()
+
+    # ================================================================
+    @classmethod
+    def _width(cls):
+        """(lineLength, wideColumns) for this thread: its own (setThreadWidth), else the shared ones."""
+        function = getattr(cls._threadWidth, "function", None)
+        if function is not None:
+            try:
+                lineLength, wideColumns = function()
+                return max(20, int(lineLength)), float(wideColumns)
+            except Exception:
+                pass
+        return cls.lineLength, cls.wideColumns
 
     # ================================================================
     @classmethod
     def rule(cls, unit="="):
         """unit (e.g. "=", "+=" or "❌") repeated across lineLength columns"""
-        return unit * max(1, int(cls.lineLength // max(cls.columns(unit), 1)))
+        return unit * max(1, int(cls._width()[0] // max(cls.columns(unit), 1)))
 
     # ================================================================
     @classmethod
     def columns(cls, text):
         """Columns text takes in a fixed-width font: emoji and other wide characters take wideColumns, combining marks none"""
         import unicodedata
-        width = 0
+        width, wideColumns = 0, cls._width()[1]
         for index, character in enumerate(text):
             if character == "\ufe0f" or unicodedata.combining(character): continue
             emoji = index + 1 < len(text) and text[index + 1] == "\ufe0f"
-            width += cls.wideColumns if emoji or unicodedata.east_asian_width(character) in ("W", "F") else 1
+            width += wideColumns if emoji or unicodedata.east_asian_width(character) in ("W", "F") else 1
         return width
 
     # ANSI white bold text on green, for highlighted messages
@@ -289,7 +356,7 @@ class pglMessages:
         if not isinstance(msg, str):
             raise TypeError("msg must be a string.")
 
-        if lineLength is None: lineLength = cls.lineLength
+        if lineLength is None: lineLength = cls._width()[0]
         if type(lineLength) is not int or lineLength <= 0:
             raise ValueError("lineLength must be a positive integer.")
 
@@ -455,7 +522,7 @@ class pglMessages:
 
         # do not print if the messageType is disabled or verbose is false
         if not cls._shouldPrint(messageType, verbose): return        
-        if len is None: len = cls.lineLength
+        if len is None: len = cls._width()[0]
         
         if str == "":
             print(fillChar * len)

@@ -1454,8 +1454,9 @@ pgl_trylock() {
 
     # =====================================================================
     @classmethod
-    def _resolveHost(cls, host, settingsName):
-        """The computer to run on: host, else the database's SSH server (settings profile settingsName). None if neither (a warning says why)."""
+    def _resolveHost(cls, host, settingsName, *, warn=True):
+        """The computer to run on: host, else the database's SSH server (settings profile settingsName). None if neither (a warning says
+        why, unless warn is False)."""
         if host: return host
         from .pglDatabase import pglDatabase
         from .pglPostgres import pglPostgres
@@ -1463,7 +1464,7 @@ pgl_trylock() {
         postgres = pglPostgres.fromSettings(settings=profile) if profile is not None else None
         if postgres is not None and postgres.connectionTransport == "ssh" and postgres.sshHost:
             return f"{postgres.sshUser}@{postgres.sshHost}" if postgres.sshUser else postgres.sshHost
-        pglMessages.warning("Say which computer to run on (host=...): the database is not reached over SSH, so its server cannot be assumed.")
+        if warn: pglMessages.warning("Say which computer to run on (host=...): the database is not reached over SSH, so its server cannot be assumed.")
         return None
 
     # =====================================================================
@@ -2007,7 +2008,7 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
 
     # =====================================================================
     @classmethod
-    def _resolveHost(cls, host, settingsName):
+    def _resolveHost(cls, host, settingsName, *, warn=True):
         """Sherlock's login nodes (as this computer's user name, unless host names a user): HOST unless host says otherwise."""
         return host or cls._login(cls.HOST)
 
@@ -2146,15 +2147,15 @@ class pglActionRunnerSettings(pglTraitSettings):
     host = Unicode("", traitDisplayName="Computer", contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The computer runs run on, reached over SSH: a host name, or user@host. Empty: for SSH, the database's server (its SSH server); for Sherlock, login.sherlock.stanford.edu (filled in when Sherlock is chosen)")
     username = Unicode("", traitDisplayName="Login name", contingentOn="runsOn", contingentValues=[SSH], contingentHide=True, help="Who logs in there. Empty: the user in Computer, if it names one, else your user name on this computer")
     sunetID = Unicode("", property="username", serialize=False, traitDisplayName="SUNet ID", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Your SUNet ID, the name you log in to Sherlock with (the part of your Stanford email before the @). Filled in with your user name on this computer when Sherlock is chosen; change it if your SUNet ID is different")
-    # Store in keychain logs in in a window beside the dialog (buttonWindow), saying to check Duo and then whether the password worked; the empty field says when one was saved (placeholderFunction)
-    password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonNoticeFunction="storePasswordNotice", buttonResultLabels=["Password verified", "Password rejected"], placeholderFunction="passwordHint", placeholderOn=["runsOn", "host", "username", "databaseSettings"], contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    # Store in keychain logs in in a window beside the dialog (buttonWindow; Duo comes up as a dialog there, see pglMessages.attention), saying whether the password worked; the empty field says when one was saved (placeholderFunction)
+    password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonResultLabels=["Password verified", "Password rejected"], placeholderFunction="passwordHint", placeholderOn=["runsOn", "host", "username", "databaseSettings"], contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
     partition = Unicode("normal", section="Slurm", traitDisplayName="Partition", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Slurm partition runs' batch jobs run in (e.g. normal, or your group's)")
     timeLimit = Unicode("12:00:00", traitDisplayName="Time limit", pattern=r"([0-9]+-)?[0-9]{1,3}(:[0-9]{2}){0,2}", patternHint="a time like 2:00:00, or 1-00:00:00 for a day", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Longest a run's batch job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
     cpus = Int(4, min=1, traitDisplayName="CPUs", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="CPUs for a run's batch job (Slurm --cpus-per-task)")
     memory = Unicode("32G", traitDisplayName="Memory", pattern=r"[0-9]+[KMGT]?", patternHint="an amount like 32G", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Memory for a run's batch job (Slurm --mem, e.g. 16G)")
     databaseSettings = Unicode("", section="Verify and Setup", choicesFunction="databaseSettingsChoices", traitDisplayName="Database", help="Verify and Setup check that runs started from this database can run there: that the computer can reach its server and files (and, for Sherlock, that a run can log in to it). Default: your default database settings. Runs themselves always use the database they are started from")
-    verifyButton = Bool(False, isButton=True, runFunction="verify", traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
-    setupButton = Bool(False, isButton=True, runFunction="setup", traitDisplayName="Setup", help="Make or install what runs need there (asking before each change), then Verify, in a window that shows what it does")
+    verifyButton = Bool(False, isButton=True, runFunction="verify", resultLabels=["Ready for runs", "Not ready for runs: press Setup to fix what it can"], traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
+    setupButton = Bool(False, isButton=True, runFunction="setup", resultLabels=["Ready for runs", "Still not ready for runs: see the red lines above"], traitDisplayName="Setup", help="Make or install what runs need there (asking before each change), then Verify, in a window that shows what it does")
 
     # =====================================================================
     @classmethod
@@ -2194,13 +2195,13 @@ class pglActionRunnerSettings(pglTraitSettings):
         return {self.LOCAL: pglActionRunnerLocal, self.SSH: pglActionRunnerSSH, self.SHERLOCK: pglActionRunnerSherlock}[self.runsOn]
 
     # =====================================================================
-    def runnerHost(self, settingsName=None):
+    def runnerHost(self, settingsName=None, *, warn=True):
         """The computer runs run on (user@host, as given), or None: this computer, or (SSH, no computer given) the database's server,
-        which the runner finds from its database settings (settingsName)."""
+        which the runner finds from its database settings (settingsName). warn False: no warning when that server is not known."""
         if self.runsOn == self.LOCAL: return None
         host, user = self.host.strip(), self.username.strip()
         if not host and self.runsOn == self.SHERLOCK: host = pglActionRunnerSherlock.HOST
-        if not host and user: host = pglActionRunnerSSH._resolveHost(None, settingsName)
+        if not host and user: host = pglActionRunnerSSH._resolveHost(None, settingsName, warn=warn)
         if host and user and "@" not in host: host = f"{user}@{host}"
         return host or None
 
@@ -2424,18 +2425,14 @@ class pglActionRunnerSettings(pglTraitSettings):
         return ""
 
     # =====================================================================
-    def storePasswordNotice(self):
-        """What the window Store in keychain opens says to do while it logs in: approve Duo, for Sherlock (None elsewhere)."""
-        return "Check Duo on your phone: approve the push to log in." if self.runsOn == self.SHERLOCK else None
-
-    # =====================================================================
     def passwordHint(self):
         """What the empty Password field says: "Password saved (date)" when the keychain has a password for this login, else ""."""
         from .pglPostgres import _pglSSHLogin
         if self.runsOn == self.LOCAL: return ""
         try:
+            # quietly: a computer not known yet (e.g. SSH to a database not reached over SSH) just has no hint
             runnerClass = self.runnerClass()
-            host = runnerClass._resolveHost(self.runnerHost(self._checkWith()), self._checkWith())
+            host = runnerClass._resolveHost(self.runnerHost(self._checkWith(), warn=False), self._checkWith(), warn=False)
             when = _pglSSHLogin.savedWhen(runnerClass._login(host)) if host else None
         except Exception:
             return ""

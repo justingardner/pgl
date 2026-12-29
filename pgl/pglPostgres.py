@@ -177,6 +177,26 @@ class _pglSSHLogin:
 
     # =====================================================================
     @classmethod
+    def savedWhen(cls, login):
+        """When the password for login was saved in the keychain: a datetime (local time; on macOS, from the keychain's record of
+        the item, read without its password), True if one is saved but not when, or None if none is saved."""
+        from datetime import datetime, timezone
+        security = shutil.which("security") if sys.platform == "darwin" else None
+        if security is not None:
+            try:
+                result = subprocess.run([security, "find-generic-password", "-s", cls.SERVICE, "-a", login], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
+            except (OSError, subprocess.SubprocessError):
+                result = None
+            if result is not None:
+                # 44: no such item
+                if result.returncode != 0: return None
+                match = re.search(r'"mdat"<timedate>=\S*\s+"(\d{14})Z', result.stdout)
+                if match: return datetime.strptime(match.group(1), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).astimezone()
+                return True
+        return True if cls.password(login) is not None else None
+
+    # =====================================================================
+    @classmethod
     def password(cls, login):
         """The password saved for login, or None (for an SFTP connection, which cannot use the shared OpenSSH connection)."""
         store = cls.store()
@@ -301,7 +321,9 @@ class _pglSSHLogin:
                        "-o", "StrictHostKeyChecking=accept-new", "-o", f"ConnectTimeout={cls.CONNECT_SECONDS}", "-o", "ServerAliveInterval=60",
                        *(["-p", str(port)] if port not in (None, 22) else []), "-l", user, name]
             pglMessages.print(f"Logging in to {login} with the password saved for it" + (": approve the Duo push on your phone" if duo else "") + " …")
-            with tempfile.TemporaryFile(mode="w+b") as diagnostic, _pglNetworkActivity.waiting(f"Logging in to {name}" + (" (approve the Duo push)" if duo else ""), name, cls.LOGIN_SECONDS):
+            # Duo: said where it is hard to miss (a window showing this thread's output shows a dialog until the login is over)
+            waitForDuo = pglMessages.attention(f"Check Duo on your phone: approve the push to log in to {name}.") if duo else nullcontext()
+            with tempfile.TemporaryFile(mode="w+b") as diagnostic, waitForDuo, _pglNetworkActivity.waiting(f"Logging in to {name}" + (" (approve the Duo push)" if duo else ""), name, cls.LOGIN_SECONDS):
                 try:
                     result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic, env=environment, timeout=cls.LOGIN_SECONDS, check=False)
                     code = result.returncode
@@ -315,7 +337,10 @@ class _pglSSHLogin:
             raise RuntimeError(f"Logging in to {login} took longer than {cls.LOGIN_SECONDS:.0f} s" + (" (was the Duo push approved?)" if duo else "") + ". Try again.")
         if code != 0 or not cls.isOpen(login, controlPath):
             refused = "permission denied" in detail.lower()
-            raise RuntimeError(f"Logging in to {login} failed: " + (("the password was refused" + (", or Duo was declined" if duo else "")) if refused else (detail or f"ssh exited with status {code}")) + ".")
+            error = RuntimeError(f"Logging in to {login} failed: " + (("the password was refused" + (", or Duo was declined" if duo else "")) if refused else (detail or f"ssh exited with status {code}")) + ".")
+            # rejected: the server refused the login (not a network or other problem), as a window showing the result says (_pglRunOutputDialog)
+            error.rejected = refused
+            raise error
 
     # =====================================================================
     @classmethod
