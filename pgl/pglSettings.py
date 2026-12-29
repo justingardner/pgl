@@ -1916,6 +1916,37 @@ class pglSettingsManager:
 
     # ================================================================
     @classmethod
+    def getDatabaseViewerSettings(cls):
+        """
+        Get how the database viewer looks for you (pglDatabaseViewerSettings): saved, or the
+        defaults until they are saved.
+        """
+        settings = pglDatabaseViewerSettings()
+        path = settings.saveDir()
+        if path.is_file():
+            try:
+                saved = pglDatabaseViewerSettings.load(filename=path)
+                if isinstance(saved, pglDatabaseViewerSettings): settings = saved
+            except Exception as error:
+                pglMessages.warning(f"Could not read the database viewer settings {path} ({error}). Using the defaults.", level=1)
+        return settings
+
+    # ================================================================
+    @classmethod
+    def databaseViewerSettings(cls):
+        """
+        Edit how the database viewer looks for you (the colors of the QA marks on session boxes),
+        as its Viewer settings button does, and save them if they changed. Cancel saves nothing.
+        Returns the settings (None if cancelled).
+        """
+        original = cls.getDatabaseViewerSettings()
+        modified = pglDialogs.traitsDialog(original)
+        if modified is None: return None
+        if not modified.equals(original) or not modified.saveDir().is_file(): modified.save()
+        return modified
+
+    # ================================================================
+    @classmethod
     def luminanceCalibrationSettings(cls):
         """Edit how the luminance calibration runs in pgl.luminanceCalibrationLauncher(): gray levels, repeats and validations. Cancel saves nothing."""
         return cls._editCalibrationSettings("luminance")
@@ -3087,6 +3118,37 @@ class pglCalibrationDeviceSettingsList(pglTraitSettings):
 ##################################################
 # Calibration settings: how each kind of calibration runs (the calibration launchers)
 ##################################################
+class pglDatabaseViewerSettings(pglTraitSettings):
+    """
+    How the database viewer looks for you: the colors of the QA marks on session boxes.
+    Each person's own, in ~/.pgl/databaseViewer.json; the viewer's Viewer settings button
+    edits them (pgl.databaseViewerSettings()).
+    """
+    dialogTitle = "Viewer settings"
+    qaDoneColor = Unicode("#d29922", isColor=True, section="QA marks", traitDisplayName="QA done", help="The color of the mark at the left of a session's box whose latest QA flag says its QA is done")
+    qaIssueColor = Unicode("#f85149", isColor=True, traitDisplayName="Issue", help="The color of the mark at the left of a session's box whose latest QA flag reports an issue")
+    qaPassedColor = Unicode("#3fb950", isColor=True, traitDisplayName="Passed", help="The color of the mark at the left of a session's box whose latest QA flag says it passed QA (cleared flags show no mark)")
+
+    # ================================================================
+    def qaColors(self):
+        """The QA marks' colors by flag: {"done", "issue", "passed"} (a color that is not "#rrggbb" is its default)."""
+        import re
+        chosen = {"done": self.qaDoneColor, "issue": self.qaIssueColor, "passed": self.qaPassedColor}
+        defaults = {"done": type(self).qaDoneColor.default_value, "issue": type(self).qaIssueColor.default_value, "passed": type(self).qaPassedColor.default_value}
+        return {state: color if re.fullmatch(r"#[0-9a-fA-F]{6}", str(color or "")) else defaults[state] for state, color in chosen.items()}
+
+    # ================================================================
+    def saveDir(self):
+        """Return these settings' JSON path (~/.pgl/databaseViewer.json)."""
+        return pglSettingsManager.getPGLSettingsDir() / "databaseViewer.json"
+
+    # ================================================================
+    def save(self, filename=None, filesystem=None, filesystemPrefix=None):
+        """Save the settings, in ~/.pgl/databaseViewer.json when filename is omitted."""
+        if filename is None: filename = self.saveDir()
+        return super().save(filename=filename, filesystem=filesystem, filesystemPrefix=filesystemPrefix)
+
+
 class pglCalibrationSettings(pglTraitSettings):
     """
     Base for the settings of one kind of calibration (luminance, spectrum or temporal),

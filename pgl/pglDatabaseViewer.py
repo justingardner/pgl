@@ -1069,9 +1069,8 @@ class _pglCheckpointBox(_pglBox):
     RAWCOLORS = ("#27354a", "#4a6fa5")
     STOPPEDCOLORS = ("#3d2626", "#d0605a")
     # the mark at the left of the box for its session's latest QA flag (record["qa"]; cleared flags show none): each person's own colors
-    # (the viewer's QA colors…), these to start with
-    QA_DEFAULT_COLORS = {"done": "#d29922", "issue": "#f85149", "passed": "#3fb950"}
-    QA_COLORS = dict(QA_DEFAULT_COLORS)
+    # (Viewer settings: pglDatabaseViewerSettings), set as the viewer opens
+    QA_COLORS = {}
     QA_WIDTH = 6
 
     # =====================================================================
@@ -3383,59 +3382,6 @@ class _pglNewPasswordDialog(QDialog):
 
 
 ###########################################################################
-class _pglQAColorsDialog(QDialog):
-    """The colors of the QA marks on session boxes (each person's own, kept in the viewer's preferences)."""
-    LABELS = (("done", "QA done"), ("issue", "Issue"), ("passed", "Passed"))
-
-    # =====================================================================
-    def __init__(self, parent, colors):
-        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout
-        super().__init__(parent)
-        self.setWindowTitle("QA colors")
-        self.colors = dict(colors)
-        layout = QVBoxLayout(self)
-        note = QLabel("The mark at the left of a session's box shows its latest QA flag. Cleared flags show no mark.")
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        form = QFormLayout()
-        self.buttonsByState = {}
-        for state, label in self.LABELS:
-            button = QPushButton()
-            button.clicked.connect(partial(self.choose, state))
-            self.buttonsByState[state] = button
-            form.addRow(label, button)
-        layout.addLayout(form)
-        defaults = QPushButton("Defaults")
-        defaults.clicked.connect(self.useDefaults)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.addButton(defaults, QDialogButtonBox.ResetRole)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self.showColors()
-
-    # =====================================================================
-    def showColors(self):
-        for state, button in self.buttonsByState.items():
-            button.setText(self.colors[state])
-            button.setStyleSheet(f"background-color: {self.colors[state]}; color: #ffffff; min-width: 90px;")
-
-    # =====================================================================
-    def choose(self, state):
-        from PySide6.QtWidgets import QColorDialog
-        # Qt's own picker: the macOS one is a panel that can slip behind the windows, leaving this dialog (and the viewer) waiting on it
-        color = QColorDialog.getColor(QColor(self.colors[state]), self, f"Color for {dict(self.LABELS)[state]}", QColorDialog.DontUseNativeDialog)
-        if color.isValid():
-            self.colors[state] = color.name()
-            self.showColors()
-
-    # =====================================================================
-    def useDefaults(self):
-        self.colors = dict(_pglCheckpointBox.QA_DEFAULT_COLORS)
-        self.showColors()
-
-
-###########################################################################
 class _pglAccountsPage(QWidget):
     """Accounts (in the workspace, Accounts in the view dropdown): who is logged in, the database's accounts and its groups,
     with buttons to change them (pglAccounts.py). Changes are made by the viewer (pglDatabaseViewer.accountsChange), with this
@@ -5238,8 +5184,13 @@ class pglDatabaseViewer(QDialog):
         # how much storage each orphaned save uses, once measured ({sessionID: {"files", "bytes"}, or {"error"}}; None while measuring)
         self.orphanUsage = {}
         self.databaseSelector.currentIndexChanged.connect(self.databaseChanged)
-        settingsButton = QPushButton("Settings")
+        settingsButton = QPushButton("Database settings")
+        settingsButton.setToolTip("The settings of the database chosen at the top: where it is, how it is reached, its cache folder and limits")
         settingsButton.clicked.connect(self.editSettings)
+        # how the viewer looks for you (pgl.databaseViewerSettings()): the QA marks' colors
+        viewerSettingsButton = QPushButton("Viewer settings")
+        viewerSettingsButton.setToolTip("How the viewer looks for you: the colors of the QA marks on session boxes")
+        viewerSettingsButton.clicked.connect(self.editViewerSettings)
         # the external tools (pgl.externalTools()) and the action runners (pgl.actionRunnerSettings()), as a notebook opens them
         toolsButton = QPushButton("External tools")
         toolsButton.setToolTip("PGL's external tools (FreeSurfer, AFNI, MATLAB, ...): their status on each action runner, and Install, Configure and Verify there")
@@ -5255,6 +5206,7 @@ class pglDatabaseViewer(QDialog):
         controls = QHBoxLayout(buttonBar)
         controls.setContentsMargins(24, 8, 24, 8)
         controls.addWidget(settingsButton)
+        controls.addWidget(viewerSettingsButton)
         controls.addWidget(toolsButton)
         controls.addWidget(runnersButton)
         controls.addStretch()
@@ -5266,7 +5218,7 @@ class pglDatabaseViewer(QDialog):
         layout.addWidget(buttonBar)
         self.preferences = QSettings("pgl", "pglDatabaseViewer")
         self.actionCollection = self.preferences.value("actionCollection", "pglActions") or "pglActions"
-        # the colors of the QA marks on session boxes, chosen here (QA colors…)
+        # the colors of the QA marks on session boxes (Viewer settings)
         _pglCheckpointBox.QA_COLORS = self.qaColors()
         geometry = self.preferences.value("geometry")
         if isinstance(geometry, QByteArray): self.restoreGeometry(geometry)
@@ -9699,23 +9651,36 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def qaColors(self):
-        """The QA marks' colors chosen here (QA colors…), else the defaults."""
-        colors = dict(_pglCheckpointBox.QA_DEFAULT_COLORS)
-        try:
-            saved = json.loads(self.preferences.value("qaColors") or "{}")
-            colors.update({state: color for state, color in saved.items() if state in colors and QColor(color).isValid()})
-        except (TypeError, ValueError, AttributeError):
-            pass
-        return colors
+        """The QA marks' colors (pglDatabaseViewerSettings.qaColors: Viewer settings). Those chosen in the viewer before they moved
+        there (its preferences' qaColors) are saved there once, and dropped from the preferences."""
+        from .pglSettings import pglSettingsManager
+        settings = pglSettingsManager.getDatabaseViewerSettings()
+        earlier = self.preferences.value("qaColors")
+        if earlier:
+            try:
+                saved = json.loads(earlier)
+                if not settings.saveDir().is_file():
+                    for state, name in (("done", "qaDoneColor"), ("issue", "qaIssueColor"), ("passed", "qaPassedColor")):
+                        if isinstance(saved.get(state), str): setattr(settings, name, saved[state])
+                    settings.save()
+            except (TypeError, ValueError, AttributeError, OSError):
+                pass
+            self.preferences.remove("qaColors")
+        return settings.qaColors()
 
     # =====================================================================
-    def editQAColors(self):
-        dialog = _pglQAColorsDialog(self, _pglCheckpointBox.QA_COLORS)
-        if dialog.exec() != QDialog.Accepted: return
-        _pglCheckpointBox.QA_COLORS = dict(dialog.colors)
-        self.preferences.setValue("qaColors", json.dumps(dialog.colors))
+    def editViewerSettings(self):
+        """Viewer settings (the button at the bottom): how the viewer looks for you (pgl.databaseViewerSettings(), as a notebook
+        edits them), then the session boxes redrawn with the QA colors chosen."""
+        from .pglSettings import pglSettingsManager
+        try:
+            settings = pglSettingsManager.databaseViewerSettings()
+        except Exception as error:
+            QMessageBox.warning(self, "Viewer settings", f"The viewer settings could not be edited: {pglMessages.formatError(error)}")
+            return
+        if settings is None: return
+        _pglCheckpointBox.QA_COLORS = settings.qaColors()
         self.sessionGraph.viewport().update()
-        for item in self.sessionGraph.scene().items(): item.update()
 
     # =====================================================================
     def setSessionQA(self, record, state):
@@ -11105,9 +11070,6 @@ class pglDatabaseViewer(QDialog):
             elif not allowed: action.setToolTip(f"Needs the {permission} permission (Accounts)")
             elif deleted: action.setToolTip("Undelete the session first")
             qaActions[action] = state
-        qaMenu.addSeparator()
-        qaColors = qaMenu.addAction("QA colors…")
-        qaColors.setToolTip("The colors of the QA marks on session boxes (your own)")
         chosen = menu.exec(position)
         if chosen is savePipeline: self.saveSessionPipeline(record)
         elif chosen is applyPipeline: self.applyPipeline(record)
@@ -11118,7 +11080,6 @@ class pglDatabaseViewer(QDialog):
         elif chosen is not None and chosen is deleteSession: self.deleteSessionFromMenu(record)
         elif chosen is not None and chosen is undeleteSession: self.askUndelete(record)
         elif chosen in qaActions: self.setSessionQA(record, qaActions[chosen])
-        elif chosen is qaColors: self.editQAColors()
 
     # =====================================================================
     def applyPipeline(self, record):
@@ -11286,7 +11247,7 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def warnWhenFree(self, title, text):
-        """A warning in a dialog, once no other dialog or menu is open: one opened over another (e.g. QA colors…, or its color picker)
+        """A warning in a dialog, once no other dialog or menu is open: one opened over another (e.g. a color picker)
         can leave that one behind the window, still holding the viewer, so that every click on it is refused."""
         if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
             QTimer.singleShot(500, self, lambda: self.warnWhenFree(title, text))

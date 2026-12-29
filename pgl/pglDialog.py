@@ -842,7 +842,8 @@ class _pglTraitsDialog(QDialog):
     allow it (shown as patternHint, else "auto"). itemColors
     (a dict of each choice of an Enum or List dropdown to a color, e.g.
     {"red": "#e5534b"}) shows a swatch of its color beside each choice, and
-    beside the one chosen.
+    beside the one chosen. A text trait with isColor=True holds a color as
+    "#rrggbb": a button in that color, showing it, which opens a color picker.
 
     A text trait that allows None with commandFunction="method" is a command line
     (e.g. the program an action runs): a box showing method()'s command line, the
@@ -1354,6 +1355,10 @@ class _pglTraitsDialog(QDialog):
         # RGB list
         elif isinstance(trait, List) and trait.metadata.get("isRGB", False):
             self._addRGB(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
+
+        # a color as "#rrggbb" text: a swatch to click for a color picker (isColor)
+        elif isinstance(trait, Unicode) and trait.metadata.get("isColor", False):
+            self._addColor(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
 
         # a read-only status box filled by a check run in a background thread (statusFunction)
         elif isinstance(trait, Unicode) and trait.metadata.get("statusFunction"):
@@ -3926,6 +3931,35 @@ class _pglTraitsDialog(QDialog):
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- RGB -----
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
+    def _addColor(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
+        """A color as "#rrggbb" text (isColor metadata): a button filled with it, saying it, that opens a color picker."""
+        from PySide6.QtGui import QColor
+        from PySide6.QtWidgets import QColorDialog
+        button = QPushButton()
+        button.setAutoDefault(False)
+        button.setToolTip(helpText)
+
+        def show(value):
+            color = QColor(str(value or ""))
+            if not color.isValid(): color = QColor("#000000")
+            # its name in black or white, whichever reads on it
+            text = "#1e1f22" if color.lightnessF() > 0.6 else "#ffffff"
+            button.setText(color.name())
+            button.setStyleSheet(f"QPushButton {{ background-color: {color.name()}; color: {text}; border: 1px solid #3a3d42; border-radius: 6px; }}"
+                                 f"QPushButton:hover {{ background-color: {color.lighter(115).name()}; }}")
+
+        def choose():
+            # Qt's own picker: the macOS one is a panel that can slip behind the dialog, leaving it waiting on it
+            color = QColorDialog.getColor(QColor(button.text()), self, trait.metadata.get("traitDisplayName", traitName), QColorDialog.DontUseNativeDialog)
+            if not color.isValid(): return
+            show(color.name())
+            self._commit(settingsObject, traitName, color.name())
+
+        button.clicked.connect(choose)
+        show(current)
+        self._register(traitName, trait, button, show, layout, settingsKey)
+
+    # ================================================================
     def _addRGB(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
         rgb = list(current) if current else [0.0, 0.0, 0.0]
         boxes = []
