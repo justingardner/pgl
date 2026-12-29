@@ -28,7 +28,7 @@ from datetime import datetime
 from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QRegularExpression, QSettings, QSize, Qt, QSignalBlocker, Signal, Slot, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRegularExpressionValidator, QTextDocument
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsScene,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
     QMenu, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
@@ -1507,7 +1507,91 @@ class _pglMenuBox(_pglBox):
         painter.drawPolygon(QPolygonF([QPointF(right - 5, middle - 2.5), QPointF(right + 5, middle - 2.5), QPointF(right, middle + 3.5)]))
 
 
-class _pglSessionGraph(QGraphicsView):
+class _pglPinnedBand(QGraphicsRectItem):
+    """The band of background behind the items pinned to the top of a view (_pglPinnedTop): the boxes scrolling under it are
+    hidden, and neither clicked nor hovered through it."""
+
+    # =====================================================================
+    def __init__(self, brush):
+        super().__init__()
+        self.setPen(QPen(Qt.NoPen))
+        self.setBrush(brush)
+        self.setAcceptHoverEvents(True)
+
+    # =====================================================================
+    def mousePressEvent(self, event):
+        event.accept()
+
+
+class _pglPinnedTop:
+    """For a view of boxes that scroll (a QGraphicsView): items pinned to its top (pinTop), such as the box going back up, a
+    column's dropdown, or Save and Revert, stay in view at the top while the boxes scroll beneath them, over a band of the
+    background. The view calls initPinned() once, clearPinned() before clearing its scene, and contentBounds() to size it."""
+    PINNEDZ = 50
+
+    # =====================================================================
+    def initPinned(self):
+        # the items pinned, each with its place (y) at the top of the drawing; the band behind them, and its height
+        self.pinned, self.pinnedBand, self.pinnedBottom = [], None, 0.0
+        self.verticalScrollBar().valueChanged.connect(self.placePinned)
+
+    # =====================================================================
+    def clearPinned(self):
+        """Forget the items pinned (before the scene is cleared, which deletes them)."""
+        self.pinned, self.pinnedBand, self.pinnedBottom = [], None, 0.0
+
+    # =====================================================================
+    def pinTop(self, items, gap=None):
+        """Pin items, already in the scene at their places in the top rows, to the top of the view (gap: the background below
+        the lowest, else the view's VGAP)."""
+        items = [item for item in items if item is not None]
+        if not items: return
+        for item in items:
+            self.pinned.append((item, item.pos().y()))
+            item.setZValue(self.PINNEDZ + 1)
+        bottom = max(item.pos().y() + item.boundingRect().height() for item in items) + (self.VGAP if gap is None else gap)
+        self.pinnedBottom = max(self.pinnedBottom, bottom)
+        if self.pinnedBand is None:
+            self.pinnedBand = _pglPinnedBand(self.backgroundBrush())
+            self.pinnedBand.setZValue(self.PINNEDZ)
+            self.scene().addItem(self.pinnedBand)
+        self.placePinned()
+
+    # =====================================================================
+    def placePinned(self, *_):
+        """Put the pinned items at the top of the view as it is scrolled now, with the band behind them."""
+        self.placePinnedAt(max(0.0, self.mapToScene(0, 0).y()))
+
+    # =====================================================================
+    def placePinnedAt(self, offset):
+        if not self.pinned: return
+        for item, y in self.pinned: item.setY(y + offset)
+        width = max(self.scene().sceneRect().right(), self.mapToScene(self.viewport().rect().topRight()).x())
+        self.pinnedBand.setRect(0, offset, width, self.pinnedBottom)
+        # only once something has scrolled under it (at the top it would clip the first row's edge)
+        self.pinnedBand.setVisible(offset > 0)
+
+    # =====================================================================
+    def contentBounds(self):
+        """The drawing's bounds with the pinned items at their places at its top (not where scrolling has moved them), and without the band."""
+        offset = self.pinned[0][0].pos().y() - self.pinned[0][1] if self.pinned else 0.0
+        self.placePinnedAt(0.0)
+        # without the band, which spans the scene, so would widen it each time: emptied while measured (itemsBoundingRect counts
+        # hidden items too). Not by going through scene().items(): wrapping the plain items Python has let go of (the arrows,
+        # frames) deletes them once the wrappers go
+        band = self.pinnedBand
+        if band is not None: band.setRect(QRectF())
+        bounds = self.scene().itemsBoundingRect()
+        self.placePinnedAt(offset)
+        return bounds
+
+    # =====================================================================
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.placePinned()
+
+
+class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     """Raw sessions and their checkpoints, like pglDatabase.print() but as boxes,
     or the runs of one session.
 
@@ -1580,6 +1664,8 @@ class _pglSessionGraph(QGraphicsView):
         self.scansAtPress, self.lastPress = [], 0.0
         # a method rather than a lambda, so Qt drops the connection when the view is deleted
         self.scene().selectionChanged.connect(self.sceneSelectionChanged)
+        # the top row of a session's runs (All sessions, and the scans column's menu) stays in view as they scroll
+        self.initPinned()
 
     # =====================================================================
     def sceneSelectionChanged(self):
@@ -1669,6 +1755,7 @@ class _pglSessionGraph(QGraphicsView):
     # =====================================================================
     def showMessage(self, text):
         """Clear the boxes and show text instead (e.g. "Loading sessions…")."""
+        self.clearPinned()
         self.scene().clear()
         self.boxes = {}
         self.runAnimation.stop()
@@ -1682,8 +1769,9 @@ class _pglSessionGraph(QGraphicsView):
     # =====================================================================
     def fitScene(self):
         """Scroll over the drawing plus a margin, keeping the origin at the top left."""
-        bounds = self.scene().itemsBoundingRect()
+        bounds = self.contentBounds()
         self.scene().setSceneRect(QRectF(0, 0, bounds.right() + self.MARGIN, bounds.bottom() + self.MARGIN))
+        self.placePinned()
 
     # =====================================================================
     def setSessions(self, records):
@@ -1966,6 +2054,7 @@ class _pglSessionGraph(QGraphicsView):
             back.setPos(self.MARGIN, self.MARGIN)
             self.scene().addItem(back)
             top = self.MARGIN + back.HEIGHT + self.VGAP
+            header = None
             runWidth, scanWidth, height = _pglRunBox.WIDTH, _pglScanBox.WIDTH, _pglRunBox.HEIGHT
             scanLeft = self.MARGIN + runWidth + self.HGAP
             # matched rows are framed, so leave room between rows for the frames
@@ -1975,6 +2064,8 @@ class _pglSessionGraph(QGraphicsView):
                 header = _pglMenuBox(scanWidth, dict(self.SCAN_MODES)[self.scanMode], "Show all of the session's MRI scans, or only those matched to runs")
                 header.setPos(scanLeft, self.MARGIN)
                 self.scene().addItem(header)
+            # the top row stays in view as the runs and scans scroll
+            self.pinTop([back, header], gap=self.VGAP - 2)
 
             if scans is None or scans["state"] != "done" or scans["note"]:
                 rows = [(row, None, False) for row in range(len(records))]
@@ -2152,7 +2243,7 @@ class _pglLogsBox(_pglBox):
                          f"The output #{actionIndex} saved (its own, and that of any commands it ran)\nClick for its action's details; double-click to show the logs")
 
 
-class _pglHistoryGraph(QGraphicsView):
+class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
     """A session's history: its actions top to bottom in the order they ran,
     with arrows down from each to the next, and the products each made (and
     its command logs) in boxes to its right.
@@ -2186,6 +2277,8 @@ class _pglHistoryGraph(QGraphicsView):
         self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.setFrameShape(QGraphicsView.NoFrame)
         self.setBackgroundBrush(QColor("#1e1f22"))
+        # Save and Revert, and a list's back box, heading and dropdown, stay in view as the boxes scroll (pinTop)
+        self.initPinned()
 
     # =====================================================================
     def mousePressEvent(self, event):
@@ -2222,6 +2315,7 @@ class _pglHistoryGraph(QGraphicsView):
     # =====================================================================
     def showMessage(self, text):
         """Clear the boxes and show text instead (e.g. "Loading the history…")."""
+        self.clearPinned()
         self.scene().clear()
         if text:
             item = QGraphicsSimpleTextItem(text)
@@ -2233,8 +2327,9 @@ class _pglHistoryGraph(QGraphicsView):
     # =====================================================================
     def fitScene(self):
         """Scroll over the drawing plus a margin, keeping the origin at the top left."""
-        bounds = self.scene().itemsBoundingRect()
+        bounds = self.contentBounds()
         self.scene().setSceneRect(QRectF(0, 0, bounds.right() + self.MARGIN, bounds.bottom() + self.MARGIN))
+        self.placePinned()
 
     # =====================================================================
     def addArrow(self, points, color, width=1.4):
@@ -2274,6 +2369,7 @@ class _pglHistoryGraph(QGraphicsView):
             for index, button in enumerate(buttons):
                 button.setPos(left + index * (half + self.VGAP), y)
                 self.scene().addItem(button)
+            self.pinTop(buttons)
             y += _pglButtonBox.HEIGHT + self.VGAP + 6
         for entry in entries:
             # actions waiting to run (a checkpoint saved part way) come after those that ran
@@ -2669,7 +2765,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
                 self.dragGhost.setFlag(QGraphicsItem.ItemIsSelectable, False)
                 self.dragGhost.setAcceptHoverEvents(False)
                 self.dragGhost.setOpacity(0.75)
-                self.dragGhost.setZValue(10)
+                self.dragGhost.setZValue(_pglPinnedTop.PINNEDZ + 10)
                 self.dragOffset = self.mapToScene(self.dragStart) - self.dragItem.pos()
                 self.scene().addItem(self.dragGhost)
                 QApplication.setOverrideCursor(Qt.ClosedHandCursor)
@@ -2770,12 +2866,15 @@ class _pglCatalogGraph(_pglHistoryGraph):
             button.setPos(rightX + index * (half + self.VGAP), y)
             self.scene().addItem(button)
         y += backBox.HEIGHT + self.VGAP + 4
+        # the top rows (back, Save and Revert, the headings, and a column's dropdown) stay in view as the columns scroll
+        pinned = [backBox, *buttons]
 
         def addText(text, color, left, top):
             item = QGraphicsSimpleTextItem(text)
             item.setBrush(QColor(color))
             item.setPos(left + 2, top)
             self.scene().addItem(item)
+            pinned.append(item)
             return top + item.boundingRect().height() + self.VGAP
         y = addText(heading, "#eaecef", x, y)
         top = y
@@ -2791,6 +2890,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
             addBox.WIDTH = self.SESSIONWIDTH
             sequence.append(addBox)
         firstHeading = True
+        if sequence and isinstance(sequence[0], _pglMenuBox): pinned.append(sequence[0])
         for box in sequence:
             if isinstance(box, str):
                 # a line between groups, then the group's heading
@@ -2800,6 +2900,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
                     y += 8
                 firstHeading = False
                 y = addText(box, "#9aa0a6", x, y + 2)
+                pinned.pop()  # a group's heading scrolls with its group
                 continue
             box.setPos(x, y)
             self.scene().addItem(box)
@@ -2821,6 +2922,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
                     self.scene().addItem(gap)
             previous = box
             y += box.HEIGHT + self.STEP
+        self.pinTop(pinned)
         self.fitScene()
 
     # =====================================================================
@@ -2833,10 +2935,13 @@ class _pglCatalogGraph(_pglHistoryGraph):
         self.showMessage("")
         self.dropTypes = ()
         x, y = self.MARGIN, self.MARGIN
+        # the back box and heading stay in view as the boxes scroll
+        pinned = []
         if back is not None:
             backBox = _pglBackBox(*back)
             backBox.setPos(x, y)
             self.scene().addItem(backBox)
+            pinned.append(backBox)
             y += backBox.HEIGHT + self.VGAP + 4
         for text, color in ((heading, "#eaecef"), (message, "#9aa0a6")):
             if not text: continue
@@ -2844,7 +2949,9 @@ class _pglCatalogGraph(_pglHistoryGraph):
             item.setBrush(QColor(color))
             item.setPos(x + 2, y)
             self.scene().addItem(item)
+            if text is heading: pinned.append(item)
             y += item.boundingRect().height() + self.VGAP
+        self.pinTop(pinned)
         addBox = _pglAddBox(*add) if add is not None else None
         sequence = list(boxes)
         if addBox is not None: sequence.insert(0 if addFirst else len(sequence), addBox)
