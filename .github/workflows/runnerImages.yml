@@ -1,0 +1,91 @@
+# Build the containers runs on Sherlock run in (container/Dockerfile) and publish them to GitHub's container registry as
+# ghcr.io/<owner>/pgl-runner and ghcr.io/<owner>/pgl-runner-freesurfer, each tagged by what it is built from
+# (python3 scripts/makeEnvironments.py --runner-images, which pglActionRunnerSherlock uses too). Only images whose tag is not
+# published yet are built, so a push that changes nothing they are built from finishes in a minute.
+#
+# Sherlock downloads them without logging in to GitHub, so each package must be public: after its first build, open it
+# (the repository's Packages, or github.com/<owner>?tab=packages), Package settings, Change visibility: Public. Once per package.
+name: Runner images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - container/**
+      - install.py
+      - scripts/makeEnvironments.py
+      - pgl/pglExternalTools.py
+      - .github/workflows/runnerImages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# one build at a time: a second waits, then finds what the first published
+concurrency:
+  group: runner-images
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GitHub's container registry
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+
+      # each image not published yet, as a line "name target tag" in missing.txt
+      - name: Find the images to build
+        id: plan
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          : > missing.txt
+          python3 scripts/makeEnvironments.py --runner-images > images.txt
+          while read -r name target tag; do
+            if docker manifest inspect "ghcr.io/$owner/$name:$tag" > /dev/null 2>&1; then
+              echo "ghcr.io/$owner/$name:$tag is published"
+            else
+              echo "ghcr.io/$owner/$name:$tag is to be built"
+              echo "$name $target $tag" >> missing.txt
+            fi
+          done < images.txt
+          echo "build=$([ -s missing.txt ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      # FreeSurfer's package is about 11 GB and installs to about 18 GB before it is trimmed: Docker's storage goes on the larger
+      # disk at /mnt, and the runner's unused toolchains are removed from the system disk
+      - name: Make room
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          df -h / /mnt
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+          sudo docker system prune -af > /dev/null
+          sudo systemctl stop docker
+          sudo mkdir -p /mnt/docker /etc/docker
+          if [ -s /etc/docker/daemon.json ]; then sudo cp /etc/docker/daemon.json /tmp/daemon.json; else echo '{}' > /tmp/daemon.json; fi
+          jq '. + {"data-root": "/mnt/docker"}' /tmp/daemon.json | sudo tee /etc/docker/daemon.json > /dev/null
+          sudo systemctl start docker
+          df -h / /mnt
+
+      # built in turn, so the image with FreeSurfer reuses the layers of the one without
+      - name: Build and publish
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          while read -r name target tag; do
+            image="ghcr.io/$owner/$name:$tag"
+            echo "::group::Build $image (target $target)"
+            docker build --file container/Dockerfile --target "$target" --build-arg "SOURCE=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --tag "$image" .
+            echo "::endgroup::"
+            docker push "$image"
+            echo "Published $image"
+            df -h /mnt
+          done < missing.txt

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Generate the Conda environment specification for PGL."""
+"""Generate the Conda environment specification for PGL, and name the container images action runs on clusters run in."""
 
+import ast
+import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -148,7 +152,50 @@ def renderEnvironment(*, omit=()):
 # ========================================================================
 # Write the portable spec for direct Conda use
 # ========================================================================
+# The container images runs on Sherlock run in (container/Dockerfile)
+# ========================================================================
+# what the images are built from: a change to any of these (in a commit) makes new images, with new tags
+RUNNER_IMAGE_DEFINITION = ["container", "install.py", "scripts/makeEnvironments.py"]
+# each image: its name, the Dockerfile stage (target) it is built from, and whether it has FreeSurfer
+RUNNER_IMAGES = [("pgl-runner", "pgl", False), ("pgl-runner-freesurfer", "pgl-freesurfer", True)]
+
+
+# ========================================================================
+def runnerImages(commit="HEAD", root=ROOT):
+    """The runner images of a commit of the git checkout root: [(name, Dockerfile target, tag)]. Each tag is a hash of what the image
+    is built from: the git objects of RUNNER_IMAGE_DEFINITION at commit and, for an image with FreeSurfer, the FreeSurfer version PGL
+    uses there (pglFreeSurfer.version). pglActionRunnerSherlock and the workflow that builds the images (.github/workflows/runnerImages.yml,
+    with --runner-images) both name images with this, so they agree."""
+    def git(*arguments):
+        result = subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=60)
+        if result.returncode != 0: raise ValueError(f"The runner images could not be named from commit {commit} ({' '.join(arguments)}: {result.stderr.strip()}): it predates them, or is not in {root}.")
+        return result.stdout
+
+    objects = [git("rev-parse", f"{commit}:{path}").strip() for path in RUNNER_IMAGE_DEFINITION]
+    images = []
+    for name, target, hasFreeSurfer in RUNNER_IMAGES:
+        parts = objects + ([f"freesurfer {freeSurferVersion(git('show', f'{commit}:pgl/pglExternalTools.py'))}"] if hasFreeSurfer else [])
+        images.append((name, target, hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]))
+    return images
+
+
+# ========================================================================
+def freeSurferVersion(source):
+    """The FreeSurfer version PGL uses (pglFreeSurfer.version), read from the source of pgl/pglExternalTools.py without importing it."""
+    for node in ast.parse(source).body:
+        if not (isinstance(node, ast.ClassDef) and node.name == "pglFreeSurfer"): continue
+        for statement in node.body:
+            if isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "version" for target in statement.targets):
+                if isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str): return statement.value.value
+    raise ValueError("pglFreeSurfer.version was not found in pgl/pglExternalTools.py.")
+
+
+# ========================================================================
 def main():
+    # --runner-images [commit]: the runner images, one "name target tag" line each (for .github/workflows/runnerImages.yml)
+    if sys.argv[1:2] == ["--runner-images"]:
+        for image in runnerImages(*sys.argv[2:3]): print(*image)
+        return
     path = ROOT / "pgl.yml"
     contents = renderEnvironment(omit={"macos"})
     if path.exists() and path.read_text(encoding="utf-8") == contents:
