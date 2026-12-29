@@ -3,6 +3,10 @@
 # (python3 scripts/makeEnvironments.py --runner-images, which pglActionRunnerSherlock uses too). Only images whose tag is not
 # published yet are built, so a push that changes nothing they are built from finishes in a minute.
 #
+# Each is published twice: as a Docker image (<tag>), and as the Apptainer image (.sif) made from it (<tag>-sif, an ORAS artifact;
+# pglActionRunnerSherlock.SIF_TAG_SUFFIX), which is what Sherlock downloads. Made here, not on Sherlock, as Sherlock's mksquashfs
+# crashes (exit status 139) making these images.
+#
 # Sherlock downloads them without logging in to GitHub, so each package must be public: after its first build, open it
 # (the repository's Packages, or github.com/<owner>?tab=packages), Package settings, Change visibility: Public. Once per package.
 name: Runner images
@@ -40,28 +44,37 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: echo "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
 
-      # each image not published yet, as a line "name target tag" in missing.txt
+      # each Docker image not published yet, as a line "name target tag" in missing.txt; each Apptainer image, "name tag" in sifs.txt
       - name: Find the images to build
         id: plan
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
           owner="${GITHUB_REPOSITORY_OWNER,,}"
-          : > missing.txt
+          # whether repository ($1) has tag $2 (a Docker image or an ORAS artifact), asked of the registry
+          published() {
+            token="$(curl -fsS -u "$ACTOR:$TOKEN" "https://ghcr.io/token?scope=repository:$1:pull" | jq -r .token)" || return 1
+            curl -fsS -o /dev/null -I -H "Authorization: Bearer $token" \
+              -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/$1/manifests/$2"
+          }
+          : > missing.txt; : > sifs.txt
           python3 scripts/makeEnvironments.py --runner-images > images.txt
           while read -r name target tag; do
-            if docker manifest inspect "ghcr.io/$owner/$name:$tag" > /dev/null 2>&1; then
-              echo "ghcr.io/$owner/$name:$tag is published"
-            else
-              echo "ghcr.io/$owner/$name:$tag is to be built"
-              echo "$name $target $tag" >> missing.txt
-            fi
+            if published "$owner/$name" "$tag"; then echo "ghcr.io/$owner/$name:$tag is published"
+            else echo "ghcr.io/$owner/$name:$tag is to be built"; echo "$name $target $tag" >> missing.txt; fi
+            if published "$owner/$name" "$tag-sif"; then echo "ghcr.io/$owner/$name:$tag-sif is published"
+            else echo "ghcr.io/$owner/$name:$tag-sif is to be made"; echo "$name $tag" >> sifs.txt; fi
           done < images.txt
           echo "build=$([ -s missing.txt ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "sif=$([ -s sifs.txt ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       # FreeSurfer's package is about 11 GB and installs to about 18 GB before it is trimmed: Docker's storage goes on the larger
       # disk at /mnt, and the runner's unused toolchains are removed from the system disk
       - name: Make room
-        if: steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true' || steps.plan.outputs.sif == 'true'
         run: |
           set -euo pipefail
           df -h / /mnt
@@ -89,3 +102,41 @@ jobs:
             echo "Published $image"
             df -h /mnt
           done < missing.txt
+          # the Apptainer images are made from the published ones: Docker's copies are not needed now
+          docker system prune -af > /dev/null
+
+      - name: Install Apptainer
+        if: steps.plan.outputs.sif == 'true'
+        run: |
+          set -euo pipefail
+          sudo add-apt-repository -y ppa:apptainer/ppa
+          sudo apt-get update -q
+          sudo apt-get install -y -q apptainer
+          apptainer --version
+
+      # made as root (Ubuntu's AppArmor keeps Apptainer from making them without), its working files on the larger disk
+      - name: Make and publish the Apptainer images
+        if: steps.plan.outputs.sif == 'true'
+        env:
+          APPTAINER_DOCKER_USERNAME: ${{ github.actor }}
+          APPTAINER_DOCKER_PASSWORD: ${{ github.token }}
+          APPTAINER_TMPDIR: /mnt/apptainer-tmp
+          APPTAINER_CACHEDIR: /mnt/apptainer-cache
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "$APPTAINER_DOCKER_PASSWORD" | apptainer registry login --username "$APPTAINER_DOCKER_USERNAME" --password-stdin oras://ghcr.io
+          while read -r name tag; do
+            sif="/mnt/$name-$tag.sif"
+            echo "::group::Make $sif from ghcr.io/$owner/$name:$tag"
+            sudo mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
+            sudo --preserve-env=APPTAINER_DOCKER_USERNAME,APPTAINER_DOCKER_PASSWORD,APPTAINER_TMPDIR,APPTAINER_CACHEDIR \
+              apptainer build --force "$sif" "docker://ghcr.io/$owner/$name:$tag"
+            sudo rm -rf "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
+            echo "::endgroup::"
+            ls -lh "$sif"
+            apptainer push "$sif" "oras://ghcr.io/$owner/$name:$tag-sif"
+            echo "Published ghcr.io/$owner/$name:$tag-sif"
+            sudo rm -f "$sif"
+            df -h /mnt
+          done < sifs.txt

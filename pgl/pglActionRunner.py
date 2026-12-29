@@ -2027,13 +2027,12 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     CONTAINERS = {"PGL": "pgl-runner", "PGL with FreeSurfer": "pgl-runner-freesurfer"}
     CONTAINER_TOOLS = {"PGL": ("dcm2niix", "afni", "glmsingle"), "PGL with FreeSurfer": ("dcm2niix", "afni", "glmsingle", "freesurfer")}
     DEFAULT_CONTAINER = "PGL"
-    # where the images are published (.github/workflows/runnerImages.yml)
+    # where the images are published (.github/workflows/runnerImages.yml): each as a Docker image (<tag>) and as the Apptainer image
+    # made from it (<tag> + SIF_TAG_SUFFIX, an ORAS artifact), which Setup downloads (Sherlock's mksquashfs crashes making these images)
     IMAGE_REGISTRY = "ghcr.io/justingardner"
+    SIF_TAG_SUFFIX = "-sif"
     # the Slurm job that downloads an image (Setup): its limits; images kept besides the newest KEEP_IMAGES of each: those used in KEEP_DAYS
     PULL_TIME, PULL_CPUS, PULL_MEMORY = "2:00:00", 4, "16G"
-    # nodes the download asks for when its partition has them: Apptainer's mksquashfs crashes (exit status 139) on Sherlock's older
-    # Intel nodes as it makes the image, and not on its AMD ones
-    PULL_FEATURE = "CPU_MNF:AMD"
     KEEP_IMAGES = 2
     partition = Unicode("normal", help="Slurm partition the job runs in (e.g. normal, or your group's)")
     timeLimit = Unicode("12:00:00", help="Longest the job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
@@ -2230,24 +2229,24 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
     # =====================================================================
     @classmethod
     def _imageReference(cls, commit, container=None):
-        """Where the container's image for commit is published: registry/name:tag."""
+        """Where the Apptainer image of the container for commit is published (downloaded with oras://): registry/name:tag-sif."""
         name, tag = cls._image(commit, container)
-        return f"{cls.IMAGE_REGISTRY}/{name}:{tag}"
+        return f"{cls.IMAGE_REGISTRY}/{name}:{tag}{cls.SIF_TAG_SUFFIX}"
 
     # =====================================================================
     @classmethod
     def _imagePublished(cls, commit, container=None):
-        """Whether the container's image for commit can be downloaded without logging in (True), cannot (False: not built yet, or its package
-        is not public), or None if that cannot be told from here (e.g. no network). Asked of the registry over HTTPS."""
+        """Whether the container's image for commit (_imageReference) can be downloaded without logging in (True), cannot (False: not
+        built yet, or its package is not public), or None if that cannot be told from here (e.g. no network). Asked of the registry over HTTPS."""
         import urllib.error
         import urllib.request
-        name, tag = cls._image(commit, container)
-        registry, _, owner = cls.IMAGE_REGISTRY.partition("/")
+        repository, _, tag = cls._imageReference(commit, container).rpartition(":")
+        registry, _, path = repository.partition("/")
         accept = ("application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
                   "application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json")
         try:
-            with urllib.request.urlopen(f"https://{registry}/token?scope=repository:{owner}/{name}:pull", timeout=15) as response: token = json.load(response)["token"]
-            request = urllib.request.Request(f"https://{registry}/v2/{owner}/{name}/manifests/{tag}", method="HEAD", headers={"Authorization": f"Bearer {token}", "Accept": accept})
+            with urllib.request.urlopen(f"https://{registry}/token?scope=repository:{path}:pull", timeout=15) as response: token = json.load(response)["token"]
+            request = urllib.request.Request(f"https://{registry}/v2/{path}/manifests/{tag}", method="HEAD", headers={"Authorization": f"Bearer {token}", "Accept": accept})
             with urllib.request.urlopen(request, timeout=15): return True
         except urllib.error.HTTPError as error:
             return False if error.code in (401, 403, 404) else None
@@ -2279,10 +2278,10 @@ export APPTAINER_TMPDIR="${L_SCRATCH_JOB:-${SCRATCH:-$HOME}/pgl/apptainer-tmp}" 
 mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
 echo "Downloading $reference into $image (on $(hostname)) ..."
 part="$images/$imageName.download.sif"
-"$apptainer" pull --force "$part" "docker://$reference"
+"$apptainer" pull --force "$part" "oras://$reference"
 status=$?
-# mksquashfs sometimes crashes as the image is made; once more, from the layers just downloaded (in the cache)
-if [ "$status" -ne 0 ]; then echo "Trying once more (exit status $status) ..."; "$apptainer" pull --force "$part" "docker://$reference"; status=$?; fi
+# once more, should the download have been cut off
+if [ "$status" -ne 0 ]; then echo "Trying once more (exit status $status) ..."; "$apptainer" pull --force "$part" "oras://$reference"; status=$?; fi
 rm -rf "$APPTAINER_CACHEDIR"
 if [ "$status" -ne 0 ]; then rm -f "$part"; echo "The download failed (exit status $status)."; exit 3; fi
 mv -f "$part" "$image" && chmod g+r "$image"
@@ -2297,25 +2296,22 @@ exit 0
 
     # =====================================================================
     @classmethod
-    def _slurmJob(cls, host, script, arguments, label, *, partition, time, cpus, memory, feature=""):
+    def _slurmJob(cls, host, script, arguments, label, *, partition, time, cpus, memory):
         """Run a long script on Sherlock as a Slurm batch job (Sherlock's login nodes are not for heavy work), showing its output here as
         it goes, read once a minute (SLURM_CHECK_SECONDS) with the job's state; returns its exit status (None if this stopped following
-        it, e.g. Ctrl-C: it goes on there). feature: a node feature (Slurm --constraint) the job asks for if the partition has such nodes."""
+        it, e.g. Ctrl-C: it goes on there)."""
         import time as clock
         token = f"setup-{os.getpid()}-{int(clock.time() * 1000)}"
         delimiter = "PGL_JOB_SCRIPT_END"
         if delimiter in script: raise ValueError(f"A job script must not contain {delimiter}.")
         # the job's script, and a batch script running it that records its exit status (a job stopped by Slurm records none)
-        start = cls._remotePrelude + 'mkdir -p "$runner/jobs"; job="$runner/jobs/$1"; shift; partition="$1"; time="$2"; cpus="$3"; memory="$4"; feature="$5"; shift 5\n' + \
+        start = cls._remotePrelude + 'mkdir -p "$runner/jobs"; job="$runner/jobs/$1"; shift; partition="$1"; time="$2"; cpus="$3"; memory="$4"; shift 4\n' + \
             f"cat > \"$job.sh\" <<'{delimiter}'\n{script}\n{delimiter}\n" + r'''
 printf '#!/bin/sh\n/bin/sh "%s.sh" "$@"\necho $? > "%s.status"\n' "$job" "$job" > "$job.batch"
-# the feature asked for only if some of the partition's nodes have it (otherwise Slurm would refuse the job)
-constraint=""
-[ -n "$feature" ] && sinfo -h -p "$partition" -o %f 2>/dev/null | tr ',' '\n' | grep -qx "$feature" && constraint="--constraint=$feature"
 sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" --time="$time" --cpus-per-task="$cpus" --mem="$memory" \
-    ${constraint:+"$constraint"} --output="$job.log" --chdir="$HOME" "$job.batch" "$@"
+    --output="$job.log" --chdir="$HOME" "$job.batch" "$@"
 '''
-        result = cls._remote(host, start, [token, partition, time, str(cpus), memory, feature, *arguments], timeout=120)
+        result = cls._remote(host, start, [token, partition, time, str(cpus), memory, *arguments], timeout=120)
         jobID = result.stdout.strip().split(";")[0]
         if result.returncode != 0 or not jobID.isdigit():
             pglMessages.warning(f"{label} could not be submitted to Slurm on {host}: {(result.stderr or result.stdout).strip() or f'exit status {result.returncode}'}")
@@ -2392,11 +2388,10 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
                 pglMessages.warning(cls._unpublishedAdvice(commit, container))
                 return again()
             question = (f"Download the {container} container ({cls._imageReference(commit, container)}) into {facts.get('images')} on Sherlock? "
-                        f"It is a Slurm job in partition {partition} that takes 15-45 minutes (at most {cls.PULL_TIME}).")
+                        f"It is a Slurm job in partition {partition} that takes a few minutes, longer with FreeSurfer (at most {cls.PULL_TIME}).")
             if not cls._confirm(ask, question): return again()
             code = cls._slurmJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container), str(cls.KEEP_IMAGES), str(cls.KEEP_DAYS)],
-                                 f"Downloading the {container} container", partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY,
-                                 feature=cls.PULL_FEATURE)
+                                 f"Downloading the {container} container", partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY)
             if code is None: return False
             if code != 0:
                 pglMessages.warning(f"The {container} container could not be downloaded on {host}: see the output above.")
@@ -2472,7 +2467,7 @@ exit 0
         else:
             published = cls._imagePublished(commit, container)
             checks.append((False, "Container", f"{container} ({reference}) is not on Sherlock yet",
-                           cls._unpublishedAdvice(commit, container) if published is False else "Setup downloads it (a Slurm job, 15-45 minutes)."))
+                           cls._unpublishedAdvice(commit, container) if published is False else "Setup downloads it (a Slurm job of a few minutes, longer with FreeSurfer)."))
         if "freesurfer" in cls.CONTAINER_TOOLS[container] and not facts.get("fsLicense"):
             checks.append((None, "FreeSurfer license", f"{pglFreeSurfer.defaultLicenseFile} is not on Sherlock", "Setup copies yours there (or set FreeSurfer's license in External tools)."))
         return checks
