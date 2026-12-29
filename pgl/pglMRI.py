@@ -2857,38 +2857,63 @@ class pglMRI(pglActionable, pglHelp):
 
     # =====================================================================
     def _viewerROIs(self):
-        """The session's ROIs for the volume viewer (pglMRIROI._viewerRecord: names, color, voxels and stored transform), retrieving
-        their voxels from their products; an ROI that cannot be read is left out, with a warning."""
+        """The ROIs the volume viewer offers (pglMRIROI._viewerRecord: names, color, voxels, stored transform and what made them): this
+        session's, then those of the checkpoint holding its canonical anatomy when that is another one (_canonicalAnatomySession), each
+        with checkpoint, None for this session's, else that checkpoint's ID. Their voxels are retrieved from their products; an ROI that
+        cannot be read is left out, with a warning."""
+        sources = [(self, None)]
+        try:
+            found = self._canonicalAnatomySession()
+        except Exception as error:
+            pglMessages.warning(f"The canonical anatomy's ROIs are not offered in the viewer: {pglMessages.formatError(error)}", level=1)
+            found = None
+        if found is not None and found[0] is not self._getSession() and found[0].mri is not None: sources.append((found[0].mri, found[0].sessionID))
         rois = []
-        for group, names in self.listROIs().items():
-            for name in names:
-                try:
-                    with pglMessages.collectWarnings() as warnings:
-                        roi = self.getROI(group, name)
-                        if roi is not None: rois.append(roi._viewerRecord())
-                    if roi is None and warnings: raise ValueError(warnings[-1])
-                except Exception as error:
-                    pglMessages.warning(f"ROI {group}.{name} is not offered in the viewer: {pglMessages.formatError(error)}", level=1)
+        for mri, checkpoint in sources:
+            where = "" if checkpoint is None else f" of checkpoint {checkpoint}"
+            for group, names in mri.listROIs().items():
+                for name in names:
+                    try:
+                        with pglMessages.collectWarnings() as warnings:
+                            roi = mri.getROI(group, name)
+                            if roi is not None: rois.append({**roi._viewerRecord(), "checkpoint": checkpoint})
+                        if roi is None and warnings: raise ValueError(warnings[-1])
+                    except Exception as error:
+                        pglMessages.warning(f"ROI {group}.{name}{where} is not offered in the viewer: {pglMessages.formatError(error)}", level=1)
         return rois
+
+    # =====================================================================
+    # checkpoints loaded for their canonical anatomy, by (database name, session ID), so the viewer's ROIs and surfaces load one once.
+    # A saved checkpoint never changes, so a copy loaded earlier is the same; the last few are kept
+    _canonicalCheckpoints = {}
+
+    def _canonicalAnatomySession(self):
+        """The session holding the canonical anatomy and that anatomy's product IDs, (session, productIDs): this session when it holds
+        the canonical anatomy (getCanonicalSession), else the checkpoint it is aligned to (getAnatomyAlignment), loaded from its
+        database; None when it has neither. Keep the session while reading its products' files: they find their files through it."""
+        if self._holdsCanonical(): return self._getSession(), self.canonicalSession["productIDs"]
+        if self.anatomyAlignment is None: return None
+        anatomy = self.anatomyAlignment["anatomy"]
+        if anatomy.get("sessionID") is None: return self._getSession(), anatomy["productIDs"]
+        key = (anatomy.get("databaseName"), anatomy["sessionID"])
+        session = pglMRI._canonicalCheckpoints.pop(key, None)
+        if session is None:
+            from .pglDatabase import pglDatabase
+            session = pglDatabase.loadSession(anatomy["sessionID"], settingsName=anatomy.get("databaseName"))
+            if session is None: raise ValueError(f"Checkpoint {anatomy['sessionID']}, with the canonical anatomy, could not be loaded.")
+        # the most recently used last; the oldest beyond two go
+        pglMRI._canonicalCheckpoints[key] = session
+        for old in list(pglMRI._canonicalCheckpoints)[:-2]: pglMRI._canonicalCheckpoints.pop(old, None)
+        return session, anatomy["productIDs"]
 
     # =====================================================================
     def _canonicalAnatomyProducts(self):
         """The session holding the canonical anatomy and its products {anatomy, surfaces} (FreeSurfer or FastSurfer): (session, products),
         this session when it holds the canonical anatomy (getCanonicalSession), else the checkpoint it is aligned to (getAnatomyAlignment);
         None when it has neither. Keep the session while reading the products' files: they find their files through it."""
-        if self._holdsCanonical():
-            session, productIDs = self._getSession(), self.canonicalSession["productIDs"]
-        elif self.anatomyAlignment is not None:
-            anatomy = self.anatomyAlignment["anatomy"]
-            productIDs = anatomy["productIDs"]
-            if anatomy.get("sessionID") is None:
-                session = self._getSession()
-            else:
-                from .pglDatabase import pglDatabase
-                session = pglDatabase.loadSession(anatomy["sessionID"], settingsName=anatomy.get("databaseName"))
-                if session is None: raise ValueError(f"Checkpoint {anatomy['sessionID']}, with the canonical anatomy, could not be loaded.")
-        else:
-            return None
+        found = self._canonicalAnatomySession()
+        if found is None: return None
+        session, productIDs = found
         products = {}
         for name in ("anatomy", "surfaces"):
             products[name] = session.getProduct(productID=productIDs[name]) if productIDs.get(name) else None
@@ -8866,9 +8891,19 @@ class pglMRIROI:
 
     # ========================================================================
     def _viewerRecord(self):
-        """What the volume viewer needs to draw it (pglMRI._viewerROIs): names, color, its voxels and its stored transform."""
-        return {"group": self.group, "name": self.name, "label": self.label, "color": list(self.color), "coords": self.coords, "space": self.space,
-                "roi2space": np.asarray(next(iter(self._info["transforms"].values())), dtype=float)}
+        """What the volume viewer needs to draw it and describe it (pglMRI._viewerROIs): names, hemisphere, color, its voxels and stored
+        transform (roi2space), and where it came from: its product (productID, productName, productLabel), the action that made it
+        (made: action, version, date) and details (the simple values of its product's and its own metadata, e.g. the atlas)."""
+        product = self.product
+        with pglMessages.collectWarnings():
+            entry = product.getProducingAction()
+        made = None if entry is None else {"action": entry.actionName, "version": entry.actionVersion, "date": entry.runDateTime}
+        simple = (str, int, float, bool)
+        skip = {"schemaVersion", "label", "hemisphere", "color", "voxelCount", "file", "group", "command"}
+        details = {key: value for source in (product.metadata, self._info) for key, value in source.items() if isinstance(value, simple) and key not in skip}
+        return {"group": self.group, "name": self.name, "label": self.label, "hemisphere": self.hemisphere, "color": list(self.color), "coords": self.coords,
+                "space": self.space, "roi2space": np.asarray(next(iter(self._info["transforms"].values())), dtype=float), "voxelCount": self.voxelCount,
+                "productID": self.productID, "productName": product.name, "productLabel": product.label, "made": made, "details": details}
 
     # ========================================================================
     def __repr__(self):

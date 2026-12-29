@@ -1703,6 +1703,423 @@ class _pglSliderRow(QWidget):
 
 
 ###########################################################################
+# ROIs: default colors, the ROI dialog and the ROI panel
+###########################################################################
+# the colors ROIs are given by default, far apart from one another on a gray anatomy (picked so that touching ROIs differ)
+_ROI_PALETTE = ((0.93, 0.17, 0.17), (0.16, 0.56, 1.0), (1.0, 0.84, 0.0), (0.15, 0.78, 0.30), (0.71, 0.33, 0.96), (1.0, 0.50, 0.05),
+                (0.0, 0.86, 0.86), (1.0, 0.42, 0.76), (0.62, 0.88, 0.10), (0.58, 0.38, 0.20), (0.36, 0.36, 0.96), (0.55, 0.80, 1.0))
+
+
+# =========================================================================
+def _roiStem(roi):
+    """An ROI's name without its hemisphere (lV1 and rV1 are V1; lh.V1 and V1_rh too), so ROIs of both hemispheres can share a color.
+
+    The hemisphere recorded with the ROI (left or right) tells a prefix l or r
+    from a name that begins with one (lLO1 is LO1, but LO1 stays LO1).
+    """
+    import re
+    name, hemisphere = roi["name"], str(roi.get("hemisphere") or "").lower()
+    stripped = re.sub(r"^(?:lh|rh|left|right)[._-]|[._-](?:lh|rh|left|right)$", "", name, flags=re.IGNORECASE)
+    if stripped != name: return stripped
+    if hemisphere in ("left", "right") and len(name) > 1 and name[0] == hemisphere[0]: return name[1:]
+    if not hemisphere and re.match(r"^[lr][A-Z0-9]", name): return name[1:]
+    return name
+
+
+# =========================================================================
+def _labColors(rgb):
+    """sRGB colors (n, 3; 0-1) in CIE L*a*b* (D65), where distances follow how different colors look."""
+    rgb = np.asarray(rgb, dtype=float)
+    linear = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    xyz = linear @ np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]]).T / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], axis=-1)
+
+
+# =========================================================================
+def _roiNeighbors(rois, families):
+    """Which families of ROIs touch: pairs (a, b) of families[i] whose voxels are next to each other (26 neighbors) or overlap.
+
+    The ROIs of each space are put on one grid (its finest voxel size,
+    through each ROI's roi2space) and compared there.
+    """
+    pairs = set()
+    bySpace = {}
+    for index, roi in enumerate(rois):
+        if len(roi["coords"]): bySpace.setdefault(roi["space"], []).append(index)
+    # half of the 26 neighbors (the other half is the same pairs the other way round)
+    offsets = [offset for offset in np.ndindex(3, 3, 3) if offset > (1, 1, 1)]
+    for indices in bySpace.values():
+        step = min(float(np.linalg.norm(np.asarray(rois[index]["roi2space"], dtype=float)[:3, :3], axis=0).min()) for index in indices)
+        cells, labels = [], []
+        for index in indices:
+            matrix = np.asarray(rois[index]["roi2space"], dtype=float)
+            millimeters = np.asarray(rois[index]["coords"], dtype=float) @ matrix[:3, :3].T + matrix[:3, 3]
+            cells.append(np.rint(millimeters / step).astype(np.int64)); labels.append(np.full(len(millimeters), families[index] + 1, dtype=np.int32))
+        cells, labels = np.concatenate(cells), np.concatenate(labels)
+        cells -= cells.min(axis=0) - 1
+        shape = tuple(int(size) for size in cells.max(axis=0) + 2)
+        # ROIs far apart on a fine grid: too large a box to compare (they keep the colors they get without neighbors)
+        if math.prod(shape) > 64_000_000: continue
+        # each cell labeled with a family drawn there (where ROIs overlap, the last; overlaps are found below)
+        volume = np.zeros(shape, dtype=np.int32)
+        volume[tuple(cells.T)] = labels
+        for offset in offsets:
+            here = tuple(slice(max(0, 1 - o), shape[k] - max(0, o - 1)) for k, o in enumerate(offset))
+            there = tuple(slice(max(0, o - 1), shape[k] - max(0, 1 - o)) for k, o in enumerate(offset))
+            a, b = volume[here], volume[there]
+            touching = (a > 0) & (b > 0) & (a != b)
+            if touching.any():
+                for code in np.unique(a[touching].astype(np.int64) * 1_000_000 + b[touching]): pairs.add((int(code // 1_000_000) - 1, int(code % 1_000_000) - 1))
+        # ROIs that overlap (e.g. V1 of both hemispheres, and lV1): cells claimed by more than one family
+        order = np.lexsort(cells.T[::-1])
+        sortedCells, sortedLabels = cells[order], labels[order]
+        same = np.all(sortedCells[1:] == sortedCells[:-1], axis=1) & (sortedLabels[1:] != sortedLabels[:-1])
+        for code in np.unique(sortedLabels[:-1][same].astype(np.int64) * 1_000_000 + sortedLabels[1:][same]): pairs.add((int(code // 1_000_000) - 1, int(code % 1_000_000) - 1))
+    return {(a, b) if a < b else (b, a) for a, b in pairs if a != b}
+
+
+# =========================================================================
+def _roiContrastColors(rois, pairHemispheres=True):
+    """Default colors for ROIs (one (r, g, b) each), from _ROI_PALETTE, so that ROIs that touch look different.
+
+    With pairHemispheres, the ROIs of a group whose names differ only by
+    hemisphere (lV1, rV1 and V1: _roiStem) are one family with one color.
+    The families are colored most constrained first (the most colored
+    neighbors), then the largest (so the largest get the palette's first
+    colors), each with the palette color farthest (CIE L*a*b*) from its
+    neighbors' (any far enough counts as far), then the one used least, so
+    colors repeat only between ROIs apart.
+    """
+    keys = [(roi["group"], roi.get("checkpoint"), _roiStem(roi) if pairHemispheres else roi["name"]) for roi in rois]
+    familyOf = {key: number for number, key in enumerate(dict.fromkeys(keys))}
+    families = [familyOf[key] for key in keys]
+    neighbors, sizes = [set() for _ in familyOf], np.zeros(len(familyOf))
+    for a, b in _roiNeighbors(rois, families): neighbors[a].add(b); neighbors[b].add(a)
+    for index, roi in enumerate(rois): sizes[families[index]] += len(roi["coords"])
+    lab = _labColors(_ROI_PALETTE)
+    chosen, used = {}, np.zeros(len(_ROI_PALETTE))
+    remaining = set(range(len(familyOf)))
+    while remaining:
+        family = max(remaining, key=lambda f: (len({chosen[n] for n in neighbors[f] if n in chosen}), sizes[f], -f))
+        remaining.discard(family)
+        around = [chosen[n] for n in neighbors[family] if n in chosen]
+        distance = np.min(np.linalg.norm(lab[:, None] - lab[around][None], axis=-1), axis=1) if around else np.full(len(lab), np.inf)
+        color = min(range(len(lab)), key=lambda c: (-min(distance[c], 45.0), used[c], c))
+        chosen[family] = color
+        used[color] += 1
+    return [tuple(_ROI_PALETTE[chosen[family]]) for family in families]
+
+
+# =========================================================================
+def _swatchIcon(color, size=14):
+    """A square icon of a color ((r, g, b), 0-1), with a thin border."""
+    from PySide6.QtGui import QIcon, QPixmap
+    pixmap = QPixmap(size, size)
+    pixmap.fill(QColor("#6b7078"))
+    painter = QPainter(pixmap)
+    painter.fillRect(1, 1, size - 2, size - 2, QColor.fromRgbF(*[float(value) for value in color[:3]]))
+    painter.end()
+    return QIcon(pixmap)
+
+
+###########################################################################
+class _pglROIDialog(QDialog):
+    """The ROIs dialog (the ROIs button): which ROIs are drawn, each one's color, and their opacity.
+
+    The ROIs are listed by group, each checked to draw it, with its color
+    (click it to choose another) and its voxel count. A filter narrows the
+    list. With "Same color for both hemispheres", ROIs whose names differ only
+    by hemisphere (lV1, rV1 and V1) share their color, by default and when
+    one is changed. Reset colors gives every ROI its default color again,
+    chosen so that ROIs that touch look different. Changes show at once.
+    """
+    COLUMNS = ("ROI", "Color", "Voxels", "Label")
+
+    # =====================================================================
+    def __init__(self, viewer):
+        from PySide6.QtWidgets import QLineEdit, QTreeWidget
+        super().__init__(viewer)
+        self.viewer = viewer
+        self.setWindowTitle("ROIs")
+        self.setPalette(_pglTraitsDialog._darkPalette())
+        self.resize(460, 620)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+        self.filterEdit = QLineEdit(); self.filterEdit.setPlaceholderText("Filter by name or label"); self.filterEdit.setClearButtonEnabled(True)
+        self.filterEdit.textChanged.connect(self.applyFilter)
+        layout.addWidget(self.filterEdit)
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(len(self.COLUMNS)); self.tree.setHeaderLabels(list(self.COLUMNS))
+        self.tree.setRootIsDecorated(True); self.tree.setUniformRowHeights(True); self.tree.setAlternatingRowColors(False)
+        self.tree.header().setStretchLastSection(True)
+        self.tree.setToolTip("Check an ROI to draw it; click its color to choose another")
+        layout.addWidget(self.tree, stretch=1)
+        self.pairCheck = QCheckBox("Same color for both hemispheres (lV1, rV1 and V1)")
+        self.pairCheck.setToolTip("ROIs whose names differ only by hemisphere share their color: by default, and when one of them is given another")
+        layout.addWidget(self.pairCheck)
+        opacityRow = QHBoxLayout()
+        opacityRow.addWidget(QLabel("Opacity"))
+        self.opacitySlider = QSlider(Qt.Horizontal); self.opacitySlider.setRange(5, 100)
+        self.opacitySlider.setToolTip("How opaque the ROIs are drawn over the scan")
+        opacityRow.addWidget(self.opacitySlider, stretch=1)
+        layout.addLayout(opacityRow)
+        buttons = QHBoxLayout()
+        for text, tip, slot in (("Show all", "Draw every ROI listed (those the filter shows)", partial(self.showListed, True)),
+                                ("Hide all", "Draw none of the ROIs listed (those the filter shows)", partial(self.showListed, False)),
+                                ("Reset colors", "Give every ROI its default color again (touching ROIs look different)", self.viewer.resetROIColors)):
+            button = QPushButton(text); button.setToolTip(tip); button.setAutoDefault(False); button.clicked.connect(slot)
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        closeButton = QPushButton("Close"); closeButton.setAutoDefault(False); closeButton.clicked.connect(self.close)
+        buttons.addWidget(closeButton)
+        layout.addLayout(buttons)
+        self.items, self.applying = {}, False
+        self.fill()
+        self.tree.itemChanged.connect(self.itemChanged)
+        self.tree.itemClicked.connect(self.itemClicked)
+        self.pairCheck.toggled.connect(self.viewer.setPairHemispheres)
+        self.opacitySlider.valueChanged.connect(lambda value: self.viewer.setROIOpacity(value / 100))
+        self.sync()
+
+    # =====================================================================
+    def fill(self):
+        """One item per group (from this session, or the checkpoint with the canonical anatomy), with its ROIs under it."""
+        from PySide6.QtWidgets import QTreeWidgetItem
+        groups = {}
+        for index, roi in enumerate(self.viewer.rois): groups.setdefault((roi["group"], roi.get("checkpoint")), []).append(index)
+        for (group, checkpoint), indices in groups.items():
+            parent = QTreeWidgetItem([group if checkpoint is None else f"{group} (checkpoint {checkpoint})", "", "", f"{len(indices)} ROIs"])
+            parent.setFlags(parent.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
+            parent.setToolTip(0, "This session's ROIs" if checkpoint is None else f"ROIs of checkpoint {checkpoint}, which holds the canonical anatomy this session is aligned to")
+            self.tree.addTopLevelItem(parent)
+            for index in indices:
+                roi = self.viewer.rois[index]
+                count = roi.get("voxelCount", len(roi["coords"]))
+                item = QTreeWidgetItem([roi["name"], "", f"{count:,}", roi.get("label") or ""])
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setData(0, Qt.UserRole, index)
+                item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
+                item.setToolTip(1, "Click to choose its color")
+                parent.addChild(item)
+                self.items[index] = item
+            parent.setExpanded(True)
+        # each column as wide as what it shows (a group's name, an ROI's checkbox and name), the label taking the rest
+        header = self.tree.header()
+        for column in range(3): header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+
+    # =====================================================================
+    def sync(self):
+        """Show the viewer's state: which ROIs are drawn, their colors, the opacity and whether hemispheres share colors."""
+        with QSignalBlocker(self.tree):
+            for index, item in self.items.items():
+                item.setCheckState(0, Qt.Checked if index in self.viewer.roiShown else Qt.Unchecked)
+                item.setIcon(1, _swatchIcon(self.viewer.roiColor(index)))
+        with QSignalBlocker(self.pairCheck): self.pairCheck.setChecked(self.viewer.pairHemispheres)
+        with QSignalBlocker(self.opacitySlider): self.opacitySlider.setValue(int(round(self.viewer.roiAlpha * 100)))
+
+    # =====================================================================
+    def itemChanged(self, item, column):
+        """A check changed (an ROI's, or a group's, which checks each of its ROIs): draw the ROIs checked, once they have all changed."""
+        if column != 0 or self.applying: return
+        self.applying = True
+        QTimer.singleShot(0, self.applyChecks)
+
+    # =====================================================================
+    def applyChecks(self):
+        self.applying = False
+        self.viewer.setROIsShown({index for index, roiItem in self.items.items() if roiItem.checkState(0) == Qt.Checked})
+
+    # =====================================================================
+    def itemClicked(self, item, column):
+        """A click on an ROI's color: choose another."""
+        from PySide6.QtWidgets import QColorDialog
+        index = item.data(0, Qt.UserRole)
+        if column != 1 or index is None: return
+        roi = self.viewer.rois[index]
+        color = QColorDialog.getColor(QColor.fromRgbF(*self.viewer.roiColor(index)), self, f"Color of {roi['name']}")
+        if color.isValid(): self.viewer.setROIColor(index, (color.redF(), color.greenF(), color.blueF()))
+
+    # =====================================================================
+    def applyFilter(self, text):
+        """List only the ROIs whose name or label has text (ignoring case), and the groups that have one."""
+        text = text.strip().lower()
+        for row in range(self.tree.topLevelItemCount()):
+            parent = self.tree.topLevelItem(row)
+            anyShown = False
+            for child in range(parent.childCount()):
+                item = parent.child(child)
+                shown = not text or text in item.text(0).lower() or text in item.text(3).lower()
+                item.setHidden(not shown)
+                anyShown |= shown
+            parent.setHidden(not anyShown)
+
+    # =====================================================================
+    def showListed(self, shown):
+        """Show all or hide all: the ROIs the filter lists."""
+        listed = {index for index, item in self.items.items() if not item.isHidden() and not item.parent().isHidden()}
+        self.viewer.setROIsShown(self.viewer.roiShown | listed if shown else self.viewer.roiShown - listed)
+
+
+###########################################################################
+class _pglROIPanel(QWidget):
+    """The ROI tab of the side pane: an ROI chosen (or the one clicked in, with Follow the cursor) described, and a histogram of
+    its voxels' values in the shown scan (those of the overlay: tSNR, or another scan; with no overlay, the scan's own), with
+    arrows at its mean and median and thin lines one standard deviation either side of the mean."""
+    chosen = Signal(int)
+    goTo = Signal(int)
+
+    # =====================================================================
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("roiPanel")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(6)
+        top = QHBoxLayout(); top.setSpacing(6)
+        title = QLabel("ROI"); title.setObjectName("sectionTitle")
+        top.addWidget(title)
+        self.selector = CenteredComboBox(); self.selector.setObjectName("barSelector"); self.selector.displayFormat = "{}  ▾"
+        self.selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon); self.selector.setMinimumContentsLength(8)
+        self.selector.setToolTip("The ROI described below")
+        top.addWidget(self.selector, stretch=1)
+        self.goButton = QToolButton(); self.goButton.setText("Go to")
+        self.goButton.setToolTip("Draw the ROI and move the cursor into it, to its voxel nearest its center")
+        top.addWidget(self.goButton)
+        layout.addLayout(top)
+        self.followCheck = QCheckBox("Follow the cursor"); self.followCheck.setChecked(True)
+        self.followCheck.setToolTip("Clicking in an ROI drawn over the scan describes that ROI here")
+        layout.addWidget(self.followCheck)
+        # the description above (scrolled when long) and the histogram below, with a divider between them to drag
+        self.info = QLabel(); self.info.setObjectName("roiInfo"); self.info.setWordWrap(True); self.info.setTextFormat(Qt.RichText)
+        self.info.setTextInteractionFlags(Qt.TextSelectableByMouse); self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        infoScroll = QScrollArea(); infoScroll.setObjectName("roiScroll"); infoScroll.setWidgetResizable(True)
+        infoScroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); infoScroll.setFrameShape(QFrame.NoFrame)
+        infoScroll.setWidget(self.info)
+        histogram = QWidget(); histogram.setObjectName("roiPanel")
+        histogramLayout = QVBoxLayout(histogram); histogramLayout.setContentsMargins(0, 4, 0, 0); histogramLayout.setSpacing(4)
+        histogramTitle = QLabel("Histogram"); histogramTitle.setObjectName("sectionTitle")
+        histogramLayout.addWidget(histogramTitle)
+        self.histogramNote = QLabel(); self.histogramNote.setObjectName("note"); self.histogramNote.setWordWrap(True)
+        histogramLayout.addWidget(self.histogramNote)
+        self.canvasHolder = QVBoxLayout(); self.canvasHolder.setContentsMargins(0, 0, 0, 0)
+        histogramLayout.addLayout(self.canvasHolder, stretch=1)
+        self.split = QSplitter(Qt.Vertical); self.split.setChildrenCollapsible(False); self.split.setHandleWidth(6)
+        self.split.addWidget(infoScroll); self.split.addWidget(histogram)
+        self.split.setStretchFactor(1, 1)
+        layout.addWidget(self.split, stretch=1)
+        # the divider is placed (about 40% down) the first time the panel is tall enough
+        self.splitPlaced = False
+        self.canvas, self.axes = None, None
+        self.selector.currentIndexChanged.connect(lambda row: self.chosen.emit(self.selector.itemData(row)) if self.selector.itemData(row) is not None else None)
+        self.goButton.clicked.connect(lambda: self.goTo.emit(self.current()) if self.current() is not None else None)
+
+    # =====================================================================
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        height = self.split.height()
+        if not self.splitPlaced and height > 300:
+            self.split.setSizes([int(height * 0.4), height - int(height * 0.4)])
+            self.splitPlaced = True
+
+    # =====================================================================
+    def setROIs(self, entries):
+        """The ROIs to choose from: [(text, index, color)]."""
+        current = self.current()
+        with QSignalBlocker(self.selector):
+            self.selector.clear()
+            for text, index, color in entries: self.selector.addItem(_swatchIcon(color), text, index)
+            row = self.selector.findData(current)
+            self.selector.setCurrentIndex(row if row >= 0 else 0)
+
+    # =====================================================================
+    def current(self):
+        """The index (of the viewer's ROIs) of the ROI chosen, or None."""
+        return self.selector.currentData()
+
+    # =====================================================================
+    def choose(self, index):
+        """Choose the ROI index (as the user would, so the panel is redrawn)."""
+        row = self.selector.findData(index)
+        if row >= 0 and row != self.selector.currentIndex(): self.selector.setCurrentIndex(row)
+
+    # =====================================================================
+    def setInfo(self, rows):
+        """The ROI's description: [(label, value)], values as plain text."""
+        from html import escape
+        cells = "".join(f"<tr><td style='color:#9aa0a6; padding-right:10px; white-space:nowrap'>{escape(label)}</td><td style='color:#eaecef'>{escape(str(value))}</td></tr>" for label, value in rows)
+        self.info.setText(f"<table cellspacing='0' cellpadding='1'>{cells}</table>")
+
+    # =====================================================================
+    def ensureCanvas(self):
+        if self.canvas is not None: return
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        figure = Figure(facecolor="#1e1f22", layout="constrained")
+        self.canvas = FigureCanvasQTAgg(figure)
+        self.canvas.setMinimumHeight(120)
+        self.axes = figure.add_subplot(111)
+        self.canvasHolder.addWidget(self.canvas)
+
+    # =====================================================================
+    def showMessage(self, text):
+        """Text in place of a histogram (e.g. while tSNR is computed, or for a scan not aligned to the ROI)."""
+        self.histogramNote.setText(text)
+        if self.axes is not None:
+            self.axes.clear(); self.axes.set_axis_off()
+            self.canvas.draw_idle()
+
+    # =====================================================================
+    def showHistogram(self, values, *, label, note):
+        """A histogram of values (NaN left out), labeled label (its quantity and units) under a note saying what they are, with an
+        arrow and its value at the mean and at the median, and thin lines one standard deviation either side of the mean, each with
+        that standard deviation written along it."""
+        values = np.asarray(values, dtype=float).ravel()
+        finite = values[np.isfinite(values)]
+        if finite.size == 0:
+            self.showMessage(note + "\nNone of its voxels has a value.")
+            return
+        mean, median, sd = float(finite.mean()), float(np.median(finite)), float(finite.std())
+        left = values.size - finite.size
+        self.histogramNote.setText(note + f"\n{finite.size:,} voxels" + (f" ({left:,} without a value left out)" if left else "") + f": mean {mean:.4g}, median {median:.4g}, sd {sd:.4g}")
+        self.ensureCanvas()
+        axes = self.axes
+        axes.clear(); axes.set_axis_on()
+        axes.set_facecolor("#111214")
+        low, high = float(finite.min()), float(finite.max())
+        if high <= low: low, high = low - 0.5, high + 0.5
+        edges = np.histogram_bin_edges(finite, bins="auto", range=(low, high))
+        if len(edges) > 101: edges = np.linspace(low, high, 101)
+        counts, _, _ = axes.hist(finite, bins=edges, color="#4a8cff", alpha=0.9)
+        top = float(counts.max()) or 1.0
+        # room above the bars for the arrows and their numbers (inside the plot, so they do not squeeze it)
+        axes.set_ylim(0, top * 1.75)
+        span = edges[-1] - edges[0]
+        axes.set_xlim(min(edges[0], mean - sd) - 0.04 * span, max(edges[-1], mean + sd) + 0.04 * span)
+        # one standard deviation either side of the mean: thin lines, each with the standard deviation written along it, outside
+        for x, side in ((mean - sd, "right"), (mean + sd, "left")):
+            axes.axvline(x, color="#c9ccd1", linewidth=0.7)
+            axes.annotate(f"sd {sd:.3g}", xy=(x, top * 0.55), xytext=(-3 if side == "right" else 3, 0), textcoords="offset points", rotation=90,
+                          ha=side, va="center", color="#c9ccd1", fontsize=8, bbox={"facecolor": "#111214", "edgecolor": "none", "alpha": 0.6, "pad": 1})
+        # arrows at the mean and the median, their numbers above; when the two are close, the mean's number goes left and the median's right
+        close = abs(mean - median) < 0.12 * (axes.get_xlim()[1] - axes.get_xlim()[0])
+        for name, x, color, shift in (("mean", mean, "#f0c674", -1), ("median", median, "#7ee787", 1)):
+            offset = shift * 14 if close else 0
+            note = axes.annotate(f"{name}\n{x:.4g}", xy=(x, top * 1.02), xytext=(offset, 0.74), textcoords=("offset points", "axes fraction"), ha="center", va="bottom",
+                                 color=color, fontsize=8, arrowprops={"arrowstyle": "-|>", "color": color, "linewidth": 1.2, "shrinkA": 1, "shrinkB": 0})
+            note.set_in_layout(False)
+        axes.set_xlabel(label, color="#eaecef", fontsize=10)
+        axes.set_ylabel("Voxels (count)", color="#eaecef", fontsize=10)
+        axes.tick_params(colors="#9aa0a6", labelsize=9)
+        for spine in axes.spines.values(): spine.set_color("#6b7078")
+        axes.grid(True, color="#3a3d42", linewidth=0.6, axis="y")
+        axes.set_axisbelow(True)
+        self.canvas.draw_idle()
+
+
+###########################################################################
 # The viewer
 ###########################################################################
 class pglVolumeViewer(QDialog):
@@ -1734,8 +2151,26 @@ class pglVolumeViewer(QDialog):
             (colored over its contrast). Its value at the cursor (or
             pointer) shows in the line at the bottom (another scan's at its
             nearest voxel).
+        ROIs: the ROIs given (pglMRI._viewerROIs: the session's, and those of
+            the checkpoint holding its canonical anatomy) are chosen in a
+            dialog (the ROIs button), by group, each with its color (click it
+            to choose another) and drawn as colored voxels at the opacity
+            chosen there. By default touching ROIs get colors far apart, and
+            ROIs whose names differ only by hemisphere (lV1, rV1 and V1) share
+            one (unless unchecked). A scan shows them through its transform to
+            their space (scan2canonical), so it must be aligned to it.
+        Side pane: to the right of the views (the arrow on its divider, or
+            dragged; it can be pulled over the views, and from either end its
+            arrow opens it halfway). Its ROI tab describes an ROI (chosen, or
+            the one clicked in): what made it and when, its voxels and
+            volume on its own grid and in the shown scan, and a histogram of
+            its voxels' values in the shown scan (the overlay's, e.g. tSNR, or
+            with none the scan's own), with its mean and median marked by
+            arrows and lines one standard deviation either side of the mean.
+            Go to moves the cursor into it.
         Header: the scan's size, voxel size, orientation, qform and sform
-            (editable), and adjustments to them. Changes stay in this viewer.
+            (editable), and adjustments to them, in the side pane's Header
+            tab (the Header button opens it). Changes stay in this viewer.
         Time series: double click a point to show its voxel's value in every
             frame, in a panel that drops down from the top (the arrow on its
             divider closes and reopens it). While it is open it follows the
@@ -1756,15 +2191,23 @@ class pglVolumeViewer(QDialog):
     # the most tiles a montage of frames shows at once (every Nth frame beyond that)
     MAX_TILES = 400
     _openViewers = set()
+    # the application whose aboutToQuit closes the open viewers (closeOpenViewers), by id
+    _quitHookedApp = None
 
     # =====================================================================
     def __init__(self, volumes, *, names=None, title=None, parent=None, rois=None, surfaces=None):
         super().__init__(parent)
-        # ROIs that can be drawn over the scans: [{group, name, label, color, coords (its voxels), space, roi2space}] (pglMRI._viewerROIs);
-        # those shown, by index, their opacity, and (cached) each ROI's voxels in each scan and each scan's label volume of the ROIs shown
+        # ROIs that can be drawn over the scans: [{group, name, label, coords (its voxels), space, roi2space, checkpoint, made, ...}]
+        # (pglMRI._viewerROIs); those shown, by index, their opacity, and (cached) each ROI's voxels in each scan and each scan's
+        # label volume of the ROIs shown
         self.rois = list(rois or [])
         self.roiShown, self.roiAlpha = set(), 0.5
         self._roiVoxels, self._roiLabels = {}, {}
+        # ROI colors: by default chosen so touching ROIs differ (_roiContrastColors, worked out when first needed, with and without
+        # hemispheres sharing them), and those the user chose, by "group.name"; whether ROIs of both hemispheres share a color
+        self.pairHemispheres = True
+        self._roiDefaultColors, self.roiCustomColors = {}, {}
+        self.roiDialog = None
         # the canonical anatomy's surfaces (pglMRI._viewerSurfaces), each with a pglMRISurface (mesh) in its space; those shown (by index), and whether
         # as outlines on the slices and in the 3D view; and whether the 3D view shows the planes through the cursor
         self.surfaces = self.asSurfaces(surfaces)
@@ -1814,6 +2257,7 @@ class pglVolumeViewer(QDialog):
         self.refreshHeader()
         self.updateControls()
         self.render()
+        self.scheduleROIPanel()
 
     # =====================================================================
     @staticmethod
@@ -1826,6 +2270,21 @@ class pglVolumeViewer(QDialog):
         if hasattr(volume, "dataobj") and hasattr(volume, "header"): return _pglViewerVolume.fromImage(volume, name=name or "volume")
         if isinstance(volume, tuple) and len(volume) == 2: return _pglViewerVolume.fromArray(volume[0], volume[1], name=name or "volume")
         return _pglViewerVolume.fromArray(volume, name=name or "volume")
+
+    # =====================================================================
+    @classmethod
+    def closeOpenViewers(cls):
+        """Close every viewer open() opened, saving its preferences, and delete it now, while Qt still runs (on QApplication.aboutToQuit).
+
+        A viewer still open as the application quits would otherwise be deleted by Python as the process ends, its windows (the
+        ROIs dialog) after Qt has gone, crashing the application on quitting.
+        """
+        import shiboken6
+        for viewer in list(cls._openViewers):
+            if not shiboken6.isValid(viewer): continue
+            viewer.close()  # finished: its preferences saved, and it leaves _openViewers
+            shiboken6.delete(viewer)
+        cls._openViewers.clear()
 
     # =====================================================================
     @staticmethod
@@ -1852,6 +2311,10 @@ class pglVolumeViewer(QDialog):
         # keep a reference while the window is open, since nothing else may
         cls._openViewers.add(viewer)
         viewer.finished.connect(lambda result, viewer=viewer: cls._openViewers.discard(viewer))
+        # and close it as the application quits (e.g. the database viewer closed, or Cmd-Q, with this still open)
+        if cls._quitHookedApp != id(app):
+            app.aboutToQuit.connect(cls.closeOpenViewers)
+            cls._quitHookedApp = id(app)
         viewer.show()
         viewer.raise_()
         if created: app.exec()
@@ -1994,7 +2457,16 @@ class pglVolumeViewer(QDialog):
             QSlider::handle:horizontal { background: #eaecef; width: 14px; margin: -6px 0; border-radius: 7px; }
             QTableWidget { background-color: #2b2d31; color: #eaecef; gridline-color: #3a3d42; font-family: Menlo, Monaco, monospace; font-size: 12px; }
             QHeaderView::section { background-color: #26282c; color: #9aa0a6; border: none; }
-            QScrollArea#headerPanel, QWidget#headerContents, QWidget#timeSeriesPanel { background-color: #1e1f22; }
+            QScrollArea#headerPanel, QWidget#headerContents, QWidget#timeSeriesPanel, QScrollArea#roiScroll, QWidget#roiPanel { background-color: #1e1f22; }
+            QTabWidget#sidePanel, QTabWidget#sidePanel QTabBar { background-color: #26282c; }
+            QTabWidget#sidePanel::pane { border: none; }
+            QLabel#roiInfo { background-color: #1e1f22; font-size: 12px; }
+            QTabWidget#sidePanel::tab-bar { left: 0px; }
+            QTabWidget#sidePanel QTabBar::tab { background-color: #26282c; color: #9aa0a6; padding: 4px 16px; border: none; border-bottom: 2px solid #26282c; }
+            QTabWidget#sidePanel QTabBar::tab:selected { color: #eaecef; border-bottom: 2px solid #4a8cff; }
+            QTabWidget#sidePanel QTabBar::tab:hover { color: #eaecef; }
+            QTreeWidget { background-color: #2b2d31; color: #eaecef; border: 1px solid #3a3d42; font-size: 12px; }
+            QLineEdit { background-color: #2b2d31; color: #eaecef; border: 1px solid #6b7078; border-radius: 4px; padding: 3px 6px; }
             QLabel#seriesTitle { color: #eaecef; font-size: 12px; }
             QSplitter::handle { background-color: #3a3d42; }
             QSplitter::handle:hover { background-color: #4a4d53; }
@@ -2067,11 +2539,11 @@ class pglVolumeViewer(QDialog):
         def toggle(text, tip, checked):
             button = QToolButton(); button.setText(text); button.setCheckable(True); button.setChecked(checked); button.setToolTip(tip)
             return button
-        # ROIs: a menu of the ROIs given (by group), each checked to draw it as colored, half-transparent voxels
-        self.roiButton = QToolButton(); self.roiButton.setText("ROIs  ▾"); self.roiButton.setPopupMode(QToolButton.InstantPopup)
-        self.roiButton.setToolTip("Draw ROIs over the scan as colored, half-transparent voxels")
+        # ROIs: a dialog of the ROIs given (by group), each checked to draw it as colored, half-transparent voxels, with its color
+        self.roiButton = QToolButton(); self.roiButton.setText("ROIs…")
+        self.roiButton.setToolTip("Choose the ROIs drawn over the scan as colored voxels, and their colors")
         self.roiButton.setVisible(bool(self.rois))
-        self.buildROIMenu()
+        self.roiButton.clicked.connect(self.openROIDialog)
         # surfaces: a menu of the surfaces given, each checked to draw it, and whether to draw them as outlines on the slices
         self.surfaceButton = QToolButton(); self.surfaceButton.setPopupMode(QToolButton.InstantPopup)
         self.surfaceButton.setToolTip("Draw the canonical anatomy's white matter (yellow) and pial (red) surfaces as outlines on the slices and in the 3D view")
@@ -2079,7 +2551,7 @@ class pglVolumeViewer(QDialog):
         self.buildSurfaceMenu()
         self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
         self.headerButton = toggle("Header", "Show the scan's header, qform and sform, and alignment tools", False)
-        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlaySelector) + self.overlayControls + (self.roiButton, self.surfaceButton): bar.addWidget(widget)
+        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlaySelector) + self.overlayControls + (self.surfaceButton, self.roiButton): bar.addWidget(widget)
         # the overlay's colormap and opacity are greyed out until an overlay is chosen (always there, so the bar keeps its width)
         for widget in self.overlayControls: widget.setEnabled(False)
         bar.addStretch(1)
@@ -2105,17 +2577,34 @@ class pglVolumeViewer(QDialog):
         self.viewGrid = QGridLayout(self.viewArea)
         self.viewGrid.setContentsMargins(4, 4, 4, 4)
         self.viewGrid.setSpacing(4)
+        # every view is the view area's from the start (placeViews shows those the mode shows): one never shown would otherwise have
+        # no parent and be left for Python to delete as the process ends, after Qt has gone, crashing the application on quitting
+        for widget in list(self.sliceViews.values()) + [self.view3D, self.montage]: widget.setParent(self.viewArea); widget.hide()
         self.headerPanel = self.buildHeaderPanel()
-        # the header panel retracts to the right (the arrow on its divider, or the Header button), starting closed
+        # the side pane, to the right of the views: a tab describing an ROI (with ROIs given) and the header's. It retracts to the right
+        # (the arrow on its divider, or the Header button for the header), starting closed, and can be pulled over the views (as the
+        # database viewer's right pane: from either end its arrow opens it halfway)
+        from PySide6.QtWidgets import QTabWidget
+        self.sidePanel = QTabWidget(); self.sidePanel.setObjectName("sidePanel"); self.sidePanel.setDocumentMode(True)
+        # always the viewer's (hidden, without ROIs): a widget without a parent is left for Python to delete as the process ends,
+        # after Qt has gone, crashing the application on quitting
+        self.roiPanel = _pglROIPanel(self)
+        if self.rois: self.sidePanel.addTab(self.roiPanel, "ROI")
+        else: self.roiPanel.hide()
+        self.sidePanel.addTab(self.headerPanel, "Header")
+        self.sidePanel.tabBar().setVisible(self.sidePanel.count() > 1); self.sidePanel.tabBar().setDrawBase(False)
         # the computed overlay's colorbar, to the right of the views while an overlay is shown
         self.colorbar = _pglColorbar(); self.colorbar.hide()
         viewsAndColorbar = QWidget()
         viewsLayout = QHBoxLayout(viewsAndColorbar)
         viewsLayout.setContentsMargins(0, 0, 0, 0); viewsLayout.setSpacing(0)
         viewsLayout.addWidget(self.viewArea, stretch=1); viewsLayout.addWidget(self.colorbar)
-        self.splitter = _pglPaneSplitter(Qt.Horizontal, self.headerPanel, viewsAndColorbar, 440, paneName="header", workspaceName="the views", workspaceCollapsible=False)
+        self.splitter = _pglPaneSplitter(Qt.Horizontal, self.sidePanel, viewsAndColorbar, 440, paneName="side", workspaceName="the views")
         self.splitter.setSizes([1440, 0])
         self.splitter.updateTab()
+        # the ROI panel is redrawn (after changes settle) only while it shows
+        self.roiPanelTimer = QTimer(self); self.roiPanelTimer.setSingleShot(True); self.roiPanelTimer.setInterval(60)
+        self.roiPanelTimer.timeout.connect(self.refreshROIPanel)
         # a voxel's time series (double click a point) drops down from the top, full width; the arrow on its divider closes and reopens it
         self.timeSeries = _pglTimeSeriesPanel()
         self.seriesSplitter = _pglPaneSplitter(Qt.Vertical, self.timeSeries, self.splitter, 240, paneName="time series", workspaceName="the views", workspaceCollapsible=False)
@@ -2269,6 +2758,12 @@ class pglVolumeViewer(QDialog):
         self.headerButton.toggled.connect(self.headerToggled)
         self.splitter.tab.clicked.connect(self.syncHeaderButton)
         self.splitter.splitterMoved.connect(self.syncHeaderButton)
+        self.splitter.fillTab.clicked.connect(self.syncHeaderButton)
+        self.sidePanel.currentChanged.connect(self.syncHeaderButton)
+        # the ROI panel: redrawn when it comes into view, and for the ROI chosen
+        for signal in (self.splitter.tab.clicked, self.splitter.fillTab.clicked, self.splitter.splitterMoved, self.sidePanel.currentChanged, self.roiPanel.chosen):
+            signal.connect(self.scheduleROIPanel)
+        self.roiPanel.goTo.connect(self.goToROI)
         for view in self.sliceViews.values():
             view.picked.connect(self.picked)
             view.hovered.connect(self.hovered)
@@ -2346,7 +2841,10 @@ class pglVolumeViewer(QDialog):
         with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
         with QSignalBlocker(self.orientationSelector): self.orientationSelector.setCurrentIndex(self.orientationSelector.findData(self.montageOrientation))
         self.splitter.restorePane(self.preferences)
+        if self.preferences.value("side/tab") == "header" or not self.rois: self.sidePanel.setCurrentWidget(self.headerPanel)
         self.syncHeaderButton()
+        # the ROIs: their opacity, whether hemispheres share colors, the colors chosen and (by name) those drawn last time
+        self.restoreROIPreferences()
         # the time series panel keeps its height and its plot choices, but opens only when a point is double clicked (or by its arrow)
         self.timeSeries.setChoices(self.preferences.value("timeSeries/plot"), self.preferences.value("timeSeries/seriesRange"), self.preferences.value("timeSeries/fourierRange"))
         self.seriesSplitter.restorePane(self.preferences)
@@ -2371,6 +2869,14 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("overlay/colormap", self.overlayColormap)
         self.preferences.setValue("overlay/opacity", self.overlayAlpha)
         self.splitter.savePane(self.preferences)
+        self.preferences.setValue("side/tab", "header" if self.sidePanel.currentWidget() is self.headerPanel else "roi")
+        if self.rois:
+            import json
+            self.preferences.setValue("rois/opacity", self.roiAlpha)
+            self.preferences.setValue("rois/pairHemispheres", self.pairHemispheres)
+            self.preferences.setValue("rois/colors", json.dumps(self.roiCustomColors))
+            self.preferences.setValue("rois/shown", json.dumps(sorted({self.roiKey(index) for index in self.roiShown})))
+            self.preferences.setValue("rois/follow", self.roiPanel.followCheck.isChecked())
         self.seriesSplitter.savePane(self.preferences)
         self.preferences.setValue("timeSeries/plot", self.timeSeries.plotMode())
         self.preferences.setValue("timeSeries/seriesRange", self.timeSeries.choices["series"])
@@ -2386,14 +2892,22 @@ class pglVolumeViewer(QDialog):
     # +++++++++++++++++++++++++++++++ layout ++++++++++++++++++++++++++++++++
     # =====================================================================
     def headerToggled(self, checked):
-        """The Header button: open or close the header pane."""
-        if checked: self.splitter.showPane(minimumSize=400)
-        elif self.splitter.sizes()[self.splitter.paneIndex] > 0: self.splitter.togglePane()
+        """The Header button: open the side pane at the header, or close it."""
+        if checked:
+            self.sidePanel.setCurrentWidget(self.headerPanel)
+            self.splitter.showPane(minimumSize=400)
+        elif self.sidePaneOpen(): self.splitter.togglePane()
+        self.syncHeaderButton()
+
+    # =====================================================================
+    def sidePaneOpen(self):
+        """Whether the side pane (ROI and header) is open."""
+        return self.splitter.sizes()[self.splitter.paneIndex] > 0
 
     # =====================================================================
     def syncHeaderButton(self, *args):
-        """Keep the Header button showing whether the header pane is open (it can also be opened by its arrow or by dragging)."""
-        with QSignalBlocker(self.headerButton): self.headerButton.setChecked(self.splitter.sizes()[self.splitter.paneIndex] > 0)
+        """Keep the Header button showing whether the side pane is open at the header (it can also be opened by its arrow or by dragging)."""
+        with QSignalBlocker(self.headerButton): self.headerButton.setChecked(self.sidePaneOpen() and self.sidePanel.currentWidget() is self.headerPanel)
     # =====================================================================
     def placeViews(self):
         """Put the views the mode shows in the grid, and hide the rest."""
@@ -2461,6 +2975,7 @@ class pglVolumeViewer(QDialog):
         self.updateControls()
         self.render()
         self.updateTimeSeries()
+        self.scheduleROIPanel()
 
     # =====================================================================
     def setScan(self, index):
@@ -2481,6 +2996,7 @@ class pglVolumeViewer(QDialog):
         self.updateControls()
         self.render()
         self.updateTimeSeries()
+        self.scheduleROIPanel()
 
     # =====================================================================
     def positionChanged(self, worldAxis, value):
@@ -2543,6 +3059,7 @@ class pglVolumeViewer(QDialog):
         if isinstance(self.overlayChoice, str): self.requestStatistics(self.scanIndex)
         self.updateInfo()
         self.render()
+        self.scheduleROIPanel()
 
     # =====================================================================
     def syncOverlayChoices(self):
@@ -2604,6 +3121,7 @@ class pglVolumeViewer(QDialog):
         geometry = self.vol.sliceGeometry(view)
         self.setActiveView(view)
         self.setCursor(_pglViewerVolume.pixelToVoxel(geometry, col, row, self.cursor))
+        self.followCursorROI()
 
     # =====================================================================
     def hovered(self, view, pixel):
@@ -2760,6 +3278,7 @@ class pglVolumeViewer(QDialog):
         if isinstance(self.overlayChoice, str) and index == self.scanIndex:
             self.updateInfo()
             self.render()
+            self.scheduleROIPanel()
 
     # =====================================================================
     def seriesTitle(self, volume, voxel, values):
@@ -2785,6 +3304,7 @@ class pglVolumeViewer(QDialog):
             self.setCursor(_pglViewerVolume.pixelToVoxel(geometry, col, row, self.cursor))
         else:
             self.setScan(index)
+        self.followCursorROI()
 
     # =====================================================================
     def tileActivated(self, index):
@@ -3190,42 +3710,234 @@ class pglVolumeViewer(QDialog):
 
     # ++++++++++++++++++++++++++++++++ ROIs +++++++++++++++++++++++++++++++++
     # =====================================================================
-    def buildROIMenu(self):
-        """The ROIs menu: Show all and Hide all, then a submenu for each group with its ROIs (a color swatch beside each), checked when shown."""
-        from PySide6.QtGui import QAction, QIcon, QPixmap
-        from PySide6.QtWidgets import QMenu
-        menu = QMenu(self.roiButton)
-        menu.addAction("Show all", lambda: self.setROIsShown(range(len(self.rois))))
-        menu.addAction("Hide all", lambda: self.setROIsShown(()))
-        menu.addSeparator()
-        groups = {}
-        for index, roi in enumerate(self.rois): groups.setdefault(roi["group"], []).append(index)
-        self.roiActions = {}
-        for group, indices in groups.items():
-            submenu = menu.addMenu(group)
-            submenu.addAction("Show all", lambda indices=indices: self.setROIsShown(self.roiShown | set(indices)))
-            submenu.addAction("Hide all", lambda indices=indices: self.setROIsShown(self.roiShown - set(indices)))
-            submenu.addSeparator()
-            for index in indices:
-                roi = self.rois[index]
-                swatch = QPixmap(12, 12)
-                swatch.fill(QColor.fromRgbF(*[float(value) for value in roi["color"][:3]]))
-                action = QAction(QIcon(swatch), roi["name"] + (f"  ({roi['label']})" if roi.get("label") and roi["label"] != roi["name"] else ""), submenu)
-                action.setCheckable(True)
-                action.toggled.connect(lambda checked, index=index: self.setROIsShown(self.roiShown | {index} if checked else self.roiShown - {index}))
-                submenu.addAction(action)
-                self.roiActions[index] = action
-        self.roiButton.setMenu(menu)
+    def openROIDialog(self):
+        """The ROIs button: show the ROIs dialog (made the first time), over the viewer."""
+        if self.roiDialog is None: self.roiDialog = _pglROIDialog(self)
+        self.roiDialog.sync()
+        self.roiDialog.show(); self.roiDialog.raise_(); self.roiDialog.activateWindow()
+
+    # =====================================================================
+    def roiKey(self, index):
+        """An ROI's name in the saved preferences (the ROIs drawn, the colors chosen): group.name."""
+        roi = self.rois[index]
+        return f"{roi['group']}.{roi['name']}"
+
+    # =====================================================================
+    def defaultROIColors(self):
+        """Each ROI's default color, so that ROIs that touch look different (_roiContrastColors), with or without hemispheres sharing them."""
+        if self.pairHemispheres not in self._roiDefaultColors: self._roiDefaultColors[self.pairHemispheres] = _roiContrastColors(self.rois, self.pairHemispheres)
+        return self._roiDefaultColors[self.pairHemispheres]
+
+    # =====================================================================
+    def roiColor(self, index):
+        """An ROI's color, (r, g, b) from 0 to 1: the one chosen for it, else its default."""
+        custom = self.roiCustomColors.get(self.roiKey(index))
+        return tuple(custom) if custom is not None else self.defaultROIColors()[index]
+
+    # =====================================================================
+    def roiFamily(self, index):
+        """The ROIs that take the color chosen for ROI index: with hemispheres sharing colors, those of its group named the same but
+        for hemisphere (lV1, rV1 and V1: _roiStem); otherwise itself."""
+        if not self.pairHemispheres: return [index]
+        def key(roi): return roi["group"], roi.get("checkpoint"), _roiStem(roi)
+        return [other for other, roi in enumerate(self.rois) if key(roi) == key(self.rois[index])]
+
+    # =====================================================================
+    def setROIColor(self, index, color):
+        """Give ROI index (and with hemispheres sharing colors, those of the other hemispheres) a color, (r, g, b) from 0 to 1."""
+        for member in self.roiFamily(index): self.roiCustomColors[self.roiKey(member)] = [round(float(value), 4) for value in color[:3]]
+        self.roiColorsChanged()
+
+    # =====================================================================
+    def resetROIColors(self):
+        """Give every ROI its default color again."""
+        self.roiCustomColors = {}
+        self.roiColorsChanged()
+
+    # =====================================================================
+    def setPairHemispheres(self, pair):
+        """Whether ROIs whose names differ only by hemisphere share a color."""
+        self.pairHemispheres = bool(pair)
+        self.roiColorsChanged()
+
+    # =====================================================================
+    def roiColorsChanged(self):
+        """The ROIs' colors changed: redraw them, and the dialog's and the ROI panel's swatches."""
+        if self.roiDialog is not None: self.roiDialog.sync()
+        self.syncROIPanelChoices()
+        if self.roiShown: self.render()
+
+    # =====================================================================
+    def setROIOpacity(self, alpha):
+        """How opaque the ROIs are drawn (0.05 to 1)."""
+        self.roiAlpha = min(max(float(alpha), 0.05), 1.0)
+        if self.roiShown: self.render()
 
     # =====================================================================
     def setROIsShown(self, indices):
-        """Show the ROIs at indices (of self.rois), and only those."""
-        self.roiShown = set(indices)
-        for index, action in self.roiActions.items():
-            with QSignalBlocker(action): action.setChecked(index in self.roiShown)
-        self.roiButton.setText(f"ROIs ({len(self.roiShown)})  ▾" if self.roiShown else "ROIs  ▾")
+        """Draw the ROIs at indices (of self.rois), and only those."""
+        self.roiShown = {int(index) for index in indices if 0 <= int(index) < len(self.rois)}
+        self.roiButton.setText(f"ROIs ({len(self.roiShown)})…" if self.roiShown else "ROIs…")
+        if self.roiDialog is not None: self.roiDialog.sync()
         self.render()
         self.updateInfo()
+
+    # =====================================================================
+    def restoreROIPreferences(self):
+        """The ROIs' opacity, whether hemispheres share colors, the colors chosen, whether the ROI panel follows the cursor, and the
+        ROIs drawn last time (by group and name, so the same ROIs of another session are drawn too)."""
+        if not self.rois: return
+        import json
+        def flag(key):
+            value = self.preferences.value(key)
+            return None if value is None else value in (True, "true", "1", 1)
+        try:
+            self.roiAlpha = min(max(float(self.preferences.value("rois/opacity", self.roiAlpha)), 0.05), 1.0)
+        except (TypeError, ValueError):
+            pass
+        if flag("rois/pairHemispheres") is not None: self.pairHemispheres = flag("rois/pairHemispheres")
+        if flag("rois/follow") is not None: self.roiPanel.followCheck.setChecked(flag("rois/follow"))
+        try:
+            colors = json.loads(self.preferences.value("rois/colors") or "{}")
+            shown = set(json.loads(self.preferences.value("rois/shown") or "[]"))
+        except (TypeError, ValueError):
+            colors, shown = {}, set()
+        if isinstance(colors, dict): self.roiCustomColors = {key: [float(part) for part in value] for key, value in colors.items() if isinstance(value, list) and len(value) == 3}
+        self.roiShown = {index for index in range(len(self.rois)) if self.roiKey(index) in shown}
+        self.roiButton.setText(f"ROIs ({len(self.roiShown)})…" if self.roiShown else "ROIs…")
+        self.syncROIPanelChoices()
+        # the ROI panel starts at the first ROI drawn
+        if self.roiShown: self.roiPanel.choose(min(self.roiShown))
+
+    # =====================================================================
+    def syncROIPanelChoices(self):
+        """The ROI panel's list: every ROI, with its color (and its group when there are several)."""
+        if not self.rois: return
+        several = len({(roi["group"], roi.get("checkpoint")) for roi in self.rois}) > 1
+        entries = []
+        for index, roi in enumerate(self.rois):
+            text = (f"{roi['group']}{'' if roi.get('checkpoint') is None else ' (' + str(roi['checkpoint']) + ')'}." if several else "") + roi["name"]
+            if roi.get("label") and roi["label"] != roi["name"]: text += f" · {roi['label']}"
+            entries.append((text, index, self.roiColor(index)))
+        self.roiPanel.setROIs(entries)
+
+    # =====================================================================
+    def scheduleROIPanel(self, *args):
+        """Redraw the ROI panel once changes settle, if it shows (the side pane open at it)."""
+        if self.rois and self.sidePaneOpen() and self.sidePanel.currentWidget() is not self.headerPanel: self.roiPanelTimer.start()
+
+    # =====================================================================
+    def refreshROIPanel(self):
+        """Describe the ROI chosen in the ROI panel, and draw the histogram of its voxels' values in the shown scan."""
+        index = self.roiPanel.current()
+        if index is None: return
+        self.roiPanel.setInfo(self.roiDescription(index))
+        values, label, note = self.roiValues(index)
+        if values is None: self.roiPanel.showMessage(note)
+        else: self.roiPanel.showHistogram(values, label=label, note=note)
+
+    # =====================================================================
+    @staticmethod
+    def _readableDate(text):
+        """An ISO date and time as e.g. December 29, 2026 at 4:52 PM (in this computer's time zone), or the text as it is."""
+        from datetime import datetime
+        try:
+            moment = datetime.fromisoformat(str(text))
+        except ValueError:
+            return str(text)
+        if moment.tzinfo is not None: moment = moment.astimezone()
+        return f"{moment:%B} {moment.day}, {moment.year} at {moment.hour % 12 or 12}:{moment:%M %p}" + (f" {moment:%Z}" if moment.tzinfo is not None else "")
+
+    # =====================================================================
+    def roiDescription(self, index):
+        """What the ROI panel says about ROI index: [(label, value)]: its names, where it is saved, what made it and when, its size on
+        its own grid and in the shown scan, and its details (e.g. the atlas it came from)."""
+        import re
+        roi, vol = self.rois[index], self.vol
+        def sizeText(sizes): return " × ".join(f"{size:.3g}" for size in sizes)
+        def volumeText(cubic): return f"{cubic:,.0f} mm³ ({cubic / 1000:.3g} cm³)"
+        rows = [("Name", roi["name"])]
+        if roi.get("label") and roi["label"] != roi["name"]: rows.append(("Label", roi["label"]))
+        rows.append(("Group", roi["group"]))
+        if roi.get("hemisphere"): rows.append(("Hemisphere", roi["hemisphere"]))
+        rows.append(("Saved in", "This session" if roi.get("checkpoint") is None else f"Checkpoint {roi['checkpoint']}, with the canonical anatomy"))
+        made = roi.get("made") or {}
+        if made.get("action"): rows.append(("Made by", made["action"] + (f" (version {made['version']})" if made.get("version") else "")))
+        if made.get("date"): rows.append(("Made on", self._readableDate(made["date"])))
+        if roi.get("productLabel"): rows.append(("Product", f"{roi['productLabel']} ({roi.get('productName')})"))
+        matrix = np.asarray(roi["roi2space"], dtype=float)[:3, :3]
+        count = int(roi.get("voxelCount", len(roi["coords"])))
+        rows.append(("Voxels", f"{count:,} of {sizeText(np.linalg.norm(matrix, axis=0))} mm (its own grid, in {roi['space']} space)"))
+        rows.append(("Volume", volumeText(count * abs(float(np.linalg.det(matrix))))))
+        voxels = self.roiVoxels(index, self.scanIndex)
+        if voxels is None: rows.append(("In this scan", f"Not placed: {vol.name} is not aligned to {roi['space']} space"))
+        else:
+            scan = np.asarray(vol.transform()[0], dtype=float)[:3, :3]
+            rows.append(("In this scan", f"{len(voxels):,} voxels of {sizeText(np.linalg.norm(scan, axis=0))} mm, {volumeText(len(voxels) * abs(float(np.linalg.det(scan))))}"))
+        # anything else recorded with it or its product (e.g. its atlas), named in words
+        for key, value in (roi.get("details") or {}).items(): rows.append((re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(key)).capitalize(), value))
+        return rows
+
+    # =====================================================================
+    @staticmethod
+    def _axisLabel(text):
+        """An axis label with its units on a second line when it is long (over about 25 characters)."""
+        if len(text) > 25 and " (" in text: return text.replace(" (", "\n(", 1)
+        return text
+
+    # =====================================================================
+    def roiValues(self, index):
+        """The values the ROI panel's histogram shows, (values, axis label, note), or (None, None, why not): the overlay's at the ROI's
+        voxels of the shown scan (tSNR, or another scan's resampled there through both scans' transforms, at its frame shown), or with
+        no overlay the shown scan's own at its frame shown."""
+        roi, vol = self.rois[index], self.vol
+        voxels = self.roiVoxels(index, self.scanIndex)
+        if voxels is None: return None, None, f"{vol.name} is not aligned to {roi['space']} space, so {roi['name']} cannot be placed in it."
+        if not len(voxels): return None, None, f"{roi['name']} falls outside {vol.name}."
+        where = f"{roi['name']}'s {len(voxels):,} voxels of {vol.name}"
+        choice = self.overlayChoice
+        if isinstance(choice, str):
+            name = _pglViewerVolume.COMPUTED_MAPS[choice]
+            if vol.nFrames <= 1: return None, None, f"{name} needs a scan of several frames, and {vol.name} has one."
+            computed = self.computedMap()
+            if computed is None:
+                self.requestStatistics(self.scanIndex)
+                return None, None, f"Computing {name} of {vol.name}…"
+            return computed[0][tuple(voxels.T)], self._axisLabel(_pglViewerVolume.COMPUTED_LABELS[choice]), f"{name} in {where}"
+        if isinstance(choice, int) and choice != self.scanIndex:
+            from scipy.ndimage import map_coordinates
+            other = self.volumes[choice]
+            mapping = np.linalg.solve(other.transform()[0], vol.transform()[0])
+            otherVoxels = mapping[:3, :3] @ voxels.T.astype(float) + mapping[:3, 3:4]
+            values = map_coordinates(other.frame(self.frameIndex(other)), otherVoxels, order=1, mode="constant", cval=np.nan)
+            frameText = f", frame {self.frameIndex(other)}" if other.nFrames > 1 else ""
+            return values, self._axisLabel("Image intensity (arbitrary units)"), f"{other.name}{frameText} (the overlay) in {where}"
+        frameText = f", frame {self.frameIndex()}" if vol.nFrames > 1 else ""
+        return (vol.frame(self.frameIndex())[tuple(voxels.T)], self._axisLabel("Image intensity (arbitrary units)"),
+                f"Image intensity in {where}{frameText}. Choose an overlay (e.g. tSNR) for its values instead.")
+
+    # =====================================================================
+    def followCursorROI(self):
+        """After a click: with Follow the cursor, describe the ROI drawn at the cursor in the ROI panel."""
+        if not self.rois or not self.roiPanel.followCheck.isChecked(): return
+        labels = self.roiLabels()
+        if labels is None: return
+        index = int(labels[tuple(self.cursor)]) - 1
+        if index >= 0: self.roiPanel.choose(index)
+
+    # =====================================================================
+    def goToROI(self, index):
+        """Draw ROI index and move the cursor into it: to its voxel (in the shown scan) nearest its center."""
+        voxels = self.roiVoxels(index, self.scanIndex)
+        if voxels is None or not len(voxels):
+            self.message = f"{self.rois[index]['name']} is not in {self.vol.name}"
+            self.updateInfo()
+            return
+        center = voxels.mean(axis=0)
+        nearest = voxels[int(np.argmin(((voxels - center) ** 2).sum(axis=1)))]
+        if index not in self.roiShown: self.setROIsShown(self.roiShown | {index})
+        self.roiPanel.choose(index)
+        self.setCursor(nearest)
 
     # =====================================================================
     def roiVoxels(self, roiIndex, volumeIndex):
@@ -3262,7 +3974,7 @@ class pglVolumeViewer(QDialog):
         plane = _pglViewerVolume.cutSlice(labels, geometry, sliceIndex)
         if not plane.any(): return None
         colors = np.zeros((len(self.rois) + 1, 4), dtype=np.uint8)
-        for index, roi in enumerate(self.rois): colors[index + 1] = [int(round(255 * float(value))) for value in roi["color"][:3]] + [int(round(255 * self.roiAlpha))]
+        for index in range(len(self.rois)): colors[index + 1] = [int(round(255 * float(value))) for value in self.roiColor(index)[:3]] + [int(round(255 * self.roiAlpha))]
         rgba = colors[plane]
         # Qt's ARGB32 is BGRA in memory on little-endian machines
         bgra = np.ascontiguousarray(rgba[..., [2, 1, 0, 3]])
@@ -3614,5 +4326,6 @@ if __name__ == "__main__":
         pglMessages.warning(f"Volume viewer could not read the images: {pglMessages.formatError(error)}")
         sys.exit(1)
     viewer = pglVolumeViewer.open(volumes, title=arguments.title, rois=rois, surfaces=surfaces)
-    viewer.finished.connect(app.quit)
+    # queued: quitting from within closing the window on Cmd-Q would end the process at once (as in the database viewer)
+    viewer.finished.connect(app.quit, Qt.QueuedConnection)
     sys.exit(app.exec())

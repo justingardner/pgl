@@ -11780,7 +11780,9 @@ def main():
     _pglDesktopApp.DATABASE.apply(app)
     _pglDesktopApp.DATABASE.refreshLauncherIcon()
     viewer = pglDatabaseViewer()
-    viewer.finished.connect(app.quit)
+    # queued: closing the window on Cmd-Q (macOS terminating the application) and quitting from within that ends the process at once
+    # (exit), before Python tidies up, so windows still open (a volume viewer) are deleted after Qt has gone, crashing on quitting
+    viewer.finished.connect(app.quit, Qt.QueuedConnection)
     viewer.show()
     sys.exit(app.exec())
 
