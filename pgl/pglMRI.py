@@ -2844,16 +2844,16 @@ class pglMRI(pglActionable, pglHelp):
             pglMessages.message(f"Opening MRI scan {scanNum} in the PGL volume viewer:")
             self.print(scanNum=scanNum)
             items.append(self._viewerItem(scanNum, cacheDirectory=cacheDirectory))
-        return self._openViewerItems(items, self._viewerROIs(), title="MRI " + ", ".join(item["name"] for item in items))
+        return self._openViewerItems(items, self._viewerROIs(), surfaces=self._viewerSurfaces(), title="MRI " + ", ".join(item["name"] for item in items))
 
     # =====================================================================
     @staticmethod
-    def _openViewerItems(items, rois, *, title):
-        """Open pglVolumeViewer on scans (_viewerItem) with ROIs (_viewerROIs): for viewer() and the database viewer alike."""
+    def _openViewerItems(items, rois, *, title, surfaces=None):
+        """Open pglVolumeViewer on scans (_viewerItem) with ROIs (_viewerROIs) and surfaces (_viewerSurfaces): for viewer() and the database viewer alike."""
         from .pglVolumeViewer import pglVolumeViewer
 
         return pglVolumeViewer.openFiles([item["view"] for item in items], names=[item["name"] for item in items], sourcePaths=[item["source"] for item in items],
-                                         transforms=[item["transforms"] for item in items], spaces=[item["spaces"] for item in items], rois=rois, title=title)
+                                         transforms=[item["transforms"] for item in items], spaces=[item["spaces"] for item in items], rois=rois, surfaces=surfaces, title=title)
 
     # =====================================================================
     def _viewerROIs(self):
@@ -2870,6 +2870,60 @@ class pglMRI(pglActionable, pglHelp):
                 except Exception as error:
                     pglMessages.warning(f"ROI {group}.{name} is not offered in the viewer: {pglMessages.formatError(error)}", level=1)
         return rois
+
+    # =====================================================================
+    def _canonicalAnatomyProducts(self):
+        """The session holding the canonical anatomy and its products {anatomy, surfaces} (FreeSurfer or FastSurfer): (session, products),
+        this session when it holds the canonical anatomy (getCanonicalSession), else the checkpoint it is aligned to (getAnatomyAlignment);
+        None when it has neither. Keep the session while reading the products' files: they find their files through it."""
+        if self._holdsCanonical():
+            session, productIDs = self._getSession(), self.canonicalSession["productIDs"]
+        elif self.anatomyAlignment is not None:
+            anatomy = self.anatomyAlignment["anatomy"]
+            productIDs = anatomy["productIDs"]
+            if anatomy.get("sessionID") is None:
+                session = self._getSession()
+            else:
+                from .pglDatabase import pglDatabase
+                session = pglDatabase.loadSession(anatomy["sessionID"], settingsName=anatomy.get("databaseName"))
+                if session is None: raise ValueError(f"Checkpoint {anatomy['sessionID']}, with the canonical anatomy, could not be loaded.")
+        else:
+            return None
+        products = {}
+        for name in ("anatomy", "surfaces"):
+            products[name] = session.getProduct(productID=productIDs[name]) if productIDs.get(name) else None
+            if products[name] is None: raise ValueError(f"The canonical anatomy's {name} product is not in session {session.sessionID}.")
+        return session, products
+
+    # =====================================================================
+    def _viewerSurfaces(self):
+        """The canonical anatomy's white and pial surfaces for the volume viewer: [{name (e.g. lh.white), surface (white or pial), color
+        (pglMRISurface.COLORS), vertices (canonical space), faces, curvature (?h.curv, or None), space}]. Empty, with a warning when
+        they cannot be read, for a session neither holding nor aligned to a canonical anatomy (vertices are placed in canonical space
+        through orig.mgz's tkr2scanner, and each scan shows them through its scan2canonical)."""
+        try:
+            found = self._canonicalAnatomyProducts()
+            if found is None: return []
+            anatomySession, products = found
+            origFile = products["anatomy"].getFile("mri/orig.mgz")
+            if origFile is None: raise ValueError("its anatomy's mri/orig.mgz could not be retrieved")
+            # the canonical space is orig.mgz's scanner RAS
+            tkr2canonical = pglMRISurface.tkr2scanner(origFile)
+            present = set(products["surfaces"].listArtifacts())
+            surfaces = []
+            for name in ("white", "pial"):
+                for hemisphere in ("lh", "rh"):
+                    surfaceFile = products["surfaces"].getFile(f"surf/{hemisphere}.{name}")
+                    if surfaceFile is None: raise ValueError(f"surf/{hemisphere}.{name} could not be retrieved")
+                    curvatureFile = products["surfaces"].getFile(f"surf/{hemisphere}.curv") if f"surf/{hemisphere}.curv" in present else None
+                    surface = pglMRISurface.load(surfaceFile, tkr2canonical, name=f"{hemisphere}.{name}", curvatureFile=curvatureFile)
+                    surfaces.append({"name": surface.name, "surface": name, "color": pglMRISurface.COLORS[name], "vertices": surface.vertices.astype(np.float32),
+                                     "faces": surface.faces.astype(np.int32), "curvature": surface.curvature, "space": "canonical"})
+            del anatomySession
+            return surfaces
+        except Exception as error:
+            pglMessages.warning(f"The canonical anatomy's surfaces are not offered in the viewer: {pglMessages.formatError(error)}", level=1)
+            return []
 
     # =====================================================================
     def _viewerItem(self, scanNum, *, cacheDirectory=None):
@@ -8549,16 +8603,27 @@ class pglMRISurface:
         (n, 3) vertex positions in scanner RAS millimeters.
     faces:
         (m, 3) zero-based vertex indices of each triangle.
+    curvature:
+        Optional (n,) curvature of each vertex (FreeSurfer's ?h.curv:
+        positive in sulci), for shading the surface in 3D.
     """
+    # FreeSurfer's colors for its surfaces (as Freeview draws them): the white matter surface yellow, the pial surface red
+    COLORS = {"white": "#ffd400", "pial": "#ff2a2a"}
+    # how many voxel grids (worldToVoxel matrices) the vertices are kept in, with their per-axis triangle extents (sliceSegments)
+    GRID_CACHE = 4
 
-    def __init__(self, vertices, faces, *, name=None):
+    def __init__(self, vertices, faces, *, name=None, curvature=None):
+        from collections import OrderedDict
         import numpy as np
 
         self.vertices = np.asarray(vertices, dtype=float)
         self.faces = np.asarray(faces, dtype=np.int64)
         self.name = name
+        self.curvature = None if curvature is None else np.asarray(curvature, dtype=np.float32)
         if self.vertices.ndim != 2 or self.vertices.shape[1] != 3 or self.faces.ndim != 2 or self.faces.shape[1] != 3:
             raise ValueError("A surface needs (n, 3) vertices and (m, 3) faces.")
+        if self.curvature is not None and self.curvature.shape != (len(self.vertices),): raise ValueError("A surface's curvature needs one value per vertex.")
+        self._grids = OrderedDict()
 
     # ========================================================================
     @staticmethod
@@ -8572,15 +8637,52 @@ class pglMRISurface:
 
     # ========================================================================
     @classmethod
-    def load(cls, surfaceFile, tkr2scanner, *, name=None):
-        """Read a FreeSurfer surface file and place its vertices in scanner RAS with the tkr2scanner matrix (see tkr2scanner())."""
+    def load(cls, surfaceFile, tkr2scanner, *, name=None, curvatureFile=None):
+        """Read a FreeSurfer surface file and place its vertices in scanner RAS with the tkr2scanner matrix (see tkr2scanner()).
+        curvatureFile: optionally, its curvature (e.g. surf/lh.curv, which serves both lh.white and lh.pial)."""
         import nibabel as nib
         import numpy as np
 
         vertices, faces = nib.freesurfer.read_geometry(str(surfaceFile))
         matrix = np.asarray(tkr2scanner, dtype=float)
         vertices = vertices @ matrix[:3, :3].T + matrix[:3, 3]
-        return cls(vertices, faces, name=name)
+        curvature = nib.freesurfer.read_morph_data(str(curvatureFile)) if curvatureFile is not None else None
+        if curvature is not None and len(curvature) != len(vertices): curvature = None
+        return cls(vertices, faces, name=name, curvature=curvature)
+
+    # ========================================================================
+    def voxelVertices(self, worldToVoxel):
+        """The vertices in a voxel grid's coordinates: (n, 3), through the 4x4 worldToVoxel (scanner RAS to voxels), kept for the last few grids."""
+        return self._grid(worldToVoxel)["voxels"]
+
+    # ========================================================================
+    def _grid(self, worldToVoxel):
+        """The cached vertices in a voxel grid (voxels) and each axis's triangle extents ({axis: _axisExtents}), for the last GRID_CACHE grids."""
+        import numpy as np
+
+        matrix = np.asarray(worldToVoxel, dtype=float)
+        key = matrix.tobytes()
+        grid = self._grids.get(key)
+        if grid is None:
+            grid = self._grids[key] = {"voxels": self.vertices @ matrix[:3, :3].T + matrix[:3, 3], "axes": {}}
+            while len(self._grids) > self.GRID_CACHE: self._grids.popitem(last=False)
+        else:
+            self._grids.move_to_end(key)
+        return grid
+
+    # ========================================================================
+    def _axisExtents(self, grid, axis):
+        """Each triangle's lowest and highest voxel coordinate along axis, sorted by the lowest: (order, lows, highs, the largest extent).
+        A slice then finds the triangles it cuts with two binary searches, instead of testing every triangle."""
+        import numpy as np
+
+        extents = grid["axes"].get(axis)
+        if extents is None:
+            corners = grid["voxels"][:, axis][self.faces]
+            low, high = corners.min(axis=1), corners.max(axis=1)
+            order = np.argsort(low, kind="stable")
+            extents = grid["axes"][axis] = (order, low[order], high[order], float((high - low).max()) if len(low) else 0.0)
+        return extents
 
     # ========================================================================
     def sliceSegments(self, worldToVoxel, axis, position):
@@ -8594,19 +8696,22 @@ class pglMRISurface:
             equals position.
 
         Returns an (n, 2, 3) array: each row is one line segment (its two
-        ends) in voxel coordinates, where a triangle crosses the plane.
+        ends) in voxel coordinates, where a triangle crosses the plane. The
+        vertices in the grid and the triangles' sorted extents along the
+        axis are kept (for the last few grids), so later slices take well
+        under a millisecond.
         """
         import numpy as np
 
-        matrix = np.asarray(worldToVoxel, dtype=float)
-        voxels = self.vertices @ matrix[:3, :3].T + matrix[:3, 3]
-        side = voxels[:, axis] >= position
-        faceSides = side[self.faces]
-        crossing = faceSides.any(axis=1) & ~faceSides.all(axis=1)
-        if not crossing.any(): return np.zeros((0, 2, 3))
-        faces = self.faces[crossing]
-        distance = voxels[faces, axis] - position
-        corners = voxels[faces]
+        grid = self._grid(worldToVoxel)
+        order, lows, highs, span = self._axisExtents(grid, axis)
+        # the triangles with a corner below the plane and one on or above it: lowest in [position - span, position), highest >= position
+        start, stop = np.searchsorted(lows, position - span, side="left"), np.searchsorted(lows, position, side="left")
+        crossing = start + np.nonzero(highs[start:stop] >= position)[0]
+        if not len(crossing): return np.zeros((0, 2, 3))
+        faces = self.faces[order[crossing]]
+        corners = grid["voxels"][faces]
+        distance = corners[..., axis] - position
 
         # A crossing triangle has exactly two edges whose ends lie on opposite sides.
         points = []

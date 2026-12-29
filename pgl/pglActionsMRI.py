@@ -308,7 +308,7 @@ class _pglSurfaceReconstruction:
             volume, affine = np.asarray(volume[0], dtype=np.float32), np.asarray(volume[1], dtype=float)
         worldToVoxel = np.linalg.inv(affine)
         tkr2scanner = pglMRISurface.tkr2scanner(mri / "orig.mgz")
-        surfaces = [(pglMRISurface.load(subjectDirectory / "surf" / f"{hemi}.{name}", tkr2scanner), color) for name, color in (("white", "#ffd400"), ("pial", "#ff2a2a")) for hemi in ("lh", "rh")]
+        surfaces = [(pglMRISurface.load(subjectDirectory / "surf" / f"{hemi}.{name}", tkr2scanner), color) for name, color in pglMRISurface.COLORS.items() for hemi in ("lh", "rh")]
 
         segmentation = np.asarray(nib.load(str(mri / "aseg.mgz")).dataobj) if (mri / "aseg.mgz").exists() else volume > np.percentile(volume, 75)
         if segmentation.shape != volume.shape: segmentation = volume > np.percentile(volume, 75)

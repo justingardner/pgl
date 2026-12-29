@@ -42,8 +42,9 @@ from threading import Thread
 
 import numpy as np
 
-from PySide6.QtCore import QByteArray, QPointF, QRectF, QSettings, Qt, QSignalBlocker, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPen, QPolygonF, QShortcut, QTransform, qRgb
+from PySide6.QtCore import QByteArray, QDataStream, QPointF, QRectF, QSettings, Qt, QSignalBlocker, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPolygonF, QShortcut, QTransform, qRgb
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
@@ -485,6 +486,22 @@ def _withOverlay(image, overlay):
 
 
 # =========================================================================
+def _segmentPath(segments):
+    """A QPainterPath of separate line segments ((n, 4): x0, y0, x1, y1), built in one step from its stream form (as pyqtgraph does),
+    much faster than adding thousands of lines one at a time."""
+    import struct
+    segments = np.asarray(segments, dtype=float).reshape(-1, 4)
+    elements = np.empty(2 * len(segments), dtype=[("kind", ">i4"), ("x", ">f8"), ("y", ">f8")])
+    # move to each segment's start (0), then draw a line to its end (1)
+    elements["kind"][0::2], elements["kind"][1::2] = 0, 1
+    elements["x"][0::2], elements["y"][0::2], elements["x"][1::2], elements["y"][1::2] = segments[:, 0], segments[:, 1], segments[:, 2], segments[:, 3]
+    # QDataStream's form of a path: the element count, the elements, then where the last subpath starts and the fill rule
+    path = QPainterPath()
+    QDataStream(QByteArray(struct.pack(">i", len(elements)) + elements.tobytes() + struct.pack(">ii", 0, 0))) >> path
+    return path
+
+
+# =========================================================================
 def _steadyNumbers(widget):
     """Draw a widget's digits all the same width (tabular figures), so its numbers stay in place as they change."""
     font = QFont(widget.font())
@@ -524,6 +541,8 @@ class _pglSliceView(QWidget):
         self.cursor = None
         self.letters = ("", "", "", "")
         self.title, self.detail = "", ""
+        # surface outlines drawn over the image: [(color, QPainterPath in image pixels)] (pglVolumeViewer.surfaceOutlines)
+        self.outlines = []
         self.showCrosshair = True
         self.active = False
         self.dragButton = None
@@ -535,8 +554,9 @@ class _pglSliceView(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
     # =====================================================================
-    def setContent(self, image, pixelSize, cursor, letters, title, detail):
+    def setContent(self, image, pixelSize, cursor, letters, title, detail, outlines=None):
         self.image, self.pixelSize, self.cursor, self.letters, self.title, self.detail = image, pixelSize, cursor, letters, title, detail
+        self.outlines = list(outlines or [])
         self.update()
 
     # =====================================================================
@@ -576,6 +596,18 @@ class _pglSliceView(QWidget):
         rect = self.imageRect()
         if self.image is None or rect.isEmpty(): return
         painter.drawImage(rect, self.image)
+        # surface outlines, in image pixels scaled onto the image, one screen pixel wide whatever the zoom
+        if self.outlines:
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setTransform(QTransform(rect.width() / self.image.width(), 0, 0, rect.height() / self.image.height(), rect.left(), rect.top()))
+            painter.setClipRect(QRectF(0, 0, self.image.width(), self.image.height()))
+            painter.setBrush(Qt.NoBrush)
+            for color, path in self.outlines:
+                pen = QPen(color, 1.25); pen.setCosmetic(True)
+                painter.setPen(pen)
+                painter.drawPath(path)
+            painter.restore()
         # crosshairs through the cursor voxel's center
         if self.showCrosshair and self.cursor is not None:
             x = rect.left() + (self.cursor[0] + 0.5) / self.image.width() * rect.width()
@@ -640,27 +672,24 @@ class _pglSliceView(QWidget):
         event.accept()  # right drag adjusts contrast
 
 
-class _pgl3DView(QWidget):
-    """The three orthogonal planes through the cursor, drawn crossing in 3D (as mrLoadRet's 3D view).
-
-    Drag to rotate, scroll to zoom, double click to reset the view. Each
-    plane is split into four pieces where the others cross it, and the
-    pieces are drawn from back to front.
-    """
-    rotated = Signal(float, float)
+class _pgl3DCamera:
+    """What the 3D views share: the angle, zoom and position (drag to rotate, right drag, middle drag or shift drag to move, scroll to
+    zoom, double click to reset), where a point of the box
+    (mm, R, A and S increasing) lands on the screen, and the title, box, crosshairs and letters drawn over what the view shows."""
     DEFAULT_VIEW = (-35.0, 25.0)
 
     # =====================================================================
-    def __init__(self):
-        super().__init__()
+    def initCamera(self):
         self.planes = {}
         self.extent = (1.0, 1.0, 1.0)
         self.cursorMM = (0.5, 0.5, 0.5)
         self.azimuth, self.elevation = self.DEFAULT_VIEW
         self.zoom = 1.0
+        # how far the picture is moved from the middle of the view (pixels, right and down)
+        self.pan = QPointF(0, 0)
         self.showCrosshair = True
         self.title = "3D"
-        self.lastPos = None
+        self.lastPos, self.dragMode = None, None
         self.setMinimumSize(180, 180)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
@@ -677,25 +706,121 @@ class _pgl3DView(QWidget):
         self.update()
 
     # =====================================================================
-    def project(self, point):
-        """Screen (x, y) and depth of a 3D point (mm): rotate about the volume's center (azimuth about S, then elevation), then view from the front."""
-        center = np.array(self.extent) / 2
-        p = np.array(point, dtype=float) - center
+    def rotation(self):
+        """The 3x3 rotation of the view: azimuth about S, then elevation; after it x runs right, y away from the viewer and z up."""
         a, e = math.radians(self.azimuth), math.radians(self.elevation)
-        x, y = p[0] * math.cos(a) - p[1] * math.sin(a), p[0] * math.sin(a) + p[1] * math.cos(a)
-        y, z = y * math.cos(e) - p[2] * math.sin(e), y * math.sin(e) + p[2] * math.cos(e)
-        scale = self.zoom * 0.8 * min(self.width(), self.height() - 20) / max(np.linalg.norm(self.extent), 1e-6)
-        return QPointF(self.width() / 2 + x * scale, 10 + (self.height() - 10) / 2 - z * scale), y
+        turn = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1]])
+        tilt = np.array([[1, 0, 0], [0, math.cos(e), -math.sin(e)], [0, math.sin(e), math.cos(e)]])
+        return tilt @ turn
 
     # =====================================================================
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#111214"))
+    def screenScale(self):
+        """Pixels per millimeter: the box's diagonal fills 80% of the view at zoom 1."""
+        return self.zoom * 0.8 * min(self.width(), self.height() - 20) / max(np.linalg.norm(self.extent), 1e-6)
+
+    # =====================================================================
+    def project(self, point):
+        """Screen (x, y) and depth of a 3D point (mm): rotate about the box's center (rotation()), then view from the front."""
+        x, y, z = self.rotation() @ (np.array(point, dtype=float) - np.array(self.extent) / 2)
+        scale = self.screenScale()
+        return QPointF(self.width() / 2 + self.pan.x() + x * scale, 10 + (self.height() - 10) / 2 + self.pan.y() - z * scale), y
+
+    # =====================================================================
+    def paintTitle(self, painter):
         font = QFont(painter.font()); font.setPixelSize(12); painter.setFont(font)
         painter.setPen(QColor("#eaecef"))
         painter.drawText(QRectF(8, 2, self.width() - 16, 20), Qt.AlignLeft | Qt.AlignVCenter, self.title)
         painter.setPen(QColor("#9aa0a6"))
         painter.drawText(QRectF(8, 2, self.width() - 16, 20), Qt.AlignRight | Qt.AlignVCenter, f"rotate {self.azimuth:.0f}°  tilt {self.elevation:.0f}°")
+
+    # =====================================================================
+    def paintBox(self, painter):
+        """The bounding box, the lines where the planes cross, and R, A and S at the positive end of each axis."""
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        ex, ey, ez = self.extent
+        boxCorners = [(x, y, z) for x in (0, ex) for y in (0, ey) for z in (0, ez)]
+        painter.setPen(QPen(QColor(150, 155, 165, 110), 1))
+        for i, a in enumerate(boxCorners):
+            for b in boxCorners[i + 1:]:
+                if sum(1 for u, v in zip(a, b) if u != v) == 1: painter.drawLine(self.project(a)[0], self.project(b)[0])
+        if self.showCrosshair:
+            cx, cy, cz = self.cursorMM
+            painter.setPen(QPen(QColor(80, 220, 255, 170), 1))
+            for a, b in (((0, cy, cz), (ex, cy, cz)), ((cx, 0, cz), (cx, ey, cz)), ((cx, cy, 0), (cx, cy, ez))):
+                painter.drawLine(self.project(a)[0], self.project(b)[0])
+        font = QFont(painter.font()); font.setPixelSize(12); font.setBold(True); painter.setFont(font); painter.setPen(QColor("#f0c674"))
+        for letter, point in (("R", (ex * 1.08, ey / 2, ez / 2)), ("A", (ex / 2, ey * 1.08, ez / 2)), ("S", (ex / 2, ey / 2, ez * 1.08))):
+            position = self.project(point)[0]
+            painter.drawText(QRectF(position.x() - 10, position.y() - 8, 20, 16), Qt.AlignCenter, letter)
+
+    # =====================================================================
+    def mousePressEvent(self, event):
+        self.lastPos = event.position()
+        # left drag turns it; right or middle drag, or shift with the left, moves it
+        moving = event.button() in (Qt.RightButton, Qt.MiddleButton) or (event.button() == Qt.LeftButton and event.modifiers() & Qt.ShiftModifier)
+        self.dragMode = "move" if moving else "turn" if event.button() == Qt.LeftButton else None
+
+    # =====================================================================
+    def mouseMoveEvent(self, event):
+        if self.lastPos is None or self.dragMode is None: return
+        delta = event.position() - self.lastPos
+        self.lastPos = event.position()
+        if self.dragMode == "move":
+            self.pan += delta
+            self.update()
+            return
+        # the near side follows the mouse: dragging right turns it right (a larger azimuth), dragging down tips it down
+        self.setView(self.azimuth + delta.x() * 0.5, self.elevation + delta.y() * 0.5)
+        self.rotated.emit(self.azimuth, self.elevation)
+
+    # =====================================================================
+    def mouseReleaseEvent(self, event):
+        self.lastPos, self.dragMode = None, None
+
+    # =====================================================================
+    def contextMenuEvent(self, event):
+        event.accept()  # right drag moves the view
+
+    # =====================================================================
+    def resetView(self):
+        """Back to the default angle, zoom and position."""
+        self.zoom = 1.0
+        self.pan = QPointF(0, 0)
+        self.setView(*self.DEFAULT_VIEW)
+        self.rotated.emit(self.azimuth, self.elevation)
+
+    # =====================================================================
+    def mouseDoubleClickEvent(self, event):
+        self.resetView()
+
+    # =====================================================================
+    def wheelEvent(self, event):
+        self.zoom = min(max(self.zoom * (1.0015 ** event.angleDelta().y()), 0.3), 6.0)
+        self.update()
+        event.accept()
+
+
+class _pgl3DView(_pgl3DCamera, QWidget):
+    """The three orthogonal planes through the cursor, drawn crossing in 3D (as mrLoadRet's 3D view), with QPainter: for when OpenGL
+    is not available (_pgl3DGLView draws the surfaces too).
+
+    Drag to rotate, right drag (or middle or shift drag) to move, scroll to zoom, double click to reset the view. Each
+    plane is split into four pieces where the others cross it, and the
+    pieces are drawn from back to front.
+    """
+    rotated = Signal(float, float)
+    drawsSurfaces = False
+
+    # =====================================================================
+    def __init__(self):
+        super().__init__()
+        self.initCamera()
+
+    # =====================================================================
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#111214"))
+        self.paintTitle(painter)
         if not self.planes: return
         painter.setRenderHint(QPainter.Antialiasing, True)
         pieces = []
@@ -722,57 +847,310 @@ class _pgl3DView(QWidget):
             painter.setTransform(transform)
             painter.drawImage(source, image, source)
         painter.resetTransform()
-        # the bounding box and the lines where the planes cross
-        ex, ey, ez = self.extent
-        boxCorners = [(x, y, z) for x in (0, ex) for y in (0, ey) for z in (0, ez)]
-        painter.setPen(QPen(QColor(150, 155, 165, 110), 1))
-        for i, a in enumerate(boxCorners):
-            for b in boxCorners[i + 1:]:
-                if sum(1 for u, v in zip(a, b) if u != v) == 1: painter.drawLine(self.project(a)[0], self.project(b)[0])
-        if self.showCrosshair:
-            cx, cy, cz = self.cursorMM
-            painter.setPen(QPen(QColor(80, 220, 255, 170), 1))
-            for a, b in (((0, cy, cz), (ex, cy, cz)), ((cx, 0, cz), (cx, ey, cz)), ((cx, cy, 0), (cx, cy, ez))):
-                painter.drawLine(self.project(a)[0], self.project(b)[0])
-        # letters at the positive end of each axis
-        font.setBold(True); painter.setFont(font); painter.setPen(QColor("#f0c674"))
-        for letter, point in (("R", (ex * 1.08, ey / 2, ez / 2)), ("A", (ex / 2, ey * 1.08, ez / 2)), ("S", (ex / 2, ey / 2, ez * 1.08))):
-            position = self.project(point)[0]
-            painter.drawText(QRectF(position.x() - 10, position.y() - 8, 20, 16), Qt.AlignCenter, letter)
+        self.paintBox(painter)
+
+
+# =========================================================================
+def _openGLFormat(samples=4):
+    """The OpenGL the 3D view asks for: 4.1 core (as macOS offers), a depth buffer, and (samples) multisampling for smooth edges."""
+    from PySide6.QtGui import QSurfaceFormat
+    surfaceFormat = QSurfaceFormat()
+    surfaceFormat.setVersion(4, 1); surfaceFormat.setProfile(QSurfaceFormat.CoreProfile)
+    surfaceFormat.setDepthBufferSize(24); surfaceFormat.setSamples(samples)
+    return surfaceFormat
+
+
+# =========================================================================
+def _openGLAvailable():
+    """Whether this display can make the OpenGL context _pgl3DGLView needs (not, e.g., Qt's offscreen platform)."""
+    try:
+        from PySide6.QtGui import QGuiApplication, QOpenGLContext
+        if QGuiApplication.platformName() in ("offscreen", "minimal"): return False
+        context = QOpenGLContext()
+        context.setFormat(_openGLFormat())
+        return bool(context.create()) and context.format().majorVersion() >= 3 and _glDrawElements() is not None
+    except Exception:
+        return False
+
+
+# =========================================================================
+_glDrawElementsFunction = []
+
+
+def _glDrawElements():
+    """OpenGL's glDrawElements, called directly (PySide6's binding refuses an offset into the bound index buffer); None if it cannot be found.
+    It is in every platform's OpenGL library, as it has been part of OpenGL since 1.1."""
+    if not _glDrawElementsFunction:
+        import ctypes, ctypes.util, sys
+        function = None
+        try:
+            if sys.platform == "darwin": library = ctypes.CDLL("/System/Library/Frameworks/OpenGL.framework/OpenGL")
+            elif sys.platform == "win32": library = ctypes.WinDLL("opengl32")
+            else: library = ctypes.CDLL(ctypes.util.find_library("GL") or "libGL.so.1")
+            function = library.glDrawElements
+            function.argtypes, function.restype = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p], None
+        except (OSError, AttributeError):
+            function = None
+        _glDrawElementsFunction.append(function)
+    return _glDrawElementsFunction[0]
+
+
+class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
+    """The 3D view with OpenGL: the planes through the cursor and the canonical anatomy's surfaces, hidden behind one another where
+    they are, so the surfaces pass through the planes (as mrLoadRet's 3D view and mrSurfViewer).
+
+    Drag to rotate, right drag (or middle or shift drag) to move, scroll to zoom, double click to reset the view. Each
+    surface is sent to the graphics card once (its vertices, normals and
+    shading, and its triangles), in the canonical anatomy's space; the scan
+    shown places it in the box with canonical2box, so moving the cursor or
+    turning the view only redraws.
+    """
+    rotated = Signal(float, float)
+    drawsSurfaces = True
+    GL_TRIANGLES, GL_TRIANGLE_FAN, GL_FLOAT, GL_UNSIGNED_INT, GL_DEPTH_TEST = 0x0004, 0x0006, 0x1406, 0x1405, 0x0B71
+    GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_LINES, GL_POLYGON_OFFSET_FILL = 0x4000, 0x0100, 0x0001, 0x8037
+    SURFACE_SHADERS = ("""#version 410 core
+        layout(location = 0) in vec3 position;
+        layout(location = 1) in vec3 normal;
+        layout(location = 2) in float shade;
+        uniform mat4 canonical2clip;
+        uniform mat4 normal2view;
+        uniform vec3 color;
+        out vec3 shaded;
+        void main() {
+            gl_Position = canonical2clip * vec4(position, 1.0);
+            // a light at the viewer: brightest facing it (y runs away from the viewer), lit on either side
+            vec3 facing = normalize((normal2view * vec4(normal, 0.0)).xyz);
+            shaded = color * shade * (0.3 + 0.7 * abs(facing.y));
+        }""", """#version 410 core
+        in vec3 shaded;
+        out vec4 fragment;
+        void main() { fragment = vec4(shaded, 1.0); }""")
+    PLANE_SHADERS = ("""#version 410 core
+        layout(location = 0) in vec3 position;
+        layout(location = 1) in vec2 corner;
+        uniform mat4 box2clip;
+        out vec2 imagePoint;
+        void main() { gl_Position = box2clip * vec4(position, 1.0); imagePoint = corner; }""", """#version 410 core
+        in vec2 imagePoint;
+        uniform sampler2D image;
+        out vec4 fragment;
+        void main() { fragment = texture(image, imagePoint); }""")
+    LINE_SHADERS = ("""#version 410 core
+        layout(location = 0) in vec3 position;
+        uniform mat4 box2clip;
+        void main() { gl_Position = box2clip * vec4(position, 1.0); }""", """#version 410 core
+        uniform vec3 color;
+        out vec4 fragment;
+        void main() { fragment = vec4(color, 1.0); }""")
 
     # =====================================================================
-    def mousePressEvent(self, event):
-        self.lastPos = event.position()
+    def __init__(self):
+        super().__init__()
+        self.initCamera()
+        self.setFormat(_openGLFormat())
+        # the surfaces ({key: {vertices (canonical), faces, curvature, color}}), those drawn, and the transform placing them in the box
+        self.surfaces, self.surfacesShown, self.canonical2box = {}, [], None
+        # where the surfaces cross the planes: [(color, (2n, 3) segment ends in box mm)]
+        self.outlines = []
+        self._surfaceBuffers, self._planeTextures, self._programs = {}, {}, None
 
     # =====================================================================
-    def mouseMoveEvent(self, event):
-        if self.lastPos is None: return
-        delta = event.position() - self.lastPos
-        self.lastPos = event.position()
-        # the near side follows the mouse: dragging right turns it right (a larger azimuth), dragging down tips it down
-        self.setView(self.azimuth + delta.x() * 0.5, self.elevation + delta.y() * 0.5)
-        self.rotated.emit(self.azimuth, self.elevation)
-
-    # =====================================================================
-    def mouseReleaseEvent(self, event):
-        self.lastPos = None
-
-    # =====================================================================
-    def resetView(self):
-        """Back to the default angle and zoom."""
-        self.zoom = 1.0
-        self.setView(*self.DEFAULT_VIEW)
-        self.rotated.emit(self.azimuth, self.elevation)
-
-    # =====================================================================
-    def mouseDoubleClickEvent(self, event):
-        self.resetView()
-
-    # =====================================================================
-    def wheelEvent(self, event):
-        self.zoom = min(max(self.zoom * (1.0015 ** event.angleDelta().y()), 0.3), 6.0)
+    def setSurfaces(self, surfaces):
+        """The surfaces the view can draw: {key: {vertices ((n, 3), canonical mm), faces ((m, 3)), curvature ((n,) or None), color ("#rrggbb")}}."""
+        self.surfaces = dict(surfaces)
+        self._surfaceBuffers = {}
         self.update()
-        event.accept()
+
+    # =====================================================================
+    def showSurfaces(self, keys, canonical2box):
+        """Draw the surfaces keys (of setSurfaces) placed in the box by canonical2box (4x4: canonical mm to box mm), or none (keys empty or canonical2box None)."""
+        self.surfacesShown = [key for key in keys if key in self.surfaces] if canonical2box is not None else []
+        self.canonical2box = None if canonical2box is None else np.asarray(canonical2box, dtype=float)
+        self.update()
+
+    # =====================================================================
+    def setOutlines(self, outlines):
+        """Draw where the surfaces cross the planes: [(color "#rrggbb", (n, 2, 3) segments in box mm)], or [] for none."""
+        self.outlines = [(color, np.ascontiguousarray(np.asarray(segments, dtype=np.float32).reshape(-1, 3))) for color, segments in outlines if len(segments)]
+        self.update()
+
+    # =====================================================================
+    def initializeGL(self):
+        from PySide6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram, QOpenGLVertexArrayObject, QOpenGLBuffer
+        # a new context (e.g. the view moved to another window) has none of the old buffers
+        self._surfaceBuffers, self._planeTextures = {}, {}
+        self._programs = {}
+        self.context().aboutToBeDestroyed.connect(self.releaseGL, Qt.DirectConnection)
+        for name, (vertexSource, fragmentSource) in (("surface", self.SURFACE_SHADERS), ("plane", self.PLANE_SHADERS), ("line", self.LINE_SHADERS)):
+            program = QOpenGLShaderProgram(self)
+            program.addShaderFromSourceCode(QOpenGLShader.Vertex, vertexSource)
+            program.addShaderFromSourceCode(QOpenGLShader.Fragment, fragmentSource)
+            if not program.link(): pglMessages.warning(f"The 3D view's {name} shader did not compile: {program.log()}", level=1)
+            self._programs[name] = program
+        # the planes: four corners each (position, image corner), rewritten as the cursor moves
+        self._planeArray = QOpenGLVertexArrayObject(self); self._planeArray.create(); self._planeArray.bind()
+        self._planeBuffer = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer); self._planeBuffer.create(); self._planeBuffer.bind()
+        self._planeBuffer.setUsagePattern(QOpenGLBuffer.DynamicDraw)
+        self._planeBuffer.allocate(4 * 5 * 4)
+        # (the program's setAttributeBuffer: PySide6's glVertexAttribPointer refuses an offset into the bound buffer)
+        for location, (count, offset) in enumerate(((3, 0), (2, 12))):
+            self._programs["plane"].enableAttributeArray(location); self._programs["plane"].setAttributeBuffer(location, self.GL_FLOAT, offset, count, 20)
+        self._planeArray.release()
+        # the outlines on the planes: segment ends, rewritten as the cursor moves (the buffer grows as needed)
+        self._lineArray = QOpenGLVertexArrayObject(self); self._lineArray.create(); self._lineArray.bind()
+        self._lineBuffer = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer); self._lineBuffer.create(); self._lineBuffer.bind()
+        self._lineBuffer.setUsagePattern(QOpenGLBuffer.DynamicDraw)
+        self._lineBuffer.allocate(1 << 20)
+        self._programs["line"].enableAttributeArray(0); self._programs["line"].setAttributeBuffer(0, self.GL_FLOAT, 0, 3, 12)
+        self._lineArray.release()
+
+    # =====================================================================
+    def releaseGL(self):
+        """Free the textures and buffers while their context still exists (it is going away)."""
+        self.makeCurrent()
+        for _, texture in self._planeTextures.values(): texture.destroy()
+        for array, vertexBuffer, indexBuffer, _ in self._surfaceBuffers.values(): array.destroy(); vertexBuffer.destroy(); indexBuffer.destroy()
+        if self._programs: self._planeArray.destroy(); self._planeBuffer.destroy(); self._lineArray.destroy(); self._lineBuffer.destroy()
+        self._surfaceBuffers, self._planeTextures, self._programs = {}, {}, None
+        self.doneCurrent()
+
+    # =====================================================================
+    def box2clip(self):
+        """The 4x4 matrix from box mm to OpenGL's clip space: rotation() about the box's center, scaled as project() places points on the screen."""
+        width, height = max(self.width(), 1), max(self.height(), 1)
+        scale = self.screenScale()
+        toView = np.eye(4)
+        toView[:3, :3] = self.rotation()
+        toView[:3, 3] = -self.rotation() @ (np.array(self.extent) / 2)
+        # x across, z up (10 pixels lower, under the title), and y into the screen as depth, with room for surfaces beyond the box
+        depth = 2 * (np.linalg.norm(self.extent) + 300.0)
+        toClip = np.array([[2 * scale / width, 0, 0, 2 * self.pan.x() / width], [0, 0, 2 * scale / height, (-10.0 - 2 * self.pan.y()) / height], [0, 1 / depth, 0, 0], [0, 0, 0, 1]])
+        return toClip @ toView
+
+    # =====================================================================
+    @staticmethod
+    def _matrix(array):
+        from PySide6.QtGui import QMatrix4x4
+        return QMatrix4x4(*[float(value) for value in np.asarray(array, dtype=float).ravel()])
+
+    # =====================================================================
+    def surfaceBuffers(self, key):
+        """A surface's buffers on the graphics card (made the first time it is drawn): its vertex array, and how many indices it draws."""
+        from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLVertexArrayObject
+        found = self._surfaceBuffers.get(key)
+        if found is not None: return found
+        surface = self.surfaces[key]
+        vertices = np.asarray(surface["vertices"], dtype=np.float64)
+        faces = np.asarray(surface["faces"], dtype=np.int64)
+        # each vertex's normal: the sum of its triangles' (area-weighted) normals
+        faceNormals = np.cross(vertices[faces[:, 1]] - vertices[faces[:, 0]], vertices[faces[:, 2]] - vertices[faces[:, 0]])
+        normals = np.stack([np.bincount(faces.ravel(), weights=np.repeat(faceNormals[:, axis], 3), minlength=len(vertices)) for axis in range(3)], axis=1)
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+        # sulci (positive curvature) darker, as FreeSurfer's binary curvature
+        curvature = surface.get("curvature")
+        shade = np.where(np.asarray(curvature) > 0, 0.62, 1.0) if curvature is not None else np.ones(len(vertices))
+        interleaved = np.ascontiguousarray(np.hstack([vertices, normals, shade[:, None]]).astype(np.float32))
+        indices = np.ascontiguousarray(faces.astype(np.uint32))
+        array = QOpenGLVertexArrayObject(self); array.create(); array.bind()
+        vertexBuffer = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer); vertexBuffer.create(); vertexBuffer.bind()
+        vertexBuffer.allocate(interleaved.tobytes(), interleaved.nbytes)
+        program = self._programs["surface"]
+        for location, (count, offset) in enumerate(((3, 0), (3, 12), (1, 24))):
+            program.enableAttributeArray(location); program.setAttributeBuffer(location, self.GL_FLOAT, offset, count, 28)
+        indexBuffer = QOpenGLBuffer(QOpenGLBuffer.IndexBuffer); indexBuffer.create(); indexBuffer.bind()
+        indexBuffer.allocate(indices.tobytes(), indices.nbytes)
+        array.release()
+        found = self._surfaceBuffers[key] = (array, vertexBuffer, indexBuffer, int(indices.size))
+        return found
+
+    # =====================================================================
+    def planeTexture(self, view, image):
+        """The texture of a plane's image, remade when the image changes."""
+        from PySide6.QtOpenGL import QOpenGLTexture
+        found = self._planeTextures.get(view)
+        if found is not None and found[0] is image: return found[1]
+        if found is not None: found[1].destroy()
+        texture = QOpenGLTexture(image.convertToFormat(QImage.Format_RGBA8888), QOpenGLTexture.DontGenerateMipMaps)
+        texture.setMinificationFilter(QOpenGLTexture.Nearest); texture.setMagnificationFilter(QOpenGLTexture.Nearest)
+        texture.setWrapMode(QOpenGLTexture.ClampToEdge)
+        self._planeTextures[view] = (image, texture)
+        return texture
+
+    # =====================================================================
+    def paintGL(self):
+        functions = self.context().functions()
+        ratio = self.devicePixelRatioF()
+        functions.glViewport(0, 0, int(round(self.width() * ratio)), int(round(self.height() * ratio)))
+        background = QColor("#111214")
+        functions.glClearColor(background.redF(), background.greenF(), background.blueF(), 1.0)
+        functions.glClear(self.GL_COLOR_BUFFER_BIT | self.GL_DEPTH_BUFFER_BIT)
+        if self._programs and (self.planes or self.surfacesShown):
+            functions.glEnable(self.GL_DEPTH_TEST)
+            box2clip = self.box2clip()
+            # the planes: each image on its four corners (image top-left at texture point (0, 0))
+            program = self._programs["plane"]
+            program.bind()
+            program.setUniformValue("box2clip", self._matrix(box2clip))
+            program.setUniformValue("image", 0)
+            self._planeArray.bind()
+            # pushed back a little, so outlines lying on them are drawn in front
+            functions.glEnable(self.GL_POLYGON_OFFSET_FILL); functions.glPolygonOffset(1.0, 1.0)
+            for view, (image, corners, split) in self.planes.items():
+                points = np.hstack([np.asarray(corners, dtype=np.float32), np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)])
+                self._planeBuffer.bind(); self._planeBuffer.write(0, points.tobytes(), points.nbytes)
+                texture = self.planeTexture(view, image)
+                texture.bind(0)
+                functions.glDrawArrays(self.GL_TRIANGLE_FAN, 0, 4)
+                texture.release(0)
+            functions.glDisable(self.GL_POLYGON_OFFSET_FILL)
+            self._planeArray.release()
+            program.release()
+            # the surfaces
+            if self.surfacesShown:
+                program = self._programs["surface"]
+                program.bind()
+                canonical2clip = box2clip @ self.canonical2box
+                # normals turn with the inverse transpose of canonical2box, then with the view
+                normal2view = np.eye(4)
+                normal2view[:3, :3] = self.rotation() @ np.linalg.inv(self.canonical2box[:3, :3]).T
+                program.setUniformValue("canonical2clip", self._matrix(canonical2clip))
+                program.setUniformValue("normal2view", self._matrix(normal2view))
+                drawElements = _glDrawElements()
+                for key in self.surfacesShown:
+                    array, _, _, count = self.surfaceBuffers(key)
+                    color = QColor(self.surfaces[key]["color"])
+                    program.setUniformValue("color", color.redF(), color.greenF(), color.blueF())
+                    array.bind()
+                    drawElements(self.GL_TRIANGLES, count, self.GL_UNSIGNED_INT, None)
+                    array.release()
+                program.release()
+            # the outlines on the planes, hidden where a surface is in front of them
+            if self.outlines and self.planes:
+                program = self._programs["line"]
+                program.bind()
+                program.setUniformValue("box2clip", self._matrix(box2clip))
+                self._lineArray.bind(); self._lineBuffer.bind()
+                needed = sum(points.nbytes for _, points in self.outlines)
+                if needed > self._lineBuffer.size(): self._lineBuffer.allocate(2 * needed)
+                offset = 0
+                for color, points in self.outlines:
+                    self._lineBuffer.write(offset, points.tobytes(), points.nbytes)
+                    offset += points.nbytes
+                first = 0
+                for color, points in self.outlines:
+                    color = QColor(color)
+                    program.setUniformValue("color", color.redF(), color.greenF(), color.blueF())
+                    functions.glDrawArrays(self.GL_LINES, first, len(points))
+                    first += len(points)
+                self._lineArray.release()
+                program.release()
+            functions.glDisable(self.GL_DEPTH_TEST)
+        # the title, box, crosshairs and letters over the picture
+        painter = QPainter(self)
+        self.paintTitle(painter)
+        if self.planes or self.surfacesShown: self.paintBox(painter)
+        painter.end()
 
 
 class _pglColorbar(QWidget):
@@ -1174,6 +1552,58 @@ class _pglTimeSeriesPanel(QWidget):
 
 
 ###########################################################################
+class _pglPaneDivider(QFrame):
+    """A divider above a pane at the bottom of a window, drawn as _pglPaneSplitter's are: its arrow (or a click anywhere on it) hides
+    the pane, giving its room to what is above, and shows it again at its own height. The arrow points down while the pane is shown
+    and up while it is hidden. Unlike a splitter's divider, there is nothing to drag: the pane is always as tall as its contents."""
+    toggled = Signal(bool)
+
+    # =====================================================================
+    def __init__(self, pane, paneName):
+        super().__init__()
+        self.pane, self.paneName = pane, paneName
+        # kept here: Qt counts a pane not yet in a shown window as hidden
+        self.shown = True
+        self.setObjectName("paneDivider")
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setFixedHeight(14)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addStretch(1)
+        self.tab = QToolButton(self)
+        self.tab.setObjectName("paneTab")
+        self.tab.setAutoRaise(True)
+        # the whole divider takes the click, the arrow included
+        self.tab.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.tab.setFixedSize(36, 14)
+        layout.addWidget(self.tab, alignment=Qt.AlignCenter)
+        layout.addStretch(1)
+        self.updateTab()
+
+    # =====================================================================
+    def paneShown(self):
+        return self.shown
+
+    # =====================================================================
+    def setPaneShown(self, shown):
+        """Show or hide the pane."""
+        self.shown = bool(shown)
+        self.pane.setHidden(not self.shown)
+        self.updateTab()
+        self.toggled.emit(bool(shown))
+
+    # =====================================================================
+    def updateTab(self):
+        shown = self.paneShown()
+        self.tab.setArrowType(Qt.DownArrow if shown else Qt.UpArrow)
+        self.tab.setAccessibleName(f"{'Hide' if shown else 'Show'} the {self.paneName}")
+        self.setToolTip(f"Click to {'hide the ' + self.paneName + ', making room for the views' if shown else 'show the ' + self.paneName + ' again'}")
+
+    # =====================================================================
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()): self.setPaneShown(not self.paneShown())
+
+
 class _pglSliderRow(QWidget):
     """A labeled slider with a spin box beside it, kept in step: a position, frame or scan.
 
@@ -1328,13 +1758,20 @@ class pglVolumeViewer(QDialog):
     _openViewers = set()
 
     # =====================================================================
-    def __init__(self, volumes, *, names=None, title=None, parent=None, rois=None):
+    def __init__(self, volumes, *, names=None, title=None, parent=None, rois=None, surfaces=None):
         super().__init__(parent)
         # ROIs that can be drawn over the scans: [{group, name, label, color, coords (its voxels), space, roi2space}] (pglMRI._viewerROIs);
         # those shown, by index, their opacity, and (cached) each ROI's voxels in each scan and each scan's label volume of the ROIs shown
         self.rois = list(rois or [])
         self.roiShown, self.roiAlpha = set(), 0.5
         self._roiVoxels, self._roiLabels = {}, {}
+        # the canonical anatomy's surfaces (pglMRI._viewerSurfaces), each with a pglMRISurface (mesh) in its space; those shown (by index), and whether
+        # as outlines on the slices and in the 3D view; and whether the 3D view shows the planes through the cursor
+        self.surfaces = self.asSurfaces(surfaces)
+        self.surfaceShown = set(range(len(self.surfaces)))
+        self.outlinesShown, self.surfaces3D, self.slices3D, self.outlines3D = True, True, True, True
+        # the surfaces whose outlines the 3D view draws on its planes (by index), chosen apart from the Surfaces menu, so a surface can be lines there and solid
+        self.outlineSurfaces3D = set(range(len(self.surfaces)))
         if not isinstance(volumes, (list, tuple)): volumes = [volumes]
         names = list(names or [])
         self.volumes = [self.asVolume(volume, names[index] if index < len(names) else None) for index, volume in enumerate(volumes)]
@@ -1391,8 +1828,17 @@ class pglVolumeViewer(QDialog):
         return _pglViewerVolume.fromArray(volume, name=name or "volume")
 
     # =====================================================================
+    @staticmethod
+    def asSurfaces(surfaces):
+        """Surfaces as pglMRI._viewerSurfaces gives them, each with its pglMRISurface (mesh), which cuts its outlines on a slice."""
+        if not surfaces: return []
+        from .pglMRI import pglMRISurface
+        return [{**{key: value for key, value in surface.items() if key not in ("vertices", "faces", "curvature")},
+                 "mesh": pglMRISurface(surface["vertices"], surface["faces"], name=surface["name"], curvature=surface.get("curvature"))} for surface in surfaces]
+
+    # =====================================================================
     @classmethod
-    def open(cls, volumes, *, names=None, title=None, rois=None):
+    def open(cls, volumes, *, names=None, title=None, rois=None, surfaces=None):
         """Show a viewer. Without a running Qt application (e.g. from a script), this waits until the window is closed.
 
         Example:
@@ -1401,7 +1847,7 @@ class pglVolumeViewer(QDialog):
         app = QApplication.instance()
         created = app is None
         if created: app = QApplication([])
-        viewer = cls(volumes, names=names, title=title, rois=rois)
+        viewer = cls(volumes, names=names, title=title, rois=rois, surfaces=surfaces)
         viewer.setAttribute(Qt.WA_DeleteOnClose, True)
         # keep a reference while the window is open, since nothing else may
         cls._openViewers.add(viewer)
@@ -1413,7 +1859,7 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     @classmethod
-    def openFiles(cls, files, *, names=None, sourcePaths=None, title=None, transforms=None, spaces=None, rois=None):
+    def openFiles(cls, files, *, names=None, sourcePaths=None, title=None, transforms=None, spaces=None, rois=None, surfaces=None):
         """Show a viewer of NIfTI files without blocking the caller.
 
         With a Qt application in this process (e.g. the database viewer, or
@@ -1425,6 +1871,7 @@ class pglVolumeViewer(QDialog):
         transforms: for each file, the qform and sform to show it with instead of the file's (see _pglViewerVolume.fromFile), or None.
         spaces: for each file, transforms from its voxels to named spaces ({"canonical": scan2canonical}), or None.
         rois: ROIs that can be drawn over the scans (pglMRI._viewerROIs), each shown in the scans with a transform to its space.
+        surfaces: surfaces to draw as outlines on the slices and in the 3D view (pglMRI._viewerSurfaces), likewise.
         """
         import json, os, subprocess, sys, tempfile
         files = [str(file) for file in files]
@@ -1434,7 +1881,7 @@ class pglVolumeViewer(QDialog):
         spaces = list(spaces) if spaces is not None else [None] * len(files)
         if QApplication.instance() is not None:
             volumes = [_pglViewerVolume.fromFile(file, name=name, sourcePath=source, transforms=transform, spaces=space) for file, name, source, transform, space in zip(files, names, sourcePaths, transforms, spaces)]
-            return cls.open(volumes, title=title, rois=rois)
+            return cls.open(volumes, title=title, rois=rois, surfaces=surfaces)
         # a child process: the caller (e.g. a notebook) keeps running, and needs no Qt event loop.
         # It imports this same checkout, as the caller may have found it through sys.path
         command = [sys.executable, "-m", "pgl.pglVolumeViewer"] + (["--title", title] if title else [])
@@ -1450,6 +1897,12 @@ class pglVolumeViewer(QDialog):
             os.close(handle)
             cls._writeROIs(roiFile, rois)
             command += ["--rois", roiFile]
+        if surfaces:
+            # the surfaces likewise
+            handle, surfaceFile = tempfile.mkstemp(prefix="pgl-surfaces-", suffix=".npz")
+            os.close(handle)
+            cls._writeSurfaces(surfaceFile, surfaces)
+            command += ["--surfaces", surfaceFile]
         environment = os.environ.copy()
         packageRoot = str(Path(__file__).resolve().parent.parent)
         environment["PYTHONPATH"] = os.pathsep.join(filter(None, (packageRoot, environment.get("PYTHONPATH"))))
@@ -1473,6 +1926,29 @@ class pglVolumeViewer(QDialog):
             return [{**roi, "roi2space": np.asarray(roi["roi2space"], dtype=float), "coords": stored[f"coords{index}"]} for index, roi in enumerate(described)]
 
     # =====================================================================
+    @staticmethod
+    def _writeSurfaces(path, surfaces):
+        """Save surfaces (as pglMRI._viewerSurfaces gives them) to an .npz file for a viewer in another process (_readSurfaces)."""
+        import json
+        arrays = {}
+        for index, surface in enumerate(surfaces):
+            arrays[f"vertices{index}"], arrays[f"faces{index}"] = np.asarray(surface["vertices"], dtype=np.float32), np.asarray(surface["faces"], dtype=np.int32)
+            if surface.get("curvature") is not None: arrays[f"curvature{index}"] = np.asarray(surface["curvature"], dtype=np.float32)
+        described = [{key: value for key, value in surface.items() if key not in ("vertices", "faces", "curvature")} for surface in surfaces]
+        # uncompressed: compressing millions of coordinates takes seconds, and the file is read once and removed
+        np.savez(path, described=json.dumps(described), **arrays)
+
+    # =====================================================================
+    @staticmethod
+    def _readSurfaces(path):
+        """The surfaces saved by _writeSurfaces."""
+        import json
+        with np.load(path) as stored:
+            described = json.loads(str(stored["described"]))
+            return [{**surface, "vertices": stored[f"vertices{index}"], "faces": stored[f"faces{index}"],
+                     "curvature": stored[f"curvature{index}"] if f"curvature{index}" in stored.files else None} for index, surface in enumerate(described)]
+
+    # =====================================================================
     @property
     def vol(self):
         return self.volumes[self.scanIndex]
@@ -1489,7 +1965,7 @@ class pglVolumeViewer(QDialog):
         self.setPalette(_pglTraitsDialog._darkPalette())
         self.setStyleSheet(_pglTraitsDialog._darkStyle() + """
             QDialog { background-color: #1e1f22; }
-            QWidget#topBar, QWidget#controls { background-color: #26282c; }
+            QWidget#topBar, QWidget#controls, QWidget#infoBar { background-color: #26282c; }
             QWidget#topBar { border-bottom: 1px solid #3a3d42; }
             QWidget#controls { border-top: 1px solid #3a3d42; }
             QLabel#barLabel, QLabel#ofLabel { color: #9aa0a6; }
@@ -1511,6 +1987,7 @@ class pglVolumeViewer(QDialog):
                 border: 1px solid #6b7078; border-radius: 4px; padding: 2px 8px;
             }
             QToolButton:checked { background-color: #2f5fb3; border-color: #4a8cff; }
+            QToolButton::menu-indicator { image: none; width: 0; }
             QToolButton:hover, QPushButton:hover { background-color: #3d4046; }
             QSlider::groove:horizontal { height: 4px; background: #3a3d42; border-radius: 2px; }
             QSlider::sub-page:horizontal { background: #4a8cff; border-radius: 2px; }
@@ -1522,6 +1999,8 @@ class pglVolumeViewer(QDialog):
             QSplitter::handle { background-color: #3a3d42; }
             QSplitter::handle:hover { background-color: #4a4d53; }
             QToolButton#paneTab { padding: 0; }
+            QFrame#paneDivider { background-color: #3a3d42; }
+            QFrame#paneDivider:hover { background-color: #4a4d53; }
             #buttonBar QPushButton {
                 background-color: #34373c; color: #eaecef; border: 1px solid #3a3d42; border-radius: 6px;
                 padding: 7px 20px; font-size: 13px; min-width: 84px;
@@ -1593,9 +2072,14 @@ class pglVolumeViewer(QDialog):
         self.roiButton.setToolTip("Draw ROIs over the scan as colored, half-transparent voxels")
         self.roiButton.setVisible(bool(self.rois))
         self.buildROIMenu()
+        # surfaces: a menu of the surfaces given, each checked to draw it, and whether to draw them as outlines on the slices
+        self.surfaceButton = QToolButton(); self.surfaceButton.setPopupMode(QToolButton.InstantPopup)
+        self.surfaceButton.setToolTip("Draw the canonical anatomy's white matter (yellow) and pial (red) surfaces as outlines on the slices and in the 3D view")
+        self.surfaceButton.setVisible(bool(self.surfaces))
+        self.buildSurfaceMenu()
         self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
         self.headerButton = toggle("Header", "Show the scan's header, qform and sform, and alignment tools", False)
-        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlaySelector) + self.overlayControls + (self.roiButton,): bar.addWidget(widget)
+        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlaySelector) + self.overlayControls + (self.roiButton, self.surfaceButton): bar.addWidget(widget)
         # the overlay's colormap and opacity are greyed out until an overlay is chosen (always there, so the bar keeps its width)
         for widget in self.overlayControls: widget.setEnabled(False)
         bar.addStretch(1)
@@ -1606,7 +2090,16 @@ class pglVolumeViewer(QDialog):
 
         # the views, with the header panel to their right
         self.sliceViews = {view: _pglSliceView(view) for view in VIEW_NAMES}
-        self.view3D = _pgl3DView()
+        # with OpenGL, the 3D view draws the surfaces too. The window draws an OpenGL view through a context of its own, which must be of
+        # the same kind for the two to share the picture (macOS cannot share a 4.1 core context with its default 2.1 one): as the window
+        # takes the default format when it is made, set that first
+        useOpenGL = bool(self.surfaces) and _openGLAvailable()
+        if useOpenGL:
+            from PySide6.QtGui import QSurfaceFormat
+            QSurfaceFormat.setDefaultFormat(_openGLFormat(samples=0))
+        self.view3D = _pgl3DGLView() if useOpenGL else _pgl3DView()
+        if self.view3D.drawsSurfaces: self.view3D.setSurfaces({index: {"vertices": surface["mesh"].vertices, "faces": surface["mesh"].faces,
+                                                                         "curvature": surface["mesh"].curvature, "color": surface["color"]} for index, surface in enumerate(self.surfaces)})
         self.montage = _pglMontageView()
         self.viewArea = QWidget()
         self.viewGrid = QGridLayout(self.viewArea)
@@ -1683,13 +2176,40 @@ class pglVolumeViewer(QDialog):
             spin.valueChanged.connect(self.viewAngleChanged)
             layout3D.addWidget(QLabel(label)); layout3D.addWidget(spin)
         self.view3DRotated(*self.view3D.DEFAULT_VIEW)
+        # the planes through the cursor (all, or each), and the surfaces
+        self.slicesCheck = QCheckBox("Slices:"); self.slicesCheck.setChecked(True)
+        self.slicesCheck.setToolTip("Show the planes through the cursor")
+        self.slicesCheck.toggled.connect(self.slices3DToggled)
+        layout3D.addWidget(self.slicesCheck)
         self.planeChecks = {}
         for view in VIEW_NAMES:
             check = QCheckBox(view.capitalize()); check.setChecked(True)
             check.toggled.connect(lambda checked: self.render())
             self.planeChecks[view] = check
             layout3D.addWidget(check)
+        # the shown surfaces' outlines on the planes (as the slice views draw them)
+        self.outlines3DCheck = QCheckBox("with outlines"); self.outlines3DCheck.setChecked(True)
+        self.outlines3DCheck.setToolTip("Draw where the surfaces chosen beside it cross the planes" if self.view3D.drawsSurfaces else "The 3D view needs OpenGL to show surfaces")
+        self.outlines3DCheck.setVisible(bool(self.surfaces))
+        self.outlines3DCheck.toggled.connect(self.outlines3DToggled)
+        layout3D.addWidget(self.outlines3DCheck)
+        # which surfaces' outlines, for the 3D view only (the Surfaces menu chooses those on the slice views and the solid surfaces)
+        self.outlineButton3D = QToolButton(); self.outlineButton3D.setPopupMode(QToolButton.InstantPopup)
+        self.outlineButton3D.setToolTip("The surfaces whose outlines the 3D view draws on its planes, apart from the Surfaces menu, which chooses the outlines on the slice views and the solid surfaces")
+        self.outlineButton3D.setVisible(bool(self.surfaces))
+        self.buildOutlineMenu3D()
+        layout3D.addWidget(self.outlineButton3D)
+        layout3D.addSpacing(12)
+        self.surfaces3DCheck = QCheckBox("Surfaces"); self.surfaces3DCheck.setChecked(True)
+        self.surfaces3DCheck.setToolTip("Show the surfaces checked in the Surfaces menu" if self.view3D.drawsSurfaces else "The 3D view needs OpenGL to show surfaces")
+        self.surfaces3DCheck.setEnabled(self.view3D.drawsSurfaces)
+        self.surfaces3DCheck.setVisible(bool(self.surfaces))
+        self.surfaces3DCheck.toggled.connect(self.surfaces3DToggled)
+        layout3D.addWidget(self.surfaces3DCheck)
+        # the style draws a check box's label a little wider than it measures it: room so its last letter shows
+        for check in [self.slicesCheck, self.outlines3DCheck, self.surfaces3DCheck] + list(self.planeChecks.values()): check.setMinimumWidth(check.sizeHint().width() + 8)
         reset3D = QToolButton(); reset3D.setText("Reset view")
+        reset3D.setToolTip("Back to the first angle, zoom and position (or double click the view). Drag to turn it, right drag (or shift drag) to move it, scroll to zoom")
         reset3D.clicked.connect(self.view3D.resetView)
         layout3D.addWidget(reset3D)
         layout3D.addStretch(1)
@@ -1711,10 +2231,18 @@ class pglVolumeViewer(QDialog):
         montageLayout.addStretch(1)
         controlLayout.addWidget(self.montageRow)
 
+        # a divider above the controls whose arrow hides them, giving the views their room, and brings them back
+        self.controlsDivider = _pglPaneDivider(controls, "controls")
+        root.addWidget(self.controlsDivider)
+        root.addWidget(controls)
+        # the cursor's voxel and values, below the controls and shown whether or not they are
+        infoBar = QWidget(); infoBar.setObjectName("infoBar")
+        infoLayout = QHBoxLayout(infoBar)
+        infoLayout.setContentsMargins(12, 4, 12, 6)
         self.infoLine = QLabel(); self.infoLine.setObjectName("infoLine")
         self.infoLine.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        controlLayout.addWidget(self.infoLine)
-        root.addWidget(controls)
+        infoLayout.addWidget(self.infoLine)
+        root.addWidget(infoBar)
 
         # Close at the bottom right, as in the database viewer
         buttonBar = QWidget(); buttonBar.setObjectName("buttonBar")
@@ -1800,6 +2328,20 @@ class pglVolumeViewer(QDialog):
         if value is not None:
             with QSignalBlocker(self.crosshairButton): self.crosshairButton.setChecked(value in (True, "true", "1", 1))
         self.crosshair = self.crosshairButton.isChecked()
+        # how surfaces are shown, and whether the 3D view shows the planes
+        for name, key in (("outlinesShown", "surfaces/outlines"), ("surfaces3D", "surfaces/in3D"), ("slices3D", "view3D/slices"), ("outlines3D", "view3D/outlines")):
+            value = self.preferences.value(key)
+            if value is not None: setattr(self, name, value in (True, "true", "1", 1))
+        with QSignalBlocker(self.outlineAction): self.outlineAction.setChecked(self.outlinesShown)
+        with QSignalBlocker(self.surfaces3DCheck): self.surfaces3DCheck.setChecked(self.surfaces3D)
+        with QSignalBlocker(self.slicesCheck): self.slicesCheck.setChecked(self.slices3D)
+        with QSignalBlocker(self.outlines3DCheck): self.outlines3DCheck.setChecked(self.outlines3D)
+        # the 3D view's outlined surfaces, by name (the same names whatever session is shown)
+        names = self.preferences.value("view3D/outlineSurfaces")
+        if names is not None:
+            names = [names] if isinstance(names, str) else list(names)
+            self.setOutlineSurfaces3D({index for index, surface in enumerate(self.surfaces) if surface["name"] in names}, render=False)
+        self.updateSliceChecks()
         with QSignalBlocker(self.viewSelector): self.viewSelector.setCurrentIndex(self.viewSelector.findData(self.mode))
         with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
         with QSignalBlocker(self.orientationSelector): self.orientationSelector.setCurrentIndex(self.orientationSelector.findData(self.montageOrientation))
@@ -1809,6 +2351,9 @@ class pglVolumeViewer(QDialog):
         self.timeSeries.setChoices(self.preferences.value("timeSeries/plot"), self.preferences.value("timeSeries/seriesRange"), self.preferences.value("timeSeries/fourierRange"))
         self.seriesSplitter.restorePane(self.preferences)
         if self.seriesOpen(): self.seriesSplitter.togglePane()
+        # the controls, shown or hidden as they were left
+        shown = self.preferences.value("controls/shown")
+        if shown is not None: self.controlsDivider.setPaneShown(shown in (True, "true", "1", 1))
 
     # =====================================================================
     def savePreferences(self, *args):
@@ -1817,6 +2362,12 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("colormap", self.colormap)
         self.preferences.setValue("montageOrientation", self.montageOrientation)
         self.preferences.setValue("crosshair", self.crosshair)
+        self.preferences.setValue("surfaces/outlines", self.outlinesShown)
+        self.preferences.setValue("surfaces/in3D", self.surfaces3D)
+        self.preferences.setValue("view3D/slices", self.slices3D)
+        self.preferences.setValue("view3D/outlines", self.outlines3D)
+        if self.surfaces: self.preferences.setValue("view3D/outlineSurfaces", [self.surfaces[index]["name"] for index in sorted(self.outlineSurfaces3D)])
+        self.preferences.setValue("controls/shown", self.controlsDivider.paneShown())
         self.preferences.setValue("overlay/colormap", self.overlayColormap)
         self.preferences.setValue("overlay/opacity", self.overlayAlpha)
         self.splitter.savePane(self.preferences)
@@ -1828,6 +2379,8 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def closeEvent(self, event):
         self.frameTimer.stop(); self.scanTimer.stop()
+        # the 3D view's textures and buffers go while their OpenGL context is still there (the process may end right after)
+        if self.view3D.drawsSurfaces: self.view3D.releaseGL()
         super().closeEvent(event)
 
     # +++++++++++++++++++++++++++++++ layout ++++++++++++++++++++++++++++++++
@@ -2328,7 +2881,7 @@ class pglVolumeViewer(QDialog):
         widget = self.sliceViews[view]
         widget.showCrosshair = self.crosshair
         widget.setContent(image, geometry["pixelSize"], _pglViewerVolume.voxelToPixel(geometry, self.cursor), geometry["letters"],
-                          view.capitalize(), f"slice {self.cursor[geometry['kS']]} of {geometry['nS']}")
+                          view.capitalize(), f"slice {self.cursor[geometry['kS']]} of {geometry['nS']}", self.surfaceOutlines(geometry))
 
     # =====================================================================
     def render3D(self):
@@ -2352,7 +2905,7 @@ class pglVolumeViewer(QDialog):
         planes = {}
         frame = vol.frame(self.frameIndex())
         for view in VIEW_NAMES:
-            if not self.planeChecks[view].isChecked(): continue
+            if not (self.slices3D and self.planeChecks[view].isChecked()): continue
             # the plane as the 2D views show it (the box itself shows which way is right)
             geometry = vol.sliceGeometry(view)
             plane = _pglViewerVolume.cutSlice(frame, geometry, self.cursor[geometry["kS"]])
@@ -2360,6 +2913,10 @@ class pglVolumeViewer(QDialog):
             image = self.overlaid(_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), geometry)
             planes[view] = (image, corners[view], (col + 0.5, row + 0.5))
         self.view3D.showCrosshair = self.crosshair
+        if self.view3D.drawsSurfaces:
+            canonical2box = self.canonical2box()
+            self.view3D.showSurfaces(sorted(self.surfaceShown) if self.surfaces3D else [], canonical2box)
+            self.view3D.setOutlines(self.planeOutlines(planes))
         self.view3D.setContent(planes, extent, (cx, cy, cz), "3D")
 
     # =====================================================================
@@ -2452,6 +3009,184 @@ class pglVolumeViewer(QDialog):
     def overlaid(self, image, geometry, sliceIndex=None):
         """A slice's image with the overlay and the ROIs shown drawn over it."""
         return _withOverlay(_withOverlay(image, self.overlayPlane(geometry, sliceIndex)), self.roiPlane(geometry, sliceIndex))
+
+    # ++++++++++++++++++++++++++++++ surfaces +++++++++++++++++++++++++++++++
+    # =====================================================================
+    def buildSurfaceMenu(self):
+        """The Surfaces menu: Show all and Hide all, each surface (a color swatch beside it), checked when shown, and Outlines on slices."""
+        from PySide6.QtGui import QAction, QIcon, QPixmap
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self.surfaceButton)
+        menu.addAction("Show all", lambda: self.setSurfacesShown(range(len(self.surfaces))))
+        menu.addAction("Hide all", lambda: self.setSurfacesShown(()))
+        menu.addSeparator()
+        self.surfaceActions = {}
+        for index, surface in enumerate(self.surfaces):
+            swatch = QPixmap(12, 12)
+            swatch.fill(QColor(surface["color"]))
+            action = QAction(QIcon(swatch), surface["name"], menu)
+            action.setCheckable(True); action.setChecked(index in self.surfaceShown)
+            action.toggled.connect(lambda checked, index=index: self.setSurfacesShown(self.surfaceShown | {index} if checked else self.surfaceShown - {index}))
+            menu.addAction(action)
+            self.surfaceActions[index] = action
+        menu.addSeparator()
+        self.outlineAction = QAction("Outlines on slices", menu)
+        self.outlineAction.setCheckable(True); self.outlineAction.setChecked(self.outlinesShown)
+        self.outlineAction.setToolTip("Draw where the surfaces cross each slice")
+        self.outlineAction.toggled.connect(self.surfaceOutlinesToggled)
+        menu.addAction(self.outlineAction)
+        self.surfaceButton.setMenu(menu)
+        self.updateSurfaceButton()
+
+    # =====================================================================
+    def updateSurfaceButton(self):
+        self.surfaceButton.setText(f"Surfaces ({len(self.surfaceShown)})  ▾" if self.surfaceShown else "Surfaces  ▾")
+
+    # =====================================================================
+    def setSurfacesShown(self, indices):
+        """Show the surfaces at indices (of self.surfaces), and only those."""
+        self.surfaceShown = set(indices)
+        for index, action in self.surfaceActions.items():
+            with QSignalBlocker(action): action.setChecked(index in self.surfaceShown)
+        self.updateSurfaceButton()
+        self.render()
+
+    # =====================================================================
+    def surfaceOutlinesToggled(self, checked):
+        self.outlinesShown = bool(checked)
+        self.render()
+
+    # =====================================================================
+    def surfaces3DToggled(self, checked):
+        self.surfaces3D = bool(checked)
+        self.render()
+
+    # =====================================================================
+    def slices3DToggled(self, checked):
+        """The 3D view's Slices check: show the planes through the cursor (each as its own check says), or none."""
+        self.slices3D = bool(checked)
+        self.updateSliceChecks()
+        self.render()
+
+    # =====================================================================
+    def outlines3DToggled(self, checked):
+        self.outlines3D = bool(checked)
+        self.updateSliceChecks()
+        self.render()
+
+    # =====================================================================
+    def buildOutlineMenu3D(self):
+        """The 3D view's outline menu: Show all and Hide all, then each surface (a color swatch beside it), checked when its outline is drawn."""
+        from PySide6.QtGui import QAction, QIcon, QPixmap
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self.outlineButton3D)
+        menu.addAction("Show all", lambda: self.setOutlineSurfaces3D(range(len(self.surfaces))))
+        menu.addAction("Hide all", lambda: self.setOutlineSurfaces3D(()))
+        menu.addSeparator()
+        self.outlineActions3D = {}
+        for index, surface in enumerate(self.surfaces):
+            swatch = QPixmap(12, 12)
+            swatch.fill(QColor(surface["color"]))
+            action = QAction(QIcon(swatch), surface["name"], menu)
+            action.setCheckable(True); action.setChecked(index in self.outlineSurfaces3D)
+            action.toggled.connect(lambda checked, index=index: self.setOutlineSurfaces3D(self.outlineSurfaces3D | {index} if checked else self.outlineSurfaces3D - {index}))
+            menu.addAction(action)
+            self.outlineActions3D[index] = action
+        self.outlineButton3D.setMenu(menu)
+        self.updateOutlineButton3D()
+
+    # =====================================================================
+    def setOutlineSurfaces3D(self, indices, render=True):
+        """Draw the outlines of the surfaces at indices (of self.surfaces), and only those, on the 3D view's planes."""
+        self.outlineSurfaces3D = set(indices)
+        for index, action in self.outlineActions3D.items():
+            with QSignalBlocker(action): action.setChecked(index in self.outlineSurfaces3D)
+        self.updateOutlineButton3D()
+        if render: self.render()
+
+    # =====================================================================
+    def updateOutlineButton3D(self):
+        """The outline menu's label: the surfaces chosen, a kind (e.g. "white") standing for both hemispheres when both are chosen."""
+        kinds = {}
+        for index, surface in enumerate(self.surfaces): kinds.setdefault(surface.get("surface") or surface["name"], []).append(index)
+        names = []
+        for kind, indices in kinds.items():
+            chosen = [index for index in indices if index in self.outlineSurfaces3D]
+            if chosen and len(chosen) == len(indices): names.append(kind)
+            else: names += [self.surfaces[index]["name"] for index in chosen]
+        self.outlineButton3D.setText(f"{', '.join(names) or 'none'}  ▾")
+
+    # =====================================================================
+    def updateSliceChecks(self):
+        """The plane checks, and with outlines (and its menu), apply only while Slices is checked (with outlines also needs OpenGL)."""
+        for check in self.planeChecks.values(): check.setEnabled(self.slices3D)
+        self.outlines3DCheck.setEnabled(self.slices3D and self.view3D.drawsSurfaces)
+        self.outlineButton3D.setEnabled(self.slices3D and self.outlines3D and self.view3D.drawsSurfaces)
+
+    # =====================================================================
+    def canonical2scan(self, volume=None):
+        """The transform from the canonical space (where the surfaces are) to a scan's voxels: the inverse of its scan2canonical
+        (pglMRI._viewerItem), or None when the scan is not aligned to the canonical anatomy."""
+        scan2canonical = (volume or self.vol).spaces.get("canonical")
+        return None if scan2canonical is None else np.linalg.inv(scan2canonical)
+
+    # =====================================================================
+    def scan2box(self, volume=None):
+        """The transform from a scan's voxels to the 3D view's box (mm, R, A and S increasing: render3D), so voxel centers fall where its planes show them."""
+        volume = volume or self.vol
+        voxelAxis, direction, _ = volume.orientation()
+        matrix = np.eye(4)
+        matrix[:3, :3] = 0
+        for worldAxis in range(3):
+            k, size = voxelAxis[worldAxis], volume.zooms[voxelAxis[worldAxis]]
+            # voxel index i spans [i, i + 1] voxel widths along its axis, or counts back from the far end where the axis runs the other way
+            if direction[worldAxis] > 0: matrix[worldAxis, k], matrix[worldAxis, 3] = size, 0.5 * size
+            else: matrix[worldAxis, k], matrix[worldAxis, 3] = -size, (volume.shape3[k] - 0.5) * size
+        return matrix
+
+    # =====================================================================
+    def canonical2box(self):
+        """Where the surfaces go in the 3D view's box: scan2box composed with canonical2scan, or None when the scan is not aligned."""
+        canonical2scan = self.canonical2scan()
+        return None if canonical2scan is None else self.scan2box() @ canonical2scan
+
+    # =====================================================================
+    def planeOutlines(self, views):
+        """For the 3D view: the outlines of the surfaces chosen for it (outlineSurfaces3D) on the planes drawn (views), in its box: [(color, (n, 2, 3)
+        segments in box mm)], cut as the slice views cut them (pglMRISurface.sliceSegments through canonical2scan) and placed by scan2box; empty
+        when with outlines is off."""
+        if not (self.surfaces and self.outlineSurfaces3D and self.outlines3D and self.slices3D and views): return []
+        canonical2scan = self.canonical2scan()
+        if canonical2scan is None: return []
+        scan2box = self.scan2box()
+        outlines = []
+        for index in sorted(self.outlineSurfaces3D):
+            pieces = []
+            for view in views:
+                geometry = self.vol.sliceGeometry(view)
+                segments = self.surfaces[index]["mesh"].sliceSegments(canonical2scan, geometry["kS"], float(self.cursor[geometry["kS"]]))
+                if len(segments): pieces.append(segments @ scan2box[:3, :3].T + scan2box[:3, 3])
+            if pieces: outlines.append((self.surfaces[index]["color"], np.concatenate(pieces)))
+        return outlines
+
+    # =====================================================================
+    def surfaceOutlines(self, geometry, sliceIndex=None):
+        """The shown surfaces' outlines on a slice of the shown scan (the cursor's, or sliceIndex): [(color, QPainterPath in image pixels)],
+        cut by pglMRISurface.sliceSegments through canonical2scan; empty when outlines are off or the scan is not aligned to the canonical anatomy."""
+        if not (self.surfaces and self.surfaceShown and self.outlinesShown): return []
+        canonical2scan = self.canonical2scan()
+        if canonical2scan is None: return []
+        if sliceIndex is None: sliceIndex = self.cursor[geometry["kS"]]
+        outlines = []
+        for index in sorted(self.surfaceShown):
+            segments = self.surfaces[index]["mesh"].sliceSegments(canonical2scan, geometry["kS"], float(sliceIndex))
+            if not len(segments): continue
+            # voxel coordinates to image pixels (a voxel's center is half a pixel in)
+            across, up = segments[..., geometry["kH"]], segments[..., geometry["kV"]]
+            column = (geometry["nH"] - 1 - across if geometry["flipH"] else across) + 0.5
+            row = (geometry["nV"] - 1 - up if geometry["flipV"] else up) + 0.5
+            outlines.append((QColor(self.surfaces[index]["color"]), _segmentPath(np.stack([column[:, 0], row[:, 0], column[:, 1], row[:, 1]], axis=1))))
+        return outlines
 
     # ++++++++++++++++++++++++++++++++ ROIs +++++++++++++++++++++++++++++++++
     # =====================================================================
@@ -2851,6 +3586,7 @@ if __name__ == "__main__":
     parser.add_argument("--transforms", action="append", default=[], help="JSON qform and sform for the --file before it (null for the file's own)")
     parser.add_argument("--spaces", action="append", default=[], help="JSON transforms from the --file before it to named spaces, e.g. {\"canonical\": [[...]]}")
     parser.add_argument("--rois", help="ROIs to offer, saved by pglVolumeViewer._writeROIs (the file is removed once read)")
+    parser.add_argument("--surfaces", help="Surfaces to offer, saved by pglVolumeViewer._writeSurfaces (the file is removed once read)")
     parser.add_argument("--title")
     arguments = parser.parse_args()
     files = arguments.paths + arguments.file
@@ -2870,9 +3606,13 @@ if __name__ == "__main__":
         if arguments.rois:
             rois = pglVolumeViewer._readROIs(arguments.rois)
             Path(arguments.rois).unlink(missing_ok=True)
+        surfaces = None
+        if arguments.surfaces:
+            surfaces = pglVolumeViewer._readSurfaces(arguments.surfaces)
+            Path(arguments.surfaces).unlink(missing_ok=True)
     except Exception as error:
         pglMessages.warning(f"Volume viewer could not read the images: {pglMessages.formatError(error)}")
         sys.exit(1)
-    viewer = pglVolumeViewer.open(volumes, title=arguments.title, rois=rois)
+    viewer = pglVolumeViewer.open(volumes, title=arguments.title, rois=rois, surfaces=surfaces)
     viewer.finished.connect(app.quit)
     sys.exit(app.exec())

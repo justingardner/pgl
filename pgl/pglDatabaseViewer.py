@@ -6900,7 +6900,9 @@ class pglDatabaseViewer(QDialog):
                     return
             # and the session's ROIs, as session.mri.viewer() offers them (pglMRI._viewerROIs)
             with pglMessages.collectWarnings(): rois = mri._viewerROIs()
-            self.volumesFetched.emit(number, {"items": items, "rois": rois}, "")
+            # and the canonical anatomy's surfaces (pglMRI._viewerSurfaces)
+            with pglMessages.collectWarnings(): surfaces = mri._viewerSurfaces()
+            self.volumesFetched.emit(number, {"items": items, "rois": rois, "surfaces": surfaces}, "")
         except RuntimeError:
             pass  # The viewer closed while the files were being retrieved.
 
@@ -6927,7 +6929,7 @@ class pglDatabaseViewer(QDialog):
             from .pglMRI import pglMRI
             try:
                 # opened as session.mri.viewer() opens them (here, with Qt running, in this process)
-                pglMRI._openViewerItems(items["items"], items["rois"], title=f"Session {sessionID}: " + ", ".join(item["name"] for item in items["items"]))
+                pglMRI._openViewerItems(items["items"], items["rois"], surfaces=items["surfaces"], title=f"Session {sessionID}: " + ", ".join(item["name"] for item in items["items"]))
                 return
             except Exception as error:
                 problem = f"Could not read the scan images: {pglMessages.formatError(error)}"
