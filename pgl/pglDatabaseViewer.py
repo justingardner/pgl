@@ -1631,7 +1631,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     # how often a running run's outline moves (its times count on with it)
     RUN_ANIMATION_MS = 90
     # the scans column: (mode, header text)
-    SCAN_MODES = (("all", "All scans"), ("matched", "Matched scans"))
+    SCAN_MODES = (("all", "All scans"), ("matched", "Matched scans"), ("alignment", "Alignment scan"))
 
     # =====================================================================
     def __init__(self):
@@ -1991,9 +1991,11 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
 
     # =====================================================================
     def chooseScanMode(self, header):
-        """Offer all or matched scans from a menu under the scans column header."""
+        """Offer all or matched scans, or the alignment scan when the session has one, from a menu under the scans column header."""
         menu = QMenu(self)
+        scans = (self.shownRuns or (None, None))[1] or {}
         for mode, text in self.SCAN_MODES:
+            if mode == "alignment" and scans.get("alignmentScan") is None and self.scanMode != "alignment": continue
             action = menu.addAction(text)
             action.setCheckable(True); action.setChecked(mode == self.scanMode)
             action.setData(mode)
@@ -2006,17 +2008,21 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
 
     # =====================================================================
     @staticmethod
-    def scanRows(nRuns, scans, matches, mode):
+    def scanRows(nRuns, scans, matches, mode, alignmentScan=None):
         """Lay out runs and scans in rows: a list of (runIndex or None, scanIndex or None, linked).
 
         A matched run and scan share a row (linked). When matches keep both in
         order, unmatched runs and scans fill rows between them in acquisition
         order; otherwise each column simply lists its own (and the links are
-        drawn across rows). mode "matched" leaves out unmatched scans.
+        drawn across rows). mode "matched" leaves out unmatched scans; mode
+        "alignment" shows only the alignment scan (alignmentScan, or none).
         """
         pairs = sorted(matches)
         scanIndices = [scan["scanIndex"] for scan in scans]
         if mode == "matched": scanIndices = [index for index in scanIndices if any(index == scan for scan, _ in pairs)]
+        if mode == "alignment":
+            scanIndices = [index for index in scanIndices if index == alignmentScan]
+            pairs = [pair for pair in pairs if pair[0] == alignmentScan]
         runsInOrder = [run for _, run in pairs]
         oneToOne = len(set(runsInOrder)) == len(runsInOrder) and len({scan for scan, _ in pairs}) == len(pairs)
         if not pairs or not oneToOne or runsInOrder != sorted(runsInOrder):
@@ -2041,7 +2047,9 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         scans (from pglDatabaseViewer.scanColumn) adds a column of the session's
         MRI scans: None for a session without scans; {"state": "loading"} while
         they are read; else {"state": "done", "scans": [...], "matches":
-        [(scanIndex, runIndex)], "note": text to show instead, or ""}.
+        [(scanIndex, runIndex)], "note": text to show instead, or "",
+        "alignmentScan": the alignment scan's index or None, "alignmentKnown":
+        whether it has been read}.
         Matched runs and scans share a row inside a frame, with a two-headed
         arrow between them.
         """
@@ -2060,7 +2068,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
             gap = self.VGAP + (6 if scans is not None else 0)
 
             if scans is not None:
-                header = _pglMenuBox(scanWidth, dict(self.SCAN_MODES)[self.scanMode], "Show all of the session's MRI scans, or only those matched to runs")
+                header = _pglMenuBox(scanWidth, dict(self.SCAN_MODES)[self.scanMode], "Show all of the session's MRI scans, only those matched to runs, or its alignment scan (pglActionsMRI.mriSetAlignmentScan)")
                 header.setPos(scanLeft, self.MARGIN)
                 self.scene().addItem(header)
             # the top row stays in view as the runs and scans scroll
@@ -2074,9 +2082,13 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
                     note.setPos(scanLeft + 4, top + 4)
                     self.scene().addItem(note)
             else:
-                rows = self.scanRows(len(records), scans["scans"], scans["matches"], self.scanMode)
-                if self.scanMode == "matched" and not scans["matches"]:
-                    note = QGraphicsSimpleTextItem("No scans are matched to runs")
+                rows = self.scanRows(len(records), scans["scans"], scans["matches"], self.scanMode, scans.get("alignmentScan"))
+                missing = None
+                if self.scanMode == "matched" and not scans["matches"]: missing = "No scans are matched to runs"
+                elif self.scanMode == "alignment" and scans.get("alignmentScan") is None:
+                    missing = "Finding the alignment scan…" if not scans.get("alignmentKnown") else "This session has no alignment scan"
+                if missing:
+                    note = QGraphicsSimpleTextItem(missing)
                     note.setBrush(QColor("#9aa0a6"))
                     note.setPos(scanLeft + 4, top + 4)
                     self.scene().addItem(note)
@@ -4620,6 +4632,7 @@ class pglDatabaseViewer(QDialog):
     # a product opened in an outside viewer (openProductIn, on a worker): (generation, its button's target, what went wrong or "")
     productOpened = Signal(int, object, str)
     scansReady = Signal(int, object, object)
+    alignmentScanReady = Signal(int, object, object, bool)
     scanMatchesKnown = Signal(int, object, object)
     volumesFetched = Signal(int, object, object)
     # a volume viewer request moving on to its next scan: (request number, position among its scans, scan name)
@@ -5072,6 +5085,8 @@ class pglDatabaseViewer(QDialog):
         # each MRI session's scans and their matches to runs, by sessionID (see scanColumn, scanState)
         self.scanCache = {}
         self.loadingScans = set()
+        # each MRI session's alignment scan (index or None), read from the session once it is loaded (readAlignmentScanJob), and those being read
+        self.alignmentScanCache, self.loadingAlignmentScans = {}, set()
         # whether each MRI session matches any scan to a run: True, False, or None if not known (see sessionViewProblem),
         # and the sessions whose state is being read
         self.scanMatchState = {}
@@ -5127,6 +5142,7 @@ class pglDatabaseViewer(QDialog):
         self.openingProducts = {}
         self.historyPartReady.connect(self.receiveHistoryPart, Qt.QueuedConnection)
         self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
+        self.alignmentScanReady.connect(self.receiveAlignmentScan, Qt.QueuedConnection)
         self.volumesFetched.connect(self.showVolumes, Qt.QueuedConnection)
         self.volumeScanStarted.connect(self.showVolumeScan, Qt.QueuedConnection)
         self.cacheRead.connect(self.receiveCache, Qt.QueuedConnection)
@@ -5535,6 +5551,8 @@ class pglDatabaseViewer(QDialog):
         self.loadingSessions = set()
         self.scanCache = {}
         self.loadingScans = set()
+        # each MRI session's alignment scan (index or None), read from the session once it is loaded (readAlignmentScanJob), and those being read
+        self.alignmentScanCache, self.loadingAlignmentScans = {}, set()
         # whether each MRI session matches any scan to a run: True, False, or None if not known (see sessionViewProblem),
         # and the sessions whose state is being read
         self.scanMatchState = {}
@@ -6558,7 +6576,9 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     def scanColumn(self, sessionID):
         """The scans column of a session's run view (see _pglSessionGraph.setRuns): None without MRI."""
-        if sessionID in self.scanCache: return self.scanCache[sessionID]
+        if sessionID in self.scanCache:
+            # with its alignment scan, once read from the loaded session
+            return {**self.scanCache[sessionID], "alignmentScan": self.alignmentScanCache.get(sessionID), "alignmentKnown": sessionID in self.alignmentScanCache}
         return {"state": "loading"} if self.hasScans(sessionID) else None
 
     # =====================================================================
@@ -6569,10 +6589,45 @@ class pglDatabaseViewer(QDialog):
         query; otherwise the session loads (scanRecords), and their summaries
         are then recorded so the next time is fast.
         """
+        self.loadAlignmentScan(sessionID)
         if not self.hasScans(sessionID) or sessionID in self.scanCache or sessionID in self.loadingScans: return
         self.loadingScans.add(sessionID)
         args = (self.sessionGeneration, sessionID, self.databaseSelector.currentText() or None, self.connectedPostgres)
         Thread(target=self.readScanSummariesJob, args=args, name="pglDatabaseScanSummaries", daemon=True).start()
+
+    # =====================================================================
+    def loadAlignmentScan(self, sessionID):
+        """Read the session's alignment scan (pglMRI.getAlignmentScan) on its worker, once: it is not in the scan summaries, so it waits
+        for the session to load (as it does anyway, ahead of a click on a run)."""
+        if not self.hasScans(sessionID) or sessionID in self.alignmentScanCache or sessionID in self.loadingAlignmentScans: return
+        self.loadingAlignmentScans.add(sessionID)
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.readAlignmentScanJob, self.sessionGeneration, sessionID, self.databaseSelector.currentText() or None))
+
+    # =====================================================================
+    def readAlignmentScanJob(self, generation, sessionID, settingsName):
+        """Worker: the session's alignment scan (index or None), for receiveAlignmentScan; skipped if the session is no longer shown."""
+        found, index = False, None
+        try:
+            if generation == self.sessionGeneration and sessionID == self.runSession:
+                # loaded one at a time, as sessions loaded ahead are (preloadSessionJob)
+                with self.preloadLock: session = self.workerSession(generation, sessionID, settingsName)
+                index, found = (session.mri.getAlignmentScan() if session.mri is not None else None), True
+        except _pglSessionLoadFailed:
+            pass
+        try:
+            self.alignmentScanReady.emit(generation, sessionID, index, found)
+        except RuntimeError:
+            pass  # The viewer closed while the session loaded.
+
+    # =====================================================================
+    @Slot(int, object, object, bool)
+    def receiveAlignmentScan(self, generation, sessionID, index, found):
+        """A session's alignment scan is read (found), or was not (read again next time it is shown): keep it and redraw its runs if shown."""
+        if generation != self.sessionGeneration: return
+        self.loadingAlignmentScans.discard(sessionID)
+        if not found: return
+        self.alignmentScanCache[sessionID] = index
+        if self.runSession == sessionID and sessionID in self.runCache and sessionID in self.scanCache: self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID))
 
     # =====================================================================
     @staticmethod
@@ -6664,7 +6719,7 @@ class pglDatabaseViewer(QDialog):
         if state.get("note") and not state.get("scans") and self.checkConnection(): return
         self.scanCache[sessionID] = state
         if state.get("resolved") and state["scans"]: self.receiveScanMatchState(generation, sessionID, bool(state["matches"]))
-        if self.runSession == sessionID and sessionID in self.runCache: self.sessionGraph.setRuns(self.runCache[sessionID], state)
+        if self.runSession == sessionID and sessionID in self.runCache: self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID))
 
     # =====================================================================
     @Slot(int, object, object, str)
