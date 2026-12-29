@@ -63,14 +63,26 @@ class _pglThreadOutput:
     def install(cls):
         """Wrap sys.stdout and sys.stderr once."""
         for name in ("stdout", "stderr"):
-            if not isinstance(getattr(sys, name), cls): setattr(sys, name, cls(getattr(sys, name)))
+            if cls.within(getattr(sys, name)) is None: setattr(sys, name, cls(getattr(sys, name)))
+
+    # =====================================================================
+    @classmethod
+    def within(cls, stream):
+        """The _pglThreadOutput a stream is, or passes what it is given on to (e.g. a progress bar's wrapper, _pglBarOutput, put
+        in front of it while a session loads with a bar on another thread); None if none."""
+        for _ in range(8):
+            if stream is None or isinstance(stream, cls): return stream
+            # the stream a wrapper passes on to: _pglBarOutput's stream, pglDialog's thread router's original, a log window's _stream
+            stream = next((vars(stream)[name] for name in ("stream", "original", "_stream") if name in vars(stream)), None) if hasattr(stream, "__dict__") else None
+        return None
 
     # =====================================================================
     @staticmethod
     @contextmanager
     def capture(buffer):
-        """Send this thread's printing (stdout and stderr) to buffer while active."""
-        streams = [stream for stream in (sys.stdout, sys.stderr) if isinstance(stream, _pglThreadOutput)]
+        """Send this thread's printing (stdout and stderr) to buffer while active (also while other wrappers stand in front of
+        sys.stdout's and sys.stderr's _pglThreadOutput: what this thread prints reaches it through them)."""
+        streams = [stream for stream in (_pglThreadOutput.within(sys.stdout), _pglThreadOutput.within(sys.stderr)) if stream is not None]
         previous = [getattr(stream._local, "buffer", None) for stream in streams]
         for stream in streams: stream._local.buffer = buffer
         try:
@@ -4180,8 +4192,8 @@ class _pglActionRunView(QWidget):
         self.progressLabel.setVisible(bool(record["progressText"]) and condition in _pglActionRunBox.ACTIVE)
         self.errorText.setPlainText(record["error"] or "")
         self.errorText.setVisible(bool(record["error"]))
-        # while it runs: Cancel run…; once it has ended: Dismiss this message
-        ended = condition in ("succeeded", "failed", "cancelled", "lost")
+        # while it runs: Cancel run…; once it has ended, or while it is only being started here (not recorded yet): Dismiss this message
+        ended = condition in ("succeeded", "failed", "cancelled", "lost") or record["runID"] < 0
         self.cancelButton.setVisible(not ended)
         self.cancelButton.setEnabled(condition in ("starting", "running", "silent"))
         self.dismissButton.setVisible(ended)
@@ -11194,6 +11206,9 @@ class pglDatabaseViewer(QDialog):
         self.readingActionRuns = True
         self.actionRunTimer.stop()
         generation, windowIDs = self.sessionGeneration, [self.shownActionRunID()] if self.shownActionRunID() is not None else []
+        # runs started here and recorded since: read even if not shown (one that succeeded before it was read is not), so their
+        # "Preparing" boxes go (receiveActionRuns)
+        windowIDs += [record["recordedRunID"] for record in self.preparingRuns.values() if record["recordedRunID"] is not None]
 
         def read():
             from .pglActionRunner import pglActionRunner
@@ -11201,7 +11216,7 @@ class pglDatabaseViewer(QDialog):
             try:
                 records, problem = pglActionRunner._readRuns(postgres), ""
                 if records is None: problem = "The connection was cancelled."
-                missing = [runID for runID in windowIDs if records is not None and runID not in {record["runID"] for record in records}]
+                missing = sorted({runID for runID in windowIDs if records is not None and runID not in {record["runID"] for record in records}})
                 if missing: others = pglActionRunner._readRuns(postgres, runIDs=missing, shown=False) or []
             except Exception as error:
                 records, problem = None, pglMessages.formatError(error)
@@ -11300,9 +11315,10 @@ class pglDatabaseViewer(QDialog):
         details = menu.addAction("Show details")
         cancel = menu.addAction("Cancel run…")
         cancel.setEnabled(condition in ("starting", "running", "silent"))
-        dismiss = menu.addAction(_pglActionRunView.DISMISSTEXT)
-        dismiss.setToolTip(_pglActionRunView.DISMISSTIP)
-        dismiss.setEnabled(condition in ("succeeded", "failed", "cancelled", "lost"))
+        dismiss = menu.addAction("Dismiss")
+        # a run being started here that is not recorded yet (startRun: a negative runID) just stops being shown
+        dismiss.setToolTip("Stop showing this box (the run was not recorded)" if record["runID"] < 0 else _pglActionRunView.DISMISSTIP)
+        dismiss.setEnabled(condition in ("succeeded", "failed", "cancelled", "lost") or record["runID"] < 0)
         chosen = menu.exec(position)
         if chosen is details: self.showActionRunSession(record)
         elif chosen is cancel: self.cancelActionRun(record["runID"])

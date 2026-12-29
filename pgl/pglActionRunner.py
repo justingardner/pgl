@@ -7,6 +7,7 @@
 #       date: December 25, 2026
 ################################################################
 
+import getpass
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from pathlib import Path
 
 from types import SimpleNamespace
 
-from traitlets import Bool, Enum, HasTraits, Instance, Int, List, Unicode, Union
+from traitlets import Bool, Enum, HasTraits, Instance, Int, List, Unicode, Union, observe
 
 from .pglMessages import pglMessages
 from .pglSettings import pglTraitSettings
@@ -2140,14 +2141,18 @@ class pglActionRunnerSettings(pglTraitSettings):
     REMOTE = [SSH, SHERLOCK]
     name = Unicode("This computer", traitDisplayName="Name", help="Name of these runner settings, as the database viewer's Run on lists them")
     runsOn = Enum([LOCAL, SSH, SHERLOCK], default_value=LOCAL, traitDisplayName="Runs on", help="Where runs run: this computer (a process of its own, which goes on if the program that started it quits), another computer reached over SSH (e.g. the database's server, where runs go on whatever happens to this computer), or Stanford's Sherlock cluster (as Slurm batch jobs)")
-    host = Unicode("", traitDisplayName="Computer", contingentOn="runsOn", contingentValues=REMOTE, help="The computer runs run on, reached over SSH: a host name, or user@host. Empty: for SSH, the database's server (its SSH server); for Sherlock, login.sherlock.stanford.edu")
-    username = Unicode("", traitDisplayName="Login name", contingentOn="runsOn", contingentValues=REMOTE, help="Who logs in there (Sherlock: your SUNet ID). Empty: the user in Computer, if it names one, else your user name on this computer")
-    password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, contingentOn="runsOn", contingentValues=REMOTE, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
-    partition = Unicode("normal", section="Slurm", traitDisplayName="Partition", contingentOn="runsOn", contingentValues=[SHERLOCK], help="Slurm partition runs' batch jobs run in (e.g. normal, or your group's)")
-    timeLimit = Unicode("12:00:00", traitDisplayName="Time limit", pattern=r"([0-9]+-)?[0-9]{1,3}(:[0-9]{2}){0,2}", patternHint="a time like 2:00:00, or 1-00:00:00 for a day", contingentOn="runsOn", contingentValues=[SHERLOCK], help="Longest a run's batch job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
-    cpus = Int(4, min=1, traitDisplayName="CPUs", contingentOn="runsOn", contingentValues=[SHERLOCK], help="CPUs for a run's batch job (Slurm --cpus-per-task)")
-    memory = Unicode("32G", traitDisplayName="Memory", pattern=r"[0-9]+[KMGT]?", patternHint="an amount like 32G", contingentOn="runsOn", contingentValues=[SHERLOCK], help="Memory for a run's batch job (Slurm --mem, e.g. 16G)")
-    databaseSettings = Unicode("", section="Checking", traitDisplayName="Database settings", help="The database settings profile Verify and Setup check with (the computer runs run on needs a profile of the same name). Empty: the default. Runs themselves use the database they are started from")
+    # each field shows only for the places it applies to (contingentHide): Computer and Password for SSH and Sherlock, Login name for SSH,
+    # SUNet ID (the same login name, under Sherlock's name for it) and the Slurm fields for Sherlock
+    host = Unicode("", traitDisplayName="Computer", contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The computer runs run on, reached over SSH: a host name, or user@host. Empty: for SSH, the database's server (its SSH server); for Sherlock, login.sherlock.stanford.edu (filled in when Sherlock is chosen)")
+    username = Unicode("", traitDisplayName="Login name", contingentOn="runsOn", contingentValues=[SSH], contingentHide=True, help="Who logs in there. Empty: the user in Computer, if it names one, else your user name on this computer")
+    sunetID = Unicode("", property="username", serialize=False, traitDisplayName="SUNet ID", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Your SUNet ID, the name you log in to Sherlock with (the part of your Stanford email before the @). Filled in with your user name on this computer when Sherlock is chosen; change it if your SUNet ID is different")
+    # Store in keychain logs in in a window beside the dialog (buttonWindow), saying to check Duo and then whether the password worked; the empty field says when one was saved (placeholderFunction)
+    password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonNoticeFunction="storePasswordNotice", buttonResultLabels=["Password verified", "Password rejected"], placeholderFunction="passwordHint", placeholderOn=["runsOn", "host", "username", "databaseSettings"], contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    partition = Unicode("normal", section="Slurm", traitDisplayName="Partition", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Slurm partition runs' batch jobs run in (e.g. normal, or your group's)")
+    timeLimit = Unicode("12:00:00", traitDisplayName="Time limit", pattern=r"([0-9]+-)?[0-9]{1,3}(:[0-9]{2}){0,2}", patternHint="a time like 2:00:00, or 1-00:00:00 for a day", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Longest a run's batch job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
+    cpus = Int(4, min=1, traitDisplayName="CPUs", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="CPUs for a run's batch job (Slurm --cpus-per-task)")
+    memory = Unicode("32G", traitDisplayName="Memory", pattern=r"[0-9]+[KMGT]?", patternHint="an amount like 32G", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Memory for a run's batch job (Slurm --mem, e.g. 16G)")
+    databaseSettings = Unicode("", section="Verify and Setup", choicesFunction="databaseSettingsChoices", traitDisplayName="Database", help="Verify and Setup check that runs started from this database can run there: that the computer can reach its server and files (and, for Sherlock, that a run can log in to it). Default: your default database settings. Runs themselves always use the database they are started from")
     verifyButton = Bool(False, isButton=True, runFunction="verify", traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
     setupButton = Bool(False, isButton=True, runFunction="setup", traitDisplayName="Setup", help="Make or install what runs need there (asking before each change), then Verify, in a window that shows what it does")
 
@@ -2156,6 +2161,32 @@ class pglActionRunnerSettings(pglTraitSettings):
     def starters(cls):
         """The settings there are before any are saved: this computer (the default), and the database's server over SSH."""
         return [cls(name="This computer", runsOn=cls.LOCAL, isDefault=True), cls(name="Database server", runsOn=cls.SSH)]
+
+    # =====================================================================
+    @observe("runsOn")
+    def _fillDefaults(self, change):
+        """Choosing Sherlock fills in what is empty: its login computer, and your user name on this computer as your SUNet ID (to
+        change if yours differs). Leaving Sherlock clears its login computer, which another place would not use."""
+        if change["new"] == self.SHERLOCK:
+            if not self.host.strip(): self.host = pglActionRunnerSherlock.HOST
+            if not self.username.strip(): self.username = getpass.getuser()
+        elif change["old"] == self.SHERLOCK and self.host.strip() == pglActionRunnerSherlock.HOST:
+            self.host = ""
+
+    # =====================================================================
+    def databaseSettingsChoices(self):
+        """The database settings Verify and Setup can check with, for the dialog's dropdown: ("", the default's name) first, then each by name."""
+        from .pglDatabase import pglDatabase
+        try:
+            # none saved: getSettings would make and save a default, which a dialog listing them should not
+            if not any(Path(pglDatabase.getSettingsDir()).glob("*.json")): return [("", "Default")]
+            with pglMessages.collectWarnings():
+                profiles = pglDatabase.getSettings(returnSettingsList=True) or []
+        except Exception:
+            profiles = []
+        names = [profile.name for profile in profiles if getattr(profile, "name", "")]
+        default = next((profile.name for profile in profiles if getattr(profile, "isDefault", False)), names[0] if names else None)
+        return [("", f"Default ({default})" if default else "Default")] + [(name, name) for name in names]
 
     # =====================================================================
     def runnerClass(self):
@@ -2234,6 +2265,40 @@ class pglActionRunnerSettings(pglTraitSettings):
         reports = self.runnerClass()._toolJSON(host, commit, code)
         if reports is None: raise ValueError(f"PGL on {host} (commit {commit[:7]}) has no external tool {toolName!r}: commit the code that adds it here, then Setup sends it.")
         return reports
+
+    # =====================================================================
+    @staticmethod
+    def _toolState(reports):
+        """A tool's state from its reports (toolReports), as the External tools list colors it, with a few words saying so: ("good", ...)
+        installed and verified (its default installation was checked and is available); ("partial", ...) installed but not verified
+        (found before, but needing a recheck since something changed, or with its folders set but not found available or not checked);
+        ("none", ...) not installed (nothing says it is: none set up, or only the default, which looks on the PATH, not found or not checked)."""
+        report = next((report for report in reports if report.get("isDefault")), reports[0] if reports else None)
+        if report is None: return "none", "Not installed (Install installs it; Verify looks for it)"
+        if report.get("available"): return "good", "Installed and verified" + (f": version {report['version']}" if report.get("version") else "")
+        status = report.get("status") or "Not checked"
+        if status == "Needs recheck" or any(value not in (None, "", [], {}) for value in (report.get("configuration") or {}).values()):
+            return "partial", f"Installed, not verified ({status}): Verify checks it"
+        return "none", f"Not installed ({status}; Install installs it, Verify looks for it)"
+
+    # =====================================================================
+    def toolStates(self):
+        """The state of each of PGL's external tools where runs run (_toolState of its toolReports): {toolName: (state, details)},
+        read in one go (one SSH call on another computer). Raises if they cannot be read."""
+        from .pglExternalTools import pglExternalTool
+        tools = pglExternalTool.registeredTools()
+        if self.runsOn == self.LOCAL:
+            states = {}
+            for name, tool in tools.items():
+                try: states[name] = self._toolState(tool.status(printOutput=False))
+                except Exception as error: states[name] = ("", f"Could not read its status: {pglMessages.formatError(error)}")
+            return states
+        host, commit, _ = self._toolTarget()
+        code = ("import json; from pgl.pglExternalTools import pglExternalTool; "
+                "print('PGLJSON ' + json.dumps({name: tool.status(printOutput=False) for name, tool in pglExternalTool.registeredTools().items()}, default=str))")
+        reports = self.runnerClass()._toolJSON(host, commit, code) or {}
+        missing = f"PGL on {host} (commit {commit[:7]}) does not have it yet: commit the code that adds it here, then Setup sends it"
+        return {name: self._toolState(reports[name]) if name in reports else ("none", missing) for name in tools}
 
     # =====================================================================
     def toolStatusText(self, toolName):
@@ -2359,6 +2424,25 @@ class pglActionRunnerSettings(pglTraitSettings):
         return ""
 
     # =====================================================================
+    def storePasswordNotice(self):
+        """What the window Store in keychain opens says to do while it logs in: approve Duo, for Sherlock (None elsewhere)."""
+        return "Check Duo on your phone: approve the push to log in." if self.runsOn == self.SHERLOCK else None
+
+    # =====================================================================
+    def passwordHint(self):
+        """What the empty Password field says: "Password saved (date)" when the keychain has a password for this login, else ""."""
+        from .pglPostgres import _pglSSHLogin
+        if self.runsOn == self.LOCAL: return ""
+        try:
+            runnerClass = self.runnerClass()
+            host = runnerClass._resolveHost(self.runnerHost(self._checkWith()), self._checkWith())
+            when = _pglSSHLogin.savedWhen(runnerClass._login(host)) if host else None
+        except Exception:
+            return ""
+        if when is None: return ""
+        return "Password saved" if when is True else f"Password saved ({when:%b} {when.day}, {when:%Y})"
+
+    # =====================================================================
     def save(self, filename=None, filesystem=None, filesystemPrefix=None):
         """Save these settings, in ~/.pgl/actionRunners (saveDir()) when filename is omitted."""
         if filename is None: filename = self.saveDir()
@@ -2386,12 +2470,12 @@ class pglActionRunnerSettingsList(pglTraitSettings):
 # External tools: a dialog for each, on any action runner, and one listing them
 ###########################################################################
 class pglExternalToolSettings(pglTraitSettings):
-    """One external tool on an action runner: its status there, and Install, Configure and Verify, which call the runner settings'
-    installTool, configureTool and verifyTool (as a notebook does). pgl.externalTools() and the database viewer's External tools open it
-    (pglExternalToolSettings.open("freesurfer") opens one)."""
+    """One external tool on one action runner (chosen in the External tools list): its status there, and Install, Configure and
+    Verify, which call the runner settings' installTool, configureTool and verifyTool (as a notebook does). pgl.externalTools() and
+    the database viewer's External tools open it (pglExternalToolSettings.open("freesurfer", "lagavulin") opens one)."""
     toolName = Unicode("", visible=False, help="The tool (its pglExternalTool toolName)")
-    runner = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Action runner: {}", traitDisplayName="Action runner", help="Where the tool is installed, configured and verified: one of the action runners (this computer, another computer over SSH, or Sherlock; Action runners in the database viewer edits them)")
-    status = Unicode("", statusFunction="statusText", statusOn=["runner"], fullWidth=True, traitDisplayName="Status", help="The tool's saved status on that action runner (read there; Verify checks it again)")
+    runnerName = Unicode("", visible=False, help="The action runner it is installed, configured and verified on ("": the default)")
+    status = Unicode("", statusFunction="statusText", fullWidth=True, traitDisplayName="Status", help="The tool's saved status on that action runner (read there; Verify checks it again)")
     installButton = Bool(False, isButton=True, runFunction="install", traitDisplayName="Install", help="Install the tool on that action runner (asking first), in a window showing what it does, then verify it")
     configureButton = Bool(False, isButton=True, clickFunction="configure", traitDisplayName="Configure", help="Edit the tool's settings on that action runner: its installations and their folders")
     verifyButton = Bool(False, isButton=True, runFunction="verify", traitDisplayName="Verify", help="Check the tool on that action runner (launching it) and save what it finds, in a window showing what it finds")
@@ -2400,27 +2484,22 @@ class pglExternalToolSettings(pglTraitSettings):
     # =====================================================================
     @property
     def dialogTitle(self):
-        """The dialog window's title: the tool's name."""
-        try: return f"{pglActionRunnerSettings._toolClass(self.toolName).toolLabel or self.toolName} (external tool)"
-        except ValueError: return "External tool"
+        """The dialog window's title: the tool's name and the action runner."""
+        try: label = pglActionRunnerSettings._toolClass(self.toolName).toolLabel or self.toolName
+        except ValueError: label = "External tool"
+        return f"{label} on {self.runnerName}" if self.runnerName else label
 
     # =====================================================================
     @classmethod
     def open(cls, toolName, runnerName=None):
-        """Show the dialog for the tool named toolName (e.g. "freesurfer"), on the action runner runnerName (None: the default) first."""
+        """Show the dialog for the tool named toolName (e.g. "freesurfer") on the action runner runnerName (None: the default)."""
         from .pglDialog import pglDialogs
-        from .pglSettings import pglSettingsManager
         pglActionRunnerSettings._toolClass(toolName)
-        names = [settings.name for settings in pglSettingsManager.getActionRunnerSettings(returnSettingsList=True)]
-        if runnerName is not None and runnerName in names: names = [runnerName] + [name for name in names if name != runnerName]
-        pglDialogs.traitsDialog(cls(toolName=toolName, runner=names))
+        pglDialogs.traitsDialog(cls(toolName=toolName, runnerName=_externalToolsRunner(runnerName).name))
 
     # =====================================================================
     def _runnerSettings(self):
-        from .pglSettings import pglSettingsManager
-        settings = pglSettingsManager.getActionRunnerSettings(self.runner[0] if self.runner else None)
-        if settings is None: raise ValueError("There is no such action runner (Action runners edits them).")
-        return settings
+        return _externalToolsRunner(self.runnerName or None)
 
     # =====================================================================
     def statusText(self):
@@ -2440,18 +2519,77 @@ class pglExternalToolSettings(pglTraitSettings):
 
 
 # =========================================================================
+def _externalToolsRunner(runnerName=None):
+    """The action runner settings named runnerName (None: the default), for the External tools dialogs; ValueError if there are none."""
+    from .pglSettings import pglSettingsManager
+    settings = pglSettingsManager.getActionRunnerSettings(runnerName)
+    if settings is None: raise ValueError(f"There is no action runner {runnerName!r} (Action runners edits them).")
+    return settings
+
+
+# =========================================================================
+class _pglExternalToolsListBase(pglTraitSettings):
+    """What the External tools list (pglExternalToolsList, made from this by _externalToolsListClass) does: the action runner chosen at
+    its top, each tool's state there (colors its button), and each tool's dialog on that runner."""
+    # each tool's state, read once for all the buttons (toolStates) and kept STATESECONDS: (runnerName, time.monotonic(), states)
+    STATESECONDS = 5.0
+    _statesLock = threading.Lock()
+
+    # =====================================================================
+    @classmethod
+    def open(cls, runnerName=None):
+        """Show the list, on the action runner runnerName (None: the default) first."""
+        from .pglDialog import pglDialogs
+        from .pglSettings import pglSettingsManager
+        names = [settings.name for settings in pglSettingsManager.getActionRunnerSettings(returnSettingsList=True)]
+        first = _externalToolsRunner(runnerName).name
+        pglDialogs.traitsDialog(pglExternalToolsList(runner=[first] + [name for name in names if name != first]))
+
+    # =====================================================================
+    def _runnerName(self):
+        """The action runner chosen (None: the default)."""
+        return self.runner[0] if self.runner else None
+
+    # =====================================================================
+    def _toolStates(self):
+        """Each tool's state on the action runner chosen (pglActionRunnerSettings.toolStates), read once for the buttons asking together."""
+        with self._statesLock:
+            runnerName, cached = self._runnerName(), getattr(self, "_statesRead", None)
+            if cached is not None and cached[0] == runnerName and time.monotonic() - cached[1] < self.STATESECONDS: return cached[2]
+            try: states = _externalToolsRunner(runnerName).toolStates()
+            except Exception as error: states = {"": ("", f"Could not read the tools' status on {runnerName or 'the default action runner'}: {pglMessages.formatError(error)}")}
+            self._statesRead = (runnerName, time.monotonic(), states)
+            return states
+
+    # =====================================================================
+    def _toolStateOf(self, toolName):
+        states = self._toolStates()
+        return states.get(toolName, states.get("", ("", "")))
+
+    # =====================================================================
+    def _openTool(self, toolName):
+        """A tool's dialog on the action runner chosen; then its state is read again (what was done there can change it)."""
+        pglExternalToolSettings.open(toolName, self._runnerName())
+        with self._statesLock: self._statesRead = None
+
+
+# =========================================================================
 def _externalToolsListClass():
-    """The class of the dialog listing PGL's external tools (pglExternalToolsList): a full width button for each tool registered
-    (pglExternalTool.registeredTools), opening its pglExternalToolSettings. Made once, as this module is imported, so the dialog's own
-    process (pglDialogs.traitsDialog) makes the same class."""
+    """The class of the dialog listing PGL's external tools (pglExternalToolsList): the action runner at its top, and a full width
+    button for each tool registered (pglExternalTool.registeredTools), colored by its state there (green installed and verified,
+    yellow installed but not verified, gray not installed), opening its pglExternalToolSettings on that runner. Made once, as this
+    module is imported, so the dialog's own process (pglDialogs.traitsDialog) makes the same class."""
     from .pglExternalTools import pglExternalTool
     namespace = {"__module__": __name__, "__qualname__": "pglExternalToolsList", "okButtonLabel": "Done", "dialogTitle": "External tools",
-                 "__doc__": "PGL's external tools, a button for each: it opens the tool's dialog (status, Install, Configure, Verify on any action runner). pgl.externalTools() shows it."}
+                 "__doc__": "PGL's external tools on an action runner, a button for each, colored by its state there: it opens the tool's dialog (status, Install, Configure, Verify). pgl.externalTools() shows it.",
+                 "runner": List(Unicode(), default_value=[], fullWidth=True, displayFormat="Action runner: {}", traitDisplayName="Action runner", help="Where the tools are installed, configured and verified: one of the action runners (this computer, another computer over SSH, or Sherlock; Action runners in the database viewer edits them)")}
     for name, tool in pglExternalTool.registeredTools().items():
         label = tool.toolLabel or name
-        namespace[f"{name}Button"] = Bool(False, isButton=True, clickFunction=f"open_{name}", traitDisplayName=label, help=f"{label}: its status on each action runner, and Install, Configure and Verify there")
-        namespace[f"open_{name}"] = (lambda self, name=name: pglExternalToolSettings.open(name))
-    return type("pglExternalToolsList", (pglTraitSettings,), namespace)
+        namespace[f"{name}Button"] = Bool(False, isButton=True, clickFunction=f"open_{name}", stateFunction=f"state_{name}", stateOn=["runner"], traitDisplayName=label,
+                                          help=f"{label} on the action runner chosen: its status, and Install, Configure and Verify there. Green: installed and verified; yellow: installed but not verified; gray: not installed")
+        namespace[f"open_{name}"] = (lambda self, name=name: self._openTool(name))
+        namespace[f"state_{name}"] = (lambda self, name=name: self._toolStateOf(name))
+    return type("pglExternalToolsList", (_pglExternalToolsListBase,), namespace)
 
 
 pglExternalToolsList = _externalToolsListClass()

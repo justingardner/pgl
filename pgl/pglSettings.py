@@ -2384,18 +2384,19 @@ class pglSettingsManager:
     @classmethod
     def externalTools(cls, toolName=None, runnerName=None):
         """
-        Show PGL's external tools (FreeSurfer, AFNI, MATLAB, ...), a button for each, which opens
-        that tool's dialog: its status on an action runner (this computer, another computer over SSH,
-        or Sherlock; chosen at its top), and Install, Configure and Verify there. The database
-        viewer's External tools button opens it.
+        Show PGL's external tools (FreeSurfer, AFNI, MATLAB, ...) on an action runner (this computer,
+        another computer over SSH, or Sherlock; chosen at the top), a button for each, colored by its
+        state there (green: installed and verified; yellow: installed but not verified; gray: not
+        installed), which opens that tool's dialog: its status there, and Install, Configure and
+        Verify. The database viewer's External tools button opens it.
 
         Args:
             toolName (str, optional): open that tool's dialog directly (e.g. "freesurfer")
-            runnerName (str, optional): the action runner its dialog shows first (None: the default)
+            runnerName (str, optional): the action runner (None: the default)
         """
         from .pglActionRunner import pglExternalToolSettings, pglExternalToolsList
         if toolName is not None: return pglExternalToolSettings.open(toolName, runnerName)
-        pglDialogs.traitsDialog(pglExternalToolsList())
+        pglExternalToolsList.open(runnerName)
 
     # ================================================================
     @classmethod

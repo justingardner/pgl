@@ -375,6 +375,25 @@ class _pglThreadOutput:
         else: cls._routes[threading.get_ident()] = function
 
 
+# ================================================================
+def _pglSlideWindow(window, targetX, holder, onFinished=None):
+    """Slide window sideways (animated, 250 ms) so its left edge is at targetX, kept on its screen: how a settings dialog moves
+    over to make room for a window beside it (_PlotWindow, _pglRunOutputDialog) and back. holder owns the animation. Returns
+    the animation, or None if the window is already there (onFinished is then not called)."""
+    screenRect, rect = window.screen().availableGeometry(), window.frameGeometry()
+    targetX = max(screenRect.left(), min(targetX, screenRect.right() - rect.width() + 1))
+    shiftX = targetX - rect.left()
+    if not shiftX: return None
+    animation = QPropertyAnimation(window, b"pos", holder)
+    animation.setDuration(250)
+    animation.setStartValue(window.pos())
+    animation.setEndValue(window.pos() + QPoint(shiftX, 0))
+    animation.setEasingCurve(QEasingCurve.InOutCubic)
+    if onFinished is not None: animation.finished.connect(onFinished)
+    animation.start()
+    return animation
+
+
 class _pglRunOutputDialog(QDialog):
     """
     Runs function(ask=...) in a background thread and shows what it prints as it goes (what an
@@ -383,7 +402,13 @@ class _pglRunOutputDialog(QDialog):
     line at the bottom says when it is done: a True result is "done", False "did not succeed";
     an exception is shown with its traceback. Closing the window while it runs stops showing
     its output only (the thread goes on until the program ends).
+
+    Like a display's plot (_PlotWindow), it opens beside the dialog it was opened from: the dialog
+    slides to the right edge of the screen and this window fills the screen to its left; the
+    dialog slides back to the middle when the last such window closes.
     """
+    # the output's and status line's font size (points)
+    FONT_SIZE = 14
     printed = Signal(str)
     asked = Signal(str, object)
     finished = Signal(object, str)
@@ -399,20 +424,23 @@ class _pglRunOutputDialog(QDialog):
         layout = QVBoxLayout(self)
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
-        self.output.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        font.setPointSize(self.FONT_SIZE)
+        self.output.setFont(font)
         self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.output.setStyleSheet("QPlainTextEdit { background-color: #26282c; color: #d6d9de; border: 1px solid #3a3d42; }")
         layout.addWidget(self.output, 1)
         row = QHBoxLayout()
         self.status = QLabel(f"{title} …")
         self.status.setWordWrap(True)
+        self.status.setStyleSheet(f"font-size: {self.FONT_SIZE}pt;")
         row.addWidget(self.status, 1)
         self.closeButton = QPushButton("Close")
         self.closeButton.setAutoDefault(False)
         self.closeButton.clicked.connect(self.close)
         row.addWidget(self.closeButton)
         layout.addLayout(row)
-        self.title, self.running, self.placed = title, True, False
+        self.title, self.running, self.placed, self.ownerAnimation = title, True, False, None
         # a settings dialog stays on top of other windows, so this window must too, or it opens hidden behind it
         self.onTop = parent is not None and bool(parent.window().windowFlags() & Qt.WindowStaysOnTopHint)
         if self.onTop: self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
@@ -435,7 +463,8 @@ class _pglRunOutputDialog(QDialog):
 
     # ================================================================
     def showEvent(self, event):
-        """The first time it shows: beside the window it was opened from (not over it), and in front."""
+        """The first time it shows: the dialog it was opened from slides to the right edge of the screen, and this window fills the
+        screen to its left (as a display's plot does); then in front."""
         super().showEvent(event)
         if not self.placed:
             self.placed = True
@@ -445,17 +474,20 @@ class _pglRunOutputDialog(QDialog):
 
     # ================================================================
     def _placeBeside(self, parent):
-        """Move to the right of parent, else to its left, else just below and right of its corner, on parent's screen."""
+        """Slide parent's window to the right edge of its screen, and fill the screen to its left: its height, and as wide as there is
+        room (not wider than 1.6 times the height, on large screens)."""
         if parent is None: return
-        parent = parent.window()
-        screen = (parent.screen() or self.screen())
+        owner = parent.window()
+        screen = owner.screen() or self.screen()
         if screen is None: return
-        available, there, size, gap = screen.availableGeometry(), parent.frameGeometry(), self.frameGeometry().size(), 12
-        top = min(max(there.top(), available.top()), max(available.top(), available.bottom() - size.height()))
-        if there.right() + gap + size.width() <= available.right(): place = QPoint(there.right() + gap, top)
-        elif there.left() - gap - size.width() >= available.left(): place = QPoint(there.left() - gap - size.width(), top)
-        else: place = QPoint(min(there.left() + 40, max(available.left(), available.right() - size.width())), min(there.top() + 40, top + 40))
-        self.move(place)
+        gap, screenRect, ownerRect = 8, screen.availableGeometry(), owner.frameGeometry()
+        ownerLeft = screenRect.right() + 1 - ownerRect.width()
+        self.ownerAnimation = _pglSlideWindow(owner, ownerLeft, owner)
+        frameWidth, frameHeight = self.frameGeometry().width() - self.width(), self.frameGeometry().height() - self.height()
+        width = min(max(0, ownerLeft - screenRect.left() - gap), int(1.6 * screenRect.height()))
+        minimum = self.minimumSizeHint().expandedTo(self.minimumSize())
+        self.resize(max(minimum.width(), 400, width - frameWidth), max(minimum.height(), screenRect.height() - frameHeight))
+        self.move(max(screenRect.left(), ownerLeft - gap - self.frameGeometry().width()), screenRect.top())
 
     # ================================================================
     def _question(self, text):
@@ -533,6 +565,11 @@ class _pglRunOutputDialog(QDialog):
                 event.ignore()
                 return
         super().closeEvent(event)
+        # the last of these windows beside the dialog closed: the dialog slides back to the middle of the screen
+        owner = self.parentWidget().window() if self.parentWidget() is not None else None
+        if owner is not None and owner.isVisible() and not any(window is not self and window.isVisible() for window in owner.findChildren(_pglRunOutputDialog)):
+            screenRect = owner.screen().availableGeometry()
+            _pglSlideWindow(owner, screenRect.left() + (screenRect.width() - owner.frameGeometry().width()) // 2, owner)
 
 
 class _pglEnabledMirror(QObject):
@@ -608,7 +645,14 @@ class _pglTraitsDialog(QDialog):
     from closing with OK until it matches. contingentOn="name" enables a control
     while that trait is True (Bool) or not empty (text or list), or, for a choice
     (Enum), while it is one of the control's contingentValues (a list); with
-    contingentHide=True it is hidden, rather than gray, while not enabled. displayFormat
+    contingentHide=True it is hidden, rather than gray, while not enabled. A text
+    trait with choicesFunction="method" is a dropdown of method()'s choices (a list
+    of values, or of (value, label) pairs), e.g. the names of settings profiles; a
+    value not among them is shown too, marked not found. A trait with
+    property="name" shows and edits that trait instead (e.g. the same value under
+    another label, with contingentHide, and serialize=False so it is not saved
+    twice). An edit that changes other traits (e.g. defaults filled in by an
+    @observe of the settings) shows their new values. displayFormat
     (e.g. "Task: {}") is how a dropdown shows its choice (the list of choices is
     plain) and how a valueTrait button shows its value. section="Title" on a trait
     starts a section: a header with the title and a thin line above it (an empty
@@ -661,7 +705,11 @@ class _pglTraitsDialog(QDialog):
     lines tall by default): method() runs in a background thread when the dialog
     opens, again whenever a trait named in statusOn changes, and after a button
     with runFunction or clickFunction finishes; the box shows what it returns
-    (text), "Checking..." while it runs. The method must not use Qt.
+    (text), "Checking..." while it runs. The method must not use Qt. An action
+    button with stateFunction="method" is colored by what method() returns, run
+    the same way (again when a trait in stateOn changes): "good" a muted green,
+    "partial" a muted yellow, "none" gray, or (state, details), details added to
+    its tooltip; it stays enabled.
 
     readOnly=True shows the settings for viewing only, as a widget to put in
     another window (e.g. the database viewer's view of a saved run): every
@@ -701,7 +749,8 @@ class _pglTraitsDialog(QDialog):
             self._checkSignal.finished.connect(self._onButtonCheck)
             # command lines (commandFunction metadata, see _addCommandLine), refreshed with every change
             self._commandLines = []
-            # status boxes (statusFunction metadata, see _addStatusBox), filled by checks run in background threads
+            # status boxes (statusFunction metadata, see _addStatusBox) and buttons colored by a state (stateFunction metadata, see
+            # _addActionButton), filled by checks run in background threads (_runStatusBox)
             self._statusBoxes = []
             # the control with initialFocus=True metadata, focused when the dialog opens (see showEvent)
             self._initialFocusWidget = None
@@ -1160,6 +1209,10 @@ class _pglTraitsDialog(QDialog):
         elif isinstance(trait, Unicode) and trait.metadata.get("commandFunction"):
             self._addCommandLine(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
 
+        # text chosen from a dropdown of a method's choices (choicesFunction), e.g. settings profile names
+        elif isinstance(trait, Unicode) and trait.metadata.get("choicesFunction"):
+            self._addTextChoices(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
+
         # Unicode with button, including path fields with an action
         elif isinstance(trait, Unicode) and trait.metadata.get("hasSetButton", False):
             self._addTextWithSetButton(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
@@ -1187,6 +1240,10 @@ class _pglTraitsDialog(QDialog):
         # Enum
         elif isinstance(trait, Enum):
             self._addEnum(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
+
+        # the settings object each control edits, so a change an edit makes to its other traits is shown too (_commit)
+        registered = self.traitWidgets.get(settingsKey if settingsKey is not None else ("root",), {}).get(traitName)
+        if registered is not None: registered.setdefault("owner", settingsObject)
 
         # Register optional Boolean dependencies after the widget exists.
         if trait.metadata.get("contingentOn"):
@@ -2065,6 +2122,11 @@ class _pglTraitsDialog(QDialog):
                 newObj = current[0].__class__()
                 # create a new UUID for it
                 newObj.uuid = str(uuid.uuid4())
+                # named New, or New 2, New 3, ... when that is taken
+                taken = {str(getattr(obj, keyTraitName, "")) for obj in current}
+                newName = next(name for name in ("New" if number == 1 else f"New {number}" for number in range(1, len(current) + 2)) if name not in taken)
+                try: setattr(newObj, keyTraitName, newName)
+                except Exception: pass
                 current.append(newObj)
                 newObj.observe(keyChanged, names=keyTraitName)
                 retargetList(current)
@@ -2518,6 +2580,12 @@ class _pglTraitsDialog(QDialog):
             button.setEnabled(False)
             self._checkButtons.append({"button": button, "owner": settingsObject, "checkFunction": checkFunction, "checkOn": list(trait.metadata.get("checkOn", [])), "label": button.text(), "help": helpText, "displayFormat": trait.metadata.get("displayFormat", "{}"), "generation": 0})
 
+        # stateFunction: colored by what a check run in a background thread finds (see _runStatusBox), as status boxes are filled:
+        # "good" a muted green, "partial" a muted yellow, "none" gray, else as other buttons; it stays enabled
+        stateFunction = trait.metadata.get("stateFunction")
+        if stateFunction:
+            self._statusBoxes.append({"stateButton": button, "owner": settingsObject, "statusFunction": stateFunction, "statusOn": list(trait.metadata.get("stateOn", [])), "help": helpText, "generation": 0})
+
     # ================================================================
     def _startButtonChecks(self):
         """
@@ -2581,6 +2649,12 @@ class _pglTraitsDialog(QDialog):
         # a status box's text (see _runStatusBox)
         if "statusBox" in entry:
             entry["statusBox"].setPlainText(str(result))
+            return
+        # a button's color (stateFunction): state, or (state, details) with details added to its tooltip
+        if "stateButton" in entry:
+            state, details = (tuple(result) + ("",))[:2] if isinstance(result, (tuple, list)) else (result, "")
+            _pglSetStyleProperty(entry["stateButton"], "buttonState", state if state in ("good", "partial", "none") else "")
+            entry["stateButton"].setToolTip(f"{entry['help']}\n\n{details}" if details else entry["help"])
             return
         # (isReady, label) or (isReady, label, details)
         result = tuple(result) if isinstance(result, (tuple, list)) else (bool(result), "")
@@ -2716,26 +2790,35 @@ class _pglTraitsDialog(QDialog):
 
     # ================================================================
     def _refreshStatusBoxes(self):
-        """Fill every status box again (after a run or click button)."""
+        """Fill every status box, and color every stateFunction button, again (after a run or click button)."""
         for entry in self._statusBoxes: self._runStatusBox(entry)
 
     # ================================================================
     def _runStatusBox(self, entry):
-        """Run a status box's statusFunction in a background thread; its text comes back through _onButtonCheck. A newer run supersedes one still running."""
+        """Run a status box's statusFunction (or a button's stateFunction) in a background thread; its text (or state) comes back
+        through _onButtonCheck. A newer run supersedes one still running."""
         try:
             import shiboken6
             isValid = shiboken6.isValid
         except ImportError:
             isValid = lambda obj: True
-        box = entry["statusBox"]
+        box = entry.get("statusBox") or entry["stateButton"]
         if not isValid(box): return
         entry["generation"] += 1
         generation = entry["generation"]
-        box.setPlainText("Checking...")
         method = getattr(entry["owner"], entry["statusFunction"], None)
-        if not callable(method):
-            box.setPlainText(f"{entry['statusFunction']} is not a method of {type(entry['owner']).__name__}.")
-            return
+        if "stateButton" in entry:
+            # as other buttons while it is checked
+            _pglSetStyleProperty(box, "buttonState", "")
+            box.setToolTip(f"{entry['help']}\n\nChecking...")
+            if not callable(method):
+                pglMessages.warning(f"Button state {entry['statusFunction']} is not a method of {type(entry['owner']).__name__}. Add that method, or remove stateFunction.", level=1)
+                return
+        else:
+            box.setPlainText("Checking...")
+            if not callable(method):
+                box.setPlainText(f"{entry['statusFunction']} is not a method of {type(entry['owner']).__name__}.")
+                return
         signal = self._checkSignal
 
         def check():
@@ -3201,6 +3284,45 @@ class _pglTraitsDialog(QDialog):
 
         self._register(traitName, trait, combo, setter, layout, settingsKey)
         
+    #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
+    # ----- Text chosen from a dropdown (choicesFunction) -----
+    #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
+    def _addTextChoices(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
+        """A text trait chosen from a dropdown: the choices of the settings' choicesFunction method (values, or (value, label)
+        pairs). A value not among them (e.g. a profile since removed) is added, marked not found."""
+        functionName = trait.metadata["choicesFunction"]
+        try:
+            choices = [tuple(choice) if isinstance(choice, (tuple, list)) else (choice, str(choice)) for choice in getattr(settingsObject, functionName)()]
+        except Exception as error:
+            pglMessages.warning(f"Could not list the choices for {trait.metadata.get('traitDisplayName', traitName)} ({type(error).__name__}: {error}).", level=1)
+            choices = []
+        values = [value for value, _ in choices]
+        combo = CenteredComboBox()
+        combo.displayFormat = trait.metadata.get("displayFormat", "{}")
+        def addValue(value, label):
+            values.append(value)
+            combo.addItem(label)
+        for value, label in choices: combo.addItem(label)
+        if current not in values: addValue(current, f"{current} (not found)" if current else "(none)")
+        combo.setCurrentIndex(values.index(current))
+        combo.setToolTip(helpText)
+        combo.setMinimumWidth(280)
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        combo.setMaxVisibleItems(12)
+
+        def onChange(index):
+            if self._updatingWidget or not 0 <= index < len(values): return
+            self._commit(settingsObject, traitName, values[index])
+        combo.currentIndexChanged.connect(onChange)
+
+        def setter(value):
+            combo.blockSignals(True)
+            if value not in values: addValue(value, f"{value} (not found)" if value else "(none)")
+            combo.setCurrentIndex(values.index(value))
+            combo.blockSignals(False)
+
+        self._register(traitName, trait, combo, setter, layout, settingsKey)
+
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- List -> dropdown -----
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
@@ -3893,27 +4015,44 @@ class _pglTraitsDialog(QDialog):
         self._register(displayName or name, None, row, lambda v: None, layout, settingsKey)
         
     def _commit(self, settingsObject, traitName, value):
-        """Push a widget change into the settings copy."""
+        """Push a widget change into the settings copy, and show what it changed in the object's other traits (e.g.
+        defaults its observers fill in when a choice changes)."""
+        try: traits = settingsObject.traits()
+        except Exception: traits = {}
+        def nameOf(shownName, trait):
+            # property="other": that trait is shown and edited instead (only another trait: a Python property may load data when read)
+            other = trait.metadata.get("property") if trait is not None else None
+            return other if other in traits else shownName
+        others = [entry for entries in self.traitWidgets.values() for entry in entries.values()
+                  if entry.get("owner") is settingsObject and entry["traitName"] != traitName and callable(entry.get("setter")) and entry["traitName"] in traits]
+        def readOf(entry): return copy.copy(getattr(settingsObject, nameOf(entry["traitName"], entry.get("trait"))))
+        before = {}
+        for entry in others:
+            try: before[id(entry)] = readOf(entry)
+            except Exception: pass
         try:
-            writeName = traitName
-
-            # Look up property metadata if the object exposes traits.
-            try:
-                trait = settingsObject.trait(traitName)
-                writeName = trait.metadata.get("property", traitName)
-            except Exception:
-                pass
-
-            setattr(settingsObject, writeName, value)
+            setattr(settingsObject, nameOf(traitName, traits.get(traitName)), value)
 
         except Exception as error:
             # Keep the dialog alive on a bad value.
             print(f"(pglTraitsDialog:_commit) Could not set {traitName}: {error}")
 
         finally:
+            for entry in others:
+                if id(entry) not in before: continue
+                try:
+                    after = readOf(entry)
+                    if bool(after == before[id(entry)]): continue
+                except Exception:
+                    continue
+                previousUpdating = self._updatingWidget
+                self._updatingWidget = True
+                try: entry["setter"](after)
+                except Exception: pass
+                finally: self._updatingWidget = previousUpdating
             # Checkbox changes immediately update dependent fields.
             self._refreshContingencies()
-            
+
     def _onOk(self):
         """Validate edits, reset invalid values to defaults, and accept."""
         # text fields with a pattern must match it before the dialog closes
@@ -4173,6 +4312,13 @@ class _pglTraitsDialog(QDialog):
             color: #ffffff;
         }
         QPushButton[needsValue="true"]:hover { background-color: #37b45c; }
+        /* a button colored by its state (stateFunction): muted, so it does not look like run */
+        QPushButton[buttonState="good"] { background-color: #2b4433; border: 1px solid #3d6447; color: #cfe6d4; }
+        QPushButton[buttonState="good"]:hover { background-color: #335040; }
+        QPushButton[buttonState="partial"] { background-color: #463f26; border: 1px solid #685c33; color: #ebe0b6; }
+        QPushButton[buttonState="partial"]:hover { background-color: #52492c; }
+        QPushButton[buttonState="none"] { background-color: #2c2e32; border: 1px solid #383b40; color: #8d9198; }
+        QPushButton[buttonState="none"]:hover { background-color: #34373c; }
         /* section headers (section metadata) */
         QLabel#sectionTitle {
             color: #6b7078;
@@ -5469,20 +5615,8 @@ class _PlotWindow(QDialog):
         Returns False if it is already there (onFinished is then not called).
         """
         if self._moveAnimation is not None: self._moveAnimation.stop()
-        screenRect = self.owner.screen().availableGeometry()
-        ownerRect = self.owner.frameGeometry()
-        targetX = max(screenRect.left(), min(targetX, screenRect.right() - ownerRect.width() + 1))
-        shiftX = targetX - ownerRect.left()
-        if not shiftX: return False
-        startPos = self.owner.pos()
-        self._moveAnimation = QPropertyAnimation(self.owner, b"pos", self)
-        self._moveAnimation.setDuration(250)
-        self._moveAnimation.setStartValue(startPos)
-        self._moveAnimation.setEndValue(startPos + QPoint(shiftX, 0))
-        self._moveAnimation.setEasingCurve(QEasingCurve.InOutCubic)
-        if onFinished is not None: self._moveAnimation.finished.connect(onFinished)
-        self._moveAnimation.start()
-        return True
+        self._moveAnimation = _pglSlideWindow(self.owner, targetX, self, onFinished)
+        return self._moveAnimation is not None
 
     # ================================================================
     def setVisible(self, visible):
