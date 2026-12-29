@@ -1840,6 +1840,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
         confirmed = "import builtins; builtins.input = lambda prompt='': (print(prompt + 'y'), 'y')[1]; "
         if toolName == "dcm2niix": return (f"Install it from conda-forge into the runs' environment ({prefix})", confirmed + "from pgl.pglExternalTools import pglDcm2niix; pglDcm2niix().install()")
         if toolName == "glmsingle": return (f"Install it (from its GitHub repository) into the runs' environment ({prefix})", confirmed + "from pgl.pglExternalTools import pglGLMsingle; pglGLMsingle().install()")
+        if toolName == "remodnav": return (f"Install it with pip into the runs' environment ({prefix})", confirmed + "from pgl.pglExternalTools import pglREMoDNaV; pglREMoDNaV().install()")
         if toolName == "afni":
             return (f"Install AFNI from conda-forge into the runs' environment ({prefix}; its command-line programs, without the reboot its own installer asks for, "
                     "though conda-forge's version can lag AFNI's releases)",

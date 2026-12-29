@@ -9031,6 +9031,401 @@ print(sys.argv[1] + json.dumps(record, allow_nan=False), flush=True)
 
 ################################################################################
 ################################################################################
+# Eye tracking: EyeLink's edf2asc and the REMoDNaV event detector
+################################################################################
+################################################################################
+
+################################################################
+# edf2asc: EyeLink .edf recordings to text
+################################################################
+class pglEdf2asc(pglExternalTool):
+    """SR Research's edf2asc, which converts EyeLink recordings (.edf) to text (.asc), the standard way to read them outside
+    SR Research's software; pglEyeRecording then reads the text.
+
+    edf2asc comes with SR Research's free EyeLink Developers Kit (it needs a
+    free account on SR Research's support forum to download), for macOS
+    (Intel and Apple silicon), Linux and Windows. Its installers put it in
+    /usr/local/bin (macOS) or /Applications/Eyelink/EDF_Access_API/Example,
+    which are searched when no directory is chosen.
+
+    Example:
+        ascFile = pglEdf2asc().convert("run00000/eyelink.edf")
+    """
+
+    toolName = "edf2asc"
+    toolLabel = "EyeLink edf2asc"
+    multipleInstallations = True
+    resolvedLocationField = "directory"
+    installationURL = "https://www.sr-research.com/support/thread-13.html"
+
+    configurationFields = {
+        "directory": {
+            "type": "path",
+            "default": "",
+            "label": "Executable directory",
+            "help": (
+                "Directory containing edf2asc (from SR Research's EyeLink Developers Kit). Leave blank to search PATH, "
+                "/usr/local/bin and /Applications/Eyelink/EDF_Access_API/Example."
+            ),
+        },
+    }
+
+    # where the EyeLink Developers Kit puts edf2asc, searched after PATH
+    KIT_DIRECTORIES = ("/usr/local/bin", "/Applications/Eyelink/EDF_Access_API/Example", "/Applications/EyeLink/EDF_Access_API/Example", "/usr/bin")
+
+    # ========================================================================
+    def __init__(self, *, directory=None, installation=None):
+        super().__init__(executable="edf2asc", directory=directory, installation=installation)
+        self.lastResult = None
+        self.lastAvailability = None
+
+    # ========================================================================
+    @classmethod
+    def _findExecutable(cls, directory):
+        """edf2asc in directory, else on PATH, else where the Developers Kit installs it."""
+        import os
+
+        if directory: return pglExternalTool(executable="edf2asc", directory=directory)._resolveExecutable("edf2asc", dict(os.environ))
+        try:
+            return pglExternalTool(executable="edf2asc")._resolveExecutable("edf2asc", dict(os.environ))
+        except FileNotFoundError:
+            for candidate in cls.KIT_DIRECTORIES:
+                try:
+                    return pglExternalTool(executable="edf2asc", directory=candidate)._resolveExecutable("edf2asc", dict(os.environ))
+                except FileNotFoundError:
+                    continue
+        raise FileNotFoundError(f"edf2asc was not found on PATH or in {', '.join(cls.KIT_DIRECTORIES)}. It comes with SR Research's EyeLink Developers Kit: {cls.installationURL}")
+
+    # ========================================================================
+    @classmethod
+    def _validateConfiguration(cls, *, configuration=None, timeout=10.0, cacheDirectory=None):
+        """Run edf2asc -h and report its version and location."""
+        import math
+        import re
+
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0: raise ValueError("timeout must be positive and finite.")
+        configuration = cls.getConfiguration() if configuration is None else _copyProvenance(configuration)
+        settings = cls._settingsFromValues(configuration)
+        report = {"toolName": cls.toolName, "label": cls.toolLabel, "status": "Unavailable", "available": False, "version": None, "location": None, "diagnostic": None, "details": {}}
+        result = None
+        try:
+            executable = cls._findExecutable(settings.directory.strip() or None)
+            report["location"] = str(executable)
+            try:
+                result = pglExternalTool(executable=str(executable))._runCommand(arguments=["-h"], timeout=timeout, cacheDirectory=cacheDirectory)
+            except pglToolExecutionError as error:
+                # edf2asc's exit status means nothing (it can be nonzero after printing its help): its output says
+                if error.result is None or error.result.stdoutPath is None: raise
+                result = error.result
+            text = cls._output(result)
+            match = re.search(r"EDF2ASC version\s+([0-9][0-9.]*)", text)
+            if match is None: raise ValueError("edf2asc did not report its version.")
+            report.update({"status": "Available", "available": True, "version": match.group(1), "details": {"probe": result.provenance}})
+        except Exception as error:
+            if isinstance(error, pglToolExecutionError): result = error.result
+            report["status"] = "Check failed" if report["location"] else "Not installed"
+            report["diagnostic"] = f"{type(error).__name__}: {error}"
+            if result is not None: report["details"] = {"probe": result.provenance}
+        return _copyProvenance(report)
+
+    # ========================================================================
+    @staticmethod
+    def _output(result, limit=1024 * 1024):
+        """A command's stdout and stderr, as text (up to limit bytes)."""
+        output = bytearray()
+        for path in (result.stdoutPath, result.stderrPath):
+            if path is None: continue
+            with path.open("rb") as source: output.extend(source.read(max(0, limit - len(output))))
+        return output.decode("utf-8", errors="replace")
+
+    # ========================================================================
+    def checkAvailable(self, *, timeout=10.0, cacheDirectory=None):
+        """Check the selected edf2asc installation without changing settings."""
+        self.lastAvailability = type(self)._validateConfiguration(configuration={"directory": self.directory or ""}, timeout=timeout, cacheDirectory=cacheDirectory)
+        return self.lastAvailability["available"] is True
+
+    # ========================================================================
+    def convert(self, edfFile, *, cacheDirectory=None, timeout=600.0):
+        """Convert an EyeLink recording (.edf) to text (.asc) with edf2asc (samples and events, gaze in screen pixels; its standard
+        output). The text is kept in a cache (named by the recording's contents), so a recording is converted once. Inside an
+        action, the conversion is recorded with the action's other commands. Returns the .asc's path, or None after a warning."""
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        from .pglMessages import pglMessages
+
+        edfFile = Path(edfFile).expanduser()
+        if not edfFile.is_file():
+            pglMessages.warning(f"{edfFile} is not a file.")
+            return None
+        identity = self._fileIdentity(str(edfFile), showProgress=False)
+        cache = Path(tempfile.gettempdir()) / "pglEyelink"
+        ascFile = cache / f"{identity['sha256'][:32]}.asc"
+        if ascFile.is_file(): return ascFile
+        try:
+            executable = type(self)._findExecutable(self.directory)
+        except FileNotFoundError as error:
+            pglMessages.warning(f"{error}\nInstall the kit, or choose edf2asc's directory with pglExternalTool.configure() (or pglEdf2asc(directory=...)), then check with pglEdf2asc.validate().")
+            return None
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as work:
+            # edf2asc names its output after its input: a copy named simply, in a folder of its own
+            source = Path(work) / "recording.edf"
+            try:
+                source.symlink_to(edfFile.resolve())
+            except OSError:
+                shutil.copyfile(edfFile, source)
+            try:
+                result = pglExternalTool(executable=str(executable))._runCommand(arguments=["-y", "-p", work, str(source)], timeout=timeout, cacheDirectory=cacheDirectory)
+            except pglToolExecutionError as error:
+                # edf2asc exits nonzero after converting successfully: its output and the file say whether it did
+                result = error.result
+                if result is None or result.stdoutPath is None:
+                    pglMessages.warning(f"edf2asc could not convert {edfFile}: {error}")
+                    return None
+            self.lastResult = result
+            output = Path(work) / "recording.asc"
+            text = self._output(result)
+            if "Converted successfully" not in text or not output.is_file():
+                lines = [line.strip() for line in text.replace("\r", "\n").splitlines() if line.strip() and not line.startswith("Processed")]
+                pglMessages.warning(f"edf2asc could not convert {edfFile}:\n" + "\n".join(lines[-6:]) + "\nThe file may be damaged: SR Research's edf2asc -failsafe can recover part of a damaged recording.")
+                return None
+            output.replace(ascFile)
+        return ascFile
+
+    # ========================================================================
+    def install(self, *, timeout=None, cacheDirectory=None):
+        """edf2asc cannot be installed by PGL: it comes with SR Research's EyeLink Developers Kit, downloaded (free) from SR Research's
+        support forum with an account. This prints how; returns None."""
+        from .pglMessages import pglMessages
+
+        pglMessages.warning(
+            "edf2asc comes with SR Research's EyeLink Developers Kit, which PGL cannot download for you (it needs a free SR Research "
+            f"support account).\n  1. Sign in and download the Developers Kit for this computer: {self.installationURL}\n"
+            "  2. Install it (on macOS it puts edf2asc in /usr/local/bin or /Applications/Eyelink/EDF_Access_API/Example).\n"
+            "  3. Check it with pglEdf2asc.validate().", level=1)
+        return None
+
+
+################################################################
+# REMoDNaV: eye-movement events from gaze
+################################################################
+class pglREMoDNaV(pglExternalTool):
+    """REMoDNaV (Dar, Wagner & Hanke, 2021, Behavior Research Methods 53:399), which marks fixations, saccades, smooth pursuit and
+    post-saccadic oscillations in gaze recordings with adaptive velocity thresholds, installed in the active Python.
+
+    PGL runs its classifier in a fresh Python process (classify) rather than
+    its command line, which loads data with a NumPy function NumPy 2 removed.
+    pglActionsEye.eyeREMoDNaV runs it on a session's runs and saves the events.
+
+    Example:
+        pglREMoDNaV.validate()
+    """
+
+    toolName = "remodnav"
+    toolLabel = "REMoDNaV"
+    multipleInstallations = False
+    resolvedLocationField = None
+    installationURL = "https://github.com/psychoinformatics-de/remodnav"
+
+    configurationFields = {
+        "requirement": {
+            "type": "text",
+            "default": "remodnav==1.1.2",
+            "label": "Package requirement",
+            "help": "What install() asks pip for: remodnav==1.1.2 (the version PGL was checked with), or e.g. remodnav for the newest.",
+        },
+    }
+
+    # the classifier's settings, with REMoDNaV's defaults (seconds, degrees per second, Hz)
+    CLASSIFIER_DEFAULTS = {"pursuit_velthresh": 2.0, "noise_factor": 5.0, "velthresh_startvelocity": 300.0, "min_intersaccade_duration": 0.04, "min_saccade_duration": 0.01,
+                           "max_initial_saccade_freq": 2.0, "saccade_context_window_length": 1.0, "max_pso_duration": 0.04, "min_fixation_duration": 0.04,
+                           "min_pursuit_duration": 0.04, "lowpass_cutoff_freq": 4.0}
+    PREPROCESSING_DEFAULTS = {"min_blink_duration": 0.02, "dilate_nan": 0.01, "median_filter_length": 0.05, "savgol_length": 0.019, "savgol_polyord": 2, "max_vel": 1000.0}
+
+    # the classifier, run in a fresh Python: arguments are the input (.npz of x, y in degrees), the output (.tsv) and the settings (JSON)
+    DRIVER = r'''
+import json
+import sys
+
+import numpy as np
+from remodnav.clf import EyegazeClassifier, events2bids_events_tsv
+
+inputFile, outputFile, settings = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+with np.load(inputFile) as stored: x, y = stored["x"].astype(float), stored["y"].astype(float)
+data = np.rec.fromarrays([x, y], names="x,y")
+# positions are in degrees already, so one "pixel" is one degree
+classifier = EyegazeClassifier(px2deg=1.0, sampling_rate=float(settings["samplingRate"]), **settings["classifier"])
+preprocessed = classifier.preproc(data, **settings["preprocessing"])
+events = classifier(preprocessed, classify_isp=True, sort_events=True)
+events2bids_events_tsv(events, outputFile, tsoffset=float(settings["timeOffset"]))
+print(f"REMoDNaV marked {len(events)} events in {len(x)} samples.", flush=True)
+'''
+
+    # ========================================================================
+    def __init__(self):
+        import sys
+
+        super().__init__(executable=sys.executable)
+        self.lastResult = None
+
+    # ========================================================================
+    @classmethod
+    def _cachedValidationIsCurrent(cls, report):
+        """Check that remodnav still resolves to the previously checked file."""
+        from importlib.util import find_spec
+        from pathlib import Path
+
+        if not report["available"] and report["status"] != "Not installed": return True
+        try:
+            package = find_spec("remodnav")
+        except (ImportError, ValueError):
+            return False
+        if report["status"] == "Not installed": return package is None
+        return bool(package and package.origin and report["location"] == str(Path(package.origin).resolve()))
+
+    # ========================================================================
+    @classmethod
+    def _validateConfiguration(cls, *, configuration=None, timeout=10.0, cacheDirectory=None):
+        """Import REMoDNaV's classifier in a fresh process using the active Python, and report its version and location."""
+        import json
+        import math
+        import sys
+        from uuid import uuid4
+
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0: raise ValueError("timeout must be positive and finite.")
+        configuration = cls.getConfiguration() if configuration is None else _copyProvenance(configuration)
+        cls._settingsFromValues(configuration)
+        report = {"toolName": cls.toolName, "label": cls.toolLabel, "status": "Unavailable", "available": False, "version": None, "location": None, "diagnostic": None,
+                  "details": {"pythonExecutable": sys.executable}}
+        marker = f"PGL_REMODNAV_{uuid4().hex}:"
+        probeCode = r'''
+import inspect
+import json
+import sys
+from importlib import metadata
+from pathlib import Path
+
+record = {"status": "Unavailable", "available": False, "version": None, "location": None, "diagnostic": None}
+try:
+    import remodnav
+    from remodnav.clf import EyegazeClassifier, events2bids_events_tsv
+    inspect.signature(EyegazeClassifier).bind(1.0, 1000.0, pursuit_velthresh=2.0)
+    record["location"] = str(Path(remodnav.__file__).resolve())
+    record["version"] = metadata.version("remodnav")
+    record.update(status="Available", available=True)
+except ModuleNotFoundError as error:
+    record["status"] = "Not installed" if error.name == "remodnav" else "Broken import"
+    record["diagnostic"] = f"{type(error).__name__}: {error}"
+except Exception as error:
+    record["status"] = "Broken import"
+    record["diagnostic"] = f"{type(error).__name__}: {error}"
+print(sys.argv[1] + json.dumps(record), flush=True)
+'''
+        result = None
+        try:
+            result = pglExternalTool(executable=sys.executable)._runCommand(arguments=["-c", probeCode, marker], timeout=timeout, cacheDirectory=cacheDirectory)
+            with result.stdoutPath.open("rb") as source: content = source.read(1024 * 1024)
+            matches = [line[len(marker):] for line in content.decode("utf-8", errors="replace").splitlines() if line.startswith(marker)]
+            if len(matches) != 1: raise ValueError("The REMoDNaV probe did not return one identifiable report.")
+            checked = json.loads(matches[0])
+            report.update({key: checked.get(key) for key in ("status", "available", "version", "location", "diagnostic")})
+            report["details"]["probe"] = result.provenance
+        except Exception as error:
+            if isinstance(error, pglToolExecutionError): result = error.result
+            report.update(status="Check failed", available=False, diagnostic=f"{type(error).__name__}: {error}")
+            if result is not None: report["details"]["probe"] = result.provenance
+        if report["status"] in ("Not installed", "Broken import"):
+            report["diagnostic"] = (report["diagnostic"] or "") + f"\nPython: {sys.executable}\nInstall it with pglREMoDNaV().install()."
+        return _copyProvenance(report)
+
+    # ========================================================================
+    def install(self, *, timeout=None, cacheDirectory=None):
+        """Install REMoDNaV into the active Python with pip (the configured requirement, by default remodnav==1.1.2), after asking.
+        Returns pip's result, or None if cancelled or it failed. Not inside an action."""
+        import sys
+
+        from .pglDialog import pglDialogs
+        from .pglMessages import pglMessages
+
+        recorder = getExecutionRecorder()
+        if recorder is not None and recorder.actionID is not None: raise RuntimeError("Install REMoDNaV before starting scientific actions.")
+        settings = type(self)._settingsFromValues(type(self).getConfiguration())
+        requirement = (settings.requirement or "").strip() or "remodnav==1.1.2"
+        arguments = ["-m", "pip", "install", "--no-input", requirement]
+        if not pglDialogs.confirm("Install REMoDNaV?", title="Install REMoDNaV", confirmButtonText="Install",
+                                  details=f"Python: {sys.executable}\nCommand: {sys.executable} {' '.join(arguments)}\n\nPip may download or change dependencies."):
+            return None
+        try:
+            result = self._runCommand(arguments=arguments, timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True)
+        except Exception as error:
+            pglMessages.warning(f"REMoDNaV installation did not complete: {error}")
+            return None
+        self.lastResult = result
+        pglMessages.message("REMoDNaV installed. Check it with pglREMoDNaV.validate().")
+        return result
+
+    # ========================================================================
+    def classify(self, x, y, sampleRate, *, timeOffset=0.0, classifier=None, preprocessing=None, outputFile=None, timeout=None, cacheDirectory=None):
+        """Mark events in one eye's gaze with REMoDNaV, run in a fresh Python process (recorded inside an action).
+
+        Args:
+            x, y (arrays): gaze in degrees on a regular grid of times (NaN where lost)
+            sampleRate (float): samples per second
+            timeOffset (float): the time of the first sample (s): onsets are counted from it
+            classifier, preprocessing (dict): REMoDNaV's settings, over CLASSIFIER_DEFAULTS and PREPROCESSING_DEFAULTS
+            outputFile: where to write its events (.tsv, REMoDNaV's columns: onset, duration, label, start_x, start_y, end_x, end_y,
+                amp, peak_vel, med_vel, avg_vel); None: a temporary file
+
+        Returns the events file's path (a Path), or None after a warning.
+        """
+        import json
+        import tempfile
+        from pathlib import Path
+
+        import numpy as np
+
+        from .pglMessages import pglMessages
+
+        unknown = set(classifier or {}) - set(self.CLASSIFIER_DEFAULTS) | set(preprocessing or {}) - set(self.PREPROCESSING_DEFAULTS)
+        if unknown:
+            pglMessages.warning(f"REMoDNaV has no setting {sorted(unknown)} (its settings: {sorted(self.CLASSIFIER_DEFAULTS) + sorted(self.PREPROCESSING_DEFAULTS)}).")
+            return None
+        settings = {"samplingRate": float(sampleRate), "timeOffset": float(timeOffset), "classifier": {**self.CLASSIFIER_DEFAULTS, **(classifier or {})},
+                    "preprocessing": {**self.PREPROCESSING_DEFAULTS, **(preprocessing or {})}}
+        # REMoDNaV's smoothing (Savitzky-Golay) fails when a lost sample is in its first or last window (after gaps are widened),
+        # so the gaze kept starts and ends with tracked samples for longer than that, counting time from the first kept
+        x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+        tracked = np.r_[False, np.isfinite(x) & np.isfinite(y), False]
+        runStarts, runEnds = np.flatnonzero(~tracked[:-1] & tracked[1:]), np.flatnonzero(tracked[:-1] & ~tracked[1:])
+        edge = int(np.ceil((settings["preprocessing"]["savgol_length"] + 2 * settings["preprocessing"]["dilate_nan"]) * sampleRate)) + 2
+        long = np.flatnonzero(runEnds - runStarts >= edge)
+        if not len(long):
+            pglMessages.warning(f"The gaze is never tracked for {edge / sampleRate * 1000:.0f} ms on end, which REMoDNaV needs to mark events.")
+            return None
+        first, last = runStarts[long[0]], runEnds[long[-1]]
+        x, y = x[first:last], y[first:last]
+        settings["timeOffset"] += first / float(sampleRate)
+        work = Path(tempfile.mkdtemp(prefix="pglREMoDNaV"))
+        inputFile = work / "gaze.npz"
+        np.savez(inputFile, x=x, y=y)
+        outputFile = Path(outputFile) if outputFile is not None else work / "events.tsv"
+        try:
+            self.lastResult = self._runCommand(arguments=["-c", self.DRIVER, str(inputFile), str(outputFile), json.dumps(settings)], timeout=timeout, cacheDirectory=cacheDirectory)
+        except pglToolExecutionError as error:
+            detail = ""
+            if error.result is not None and error.result.stderrPath is not None:
+                detail = "\n" + "\n".join(error.result.stderrPath.read_text(errors="replace").strip().splitlines()[-8:])
+            pglMessages.warning(f"REMoDNaV failed: {error}{detail}\nCheck it with pglREMoDNaV.validate().")
+            return None
+        finally:
+            inputFile.unlink(missing_ok=True)
+        return outputFile
+
+
+################################################################################
+################################################################################
 # FreeSurfer and FastSurfer: cortical surfaces and segmentations
 ################################################################################
 ################################################################################

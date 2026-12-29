@@ -1802,7 +1802,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         """Draw records (from pglDatabase._readExperimentSessions), keeping the selection where possible, with the
         pipeline runs (setActionRuns) after their input sessions. what names them (e.g. ("sessions", database, experiment,
         subject)): drawn again, they stay scrolled where they were (keepScroll)."""
-        place = self.keepScroll(what)
+        scrollPlace = self.keepScroll(what)
         self.shownRuns = None
         self.shownSessions = records
         selected = set(self.selectedSessionIDs())
@@ -1891,7 +1891,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
                 head.setPen(QPen(Qt.NoPen)); head.setBrush(color); head.setZValue(-1)
                 self.scene().addItem(head)
             self.fitScene()
-            self.restoreScroll(place)
+            self.restoreScroll(scrollPlace)
             self.animateWhileRunning()
         finally:
             self.redrawing = False
@@ -4703,10 +4703,10 @@ class pglDatabaseViewer(QDialog):
                      ("session.print()", "print"), ("session.display()", "display"), ("session.history()", "history"),
                      ("session.history(showProducts=True)", "historyProducts"),
                      ("session.mri.print()", "mri"), ("session.printScanRunMatches()", "matches"), ("session.displayScanRunMapping()", "mapping"))
-    RUN_VIEWS = (("Summary", "summary"), None, ("Task code", "code"), None, ("Recording", "recording"), ("Stimuli", "stimuli"), None, ("Settings", "settings"), ("Calibrations", "calibrations"),
+    RUN_VIEWS = (("Summary", "summary"), None, ("Task code", "code"), None, ("Recording", "recording"), ("Stimuli", "stimuli"), ("Eye tracking", "eye"), None, ("Settings", "settings"), ("Calibrations", "calibrations"),
                  None, ("Storage", "storage"), ("Cache", "cache"), None, ("run.print()", "print"), ("run.display()", "display"))
     # the run views a run may not have (the others always apply): its dropdown lists them only if it has them, once its session is loaded (runViewModes)
-    OPTIONAL_RUN_VIEWS = ("code", "recording", "stimuli", "calibrations")
+    OPTIONAL_RUN_VIEWS = ("code", "recording", "stimuli", "eye", "calibrations")
     SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
     # what the workspace shows, chosen at the right of the second line: (label, view)
     CATALOG_VIEWS = (("Sessions", "sessions"), ("Pipelines", "pipelines"), ("Experiment plans", "plans"), ("Accounts", "accounts"))
@@ -7104,7 +7104,7 @@ class pglDatabaseViewer(QDialog):
         if view is not None:
             self.displayView(key, view)
             return
-        what = {"summary": "summary", "settings": "settings", "code": "task code", "stimuli": "stimuli", "calibrations": "calibrations", "recording": "recording"}.get(mode, f"{mode}()")
+        what = {"summary": "summary", "settings": "settings", "code": "task code", "stimuli": "stimuli", "calibrations": "calibrations", "recording": "recording", "eye": "eye tracking"}.get(mode, f"{mode}()")
         self.showPaneMessage(f"Loading {self.viewKind(runIndex)} {what}…", self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         # no wait cursor: on macOS, Qt 6.11 crashes (segfault in QImage::toCGImage) setting Qt.WaitCursor as an override cursor
         settingsName = self.databaseSelector.currentText() or None
@@ -8719,7 +8719,8 @@ class pglDatabaseViewer(QDialog):
     def runViewModes(run):
         """Worker: which of the optional run views (OPTIONAL_RUN_VIEWS) a loaded run has: "code" if code was saved for one of its
         tasks, "stimuli" if one has a stimulus database or its recording showed movies (or does not say: runs saved before it was
-        summarized), "recording" if it has a recording, and "calibrations" if display calibrations were chosen for it."""
+        summarized), "recording" if it has a recording, "eye" if it has an eye tracker's recording, and "calibrations" if display
+        calibrations were chosen for it."""
         modes, tasks = set(), list(run.tasks or [])
         with pglMessages.collectWarnings(), _pglThreadOutput.capture(StringIO()):
             for task in tasks:
@@ -8730,6 +8731,7 @@ class pglDatabaseViewer(QDialog):
                 except Exception:
                     continue
             if any(getattr(task, "stimulusDatabase", None) is not None for task in tasks): modes.add("stimuli")
+            if run._eyeTrackerFile() is not None: modes.add("eye")
             summary = run.recordingSummary(read=False)
             if summary is not None:
                 modes.add("recording")
@@ -8959,6 +8961,15 @@ class pglDatabaseViewer(QDialog):
             view.update({"after": movies} if tasks else {"blocks": movies})
             self.runShown.emit(generation, key, view)
             return
+        if kind == "run" and mode == "eye":
+            # the run's eye tracking: what was recorded, and the standard plots of its events (session.eye)
+            blocks, problem = [], ""
+            try:
+                with pglMessages.collectWarnings(), _pglThreadOutput.capture(output): blocks = self.runEyeBlocks(session, runIndex)
+            except Exception as error:
+                problem = f"Could not show the eye tracking of run {runIndex}: {pglMessages.formatError(error)}"
+            self.runShown.emit(generation, key, {"figures": [], "problem": problem, "printed": "", "blocks": blocks})
+            return
         if kind == "run" and mode == "recording":
             # what the run's recording holds
             blocks, problem = [], ""
@@ -9059,6 +9070,30 @@ class pglDatabaseViewer(QDialog):
         # the line's top, with a little space above it (the scroll bar stops at the end of the code)
         y = code.mapTo(page, QPoint(0, 0)).y() + margins.top() + (line - 1) * lineHeight
         bar.setValue(int(y - 6))
+
+    # =====================================================================
+    def runEyeBlocks(self, session, runIndex):
+        """Worker: a run's eye tracking (session.eye), as blocks for its Eye tracking view: what was recorded and where its events
+        come from (pglEye.getInfo, infoLines), then the standard plots of its events (pglEye.summaryFigure)."""
+        import warnings
+        import matplotlib
+        import matplotlib.pyplot as plt
+
+        eye = session.eye
+        if eye is None or runIndex not in eye.getRuns(): return [{"type": "problem", "text": f"Run {runIndex} has no eye tracking."}]
+        info = eye.getInfo(runIndex)
+        blocks = [{"type": "header", "text": "Eye tracking"}, {"type": "facts", "rows": [(label, str(value)) for label, value in eye.infoLines(info) if label != "Run"]}]
+        with self.displayLock, warnings.catch_warnings(), matplotlib.rc_context({"figure.max_open_warning": 0}):
+            warnings.simplefilter("ignore", UserWarning)
+            figure = plt.figure(figsize=(8, 25))
+            try:
+                # one plot below another, readable at any width of the pane
+                eye.summaryFigure(runIndex, fig=figure, columns=1)
+            finally:
+                plt.close(figure)  # the pane keeps it; pyplot need not
+        if not info["eventCounts"]: return blocks + [{"type": "problem", "text": f"Run {runIndex} has no eye-movement events: {info['events']['description']}."}]
+        blocks += [{"type": "header", "text": "Events"}, {"type": "figures", "figures": [(figure, 9.0)]}]
+        return blocks
 
     # =====================================================================
     def runCalibrations(self, run, runIndex):

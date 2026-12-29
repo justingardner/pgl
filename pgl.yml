@@ -52,5 +52,6 @@ dependencies:
       - "flywheel-sdk"
       - "fracridge"
       - "GLMsingle @ git+https://github.com/cvnlab/GLMsingle.git"
+      - "remodnav==1.1.2"
       - "labjack-ljm"
       - "pypng"

@@ -362,8 +362,14 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
     # ================================================================
     def _recordingFile(self):
         """The run's recording.h5 as a local file (a Path: for a database run, its verified copy in the session cache), or None if it has none."""
+        return self._localFile("recording.h5")
+
+    # ================================================================
+    def _localFile(self, name):
+        """One of the run's files (name, in its data folder) as a local file: a Path (for a database run, its verified copy in the
+        session cache; on another filesystem, a copy in a temporary folder), or None if the run has no such file."""
         if self.filesystem is None or not self.fullDataPath: return None
-        path = posixpath.join(self.fullDataPath, "recording.h5")
+        path = posixpath.join(self.fullDataPath, name)
         if not self.filesystem.isfile(path): return None
         localFile = getattr(self.filesystem, "localFile", None)
         if callable(localFile): return Path(localFile(path))
@@ -372,7 +378,7 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
         # another filesystem: a copy in a temporary folder, named by where it came from
         import hashlib
         import tempfile
-        local = Path(tempfile.gettempdir()) / "pglRecordings" / (hashlib.sha256(f"{self.filesystemPrefix}{path}".encode()).hexdigest()[:24] + ".h5")
+        local = Path(tempfile.gettempdir()) / "pglRecordings" / (hashlib.sha256(f"{self.filesystemPrefix}{path}".encode()).hexdigest()[:24] + posixpath.splitext(name)[1])
         if not local.is_file():
             local.parent.mkdir(parents=True, exist_ok=True)
             partial = local.with_suffix(".partial")
@@ -853,9 +859,43 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
 
         return destination
 
-    # files saved with a run at acquisition that derived checkpoints carry forward unchanged:
-    # the PGL state (screen settings) and the display-command recording used to make stimulus movies
-    _acquisitionFiles = ("pgl.json", "recording.h5")
+    # the files a run's eye tracker saves (pglExperiment: the tracker's name, lowercase, with its extension), read by session.eye (pglEye)
+    _eyeTrackerFiles = ("eyelink.edf", "testeyetracker.npz", "trackpixx.csv")
+
+    # files saved with a run at acquisition that derived checkpoints carry forward unchanged: the PGL state (screen
+    # settings), the display-command recording used to make stimulus movies, and the eye tracker's recording
+    _acquisitionFiles = ("pgl.json", "recording.h5") + _eyeTrackerFiles
+
+    # ================================================================
+    def getScreen(self):
+        """
+        Information: The screen the run was shown on, from its saved PGL state (pgl.json), as a dict: widthPixels, heightPixels,
+        widthDegrees, heightDegrees, frameRate (Hz). None if the run has no saved state.
+
+        Example:
+            session.runs[0].getScreen()["widthDegrees"]
+        """
+        import json
+        if self.filesystem is None or not self.fullDataPath: return None
+        path = posixpath.join(self.fullDataPath, "pgl.json")
+        try:
+            if not self.filesystem.isfile(path): return None
+            with self.filesystem.open(path, "r") as stream: state = json.load(stream)
+            return {"widthPixels": float(state["screenWidthPixels"]), "heightPixels": float(state["screenHeightPixels"]), "widthDegrees": float(state["screenWidthDegrees"]),
+                    "heightDegrees": float(state["screenHeightDegrees"]), "frameRate": float(state["frameRate"]) if state.get("frameRate") else None}
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
+
+    # ================================================================
+    def _eyeTrackerFile(self):
+        """The name of the run's eye-tracker recording (one of _eyeTrackerFiles, in its data folder), or None if it has none."""
+        if self.filesystem is None or not self.fullDataPath: return None
+        for name in self._eyeTrackerFiles:
+            try:
+                if self.filesystem.isfile(posixpath.join(self.fullDataPath, name)): return name
+            except Exception:
+                return None
+        return None
 
     # ================================================================
     def _copyAcquisitionFiles(self, filesystem, destination):
@@ -3102,6 +3142,24 @@ class pglSession(pglActionable, pglHelp):
 
         self._subjectID = self._normalizeSessionLabel(value, "subjectID")
 
+    @property
+    def eye(self):
+        """Information: The eye tracking of the session's runs (pglEye: traces and events by run, trial, segment or time, and their
+        plots), or None when no run has eye tracking.
+
+        Example:
+            session.eye.print()
+            saccades = session.eye.getEvents(0, "saccade")
+        """
+        from .pglEyeTracker import pglEye
+        if not any(run._eyeTrackerFile() is not None for run in self.runs or []): return None
+        eye = self.__dict__.get("_eyeData")
+        if eye is None:
+            eye = pglEye(self)
+            self.__dict__["_eyeData"] = eye
+        return eye
+
+    # ================================================================
     def add(self, data):
         """Attachments: Attach supported modality contents independently of behavior.
 
@@ -3138,6 +3196,13 @@ class pglSession(pglActionable, pglHelp):
                 return self.mri
 
             pglMessages.warning("No MRI data loaded", level=1)
+            return None
+
+        if dataName.lower() == "eye":
+            if self.eye is not None:
+                return self.eye
+
+            pglMessages.warning("No run has eye tracking", level=1)
             return None
 
         pglMessages.warning(f"Unknown data type: {dataName}")
