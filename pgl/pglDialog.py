@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox,
     QSlider, QPushButton, QWidget, QScrollArea, QDialogButtonBox, QAbstractSpinBox,
     QStylePainter, QStyleOptionComboBox, QStyle, QMessageBox, QSizePolicy, QListView,
-    QGraphicsDropShadowEffect, QToolTip, QButtonGroup, QFrame, QSplitter, QSplitterHandle, QToolButton
+    QGraphicsDropShadowEffect, QToolTip, QButtonGroup, QFrame, QSplitter, QSplitterHandle, QToolButton, QPlainTextEdit
 )
 from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal, QObject, QEvent, QSettings
 import html
@@ -649,6 +649,20 @@ class _pglTraitsDialog(QDialog):
     {"red": "#e5534b"}) shows a swatch of its color beside each choice, and
     beside the one chosen.
 
+    A text trait that allows None with commandFunction="method" is a command line
+    (e.g. the program an action runs): a box showing method()'s command line, the
+    one the options make, which follows the options as they change, and a Free
+    edit check box. Checked, the box is editable text, the trait holds it, and the
+    traits named in commandFrom (a list, the options the command is made from) are
+    grayed; unchecked, the edits are dropped, the trait is None and the box shows
+    method()'s command again.
+
+    A text trait with statusFunction="method" is a read-only status box (lines=3
+    lines tall by default): method() runs in a background thread when the dialog
+    opens, again whenever a trait named in statusOn changes, and after a button
+    with runFunction or clickFunction finishes; the box shows what it returns
+    (text), "Checking..." while it runs. The method must not use Qt.
+
     readOnly=True shows the settings for viewing only, as a widget to put in
     another window (e.g. the database viewer's view of a saved run): every
     control is disabled (their help still shows on hover), the form is not
@@ -685,6 +699,10 @@ class _pglTraitsDialog(QDialog):
             self._customButtonChecks = []
             self._checkSignal = _pglButtonCheckSignal()
             self._checkSignal.finished.connect(self._onButtonCheck)
+            # command lines (commandFunction metadata, see _addCommandLine), refreshed with every change
+            self._commandLines = []
+            # status boxes (statusFunction metadata, see _addStatusBox), filled by checks run in background threads
+            self._statusBoxes = []
             # the control with initialFocus=True metadata, focused when the dialog opens (see showEvent)
             self._initialFocusWidget = None
 
@@ -704,7 +722,9 @@ class _pglTraitsDialog(QDialog):
             self._refreshContingencies()
             # groups and columns (group, dialogColumns): the blocks into their columns, once their rows are as shown
             self._arrangeBlocks()
-            if not readOnly: self._startButtonChecks()
+            if not readOnly:
+                self._startButtonChecks()
+                self._startStatusBoxes()
 
             # Scope this change to consolidated checkbox descriptions.
             # Indicator styling continues to come from the dialog stylesheet.
@@ -1131,6 +1151,14 @@ class _pglTraitsDialog(QDialog):
         # RGB list
         elif isinstance(trait, List) and trait.metadata.get("isRGB", False):
             self._addRGB(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
+
+        # a read-only status box filled by a check run in a background thread (statusFunction)
+        elif isinstance(trait, Unicode) and trait.metadata.get("statusFunction"):
+            self._addStatusBox(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
+
+        # a command line that follows the options, or is edited freely (commandFunction)
+        elif isinstance(trait, Unicode) and trait.metadata.get("commandFunction"):
+            self._addCommandLine(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
 
         # Unicode with button, including path fields with an action
         elif isinstance(trait, Unicode) and trait.metadata.get("hasSetButton", False):
@@ -2449,6 +2477,7 @@ class _pglTraitsDialog(QDialog):
                 # True: it changed these settings (e.g. reloaded their presets after editing them): show them again
                 if method() is True: self._reshowSelections()
                 self._refreshContingencies()
+                self._refreshStatusBoxes()
                 return
             if runFunction:
                 owner = object.__getattribute__(settingsObject, "_target") if isinstance(settingsObject, _RetargetableProxy) else settingsObject
@@ -2458,6 +2487,8 @@ class _pglTraitsDialog(QDialog):
                     return
                 window = _pglRunOutputDialog(self, button.text(), method)
                 window.setAttribute(Qt.WA_DeleteOnClose)
+                # what it did (e.g. installing something) can change what a status box shows
+                window.finished.connect(lambda *values: self._refreshStatusBoxes())
                 window.show()
                 return
             self._commit(settingsObject, traitName, True)
@@ -2547,6 +2578,10 @@ class _pglTraitsDialog(QDialog):
     def _onButtonCheck(self, entry, generation, result):
         """Show the result of a button check (in the main thread), unless a newer check has started"""
         if generation != entry["generation"]: return
+        # a status box's text (see _runStatusBox)
+        if "statusBox" in entry:
+            entry["statusBox"].setPlainText(str(result))
+            return
         # (isReady, label) or (isReady, label, details)
         result = tuple(result) if isinstance(result, (tuple, list)) else (bool(result), "")
         isReady, label = (list(result) + [""])[:2]
@@ -2601,9 +2636,13 @@ class _pglTraitsDialog(QDialog):
             edit.setText(str(startText))
             edit.setProperty("startText", str(startText))
 
+        # a trait that allows None is None when the field is cleared (shown as a "None" placeholder)
+        allowNone = bool(getattr(trait, "allow_none", False))
+        if allowNone and not trait.metadata.get("patternHint"): edit.setPlaceholderText(str(trait.metadata.get("noneText", "None")))
+
         def onChange(text):
             if not self._updatingWidget:
-                self._commit(settingsObject, traitName, text)
+                self._commit(settingsObject, traitName, None if allowNone and not text else text)
 
         edit.textChanged.connect(onChange)
 
@@ -2650,6 +2689,143 @@ class _pglTraitsDialog(QDialog):
 
         # Enabled/visible metadata applies to the entire row.
         self._register(traitName, trait, row, setter, layout, settingsKey)
+
+    # ================================================================
+    def _addStatusBox(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
+        """A read-only status box (statusFunction metadata): lines (default 3) of text that statusFunction returns, run in a
+        background thread (see _runStatusBox) when the dialog opens, when a trait in statusOn changes, and after a run or click
+        button finishes."""
+        box = QPlainTextEdit()
+        box.setReadOnly(True)
+        box.setToolTip(helpText)
+        box.setPlainText(str(current or ""))
+        box.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        lines = int(trait.metadata.get("lines", 3))
+        box.setFixedHeight(int(box.fontMetrics().lineSpacing() * lines + 2 * box.document().documentMargin() + 10))
+        box.setStyleSheet("QPlainTextEdit { background-color: #26282c; color: #d6d9de; border: 1px solid #3a3d42; border-radius: 6px; }")
+        self._statusBoxes.append({"statusBox": box, "owner": settingsObject, "statusFunction": trait.metadata["statusFunction"], "statusOn": list(trait.metadata.get("statusOn", [])), "generation": 0})
+        self._register(traitName, trait, box, lambda value: None, layout, settingsKey, fullWidth=bool(trait.metadata.get("fullWidth", False)))
+
+    # ================================================================
+    def _startStatusBoxes(self):
+        """Fill the status boxes, and fill each again whenever a trait in its statusOn changes."""
+        for entry in self._statusBoxes:
+            names = [name for name in entry["statusOn"] if entry["owner"].has_trait(name)]
+            if names: entry["owner"].observe(lambda change, entry=entry: self._runStatusBox(entry), names=names)
+            self._runStatusBox(entry)
+
+    # ================================================================
+    def _refreshStatusBoxes(self):
+        """Fill every status box again (after a run or click button)."""
+        for entry in self._statusBoxes: self._runStatusBox(entry)
+
+    # ================================================================
+    def _runStatusBox(self, entry):
+        """Run a status box's statusFunction in a background thread; its text comes back through _onButtonCheck. A newer run supersedes one still running."""
+        try:
+            import shiboken6
+            isValid = shiboken6.isValid
+        except ImportError:
+            isValid = lambda obj: True
+        box = entry["statusBox"]
+        if not isValid(box): return
+        entry["generation"] += 1
+        generation = entry["generation"]
+        box.setPlainText("Checking...")
+        method = getattr(entry["owner"], entry["statusFunction"], None)
+        if not callable(method):
+            box.setPlainText(f"{entry['statusFunction']} is not a method of {type(entry['owner']).__name__}.")
+            return
+        signal = self._checkSignal
+
+        def check():
+            try: result = method()
+            except Exception as error: result = f"Could not check: {type(error).__name__}: {error}"
+            try:
+                if isValid(signal): signal.finished.emit(entry, generation, result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=check, name=f"pglStatusBox:{entry['statusFunction']}", daemon=True).start()
+
+    # ================================================================
+    def _addCommandLine(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
+        """A command line (commandFunction metadata): the command the options make, shown read-only and following them,
+        or, with Free edit checked, text to edit (the trait holds it, and the options in commandFrom are grayed)."""
+        from PySide6.QtGui import QFontDatabase
+
+        function = getattr(settingsObject, trait.metadata["commandFunction"])
+        box = QWidget()
+        boxLayout = QVBoxLayout(box)
+        boxLayout.setContentsMargins(0, 0, 0, 0)
+        boxLayout.setSpacing(4)
+        text = QPlainTextEdit()
+        text.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        text.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        text.setToolTip(helpText)
+        lines = 3
+        text.setFixedHeight(QFontMetrics(text.font()).lineSpacing() * lines + 16)
+        freeEdit = QCheckBox("Free edit")
+        freeEdit.setToolTip("Edit the command as text; the options it is made from are then not used. Unchecking drops the edits.")
+        boxLayout.addWidget(text)
+        boxLayout.addWidget(freeEdit)
+
+        # ==========================================================
+        def optionsCommand():
+            try:
+                return str(function())
+            except Exception as error:
+                return f"(no command: {error})"
+
+        # ==========================================================
+        def show(value):
+            """Show value (None: the command the options make) without committing it."""
+            free = value is not None
+            shown = str(value) if free else optionsCommand()
+            for widget in (text, freeEdit): widget.blockSignals(True)
+            try:
+                freeEdit.setChecked(free)
+                text.setReadOnly(not free)
+                # read-only: dimmed, as the options say what it is
+                text.setStyleSheet("" if free else "QPlainTextEdit { color: #b8bcc2; background-color: #24272b; }")
+                if text.toPlainText() != shown: text.setPlainText(shown)
+            finally:
+                for widget in (text, freeEdit): widget.blockSignals(False)
+
+        # ==========================================================
+        def onFreeEdit(checked):
+            if self._updatingWidget: return
+            # free edit starts from the command as the options make it; leaving it drops the edits
+            self._commit(settingsObject, traitName, optionsCommand() if checked else None)
+            show(getattr(settingsObject, traitName))
+
+        # ==========================================================
+        def onText():
+            if self._updatingWidget or not freeEdit.isChecked(): return
+            self._commit(settingsObject, traitName, text.toPlainText())
+
+        freeEdit.toggled.connect(onFreeEdit)
+        text.textChanged.connect(onText)
+        show(current)
+        key = ("root",) if settingsKey is None else settingsKey
+        self._commandLines.append({"owner": settingsObject, "traitName": traitName, "options": list(trait.metadata.get("commandFrom") or []), "settingsKey": key, "show": show})
+        self._register(traitName, trait, box, show, layout, settingsKey)
+
+    # ================================================================
+    def _refreshCommandLines(self, enabledByWidget):
+        """Gray the options a freely edited command line is not made from (enabled again, as their contingencies say, when it is not),
+        and show the command each other command line's options make."""
+        for command in getattr(self, "_commandLines", []):
+            owner = command["owner"]
+            free = getattr(owner, command["traitName"]) is not None
+            for name in command["options"]:
+                entry = self.traitWidgets.get(command["settingsKey"], {}).get(name)
+                if entry is None: continue
+                widget = entry["row"]
+                enabled = enabledByWidget.get(widget, entry["trait"] is None or bool(entry["trait"].metadata.get("enabled", True)))
+                widget.setEnabled(enabled and not free)
+                if entry.get("label") is not None: entry["label"].setEnabled(enabled and not free)
+            if not free: command["show"](None)
 
     # ================================================================
     def _addTextList(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
@@ -2976,11 +3152,24 @@ class _pglTraitsDialog(QDialog):
         enumValues = list(trait.values)   # fixed allowed values, preserve original types
 
         # labels: each value as text, or from the trait's itemLabelsFunction (as for List)
-        combo.addItems(self._itemLabels(settingsObject, traitName, trait, enumValues))
-        self._colorSwatches(combo, enumValues, trait)
+        labels = self._itemLabels(settingsObject, traitName, trait, enumValues)
+        # separatorsBefore metadata: the values that start a new group (e.g. an action collection's groups), each after a line
+        separators = set(trait.metadata.get("separatorsBefore") or ())
+        rows = []   # the combo's rows: each value, or None for a separator line
+        for value, label in zip(enumValues, labels):
+            if value in separators and rows:
+                combo.insertSeparator(combo.count())
+                rows.append(None)
+            combo.addItem(label)
+            rows.append(value)
+        colors = trait.metadata.get("itemColors")
+        if colors:
+            for row, value in enumerate(rows):
+                if value is not None and value in colors: combo.setItemIcon(row, self._colorSwatch(colors[value]))
+        def rowOf(value): return rows.index(value) if value in rows else -1
 
         if current in enumValues:
-            combo.setCurrentIndex(enumValues.index(current))
+            combo.setCurrentIndex(rowOf(current))
         elif enumValues:
             combo.setCurrentIndex(0)
 
@@ -2994,8 +3183,9 @@ class _pglTraitsDialog(QDialog):
         def onChange(index):
             if self._updatingWidget:
                 return
+            if not 0 <= index < len(rows) or rows[index] is None: return
 
-            selected = enumValues[index]
+            selected = rows[index]
 
             self._commit(settingsObject, traitName, selected)
 
@@ -3005,7 +3195,7 @@ class _pglTraitsDialog(QDialog):
             combo.blockSignals(True)
 
             if value in enumValues:
-                combo.setCurrentIndex(enumValues.index(value))
+                combo.setCurrentIndex(rowOf(value))
 
             combo.blockSignals(False)
 
@@ -4041,6 +4231,16 @@ class _pglTraitsDialog(QDialog):
         if trait.min is not None: spin.setMinimum(trait.min - spin.singleStep())
         spin.setSpecialValueText(str(trait.metadata.get("noneText", "None")))
         noneValue = spin.minimum()
+
+        # Clearing the text chooses None. Qt would put the last number back when editing ends (blank text is not a
+        # number), so note a cleared box as it is typed into and set None once editing ends (Return or leaving it).
+        cleared = {"value": False}
+        spin.lineEdit().textEdited.connect(lambda text: cleared.update(value=not text.strip()))
+        def onEditingFinished():
+            if not cleared["value"]: return
+            cleared["value"] = False
+            spin.setValue(noneValue)
+        spin.editingFinished.connect(onEditingFinished)
         return (lambda value: noneValue if value is None else cast(value)), (lambda value: None if value <= noneValue else cast(value))
 
     # =====================================================================
@@ -4266,6 +4466,8 @@ class _pglTraitsDialog(QDialog):
 
         for widget, enabled in enabledByWidget.items():
             widget.setEnabled(enabled)
+        # command lines follow their options, and gray them while edited freely
+        self._refreshCommandLines(enabledByWidget)
 
         # buttons that show the value they set follow edits too
         self._refreshValueButtons()

@@ -31,7 +31,7 @@ from .pglMessages import pglMessages
 from .pglStorage import pglStorage, _pglCache, _pglGunzipWriter
 from .pglInfo import pglInfo
 from .pglSettings import pglTraitSettings
-from traitlets import Bool, Instance, List, Unicode, default
+from traitlets import Bool, Float, Instance, List, Unicode, default
 from .pglSettings import pglSettingsManager
 from .pglDialog import pglDialogs
 from .pglProgress import pglProgress, _pglStage
@@ -83,7 +83,9 @@ class pglDatabaseSettings(pglTraitSettings):
 
     name = Unicode("default", help="Display name for these settings")
     databasePath = Unicode("~/data/pgl", isPath=True, help="Directory containing the PostgreSQL configuration, server log, and database files. Supports ~ for the home directory.")
-    cacheDir = Unicode("~/data/pgl/cache", help="Local directory for files downloaded from database (e.g. raw mne files). Cached files are not automatically deleted.", isPath=True)
+    cacheDir = Unicode("~/data/pgl/cache", help="Local directory for files downloaded from the database (e.g. raw MNE files), kept within the cache limits below.", isPath=True)
+    sessionCacheLimitGB = Float(default_value=None, min=1.0, allow_none=True, noneText="No limit", traitDisplayName="Session cache limit (GB)", help="The most one session's files may take in the cache (cacheDir), in GB: the least recently used are removed first. Files made for a session not yet saved are never removed. None: no limit.")
+    cacheLimitGB = Float(default_value=None, min=1.0, allow_none=True, noneText="Automatic", traitDisplayName="Cache limit (GB)", help="The most the whole cache folder (cacheDir) may take, in GB: the least recently used files are removed first. None (Automatic): 250 GB or half the space the cache could use on its disk (its free space plus what the cache holds), whichever is smaller. When several database settings share a cache folder, the smallest limit applies.")
     username = Unicode(help="Creator username for data-store provenance. Defaults to the account, if one is set, else the OS login username; editable to use a consistent identity across machines. Saves made with an account are recorded as that account's whatever this says.")
     account = Unicode("", help="The database account to log in with, e.g. your SUNet ID. Leave it empty to use the database's shared login (pgl_app). An admin creates accounts (Accounts in the database viewer); put the password you were given in the password field below.")
     stanfordSignIn = Bool(False, help="Sign in with Stanford (your SUNet ID and Duo, in your browser) instead of a password, if the database allows it (an admin turns it on: Accounts in the database viewer). Your account is the one for your SUNet ID; account and password are not used. A sign-in lasts 12 hours.")
@@ -5512,6 +5514,8 @@ class pglDatabase(pglAccounts):
             "publication": publication, "summaries": summaries,
             # actions saved waiting to run (pglActionable._pendingRecord's summary), or None
             "pending": (meta.get("pgl_pending") or {}).get("summary") if isinstance(meta, dict) else None,
+            # the canonical session and alignment scan (pglMRI.getAnatomySummary), recorded at save; None for checkpoints saved before December 29, 2026
+            "anatomy": meta.get("pgl_mri_anatomy") if isinstance(meta, dict) and isinstance(meta.get("pgl_mri_anatomy"), dict) else None,
         }
 
     # ++++++++++++++++++++++++++ _printSessionOverview ++++++++++++++++++++++++
@@ -5541,6 +5545,7 @@ class pglDatabase(pglAccounts):
             "experimentNames": list(dict.fromkeys(label.get("experimentName") for label in labels)),
             "subjectIDs": list(dict.fromkeys(label.get("subjectID") for label in labels)),
             "nRuns": records["runCount"], "hasMNE": records["hasMNE"], "hasMRI": records["hasMRI"], "nScans": None,
+            "anatomy": records["anatomy"] if records["anatomy"] is not None else "notRecorded",
         })
 
         # a checkpoint saved part way (a pipeline run that is going on, failed or was cancelled): what waits to run in it
@@ -12798,6 +12803,8 @@ class pglDatabase(pglAccounts):
         runs = list(session.runs or [])
         mneData = session.mne
         mriData = session.mri
+        # the canonical session and alignment scan, and what set each, kept with the checkpoint (meta.pgl_mri_anatomy) so its summary needs no loaded session
+        anatomySummary = mriData.getAnatomySummary() if mriData is not None else None
         derivedSnapshot = deepcopy(session.derivedFiles)
         correspondenceSnapshot = deepcopy(session.scanRunCorrespondence)
         historySnapshot = cls._sessionHistoryBytes(session, acquisition=False)
@@ -13160,6 +13167,9 @@ class pglDatabase(pglAccounts):
                 if pendingActions is not None:
                     statement = sql.SQL("UPDATE {} SET meta = COALESCE(meta, '{{}}'::jsonb) || jsonb_build_object('pgl_pending', %s::jsonb) WHERE session_id = %s AND status = 'in_progress'").format(sessions)
                     connection.execute(statement, (json.dumps(pendingActions), sessionID))
+                if anatomySummary is not None:
+                    statement = sql.SQL("UPDATE {} SET meta = COALESCE(meta, '{{}}'::jsonb) || jsonb_build_object('pgl_mri_anatomy', %s::jsonb) WHERE session_id = %s AND status = 'in_progress'").format(sessions)
+                    connection.execute(statement, (json.dumps(anatomySummary), sessionID))
                 cls._registerSessionBundleFiles(connection, postgres, sessionID, backendID, manifest, objectPrefix=record["object_prefix"], origin="derived", accessContext=access, reusedFiles=reusedFiles,
                                                 requireLabelHistory=True, progress=progress.section(0.90, 0.96) if progress is not None else None, storedIdentities=artifact["verified"])
                 report(0.96, "Registering checkpoint matrix links")
@@ -13914,9 +13924,10 @@ class pglDatabase(pglAccounts):
             raise TypeError("MRI checkpoint staging requires a pglMRI instance.")
 
         scans = list(mri.scans)
-        mlrDirectory = mri.mlrDirectory
         if not scans:
             raise ValueError("MRI checkpoint staging requires at least one scan.")
+        # the session-level fields (mrTools folder, alignment scan, canonical session, anatomy alignment, ROIs), as the bundle save writes them
+        annotations = pglMRIBundle._annotations(mri, {scan.uuid for scan in scans})
 
         if not filesystem.isdir(destination):
             raise ValueError("MRI checkpoint staging requires an existing directory.")
@@ -13970,8 +13981,8 @@ class pglDatabase(pglAccounts):
 
         def requireUnchanged():
             """Inspect runtime bindings and metadata without resolving data."""
-            if mri.mlrDirectory != mlrDirectory:
-                raise ValueError("The mrTools session folder changed during checkpoint staging.")
+            if pglMRIBundle._annotations(mri, {scan.uuid for scan in scans}) != annotations:
+                raise ValueError("The session's MRI fields (mrTools folder, alignment scan, canonical session, anatomy alignment or ROIs) changed during checkpoint staging.")
             current = list(mri.scans)
             if len(current) != len(scans) or any(left is not right for left, right in zip(current, scans)):
                 raise ValueError("MRI collection changed during checkpoint staging.")
@@ -14143,8 +14154,7 @@ class pglDatabase(pglAccounts):
             })
             files.append({"name": logicalName, **identity})
 
-        descriptor = {"contract": "pgl.mri.derived.v1", "scans": records}
-        if mlrDirectory is not None: descriptor["mlrDirectory"] = mlrDirectory
+        descriptor = {"contract": "pgl.mri.derived.v1", "scans": records, **annotations}
         pglMRIBundle.validateDerivedDescriptor(descriptor)
         requireUnchanged()
 

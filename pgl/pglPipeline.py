@@ -3200,20 +3200,8 @@ class pglDerivedProduct:
             if selection is not None:
                 if "role" in options: raise ValueError("Supply one display selection.")
                 options["role"] = selection
-            owner = self._requireOwner()
-            entry = self._findProducingAction(owner)
             adapter = type(self)._displayAdapters.get(self.kind)
-
-            if adapter is None:
-                actionClass = pglAction
-                code = entry.actionCode
-                if isinstance(code, dict) and code.get("module") and code.get("qualname"):
-                    resolved = pglPipeline._resolveActionClass(code["module"], code["qualname"])
-                    if resolved is not None:
-                        actionClass = resolved
-                    else:
-                        pglMessages.warning("Producing action class unavailable; using the default product display.", level=1)
-                adapter = actionClass.displayProduct
+            if adapter is None: adapter = self._producingActionClass().displayProduct
 
             try:
                 inspect.signature(adapter).bind(self, **options)
@@ -3227,6 +3215,44 @@ class pglDerivedProduct:
             return None
         
         
+    # ================================================================
+    def _producingActionClass(self):
+        """The installed class of the action that made this product (resolved by the trusted action resolver; saved source is
+        never run), or pglAction when it is unavailable."""
+        entry = self._findProducingAction(self._requireOwner())
+        code = entry.actionCode
+        if isinstance(code, dict) and code.get("module") and code.get("qualname"):
+            resolved = pglPipeline._resolveActionClass(code["module"], code["qualname"])
+            if resolved is not None: return resolved
+            pglMessages.warning("Producing action class unavailable; using the default product display.", level=1)
+        return pglAction
+
+    ################################################################
+    # Open a product in an outside viewer (e.g. Freeview)
+    ################################################################
+    def viewers(self):
+        """The outside viewers this product opens in (e.g. ["Freeview"] for FreeSurfer products), from its producing action's
+        productViewers class method; [] when there are none. Open one with openIn(name)."""
+        try:
+            return list(self._producingActionClass().productViewers(self))
+        except Exception as error:
+            pglMessages.warning(f"The viewers of product {self.name!r} are unknown: {type(error).__name__}: {error}", level=1)
+            return []
+
+    # ================================================================
+    def openIn(self, viewer=None, *, cacheDirectory=None):
+        """Open the product in an outside viewer, one of viewers() (None: the first), using its producing action's openProduct class
+        method; it retrieves the files the viewer needs. Returns what that returns (e.g. the viewer's process), or None with a warning."""
+        try:
+            viewers = self.viewers()
+            if not viewers: raise ValueError(f"product {self.name!r} ({self.kind}) has no outside viewer.")
+            if viewer is None: viewer = viewers[0]
+            if viewer not in viewers: raise ValueError(f"{viewer!r} is not one of its viewers ({', '.join(viewers)}).")
+            return self._producingActionClass().openProduct(self, viewer, session=self._requireOwner(), cacheDirectory=cacheDirectory)
+        except Exception as error:
+            pglMessages.warning(f"Product {self.name!r} did not open: {type(error).__name__}: {error}")
+            return None
+
     ################################################################
     # Print the product summary and its numbered outputs
     ################################################################
@@ -4358,6 +4384,18 @@ class pglAction(pglActionable):
             return adapter(product, **options)
 
         return product.displayArtifacts(**options)
+
+    # ==============================================================
+    @classmethod
+    def productViewers(cls, product):
+        """The outside viewers a product of this action opens in (pglDerivedProduct.viewers); none by default."""
+        return []
+
+    # ==============================================================
+    @classmethod
+    def openProduct(cls, product, viewer, *, session, cacheDirectory=None):
+        """Open product (of session) in viewer, one of productViewers(product) (pglDerivedProduct.openIn)."""
+        raise ValueError(f"{cls.__name__} has no outside viewer.")
 
 ########################
 # class pglDeferredAction

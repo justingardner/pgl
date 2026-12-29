@@ -29,6 +29,42 @@
   `pglProductSelector(...).resolve(session)` inside actions to record the input
   dependency. Retrieve the selected product's outputs with its public
   `getMatrix()` and `getFile()` methods.
+- Give every value one way to read it and one way to change it, and use
+  only those everywhere. A scan's position, for example, is read only with
+  `pglMRIScan.getTransforms()` (or `session.mri.getTransforms(i)`), changed
+  only with `setSform()`, and written into NIfTIs only with
+  `writeTransforms()`/`writeTransformsToFile()`. Summaries, viewers, masks,
+  exports and alignments all go through these, so a changed sform reaches
+  all of them. Never read the same value from a second place (a file's own
+  header, a cached copy, a matrix attribute, a saved summary); reading a
+  file's header is only for checking its bytes are the ones recorded.
+  Before writing code that reads or changes a value, find its accessor and
+  use it; if there is none, add one and move existing readers onto it. If
+  you find two ways to get the same thing, fold them into one.
+- Name every transform `from2to`: the space it starts in, `2`, the space it
+  ends in, e.g. `roi2canonical`, `scan2scanner`, `tkr2scanner`. Space names
+  are short (three letters when that is still clear: `roi`, `tkr`) but
+  readability wins (`canonical`, not `can`). Use the same space names
+  everywhere (variables, dictionary keys, metadata, methods, docstrings).
+  The spaces in use:
+    `scan`: a scan's voxel indices; `roi`: an ROI's voxel indices (the
+    grid it was made on); `orig`: the voxel indices of FreeSurfer's
+    orig.mgz; `scanner`: a session's scanner (magnet) RAS in mm, the
+    space of its qforms; `canonical`: the scanner RAS of the canonical
+    anatomy (FreeSurfer's orig.mgz vox2ras), which other sessions are
+    aligned to; `tkr`: FreeSurfer's tkregister RAS, the space of its
+    surface vertices.
+  Store only the transforms that are measured or recorded; compute
+  inverses and compositions when they are asked for (as mrTools does), e.g.
+  `canonical2roi` is the inverse of the stored `roi2canonical`, and
+  `roi2scan` composes `roi2canonical` with `canonical2scan`. Never save a
+  transform that can be computed from saved ones.
+- Anything the database viewer or another interface does must follow,
+  within reason, the same code path as the public API: call the same
+  functions a notebook would (e.g. both `session.mri.viewer()` and the
+  database viewer open scans through `pglMRI._viewerItem`). No one-off
+  reimplementations in the interface. If the interface needs something the
+  API lacks, add it to the API and call it from both.
 - If the public API does not expose a value needed for an analysis, stop the
   affected analysis and tell the user which value is missing and why it is
   needed. Propose specific public API additions or extensions that would expose

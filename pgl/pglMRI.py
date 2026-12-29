@@ -333,6 +333,39 @@ class pglMRINiftiMetadata:
         raise TypeError(f"Unsupported NIfTI header value: {type(value).__name__}")
 
     # ========================================================================
+    @classmethod
+    def withSform(cls, snapshot, sform, code):
+        """A copy of a header snapshot with a new sform (4×4, in the header's spatial units) and sform_code.
+
+        The header is rebuilt from the snapshot's header bytes and changed
+        there (NiBabel set_sform), and its fields, transforms and bytes are
+        all read back from it, so they agree. The qform is unchanged.
+        """
+        import base64
+
+        import nibabel as nib
+
+        if type(snapshot) is not dict or type(snapshot.get("transforms")) is not dict or type(snapshot.get("fields")) is not dict:
+            raise ValueError("A NIfTI header snapshot is required.")
+        headerKey = "workingHeader" if "workingHeader" in snapshot else "raw"
+        encoded = (snapshot.get(headerKey) or {}).get("header")
+        if not encoded: raise ValueError("The header snapshot has no header bytes to change.")
+        headerType = nib.Nifti1Header if snapshot.get("niftiVersion", 1) == 1 else nib.Nifti2Header
+        header = headerType(base64.b64decode(encoded))
+        header.set_sform(None if not code else np.asarray(sform, dtype=float), code=int(code))
+
+        updated = deepcopy(snapshot)
+        updated["fields"] = {name: cls._encodeValue(header[name]) for name in header.keys()}
+        updated["transforms"].update({
+            "sform": cls._encodeValue(header.get_sform()),
+            "sform_code": int(header["sform_code"]),
+            "selectedAffine": cls._encodeValue(header.get_best_affine()),
+        })
+        updated["transforms"].pop("imageAffine", None)
+        updated[headerKey] = {**updated[headerKey], "header": base64.b64encode(header.binaryblock).decode("ascii")}
+        return updated
+
+    # ========================================================================
     @staticmethod
     def _originalSnapshotsMatch(saved, reconstructed):
         """Compare original headers while allowing roundoff in quaternion calculations."""
@@ -1138,6 +1171,11 @@ class pglMRIScan(pglTraitSettings):
         if not isinstance(data, (nib.Nifti1Image, nib.Nifti2Image)):
             raise TypeError("MRI scans currently support single-file NIfTI images.")
 
+        # The open image shows the scan's current sform (pglMRIScan.setSform), as getTransforms() reads it.
+        current = currentMetadata["nifti"].get("transforms") or {}
+        if current.get("sform_code") != int(data.header["sform_code"]) or (current.get("sform") is not None and not np.allclose(np.asarray(current["sform"], dtype=float), data.header.get_sform(), rtol=0, atol=1e-6)):
+            data.header.set_sform(np.asarray(current["sform"], dtype=float) if current.get("sform_code") else None, code=int(current.get("sform_code") or 0))
+
         self.sourceMetadata = sourceMetadata
         self.metadata = currentMetadata
         self.sidecar = sidecar
@@ -1482,15 +1520,46 @@ class pglMRIScan(pglTraitSettings):
         return label, filename
 
     ################################################################
+    # The DICOM header recorded at import, and parameters read from it
+    ################################################################
+    def getDicomHeader(self):
+        """Information: The DICOM header fields recorded when the scan was imported, as a dict ({} when none was recorded).
+
+        Those Flywheel recorded (the file's info, without its importer's own
+        "reaper" record), else the scan's sidecar when the scan was converted
+        from DICOM here (dcm2niix made it from the header). Reads only stored
+        metadata. It includes the fields that describe people; pglMRI.printDicom
+        leaves those out.
+        """
+        source = self.sourceMetadata if isinstance(self.sourceMetadata, dict) else {}
+        fileRecord = source.get("file") if isinstance(source.get("file"), dict) else {}
+        header = fileRecord.get("info") if isinstance(fileRecord.get("info"), dict) else {}
+        header = {name: value for name, value in header.items() if name != "reaper"}
+        if not header and isinstance(self.sidecar, dict) and source.get("conversion"): header = dict(self.sidecar)
+        return header
+
+    # ========================================================================
+    def getFieldStrength(self):
+        """Information: The magnet's field strength in tesla (MagneticFieldStrength): the sidecar's, else the recorded DICOM header's
+        (getDicomHeader); None when neither records it."""
+        for record in (self.sidecar if isinstance(self.sidecar, dict) else {}, self.getDicomHeader()):
+            value = record.get("MagneticFieldStrength")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0: return float(value)
+        return None
+
+    ################################################################
     # Summarize MRI scan geometry and timing
     ################################################################
     def getScanSummary(self, *, readHeaders=True):
         """Summarize NIfTI geometry and TR without loading voxel arrays.
 
-        Uses an already-open working image, stored header metadata, or an
-        optional source-header read. Caches a neighboring JSON sidecar and
+        Uses the scan's current header (_currentHeader: the session's, with
+        an sform set by setSform, else the original; read from the source
+        header without opening data when neither is stored), the same header
+        getTransforms() reads. Caches a neighboring JSON sidecar and
         header-derived BIDS metadata when available. RepetitionTime prefers
         the sidecar; geometry and qform/sform codes come from the NIfTI header.
+        For a scan's qform and sform in millimeters, use getTransforms().
 
         scanDims contains the first four dimensions, padded with ones.
         Higher dimensions are reported separately rather than collapsed.
@@ -1511,22 +1580,8 @@ class pglMRIScan(pglTraitSettings):
         import math
         from copy import deepcopy
 
-        # Prefer the working image's actual header when it is already open.
-        # This snapshot does not read voxel values.
-        snapshot = None
-        if self._data is not None:
-            snapshot = pglMRINiftiMetadata.fromData(self._data)
-        else:
-            snapshot = self.metadata.get("nifti")
-            if snapshot is None: snapshot = self.sourceMetadata.get("nifti")
-
-        # Read only a missing header, never materialize through self.data.
-        # A backing filesystem may independently spool or verify its payload.
-        if snapshot is None and readHeaders:
-            if self._backing is not None:
-                snapshot = pglMRINiftiMetadata.readBacking(self._backing)
-            elif self.localPath:
-                snapshot = pglMRINiftiMetadata.read(self.localPath)
+        # The scan's current header, as getTransforms() reads it (never materializes data).
+        snapshot = self._currentHeader(readHeaders=readHeaders)
 
         sidecar = {}
         if self.localPath:
@@ -1636,6 +1691,147 @@ class pglMRIScan(pglTraitSettings):
             summary["trSeconds"] = sidecarTR
         return summary
 
+    ################################################################
+    # The scan's geometry: one header, one way to read and change it
+    ################################################################
+    def _currentHeader(self, *, readHeaders=True):
+        """The scan's current NIfTI header snapshot: metadata["nifti"] (the session's current header, with an sform set by
+        setSform), else the original (sourceMetadata["nifti"]), else, with readHeaders, read from the source's header without
+        opening its data. None when there is none. getScanSummary() and getTransforms() both read this, and only this."""
+        snapshot = self.metadata.get("nifti")
+        if snapshot is None: snapshot = self.sourceMetadata.get("nifti")
+        # a scan made around an open image only (as pglMRIData does to summarize an image) has just that image's header
+        if snapshot is None and self._data is not None: snapshot = pglMRINiftiMetadata.fromData(self._data)
+        # Read only a missing header, never materialize through self.data.
+        # A backing filesystem may independently spool or verify its payload.
+        if snapshot is None and readHeaders:
+            if self._backing is not None: snapshot = pglMRINiftiMetadata.readBacking(self._backing)
+            elif self.localPath: snapshot = pglMRINiftiMetadata.read(self.localPath)
+        if snapshot is not None and not isinstance(snapshot, dict): raise ValueError("Invalid NIfTI header snapshot.")
+        return snapshot
+
+    # ========================================================================
+    def getTransforms(self, *, readHeaders=True):
+        """Information: The scan's qform and sform in millimeters, from its current header. The one way to read a scan's position.
+
+        Returns a dict:
+            qform, sform: 4×4 numpy arrays (voxel indices to RAS, in
+                millimeters), or None when uncoded (code 0) or the header's
+                spatial units are unknown.
+            qformCode, sformCode: the NIfTI codes (0 uncoded, 1 scanner,
+                2 aligned anatomy, ...).
+            affine: the sform when it is coded, else the qform (the NIfTI
+                rule), or None; affineSource: "sform", "qform" or None.
+
+        The current header is the session's: an sform set with setSform()
+        (e.g. by pglActionsMRI.mriAlignToCanonical) is here, saved with the
+        session; the acquisition file is never changed. Everything that uses
+        a scan's position (summaries, the viewers, masks, exports,
+        alignments, images written on the scan's grid) reads it here, so a
+        changed sform reaches all of them. writeTransforms() puts these into
+        a NIfTI image. Reading a file's own header is only for checking that
+        its bytes are the ones recorded, never for the scan's position.
+        """
+        snapshot = self._currentHeader(readHeaders=readHeaders)
+        result = {"qform": None, "qformCode": 0, "sform": None, "sformCode": 0, "affine": None, "affineSource": None}
+        if snapshot is None: return result
+        fields, transforms = snapshot.get("fields") or {}, snapshot.get("transforms") or {}
+        units = fields.get("xyzt_units")
+        scale = {1: 1000.0, 2: 1.0, 3: 0.001}.get(units & 0x07) if type(units) is int else None
+        for form in ("qform", "sform"):
+            code = fields.get(f"{form}_code", transforms.get(f"{form}_code"))
+            result[f"{form}Code"] = code if type(code) is int else 0
+            matrix = transforms.get(form)
+            if not result[f"{form}Code"] or matrix is None or scale is None: continue
+            matrix = np.array(matrix, dtype=float)
+            if matrix.shape != (4, 4) or not np.isfinite(matrix).all(): continue
+            matrix[:3] *= scale
+            result[form] = matrix
+        if result["sform"] is not None: result["affine"], result["affineSource"] = result["sform"], "sform"
+        elif result["qform"] is not None: result["affine"], result["affineSource"] = result["qform"], "qform"
+        return result
+
+    # ========================================================================
+    def setSform(self, sform, *, code=2):
+        """Data: Set the scan's sform in its current header: a 4×4 matrix in millimeters (voxel indices to RAS).
+
+        code is the sform_code: 2 (default) for an aligned anatomy, as
+        mrTools uses; 0 clears the sform, leaving the qform. The change is
+        kept in the session (the scan's current header, metadata["nifti"]),
+        saved with it, and seen by getTransforms() and everything that reads
+        a scan's position through it. The acquisition file is not changed.
+        Returns getTransforms() after the change.
+        """
+        snapshot = self._currentHeader()
+        if snapshot is None: raise ValueError(f"Scan {self.name!r} has no NIfTI header to set the sform in.")
+        if type(code) is not int or not 0 <= code <= 4: raise ValueError("code must be a NIfTI sform code (0 to 4).")
+        units = (snapshot.get("fields") or {}).get("xyzt_units")
+        scale = {1: 1000.0, 2: 1.0, 3: 0.001}.get(units & 0x07) if type(units) is int else None
+        if scale is None: raise ValueError(f"Scan {self.name!r} has unknown spatial units, so an sform in millimeters cannot be set.")
+        headerMatrix = None
+        if code:
+            matrix = np.array(sform, dtype=float)
+            if matrix.shape != (4, 4) or not np.isfinite(matrix).all() or not np.allclose(matrix[3], [0, 0, 0, 1]) or not np.linalg.det(matrix[:3, :3]):
+                raise ValueError("sform must be a finite, invertible 4×4 affine matrix.")
+            headerMatrix = matrix.copy()
+            headerMatrix[:3] /= scale
+        self.updateMetadata("nifti", **pglMRINiftiMetadata.withSform(snapshot, headerMatrix, code))
+        # An open image (scan.data) shows the same header.
+        if self._data is not None: self._data.header.set_sform(headerMatrix, code=code)
+        return self.getTransforms()
+
+    # ========================================================================
+    def writeTransforms(self, target):
+        """Data: Put the scan's qform and sform (getTransforms()) into a NiBabel NIfTI image or header on the scan's voxel grid,
+        in millimeters (an uncoded transform stays uncoded; time units are kept). Every NIfTI written on a scan's grid (masks,
+        exports, products) uses this, or writeTransformsToFile(). Returns target."""
+        transforms = self.getTransforms()
+        header = getattr(target, "header", target)
+        _, timeUnits = header.get_xyzt_units()
+        header.set_xyzt_units("mm", timeUnits)
+        for form in ("qform", "sform"):
+            matrix = transforms[form]
+            getattr(target, f"set_{form}")(matrix, code=transforms[f"{form}Code"] if matrix is not None else 0)
+        return target
+
+    # ========================================================================
+    def writeTransformsToFile(self, path):
+        """Data: Make a NIfTI file on the scan's voxel grid (e.g. a copy of its acquisition) carry the scan's qform and sform.
+
+        Only the header bytes are replaced (the voxels are copied as they
+        are), and only when its transforms differ. Returns True when the file
+        was changed.
+        """
+        import gzip
+        import shutil
+
+        import nibabel as nib
+
+        path = Path(path)
+        image = nib.load(str(path), mmap=False)
+        if not isinstance(image, (nib.Nifti1Image, nib.Nifti2Image)): raise ValueError(f"{path.name} is not a single-file NIfTI image.")
+        # the header as stored (NiBabel's loaded header normalizes some fields), changed only in its transforms and spatial units
+        size = image.header.sizeof_hdr
+        opener = gzip.open if path.name.endswith(".gz") else open
+        with opener(path, "rb") as source: before = source.read(size)
+        header = type(image.header)(before, check=False)
+        self.writeTransforms(header)
+        block = header.binaryblock
+        if block == before: return False
+        if path.name.endswith(".gz"):
+            temporary = path.with_name(f".{path.name}.transforms")
+            with gzip.open(path, "rb") as source, gzip.open(temporary, "wb", compresslevel=6) as target:
+                if source.read(len(block)) != before: raise ValueError(f"{path.name}'s header bytes are not where NIfTI puts them.")
+                target.write(block)
+                shutil.copyfileobj(source, target, 16 * 1024 * 1024)
+            temporary.replace(path)
+        else:
+            with open(path, "r+b") as target:
+                if target.read(len(block)) != before: raise ValueError(f"{path.name}'s header bytes are not where NIfTI puts them.")
+                target.seek(0)
+                target.write(block)
+        return True
+
     # ========================================================================
     @staticmethod
     def _getScanOrientation(summary, sidecar):
@@ -1725,7 +1921,9 @@ class pglMRI(pglActionable, pglHelp):
     dataMatrices = Dict(default_value={},help="MRI-owned scientific matrices, including retained image stages and analysis results; persisted explicitly through session checkpoint integration",serialize=False)
     mlrDirectory = Unicode(default_value=None, allow_none=True, help="Last verified local mrTools session folder. Saved with derived MRI checkpoints.")
     alignmentScan = Unicode(default_value=None, allow_none=True, help="UUID of the scan used for alignments (set by pglActionsMRI.mriSetAlignmentScan; read it with getAlignmentScan()). Saved with derived MRI checkpoints.")
-    canonicalAnatomy = Dict(default_value=None, allow_none=True, help="The FreeSurfer/FastSurfer reconstruction other sessions align to: its tool, input scan and product IDs (set by pglActionsMRI.mriFreeSurfer or mriFastSurfer; read it with getCanonicalAnatomy()). Saved with derived MRI checkpoints.")
+    canonicalSession = Dict(default_value=None, allow_none=True, help="Set when this is the canonical session, the one whose FreeSurfer/FastSurfer reconstruction other sessions align to: the reconstruction's tool, input scan and product IDs, and the action that set it (pglActionsMRI.mriFreeSurfer or mriFastSurfer, or pglActionsFixes.setCanonicalSession). Read it with getCanonicalSession() and change it with setCanonicalSession(). Saved with derived MRI checkpoints.")
+    anatomyAlignment = Dict(default_value=None, allow_none=True, help="This session's alignment to a canonical anatomy: the rigid scanner2canonical transform from its scanner space to the anatomy's, and the anatomy it names (set by pglActionsMRI.mriAlignToCanonical, which also sets each scan's sform; read it with getAnatomyAlignment(), and each scan's transforms with getTransforms()). Saved with derived MRI checkpoints.")
+    roiRecords = Dict(default_value={}, help="The session's ROIs by group and name, {group: {name: {\"productID\", \"key\"}}}: each ROI is in an ROI product (kind \"rois\", e.g. made by pglActionsMRI.mriBensonAtlas). Read them with getROI(group, name) or rois.group.name, list them with listROIs(), and change them with setROIs() or removeROIs(). Saved with derived MRI checkpoints.")
     _sessionReference = Any(default_value=None, allow_none=True, help="Runtime weak reference to the owning session", serialize=False)
 
     def add(self, filename, *, name=None, sourceMetadata=None, sidecar=None):
@@ -1803,32 +2001,289 @@ class pglMRI(pglActionable, pglHelp):
         return next((index for index, scan in enumerate(self.scans) if scan.uuid == self.alignmentScan), None)
 
     # ========================================================================
-    def getCanonicalAnatomy(self):
-        """Information: The reconstruction other sessions align to, or None.
+    def getCanonicalSession(self):
+        """Information: The reconstruction that makes this the canonical session (the one other sessions align to), or None.
 
         A FreeSurfer or FastSurfer reconstruction made in this session
-        (pglActionsMRI.mriFreeSurfer or mriFastSurfer) sets it by default.
-        Returns a copy of the record: tool ("FreeSurfer" or "FastSurfer"),
-        toolVersion, subjectID, scanUUID (the input scan) and productIDs, the
-        IDs of its anatomy, segmentation, surfaces and freesurferSubject
-        products (session.getProduct(productID=...) returns each).
+        (pglActionsMRI.mriFreeSurfer or mriFastSurfer) sets it, as does
+        pglActionsFixes.setCanonicalSession. Returns a copy of the record:
+        tool ("FreeSurfer" or "FastSurfer"), toolVersion, subjectID, scanUUID
+        (the input scan), productIDs, the IDs of its anatomy, segmentation,
+        surfaces and freesurferSubject products (session.getProduct(
+        productID=...) returns each), and setBy, the action that set it.
+        A session aligned to another session's anatomy names that session in
+        getAnatomyAlignment() instead.
         """
         from copy import deepcopy
 
-        return deepcopy(self.canonicalAnatomy)
+        return deepcopy(self.canonicalSession)
+
+    # ========================================================================
+    def setCanonicalSession(self, record):
+        """Make this the canonical session: record names the reconstruction (see getCanonicalSession), or None clears it.
+
+        The one way canonicalSession is changed: pglActionsMRI.mriFreeSurfer,
+        mriFastSurfer and pglActionsFixes.setCanonicalSession call it.
+        Raises ValueError for an invalid record.
+        """
+        from copy import deepcopy
+
+        if record is not None: self._checkCanonicalSession(record)
+        self.canonicalSession = deepcopy(record)
 
     # ========================================================================
     @staticmethod
-    def _checkCanonicalAnatomy(record):
-        """Raise ValueError unless record is a valid canonical-anatomy record."""
+    def _checkCanonicalSession(record):
+        """Raise ValueError unless record is a valid canonical-session record (setBy is optional: records saved before it was kept lack it)."""
         roles = {"anatomy", "segmentation", "surfaces", "freesurferSubject"}
         if (
             type(record) is not dict or record.get("schemaVersion") != 1 or record.get("tool") not in ("FreeSurfer", "FastSurfer")
             or type(record.get("productIDs")) is not dict or set(record["productIDs"]) != roles
             or not all(type(value) is str and value for value in record["productIDs"].values())
             or any(type(record.get(key)) is not str for key in ("subjectID", "scanUUID"))
+            or type(record.get("setBy", "")) is not str
         ):
-            raise ValueError("The canonical anatomy must name its tool, subject, input scan and the product IDs of its anatomy, segmentation, surfaces and freesurferSubject products.")
+            raise ValueError("The canonical session record must name its reconstruction's tool, subject, input scan and the product IDs of its anatomy, segmentation, surfaces and freesurferSubject products.")
+
+    # ========================================================================
+    def getAnatomySummary(self):
+        """Information: How this session relates to the canonical session and which scan it aligns through, and what set each.
+
+        Returns {"canonicalSession": ..., "alignmentScan": ...}, each None
+        when not set:
+            canonicalSession: {"session": "this", tool, toolVersion,
+                scanIndex, scanName, setBy} when this is the canonical session
+                (getCanonicalSession), or {"session": its session ID (None:
+                this one), scanIndex, scanName, setBy} when aligned to one
+                (getAnatomyAlignment).
+            alignmentScan: {scanIndex, scanName, setBy, automatic} (from
+                getAlignmentScan and the history entry that set it).
+        session.print() and the database viewer's session summary show it
+        (pglSession._printOverview); saving a checkpoint keeps a copy with it
+        so the summary needs no loaded session.
+        """
+        def scanText(uuid):
+            index = next((index for index, scan in enumerate(self.scans) if scan.uuid == uuid), None)
+            name = (self.scans[index].name or "").replace("\n", " ").split(": ")[0] if index is not None else None
+            return index, name
+
+        canonical = None
+        if self.anatomyAlignment is not None:
+            index, name = scanText(self.anatomyAlignment["scanUUID"])
+            canonical = {"session": self.anatomyAlignment["anatomy"].get("sessionID"), "scanIndex": index, "scanName": name, "setBy": "mriAlignToCanonical"}
+        elif self.canonicalSession is not None:
+            index, name = scanText(self.canonicalSession["scanUUID"])
+            canonical = {"session": "this", "tool": self.canonicalSession["tool"], "toolVersion": self.canonicalSession.get("toolVersion"), "scanIndex": index, "scanName": name, "setBy": self.canonicalSession.get("setBy")}
+
+        alignment = None
+        index = self.getAlignmentScan()
+        if index is not None:
+            # what set it: the latest mriSetAlignmentScan that chose this scan
+            session = self._sessionReference() if callable(self._sessionReference) else None
+            application = next((entry.actionApplication for entry in reversed(list(getattr(session, "actionHistory", None) or []))
+                                if (entry.actionApplication or {}).get("operation") == "setAlignmentScan" and entry.actionApplication.get("applicationStatus") == "applied"), None)
+            setBy = "mriSetAlignmentScan" if application is not None and application.get("scanUUID") == self.alignmentScan else None
+            automatic = bool((application.get("selection") or {}).get("automatic")) if setBy else None
+            alignment = {"scanIndex": index, "scanName": scanText(self.alignmentScan)[1], "setBy": setBy, "automatic": automatic}
+        return {"canonicalSession": canonical, "alignmentScan": alignment}
+
+    # ========================================================================
+    @staticmethod
+    def _anatomySummaryLines(summary):
+        """The summary lines of getAnatomySummary()'s record: {"Canonical session": text, "Alignment scan": text}."""
+        def scan(record):
+            return f"scan {record['scanIndex']} ({record['scanName']})" if record.get("scanIndex") is not None else "a scan no longer in the session"
+
+        # a checkpoint saved before the summary was kept with it (December 29, 2026): loading it shows them
+        if summary == "notRecorded":
+            text = "Not recorded with this checkpoint (it was saved before December 29, 2026); session.print() shows it"
+            return {"Canonical session": text, "Alignment scan": text}
+        canonical, alignment = (summary or {}).get("canonicalSession"), (summary or {}).get("alignmentScan")
+        if canonical is None:
+            canonicalText = "Not set (mriFreeSurfer or mriFastSurfer makes a session canonical; mriAlignToCanonical aligns a session to one)"
+        elif canonical["session"] == "this":
+            setBy = f", set by {canonical['setBy']}" if canonical.get("setBy") else ""
+            canonicalText = f"This session: its {canonical['tool']} reconstruction of {scan(canonical)}{setBy}"
+        else:
+            which = "This session's own anatomy" if canonical["session"] is None else f"Session {canonical['session']}"
+            canonicalText = f"{which}: aligned to it through {scan(canonical)} by mriAlignToCanonical"
+        if alignment is None:
+            alignmentText = "Not set (mriSetAlignmentScan sets it)"
+        else:
+            how = "" if not alignment.get("setBy") else ", chosen automatically by mriSetAlignmentScan" if alignment.get("automatic") else ", chosen with mriSetAlignmentScan(scan=...)"
+            alignmentText = f"Scan {alignment['scanIndex']} ({alignment['scanName']}){how}"
+        return {"Canonical session": canonicalText, "Alignment scan": alignmentText}
+
+    # ========================================================================
+    def getAnatomyAlignment(self):
+        """Information: This session's alignment to a canonical anatomy, or None when it has not been aligned.
+
+        Set by pglActionsMRI.mriAlignToCanonical. Returns a copy of the record:
+        scanner2canonical, the rigid 4×4 transform (millimeters, RAS) from this
+        session's scanner space to the canonical anatomy's; scanUUID, the
+        scan that was registered; anatomy, the session and products of the
+        anatomy aligned to; and the cost function and the AFNI version.
+        The alignment set each scan's sform (scan2canonical) to
+        scanner2canonical·qform (scan2scanner) with setSform; read them with
+        getTransforms(scanIndex) or getTransform("scan2canonical", scanIndex).
+        This record is the alignment's history.
+        """
+        from copy import deepcopy
+
+        return deepcopy(self.anatomyAlignment)
+
+    # ========================================================================
+    def getTransforms(self, scanIndex):
+        """Information: A scan's qform and sform in millimeters: session.mri.scans[scanIndex].getTransforms().
+
+        The one way to read where a scan is. After pglActionsMRI.mriAlignToCanonical
+        the sform maps voxels to the canonical anatomy's scanner coordinates
+        (sform = R·qform, R from getAnatomyAlignment()). See pglMRIScan.getTransforms.
+        """
+        if type(scanIndex) is not int or not 0 <= scanIndex < len(self.scans):
+            raise ValueError(f"scanIndex must be a scan in the session (0 through {len(self.scans) - 1}).")
+        return self.scans[scanIndex].getTransforms()
+
+    # ========================================================================
+    @staticmethod
+    def _checkAnatomyAlignment(record):
+        """Raise ValueError unless record is a valid anatomy-alignment record: a rigid 4×4 scanner2canonical, the registered scan and the anatomy."""
+        message = "The anatomy alignment must hold a rigid 4×4 scanner2canonical transform, the registered scan's UUID and the anatomy it was aligned to."
+        if type(record) is not dict or record.get("schemaVersion") != 1 or type(record.get("scanUUID")) is not str or type(record.get("anatomy")) is not dict:
+            raise ValueError(message)
+        try:
+            matrix = np.asarray(record.get("scanner2canonical"), dtype=float)
+        except (TypeError, ValueError):
+            raise ValueError(message) from None
+        if matrix.shape != (4, 4) or not np.isfinite(matrix).all() or not np.allclose(matrix[3], [0, 0, 0, 1]):
+            raise ValueError(message)
+        rotation = matrix[:3, :3]
+        if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4) or abs(np.linalg.det(rotation) - 1) > 1e-4:
+            raise ValueError(message)
+
+    ################################################################
+    # Named transforms between spaces (from2to), computed when asked for
+    ################################################################
+    # the spaces getTransform knows (AGENTS.md lists what each is); pglMRIROI.getTransform adds roi
+    transformSpaces = ("scan", "scanner", "canonical")
+
+    # ========================================================================
+    @staticmethod
+    def _splitTransformName(name, spaces):
+        """(from, to) of a transform name from2to, each one of spaces; ValueError otherwise."""
+        parts = name.split("2") if isinstance(name, str) else []
+        if len(parts) != 2 or not all(part in spaces for part in parts):
+            raise ValueError(f"A transform is named from2to, with from and to each one of {', '.join(spaces)} (e.g. {spaces[0]}2{spaces[-1]}); {name!r} is not.")
+        return tuple(parts)
+
+    # ========================================================================
+    def getTransform(self, name, scanIndex=None):
+        """Information: The 4×4 transform name ("from2to") between two of a session's spaces, computed from the recorded ones.
+
+        Spaces: scan (scanIndex's voxel indices), scanner (this session's
+        scanner RAS in mm, the space of its qforms) and canonical (the
+        canonical anatomy's scanner RAS, which ROIs are usually in). Only
+        scan2scanner (each scan's qform) and scan2canonical (each scan's
+        sform once mriAlignToCanonical aligned the session; its qform in the
+        session that holds the canonical anatomy itself) are recorded, with
+        scanner2canonical (getAnatomyAlignment()); every other transform,
+        such as canonical2scan or scanner2scan, is an inverse or composition
+        of those, made when asked for. Returns None when the session has no
+        such transform: scan2canonical of a session not aligned to a
+        canonical anatomy, or a scan with no qform in known units.
+
+        Example:
+            session.mri.getTransform("canonical2scan", 10)
+        """
+        source, target = self._splitTransformName(name, self.transformSpaces)
+        if "scan" in (source, target) and (type(scanIndex) is not int or not 0 <= scanIndex < len(self.scans)):
+            raise ValueError(f"{name} needs scanIndex, a scan in the session (0 through {len(self.scans) - 1}).")
+        if source == target: return np.eye(4)
+        # scan and scanner meet through the qform, which needs no alignment; anything with canonical goes through it
+        if {source, target} <= {"scan", "scanner"}: toHub = {"scan": lambda: self.getTransforms(scanIndex)["qform"], "scanner": lambda: np.eye(4)}
+        else: toHub = {"scan": lambda: self._scan2canonical(scanIndex), "scanner": self._scanner2canonical, "canonical": lambda: np.eye(4)}
+        sourceToHub, targetToHub = toHub[source](), toHub[target]()
+        if sourceToHub is None or targetToHub is None: return None
+        return np.linalg.inv(np.asarray(targetToHub, dtype=float)) @ np.asarray(sourceToHub, dtype=float)
+
+    # ========================================================================
+    def _holdsCanonical(self):
+        """Whether this session holds the canonical anatomy itself (and is not aligned to another), so its scanner space is canonical."""
+        return self.canonicalSession is not None and self.anatomyAlignment is None
+
+    # ========================================================================
+    def _scanner2canonical(self):
+        """scanner2canonical: the alignment's (getAnatomyAlignment), the identity in the session holding the canonical anatomy, else None."""
+        if self.anatomyAlignment is not None: return np.asarray(self.anatomyAlignment["scanner2canonical"], dtype=float)
+        return np.eye(4) if self._holdsCanonical() else None
+
+    # ========================================================================
+    def _scan2canonical(self, scanIndex):
+        """scan2canonical: the scan's sform once the session is aligned (mriAlignToCanonical set it), its qform in the session holding
+        the canonical anatomy, else None. Read through getTransforms, the one place a scan's position is read from."""
+        transforms = self.getTransforms(scanIndex)
+        if self.anatomyAlignment is not None: return transforms["sform"] if transforms["sformCode"] == 2 else None
+        return transforms["qform"] if self._holdsCanonical() else None
+
+    ################################################################
+    # ROIs: by group and name, each in an ROI product
+    ################################################################
+    @property
+    def rois(self):
+        """Information: The session's ROIs, by group and then name: session.mri.rois.benson.lV1 (names ignore case), or rois["benson"]["lV1"].
+        Printing it lists them. The same as getROI(group, name)."""
+        return pglMRIROIs(self)
+
+    # ========================================================================
+    def listROIs(self):
+        """Information: The session's ROI names by group: {group: [name, ...]}, read from roiRecords without retrieving any ROI."""
+        return {group: list(records) for group, records in self.roiRecords.items()}
+
+    # ========================================================================
+    def getROI(self, group, name):
+        """Information: The ROI name of group (both ignoring case) as a pglMRIROI, or None with a warning when the session has no such ROI.
+
+        Its voxels (coords), its transforms (getTransform, e.g. "roi2canonical"
+        or "roi2scan") and its voxels in a scan (getScanCoords, getMask) are
+        read from its product when asked for.
+        """
+        groupName = next((key for key in self.roiRecords if key.lower() == str(group).lower()), None)
+        if groupName is None:
+            pglMessages.warning(f"The session has no ROI group {group!r}. Its groups: {', '.join(self.roiRecords) or 'none'}.")
+            return None
+        roiName = next((key for key in self.roiRecords[groupName] if key.lower() == str(name).lower()), None)
+        if roiName is None:
+            pglMessages.warning(f"ROI group {groupName!r} has no ROI {name!r}. Its ROIs: {', '.join(self.roiRecords[groupName]) or 'none'}.")
+            return None
+        record = self.roiRecords[groupName][roiName]
+        return pglMRIROI(self, groupName, roiName, record["productID"], record["key"])
+
+    # ========================================================================
+    def setROIs(self, group, productID, names):
+        """Actions: Make group the ROIs names (keys of the "rois" metadata of ROI product productID, of this session), replacing the group's
+        earlier ROIs. Called by the actions that make ROIs (e.g. pglActionsMRI.mriBensonAtlas)."""
+        records = {name: {"productID": productID, "key": name} for name in names}
+        self._checkROIRecords({group: records})
+        self.roiRecords = {**{key: value for key, value in self.roiRecords.items() if key.lower() != group.lower()}, group: records}
+
+    # ========================================================================
+    def removeROIs(self, group):
+        """Actions: Remove ROI group group (its products stay in the session's history)."""
+        self.roiRecords = {key: value for key, value in self.roiRecords.items() if key.lower() != str(group).lower()}
+
+    # ========================================================================
+    @staticmethod
+    def _checkROIRecords(records):
+        """Raise ValueError unless records is {group: {name: {"productID": text, "key": text}}} with identifier group and ROI names."""
+        identifier = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+        if type(records) is not dict: raise ValueError("The ROI records must be a dict of groups.")
+        for group, rois in records.items():
+            if type(group) is not str or not identifier.fullmatch(group): raise ValueError(f"An ROI group name must be an identifier (letters, digits, _), not {group!r}.")
+            if type(rois) is not dict or not rois: raise ValueError(f"ROI group {group!r} must name its ROIs.")
+            for name, record in rois.items():
+                if type(name) is not str or not identifier.fullmatch(name): raise ValueError(f"An ROI name must be an identifier (letters, digits, _), not {name!r}.")
+                if type(record) is not dict or set(record) != {"productID", "key"} or not all(type(value) is str and value for value in record.values()):
+                    raise ValueError(f"ROI {group}.{name} must name its product (productID) and its key in that product.")
 
     # ========================================================================
     def print(self, *, match=None, scanNum=None, verbose=False, displayXform=False, readHeaders=True):
@@ -1954,13 +2409,13 @@ class pglMRI(pglActionable, pglHelp):
             return f"~{text}" if estimated else text
 
         # ====================================================================
-        def printAcquisition(summary, sidecar, phase, readout):
+        def printAcquisition(summary, sidecar, phase, readout, fieldStrength):
             printParameters("Acquisition", (
                 ("TR", formatParameter(summary["trSeconds"], "s") or "unknown"),
                 ("TE", formatParameter(sidecar.get("EchoTime"), "ms", 1000) or "unknown"),
                 ("flipAngle", formatParameter(sidecar.get("FlipAngle"), "°") or "unknown"),
                 ("TI", formatParameter(sidecar.get("InversionTime"), "ms", 1000)),
-                ("fieldStrength", formatParameter(sidecar.get("MagneticFieldStrength"), "T")),
+                ("fieldStrength", formatParameter(fieldStrength, "T")),
             ))
             printParameters("Acceleration", (
                 ("inPlane", formatParameter(sidecar.get("ParallelReductionFactorInPlane"), "×")),
@@ -2158,6 +2613,7 @@ class pglMRI(pglActionable, pglHelp):
                     "filename": filename,
                     "summary": summary,
                     "sidecar": scan.sidecar,
+                    "fieldStrength": scan.getFieldStrength(),
                     "time": acquisitionTime,
                     "date": acquisitionDate,
                     "dims": f"dims={formatVector(summary['scanDims'])}",
@@ -2202,7 +2658,7 @@ class pglMRI(pglActionable, pglHelp):
                 codes = ", ".join(formatXformCode(form, summary[f"{form}_code"]) for form in ("qform", "sform"))
                 note = ", qform and sform are identical" if xformsMatch(summary) else ""
                 print(f"   xForms: {codes}{note}")
-            if verbose: printAcquisition(summary, sidecar, phase, readout)
+            if verbose: printAcquisition(summary, sidecar, phase, readout, row["fieldStrength"])
             if displayXform:
                 for form in ("qform", "sform"):
                     print(f"   {form} (header spatial units: {summary['spatialUnits']}):")
@@ -2256,12 +2712,7 @@ class pglMRI(pglActionable, pglHelp):
             return
         scan = scans[scanNum]
         source = scan.sourceMetadata if isinstance(scan.sourceMetadata, dict) else {}
-        fileRecord = source.get("file") if isinstance(source.get("file"), dict) else {}
-        header = fileRecord.get("info") if isinstance(fileRecord.get("info"), dict) else {}
-        # the importer's own record (e.g. Flywheel's reaper), not part of the DICOM header
-        header = {name: value for name, value in header.items() if name != "reaper"}
-        # else the sidecar converted from the header (dcm2niix)
-        if not header and isinstance(scan.sidecar, dict) and scan.sourceMetadata.get("conversion"): header = dict(scan.sidecar)
+        header = scan.getDicomHeader()
         acquisition = source.get("acquisition") if isinstance(source.get("acquisition"), dict) else {}
         label = acquisition.get("label") or header.get("SeriesDescription") or scan.name
         if not header:
@@ -2398,20 +2849,54 @@ class pglMRI(pglActionable, pglHelp):
 
         scanNums = list(scanNums) if isinstance(scanNums, (list, tuple)) else [scanNums]
         if not scanNums: raise ValueError("scanNum must name at least one scan.")
-        scans = list(self.scans)
-        files, sources, names = [], [], []
+        items = []
         for scanNum in scanNums:
-            view, source = self._viewerFile(scanNum, cacheDirectory=cacheDirectory)
             pglMessages.message(f"Opening MRI scan {scanNum} in the PGL volume viewer:")
             self.print(scanNum=scanNum)
-            files.append(view)
-            sources.append(source)
-            # the acquisition label (e.g. the series description), else the file name
-            label, fileName = scans[scanNum]._getScanLabel()
-            if label == "(unlabeled)": label = re.sub(r"\.nii(\.gz)?$", "", fileName or "")
-            name = " ".join(str(label or fileName or scans[scanNum].name or "").split())
-            names.append(f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}")
-        return pglVolumeViewer.openFiles(files, names=names, sourcePaths=sources, title="MRI " + ", ".join(names))
+            items.append(self._viewerItem(scanNum, cacheDirectory=cacheDirectory))
+        return self._openViewerItems(items, self._viewerROIs(), title="MRI " + ", ".join(item["name"] for item in items))
+
+    # =====================================================================
+    @staticmethod
+    def _openViewerItems(items, rois, *, title):
+        """Open pglVolumeViewer on scans (_viewerItem) with ROIs (_viewerROIs): for viewer() and the database viewer alike."""
+        from .pglVolumeViewer import pglVolumeViewer
+
+        return pglVolumeViewer.openFiles([item["view"] for item in items], names=[item["name"] for item in items], sourcePaths=[item["source"] for item in items],
+                                         transforms=[item["transforms"] for item in items], spaces=[item["spaces"] for item in items], rois=rois, title=title)
+
+    # =====================================================================
+    def _viewerROIs(self):
+        """The session's ROIs for the volume viewer (pglMRIROI._viewerRecord: names, color, voxels and stored transform), retrieving
+        their voxels from their products; an ROI that cannot be read is left out, with a warning."""
+        rois = []
+        for group, names in self.listROIs().items():
+            for name in names:
+                try:
+                    with pglMessages.collectWarnings() as warnings:
+                        roi = self.getROI(group, name)
+                        if roi is not None: rois.append(roi._viewerRecord())
+                    if roi is None and warnings: raise ValueError(warnings[-1])
+                except Exception as error:
+                    pglMessages.warning(f"ROI {group}.{name} is not offered in the viewer: {pglMessages.formatError(error)}", level=1)
+        return rois
+
+    # =====================================================================
+    def _viewerItem(self, scanNum, *, cacheDirectory=None):
+        """What the PGL volume viewer opens for a scan, for viewer() and the database viewer alike: {view (the local file read),
+        source (the file shown in its header), name, transforms (pglMRIScan.getTransforms, so it shows where the session puts
+        the scan, e.g. its sform after mriAlignToCanonical), spaces (getTransform's scan2canonical, where ROIs are drawn)}. Retrieves the
+        scan's acquisition to the cache when needed."""
+        view, source = self._viewerFile(scanNum, cacheDirectory=cacheDirectory)
+        scan = self.scans[scanNum]
+        # the acquisition label (e.g. the series description), else the file name
+        label, fileName = scan._getScanLabel()
+        if label == "(unlabeled)": label = re.sub(r"\.nii(\.gz)?$", "", fileName or "")
+        name = " ".join(str(label or fileName or scan.name or "").split())
+        # where ROIs are drawn on it: the transform from its voxels to canonical space, when the session has one (getTransform)
+        scan2canonical = self.getTransform("scan2canonical", scanNum)
+        return {"view": view, "source": source, "name": f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}", "transforms": scan.getTransforms(),
+                "spaces": {"canonical": scan2canonical} if scan2canonical is not None else {}}
 
     ################################################################
     # The local file of a scan's original acquisition, for viewers
@@ -4442,9 +4927,28 @@ class pglMRIBundle:
         mri.scans = scans
         mri.mlrDirectory = descriptor.get("mlrDirectory")
         mri.alignmentScan = descriptor.get("alignmentScan")
-        mri.canonicalAnatomy = deepcopy(descriptor.get("canonicalAnatomy"))
+        # checkpoints saved before the field was renamed (December 29, 2026) call it canonicalAnatomy
+        mri.canonicalSession = deepcopy(descriptor.get("canonicalSession", descriptor.get("canonicalAnatomy")))
+        mri.anatomyAlignment = deepcopy(descriptor.get("anatomyAlignment"))
+        mri.roiRecords = deepcopy(descriptor.get("rois") or {})
         return mri
-    
+
+    ################################################################
+    # The session-level MRI fields saved beside the scans
+    ################################################################
+    @staticmethod
+    def _annotations(mri, scanUUIDs):
+        """The session-level fields of a derived MRI descriptor: mlrDirectory, alignmentScan (only while that scan is in the
+        session), canonicalSession, anatomyAlignment and rois (roiRecords). Both the bundle save (saveDerived) and the database checkpoint save
+        (pglDatabase._stageDerivedMRICheckpoint) write these, so a new field is added here once."""
+        annotations = {}
+        if mri.mlrDirectory is not None: annotations["mlrDirectory"] = mri.mlrDirectory
+        if mri.alignmentScan is not None and mri.alignmentScan in scanUUIDs: annotations["alignmentScan"] = mri.alignmentScan
+        if mri.canonicalSession is not None: annotations["canonicalSession"] = deepcopy(mri.canonicalSession)
+        if mri.anatomyAlignment is not None: annotations["anatomyAlignment"] = deepcopy(mri.anatomyAlignment)
+        if mri.roiRecords: annotations["rois"] = deepcopy(mri.roiRecords)
+        return annotations
+
     ################################################################
     # Save acquisition sources with current derived-session annotations
     ################################################################
@@ -4483,9 +4987,7 @@ class pglMRIBundle:
 
         scans = list(mri.scans)
         if not scans: raise ValueError("Derived MRI export requires at least one scan.")
-        mlrDirectory = mri.mlrDirectory
-        alignmentScan = mri.alignmentScan
-        canonicalAnatomy = deepcopy(mri.canonicalAnatomy)
+        annotations = cls._annotations(mri, {scan.uuid for scan in scans})
 
         pathText = os.fspath(dataPath)
         if not isinstance(pathText, str) or not pathText.strip():
@@ -4582,12 +5084,8 @@ class pglMRIBundle:
 
         def requireUnchanged():
             """Detect collection, metadata, and source-binding replacement."""
-            if mri.mlrDirectory != mlrDirectory:
-                raise ValueError("The mrTools session folder changed during MRI export.")
-            if mri.alignmentScan != alignmentScan:
-                raise ValueError("The alignment scan changed during MRI export.")
-            if mri.canonicalAnatomy != canonicalAnatomy:
-                raise ValueError("The canonical anatomy changed during MRI export.")
+            if cls._annotations(mri, {scan.uuid for scan in scans}) != annotations:
+                raise ValueError("The session's MRI fields (mrTools folder, alignment scan, canonical session, anatomy alignment or ROIs) changed during MRI export.")
             current = list(mri.scans)
             if len(current) != len(scans) or any(left is not right for left, right in zip(current, scans)):
                 raise ValueError("MRI collection changed during export.")
@@ -4671,10 +5169,7 @@ class pglMRIBundle:
             "contract": "pgl.mri.derived.v1",
             "scans": records,
         }
-        if mlrDirectory is not None: descriptor["mlrDirectory"] = mlrDirectory
-        # Kept only while that scan is still in the session.
-        if alignmentScan is not None and any(record["uuid"] == alignmentScan for record in records): descriptor["alignmentScan"] = alignmentScan
-        if canonicalAnatomy is not None: descriptor["canonicalAnatomy"] = canonicalAnatomy
+        descriptor.update(annotations)
         cls.validateDerivedDescriptor(descriptor)
         requireUnchanged()
 
@@ -4713,9 +5208,13 @@ class pglMRIBundle:
         from copy import deepcopy
         from pathlib import PurePosixPath, PureWindowsPath
 
-        if type(descriptor) is not dict or not {"contract", "scans"} <= set(descriptor) <= {"contract", "scans", "mlrDirectory", "alignmentScan", "canonicalAnatomy"}:
+        if type(descriptor) is not dict or not {"contract", "scans"} <= set(descriptor) <= {"contract", "scans", "mlrDirectory", "alignmentScan", "canonicalSession", "canonicalAnatomy", "anatomyAlignment", "rois"}:
             raise ValueError("Invalid derived MRI descriptor fields.")
-        if "canonicalAnatomy" in descriptor: pglMRI._checkCanonicalAnatomy(descriptor["canonicalAnatomy"])
+        # canonicalAnatomy: the field's name in checkpoints saved before December 29, 2026
+        for key in ("canonicalSession", "canonicalAnatomy"):
+            if key in descriptor: pglMRI._checkCanonicalSession(descriptor[key])
+        if "anatomyAlignment" in descriptor: pglMRI._checkAnatomyAlignment(descriptor["anatomyAlignment"])
+        if "rois" in descriptor: pglMRI._checkROIRecords(descriptor["rois"])
         if "alignmentScan" in descriptor and (
             type(descriptor["alignmentScan"]) is not str or type(descriptor["scans"]) is not list
             or not any(type(record) is dict and record.get("uuid") == descriptor["alignmentScan"] for record in descriptor["scans"])
@@ -7607,6 +8106,8 @@ class pglMRIData:
             "spatialShape": [int(size) for size in image.shape[:3]],
             "volumeIndices": volumeIndices,
             "voxelOrder": "C",
+            # The source file's own affine, kept to check that later reads use the same bytes; a scan's position is
+            # pglMRIScan.getTransforms() (which an alignment's sform changes), never this.
             "affine": affine.tolist(),
             "spatialUnits": summary["spatialUnits"],
             "trSeconds": summary["trSeconds"],
@@ -8071,7 +8572,7 @@ class pglMRISurface:
 
     # ========================================================================
     @staticmethod
-    def tkrToScanner(origFile):
+    def tkr2scanner(origFile):
         """The 4x4 matrix from FreeSurfer tkregister RAS to scanner RAS, from the subject's orig.mgz."""
         import nibabel as nib
         import numpy as np
@@ -8081,13 +8582,13 @@ class pglMRISurface:
 
     # ========================================================================
     @classmethod
-    def load(cls, surfaceFile, tkrToScanner, *, name=None):
-        """Read a FreeSurfer surface file and place its vertices in scanner RAS with the tkrToScanner matrix (see tkrToScanner())."""
+    def load(cls, surfaceFile, tkr2scanner, *, name=None):
+        """Read a FreeSurfer surface file and place its vertices in scanner RAS with the tkr2scanner matrix (see tkr2scanner())."""
         import nibabel as nib
         import numpy as np
 
         vertices, faces = nib.freesurfer.read_geometry(str(surfaceFile))
-        matrix = np.asarray(tkrToScanner, dtype=float)
+        matrix = np.asarray(tkr2scanner, dtype=float)
         vertices = vertices @ matrix[:3, :3].T + matrix[:3, 3]
         return cls(vertices, faces, name=name)
 
@@ -8127,3 +8628,211 @@ class pglMRISurface:
         valid = ~np.isnan(points[..., 0])
         order = np.argsort(~valid, axis=1, kind="stable")[:, :2]
         return np.take_along_axis(points, order[..., None], axis=1)
+
+
+################################################################
+# ROIs: voxels of the grid they were made on, placed by roi2<space>
+################################################################
+class pglMRIROI:
+    """An ROI of a session (session.mri.getROI(group, name) or session.mri.rois.group.name), as mrTools keeps them.
+
+    An ROI is a list of voxels of the grid it was made on (coords, (n, 3)
+    zero-based voxel indices of that grid) and the transform from that grid
+    to a space (roi2canonical for the ROIs of an atlas on the canonical
+    anatomy). Both are kept in its ROI product (kind "rois"): the voxels in
+    a file, retrieved when first asked for, and the rest in the product's
+    metadata["rois"][key] (its label, hemisphere, color, grid shape, voxel
+    count and transform). Every other transform is made when asked for
+    (getTransform), so a scan whose alignment changes shows its ROIs where
+    the new alignment puts them.
+
+    Attributes: group, name, productID, key; label, hemisphere, color, shape,
+    voxelCount, space (from its product).
+    """
+
+    # ========================================================================
+    def __init__(self, mri, group, name, productID, key):
+        self._mri, self.group, self.name, self.productID, self.key = mri, group, name, productID, key
+        self._product, self._coords = None, None
+
+    # ========================================================================
+    @property
+    def product(self):
+        """The ROI product holding this ROI (from the session, by productID)."""
+        if self._product is None:
+            session = self._mri._getSession()
+            product = session.getProduct(productID=self.productID)
+            if product is None: raise ValueError(f"ROI {self.group}.{self.name}: its product {self.productID} is not in the session.")
+            if product.kind != "rois" or self.key not in (product.metadata.get("rois") or {}):
+                raise ValueError(f"ROI {self.group}.{self.name}: product {product.name!r} ({product.kind}) has no ROI {self.key!r}.")
+            self._product = product
+        return self._product
+
+    # ========================================================================
+    @property
+    def _info(self): return self.product.metadata["rois"][self.key]
+
+    @property
+    def label(self): return self._info.get("label", self.name)
+
+    @property
+    def hemisphere(self): return self._info.get("hemisphere")
+
+    @property
+    def color(self): return tuple(self._info.get("color", (1.0, 0.0, 0.0)))
+
+    @property
+    def shape(self): return tuple(self._info["shape"])
+
+    @property
+    def voxelCount(self): return int(self._info["voxelCount"])
+
+    @property
+    def space(self):
+        """The space its stored transform goes to (e.g. canonical, for roi2canonical)."""
+        return next(iter(self._info["transforms"])).split("2")[1]
+
+    # ========================================================================
+    @property
+    def coords(self):
+        """(n, 3) zero-based voxel indices of the ROI's grid (retrieved from its product the first time)."""
+        if self._coords is None:
+            path = self.product.getFile(self._info["file"])
+            if path is None: raise ValueError(f"ROI {self.group}.{self.name}: its voxels ({self._info['file']}) could not be retrieved.")
+            with np.load(path) as stored: coords = np.asarray(stored[self.key], dtype=np.int32)
+            if coords.ndim != 2 or coords.shape[1] != 3 or len(coords) != self.voxelCount: raise ValueError(f"ROI {self.group}.{self.name}: its saved voxels are not the {self.voxelCount} recorded.")
+            self._coords = coords
+        return self._coords.copy()
+
+    # ========================================================================
+    def getTransform(self, name, scanIndex=None):
+        """Information: The 4×4 transform name ("from2to"), with roi (the ROI's voxel indices) as one of the spaces, or between two of
+        the session's (see pglMRI.getTransform). Only roi2<space> is stored (e.g. roi2canonical); its inverse (canonical2roi) and
+        compositions (roi2scan = canonical2scan · roi2canonical) are made when asked for. None when the session has no such transform
+        (e.g. roi2scan in a session not aligned to the canonical anatomy).
+
+        Example:
+            roi.getTransform("roi2scan", 10)
+        """
+        spaces = ("roi",) + pglMRI.transformSpaces
+        source, target = pglMRI._splitTransformName(name, spaces)
+        if "roi" not in (source, target): return self._mri.getTransform(name, scanIndex)
+        if source == target: return np.eye(4)
+        stored = np.asarray(next(iter(self._info["transforms"].values())), dtype=float)
+        if source == "roi":
+            onward = self._mri.getTransform(f"{self.space}2{target}", scanIndex)
+            return None if onward is None else onward @ stored
+        forward = self.getTransform(f"roi2{source}", scanIndex)
+        return None if forward is None else np.linalg.inv(forward)
+
+    # ========================================================================
+    @staticmethod
+    def xformCoords(coords, roi2target, shape):
+        """The voxels of a target grid (shape) that the ROI voxels coords (n, 3) fall in, through roi2target (ROI voxels to target
+        voxels): unique (m, 3) indices inside the grid. ROI voxels larger than the target's are sampled at several points each, so
+        none of the target voxels they cover is missed (as mrTools' xformROIcoords does). The volume viewer uses this too."""
+        import math
+
+        coords = np.asarray(coords, dtype=float).reshape(-1, 3)
+        matrix = np.asarray(roi2target, dtype=float)
+        # how many target voxels one ROI voxel spans along its widest axis: the samples per axis
+        count = max(1, math.ceil(float(np.linalg.norm(matrix[:3, :3], axis=0).max()) - 1e-6))
+        offsets = (np.arange(count) + 0.5) / count - 0.5
+        grid = np.stack(np.meshgrid(offsets, offsets, offsets, indexing="ij"), axis=-1).reshape(-1, 3)
+        found = []
+        for start in range(0, len(coords), 200000):
+            points = (coords[start:start + 200000, None, :] + grid[None]).reshape(-1, 3)
+            voxels = np.rint(points @ matrix[:3, :3].T + matrix[:3, 3]).astype(np.int64)
+            inside = np.all((voxels >= 0) & (voxels < np.asarray(shape[:3])), axis=1)
+            found.append(voxels[inside])
+        voxels = np.concatenate(found) if found else np.zeros((0, 3), np.int64)
+        return np.unique(voxels, axis=0).astype(np.int32)
+
+    # ========================================================================
+    def getScanCoords(self, scanIndex):
+        """Data: The ROI's voxels in scan scanIndex: unique (m, 3) zero-based voxel indices, through roi2scan made now (getTransform).
+        None with a warning when the session is not aligned to the space the ROI is in (run pglActionsMRI.mriAlignToCanonical)."""
+        roi2scan = self.getTransform("roi2scan", scanIndex)
+        if roi2scan is None:
+            pglMessages.warning(f"ROI {self.group}.{self.name} is in {self.space} space, and scan {scanIndex} has no scan2{self.space} transform: align the session to the canonical anatomy with pglActionsMRI.mriAlignToCanonical.")
+            return None
+        dims = self._mri.scans[scanIndex].getScanSummary()["scanDims"]
+        if dims is None: raise ValueError(f"The size of scan {scanIndex} is unknown.")
+        return self.xformCoords(self.coords, roi2scan, dims[:3])
+
+    # ========================================================================
+    def getMask(self, scanIndex):
+        """Data: A Boolean volume the size of scan scanIndex, True in the ROI's voxels (getScanCoords), or None when it has none."""
+        coords = self.getScanCoords(scanIndex)
+        if coords is None: return None
+        mask = np.zeros(tuple(int(value) for value in self._mri.scans[scanIndex].getScanSummary()["scanDims"][:3]), dtype=bool)
+        mask[tuple(coords.T)] = True
+        return mask
+
+    # ========================================================================
+    def _viewerRecord(self):
+        """What the volume viewer needs to draw it (pglMRI._viewerROIs): names, color, its voxels and its stored transform."""
+        return {"group": self.group, "name": self.name, "label": self.label, "color": list(self.color), "coords": self.coords, "space": self.space,
+                "roi2space": np.asarray(next(iter(self._info["transforms"].values())), dtype=float)}
+
+    # ========================================================================
+    def __repr__(self):
+        try:
+            return f"<pglMRIROI {self.group}.{self.name}: {self.label}, {self.voxelCount} voxels in {self.space} space>"
+        except Exception:
+            return f"<pglMRIROI {self.group}.{self.name} (product {self.productID})>"
+
+
+################################################################
+# Attribute access to a session's ROIs: session.mri.rois.benson.lV1
+################################################################
+class pglMRIROIs:
+    """The session's ROI groups (session.mri.rois): rois.benson (or rois["benson"]) is a group, and rois.benson.lV1 its ROI (pglMRI.getROI).
+    Names ignore case. Printing it lists the groups and their ROIs."""
+
+    def __init__(self, mri): object.__setattr__(self, "_mri", mri)
+
+    def _group(self, group):
+        name = next((key for key in self._mri.roiRecords if key.lower() == str(group).lower()), None)
+        return None if name is None else _pglMRIROIGroup(self._mri, name)
+
+    def __getattr__(self, group):
+        if group.startswith("_"): raise AttributeError(group)
+        found = self._group(group)
+        if found is None: raise AttributeError(f"The session has no ROI group {group!r}. Its groups: {', '.join(self._mri.roiRecords) or 'none'}.")
+        return found
+
+    def __getitem__(self, group):
+        found = self._group(group)
+        if found is None: raise KeyError(group)
+        return found
+
+    def __iter__(self): return iter(list(self._mri.roiRecords))
+    def __len__(self): return len(self._mri.roiRecords)
+    def __contains__(self, group): return self._group(group) is not None
+    def __dir__(self): return list(self._mri.roiRecords)
+
+    def __repr__(self):
+        if not self._mri.roiRecords: return "No ROIs (an action such as pglActionsMRI.mriBensonAtlas makes them)."
+        return "\n".join(f"{group}: {', '.join(names)}" for group, names in self._mri.listROIs().items())
+
+
+class _pglMRIROIGroup:
+    """One ROI group of a session (session.mri.rois.benson): its ROIs by name (ignoring case), as pglMRIROI."""
+
+    def __init__(self, mri, group): self._mri, self.group = mri, group
+
+    def __getattr__(self, name):
+        if name.startswith("_"): raise AttributeError(name)
+        if not any(key.lower() == name.lower() for key in self._mri.roiRecords.get(self.group, {})):
+            raise AttributeError(f"ROI group {self.group!r} has no ROI {name!r}. Its ROIs: {', '.join(self._mri.roiRecords.get(self.group, {}))}.")
+        return self._mri.getROI(self.group, name)
+
+    def __getitem__(self, name):
+        if not any(key.lower() == str(name).lower() for key in self._mri.roiRecords.get(self.group, {})): raise KeyError(name)
+        return self._mri.getROI(self.group, name)
+
+    def __iter__(self): return (self._mri.getROI(self.group, name) for name in self._mri.roiRecords.get(self.group, {}))
+    def __len__(self): return len(self._mri.roiRecords.get(self.group, {}))
+    def __dir__(self): return list(self._mri.roiRecords.get(self.group, {}))
+    def __repr__(self): return f"{self.group}: {', '.join(self._mri.roiRecords.get(self.group, {}))}"

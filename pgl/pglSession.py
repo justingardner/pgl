@@ -3317,6 +3317,8 @@ class pglSession(pglActionable, pglHelp):
             "hasMNE": self.mne is not None,
             "hasMRI": self.mri is not None,
             "nScans": len(self.mri.scans) if self.mri is not None else 0,
+            # the canonical session and the alignment scan, and what set each (pglMRI.getAnatomySummary)
+            "anatomy": self.mri.getAnatomySummary() if self.mri is not None else None,
             "dataMatrixNames": list(self.dataMatrices),
             "derivedFileNames": list(self.derivedFiles),
             # Configured does not mean resolved or verified against the
@@ -3588,6 +3590,10 @@ class pglSession(pglActionable, pglHelp):
         information["Runs"] = sessionInfo["nRuns"]
         information["MEG/EEG data"] = "Attached" if sessionInfo["hasMNE"] else "None"
         information["MRI data"] = ("Attached" if sessionInfo["nScans"] is None else f"{sessionInfo['nScans']} scans") if sessionInfo["hasMRI"] else "None"
+        # an MRI session: its canonical session and alignment scan, each with what set it
+        if sessionInfo["hasMRI"] and "anatomy" in sessionInfo:
+            from .pglMRI import pglMRI
+            information.update(pglMRI._anatomySummaryLines(sessionInfo["anatomy"]))
         if mlrExport is not None: information["mlrExport"] = mlrExport
         if notebookCounts is not None: information["Notebooks"] = displayText(", ".join(name + (f" (n={count})" if count > 1 else "") for name, count in notebookCounts.items())) if notebookCounts else "None"
 

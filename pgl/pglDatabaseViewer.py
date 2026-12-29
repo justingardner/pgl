@@ -2778,8 +2778,15 @@ class _pglCatalogGraph(_pglHistoryGraph):
             addBox = _pglAddBox(*add)
             addBox.WIDTH = self.SESSIONWIDTH
             sequence.append(addBox)
+        firstHeading = True
         for box in sequence:
             if isinstance(box, str):
+                # a line between groups, then the group's heading
+                if not firstHeading:
+                    line = self.scene().addLine(x, y + 3, x + self.SESSIONWIDTH, y + 3, QPen(QColor("#5f6368"), 1))
+                    line.setZValue(-1)
+                    y += 8
+                firstHeading = False
                 y = addText(box, "#9aa0a6", x, y + 2)
                 continue
             box.setPos(x, y)
@@ -3111,50 +3118,6 @@ class _pglStimulusViewer(QWidget):
 
 ###########################################################################
 # Database viewer
-###########################################################################
-class _pglCacheLimitsDialog(QDialog):
-    """The cache's limits, per session and in total, in GB (blank: no limit)."""
-    # =====================================================================
-    def __init__(self, limits, parent=None):
-        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout
-        super().__init__(parent)
-        self.setWindowTitle("Cache settings")
-        layout = QVBoxLayout(self)
-        note = QLabel("When adding a file would exceed a limit, the least recently used files are removed first.\n"
-                      "The file just added is always kept. Leave a limit blank for no limit.")
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        form = QFormLayout()
-        self.fields = {}
-        for key, label in (("sessionLimitBytes", "Per-session limit (GB)"), ("totalLimitBytes", "Total cache limit (GB)")):
-            field = QLineEdit("" if limits[key] is None else f"{limits[key] / 1e9:g}")
-            field.setPlaceholderText("no limit")
-            form.addRow(label, field)
-            self.fields[key] = field
-        layout.addLayout(form)
-        self.problem = QLabel()
-        self.problem.setStyleSheet("color: #ff7b72;")
-        layout.addWidget(self.problem)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-    # =====================================================================
-    def limits(self):
-        """{"sessionLimitBytes", "totalLimitBytes"}: bytes, or None for no limit."""
-        return {key: (round(float(field.text()) * 1e9) if field.text().strip() else None) for key, field in self.fields.items()}
-
-    # =====================================================================
-    def accept(self):
-        try:
-            if any(value is not None and value <= 0 for value in self.limits().values()): raise ValueError
-        except ValueError:
-            self.problem.setText("Enter a positive number of GB, or leave it blank for no limit.")
-            return
-        super().accept()
-
-
 ###########################################################################
 class _pglNewPipelineDialog(QDialog):
     """A new pipeline's name and description (OK once it has a name), under a note saying what it is for."""
@@ -3965,10 +3928,12 @@ class _pglContinueRunDialog(QDialog):
 
 
 ###########################################################################
-def _pglApplyActionSettings(collections, collection=None, action=None, configure=None):
+def _pglApplyActionSettings(collections, collection=None, action=None, configure=None, groupStarts=None):
     """
     Apply action… (a session's menu): the settings pglTraitsDialog shows to choose an action and set it up. collections:
-    {collection name: [(action name, action class), ...]}, as the action collections list them (pglActionCollection).
+    {collection name: [(action name, action class), ...]}, as the action collections list them (pglActionCollection);
+    groupStarts: {collection name: the actions that begin each of its groups (_actionHeader_ markers)}, each shown after a
+    line in the dropdown.
     The dialog has the action collection at the top, then that collection's actions (a dropdown for each collection,
     only the chosen collection's shown), Configure…, which opens the chosen action's own settings in their dialog
     (configure(action, title, parent), returning the settings changed, or None), and Run and Cancel. collection and
@@ -4036,7 +4001,7 @@ def _pglApplyActionSettings(collections, collection=None, action=None, configure
     for name in names:
         actions = [actionName for actionName, _ in collections[name]]
         body[actionTrait(name)] = Enum(actions, default_value=action if name == collection and action in actions else actions[0], traitDisplayName="Action",
-                                       visible=name == collection, help=f"The action of {name} to apply to the session")
+                                       visible=name == collection, separatorsBefore=list((groupStarts or {}).get(name, [])), help=f"The action of {name} to apply to the session")
     body["configure"] = Bool(False, isButton=True, clickFunction="configureAction", traitDisplayName="Configure…",
                              help="Set the chosen action's settings (else it runs with its defaults)")
     return type("pglApplyActionSettings", (HasTraits,), body)()
@@ -4587,6 +4552,8 @@ class pglDatabaseViewer(QDialog):
     historyOutputReady = Signal(int, object, object)
     # one place in what is being shown filled (a figure drawn): (generation, (sessionID, target), its place, its blocks)
     historyPartReady = Signal(int, object, object, object)
+    # a product opened in an outside viewer (openProductIn, on a worker): (generation, its button's target, what went wrong or "")
+    productOpened = Signal(int, object, str)
     scansReady = Signal(int, object, object)
     scanMatchesKnown = Signal(int, object, object)
     volumesFetched = Signal(int, object, object)
@@ -4917,8 +4884,8 @@ class pglDatabaseViewer(QDialog):
         self.clearCacheButton.clicked.connect(self.clearAllCache)
         self.cacheSettingsButton = QPushButton("Settings…")
         self.cacheSettingsButton.setAutoDefault(False)
-        self.cacheSettingsButton.setToolTip("Limit the cache's size per session or in total (the least recently used files are removed first)")
-        self.cacheSettingsButton.clicked.connect(self.editCacheLimits)
+        self.cacheSettingsButton.setToolTip("The database settings, where the cache's limits per session and in total are set (the least recently used files are removed first)")
+        self.cacheSettingsButton.clicked.connect(self.editSettings)
         self.cachePage = _pglLineagePage(self.CACHE_GROUPS, buttonText="Clear", pressed=self.clearCacheGroup, wholeButtons=(self.clearCacheButton, self.cacheSettingsButton))
         self.cacheHeading, self.wholeCacheNote, self.cacheText = self.cachePage.heading, self.cachePage.wholeNote, self.cachePage.text
         self.cacheGroupRows = {key: (title, values[0], button) for key, (title, values, button) in self.cachePage.rows.items()}
@@ -5090,6 +5057,9 @@ class pglDatabaseViewer(QDialog):
         self.runModesKnown.connect(self.receiveRunModes, Qt.QueuedConnection)
         self.historyRead.connect(self.receiveHistory, Qt.QueuedConnection)
         self.historyOutputReady.connect(self.receiveHistoryOutput, Qt.QueuedConnection)
+        self.productOpened.connect(self.receiveProductOpened, Qt.QueuedConnection)
+        # the buttons of products being opened in an outside viewer, by target (openProductIn)
+        self.openingProducts = {}
         self.historyPartReady.connect(self.receiveHistoryPart, Qt.QueuedConnection)
         self.scansReady.connect(self.receiveScans, Qt.QueuedConnection)
         self.volumesFetched.connect(self.showVolumes, Qt.QueuedConnection)
@@ -5151,6 +5121,13 @@ class pglDatabaseViewer(QDialog):
         self.databaseSelector.currentIndexChanged.connect(self.databaseChanged)
         settingsButton = QPushButton("Settings")
         settingsButton.clicked.connect(self.editSettings)
+        # the external tools (pgl.externalTools()) and the action runners (pgl.actionRunnerSettings()), as a notebook opens them
+        toolsButton = QPushButton("External tools")
+        toolsButton.setToolTip("PGL's external tools (FreeSurfer, AFNI, MATLAB, ...): their status on each action runner, and Install, Configure and Verify there")
+        toolsButton.clicked.connect(self.editExternalTools)
+        runnersButton = QPushButton("Action runners")
+        runnersButton.setToolTip("Where pipeline runs run (this computer, another computer over SSH, Sherlock): edit them, add new ones, Verify and Setup")
+        runnersButton.clicked.connect(self.editActionRunners)
         closeButton = QPushButton("Close")
         closeButton.clicked.connect(self.close)
 
@@ -5159,6 +5136,8 @@ class pglDatabaseViewer(QDialog):
         controls = QHBoxLayout(buttonBar)
         controls.setContentsMargins(24, 8, 24, 8)
         controls.addWidget(settingsButton)
+        controls.addWidget(toolsButton)
+        controls.addWidget(runnersButton)
         controls.addStretch()
         controls.addWidget(closeButton)
         layout = QVBoxLayout(self)
@@ -6843,12 +6822,14 @@ class pglDatabaseViewer(QDialog):
                 if number not in self.volumeRequests: return
                 if len(scanIndices) > 1: self.volumeScanStarted.emit(number, position, name)
                 try:
-                    view, source = mri._viewerFile(scanIndex)
-                    items.append((view, source, name))
+                    # the same as session.mri.viewer() opens (its file, name and transforms: pglMRI._viewerItem)
+                    items.append(mri._viewerItem(scanIndex))
                 except Exception as error:
                     self.volumesFetched.emit(number, None, f"Could not open MRI scan {scanIndex}: {pglMessages.formatError(error)}")
                     return
-            self.volumesFetched.emit(number, items, "")
+            # and the session's ROIs, as session.mri.viewer() offers them (pglMRI._viewerROIs)
+            with pglMessages.collectWarnings(): rois = mri._viewerROIs()
+            self.volumesFetched.emit(number, {"items": items, "rois": rois}, "")
         except RuntimeError:
             pass  # The viewer closed while the files were being retrieved.
 
@@ -6872,10 +6853,10 @@ class pglDatabaseViewer(QDialog):
         progress, sessionID = request
         progress.close()
         if not problem:
-            from .pglVolumeViewer import pglVolumeViewer, _pglViewerVolume
+            from .pglMRI import pglMRI
             try:
-                volumes = [_pglViewerVolume.fromFile(path, name=name, sourcePath=source) for path, source, name in items]
-                pglVolumeViewer.open(volumes, title=f"Session {sessionID}: " + ", ".join(name for _, _, name in items))
+                # opened as session.mri.viewer() opens them (here, with Qt running, in this process)
+                pglMRI._openViewerItems(items["items"], items["rois"], title=f"Session {sessionID}: " + ", ".join(item["name"] for item in items["items"]))
                 return
             except Exception as error:
                 problem = f"Could not read the scan images: {pglMessages.formatError(error)}"
@@ -7107,12 +7088,16 @@ class pglDatabaseViewer(QDialog):
                 notebook = kind == "notebook"
                 # a display of its own (a plot, not its saved figures): see pglAction.displayProduct
                 special = kind in ("rigidMotion", "runAlignment") or kind in pglDerivedProduct._displayAdapters
+                # outside viewers it opens in (e.g. Freeview), as product.openIn opens them
+                viewers = []
+                if product is not None:
+                    with pglMessages.collectWarnings(): viewers = product.viewers()
                 shown = product is not None and (notebook or special or bool(described["images"]) or bool(described.get("movies")))
                 what = "Click for its details and figures; double-click to open it in your browser" if notebook else "Click for its details and figures; double-click to show them all" if shown else "Click for its details"
                 products.append({"productID": record.get("productID") or "", "name": name, "label": described["label"], "kind": kind, "committed": product is not None, "notebook": notebook,
                                  "detail": " · ".join(described["contents"]) or kind, "facts": described["facts"], "images": described["images"] if product is not None else [],
                                  "movies": described.get("movies", []) if product is not None else [],
-                                 "special": special and product is not None, "displayable": shown,
+                                 "special": special and product is not None, "displayable": shown, "viewers": viewers,
                                  "madeFrom": described.get("madeFrom", []), "scans": described.get("scans", []), "use": described.get("use", []),
                                  "tooltip": f"<b>{escape(described['label'])}</b><pre style='font-size: 11px;'>{escape(rows(described['facts']))}</pre>{what}"})
             facts = entry.describe(session=session)
@@ -7226,6 +7211,10 @@ class pglDatabaseViewer(QDialog):
             blocks.append({"type": "header", "text": "Scans"})
             for title, facts in product["scans"]: blocks += [{"type": "subheader", "text": title}] + ([{"type": "facts", "rows": facts}] if facts else [])
         if product.get("use"): blocks += [{"type": "header", "text": "In code"}, {"type": "facts", "rows": product["use"], "code": True}]
+        # outside viewers it opens in (product.viewers, opened as product.openIn opens them)
+        if buttons and product.get("viewers"):
+            rows = [(f"Open in {viewer}", viewer, "Retrieves its files and opens them there", f"Open {product['label']} in {viewer}", ("openIn", entry["index"], product["productID"], viewer)) for viewer in product["viewers"]]
+            blocks += [{"type": "header", "text": "Open in"}, {"type": "buttons", "rows": rows, "columns": 1}]
         if not buttons or not product["displayable"]: return blocks
         target = ("product", entry["index"], product["productID"])
         rows = []
@@ -7543,6 +7532,7 @@ class pglDatabaseViewer(QDialog):
                         button.setAutoDefault(False)
                         if target[0] == "copy": button.clicked.connect(partial(self.copyText, button, target[1]))
                         elif target[0] == "runView": button.clicked.connect(partial(self.chooseRunView, target[1]))
+                        elif target[0] == "openIn": button.clicked.connect(partial(self.openProductIn, button, target))
                         else: button.clicked.connect(partial(self.showHistoryDetails, target[1:]) if target[0] == "details" else partial(self.showHistoryOutput, target))
                     button.setToolTip(tooltip)
                     if columns > 1:
@@ -8106,11 +8096,9 @@ class pglDatabaseViewer(QDialog):
             self.cacheText.setText(self.ansiToHtml(problem))
             return
         self.displayedKey = self.shownRun
-        limits = summary["limits"]
-        def limitText(value): return "no limit" if value is None else _pglCache.formatBytes(value)
         self.wholeCacheNote.setText(f"Whole cache, all databases: {_pglCache.formatBytes(summary['diskBytes'])}")
         self.wholeCacheNote.setToolTip(f"The cache folder {summary['root']}, with every database and session\n"
-                                       f"Limits: {limitText(limits['sessionLimitBytes'])} per session, {limitText(limits['totalLimitBytes'])} in total")
+                                       f"Limits: {_pglCache.limitsText(summary['limits'])} (Settings… changes them in the database settings)")
         database = self.databaseSelector.currentText()
         sessions = {entry["area"]: entry for entry in summary["areas"] if entry["kind"] == "session"}
         # the connected database's folder in the cache (else its sessions are found by the database name they were labeled with)
@@ -8465,16 +8453,6 @@ class pglDatabaseViewer(QDialog):
                 pglMessages.warning(f"Could not clear the cache in {cache.root}: {pglMessages.formatError(error)}")
             self.readCacheJob(self.sessionGeneration, sessionID, cache)
         Thread(target=job, name="pglCacheClear", daemon=True).start()
-
-    # =====================================================================
-    def editCacheLimits(self):
-        """Settings…: the per-session and total cache limits (blank: no limit)."""
-        cache = self.cacheFolder()
-        if cache is None: return
-        dialog = _pglCacheLimitsDialog(cache.limits(), self)
-        if dialog.exec() != QDialog.Accepted: return
-        cache.setLimits(**dialog.limits())
-        self.showCache(self.cacheShown, self.shownRun[1] if self.shownRun is not None else None)
 
     # =====================================================================
     def sessionViewProblem(self, sessionID, mode):
@@ -9131,6 +9109,45 @@ class pglDatabaseViewer(QDialog):
         width = len(str(len(lines) + firstLine - 1))
         numbered = "\n".join(f'<span style="color: #6e7681;">{number:>{width}}</span>   {line}' for number, line in enumerate(lines, start=firstLine))
         return f'<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px;">{numbered}</pre>'
+
+    # =====================================================================
+    def openProductIn(self, button, target):
+        """A product's Open in button (("openIn", index, productID, viewer)): open it there with product.openIn, on the session's worker
+        (retrieving its files may take a while); the button says so meanwhile, and what went wrong is shown (receiveProductOpened)."""
+        sessionID = self.historyShown
+        if sessionID is None or target in self.openingProducts: return
+        self.openingProducts[target] = (button, button.text())
+        button.setText(f"Opening in {target[3]}…")
+        button.setEnabled(False)
+        settingsName = self.databaseSelector.currentText() or None
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.openProductJob, self.sessionGeneration, sessionID, target, settingsName))
+
+    # =====================================================================
+    def openProductJob(self, generation, sessionID, target, settingsName):
+        """Worker: open the product in the viewer target names (product.openIn), then say what went wrong ("" if nothing) to receiveProductOpened."""
+        problem = ""
+        try:
+            session = self.workerSession(generation, sessionID, settingsName)
+            with pglMessages.collectWarnings() as warnings:
+                product = session.getProduct(productID=target[2])
+                opened = product.openIn(target[3]) if product is not None else None
+            if opened is None: problem = "\n\n".join(warnings) or f"The product did not open in {target[3]}."
+        except Exception as error:
+            problem = pglMessages.formatError(error)
+        try: self.productOpened.emit(generation, target, problem)
+        except RuntimeError: pass  # The viewer closed meanwhile.
+
+    # =====================================================================
+    def receiveProductOpened(self, generation, target, problem):
+        """A product opened in an outside viewer (openProductJob): its button as it was, and what went wrong, if anything."""
+        button, text = self.openingProducts.pop(target, (None, None))
+        try:
+            if button is not None:
+                button.setText(text)
+                button.setEnabled(True)
+        except RuntimeError:
+            pass  # its page was replaced meanwhile
+        if problem and generation == self.sessionGeneration: QMessageBox.warning(self, f"Open in {target[3]}", problem)
 
     # =====================================================================
     def copyText(self, button, text):
@@ -11002,16 +11019,17 @@ class pglDatabaseViewer(QDialog):
         recipe goes with the run, see pglActionRunner), started as Apply pipeline starts one (startRun)."""
         sessionID, postgres = record["sessionID"], self.connectedPostgres
         if postgres is None: return
-        collections = {}
+        collections, groupStarts = {}, {}
         for collection, collectionClass in self.actionCollections().items():
-            actions = [(name, actionClass) for _, group in collectionClass._actionGroups() for name, actionClass in group]
-            if actions: collections[collection] = actions
+            groups = [group for _, group in collectionClass._actionGroups() if group]
+            actions = [(name, actionClass) for group in groups for name, actionClass in group]
+            if actions: collections[collection], groupStarts[collection] = actions, [group[0][0] for group in groups[1:]]
         if not collections:
             QMessageBox.information(self, "Apply action", "No action collections were found (pglActionCollection).")
             return
         # those applied last are chosen first
         collection = self.preferences.value("applyActionCollection", self.actionCollection)
-        settings = _pglApplyActionSettings(collections, collection, self.preferences.value("applyAction"), self.configureAppliedAction)
+        settings = _pglApplyActionSettings(collections, collection, self.preferences.value("applyAction"), self.configureAppliedAction, groupStarts)
         dialog = _pglTraitsDialog(settings, parent=self, title=f"Apply action to session {sessionID}")
         if dialog.exec() != QDialog.Accepted: return
         chosen = dialog.settings
@@ -11538,6 +11556,24 @@ class pglDatabaseViewer(QDialog):
             self.refreshDatabases()
         except Exception as error:
             pglMessages.warning(f"Could not update the database viewer settings: {error}")
+
+    # =====================================================================
+    def editExternalTools(self):
+        """External tools: pgl.externalTools()."""
+        from .pglSettings import pglSettingsManager
+        try:
+            pglSettingsManager.externalTools()
+        except Exception as error:
+            pglMessages.warning(f"Could not show the external tools: {pglMessages.formatError(error)}")
+
+    # =====================================================================
+    def editActionRunners(self):
+        """Action runners: pgl.actionRunnerSettings() (edit them, add new ones)."""
+        from .pglSettings import pglSettingsManager
+        try:
+            pglSettingsManager.actionRunnerSettings()
+        except Exception as error:
+            pglMessages.warning(f"Could not show the action runners: {pglMessages.formatError(error)}")
 
     # =====================================================================
     @staticmethod

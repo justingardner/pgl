@@ -1303,3 +1303,107 @@ class pglActionsFixes(pglActionCollection):
             for record in application["runs"]:
                 pglMessages.message(f"Run {record['runIndex']}: subjectID {record['previousSubjectID'] or 'Unknown'} → {record['subjectID']}")
             pglMessages.message("Use session.saveSession() to save the correction in a new checkpoint.")
+    ################################################################
+    # Make a session the canonical session from a reconstruction in its history
+    ################################################################
+    class setCanonicalSession(pglAction):
+        """Make this the canonical session from a FreeSurfer or FastSurfer reconstruction already in its history.
+
+        pglActionsMRI.mriFreeSurfer and mriFastSurfer make their session the
+        canonical session (the one whose anatomy other sessions align to).
+        Use this when that record is missing, as in checkpoints saved before
+        December 29, 2026 that lost it, or to switch to another reconstruction
+        in the history. Nothing is recomputed: it records the reconstruction's
+        anatomy, segmentation, surfaces and freesurferSubject products with
+        session.mri.setCanonicalSession().
+
+        productID: any one of the reconstruction's products; None uses the
+        latest reconstruction in the history. Configuring with a session
+        prints the reconstruction it would use.
+
+        Usage:
+            session = pglActionsFixes.setCanonicalSession.execute(session=session)
+            session.mri.getCanonicalSession()
+        """
+
+        productID = Unicode(default_value=None, allow_none=True, help="Product ID of any product of the reconstruction to use (anatomy, segmentation, surfaces or freesurferSubject). None uses the latest FreeSurfer or FastSurfer reconstruction in the session's history.")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+
+        ################################################################
+        # Configure: preview the reconstruction it would record
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            super().configure(session=session, **kwargs)
+            if session is None: return
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"setCanonicalSession: {error}")
+                return
+            self._printPlan(session, plan)
+
+        ################################################################
+        # Find the reconstruction: its four products, from one run in the history
+        ################################################################
+        def _plan(self, session):
+            """The canonical-session record for the chosen reconstruction; raises ValueError when there is none."""
+            from .pglActionsMRI import _pglSurfaceReconstruction
+
+            if not isinstance(session, pglSession): raise TypeError("Supply a pglSession.")
+            if session.mri is None or not session.mri.scans: raise ValueError("The session has no MRI scans.")
+            kinds = _pglSurfaceReconstruction.productKinds
+            candidates = []
+            for entry in reversed(list(session.actionHistory or [])):
+                if entry.actionStatus != pglActionStatus.SUCCESS: continue
+                found = {name: record["productID"] for record in entry.actionProducts for name, kind in kinds.items()
+                         if record.get("name") == name and record.get("kind") == kind and record.get("recordStatus") == "committed"}
+                if set(found) == set(kinds): candidates.append((entry, found))
+            if not candidates: raise ValueError("The session's history has no FreeSurfer or FastSurfer reconstruction. Run pglActionsMRI.mriFreeSurfer or mriFastSurfer, which also makes it the canonical session.")
+            if self.productID is None:
+                entry, productIDs = candidates[0]
+            else:
+                chosen = next(((entry, found) for entry, found in candidates if self.productID in found.values()), None)
+                if chosen is None: raise ValueError(f"Product {self.productID} is not one of a FreeSurfer or FastSurfer reconstruction's products in this session's history.")
+                entry, productIDs = chosen
+            anatomy = session.getProduct(productID=productIDs["anatomy"])
+            if anatomy is None: raise ValueError(f"The reconstruction's anatomy product ({productIDs['anatomy']}) could not be read.")
+            metadata = anatomy.metadata
+            scanUUID = (metadata.get("inputScan") or {}).get("scanUUID")
+            if metadata.get("tool") not in ("FreeSurfer", "FastSurfer") or not isinstance(scanUUID, str): raise ValueError("The reconstruction's anatomy product does not name its tool and input scan.")
+            return {"schemaVersion": 1, "tool": metadata["tool"], "toolVersion": metadata.get("toolVersion"), "subjectID": metadata.get("subjectID") or "subject", "scanUUID": scanUUID,
+                    "productIDs": productIDs, "setBy": "setCanonicalSession"}, entry.runDateTime
+
+        # ==============================================================
+        def _printPlan(self, session, plan):
+            record, ranAt = plan
+            index = next((index for index, scan in enumerate(session.mri.scans) if scan.uuid == record["scanUUID"]), None)
+            pglMessages.printHeader("canonical session")
+            pglMessages.print(f"Make this the canonical session from its {record['tool']} reconstruction of {f'scan {index}' if index is not None else 'a scan no longer in the session'} (run {ranAt}).")
+            current = session.mri.getCanonicalSession()
+            if current is not None: pglMessages.print(f"  It replaces the {current['tool']} reconstruction recorded now." if current["productIDs"] != record["productIDs"] else "  It is already the canonical session with these products.")
+            if session.mri.getAnatomyAlignment() is not None: pglMessages.print("  This session is also aligned to another session's anatomy (mriAlignToCanonical); that alignment still places its scans.")
+            if session.mri.getAlignmentScan() is None: pglMessages.print("  The session has no alignment scan: pglActionsMRI.mriSetAlignmentScan sets it.")
+
+        ################################################################
+        # Record the reconstruction as the canonical session
+        ################################################################
+        def _run(self, session):
+            self._executionApplication = {"schemaVersion": 1, "operation": "setCanonicalSession", "applicationStatus": "notStarted"}
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                self.setError(f"The canonical session was not set: {error}")
+                return None
+            self._printPlan(session, plan)
+            record = plan[0]
+            previous = session.mri.getCanonicalSession()
+            session.mri.setCanonicalSession(record)
+            self._executionApplication.update(applicationStatus="applied", productIDs=record["productIDs"], tool=record["tool"], scanUUID=record["scanUUID"], previousProductIDs=previous["productIDs"] if previous else None)
+            return session
+
+        # ==============================================================
+        def _afterSuccess(self, session):
+            pglMessages.message("This is now the canonical session: other sessions align to its anatomy. Save it with session.saveSession().")

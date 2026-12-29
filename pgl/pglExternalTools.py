@@ -4738,6 +4738,210 @@ Installation documentation:
             return None
 
     ################################################################
+    # Register an anatomy to a reference anatomy (rigid, 3dAllineate)
+    ################################################################
+    def alignToAnatomy(self, sourceImage, baseImage, *, cost="lpa", cacheDirectory=None, timeout=None):
+        """Find the rigid alignment of a 3D image to a reference anatomy with AFNI 3dAllineate.
+
+        sourceImage:
+            The image to align, a 3D NIfTI whose header places it in its
+            scanner space (e.g. a session's alignment scan).
+        baseImage:
+            The reference, a 3D NIfTI in its own scanner space (e.g. a
+            FreeSurfer brainmask.mgz written as NIfTI). Its voxels outside
+            the brain may be zero: the fit is weighted by the base's
+            intensities (-autoweight), and the source's background is left
+            out (-source_automask).
+        cost:
+            The 3dAllineate cost function: "lpa" (default; local Pearson
+            correlation, absolute, for anatomies with different contrast,
+            such as an MP2RAGE INV2 and a T1), "nmi" (normalized mutual
+            information), "lpc", "ls" (least squares, same contrast) or "mi".
+
+        Six parameters (shift and rotate), with 3dAllineate's coarse-then-fine
+        search (-twopass). No image is resampled; only the matrix is kept.
+
+        The result, under outputs["alignment"] of
+        provenance["invocation"]["result"], holds source2base: the 4×4
+        transform (millimeters, RAS) from the source's world coordinates to
+        the base's, so the source's aligned sform is source2base · its qform. AFNI aligns
+        an oblique image on its cardinal grid (IJK_TO_DICOM: the voxel axes
+        turned onto the scanner axes), not where its header places it
+        (IJK_TO_DICOM_REAL), and saves the matrix from base to source in
+        DICOM (LPS) order. Both grids of each image are read with 3dAttribute,
+        and the matrix converted to real coordinates and RAS:
+        source2base = inv(F · Rs·inv(Cs) · M · Cb·inv(Rb) · F), with C the
+        cardinal and R the real grid of the source (s) and base (b),
+        M the saved matrix and F = diag(-1, -1, 1, 1).
+
+        Returns pglToolResult. Freeform failures warn and return None. Within
+        an action, failures propagate so the action stops.
+        """
+        import math
+        import os
+        import tempfile
+        from contextlib import nullcontext
+        from pathlib import Path
+
+        import nibabel as nib
+        import numpy as np
+
+        from .pglMessages import pglMessages
+
+        self.lastResult = None
+        activeRecorder = getExecutionRecorder()
+
+        try:
+            if cost not in ("lpa", "nmi", "lpc", "ls", "mi"):
+                raise ValueError("cost must be 'lpa', 'nmi', 'lpc', 'ls' or 'mi'.")
+            if timeout is not None and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
+                raise ValueError("timeout must be positive and finite, or None.")
+
+            images = {}
+            for role, value in (("source", sourceImage), ("base", baseImage)):
+                path = Path(value).expanduser().resolve()
+                if not path.is_file() or not path.name.lower().endswith((".nii", ".nii.gz")):
+                    raise ValueError(f"{role}Image must be an existing local .nii or .nii.gz file.")
+                # AFNI interprets selectors in dataset arguments.
+                if any(character in str(path) for character in ("[", "]", "<", ">", "\x00", "\n", "\r")):
+                    raise ValueError(f"The {role} image path contains characters ambiguous in an AFNI dataset argument.")
+                images[role] = path
+
+            cacheRoot = None
+            if cacheDirectory is not None:
+                cacheText = os.fspath(cacheDirectory)
+                if not isinstance(cacheText, str) or not cacheText.strip() or "://" in cacheText or any(character in cacheText for character in ("\x00", "\n", "\r")):
+                    raise ValueError("cacheDirectory must be an ordinary local path.")
+                cacheRoot = Path(cacheText).expanduser().resolve()
+
+            recorder = activeRecorder
+            standalone = recorder is None
+            if standalone: recorder = pglExecutionRecorder()
+            context = recorder.activate() if standalone else nullcontext()
+
+            with context:
+                invocationID = recorder.beginInvocation({
+                    "adapter": f"{type(self).__module__}.{type(self).__qualname__}",
+                    "operation": "alignToAnatomy",
+                    "parameters": {"cost": cost, "warp": "shift_rotate"},
+                    "sourcePath": str(images["source"]),
+                    "basePath": str(images["base"]),
+                    "timeoutSeconds": timeout,
+                })
+                result = pglToolResult(invocationID)
+                details = {"inputs": {}, "outputs": {}, "childInvocationIDs": [], "reportedVersion": None, "workingDirectory": None}
+                executionError = None
+                failureRecord = None
+
+                try:
+                    identities = {}
+                    for role, path in images.items():
+                        identities[role] = self._fileIdentity(path)
+                        image = nib.load(str(path), mmap=True)
+                        if not isinstance(image, (nib.Nifti1Image, nib.Nifti2Image)) or len(image.shape) != 3:
+                            raise ValueError(f"The {role} image must be a single 3D NIfTI image.")
+                        details["inputs"][role] = {"localPath": str(path), **identities[role], "shape": [int(size) for size in image.shape]}
+                        del image
+
+                    selectedDirectory, executables = self._motionExecutables(("afni", "3dAllineate", "3dAttribute"))
+                    if cacheRoot is not None: cacheRoot.mkdir(parents=True, exist_ok=True)
+                    outputDirectory = Path(tempfile.mkdtemp(prefix="pgl-align-anatomy-", dir=None if cacheRoot is None else str(cacheRoot)))
+                    details["workingDirectory"] = str(outputDirectory)
+                    result.logDirectory = outputDirectory
+
+                    versionResult, versionText = self._verifyMotionVersion(executables["afni"], outputDirectory)
+                    details["childInvocationIDs"].append(versionResult.invocationID)
+                    details["reportedVersion"] = versionText
+                    details["executableDirectory"] = str(selectedDirectory)
+
+                    matrixPath = outputDirectory / "alignment.aff12.1D"
+                    arguments = ["-base", str(images["base"]), "-source", str(images["source"]), "-prefix", "NULL", "-1Dmatrix_save", str(matrixPath),
+                                 "-warp", "shift_rotate", "-cost", cost, "-twopass", "-autoweight", "-source_automask"]
+                    commandResult = self._runCommand(str(executables["3dAllineate"]), arguments=arguments, cwd=outputDirectory, timeout=timeout, cacheDirectory=outputDirectory, streamOutput=True)
+                    details["childInvocationIDs"].append(commandResult.invocationID)
+                    result.returnCode = commandResult.returnCode
+                    result.stdoutPath = commandResult.stdoutPath
+                    result.stderrPath = commandResult.stderrPath
+
+                    # A successful process is not enough: require one rigid matrix.
+                    if matrixPath.is_symlink() or not matrixPath.is_file():
+                        raise ValueError("3dAllineate did not write the expected matrix.")
+                    rows = np.loadtxt(matrixPath, comments="#", ndmin=2)
+                    if rows.shape != (1, 12) or not np.isfinite(rows).all():
+                        raise ValueError("The 3dAllineate matrix file must hold one finite row of 12 values.")
+                    native = np.eye(4)
+                    native[:3] = rows.reshape(3, 4)
+
+                    # Each image's cardinal grid (the one 3dAllineate aligned) and real grid (its header's), voxels to DICOM mm.
+                    def grid(path, name):
+                        query = self._runCommand(str(executables["3dAttribute"]), arguments=[name, str(path)], timeout=30, cacheDirectory=outputDirectory)
+                        details["childInvocationIDs"].append(query.invocationID)
+                        values = np.array([float(value) for value in query.stdoutPath.read_text(encoding="utf-8", errors="replace").split()])
+                        if values.shape != (12,) or not np.isfinite(values).all(): raise ValueError(f"AFNI's {name} of {path.name} is not 12 finite values.")
+                        matrix = np.eye(4)
+                        matrix[:3] = values.reshape(3, 4)
+                        return matrix
+                    grids = {role: {"cardinal": grid(path, "IJK_TO_DICOM"), "real": grid(path, "IJK_TO_DICOM_REAL")} for role, path in images.items()}
+                    # base2source on the real grids, in DICOM (LPS) order; then source2base in RAS
+                    base2source = grids["source"]["real"] @ np.linalg.inv(grids["source"]["cardinal"]) @ native @ grids["base"]["cardinal"] @ np.linalg.inv(grids["base"]["real"])
+                    flip = np.diag([-1.0, -1.0, 1.0, 1.0])
+                    source2base = np.linalg.inv(flip @ base2source @ flip)
+                    rotation = source2base[:3, :3]
+                    if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4) or abs(np.linalg.det(rotation) - 1) > 1e-4:
+                        raise ValueError("3dAllineate returned a matrix that is not a rigid transformation.")
+
+                    for role, path in images.items():
+                        if self._fileIdentity(path) != identities[role]:
+                            raise ValueError(f"The {role} image changed during the alignment.")
+                    details["outputs"] = {
+                        "aff12": {"localPath": str(matrixPath), **self._fileIdentity(matrixPath), "format": "AFNI aff12.1D (base to source, DICOM order)"},
+                        "alignment": {
+                            "source2base": source2base.tolist(),
+                            "afniBase2source": native.tolist(),
+                            "grids": {role: {name: matrix.tolist() for name, matrix in value.items()} for role, value in grids.items()},
+                            "convention": "source2base maps source world (RAS, mm) to base world: inv(F · Rs·inv(Cs) · M · Cb·inv(Rb) · F), M the saved 3dAllineate matrix (base to source, cardinal grids, DICOM order), "
+                                          "C and R each image's cardinal (IJK_TO_DICOM) and real (IJK_TO_DICOM_REAL) grid, F = diag(-1, -1, 1, 1).",
+                            "cost": cost,
+                        },
+                    }
+                    result.status = "success"
+
+                except BaseException as error:
+                    executionError = error
+                    result.status = "interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed"
+                    if isinstance(error, pglToolExecutionError):
+                        child = error.result
+                        if child.invocationID not in details["childInvocationIDs"]: details["childInvocationIDs"].append(child.invocationID)
+                        result.returnCode = child.returnCode
+                        result.stdoutPath = child.stdoutPath
+                        result.stderrPath = child.stderrPath
+                    failureRecord = {"errorType": type(error).__name__, "message": str(error)}
+
+                finally:
+                    children = set(details["childInvocationIDs"])
+                    childInvocations = [record for record in recorder.exportInvocations() if record["invocationID"] in children]
+                    recorder.finishInvocation(invocationID, status=result.status, result=details, error=failureRecord)
+                    if standalone: recorder.close()
+                    invocation = next(record for record in recorder.exportInvocations() if record["invocationID"] == invocationID)
+                    invocation["result"]["childInvocations"] = childInvocations
+                    result._provenance = {"schemaVersion": 1, "environment": recorder.exportEnvironment(), "invocation": invocation}
+                    self.lastResult = result
+
+                if executionError is not None:
+                    if not isinstance(executionError, Exception): raise executionError
+                    location = f" Retained working files: {result.logDirectory}" if result.logDirectory is not None else ""
+                    raise pglToolExecutionError(f"Alignment to the anatomy failed: {failureRecord['message']}{location}", result) from executionError
+
+                return result
+
+        except Exception as error:
+            if isinstance(error, pglToolExecutionError): self.lastResult = error.result
+            if activeRecorder is not None and activeRecorder.actionID is not None:
+                raise
+            pglMessages.warning(f"AFNI alignment to the anatomy stopped: {type(error).__name__}: {error}")
+            return None
+
+    ################################################################
     # Display an acquisition in an external viewer
     ################################################################
     def viewer(self, scanNum=0, *, backend="afni", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
@@ -8867,6 +9071,104 @@ class _pglSurferTool(pglExternalTool):
         self.lastResult = None
         self.lastAvailability = None
 
+    ################################################################
+    # Command lines: options as text, and text as arguments
+    ################################################################
+    # the program a command line starts with, and the options that name its subject
+    commandProgram = None
+    subjectFlags = ()
+
+    # ========================================================================
+    @staticmethod
+    def _joinCommand(words):
+        """A command line from its words, quoting only those that need it (so placeholders such as {input} read as typed)."""
+        import shlex
+
+        return " ".join(shlex.quote(word) if not word or any(character.isspace() or character in "'\"\\" for character in word) else word for word in words)
+
+    # ========================================================================
+    @classmethod
+    def _commandWords(cls, command):
+        """The words of a command line (text), checked to start with the tool's program."""
+        import shlex
+        from pathlib import Path
+
+        if not isinstance(command, str): raise ValueError(f"The {cls.toolLabel} command must be text.")
+        try:
+            words = shlex.split(command)
+        except ValueError as error:
+            raise ValueError(f"The {cls.toolLabel} command can't be read: {error}.") from error
+        if not words or Path(words[0]).name != cls.commandProgram: raise ValueError(f"The {cls.toolLabel} command must start with {cls.commandProgram}.")
+        return words
+
+    # ========================================================================
+    @classmethod
+    def commandSubject(cls, command, subjectID=None):
+        """The subject a command line names (the word after -s, --sid and the like), or None when it names none. A {subject}
+        placeholder there is subjectID (None: "subject")."""
+        words = cls._commandWords(command)
+        for index, word in enumerate(words[:-1]):
+            if word in cls.subjectFlags: return (subjectID or "subject") if words[index + 1] == "{subject}" else words[index + 1]
+        return None
+
+    # ========================================================================
+    @classmethod
+    def _commandArguments(cls, command, values):
+        """The arguments of a command line (its words after the program), with each placeholder ({input}, {subjects}, ...) replaced by
+        its value in values; placeholders that become empty are dropped. A placeholder with no value stops it."""
+        import re
+
+        arguments = []
+        for word in cls._commandWords(command)[1:]:
+            for name, value in values.items(): word = word.replace("{" + name + "}", str(value))
+            unknown = re.search(r"\{[A-Za-z]+\}", word)
+            if unknown: raise ValueError(f"The {cls.toolLabel} command has {unknown.group(0)}, which is not one of its placeholders ({', '.join('{' + name + '}' for name in values)}).")
+            if word: arguments.append(word)
+        return arguments
+
+    ################################################################
+    # Freeview: FreeSurfer's viewer
+    ################################################################
+    def freeview(self, volumes=(), surfaces=(), *, viewport=None):
+        """Open Freeview (FreeSurfer's viewer) on volumes and surfaces, without waiting for it to close.
+
+        volumes, surfaces: paths, or (path, options) with options in Freeview's
+        own form, e.g. ("aseg.mgz", "colormap=lut:opacity=0.4") or
+        ("lh.pial", "edgecolor=red"). Volumes are listed bottom layer first.
+        viewport: "coronal", "axial", "sagittal" or "3d"; None is Freeview's own.
+        Freeview comes from FreeSurfer (pglFreeSurfer), or from FastSurfer's
+        pruned FreeSurfer when that has it. Returns the process, or None
+        (with a warning) when Freeview is not installed or does not start.
+        """
+        import os
+        import subprocess
+
+        from .pglMessages import pglMessages
+
+        try:
+            program, environment = type(self)._freeviewProgram(self)
+            arguments = [str(program)]
+            for flag, layers in (("-v", volumes), ("-f", surfaces)):
+                items = [layer if isinstance(layer, (tuple, list)) else (layer, "") for layer in layers]
+                if items: arguments += [flag] + [str(path) + (f":{options}" if options else "") for path, options in items]
+            if viewport is not None: arguments += ["-viewport", str(viewport)]
+            return subprocess.Popen(arguments, env={**os.environ, **environment}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except (OSError, ValueError) as error:
+            pglMessages.warning(f"Freeview did not open: {error}")
+            return None
+
+    # ========================================================================
+    @staticmethod
+    def _freeviewProgram(tool):
+        """Freeview's program and environment: FreeSurfer's, else tool's own (FastSurfer's pruned FreeSurfer) when it has one."""
+        for candidate in (pglFreeSurfer(), tool):
+            home = candidate.home()
+            if home is None: continue
+            freesurferHome = home if isinstance(candidate, pglFreeSurfer) else home / "fs-pruned"
+            for program in (freesurferHome / "Freeview.app" / "Contents" / "MacOS" / "freeview", freesurferHome / "bin" / "freeview"):
+                if program.is_file(): return program, candidate.environment()
+        raise ValueError("Freeview was not found. It comes with FreeSurfer: install it with pglFreeSurfer().install().")
+
     # ========================================================================
     @classmethod
     def _isHome(cls, path):
@@ -9192,6 +9494,8 @@ class pglFreeSurfer(_pglSurferTool):
 
     toolName = "freesurfer"
     toolLabel = "FreeSurfer"
+    commandProgram = "recon-all"
+    subjectFlags = ("-s", "-subjid", "--s")
     multipleInstallations = False
     resolvedLocationField = "directory"
     installationURL = "https://surfer.nmr.mgh.harvard.edu/fswiki/rel7downloads"
@@ -9437,9 +9741,31 @@ class pglFreeSurfer(_pglSurferTool):
         return report
 
     # ========================================================================
-    def reconAll(self, inputImage, *, subjectsDirectory, subjectID="subject", threads=None, highResolution=False, threeTesla=True, extraArguments=(), timeout=None, cacheDirectory=None):
+    @classmethod
+    def reconAllCommand(cls, *, subjectID=None, threads=None, highResolution=False, threeTesla=True, extraArguments=()):
+        """recon-all's command line for these options (reconAll's), as text.
+
+        Values decided where it runs are placeholders: {input} and {subjects}
+        (the input image and subjects folder), {subject} (subjectID=None: the
+        subjectID given to reconAll), {threads} (threads=None: every CPU thread
+        there), {highResolution} (highResolution=None: -cm when the input
+        voxels are smaller than 0.95 mm) and {threeTesla} (threeTesla=None:
+        -3T when reconAll is told the scan is 3T). reconAll(command=...) runs
+        such a command line, edited or not.
+        """
+        words = ["recon-all", "-s", "{subject}" if subjectID is None else str(subjectID), "-sd", "{subjects}", "-i", "{input}", "-all", "-threads", "{threads}" if threads is None else str(int(threads))]
+        if highResolution is None: words.append("{highResolution}")
+        elif highResolution: words.append("-cm")
+        if threeTesla is None: words.append("{threeTesla}")
+        elif threeTesla: words.append("-3T")
+        return cls._joinCommand(words + [str(argument) for argument in extraArguments])
+
+    # ========================================================================
+    def reconAll(self, inputImage, *, subjectsDirectory, subjectID=None, threads=None, highResolution=False, threeTesla=True, extraArguments=(), command=None, timeout=None, cacheDirectory=None):
         """Run recon-all -all on one T1-weighted image, making subjectsDirectory/subjectID.
 
+        subjectID:
+            The subject folder's name (None: "subject"); a command's {subject} placeholder.
         threads:
             OpenMP threads for recon-all (-threads); None uses every CPU thread here (recon-all alone uses 1).
         highResolution:
@@ -9449,6 +9775,11 @@ class pglFreeSurfer(_pglSurferTool):
             Use the 3T atlas and N3 settings (-3T).
         extraArguments:
             More recon-all options, appended as given.
+        command:
+            A recon-all command line to run instead of the one these options
+            make (reconAllCommand, whose placeholders it may use; {highResolution}
+            is -cm when highResolution is True). The subject is the one it
+            names with -s.
 
         Takes about 2 hours on one CPU with FreeSurfer 8 and needs about 24 GB
         of memory. Prints recon-all's output as it runs; its own log is
@@ -9463,11 +9794,13 @@ class pglFreeSurfer(_pglSurferTool):
             home, licensePath = self._checkReady()
             source = self._checkInputImage(inputImage)
             subjectsDirectory = Path(subjectsDirectory).expanduser().absolute()
-            arguments = ["-s", subjectID, "-sd", str(subjectsDirectory), "-i", str(source), "-all"]
-            arguments += ["-threads", str(int(threads) if threads is not None else (os.cpu_count() or 1))]
-            if highResolution: arguments.append("-cm")
-            if threeTesla: arguments.append("-3T")
-            arguments += [str(argument) for argument in extraArguments]
+            # the options make a command line (as the action dialogs show it), and that is what runs
+            if command is None: command = type(self).reconAllCommand(subjectID=subjectID, threads=threads, highResolution=bool(highResolution), threeTesla=bool(threeTesla), extraArguments=extraArguments)
+            subject = type(self).commandSubject(command, subjectID)
+            if not subject: raise ValueError("The recon-all command must name its subject with -s.")
+            arguments = type(self)._commandArguments(command, {"input": source, "subjects": subjectsDirectory, "subject": subject, "threads": os.cpu_count() or 1,
+                                                               "highResolution": "-cm" if highResolution else "", "threeTesla": "-3T" if threeTesla else ""})
+            subjectID = subject
             environment = self.environment(subjectsDirectory=subjectsDirectory)
             environment["FS_LICENSE"] = str(licensePath)
             required = ["mri/orig.mgz", "mri/aseg.mgz", "surf/lh.white", "surf/rh.white", "surf/lh.pial", "surf/rh.pial"]
@@ -9569,6 +9902,8 @@ class pglFastSurfer(_pglSurferTool):
 
     toolName = "fastsurfer"
     toolLabel = "FastSurfer"
+    commandProgram = "run_fastsurfer.sh"
+    subjectFlags = ("--sid",)
     multipleInstallations = False
     resolvedLocationField = "directory"
     installationURL = "https://deep-mi.org/FastSurfer/stable/overview/install/MACOS.html"
@@ -9800,9 +10135,35 @@ class pglFastSurfer(_pglSurferTool):
         return report
 
     # ========================================================================
-    def run(self, inputImage, *, subjectsDirectory, subjectID="subject", threads=None, device="auto", highResolution=False, threeTesla=True, segmentationOnly=False, freesurferParcellation=True, extraArguments=(), timeout=None, cacheDirectory=None):
+    @classmethod
+    def fastSurferCommand(cls, *, subjectID=None, threads=None, device="auto", highResolution=False, threeTesla=True, segmentationOnly=False, freesurferParcellation=True, license=True, extraArguments=()):
+        """run_fastsurfer.sh's command line for these options (run's), as text.
+
+        Values decided where it runs are placeholders: {input} and {subjects}
+        (the input image and subjects folder), {subject} (subjectID=None: the
+        subjectID given to run), {license} (the FreeSurfer license file;
+        license=False leaves --fs_license out), {threads} (threads=None: every
+        CPU thread there), {voxelSize} (highResolution=None: min when the input
+        voxels are smaller than 0.95 mm, else 1) and {threeTesla}
+        (threeTesla=None: --3T when run is told the scan is 3T). run(command=...)
+        runs such a command line, edited or not.
+        """
+        if device not in ("auto", "mps", "cpu"): raise ValueError("device must be 'auto', 'mps' or 'cpu'.")
+        words = ["run_fastsurfer.sh", "--t1", "{input}", "--sid", "{subject}" if subjectID is None else str(subjectID), "--sd", "{subjects}", "--device", device, "--vox_size", "{voxelSize}" if highResolution is None else ("min" if highResolution else "1")]
+        if license: words += ["--fs_license", "{license}"]
+        words += ["--threads", "{threads}" if threads is None else str(int(threads))]
+        if threeTesla is None: words.append("{threeTesla}")
+        elif threeTesla: words.append("--3T")
+        if segmentationOnly: words.append("--seg_only")
+        elif freesurferParcellation: words.append("--fsaparc")
+        return cls._joinCommand(words + [str(argument) for argument in extraArguments])
+
+    # ========================================================================
+    def run(self, inputImage, *, subjectsDirectory, subjectID=None, threads=None, device="auto", highResolution=False, threeTesla=True, segmentationOnly=False, freesurferParcellation=True, extraArguments=(), command=None, timeout=None, cacheDirectory=None):
         """Run FastSurfer (run_fastsurfer.sh) on one T1-weighted image, making subjectsDirectory/subjectID.
 
+        subjectID:
+            The subject folder's name (None: "subject"); a command's {subject} placeholder.
         threads:
             Thread budget (--threads); None uses every CPU thread here (FastSurfer alone uses 1).
         device:
@@ -9818,6 +10179,12 @@ class pglFastSurfer(_pglSurferTool):
             the outputs have the same files as recon-all.
         extraArguments:
             More run_fastsurfer.sh options, appended as given.
+        command:
+            A run_fastsurfer.sh command line to run instead of the one these
+            options make (fastSurferCommand, whose placeholders it may use;
+            {voxelSize} is min when highResolution is True, else 1). The
+            subject is the one it names with --sid; with --seg_only only the
+            segmentation is checked.
 
         The surfaces need the FreeSurfer license; a full run takes roughly
         20-60 minutes. Returns the pglToolResult, after checking the
@@ -9837,13 +10204,17 @@ class pglFastSurfer(_pglSurferTool):
                 home, licensePath = self._checkReady()
             source = self._checkInputImage(inputImage)
             subjectsDirectory = Path(subjectsDirectory).expanduser().absolute()
-            arguments = [str(home / "run_fastsurfer.sh"), "--t1", str(source), "--sid", subjectID, "--sd", str(subjectsDirectory), "--device", device, "--vox_size", "min" if highResolution else "1"]
-            if licensePath.is_file(): arguments += ["--fs_license", str(licensePath)]
-            arguments += ["--threads", str(int(threads) if threads is not None else (os.cpu_count() or 1))]
-            if threeTesla: arguments.append("--3T")
-            if segmentationOnly: arguments.append("--seg_only")
-            elif freesurferParcellation: arguments.append("--fsaparc")
-            arguments += [str(argument) for argument in extraArguments]
+            # the options make a command line (as the action dialogs show it), and that is what runs
+            if command is None:
+                command = type(self).fastSurferCommand(subjectID=subjectID, threads=threads, device=device, highResolution=bool(highResolution), threeTesla=bool(threeTesla), segmentationOnly=segmentationOnly,
+                                                       freesurferParcellation=freesurferParcellation, license=licensePath.is_file(), extraArguments=extraArguments)
+            else:
+                segmentationOnly = "--seg_only" in type(self)._commandWords(command)
+            subjectID = type(self).commandSubject(command, subjectID)
+            if not subjectID: raise ValueError("The FastSurfer command must name its subject with --sid.")
+            values = {"input": source, "subjects": subjectsDirectory, "subject": subjectID, "license": licensePath, "threads": os.cpu_count() or 1, "voxelSize": "min" if highResolution else "1",
+                      "threeTesla": "--3T" if threeTesla else ""}
+            arguments = [str(home / "run_fastsurfer.sh")] + type(self)._commandArguments(command, values)
             required = ["mri/orig.mgz", "mri/aparc.DKTatlas+aseg.deep.mgz"]
             if not segmentationOnly: required += ["mri/aseg.mgz", "surf/lh.white", "surf/rh.white", "surf/lh.pial", "surf/rh.pial"]
             return self._runReconstruction("/bin/bash", arguments, subjectDirectory=subjectsDirectory / subjectID, required=required, environment=self.environment(subjectsDirectory=subjectsDirectory), timeout=timeout, cacheDirectory=cacheDirectory, label="FastSurfer")
@@ -9884,3 +10255,277 @@ class pglFastSurfer(_pglSurferTool):
         for link, target in ((freesurferHome / "bin" / "fspython", python), (freesurferHome / "bin" / "fs_time", home / "recon_surf" / "fs_time")):
             if link.is_symlink() or link.exists(): link.unlink()
             link.symlink_to(target)
+
+
+################################################################
+# Neuropythy: the Benson retinotopic atlas
+################################################################
+class pglNeuropythy(_pglSurferTool):
+    """Neuropythy: anatomical atlases (the Benson retinotopy atlas) put on a FreeSurfer subject.
+
+    directory:
+        Neuropythy's folder, a Python environment of its own, e.g.
+        ~/proj/neuropythy/0.13.0. Blank checks ~/proj/neuropythy/0.13.0.
+
+    install() makes that environment (with this Python's venv, no
+    administrator password) and installs neuropythy from PyPI into it.
+
+    atlas() runs neuropythy's atlas command on a FreeSurfer subject folder
+    (made by recon-all or FastSurfer): it carries an atlas on fsaverage onto
+    the subject through its sphere.reg. The Benson atlas (benson14, version
+    4.0, bundled with neuropythy; Benson & Winawer 2018) gives each vertex
+    of visual cortex its visual area (varea: 1 V1, 2 V2, 3 V3, 4 hV4, 5 VO1,
+    6 VO2, 7 LO1, 8 LO2, 9 TO1, 10 TO2, 11 V3b, 12 V3a), eccentricity
+    (eccen, degrees), polar angle (angle, degrees) and pRF size (sigma,
+    degrees), written as surf/lh.benson14_varea.mgz and the like (and, with
+    volumeExport, mri/benson14_varea.mgz on the subject's grid). The
+    fsaverage subject comes from FreeSurfer (pglFreeSurfer), which must be
+    installed. No license is needed.
+    """
+
+    toolName = "neuropythy"
+    toolLabel = "Neuropythy"
+    multipleInstallations = False
+    resolvedLocationField = "directory"
+    installationURL = "https://github.com/noahbenson/neuropythy"
+    commandProgram = "neuropythy"
+    subjectFlags = ()
+
+    configurationFields = {
+        "directory": {
+            "type": "path",
+            "default": "",
+            "label": "Neuropythy folder",
+            "help": "Neuropythy's own Python environment, such as ~/proj/neuropythy/0.13.0. Blank checks ~/proj/neuropythy/0.13.0.",
+        },
+    }
+
+    release = "0.13.0"
+    defaultInstallPath = "~/proj/neuropythy"
+    # the visual areas of the Benson atlas, by their varea number
+    bensonAreas = {1: "V1", 2: "V2", 3: "V3", 4: "hV4", 5: "VO1", 6: "VO2", 7: "LO1", 8: "LO2", 9: "TO1", 10: "TO2", 11: "V3b", 12: "V3a"}
+
+    # ========================================================================
+    @classmethod
+    def _installedVersion(cls): return cls.release
+
+    # ========================================================================
+    @classmethod
+    def _isHome(cls, path):
+        """A neuropythy folder is a Python environment with neuropythy installed."""
+        return (path / "bin" / "python").is_file() and any((path / "lib").glob("python3.*/site-packages/neuropythy/__init__.py"))
+
+    # ========================================================================
+    def home(self):
+        """This installation's folder, or None when it is not installed."""
+        return type(self)._resolveHome(self.directory)
+
+    # ========================================================================
+    def licenseFile(self):
+        """Neuropythy needs no license; FreeSurfer's (for fsaverage) is not needed either."""
+        return None
+
+    # ========================================================================
+    def _checkReady(self):
+        """(home, FreeSurfer's subjects folder, which holds fsaverage) when both are installed; raises ValueError saying what to fix otherwise."""
+        home = self.home()
+        if home is None: raise ValueError("Neuropythy is not installed. Install it with pglNeuropythy().install(), then check it with pglNeuropythy.validate().")
+        freesurfer = pglFreeSurfer().home()
+        if freesurfer is None or not (freesurfer / "subjects" / "fsaverage" / "surf" / "lh.sphere").is_file():
+            raise ValueError("Neuropythy needs FreeSurfer's fsaverage subject. Install FreeSurfer with pglFreeSurfer().install().")
+        return home, freesurfer / "subjects"
+
+    # ========================================================================
+    def environment(self, subjectsDirectory=None):
+        """The environment for neuropythy: FreeSurfer's subjects folder (fsaverage) on its subject path, and no user site packages."""
+        import os
+
+        _, fsSubjects = self._checkReady()
+        paths = [str(subjectsDirectory)] if subjectsDirectory is not None else []
+        # neuropythy reads SUBJECTS_DIR as a list of folders to find subjects (and fsaverage) in
+        environment = {"SUBJECTS_DIR": os.pathsep.join(paths + [str(fsSubjects)]), "FREESURFER_HOME": str(fsSubjects.parent), "PYTHONNOUSERSITE": "1"}
+        # neuropythy keeps downloaded data here; it needs none for the bundled atlases
+        environment["NPYTHY_DATA_CACHE_ROOT"] = str(self.home() / "cache")
+        return environment
+
+    # ========================================================================
+    @classmethod
+    def _validateConfiguration(cls, *, configuration=None, timeout=10.0, cacheDirectory=None):
+        """Check neuropythy: find its folder, import it with its Python, and find the Benson atlas and FreeSurfer's fsaverage.
+
+        Does not install anything or run an atlas.
+        """
+        import math
+
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite.")
+        configuration = cls.getConfiguration() if configuration is None else _copyProvenance(configuration)
+        settings = cls._settingsFromValues(configuration)
+        report = {"toolName": cls.toolName, "label": cls.toolLabel, "status": "Unavailable", "available": False, "version": None, "location": None, "diagnostic": None, "details": {}}
+
+        directory = settings.directory.strip() or None
+        home = cls._resolveHome(directory)
+        if home is None:
+            from pathlib import Path
+            candidates = [Path(directory).expanduser().absolute()] if directory else cls._homeCandidates()
+            return cls._missingInstallationReport(report, candidates)
+
+        report["location"] = str(home)
+        try:
+            tool = cls(directory=str(home))
+            environment = tool.environment()
+            cls._checkEnvironment(home, cacheDirectory=cacheDirectory)
+            probe = ("import os, neuropythy; from neuropythy.util import library_path; "
+                     "atlas = os.path.join(library_path(), 'data', 'fsaverage', 'surf', 'lh.benson14_varea.v4_0.mgz'); "
+                     "print(neuropythy.__version__); print(os.path.isfile(atlas))")
+            result = pglExternalTool(executable=str(home / "bin" / "python"))._runCommand(arguments=["-s", "-c", probe], environment=environment, timeout=max(timeout, 120.0), cacheDirectory=cacheDirectory)
+            lines = cls._readText(result).strip().splitlines()
+            report["version"] = lines[0].strip() if lines else None
+            report["details"]["fsaverage"] = environment["SUBJECTS_DIR"]
+            if lines[-1:] != ["True"]: raise ValueError("neuropythy does not have the Benson atlas (benson14 version 4.0).")
+        except Exception as error:
+            report.update(status="Check failed", diagnostic=f"{type(error).__name__}: {error}")
+            if isinstance(error, pglToolExecutionError): report["diagnostic"] += "\n" + cls._readText(error.result)[-2000:]
+            return _copyProvenance(report)
+        report.update(status="Available", available=True)
+        return _copyProvenance(report)
+
+    # ========================================================================
+    def install(self, installPath=None, *, confirm=True, timeout=None, cacheDirectory=None):
+        """Make a Python environment for neuropythy and install it there from PyPI, then save and validate it.
+
+        installPath:
+            Parent folder; neuropythy goes in its <release> subfolder.
+            None uses ~/proj/neuropythy (so ~/proj/neuropythy/0.13.0).
+            The confirmation dialog offers to type another folder.
+        confirm:
+            False installs without asking, for scripted or remote setup.
+
+        Returns the validation report, or None when cancelled or stopped.
+        """
+        import shutil
+        import sys
+        from pathlib import Path
+
+        from .pglMessages import pglMessages
+
+        recorder = getExecutionRecorder()
+        if recorder is not None and recorder.actionID is not None:
+            raise RuntimeError("Install neuropythy before starting scientific actions.")
+        installPath = Path(installPath or self.defaultInstallPath).expanduser().absolute()
+
+        def details(parent):
+            return "\n".join([
+                f"Package: neuropythy {self.release} from PyPI, with its dependencies (about 260 MB installed)",
+                f"Install into: {parent / self.release}, a Python environment of its own made with {sys.executable}",
+                f"Free space there: {self._freeBytes(parent) / 1e9:.0f} GB",
+                "",
+                "No administrator password is needed. The Benson atlas comes with neuropythy; fsaverage comes from FreeSurfer, which must be installed too.",
+            ])
+
+        if not self._isHome(installPath / self.release):
+            installPath = self._chooseInstallPath(f"Install neuropythy {self.release}?", details, installPath, confirm=confirm)
+            if installPath is None: return None
+        destination = installPath / self.release
+
+        try:
+            if not self._isHome(destination):
+                if destination.exists() and any(destination.iterdir()):
+                    pglMessages.warning(f"{destination} already has files but is not a neuropythy installation. Move it aside or choose another folder, then run install() again.")
+                    return None
+                installPath.mkdir(parents=True, exist_ok=True)
+                try:
+                    pglMessages.message(f"Making a Python environment at {destination}")
+                    # made at its final path (a venv names its folder in its scripts), then filled; a failure removes it. Its Python is a
+                    # copy (--copies), not a link: commands run through a link resolve to the base Python, which would install into its environment
+                    pglExternalTool(executable=sys.executable)._runCommand(arguments=["-m", "venv", "--copies", str(destination)], timeout=timeout or 600, cacheDirectory=cacheDirectory)
+                    python = destination / "bin" / "python"
+                    self._checkEnvironment(destination, cacheDirectory=cacheDirectory)
+                    pglMessages.message(f"Installing neuropythy {self.release} from PyPI")
+                    for arguments in (["-m", "pip", "install", "--no-input", "--upgrade", "pip"], ["-m", "pip", "install", "--no-input", f"neuropythy=={self.release}"]):
+                        pglExternalTool(executable=str(python))._runCommand(arguments=arguments, environment={"PYTHONNOUSERSITE": "1"}, timeout=timeout or 1800, cacheDirectory=cacheDirectory, streamOutput=True)
+                    if not self._isHome(destination): raise ValueError("neuropythy did not install into the environment.")
+                except Exception:
+                    shutil.rmtree(destination, ignore_errors=True)
+                    raise
+            self._saveDirectory(destination)
+        except Exception as error:
+            pglMessages.warning(f"Neuropythy installation stopped: {type(error).__name__}: {self._installationDiagnostic(error)}")
+            return None
+
+        report = type(self)._validateConfiguration(configuration=type(self).getConfiguration(installation=self.installation), timeout=120.0, cacheDirectory=cacheDirectory)
+        self.lastAvailability = report
+        if report["available"]: pglMessages.message(f"Neuropythy {report['version']} is installed and validated at {destination}.")
+        else: pglMessages.warning(f"Neuropythy was installed at {destination} but did not validate: {report['diagnostic']}")
+        return report
+
+    # ========================================================================
+    @staticmethod
+    def _checkEnvironment(home, *, cacheDirectory=None):
+        """Raise ValueError unless home/bin/python, run as pgl runs commands, is the Python of the environment home (not another's)."""
+        import os
+
+        result = pglExternalTool(executable=str(home / "bin" / "python"))._runCommand(arguments=["-s", "-c", "import sys; print(sys.prefix)"], environment={"PYTHONNOUSERSITE": "1"}, timeout=60, cacheDirectory=cacheDirectory)
+        prefix = pglNeuropythy._readText(result).strip().splitlines()[-1:]
+        if [os.path.realpath(value) for value in prefix] != [os.path.realpath(home)]:
+            raise ValueError(f"{home / 'bin' / 'python'} runs the Python of {prefix[0] if prefix else 'another environment'}, not of {home}; nothing was installed.")
+
+    # ========================================================================
+    @staticmethod
+    def _installationDiagnostic(error):
+        """The error, with the last lines of a failed command's output."""
+        return pglGLMsingle._installationDiagnostic(error)
+
+    ################################################################
+    # Put atlases on a subject
+    ################################################################
+    @classmethod
+    def atlasCommand(cls, *, atlases=("benson14",), volumeExport=True, extraArguments=()):
+        """neuropythy's atlas command line for these options (atlas's), as text; {subject} stands for the subject folder.
+        atlas(command=...) runs such a command line, edited or not."""
+        words = ["neuropythy", "atlas", "{subject}", "--atlases=" + ",".join(atlases), "--verbose"]
+        if volumeExport: words.append("--volume-export")
+        return cls._joinCommand(words + [str(argument) for argument in extraArguments])
+
+    # ========================================================================
+    def atlas(self, subjectDirectory, *, atlases=("benson14",), volumeExport=True, extraArguments=(), command=None, timeout=None, cacheDirectory=None):
+        """Put atlases (default: the Benson atlas, benson14) on the FreeSurfer subject in subjectDirectory, writing their files into it.
+
+        Runs neuropythy's atlas command (atlasCommand) with neuropythy's own
+        Python: surf/<hemi>.<atlas>_<quantity>.mgz for each atlas, and, with
+        volumeExport, mri/<atlas>_<quantity>.mgz on the subject's grid.
+        command: an atlas command line to run instead of the one these
+        options make ({subject} is the subject folder). Existing atlas files
+        are not overwritten, so run it on a copy of the subject folder.
+        Takes a minute or two. Returns the pglToolResult, after checking each
+        hemisphere's benson14_varea.mgz was made when the Benson atlas was
+        asked for. Within an action, failures raise; otherwise they warn and
+        return None.
+        """
+        from pathlib import Path
+
+        from .pglMessages import pglMessages
+
+        self.lastResult = None
+        recorder = getExecutionRecorder()
+        try:
+            home, _ = self._checkReady()
+            self._checkEnvironment(home, cacheDirectory=cacheDirectory)
+            subjectDirectory = Path(subjectDirectory).expanduser().absolute()
+            for role in ("surf/lh.sphere.reg", "surf/rh.sphere.reg", "surf/lh.white", "surf/rh.white"):
+                if not (subjectDirectory / role).is_file(): raise ValueError(f"{subjectDirectory} is not a complete FreeSurfer subject: it has no {role}.")
+            if command is None: command = type(self).atlasCommand(atlases=atlases, volumeExport=volumeExport, extraArguments=extraArguments)
+            words = type(self)._commandWords(command)
+            if words[1:2] != ["atlas"]: raise ValueError("The neuropythy command must be neuropythy atlas ….")
+            arguments = ["-s", "-m", "neuropythy"] + type(self)._commandArguments(command, {"subject": subjectDirectory})
+            result = pglExternalTool(executable=str(home / "bin" / "python"))._runCommand(arguments=arguments, environment=self.environment(subjectDirectory.parent), timeout=timeout, cacheDirectory=cacheDirectory, streamOutput=True)
+            self.lastResult = result
+            if "benson14" in command:
+                missing = [role for role in ("surf/lh.benson14_varea.mgz", "surf/rh.benson14_varea.mgz") if not (subjectDirectory / role).is_file()]
+                if missing: raise ValueError(f"neuropythy finished but did not make: {', '.join(missing)}.")
+            return result
+        except Exception as error:
+            if isinstance(error, pglToolExecutionError): self.lastResult = error.result
+            if recorder is not None and recorder.actionID is not None: raise
+            pglMessages.warning(f"neuropythy atlas stopped: {type(error).__name__}: {error}")
+            return None

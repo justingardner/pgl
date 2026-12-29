@@ -1849,6 +1849,39 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
             return False
 
     # =====================================================================
+    # External tools there (pglActionRunnerSettings.toolReports, verifyTool, installTool and configureTool)
+    # =====================================================================
+    @classmethod
+    def _toolTarget(cls, host, settingsName):
+        """(host, commit, facts) when the other computer has this computer's latest commit and its runs' environment, where its external
+        tools are checked, configured and installed; raises ValueError saying what to do otherwise."""
+        host = cls._resolveHost(host, settingsName)
+        if host is None: raise ValueError("Say which computer the runner runs on (Computer, in Action runners).")
+        commit = cls._localCommit()
+        if commit is None: raise ValueError("PGL here is not a git checkout, so the code the tools are checked with cannot be sent there.")
+        facts = cls._remoteFacts(host, commit)
+        if not (facts.get("checkout") and facts.get("env")):
+            raise ValueError(f"{host} does not have this computer's commit {commit[:7]} and its runs' environment yet: Setup (in Action runners) makes them.")
+        return host, commit, facts
+
+    # =====================================================================
+    @classmethod
+    def _toolPython(cls, host, commit, code, *, timeout=600):
+        """Run Python code on the other computer with commit's checkout and runs' environment. Returns (exit status, what it printed)."""
+        script = cls._codePrelude(commit) + 'cd "$runner/code/$1" || exit 3\nPYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"\n'
+        result = cls._remote(host, script, [commit, code], timeout=timeout)
+        return result.returncode, (result.stdout or "") + (result.stderr or "")
+
+    # =====================================================================
+    @classmethod
+    def _toolJSON(cls, host, commit, code):
+        """The value Python code prints there as a line "PGLJSON <json>" (see _toolPython); raises RuntimeError if it prints none."""
+        status, output = cls._toolPython(host, commit, code, timeout=120)
+        for line in output.splitlines():
+            if line.startswith("PGLJSON "): return json.loads(line[len("PGLJSON "):])
+        raise RuntimeError(output.strip()[-1500:] or f"exit status {status}")
+
+    # =====================================================================
     @classmethod
     def _shellChecks(cls, host, commit, facts, **options):
         """verify()'s checks from the facts read over SSH: (ok True/False/None (not checked), what, found, what to do). options: verify()'s."""
@@ -2171,6 +2204,146 @@ class pglActionRunnerSettings(pglTraitSettings):
         options = {"partition": self.partition} if self.runsOn == self.SHERLOCK else {}
         return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, ask=ask, **options)
 
+    ################################################################
+    # External tools where runs run: their status, verify, install and configure (pgl.externalTools() and the database viewer's
+    # External tools call these, as a notebook does)
+    ################################################################
+    @staticmethod
+    def _toolClass(toolName):
+        """The external tool (a pglExternalTool subclass) named toolName (e.g. "freesurfer"); ValueError if PGL has none of that name."""
+        from .pglExternalTools import pglExternalTool
+        tools = pglExternalTool.registeredTools()
+        if toolName not in tools: raise ValueError(f"PGL has no external tool {toolName!r}; it has {', '.join(tools)}.")
+        return tools[toolName]
+
+    # =====================================================================
+    def _toolTarget(self):
+        """(host, commit, facts) of a runner on another computer (see pglActionRunnerSSH._toolTarget)."""
+        return self.runnerClass()._toolTarget(self.runnerHost(self._checkWith()), self._checkWith())
+
+    # =====================================================================
+    def toolReports(self, toolName):
+        """The saved status of each installation of an external tool where runs run (pglExternalTool.status there, without launching
+        it): a list of report dicts (available, status, version, location, diagnostic, isDefault, checkedAt, ...); [] when none is configured.
+        On another computer, read over SSH with the runs' environment there (Setup makes it). Raises if it cannot be read."""
+        toolClass = self._toolClass(toolName)
+        if self.runsOn == self.LOCAL: return toolClass.status(printOutput=False)
+        host, commit, _ = self._toolTarget()
+        code = ("import json; from pgl.pglExternalTools import pglExternalTool; tool = pglExternalTool.registeredTools().get(" + repr(toolName) + "); "
+                "print('PGLJSON ' + json.dumps(None if tool is None else tool.status(printOutput=False), default=str))")
+        reports = self.runnerClass()._toolJSON(host, commit, code)
+        if reports is None: raise ValueError(f"PGL on {host} (commit {commit[:7]}) has no external tool {toolName!r}: commit the code that adds it here, then Setup sends it.")
+        return reports
+
+    # =====================================================================
+    def toolStatusText(self, toolName):
+        """A few lines saying an external tool's status where runs run (toolReports): its default installation's status, version and location."""
+        from datetime import datetime
+        try:
+            reports = self.toolReports(toolName)
+        except Exception as error:
+            return f"Could not read its status on {self.name}: {pglMessages.formatError(error)}"
+        label = self._toolClass(toolName).toolLabel or toolName
+        report = next((report for report in reports if report.get("isDefault")), reports[0] if reports else None)
+        if report is None: return f"{label} is not configured on {self.name}.\nVerify looks for it; Install installs it."
+        checked = report.get("checkedAt")
+        try: checked = datetime.fromisoformat(str(checked)).astimezone().strftime("%b %d, %Y %H:%M") if checked else None
+        except ValueError: pass
+        first = f"{label} on {self.name}: {report.get('status') or ('Available' if report.get('available') else 'Not available')}" + (f" (checked {checked})" if checked else " (not checked yet: Verify checks it)")
+        lines = [first]
+        if report.get("version"): lines.append(f"Version: {report['version']}")
+        if report.get("location"): lines.append(f"Location: {report['location']}")
+        if not report.get("available") and report.get("diagnostic"): lines.append(str(report["diagnostic"]).splitlines()[0])
+        others = len(reports) - 1
+        if others > 0: lines.append(f"(and {others} other installation{'s' if others > 1 else ''})")
+        return "\n".join(lines)
+
+    # =====================================================================
+    def verifyTool(self, toolName, ask=None):
+        """Check an external tool where runs run (pglExternalTool.validate there, which launches it and saves what it finds), printing
+        what it finds. Returns whether its default installation is available."""
+        toolClass = self._toolClass(toolName)
+        label = toolClass.toolLabel or toolName
+        if self.runsOn == self.LOCAL:
+            pglMessages.print(f"Checking {label} on this computer …")
+            toolClass.validate(verbose=True)
+            return any(report.get("available") and report.get("isDefault") for report in toolClass.status(printOutput=False))
+        host, commit, _ = self._toolTarget()
+        pglMessages.print(f"Checking {label} on {host} …")
+        code = ("import sys; from pgl.pglExternalTools import pglExternalTool; tool = pglExternalTool.registeredTools().get(" + repr(toolName) + "); "
+                "sys.exit(3) if tool is None else tool.validate(verbose=True); "
+                "sys.exit(0 if any(report.get('available') and report.get('isDefault') for report in tool.status(printOutput=False)) else 1)")
+        status, output = self.runnerClass()._toolPython(host, commit, code)
+        for line in output.rstrip().splitlines(): pglMessages.print(f"  {line}")
+        if status == 3: pglMessages.print(f"PGL on {host} (commit {commit[:7]}) has no external tool {toolName!r}: commit the code that adds it here, then Setup sends it.")
+        return status == 0
+
+    # =====================================================================
+    def installTool(self, toolName, ask=True):
+        """Install an external tool where runs run, asking first (ask: True asks at the keyboard, False does not ask, a function asks
+        ask(question)). Here, the tool's own install(); on another computer, the way Setup installs it (into the runs' environment there,
+        or the tool's own install() run there), showing its output. Then verify it. Returns whether its default installation is available."""
+        toolClass = self._toolClass(toolName)
+        label = toolClass.toolLabel or toolName
+        if self.runsOn == self.LOCAL:
+            if not pglActionRunnerSSH._confirm(ask, f"Install {label} on this computer?"): return False
+            self._installHere(toolClass, ask)
+            return self.verifyTool(toolName)
+        host, commit, facts = self._toolTarget()
+        runnerClass = self.runnerClass()
+        install = runnerClass._toolInstaller(toolName, facts)
+        if install is None:
+            # the tool's own install(), answering yes to the questions it asks (they were asked here, once)
+            install = (f"Run {label}'s own installer there", "import builtins; builtins.input = lambda prompt='': (print(prompt + 'y'), 'y')[1]; "
+                       "from pgl.pglExternalTools import pglExternalTool; pglExternalTool.registeredTools()[" + repr(toolName) + "]().install()")
+        description, code = install
+        if not pglActionRunnerSSH._confirm(ask, f"Install {label} on {host}? {description}."): return False
+        runnerClass._remoteJob(host, runnerClass._toolScript(commit), [commit, code], f"Installing {label}")
+        return self.verifyTool(toolName)
+
+    # =====================================================================
+    @staticmethod
+    def _installHere(toolClass, ask):
+        """Run a tool's install() on this computer, asking its questions with ask (as installTool does) rather than at the keyboard."""
+        import builtins
+        import inspect
+        tool = toolClass()
+        options = {"confirm": False} if "confirm" in inspect.signature(tool.install).parameters else {}
+        original = builtins.input
+        if callable(ask) or ask is False:
+            builtins.input = lambda prompt="": "y" if pglActionRunnerSSH._confirm(ask, str(prompt).strip()) else "n"
+        try:
+            tool.install(**options)
+        finally:
+            builtins.input = original
+
+    # =====================================================================
+    def configureTool(self, toolName):
+        """Edit an external tool's settings where runs run (its installations and their folders) in the tool's settings dialog
+        (pglExternalTool.configure). On another computer, a copy of its tool settings is edited here and written back there (paths are
+        that computer's). Returns whether they changed."""
+        import tempfile
+        toolClass = self._toolClass(toolName)
+        if self.runsOn == self.LOCAL:
+            before = toolClass._readToolSettings(toolClass._toolSettingsPath())
+            toolClass.configure()
+            return toolClass._readToolSettings(toolClass._toolSettingsPath()) != before
+        host, commit, _ = self._toolTarget()
+        runnerClass = self.runnerClass()
+        code = "import json; from pgl.pglExternalTools import pglExternalTool as tool; print('PGLJSON ' + json.dumps(tool._readToolSettings(tool._toolSettingsPath()), default=str))"
+        document = runnerClass._toolJSON(host, commit, code)
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / "tools.json"
+            copy.write_text(json.dumps(document, indent=4), encoding="utf-8")
+            toolClass.configure(configFile=copy)
+            edited = json.loads(copy.read_text(encoding="utf-8"))
+        if edited == document: return False
+        code = ("import json; from pgl.pglExternalTools import pglExternalTool as tool; tool._writeToolSettings(tool._toolSettingsPath(), json.loads(" + repr(json.dumps(edited)) + ")); "
+                "print('PGLJSON true')")
+        runnerClass._toolJSON(host, commit, code)
+        pglMessages.message(f"Saved {toolClass.toolLabel or toolName}'s settings on {host}.")
+        return True
+
     # =====================================================================
     def storePassword(self, password):
         """Log in where runs run with password (and Duo, for Sherlock) and, once that works, save it in the keychain (see
@@ -2207,6 +2380,81 @@ class pglActionRunnerSettingsList(pglTraitSettings):
     def __init__(self, settingsList=None):
         super().__init__()
         self.settingsList = list(settingsList) if settingsList else pglActionRunnerSettings.starters()
+
+
+###########################################################################
+# External tools: a dialog for each, on any action runner, and one listing them
+###########################################################################
+class pglExternalToolSettings(pglTraitSettings):
+    """One external tool on an action runner: its status there, and Install, Configure and Verify, which call the runner settings'
+    installTool, configureTool and verifyTool (as a notebook does). pgl.externalTools() and the database viewer's External tools open it
+    (pglExternalToolSettings.open("freesurfer") opens one)."""
+    toolName = Unicode("", visible=False, help="The tool (its pglExternalTool toolName)")
+    runner = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Action runner: {}", traitDisplayName="Action runner", help="Where the tool is installed, configured and verified: one of the action runners (this computer, another computer over SSH, or Sherlock; Action runners in the database viewer edits them)")
+    status = Unicode("", statusFunction="statusText", statusOn=["runner"], fullWidth=True, traitDisplayName="Status", help="The tool's saved status on that action runner (read there; Verify checks it again)")
+    installButton = Bool(False, isButton=True, runFunction="install", traitDisplayName="Install", help="Install the tool on that action runner (asking first), in a window showing what it does, then verify it")
+    configureButton = Bool(False, isButton=True, clickFunction="configure", traitDisplayName="Configure", help="Edit the tool's settings on that action runner: its installations and their folders")
+    verifyButton = Bool(False, isButton=True, runFunction="verify", traitDisplayName="Verify", help="Check the tool on that action runner (launching it) and save what it finds, in a window showing what it finds")
+    okButtonLabel = "Done"
+
+    # =====================================================================
+    @property
+    def dialogTitle(self):
+        """The dialog window's title: the tool's name."""
+        try: return f"{pglActionRunnerSettings._toolClass(self.toolName).toolLabel or self.toolName} (external tool)"
+        except ValueError: return "External tool"
+
+    # =====================================================================
+    @classmethod
+    def open(cls, toolName, runnerName=None):
+        """Show the dialog for the tool named toolName (e.g. "freesurfer"), on the action runner runnerName (None: the default) first."""
+        from .pglDialog import pglDialogs
+        from .pglSettings import pglSettingsManager
+        pglActionRunnerSettings._toolClass(toolName)
+        names = [settings.name for settings in pglSettingsManager.getActionRunnerSettings(returnSettingsList=True)]
+        if runnerName is not None and runnerName in names: names = [runnerName] + [name for name in names if name != runnerName]
+        pglDialogs.traitsDialog(cls(toolName=toolName, runner=names))
+
+    # =====================================================================
+    def _runnerSettings(self):
+        from .pglSettings import pglSettingsManager
+        settings = pglSettingsManager.getActionRunnerSettings(self.runner[0] if self.runner else None)
+        if settings is None: raise ValueError("There is no such action runner (Action runners edits them).")
+        return settings
+
+    # =====================================================================
+    def statusText(self):
+        return self._runnerSettings().toolStatusText(self.toolName)
+
+    # =====================================================================
+    def install(self, ask=True):
+        return self._runnerSettings().installTool(self.toolName, ask=ask)
+
+    # =====================================================================
+    def verify(self, ask=None):
+        return self._runnerSettings().verifyTool(self.toolName)
+
+    # =====================================================================
+    def configure(self):
+        self._runnerSettings().configureTool(self.toolName)
+
+
+# =========================================================================
+def _externalToolsListClass():
+    """The class of the dialog listing PGL's external tools (pglExternalToolsList): a full width button for each tool registered
+    (pglExternalTool.registeredTools), opening its pglExternalToolSettings. Made once, as this module is imported, so the dialog's own
+    process (pglDialogs.traitsDialog) makes the same class."""
+    from .pglExternalTools import pglExternalTool
+    namespace = {"__module__": __name__, "__qualname__": "pglExternalToolsList", "okButtonLabel": "Done", "dialogTitle": "External tools",
+                 "__doc__": "PGL's external tools, a button for each: it opens the tool's dialog (status, Install, Configure, Verify on any action runner). pgl.externalTools() shows it."}
+    for name, tool in pglExternalTool.registeredTools().items():
+        label = tool.toolLabel or name
+        namespace[f"{name}Button"] = Bool(False, isButton=True, clickFunction=f"open_{name}", traitDisplayName=label, help=f"{label}: its status on each action runner, and Install, Configure and Verify there")
+        namespace[f"open_{name}"] = (lambda self, name=name: pglExternalToolSettings.open(name))
+    return type("pglExternalToolsList", (pglTraitSettings,), namespace)
+
+
+pglExternalToolsList = _externalToolsListClass()
 
 
 ###########################################################################

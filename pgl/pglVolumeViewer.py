@@ -109,27 +109,41 @@ class _pglViewerVolume:
         # each voxel's mean and sd over frames and the volume's range (statistics()), and maps computed from them (computedMap())
         self._statistics = None
         self._computedMaps = {}
+        # transforms from this volume's voxels to named spaces, e.g. {"canonical": scan2canonical} (pglMRI._viewerItem), for showing ROIs
+        self.spaces = {}
 
     # =====================================================================
     @classmethod
-    def fromFile(cls, path, *, name=None, sourcePath=None):
+    def fromFile(cls, path, *, name=None, sourcePath=None, transforms=None, spaces=None):
         """A volume read from a NIfTI (or other NiBabel) file. Uncompressed files are memory mapped; .nii.gz reads each frame from the start of the file.
 
         sourcePath: the file to show in the header when path is a working copy of it (e.g. an uncompressed copy in the cache).
+        transforms: the qform and sform to use instead of the file's ({"qform", "qformCode", "sform", "sformCode"}, millimeters):
+        for a session's scan, its pglMRIScan.getTransforms() (pglMRI._viewerItem), so the viewer shows where the session puts it
+        (e.g. its sform after mriAlignToCanonical), not the acquisition file's header.
+        spaces: transforms from its voxels to named spaces ({"canonical": scan2canonical}), where ROIs in those spaces are shown.
         """
         import nibabel
         path = Path(path).expanduser()
         image = nibabel.load(str(path))
         shown = Path(sourcePath) if sourcePath is not None else path
-        return cls.fromImage(image, name=name or _stripNifti(shown.name), path=str(shown))
+        volume = cls.fromImage(image, name=name or _stripNifti(shown.name), path=str(shown), transforms=transforms)
+        volume.spaces = {space: np.asarray(matrix, dtype=float) for space, matrix in (spaces or {}).items() if matrix is not None}
+        return volume
 
     # =====================================================================
     @classmethod
-    def fromImage(cls, image, *, name="volume", path=None):
-        """A volume from a NiBabel image (its data is read lazily, one frame at a time)."""
+    def fromImage(cls, image, *, name="volume", path=None, transforms=None):
+        """A volume from a NiBabel image (its data is read lazily, one frame at a time). transforms: as fromFile."""
         header = image.header
-        qform, qformCode = image.get_qform(coded=True) if hasattr(image, "get_qform") else (None, 0)
-        sform, sformCode = image.get_sform(coded=True) if hasattr(image, "get_sform") else (None, 0)
+        if transforms is not None:
+            qform, qformCode = transforms.get("qform"), transforms.get("qformCode") or 0
+            sform, sformCode = transforms.get("sform"), transforms.get("sformCode") or 0
+            if qform is None: qformCode = 0
+            if sform is None: sformCode = 0
+        else:
+            qform, qformCode = image.get_qform(coded=True) if hasattr(image, "get_qform") else (None, 0)
+            sform, sformCode = image.get_sform(coded=True) if hasattr(image, "get_sform") else (None, 0)
         if qform is None and sform is None: qform, qformCode = image.affine, 0
         zooms = header.get_zooms()
         trSeconds = None
@@ -1314,8 +1328,13 @@ class pglVolumeViewer(QDialog):
     _openViewers = set()
 
     # =====================================================================
-    def __init__(self, volumes, *, names=None, title=None, parent=None):
+    def __init__(self, volumes, *, names=None, title=None, parent=None, rois=None):
         super().__init__(parent)
+        # ROIs that can be drawn over the scans: [{group, name, label, color, coords (its voxels), space, roi2space}] (pglMRI._viewerROIs);
+        # those shown, by index, their opacity, and (cached) each ROI's voxels in each scan and each scan's label volume of the ROIs shown
+        self.rois = list(rois or [])
+        self.roiShown, self.roiAlpha = set(), 0.5
+        self._roiVoxels, self._roiLabels = {}, {}
         if not isinstance(volumes, (list, tuple)): volumes = [volumes]
         names = list(names or [])
         self.volumes = [self.asVolume(volume, names[index] if index < len(names) else None) for index, volume in enumerate(volumes)]
@@ -1373,7 +1392,7 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     @classmethod
-    def open(cls, volumes, *, names=None, title=None):
+    def open(cls, volumes, *, names=None, title=None, rois=None):
         """Show a viewer. Without a running Qt application (e.g. from a script), this waits until the window is closed.
 
         Example:
@@ -1382,7 +1401,7 @@ class pglVolumeViewer(QDialog):
         app = QApplication.instance()
         created = app is None
         if created: app = QApplication([])
-        viewer = cls(volumes, names=names, title=title)
+        viewer = cls(volumes, names=names, title=title, rois=rois)
         viewer.setAttribute(Qt.WA_DeleteOnClose, True)
         # keep a reference while the window is open, since nothing else may
         cls._openViewers.add(viewer)
@@ -1394,7 +1413,7 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     @classmethod
-    def openFiles(cls, files, *, names=None, sourcePaths=None, title=None):
+    def openFiles(cls, files, *, names=None, sourcePaths=None, title=None, transforms=None, spaces=None, rois=None):
         """Show a viewer of NIfTI files without blocking the caller.
 
         With a Qt application in this process (e.g. the database viewer, or
@@ -1403,22 +1422,55 @@ class pglVolumeViewer(QDialog):
 
         names: a name for each file. sourcePaths: the file to show in the
         header for each, when files are working copies (e.g. uncompressed copies in the cache).
+        transforms: for each file, the qform and sform to show it with instead of the file's (see _pglViewerVolume.fromFile), or None.
+        spaces: for each file, transforms from its voxels to named spaces ({"canonical": scan2canonical}), or None.
+        rois: ROIs that can be drawn over the scans (pglMRI._viewerROIs), each shown in the scans with a transform to its space.
         """
-        import os, subprocess, sys
+        import json, os, subprocess, sys, tempfile
         files = [str(file) for file in files]
         names = list(names) if names is not None else [_stripNifti(Path(file).name) for file in files]
         sourcePaths = [str(path) for path in sourcePaths] if sourcePaths is not None else list(files)
+        transforms = list(transforms) if transforms is not None else [None] * len(files)
+        spaces = list(spaces) if spaces is not None else [None] * len(files)
         if QApplication.instance() is not None:
-            volumes = [_pglViewerVolume.fromFile(file, name=name, sourcePath=source) for file, name, source in zip(files, names, sourcePaths)]
-            return cls.open(volumes, title=title)
+            volumes = [_pglViewerVolume.fromFile(file, name=name, sourcePath=source, transforms=transform, spaces=space) for file, name, source, transform, space in zip(files, names, sourcePaths, transforms, spaces)]
+            return cls.open(volumes, title=title, rois=rois)
         # a child process: the caller (e.g. a notebook) keeps running, and needs no Qt event loop.
         # It imports this same checkout, as the caller may have found it through sys.path
         command = [sys.executable, "-m", "pgl.pglVolumeViewer"] + (["--title", title] if title else [])
-        for file, name, source in zip(files, names, sourcePaths): command += ["--file", file, "--name", name, "--source", source]
+        def encode(transform):
+            if transform is None: return "null"
+            return json.dumps({key: (np.asarray(value).tolist() if key in ("qform", "sform") and value is not None else value) for key, value in transform.items() if key in ("qform", "qformCode", "sform", "sformCode")})
+        for file, name, source, transform, space in zip(files, names, sourcePaths, transforms, spaces):
+            command += ["--file", file, "--name", name, "--source", source, "--transforms", encode(transform),
+                        "--spaces", json.dumps({key: np.asarray(value).tolist() for key, value in (space or {}).items() if value is not None})]
+        if rois:
+            # the ROIs in a file of their own (read and removed by the viewer's process)
+            handle, roiFile = tempfile.mkstemp(prefix="pgl-rois-", suffix=".npz")
+            os.close(handle)
+            cls._writeROIs(roiFile, rois)
+            command += ["--rois", roiFile]
         environment = os.environ.copy()
         packageRoot = str(Path(__file__).resolve().parent.parent)
         environment["PYTHONPATH"] = os.pathsep.join(filter(None, (packageRoot, environment.get("PYTHONPATH"))))
         return subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL)
+
+    # =====================================================================
+    @staticmethod
+    def _writeROIs(path, rois):
+        """Save ROIs (as pglMRI._viewerROIs gives them) to an .npz file for a viewer in another process (_readROIs)."""
+        import json
+        described = [{key: (np.asarray(value).tolist() if key == "roi2space" else value) for key, value in roi.items() if key != "coords"} for roi in rois]
+        np.savez_compressed(path, described=json.dumps(described), **{f"coords{index}": np.asarray(roi["coords"]) for index, roi in enumerate(rois)})
+
+    # =====================================================================
+    @staticmethod
+    def _readROIs(path):
+        """The ROIs saved by _writeROIs."""
+        import json
+        with np.load(path) as stored:
+            described = json.loads(str(stored["described"]))
+            return [{**roi, "roi2space": np.asarray(roi["roi2space"], dtype=float), "coords": stored[f"coords{index}"]} for index, roi in enumerate(described)]
 
     # =====================================================================
     @property
@@ -1536,9 +1588,14 @@ class pglVolumeViewer(QDialog):
         def toggle(text, tip, checked):
             button = QToolButton(); button.setText(text); button.setCheckable(True); button.setChecked(checked); button.setToolTip(tip)
             return button
+        # ROIs: a menu of the ROIs given (by group), each checked to draw it as colored, half-transparent voxels
+        self.roiButton = QToolButton(); self.roiButton.setText("ROIs  ▾"); self.roiButton.setPopupMode(QToolButton.InstantPopup)
+        self.roiButton.setToolTip("Draw ROIs over the scan as colored, half-transparent voxels")
+        self.roiButton.setVisible(bool(self.rois))
+        self.buildROIMenu()
         self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
         self.headerButton = toggle("Header", "Show the scan's header, qform and sform, and alignment tools", False)
-        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlaySelector) + self.overlayControls: bar.addWidget(widget)
+        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlaySelector) + self.overlayControls + (self.roiButton,): bar.addWidget(widget)
         # the overlay's colormap and opacity are greyed out until an overlay is chosen (always there, so the bar keeps its width)
         for widget in self.overlayControls: widget.setEnabled(False)
         bar.addStretch(1)
@@ -2245,6 +2302,7 @@ class pglVolumeViewer(QDialog):
                 text += f"   {label} {overlayValue:>7.4g}" if np.isfinite(overlayValue) else f"   {label} {'—':>7s}"
             elif vol.nFrames <= 1: text += f"   {label} needs a scan of several frames"
             else: text += f"   {label} computing…"
+        text += self.roiText(voxel)
         if self.message: text += f"   ·   {self.message}"
         self.infoLine.setText(text)
 
@@ -2266,7 +2324,7 @@ class pglVolumeViewer(QDialog):
         vol = self.vol
         geometry = vol.sliceGeometry(view)
         plane = _pglViewerVolume.cutSlice(vol.frame(self.frameIndex()), geometry, self.cursor[geometry["kS"]])
-        image = _withOverlay(_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), self.overlayPlane(geometry))
+        image = self.overlaid(_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), geometry)
         widget = self.sliceViews[view]
         widget.showCrosshair = self.crosshair
         widget.setContent(image, geometry["pixelSize"], _pglViewerVolume.voxelToPixel(geometry, self.cursor), geometry["letters"],
@@ -2299,7 +2357,7 @@ class pglVolumeViewer(QDialog):
             geometry = vol.sliceGeometry(view)
             plane = _pglViewerVolume.cutSlice(frame, geometry, self.cursor[geometry["kS"]])
             col, row = _pglViewerVolume.voxelToPixel(geometry, self.cursor)
-            image = _withOverlay(_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), self.overlayPlane(geometry))
+            image = self.overlaid(_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), geometry)
             planes[view] = (image, corners[view], (col + 0.5, row + 0.5))
         self.view3D.showCrosshair = self.crosshair
         self.view3D.setContent(planes, extent, (cx, cy, cz), "3D")
@@ -2326,8 +2384,7 @@ class pglVolumeViewer(QDialog):
         if self.mode == "slices":
             frame = vol.frame(self.frameIndex())
             slices = self.montageSlices()
-            tiles = [_withOverlay(_toImage(_pglViewerVolume.cutSlice(frame, geometry, index), window, self.colormap, self.gamma), self.overlayPlane(geometry, index))
-                     for index in slices]
+            tiles = [self.overlaid(_toImage(_pglViewerVolume.cutSlice(frame, geometry, index), window, self.colormap, self.gamma), geometry, index) for index in slices]
             current = slices.index(self.cursor[geometry["kS"]]) if self.cursor[geometry["kS"]] in slices else None
             self.montageNote.setText(f"{len(slices)} of {geometry['nS']} {view} slices")
             self.montage.setTiles(tiles, [str(index) for index in slices], geometry["pixelSize"], current, cursorPixel,
@@ -2340,14 +2397,14 @@ class pglVolumeViewer(QDialog):
                 series = self._frameSeries[key]
             frames = self.montageFrames()
             # the overlay is the same for every frame (a computed map, or the other scan's frame shown)
-            overlay = self.overlayPlane(geometry)
+            overlay, roiOverlay = self.overlayPlane(geometry), self.roiPlane(geometry)
             tiles = []
             for index in frames:
                 plane = series[index]
                 if geometry["kH"] < geometry["kV"]: plane = plane.T
                 if geometry["flipH"]: plane = plane[:, ::-1]
                 if geometry["flipV"]: plane = plane[::-1, :]
-                tiles.append(_withOverlay(_toImage(plane, window, self.colormap, self.gamma), overlay))
+                tiles.append(_withOverlay(_withOverlay(_toImage(plane, window, self.colormap, self.gamma), overlay), roiOverlay))
             current = frames.index(self.frameIndex()) if self.frameIndex() in frames else None
             self.montageNote.setText(f"{len(frames)} of {vol.nFrames} frames")
             self.montage.setTiles(tiles, [str(index) for index in frames], geometry["pixelSize"], current, cursorPixel,
@@ -2390,6 +2447,102 @@ class pglVolumeViewer(QDialog):
         if isinstance(self.overlayChoice, str): plane = _pglViewerVolume.cutSlice(self.computedMap()[0], geometry, sliceIndex)
         else: plane = self.resampledPlane(self.volumes[self.overlayChoice], geometry, sliceIndex)
         return _toOverlayImage(plane, shown[0], self.overlayColormap, self.overlayAlpha)
+
+    # =====================================================================
+    def overlaid(self, image, geometry, sliceIndex=None):
+        """A slice's image with the overlay and the ROIs shown drawn over it."""
+        return _withOverlay(_withOverlay(image, self.overlayPlane(geometry, sliceIndex)), self.roiPlane(geometry, sliceIndex))
+
+    # ++++++++++++++++++++++++++++++++ ROIs +++++++++++++++++++++++++++++++++
+    # =====================================================================
+    def buildROIMenu(self):
+        """The ROIs menu: Show all and Hide all, then a submenu for each group with its ROIs (a color swatch beside each), checked when shown."""
+        from PySide6.QtGui import QAction, QIcon, QPixmap
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self.roiButton)
+        menu.addAction("Show all", lambda: self.setROIsShown(range(len(self.rois))))
+        menu.addAction("Hide all", lambda: self.setROIsShown(()))
+        menu.addSeparator()
+        groups = {}
+        for index, roi in enumerate(self.rois): groups.setdefault(roi["group"], []).append(index)
+        self.roiActions = {}
+        for group, indices in groups.items():
+            submenu = menu.addMenu(group)
+            submenu.addAction("Show all", lambda indices=indices: self.setROIsShown(self.roiShown | set(indices)))
+            submenu.addAction("Hide all", lambda indices=indices: self.setROIsShown(self.roiShown - set(indices)))
+            submenu.addSeparator()
+            for index in indices:
+                roi = self.rois[index]
+                swatch = QPixmap(12, 12)
+                swatch.fill(QColor.fromRgbF(*[float(value) for value in roi["color"][:3]]))
+                action = QAction(QIcon(swatch), roi["name"] + (f"  ({roi['label']})" if roi.get("label") and roi["label"] != roi["name"] else ""), submenu)
+                action.setCheckable(True)
+                action.toggled.connect(lambda checked, index=index: self.setROIsShown(self.roiShown | {index} if checked else self.roiShown - {index}))
+                submenu.addAction(action)
+                self.roiActions[index] = action
+        self.roiButton.setMenu(menu)
+
+    # =====================================================================
+    def setROIsShown(self, indices):
+        """Show the ROIs at indices (of self.rois), and only those."""
+        self.roiShown = set(indices)
+        for index, action in self.roiActions.items():
+            with QSignalBlocker(action): action.setChecked(index in self.roiShown)
+        self.roiButton.setText(f"ROIs ({len(self.roiShown)})  ▾" if self.roiShown else "ROIs  ▾")
+        self.render()
+        self.updateInfo()
+
+    # =====================================================================
+    def roiVoxels(self, roiIndex, volumeIndex):
+        """The voxels of a scan an ROI falls in, through roi2scan = inv(scan2space) · roi2space (made here, as pglMRIROI.getScanCoords makes
+        it, with pglMRIROI.xformCoords); None when the scan has no transform to the ROI's space."""
+        key = (roiIndex, volumeIndex)
+        if key not in self._roiVoxels:
+            from .pglMRI import pglMRIROI
+            roi, volume = self.rois[roiIndex], self.volumes[volumeIndex]
+            scan2space = volume.spaces.get(roi["space"])
+            self._roiVoxels[key] = None if scan2space is None else pglMRIROI.xformCoords(roi["coords"], np.linalg.inv(scan2space) @ roi["roi2space"], volume.shape3)
+        return self._roiVoxels[key]
+
+    # =====================================================================
+    def roiLabels(self):
+        """The shown scan's volume of the ROIs shown (0 outside them, else 1 + the ROI's index; later ROIs drawn over earlier ones), or None."""
+        if not self.roiShown: return None
+        shown = tuple(sorted(self.roiShown))
+        cached = self._roiLabels.get(self.scanIndex)
+        if cached is not None and cached[0] == shown: return cached[1]
+        labels = np.zeros(self.vol.shape3, dtype=np.int16)
+        for index in shown:
+            voxels = self.roiVoxels(index, self.scanIndex)
+            if voxels is not None and len(voxels): labels[tuple(voxels.T)] = index + 1
+        self._roiLabels[self.scanIndex] = (shown, labels)
+        return labels
+
+    # =====================================================================
+    def roiPlane(self, geometry, sliceIndex=None):
+        """The ROIs shown in a slice (the cursor's, or sliceIndex) as an image to draw over the scan's: each ROI's voxels in its color, half transparent; or None."""
+        labels = self.roiLabels()
+        if labels is None: return None
+        if sliceIndex is None: sliceIndex = self.cursor[geometry["kS"]]
+        plane = _pglViewerVolume.cutSlice(labels, geometry, sliceIndex)
+        if not plane.any(): return None
+        colors = np.zeros((len(self.rois) + 1, 4), dtype=np.uint8)
+        for index, roi in enumerate(self.rois): colors[index + 1] = [int(round(255 * float(value))) for value in roi["color"][:3]] + [int(round(255 * self.roiAlpha))]
+        rgba = colors[plane]
+        # Qt's ARGB32 is BGRA in memory on little-endian machines
+        bgra = np.ascontiguousarray(rgba[..., [2, 1, 0, 3]])
+        height, width = plane.shape
+        return QImage(bgra.data, width, height, bgra.strides[0], QImage.Format_ARGB32).copy()
+
+    # =====================================================================
+    def roiText(self, voxel):
+        """For the info line: the ROIs shown at a voxel of the shown scan, or why the shown scan cannot show them."""
+        if not self.roiShown: return ""
+        missing = sorted({self.rois[index]["space"] for index in self.roiShown if self.vol.spaces.get(self.rois[index]["space"]) is None})
+        if missing: return f"   ROIs: this scan is not aligned to {' or '.join(missing)} space"
+        labels = self.roiLabels()
+        index = int(labels[tuple(voxel)]) - 1
+        return f"   ROI {self.rois[index]['group']}.{self.rois[index]['name']}" if index >= 0 else ""
 
     # =====================================================================
     def resampledPlane(self, other, geometry, sliceIndex):
@@ -2695,6 +2848,9 @@ if __name__ == "__main__":
     parser.add_argument("--file", action="append", default=[])
     parser.add_argument("--name", action="append", default=[])
     parser.add_argument("--source", action="append", default=[])
+    parser.add_argument("--transforms", action="append", default=[], help="JSON qform and sform for the --file before it (null for the file's own)")
+    parser.add_argument("--spaces", action="append", default=[], help="JSON transforms from the --file before it to named spaces, e.g. {\"canonical\": [[...]]}")
+    parser.add_argument("--rois", help="ROIs to offer, saved by pglVolumeViewer._writeROIs (the file is removed once read)")
     parser.add_argument("--title")
     arguments = parser.parse_args()
     files = arguments.paths + arguments.file
@@ -2702,12 +2858,21 @@ if __name__ == "__main__":
     names = [_stripNifti(Path(file).name) for file in arguments.paths] + (arguments.name or [_stripNifti(Path(file).name) for file in arguments.file])
     sources = list(arguments.paths) + (arguments.source or list(arguments.file))
     if not (len(names) == len(sources) == len(files)): parser.error("give a --name and --source for every --file, or none")
+    import json
+    transforms = [None] * len(arguments.paths) + ([json.loads(text) for text in arguments.transforms] or [None] * len(arguments.file))
+    if len(transforms) != len(files): parser.error("give --transforms for every --file, or none")
+    spaces = [None] * len(arguments.paths) + ([json.loads(text) for text in arguments.spaces] or [None] * len(arguments.file))
+    if len(spaces) != len(files): parser.error("give --spaces for every --file, or none")
     app = QApplication(sys.argv)
     try:
-        volumes = [_pglViewerVolume.fromFile(file, name=name, sourcePath=source) for file, name, source in zip(files, names, sources)]
+        volumes = [_pglViewerVolume.fromFile(file, name=name, sourcePath=source, transforms=transform, spaces=space) for file, name, source, transform, space in zip(files, names, sources, transforms, spaces)]
+        rois = None
+        if arguments.rois:
+            rois = pglVolumeViewer._readROIs(arguments.rois)
+            Path(arguments.rois).unlink(missing_ok=True)
     except Exception as error:
         pglMessages.warning(f"Volume viewer could not read the images: {pglMessages.formatError(error)}")
         sys.exit(1)
-    viewer = pglVolumeViewer.open(volumes, title=arguments.title)
+    viewer = pglVolumeViewer.open(volumes, title=arguments.title, rois=rois)
     viewer.finished.connect(app.quit)
     sys.exit(app.exec())

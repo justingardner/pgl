@@ -65,6 +65,43 @@ class _pglSurfaceReconstruction:
                     + tuple(f"label/{hemi}.{name}" for name in ("aparc.annot", "aparc.DKTatlas.annot", "aparc.a2009s.annot", "cortex.label") for hemi in ("lh", "rh")),
     }
     requiredFiles = {"anatomy": ("mri/orig.mgz",), "segmentation": ("mri/aseg.mgz",), "surfaces": ("surf/lh.white", "surf/rh.white", "surf/lh.pial", "surf/rh.pial")}
+    # the options the command line is made from: grayed while the command is edited freely (commandFrom metadata of command)
+    commandOptions = ["threads", "highResolution", "extraArguments"]
+
+    ################################################################
+    # The command line
+    ################################################################
+    @staticmethod
+    def _commandHelp(tool, program):
+        return (f"The {tool} command line that runs. It follows the options below as they change; check Free edit to edit it as text instead "
+                f"(the options are then not used), and uncheck it to drop the edits. Placeholders are filled in where it runs: {{input}} (the input scan), "
+                f"{{subjects}} (the subjects folder), {{subject}} (the session's subject ID, else \"subject\"), {{threeTesla}} (the 3T atlas when the scan "
+                f"was made at 3 T, from its MagneticFieldStrength) and, when those options are None, {{threads}} (every CPU thread there) and the resolution "
+                f"(sub-millimeter when the input voxels are smaller than 0.95 mm). None: the command the options make ({program}).")
+
+    # ==============================================================
+    def optionsCommand(self):
+        """The command line the options make, with placeholders for values decided where it runs (what the dialog shows until it is edited)."""
+        raise NotImplementedError
+
+    # ==============================================================
+    def getCommand(self):
+        """The command line that runs: command when edited freely, else the one the options make."""
+        return self.command if self.command is not None else self.optionsCommand()
+
+    # ==============================================================
+    def getResolutionLabels(self, traitName, values):
+        """The highResolution dropdown's labels (its itemLabelsFunction): None, True and False."""
+        return [{None: "Automatic (sub-millimeter when the input voxels are under 0.95 mm)", True: "Sub-millimeter (the input's voxel size)", False: "1 mm"}[value] for value in values]
+
+    # ==============================================================
+    @staticmethod
+    def _sessionSubject(session):
+        """The FreeSurfer subject folder's name for a session: its subject ID (letters, digits, ., _ and -), else "subject"."""
+        import re
+        subjectID = session.subjectID
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(subjectID)).strip("._") if subjectID else ""
+        return name or "subject"
 
     # ==============================================================
     def _plan(self, session):
@@ -91,7 +128,13 @@ class _pglSurfaceReconstruction:
         voxel = [float(value) for value in (summary["voxelDims"] or [1.0, 1.0, 1.0])[:3]]
         highResolution = min(voxel) < 0.95 if self.highResolution is None else bool(self.highResolution)
         name = (scans[index].name or f"Scan {index}").replace("\n", " ").replace("\r", " ").split(": ")[0]
-        return {"scanIndex": index, "scanUUID": scans[index].uuid, "name": name, "source": source, "shape": [int(value) for value in dims[:3]], "voxelMM": voxel, "highResolution": highResolution}
+        # the subject: the one the command names, the session's subject ID for {subject}
+        subject = self._toolClass().commandSubject(self.getCommand(), self._sessionSubject(session))
+        if not subject: raise ValueError(f"The {self._toolClass().toolLabel} command must name its subject ({' or '.join(self._toolClass().subjectFlags)}).")
+        # the 3T atlas for a scan made at 3 T (its MagneticFieldStrength), for {threeTesla}
+        fieldStrength = scans[index].getFieldStrength()
+        return {"scanIndex": index, "scanUUID": scans[index].uuid, "name": name, "source": source, "shape": [int(value) for value in dims[:3]], "voxelMM": voxel, "highResolution": highResolution,
+                "subject": subject, "fieldStrength": fieldStrength, "threeTesla": fieldStrength is not None and 2.5 <= fieldStrength <= 3.5}
 
     # ==============================================================
     @staticmethod
@@ -106,9 +149,9 @@ class _pglSurfaceReconstruction:
             return text, pglActionsMRI.exportBIDS._anatomyKindFromText(text)
 
         def grid(scan):
-            summary = scan.getScanSummary(readHeaders=True)
-            if summary["scanDims"] is None or summary.get("qform") is None: return None
-            return [int(value) for value in summary["scanDims"][:3]], np.asarray(summary["qform"], dtype=float)
+            summary, qform = scan.getScanSummary(readHeaders=True), scan.getTransforms()["qform"]
+            if summary["scanDims"] is None or qform is None: return None
+            return [int(value) for value in summary["scanDims"][:3]], qform
 
         if kind(scans[index])[1] != ("MP2RAGE", (("inv", "2"),)): return None
         reference = grid(scans[index])
@@ -129,8 +172,11 @@ class _pglSurfaceReconstruction:
         voxel = "×".join(f"{value:g}" for value in plan["voxelMM"])
         source = {"alignmentScan": "the session's alignment scan", "alignmentScanUNI": "the UNI image of the session's alignment scan, an MP2RAGE INV2"}.get(plan["source"], "inputScan")
         pglMessages.print(f"Reconstruct scan {plan['scanIndex']}: {plan['name']} ({size}, {voxel} mm voxels; {source})")
-        pglMessages.print(f"  {'Keeps its sub-millimeter voxels' if plan['highResolution'] else 'Resampled to 1 mm voxels'}; subject {self.subjectID!r}; {details}.")
-        pglMessages.print(f"  Products: anatomy, segmentation, surfaces, freesurferSubject{' (and set as the canonical anatomy)' if self.setCanonical else ''}.")
+        field = "field strength not recorded" if plan["fieldStrength"] is None else f"{plan['fieldStrength']:g} T"
+        atlas = "the 3T atlas" if plan["threeTesla"] else "the standard atlas"
+        pglMessages.print(f"  {'Keeps its sub-millimeter voxels' if plan['highResolution'] else 'Resampled to 1 mm voxels'}; subject {plan['subject']!r}; {field}, so {atlas} where the command has {{threeTesla}}.")
+        pglMessages.print(f"  {details}")
+        pglMessages.print("  Products: anatomy, segmentation, surfaces, freesurferSubject; this becomes the canonical session (the one other sessions align to).")
 
     # ==============================================================
     def _reconstruct(self, session, tool, runReconstruction, toolVersion, settings):
@@ -142,17 +188,16 @@ class _pglSurfaceReconstruction:
         source = pglActionsMRI._resolveImageSource(session, {"schemaVersion": 1, "kind": "acquisition", "scanUUID": plan["scanUUID"]})
         workspace = session._workingFolder(tool.lower())
         subjects = workspace / "subjects"
-        result = runReconstruction(source["localPath"], subjects, plan["highResolution"], workspace)
+        result = runReconstruction(source["localPath"], subjects, plan, workspace)
         if result is None: raise RuntimeError(f"{tool} did not finish.")
-        subjectDirectory = subjects / self.subjectID
+        subjectDirectory = subjects / plan["subject"]
 
         inputRecord = {"scanIndex": plan["scanIndex"], "scanUUID": plan["scanUUID"], "name": plan["name"], "sourceStageID": source.get("sourceStageID"), "voxelMM": plan["voxelMM"], "selectedBy": plan["source"]}
-        products = self._registerProducts(session, subjectDirectory, workspace, tool=tool, toolVersion=toolVersion, inputRecord=inputRecord, highResolution=plan["highResolution"], settings=settings, invocationIDs=[result.invocationID])
+        products = self._registerProducts(session, subjectDirectory, workspace, tool=tool, toolVersion=toolVersion, inputRecord=inputRecord, highResolution=plan["highResolution"], settings=settings, invocationIDs=[result.invocationID], subjectID=plan["subject"])
 
         productIDs = {name: record["productID"] for name, record in products.items()}
-        if self.setCanonical:
-            session.mri.canonicalAnatomy = {"schemaVersion": 1, "tool": tool, "toolVersion": toolVersion, "subjectID": self.subjectID, "scanUUID": plan["scanUUID"], "productIDs": productIDs}
-        self._executionApplication.update(applicationStatus="applied", productIDs=productIDs, canonical=bool(self.setCanonical))
+        session.mri.setCanonicalSession({"schemaVersion": 1, "tool": tool, "toolVersion": toolVersion, "subjectID": plan["subject"], "scanUUID": plan["scanUUID"], "productIDs": productIDs, "setBy": type(self).__name__})
+        self._executionApplication.update(applicationStatus="applied", productIDs=productIDs, canonical=True)
         self._productIDs = productIDs
         return products
 
@@ -185,31 +230,31 @@ class _pglSurfaceReconstruction:
     # ==============================================================
     @staticmethod
     def _coordinates(subjectDirectory):
-        """The matrices of the subject's orig.mgz: voxels to scanner RAS, voxels to tkregister RAS, and tkregister to scanner RAS."""
+        """The transforms of the subject's orig.mgz: orig2scanner (FreeSurfer's vox2ras), orig2tkr (vox2ras-tkr) and tkr2scanner."""
         import nibabel as nib
         import numpy as np
 
         image = nib.load(str(subjectDirectory / "mri" / "orig.mgz"))
-        vox2ras, vox2rasTkr = image.header.get_vox2ras(), image.header.get_vox2ras_tkr()
+        orig2scanner, orig2tkr = image.header.get_vox2ras(), image.header.get_vox2ras_tkr()
         return {
             "frame": "FreeSurfer orig.mgz",
             "shape": [int(value) for value in image.shape[:3]],
-            "orientation": "".join(nib.aff2axcodes(vox2ras)),
-            "vox2ras": vox2ras.tolist(),
-            "vox2rasTkr": vox2rasTkr.tolist(),
-            "tkrToScanner": (vox2ras @ np.linalg.inv(vox2rasTkr)).tolist(),
-            "note": "Surface vertices are in tkregister RAS; scanner RAS = tkrToScanner · tkrRAS = vox2ras · inv(vox2rasTkr) · tkrRAS. Scanner RAS is the frame of the input anatomy.",
+            "orientation": "".join(nib.aff2axcodes(orig2scanner)),
+            "orig2scanner": orig2scanner.tolist(),
+            "orig2tkr": orig2tkr.tolist(),
+            "tkr2scanner": (orig2scanner @ np.linalg.inv(orig2tkr)).tolist(),
+            "note": "orig: orig.mgz voxel indices; scanner: scanner RAS (mm) of the input anatomy (FreeSurfer's vox2ras); tkr: tkregister RAS, the space of the surface vertices (vox2ras-tkr). tkr2scanner = orig2scanner · inv(orig2tkr).",
         }
 
     # ==============================================================
-    def _registerProducts(self, session, subjectDirectory, workspace, *, tool, toolVersion, inputRecord, highResolution, settings, invocationIDs):
+    def _registerProducts(self, session, subjectDirectory, workspace, *, tool, toolVersion, inputRecord, highResolution, settings, invocationIDs, subjectID):
         """Attach each product's files and register the four products, replacing earlier ones with the same names."""
         import tarfile
 
         from .pglPipeline import pglActionStatus
 
         coordinates = self._coordinates(subjectDirectory)
-        common = {"schemaVersion": 1, "operation": "surfaceReconstruction", "tool": tool, "toolVersion": toolVersion, "subjectID": self.subjectID, "inputScan": inputRecord, "highResolution": highResolution, "settings": settings, "coordinates": coordinates}
+        common = {"schemaVersion": 1, "operation": "surfaceReconstruction", "tool": tool, "toolVersion": toolVersion, "subjectID": subjectID, "inputScan": inputRecord, "highResolution": highResolution, "settings": settings, "coordinates": coordinates}
 
         pending = {}
         for productName, roles in self.productFiles.items():
@@ -223,9 +268,9 @@ class _pglSurfaceReconstruction:
         pending["surfaces"].append(("figures/surfaces.png", figure, "image/png"))
 
         pglMessages.message(f"Archiving the subject folder {subjectDirectory.name}")
-        archive = workspace / f"{self.subjectID}.tar.gz"
-        with tarfile.open(archive, "w:gz", compresslevel=6) as bundle: bundle.add(subjectDirectory, arcname=self.subjectID)
-        pending["freesurferSubject"] = [(f"{self.subjectID}.tar.gz", archive, "application/gzip")]
+        archive = workspace / f"{subjectID}.tar.gz"
+        with tarfile.open(archive, "w:gz", compresslevel=6) as bundle: bundle.add(subjectDirectory, arcname=subjectID)
+        pending["freesurferSubject"] = [(f"{subjectID}.tar.gz", archive, "application/gzip")]
 
         products = {}
         for productName, items in pending.items():
@@ -235,15 +280,18 @@ class _pglSurfaceReconstruction:
                              if record.get("name") == productName and record.get("kind") == kind and record.get("recordStatus") == "committed"), None)
             metadata = {**common, "product": productName}
             if productName == "surfaces": metadata["supportArtifacts"] = [{"role": "figures/surfaces.png", "relativePath": "figures/surfaces.png"}]
-            if productName == "freesurferSubject": metadata["archive"] = {"role": f"{self.subjectID}.tar.gz", "format": "tar.gz", "topFolder": self.subjectID}
+            if productName == "freesurferSubject": metadata["archive"] = {"role": f"{subjectID}.tar.gz", "format": "tar.gz", "topFolder": subjectID}
             labels = {"anatomy": f"{tool} anatomy", "segmentation": f"{tool} segmentation", "surfaces": f"{tool} surfaces", "freesurferSubject": f"{tool} subject folder"}
             products[productName] = self.registerProduct(productName, kind, session=session, files=files, metadata=metadata, invocationIDs=invocationIDs, supersedesProductID=previous, label=labels[productName])
         return products
 
     # ==============================================================
     @staticmethod
-    def _surfaceFigure(subjectDirectory, path, *, title):
-        """Draw the white (yellow) and pial (red) outlines on coronal, axial and sagittal slices of the subject's T1 (or orig)."""
+    def _surfaceFigure(subjectDirectory, path, *, title, volume=None):
+        """Draw the white (yellow) and pial (red) outlines on coronal, axial and sagittal slices of the subject's T1 (or orig).
+
+        volume: (values, affine) of an image on the subject's orig.mgz grid to draw on instead, such as another session's scan
+        resampled there (pglActionsMRI.mriAlignToCanonical)."""
         import nibabel as nib
         import numpy as np
         from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -253,16 +301,20 @@ class _pglSurfaceReconstruction:
         from .pglMRI import pglMRISurface
 
         mri = subjectDirectory / "mri"
-        image = nib.load(str(mri / "T1.mgz" if (mri / "T1.mgz").exists() else mri / "orig.mgz"))
-        volume = np.asarray(image.dataobj, dtype=np.float32)
-        worldToVoxel = np.linalg.inv(image.affine)
-        tkrToScanner = pglMRISurface.tkrToScanner(mri / "orig.mgz")
-        surfaces = [(pglMRISurface.load(subjectDirectory / "surf" / f"{hemi}.{name}", tkrToScanner), color) for name, color in (("white", "#ffd400"), ("pial", "#ff2a2a")) for hemi in ("lh", "rh")]
+        if volume is None:
+            image = nib.load(str(mri / "T1.mgz" if (mri / "T1.mgz").exists() else mri / "orig.mgz"))
+            volume, affine = np.asarray(image.dataobj, dtype=np.float32), image.affine
+        else:
+            volume, affine = np.asarray(volume[0], dtype=np.float32), np.asarray(volume[1], dtype=float)
+        worldToVoxel = np.linalg.inv(affine)
+        tkr2scanner = pglMRISurface.tkr2scanner(mri / "orig.mgz")
+        surfaces = [(pglMRISurface.load(subjectDirectory / "surf" / f"{hemi}.{name}", tkr2scanner), color) for name, color in (("white", "#ffd400"), ("pial", "#ff2a2a")) for hemi in ("lh", "rh")]
 
         segmentation = np.asarray(nib.load(str(mri / "aseg.mgz")).dataobj) if (mri / "aseg.mgz").exists() else volume > np.percentile(volume, 75)
+        if segmentation.shape != volume.shape: segmentation = volume > np.percentile(volume, 75)
         inside = np.argwhere(segmentation > 0)
         low, high = inside.min(axis=0), inside.max(axis=0)
-        codes = nib.aff2axcodes(image.affine)
+        codes = nib.aff2axcodes(affine)
         axisOf = {letter: next(axis for axis, code in enumerate(codes) if code in pair) for letter, pair in (("x", "LR"), ("y", "AP"), ("z", "SI"))}
         # Each view: the fixed axis, the image's column and row axes, and whether each runs against the voxel order
         # (left on the left, superior at the top, anterior at the top of axial and on the right of sagittal slices).
@@ -302,6 +354,55 @@ class _pglSurfaceReconstruction:
         figure.suptitle(title, fontsize=11, y=0.995, color="white")
         figure.savefig(str(path), dpi=150, facecolor="black")
 
+    ################################################################
+    # Open the products in Freeview
+    ################################################################
+    @classmethod
+    def productViewers(cls, product):
+        """Each FreeSurfer product opens in Freeview (pglDerivedProduct.viewers)."""
+        return ["Freeview"] if product.kind in cls.productKinds.values() else []
+
+    # ==============================================================
+    @classmethod
+    def openProduct(cls, product, viewer, *, session, cacheDirectory=None):
+        """Open a product in Freeview (pglDerivedProduct.openIn): the anatomy's volumes; the segmentation (aseg, aparc+aseg) over the
+        anatomy; the white (yellow) and pial (red) surfaces over it; or, for the subject folder, all three. The anatomy and surfaces
+        are the products the same run made. Returns Freeview's process."""
+        from .pglExternalTools import pglFreeSurfer
+
+        if viewer != "Freeview": raise ValueError(f"{viewer!r} is not a viewer of FreeSurfer products.")
+        entry = product.getProducingAction(session)
+        if entry is None: raise ValueError("the run that made it is not in the session's history.")
+        siblings = {record.get("name"): record.get("productID") for record in entry.actionProducts if record.get("kind") in cls.productKinds.values()}
+
+        def files(name, roles):
+            """The local paths of the roles a product of the same run has, by role (retrieved as needed)."""
+            other = product if name == product.name else session.getProduct(productID=siblings.get(name)) if siblings.get(name) else None
+            if other is None: raise ValueError(f"the run that made it has no {name} product.")
+            present = set(other.listArtifacts())
+            paths = {role: other.getFile(role, cacheDirectory=cacheDirectory) for role in roles if role in present}
+            missing = [role for role, path in paths.items() if path is None]
+            if missing: raise ValueError(f"{', '.join(missing)} of {name} could not be retrieved.")
+            return paths
+
+        kind = {value: key for key, value in cls.productKinds.items()}[product.kind]
+        volumes, surfaces = [], []
+        if kind == "anatomy":
+            anatomy = files("anatomy", ("mri/rawavg.mgz", "mri/orig.mgz", "mri/norm.mgz", "mri/brainmask.mgz", "mri/T1.mgz"))
+            # bottom layer first: T1 on top and shown, the others hidden beneath it
+            for role, path in anatomy.items(): volumes.append((path, "" if role == "mri/T1.mgz" else "visible=0"))
+        else:
+            anatomy = files("anatomy", ("mri/T1.mgz", "mri/orig.mgz"))
+            volumes.append(anatomy.get("mri/T1.mgz") or anatomy["mri/orig.mgz"])
+        if kind in ("segmentation", "freesurferSubject"):
+            segmentation = files("segmentation", ("mri/aparc+aseg.mgz", "mri/aseg.mgz"))
+            for role, path in segmentation.items(): volumes.append((path, "colormap=lut:opacity=0.4" + ("" if role == "mri/aseg.mgz" else ":visible=0")))
+        if kind in ("surfaces", "freesurferSubject"):
+            paths = files("surfaces", tuple(f"surf/{hemi}.{name}" for name in ("white", "pial") for hemi in ("lh", "rh")))
+            for role, path in paths.items(): surfaces.append((path, f"edgecolor={'yellow' if role.endswith('white') else 'red'}"))
+        pglMessages.message(f"Opening {product.name} in Freeview")
+        return pglFreeSurfer().freeview(volumes, surfaces, viewport="coronal")
+
     # ==============================================================
     def _showSurfaceFigure(self, session):
         """Show the surface figure in a notebook, or say where it is."""
@@ -318,6 +419,75 @@ class _pglSurfaceReconstruction:
         except ImportError:
             pass
         pglMessages.message(f"Surface figure: {path}")
+
+
+################################################################
+# The canonical session an action reads (a mixin, not an action itself)
+################################################################
+class _pglCanonicalSession:
+    """How pglActionsMRI.mriAlignToCanonical and mriBensonAtlas find the canonical session they read: canonicalSessionID, else the
+    session this one is aligned to, else this session itself; and its FreeSurfer or FastSurfer products, recorded as inputs."""
+
+    ################################################################
+    # The session with the canonical anatomy, and its products
+    ################################################################
+    def _canonicalSessionID(self, session):
+        """The checkpoint with the canonical anatomy: canonicalSessionID; with None, the one this session is aligned to
+        (getAnatomyAlignment), else this session's own (None)."""
+        if self.canonicalSessionID is not None: return None if self.canonicalSessionID == session.sessionID else self.canonicalSessionID
+        alignment = session.mri.getAnatomyAlignment() if session.mri is not None else None
+        return alignment["anatomy"].get("sessionID") if alignment is not None else None
+
+    # ==============================================================
+    def _canonicalSession(self, session):
+        """This session, or the checkpoint with the canonical anatomy (_canonicalSessionID) from this session's database."""
+        from .pglDatabase import pglDatabase
+
+        sessionID = self._canonicalSessionID(session)
+        if sessionID is None: return session
+        reference = pglDatabase._getBoundCheckpointReference(session)
+        settingsName = reference["databaseName"] if reference is not None else None
+        pglMessages.message(f"Loading checkpoint {sessionID}, which has the canonical anatomy" + (f", from the {settingsName} database" if settingsName else ""))
+        loaded = pglDatabase.loadSession(sessionID, settingsName=settingsName)
+        if loaded is None:
+            raise ValueError(f"Checkpoint {sessionID} could not be loaded" + (f" from the {settingsName} database" if settingsName else "") + ". Check canonicalSessionID.")
+        return loaded
+
+    # ==============================================================
+    @staticmethod
+    def _canonicalProducts(anatomySession, label):
+        """The anatomy, surfaces and (when there is one) segmentation products of the session's canonical anatomy, recorded as
+        inputs. Without a canonical anatomy, its products of those names. Returns (products by name, the canonical record or None)."""
+        canonical = anatomySession.mri.getCanonicalSession() if anatomySession.mri is not None else None
+        products = {}
+        for name in ("anatomy", "surfaces", "segmentation"):
+            kind = _pglSurfaceReconstruction.productKinds[name]
+            selector = pglProductSelector(productID=canonical["productIDs"][name], kind=kind) if canonical is not None else pglProductSelector(name, kind=kind)
+            try:
+                products[name] = selector.resolve(anatomySession)
+            except ValueError as error:
+                if name == "segmentation": continue
+                raise ValueError(f"{label} has no {name} product from FreeSurfer or FastSurfer ({error}). Run pglActionsMRI.mriFreeSurfer or mriFastSurfer there first, "
+                                 "or set canonicalSessionID to the checkpoint saved after it ran.") from None
+        return products, canonical
+
+    # ==============================================================
+    @staticmethod
+    def _subjectFolder(products, folder, roles=None):
+        """A FreeSurfer-like subject folder of links to product files: roles, {product name: [file roles]}, by default those the
+        surface figure needs (orig, aseg, white and pial). Segmentation files are optional."""
+        if roles is None: roles = {"anatomy": ["mri/orig.mgz"], "segmentation": ["mri/aseg.mgz"], "surfaces": [f"surf/{hemi}.{name}" for name in ("white", "pial") for hemi in ("lh", "rh")]}
+        for productName, names in roles.items():
+            if productName not in products: continue
+            for role in names:
+                path = products[productName].getFile(role)
+                if path is None:
+                    if productName == "segmentation": continue
+                    raise ValueError(f"The {productName} product's file {role} could not be retrieved.")
+                target = folder / role
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(path)
+        return folder
 
 
 ################################################################
@@ -360,6 +530,8 @@ end
         with result.stdoutPath.open("rb") as log:
             if not any(line.strip() == marker.encode("ascii") for line in log):
                 raise RuntimeError("MATLAB exited before verifying the mrTools output. Review the MATLAB logs.")
+
+    _actionHeader_scans = "Scans and runs"
 
     ################################################################
     # Propose and set scan/run matches from recorded acquisition times
@@ -1064,1777 +1236,6 @@ end
         def displayProduct(cls, product, *, cacheDirectory=None):
             """Show the figure of each run's mean signal around the removed volumes."""
             return product.displayArtifacts(role=product.metadata["figureRole"], cacheDirectory=cacheDirectory)
-
-    ################################################################
-    # Export a new mrTools session
-    ################################################################
-    class exportToMLR(pglAction):
-        """Export scans, anatomies, and matched stimulus timing to mrTools.
-
-        When the session folder already exists, configuring with a session
-        opens a dialog comparing its time series with what this export would
-        write (size, volumes, voxel size, TR, and, for PGL exports, the same
-        acquisitions). Connect records the existing folder as this session's
-        mrTools export without writing anything; Create new exports to the
-        next free numbered folder, such as session_2026-12-01_2.
-        existingFolder="connect", "new", or "stop" chooses without a dialog.
-
-        Each matched scan gets Etc/stimvols-scan-NNNN.mat, linked in
-        mrSession.mat so getStimvol and the event-related and GLM GUIs use it.
-        Its default condition pools every stimulus onset. Its variables, chosen
-        by varname (a popup in the GUIs; needs an mrTools with stimvol
-        variables), are:
-            stimulusVsBlank: conditions "stimulus" (every stimulus onset) and
-                "blank" (every blank trial between the first and last stimulus,
-                so leading and trailing blanks are left out); blank is omitted
-                for runs with no such blanks.
-            allStimuli: one condition "stimulus" with every stimulus onset.
-        Onsets are the start of segmentNum (or trial START), on volumes
-        counted from the first exported volume.
-
-        Usage:
-            session.configure(pglActionsMRI.exportToMLR, destination="~/proj/mlr")
-            session = session.run()
-        """
-
-        destination = Unicode("", isPath=True, pathType="directory", help="Local parent directory for the session-named mrTools folder. Missing directories are created.")
-        scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Ordered zero-based MRI scan indices. None uses the saved scan/run matches.")
-        anatomyScanIndex = Int(default_value=None, min=0, allow_none=True, help="Zero-based index of the anatomical acquisition. None exports all labeled anatomies.")
-        anatomyFile = Unicode("", isPath=True, pathType="file", help="Optional local anatomical NIfTI in place of a scan from the session.")
-        exportStimVolumes = Bool(True, help="Export stimulus timing (stimvols) for each scan with usable matched behavioral timing: one pooled stimulus condition, plus the variables stimulusVsBlank and allStimuli for mrTools analyses.")
-        taskName = Unicode(default_value=None, allow_none=True, help="Task for stimulus timing. None uses the matched run's main task.")
-        segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based onset segment for stimulus timing. None uses trial START.")
-        sessionName = Unicode(default_value=None, allow_none=True, help="Name of the exported mrTools session folder. None uses the session name recorded in the pglRuns.")
-        outputLabel = Unicode("mrTools session export", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
-        existingFolder = Enum(["ask", "connect", "new", "stop"], default_value="ask", help="When the session folder exists: ask (dialog when configured with a session), connect to it, create a new numbered folder, or stop.")
-
-        ################################################################
-        # Configure, asking what to do when the session folder exists
-        ################################################################
-        def configure(self, *, session=None, **kwargs) -> None:
-            import os
-
-            from .pglPipeline import pglActionStatus
-
-            self.status = pglActionStatus.INITIALIZED
-            self.configureTraits(**kwargs)
-            if session is not None and self.existingFolder == "ask" and self.destination.strip():
-                try:
-                    group, scans, _ = self._plan(session)
-                    directory = self._folderPath(session, [record["runIndex"] for record in scans])
-                except (TypeError, ValueError) as error:
-                    pglMessages.warning(f"exportToMLR: {error}")
-                    return
-                if os.path.lexists(directory):
-                    choice = self._askExisting(session, directory, group, scans)
-                    if choice is None:
-                        pglMessages.message("mrTools export cancelled; the action was not configured.")
-                        return
-                    self.existingFolder = choice
-            super().configure(session=session)
-
-        # ==============================================================
-        def _askExisting(self, session, directory, group, scans):
-            """Show the comparison and return "connect", "new", or None."""
-            from .pglDialog import pglDialogs
-
-            newFolder = self._nextFreeFolder(directory)
-            details = self._describeExisting(session, directory, group, scans)
-            pglMessages.message(details, format=False, wrapText=False)
-            createLabel = f"Create {newFolder.name}"
-            result = pglDialogs.confirm(
-                f"An mrTools session folder already exists at {directory}. Connect uses that folder as this session's mrTools session and writes nothing to it. "
-                f"Create {newFolder.name} exports this session to a new folder instead.",
-                title="mrTools session already exists",
-                details=details,
-                confirmButtonText="Connect",
-                additionalButtons=[createLabel],
-            )
-            if result is True: return "connect"
-            return "new" if result == createLabel else None
-
-        # ==============================================================
-        @staticmethod
-        def _nextFreeFolder(directory):
-            import os
-
-            suffix = 2
-            while os.path.lexists(directory.with_name(f"{directory.name}_{suffix}")): suffix += 1
-            return directory.with_name(f"{directory.name}_{suffix}")
-
-        ################################################################
-        # Compare an existing mrTools folder with the planned export
-        ################################################################
-        def _describeExisting(self, session, directory, group, scans):
-            """Return readable text comparing folder time series with the export.
-
-            Reads NIfTI headers and Etc/pglExport.json only, never voxel data.
-            """
-            import json
-
-            import nibabel as nib
-            import numpy as np
-
-            def describe(shape, volumes, voxelSize, tr):
-                size = "×".join(str(value) for value in shape) if shape else "?"
-                voxels = "×".join(f"{value:.2f}" for value in voxelSize) + " mm" if voxelSize else "? mm"
-                return f"{size}, {volumes if volumes is not None else '?'} volumes, {voxels}, TR {f'{tr:.3f} s' if tr else '?'}"
-
-            lines = [f"Existing folder: {directory}"]
-            hasSession = (directory / "mrSession.mat").is_file()
-            lines.append(f"  mrSession.mat: {'present' if hasSession else 'missing — this is not an mrTools session, so Connect will fail'}")
-            manifest = None
-            manifestPath = directory / "Etc" / "pglExport.json"
-            if manifestPath.is_file():
-                try:
-                    manifest = json.loads(manifestPath.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    manifest = None
-            if manifest is not None:
-                lines.append(f"  Made by exportToMLR: yes ({manifest.get('group', '?')} group, {len(manifest.get('scans', []))} scans)")
-            else:
-                lines.append("  Made by exportToMLR: no Etc/pglExport.json, so exportGLMsingleToMLR cannot add fits to it")
-            groups = sorted(path.parent.name for path in directory.glob("*/TSeries") if path.is_dir())
-            for name in groups:
-                count = len([path for path in (directory / name / "TSeries").iterdir() if path.name.lower().endswith((".nii", ".nii.gz"))])
-                lines.append(f"  Group {name}: {count} time series")
-            anatomy = directory / "Anatomy"
-            if anatomy.is_dir():
-                names = sorted(path.name for path in anatomy.iterdir() if path.name.lower().endswith((".nii", ".nii.gz")))
-                lines.append(f"  Anatomy: {len(names)} file(s)" + (f": {', '.join(names[:4])}" + (", ..." if len(names) > 4 else "") if names else ""))
-
-            # Compare with the group this export would write, else the folder's PGL group.
-            folderGroup = group if (directory / group / "TSeries").is_dir() else (manifest or {}).get("group", group)
-            seriesDirectory = directory / folderGroup / "TSeries"
-            series = sorted(path for path in seriesDirectory.iterdir() if path.name.lower().endswith((".nii", ".nii.gz"))) if seriesDirectory.is_dir() else []
-            manifestScans = {record.get("filename"): record for record in (manifest or {}).get("scans", []) if isinstance(record, dict)}
-            lines.append("")
-            lines.append(f"Comparing the folder's {len(series)} time series in {folderGroup}/TSeries with this session's {len(scans)} matched {group} scans:")
-
-            matches = sameAcquisitions = 0
-            for position in range(max(len(series), len(scans))):
-                lines.append("")
-                folderInfo = sessionInfo = None
-                if position < len(series):
-                    path = series[position]
-                    try:
-                        header = nib.load(str(path)).header
-                        shape = header.get_data_shape()
-                        zooms = header.get_zooms()
-                        units = header.get_xyzt_units()[1]
-                        tr = float(zooms[3]) * {"sec": 1.0, "msec": 0.001, "usec": 1e-6}.get(units, 1.0) if len(zooms) > 3 else None
-                        folderInfo = (tuple(int(value) for value in shape[:3]), int(shape[3]) if len(shape) > 3 else 1, tuple(float(value) for value in zooms[:3]), tr)
-                        lines.append(f"  {position + 1:>2}. folder : {path.name} — {describe(*folderInfo)}")
-                    except Exception as error:
-                        lines.append(f"  {position + 1:>2}. folder : {path.name} — header unreadable ({type(error).__name__})")
-                else:
-                    lines.append(f"  {position + 1:>2}. folder : (none)")
-                if position < len(scans):
-                    record = scans[position]
-                    scan = session.mri.scans[record["scanIndex"]]
-                    summary = scan.getScanSummary(readHeaders=False)
-                    dims = summary.get("scanDims") or [None] * 4
-                    acquisition = scan.sourceMetadata.get("acquisition") if isinstance(scan.sourceMetadata, dict) else None
-                    timestamp = acquisition.get("timestamp") if isinstance(acquisition, dict) else None
-                    acquired = ""
-                    if timestamp:
-                        # Show acquisition times in local time.
-                        try:
-                            from datetime import datetime
-                            local = datetime.fromisoformat(str(timestamp)).astimezone()
-                            acquired = f", acquired {local.strftime('%Y-%m-%d %H:%M:%S')} {local.tzname()}"
-                        except ValueError:
-                            acquired = f", acquired {timestamp}"
-                    # Volumes removed by mriRemoveSteadyStateVolumes are not exported.
-                    sessionInfo = (tuple(int(value) for value in dims[:3]), int(dims[3]) - len(session.mri.getDiscardedVolumes(record["scanIndex"])), tuple(float(value) for value in summary.get("voxelDims") or ()), summary.get("trSeconds"))
-                    lines.append(f"      session: scan {record['scanIndex']} {scan.name.split(': ')[0]}{acquired} — {describe(*sessionInfo)}")
-                else:
-                    lines.append("      session: (none)")
-
-                if folderInfo is None or sessionInfo is None:
-                    lines.append("      ✗ only one side has this scan")
-                    continue
-                differences = []
-                if folderInfo[0] != sessionInfo[0]: differences.append("size")
-                if folderInfo[1] != sessionInfo[1]: differences.append(f"volumes {folderInfo[1]} vs {sessionInfo[1]}")
-                if len(folderInfo[2]) != len(sessionInfo[2]) or not np.allclose(folderInfo[2], sessionInfo[2], atol=0.01): differences.append("voxel size")
-                if folderInfo[3] is None or sessionInfo[3] is None or abs(folderInfo[3] - sessionInfo[3]) > 0.001: differences.append("TR")
-                exported = manifestScans.get(series[position].name)
-                if exported is not None:
-                    if exported.get("scanUUID") == record["scanUUID"]: sameAcquisitions += 1
-                    else: differences.append(f"different acquisition (exported from scan {exported.get('scanIndex')})")
-                if differences: lines.append("      ✗ differs: " + ", ".join(differences))
-                else:
-                    matches += 1
-                    lines.append("      ✓ matches")
-
-            lines.append("")
-            verdict = f"Summary: {matches} of {max(len(series), len(scans))} scans match in size, volumes, voxel size and TR."
-            if manifest is not None: verdict += f" {sameAcquisitions} are the same acquisitions as this session's scans."
-            else: verdict += " Acquisition times are not recorded in a folder made outside PGL."
-            lines.append(verdict)
-            return "\n".join(lines)
-
-        ################################################################
-        # Choose the session name from the override or the pglRuns
-        ################################################################
-        def _sessionName(self, session, runIndices=None):
-            if self.sessionName is not None and self.sessionName.strip(): return self.sessionName.strip()
-            runs = list(session.runs or [])
-            # Prefer the runs matched to exported scans, and fall back to every run.
-            indices = [index for index in (runIndices or []) if index is not None and 0 <= index < len(runs)] or range(len(runs))
-            names = []
-            for index in indices:
-                name = (runs[index].experimentSettings.sessionName or "").strip()
-                if name and name not in names: names.append(name)
-            if len(names) > 1:
-                raise ValueError(f"The pglRuns record different session names: {', '.join(names)}. Set sessionName to choose the mrTools session folder name.")
-            if names: return names[0]
-            # Runs without a session name fall back to the session labels.
-            labels = (session.experimentName, session.subjectID)
-            parts = [label.strip() for label in labels if label and label.strip()]
-            if session.sessionID is not None: parts.append(f"session{session.sessionID}")
-            return "_".join(parts)
-
-        ################################################################
-        # Find the export folder from the destination and session name
-        ################################################################
-        def _folderPath(self, session, runIndices=None):
-            """Return the session folder path, whether or not it exists."""
-            import re
-            from pathlib import Path
-
-            if not self.destination.strip() or "://" in self.destination or any(char in self.destination for char in ("\x00", "\n", "\r")):
-                raise ValueError("Supply a local parent directory as destination.")
-            parent = Path(self.destination).expanduser().resolve()
-            if parent.exists() and not parent.is_dir():
-                raise ValueError(f"Destination must be a directory: {parent}.")
-
-            name = self._sessionName(session, runIndices)
-            # A session label must remain a single folder name on the export filesystem.
-            name = re.sub(r"[\\/:\x00-\x1f\x7f]", "_", name)
-            if name in ("", ".", ".."): name = f"session-{session.uuid}"
-            return parent / name
-
-        # ==============================================================
-        def _destinationDirectory(self, session, runIndices=None):
-            """Return (folder, connect) after applying existingFolder."""
-            import os
-
-            directory = self._folderPath(session, runIndices)
-            if not os.path.lexists(directory): return directory, False
-            if self.existingFolder == "connect": return directory, True
-            if self.existingFolder == "new": return self._nextFreeFolder(directory), False
-            raise FileExistsError(
-                f"Session folder already exists: {directory}. Configure exportToMLR with session=... to compare it and choose, "
-                "or set existingFolder=\"connect\" to use it or existingFolder=\"new\" to export to a new numbered folder."
-            )
-
-        # ==============================================================
-        def _connect(self, session, directory):
-            """Record an existing mrTools folder as this session's export."""
-            from .pglExternalTools import pglExternalTool
-            from .pglPipeline import pglActionStatus
-
-            if not (directory / "mrSession.mat").is_file():
-                raise ValueError(f"{directory} has no mrSession.mat, so it is not an mrTools session. Set existingFolder=\"new\" to export to a new folder.")
-            manifestPath = directory / "Etc" / "pglExport.json"
-            productName = f"mrTools export at {directory}"
-            previous = next((
-                record["productID"] for entry in reversed(session.actionHistory)
-                if entry.actionStatus == pglActionStatus.SUCCESS
-                for record in entry.actionProducts
-                if record.get("name") == productName and record.get("kind") == "mrToolsSession"
-                and record.get("recordStatus") == "committed"
-            ), None)
-            self.registerProduct(
-                productName, "mrToolsSession", session=session, supersedesProductID=previous,
-                metadata={
-                    "sessionDirectory": str(directory),
-                    "connectedExisting": True,
-                    "manifestPath": "Etc/pglExport.json" if manifestPath.is_file() else None,
-                    "manifestIdentity": pglExternalTool._fileIdentity(manifestPath) if manifestPath.is_file() else None,
-                },
-            )
-            session.mri.mlrDirectory = str(directory)
-            pglMessages.message(f"Connected this session to the existing mrTools session at {directory}. Nothing was written to it.")
-            return session
-
-        ################################################################
-        # Resolve matched scans and committed stages
-        ################################################################
-        def _plan(self, session):
-            from .pglMRI import pglMRIData
-
-            mri = session.mri
-            if mri is None: raise ValueError("Attach MRI scans to the PGL session before exporting.")
-            matches = dict(session.getScanRunMatches()) if session.scanRunCorrespondence is not None else {}
-            if self.scanIndices is None and not matches:
-                raise ValueError("No matched MRI scans. Match scans and runs in the session, or supply scanIndices explicitly.")
-            scans = pglActionsMRI._selectAcquisitionScans(mri, list(matches) if self.scanIndices is None else self.scanIndices)
-            stages, _ = mri._getCommittedImageStages()
-            for number, record in enumerate(scans, 1):
-                index = record["scanIndex"]
-                acquisition = mri.scans[index]
-                stage = pglMRIData._resolveImageStage(acquisition.uuid, stages)
-                record.update({
-                    "scanNumber": number,
-                    "runIndex": matches.get(index),
-                    "description": acquisition.name,
-                    "stageID": stage["stageID"] if stage else f"acquisition:{acquisition.uuid}",
-                })
-            rawIndices = [scan["scanIndex"] for scan in scans if scan["stageID"].startswith("acquisition:")]
-            if rawIndices and len(rawIndices) != len(scans):
-                raise ValueError(f"Selected scans have mixed motion-correction status. Scans without a replacement: {rawIndices}. Correct those scans or choose a consistent subset.")
-
-            excluded = {record["scanIndex"] for record in scans} | set(matches)
-            return "Raw" if rawIndices else "motionComp", scans, self._planAnatomies(mri, excluded)
-
-        ################################################################
-        # Select explicit or labeled anatomies and retain human-readable names
-        ################################################################
-        def _planAnatomies(self, mri, excluded):
-            import re
-            from pathlib import Path
-
-            if self.anatomyFile:
-                if self.anatomyScanIndex is not None:
-                    raise ValueError("Supply either anatomyFile or anatomyScanIndex.")
-                path = Path(self.anatomyFile).expanduser().resolve(strict=True)
-                return [(None, path, path.name)]
-
-            index = self.anatomyScanIndex
-            if index is not None and (not 0 <= index < len(mri.scans) or index in excluded):
-                raise ValueError("Choose a valid anatomyScanIndex outside the functional scans and saved matches.")
-
-            anatomyPattern = re.compile(r"(?<![a-z0-9])(?:t[12]w?|mp[-_ ]?rage|spgr|flair|bold[-_ ]*flash|anat(?:omy|omical)?)(?![a-z0-9])", re.IGNORECASE)
-            indices = [index] if index is not None else [i for i in range(len(mri.scans)) if i not in excluded]
-            anatomies = []
-            for scanIndex in indices:
-                scan = mri.scans[scanIndex]
-                label, filename = scan._getScanLabel()
-                descriptions = [scan.sidecar.get(key) for key in ("SeriesDescription", "ProtocolName")]
-                labels = [value for value in (label, *descriptions, filename) if isinstance(value, str) and value.strip() and value != "(unlabeled)"]
-                if index is not None or any(anatomyPattern.search(value) for value in labels):
-                    anatomies.append((scanIndex, scan, labels[0] if labels else "anatomy"))
-            if not anatomies:
-                raise ValueError("No labeled anatomical scans were found. Supply anatomyScanIndex or anatomyFile.")
-            return anatomies
-
-        ################################################################
-        # Copy one acquisition or anatomy while retaining its file encoding
-        ################################################################
-        @staticmethod
-        def _copyNifti(source, directory, stem):
-            import shutil
-            from pathlib import Path
-
-            if isinstance(source, Path):
-                sourceName = source.name
-            else:
-                sourceName = source._backing.path if source._backing is not None else source.localPath
-            if not sourceName.lower().endswith((".nii", ".nii.gz")):
-                raise ValueError(f"{stem} needs an attached .nii or .nii.gz source.")
-            suffix = ".nii.gz" if sourceName.lower().endswith(".nii.gz") else ".nii"
-            path = directory / f"{stem}{suffix}"
-            if isinstance(source, Path):
-                shutil.copyfile(source, path)
-            elif source.data is not None and source.localPath:
-                # Opening the scan verifies (and, once, downloads) its local cached copy.
-                shutil.copyfile(source.localPath, path)
-            elif source.exportSource(path) is None:
-                raise ValueError(f"Could not export MRI acquisition {source.name}. Check that its source is available.")
-            return path
-
-        ################################################################
-        # Read the geometry and timing mrInit needs from a staged NIfTI
-        ################################################################
-        @staticmethod
-        def _readNifti(path, dimensions, *, skipOtherDimensions=False):
-            import nibabel as nib
-            import numpy as np
-
-            image = nib.load(str(path))
-            singletonVolume = dimensions == 3 and len(image.shape) == 4 and image.shape[3] == 1
-            validDimensions = len(image.shape) == dimensions or singletonVolume
-            if not validDimensions and skipOtherDimensions: return None
-            if not isinstance(image, nib.Nifti1Image) or not validDimensions or min(image.shape) < 1:
-                raise ValueError(f"{path.name} must be a nonempty {dimensions}D NIfTI-1 image for mrTools.")
-            if not np.isfinite(image.affine).all() or not np.linalg.det(image.affine[:3, :3]):
-                raise ValueError(f"{path.name} has invalid spatial geometry.")
-            if dimensions == 3: return image
-
-            # mrInit reads timing from the actual file and prompts for an unusual TR.
-            _, units = image.header.get_xyzt_units()
-            scale = {"sec": 1.0, "msec": 0.001, "usec": 0.000001}.get(units)
-            trSeconds = image.header.get_zooms()[3] * scale if scale is not None else None
-            mrInitTR = trSeconds / 10 if units == "usec" else trSeconds
-            if mrInitTR is None or not 0.01 <= mrInitTR <= 100:
-                raise ValueError(f"{path.name} needs a NIfTI header TR that mrInit accepts without prompting. Check its time units and TR.")
-            return image, float(trSeconds)
-
-        ################################################################
-        # Reconstruct the stored corrected tensor in original voxel order
-        ################################################################
-        @classmethod
-        def _writeCorrected(cls, mri, record, path, workingDirectory):
-            import base64
-            from tempfile import TemporaryFile
-
-            import nibabel as nib
-            import numpy as np
-
-            index = record["scanIndex"]
-            matrix = mri.getDataMatrix(index, stageID=record["stageID"])
-            if matrix is None: raise ValueError(f"Scan {index} has no retained corrected matrix.")
-            try:
-                replacement = matrix.provenance["sourceProvenance"]
-                if replacement.get("sourceProvenance", {}).get("operation") != "motionCorrection":
-                    raise ValueError(f"Scan {index}'s current image stage is not a motion-correction result. Choose an original or motion-corrected run set.")
-                data = matrix.requireData()
-                metadata = data.attrs["pglMRI"]
-                spatialShape = tuple(metadata["spatialShape"])
-                affine = np.asarray(metadata["affine"])
-                tr = metadata["trSeconds"]
-                if tr is None: raise ValueError(f"Scan {index}'s corrected matrix has no TR. Check the acquisition metadata.")
-
-                snapshot = metadata["nifti"]
-                headerType = nib.Nifti1Header if snapshot["niftiVersion"] == 1 else nib.Nifti2Header
-                headerBytes = snapshot.get("workingHeader") or snapshot.get("raw")
-                if not headerBytes: raise ValueError(f"Scan {index}'s corrected matrix is missing its NIfTI header snapshot.")
-                header = headerType(base64.b64decode(headerBytes["header"]))
-                if not np.allclose(header.get_best_affine(), affine, rtol=0, atol=1e-6):
-                    raise ValueError(f"Scan {index}'s corrected affine disagrees with its recorded NIfTI geometry.")
-                outputHeader = nib.Nifti1Header.from_header(header)
-                outputHeader.set_data_dtype(np.float32)
-                spatialUnits, _ = header.get_xyzt_units()
-                outputHeader.set_xyzt_units(spatialUnits, "sec")
-
-                # Disk-backed storage keeps peak memory bounded by one volume.
-                volumeCount = data.sizes["volume"]
-                with TemporaryFile(dir=workingDirectory) as scratch:
-                    shape = (*spatialShape, volumeCount)
-                    buffer = np.memmap(scratch, dtype=np.float32, mode="w+", shape=shape, order="F")
-                    for volume in range(volumeCount):
-                        buffer[..., volume] = np.asarray(data.data[:, volume]).reshape(spatialShape, order="C")
-                    image = nib.Nifti1Image(buffer, affine, header=outputHeader)
-                    for form in ("qform", "sform"):
-                        transform, code = getattr(header, f"get_{form}")(coded=True)
-                        getattr(image, f"set_{form}")(transform, int(code))
-                    image.header.set_zooms((*header.get_zooms()[:3], tr))
-                    image.header.set_slope_inter(1, 0)
-                    nib.save(image, str(path))
-                    del image, buffer
-
-                exported, exportedTR = cls._readNifti(path, 4)
-                if exported.shape != shape or not np.allclose(exported.affine, affine, rtol=0, atol=1e-5) or not np.isclose(exportedTR, tr):
-                    raise ValueError(f"Scan {index}'s exported geometry or TR disagrees with the corrected matrix.")
-                return exported, exportedTR, list(metadata["volumeIndices"])
-            finally:
-                matrix.close()
-
-        ################################################################
-        # Write the pooled, one-based mrTools stimvols for a matched scan
-        ################################################################
-        def _writeStimVolumes(self, session, record, etc):
-            import numpy as np
-            from scipy.io import savemat
-
-            from .pglExternalTools import pglExternalTool
-            from .pglMRI import pglMRINiftiMetadata
-
-            runIndex = record["runIndex"]
-            if not self.exportStimVolumes or runIndex is None: return None
-            label = f"Scan {record['scanIndex']}, run {runIndex}"
-            run = session.runs[runIndex]
-            indices = record["volumeIndices"]
-            if any(right != left + 1 for left, right in zip(indices, indices[1:])):
-                pglMessages.warning(f"{label}: stimulus timing requires consecutive volumes in acquisition order. Export a contiguous stage to include it.", level=1)
-                return None
-
-            try:
-                info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True)
-                if info is None:
-                    raise ValueError("No usable task or segment was found. Check taskName and segmentNum.")
-                # Blank trials are the pooled trials with blanks minus those without.
-                # Leading and trailing blanks (before the first or after the last
-                # stimulus) are left out, keeping only blanks between stimuli.
-                allInfo = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True, includeBlank=True)
-                stimulusTrials = set(int(trial) for trial in info.trialNums[0])
-                firstStimulus, lastStimulus = (min(stimulusTrials), max(stimulusTrials)) if stimulusTrials else (0, -1)
-                blankOnsets = [(volume, timestamp) for trial, volume, timestamp in zip(allInfo.trialNums[0], allInfo.volumes[0], allInfo.onsetTimestamps[0]) if int(trial) not in stimulusTrials and firstStimulus < int(trial) < lastStimulus]
-                data = run.data
-                if data is None: raise ValueError("The matched run has no recorded volume triggers.")
-                triggerTimes = [event.timestamp for event in data.events if event.type == "volumeTrigger"]
-                if record["stageID"].startswith("acquisition:"):
-                    nAcquired = record["acquiredVolumeCount"]
-                else:
-                    scan = session.mri.scans[record["scanIndex"]]
-                    snapshot = scan.sourceMetadata.get("nifti")
-                    if snapshot is None:
-                        snapshot = pglMRINiftiMetadata.readBacking(scan._backing) if scan._backing is not None else pglMRINiftiMetadata.read(scan.localPath)
-                    nAcquired = snapshot["fields"]["dim"][4]
-                # Leading volumes removed with their triggers still count as acquired.
-                triggerOffset = run.getDiscardedVolumeCount()
-                if len(triggerTimes) + triggerOffset != nAcquired:
-                    raise ValueError(
-                        f"Found {len(triggerTimes)} behavioral triggers (plus {triggerOffset} removed) for {nAcquired} acquired volumes. "
-                        "Check the scan/run match and trigger log."
-                    )
-            except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
-                pglMessages.warning(f"{label}: stimulus timing unavailable. {error}", level=1)
-                return None
-
-            rows = {volume: index for index, volume in enumerate(indices, 1)}
-            halfTR = record["trSeconds"] / 2
-
-            # ==============================================================
-            def onsetVolumes(onsets):
-                """One-based exported volumes of onsets inside the scan; duplicates combined."""
-                kept = [
-                    rows[volume + triggerOffset] for volume, timestamp in onsets
-                    if volume is not None and volume + triggerOffset in rows and triggerTimes[0] - halfTR <= timestamp < triggerTimes[-1] + halfTR
-                ]
-                return sorted(set(kept)), len(onsets) - len(kept), len(kept) - len(set(kept))
-
-            stimVolumes, outsideCount, coincidentCount = onsetVolumes(list(zip(info.volumes[0], info.onsetTimestamps[0])))
-            blankVolumes, blankOutside, blankCoincident = onsetVolumes(blankOnsets)
-            if outsideCount or coincidentCount:
-                pglMessages.warning(
-                    f"{label}: excluded {outsideCount} onsets outside the exported scan and combined "
-                    f"{coincidentCount} onsets that share a volume.", level=1,
-                )
-            if blankOutside or blankCoincident:
-                pglMessages.warning(f"{label}: excluded {blankOutside} blank trials outside the exported scan and combined {blankCoincident} that share a volume.", level=1)
-
-            # ==============================================================
-            def cells(values):
-                """A MATLAB 1xN cell array."""
-                array = np.empty((1, len(values)), dtype=object)
-                for position, value in enumerate(values): array[0, position] = value
-                return array
-
-            # Conditions are skipped when empty, so a run without blanks has no "blank" condition.
-            row = lambda values: np.asarray(values, dtype=np.float64).reshape(1, -1)
-            variables = {"stimulusVsBlank": [("stimulus", stimVolumes), ("blank", blankVolumes)], "allStimuli": [("stimulus", stimVolumes)]}
-            variables = {name: [(condition, values) for condition, values in conditions if values] for name, conditions in variables.items()}
-            path = etc / f"stimvols-scan-{record['scanNumber']:04d}.mat"
-            condition = info.groupNames[0]
-            savemat(path, {
-                "stimvol": cells([row(stimVolumes)]),
-                "stimNames": cells([condition]),
-                "variables": {name: {"stimvol": cells([row(values) for _, values in conditions]), "stimNames": cells([name for name, _ in conditions])} for name, conditions in variables.items()},
-            })
-            return {
-                "variables": [{"name": name, "stimNames": [condition for condition, _ in conditions], "counts": [len(values) for _, values in conditions]} for name, conditions in variables.items()],
-                "blankCount": len(blankVolumes),
-                "filename": path.name,
-                "condition": condition,
-                "taskName": info.taskName,
-                "segmentNum": info.segmentNum,
-                "onsetCount": len(stimVolumes),
-                "blankTrialCount": len(info.omittedTrialNums["blankStimulus"]),
-                "missingSegmentCount": len(info.omittedTrialNums["missingSegmentStart"]),
-                "outsideScanCount": outsideCount,
-                "coincidentOnsetCount": coincidentCount,
-                **pglExternalTool._fileIdentity(path),
-            }
-
-        ################################################################
-        # Initialize and reopen the staged session in isolated MATLAB
-        ################################################################
-        @staticmethod
-        def _initialize(staging, matlab):
-            pglActionsMRI._runMLRBatch(staging, matlab, "initializeMrTools.m", """
-assert(~isempty(which('mrInit')), 'mrInit is unavailable. Configure the mrTools directory in PGL.');
-cd('session');
-manifest = jsondecode(fileread(fullfile('Etc', 'pglExport.json')));
-runs = manifest.scans;
-groupParams.name = {runs.filename};
-groupParams.description = {runs.description};
-groupParams.totalFrames = [runs.volumeCount];
-groupParams.nFrames = [runs.volumeCount];
-groupParams.junkFrames = zeros(1, numel(runs));
-sessionParams = struct('description', manifest.description, 'subject', manifest.subject, ...
-    'operator', '', 'magnet', '', 'coil', '', 'pulseSequence', '', 'pulseSequenceText', '');
-mrInit(sessionParams, groupParams, 'makeReadme=0');
-assert(isfile('mrSession.mat'), 'mrInit did not create mrSession.mat.');
-
-view = newView('Volume');
-assert(~isempty(view), 'mrTools could not open the staged session.');
-if strcmp(manifest.group, 'motionComp')
-    view = viewSet(view, 'renameGroup', 'motionComp', 1);
-end
-for scan = 1:numel(runs)
-    params = viewGet(view, 'scanParams', scan, 1);
-    params.originalGroupName = {manifest.group};
-    params.framePeriod = runs(scan).trSeconds;
-    params.niftiHdr.hdr_name = fullfile(manifest.group, 'TSeries', runs(scan).filename);
-    params.niftiHdr.img_name = params.niftiHdr.hdr_name;
-    view = viewSet(view, 'scanParams', params, scan, 1);
-    if ~isempty(runs(scan).stimulusTiming)
-        view = viewSet(view, 'stimFileName', runs(scan).stimulusTiming.filename, scan, 1);
-    end
-end
-saveSession(0);
-
-[~, groups] = loadSession(pwd);
-assert(numel(groups) == 1 && strcmp(groups.name, manifest.group), 'mrTools group verification failed.');
-assert(numel(groups.scanParams) == numel(runs), 'mrTools scan count verification failed.');
-for scan = 1:numel(runs)
-    params = groups.scanParams(scan);
-    assert(strcmp(params.fileName, runs(scan).filename), 'mrTools scan order verification failed.');
-    assert(params.totalFrames == runs(scan).volumeCount && params.nFrames == runs(scan).volumeCount, ...
-        'mrTools frame count verification failed.');
-    assert(abs(params.framePeriod - runs(scan).trSeconds) < 1e-7, 'mrTools TR verification failed.');
-    assert(isfile(fullfile(manifest.group, 'TSeries', params.fileName)), 'mrTools time series is missing.');
-    timing = runs(scan).stimulusTiming;
-    if ~isempty(timing)
-        assert(isequal(groups.auxParams(scan).stimFileName, timing.filename), 'The stimulus link did not persist in mrSession.mat.');
-        view = viewSet(view, 'curScan', scan);
-        stimfiles = viewGet(view, 'stimFile', scan, 1);
-        [volumes, names] = getStimvol(view);
-        assert(iscell(stimfiles) && numel(stimfiles) == 1 && strcmp(stimfiles{1}.filetype, 'stimvol'), ...
-            'mrTools could not load the linked stimulus file.');
-        assert(isequal(names, {timing.condition}) && numel(volumes{1}) == timing.onsetCount ...
-            && isequal(volumes{1}, stimfiles{1}.stimvol{1}), 'mrTools changed the linked stimulus condition or volumes.');
-        % Each stimvol variable, when this mrTools supports them.
-        if isfield(timing, 'variables') && ~isempty(timing.variables) && ~isempty(strfind(fileread(which('getStimvol')), 'variables'))
-            for variable = reshape(timing.variables, 1, [])
-                [volumes, names] = getStimvol(view, variable.name);
-                expectedNames = cellstr(variable.stimNames);
-                assert(isequal(reshape(names, 1, []), reshape(expectedNames, 1, [])), 'mrTools returned conditions %s for variable %s.', strjoin(names, ', '), variable.name);
-                assert(isequal(cellfun(@numel, volumes(:))', variable.counts(:)'), 'mrTools returned different event counts for variable %s.', variable.name);
-            end
-            fprintf('PGL verified stimvol variables for scan %i\\n', scan);
-        end
-    end
-end
-for anatomyIndex = 1:numel(manifest.anatomies)
-    filename = manifest.anatomies(anatomyIndex).filename;
-    [anatomy, header] = mlrImageLoad(fullfile('Anatomy', filename));
-    assert(~isempty(anatomy) && ~isempty(header), 'mrTools could not load the exported anatomy %s.', filename);
-end
-fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
-""", "PGL_MRTOOLS_EXPORT_VERIFIED")
-
-        ################################################################
-        # Publish the verified session without replacing an existing target
-        ################################################################
-        @staticmethod
-        def _publish(stagedSession, destination):
-            # Reserve the name exclusively and publish mrSession.mat last.
-            destination.mkdir()
-            moved = []
-            try:
-                paths = sorted(stagedSession.iterdir(), key=lambda path: path.name == "mrSession.mat")
-                for path in paths:
-                    path.rename(destination / path.name)
-                    moved.append(path)
-            except BaseException:
-                for path in reversed(moved):
-                    (destination / path.name).rename(path)
-                destination.rmdir()
-                raise
-
-        ################################################################
-        # Run the export through the ordinary PGL action runner
-        ################################################################
-        def _run(self, session):
-            import json
-            import re
-            from pathlib import Path
-            from tempfile import TemporaryDirectory
-
-            import nibabel as nib
-
-            from .pglExternalTools import pglExternalTool, pglMATLAB, pglToolSetupError
-            from .pglPipeline import pglActionStatus
-
-            try:
-                group, scans, anatomies = self._plan(session)
-                destination, connect = self._destinationDirectory(session, [record["runIndex"] for record in scans])
-                if connect: return self._connect(session, destination)
-                matlab = pglMATLAB()
-                matlab._requireAvailable()
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with TemporaryDirectory(prefix=".pgl-mrtools-", dir=destination.parent) as temporary:
-                    staging = Path(temporary)
-                    stagedSession = staging / "session"
-                    timeSeries = stagedSession / "Raw" / "TSeries"
-                    anatomyDirectory = stagedSession / "Anatomy"
-                    etc = stagedSession / "Etc"
-                    for directory in (timeSeries, anatomyDirectory, etc):
-                        directory.mkdir(parents=True)
-
-                    automaticAnatomies = self.anatomyScanIndex is None and not self.anatomyFile
-                    anatomyRecords = []
-                    for scanIndex, anatomy, label in anatomies:
-                        name = re.sub(r"\.nii(?:\.gz)?$", "", label, flags=re.IGNORECASE)
-                        stem = re.sub(r"[^A-Za-z0-9-]+", "_", name).strip("_-")[:180] or "anatomy"
-                        if scanIndex is not None: stem += f"_scan{scanIndex}"
-                        path = self._copyNifti(anatomy, anatomyDirectory, stem)
-                        if self._readNifti(path, 3, skipOtherDimensions=automaticAnatomies) is None:
-                            pglMessages.warning(f"Skipping anatomy candidate {label} at scan {scanIndex}. It contains multiple volumes or lacks three spatial dimensions.", level=1)
-                            path.unlink()
-                            continue
-                        anatomyRecords.append({"filename": path.name, "scanIndex": scanIndex, "scanUUID": getattr(anatomy, "uuid", None)})
-                    if not anatomyRecords:
-                        raise ValueError("No anatomical volumes could be exported. Supply a 3D anatomyScanIndex or anatomyFile.")
-                    for record in scans:
-                        stem = f"scan-{record['scanNumber']:04d}"
-                        pglMessages.message(f"Exporting MRI scan {record['scanIndex']} to {group}/TSeries")
-                        if group == "Raw":
-                            path = self._copyNifti(session.mri.scans[record["scanIndex"]], timeSeries, stem)
-                            image, tr = self._readNifti(path, 4)
-                            record["acquiredVolumeCount"] = image.shape[3]
-                            indices = list(range(image.shape[3]))
-                            # Rewrite without volumes removed by mriRemoveSteadyStateVolumes.
-                            discarded = set(session.mri.getDiscardedVolumes(record["scanIndex"]))
-                            if discarded:
-                                indices = [index for index in indices if index not in discarded]
-                                if indices != list(range(indices[0], indices[-1] + 1)):
-                                    raise ValueError(f"Scan {record['scanIndex']}: removed volumes must be leading volumes to export.")
-                                # The slicer reads the kept volumes into memory before the file is replaced.
-                                nib.save(image.slicer[..., indices[0]:indices[-1] + 1], str(path))
-                                image, tr = self._readNifti(path, 4)
-                        else:
-                            path = timeSeries / f"{stem}.nii"
-                            image, tr, indices = self._writeCorrected(session.mri, record, path, staging)
-                        record.update({
-                            "filename": path.name,
-                            "volumeCount": image.shape[3],
-                            "volumeIndices": indices,
-                            "trSeconds": tr,
-                        })
-                        record["stimulusTiming"] = self._writeStimVolumes(session, record, etc)
-                    manifestPath = etc / "pglExport.json"
-                    manifestPath.write_text(json.dumps({
-                        "schemaVersion": 2,
-                        "group": group,
-                        "subject": session.subjectID or "",
-                        "description": session.description or session.experimentName or "",
-                        "scans": scans,
-                        "anatomies": anatomyRecords,
-                    }, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-                    self._initialize(staging, matlab)
-                    productName = f"mrTools export at {destination}"
-                    previous = next((
-                        record["productID"] for entry in reversed(session.actionHistory)
-                        if entry.actionStatus == pglActionStatus.SUCCESS
-                        for record in entry.actionProducts
-                        if record.get("name") == productName and record.get("kind") == "mrToolsSession"
-                        and record.get("recordStatus") == "committed"
-                    ), None)
-                    self.registerProduct(
-                        productName, "mrToolsSession", session=session, supersedesProductID=previous,
-                        metadata={
-                            "sessionDirectory": str(destination),
-                            "manifestPath": "Etc/pglExport.json",
-                            "manifestIdentity": pglExternalTool._fileIdentity(manifestPath),
-                        },
-                    )
-                    self._publish(stagedSession, destination)
-                    session.mri.mlrDirectory = str(destination)
-            except pglToolSetupError:
-                raise
-            except (ValueError, OSError, RuntimeError) as error:
-                self.setError(errorString=f"Could not export an mrTools session. {error}")
-                return
-
-            pglMessages.message(f"Exported mrTools session to {destination}")
-            return session
-
-    ################################################################
-    # Export the session's MRI data as a BIDS dataset
-    ################################################################
-    class exportBIDS(pglAction):
-        """Export this session's MRI scans and trial events as a BIDS dataset.
-
-        Writes into destination, a BIDS dataset folder that is created if
-        missing (its parent must exist). Other subjects and sessions already
-        in the dataset are kept; an existing folder for this subject and
-        session is never replaced, so the export stops instead.
-
-        sub-<subject>/ses-<session>/:
-            func/: each scan matched to a run (session.getScanRunMatches()), as
-                _task-<task>_run-<NN>_bold.nii.gz with its JSON sidecar
-                (TaskName and RepetitionTime added) and _events.tsv. Volumes
-                removed by mriRemoveSteadyStateVolumes are left out and the
-                sidecar's NumberOfVolumesDiscardedByUser records them.
-                Events: onset in seconds from the first exported volume
-                (negative before it), duration from the task's fixed segment
-                length (n/a otherwise), trial_type (stimulus name, or "blank"),
-                trial_number and stim_id. Onsets are the start of segmentNum,
-                or trial START when segmentNum=None.
-            anat/: anatomical scans found by name (or anatomyScanIndices):
-                MP2RAGE parts as inv-1/inv-2_MP2RAGE, UNIT1 and T1map, other
-                scans as T1w, T2w or FLAIR. When the inversion images lack the
-                metadata BIDS requires for MP2RAGE (RepetitionTimeExcitation,
-                RepetitionTimePreparation, NumberShots and others, which
-                dcm2niix usually does not write), the UNI image is exported as
-                _acq-mp2rage_T1w and the inversion images and T1 map are left
-                out with a warning.
-            fmap/: reverse phase-encode and spin-echo EPI scans as
-                _acq-<se|bold>_dir-<XX>_epi, with IntendedFor listing the runs
-                closest in acquisition order. Needs PhaseEncodingDirection in
-                the sidecars, which scans converted from DICOM have.
-        derivatives/pgl/ (derivatives=True): the current motion-corrected
-            images as _desc-preproc_bold.nii and AFNI motion parameters as
-            _desc-motion_timeseries.tsv. Slow when images are stored remotely.
-
-        dataset_description.json, README, participants.tsv and
-        task-<task>_events.json are created when missing; participants.tsv
-        gains this subject. authors and license go into
-        dataset_description.json (added to an existing one if it lacks them).
-        The events description names the PGL version that ran each task. Files are written to a hidden staging folder and
-        moved into place only after every file was written.
-
-        Usage:
-            session.exportBIDS("~/data/bids/nsd-mini")
-            session.exportBIDS("~/data/bids/nsd-mini", derivatives=True)
-        Validate with: deno run -A jsr:@bids/validator ~/data/bids/nsd-mini
-        """
-
-        destination = Unicode("", help="BIDS dataset folder; created if missing (its parent must exist)")
-        subjectLabel = Unicode(default_value=None, allow_none=True, help="BIDS subject label; None uses the session subject ID without punctuation")
-        sessionLabel = Unicode(default_value=None, allow_none=True, help="BIDS session label; None uses the acquisition date as YYYYMMDD")
-        outputLabel = Unicode("BIDS dataset export", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
-        scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Matched functional scans to export; None exports every matched scan")
-        taskName = Unicode(default_value=None, allow_none=True, help="Behavioral task for the events; None uses each run's main task")
-        segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based segment whose start is each event onset; None uses trial START")
-        anatomy = Bool(True, help="Export anatomical scans to anat/")
-        anatomyScanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Anatomical scans to export; None finds them by name")
-        fieldMaps = Bool(True, help="Export reverse phase-encode and spin-echo EPI scans to fmap/")
-        derivatives = Bool(False, help="Also export the current motion-corrected images and motion parameters to derivatives/pgl")
-        authors = List(Unicode(), default_value=None, allow_none=True, help="Dataset authors for dataset_description.json, one name per entry")
-        license = Unicode(default_value=None, allow_none=True, help="Dataset license for dataset_description.json, for example 'CC0' or 'PDDL'")
-
-        bidsVersion = "1.10.0"
-
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self.version = "1.0"
-            self._summary = None
-
-        ################################################################
-        # Configure and print the plan
-        ################################################################
-        def configure(self, *, session=None, **kwargs) -> None:
-            super().configure(session=session, **kwargs)
-            if session is None: return
-            try:
-                plan = self._plan(session)
-            except (TypeError, ValueError) as error:
-                pglMessages.warning(f"exportBIDS: {error}")
-                return
-            self._printPlan(plan)
-
-        ################################################################
-        # Decide every file to write, without writing anything
-        ################################################################
-        def _plan(self, session):
-            import re
-            from datetime import datetime
-            from pathlib import Path
-
-            from .pglSession import pglSession
-
-            if not isinstance(session, pglSession): raise TypeError("Supply a pglSession.")
-            if not self.destination.strip(): raise ValueError("Supply the BIDS dataset folder, for example session.exportBIDS('~/data/bids/myStudy').")
-            root = Path(self.destination).expanduser().absolute()
-            if not root.parent.is_dir(): raise ValueError(f"The parent folder {root.parent} does not exist. Create it first.")
-            if root.exists() and not root.is_dir(): raise ValueError(f"{root} exists and is not a folder.")
-            description = root / "dataset_description.json"
-            if root.is_dir() and any(root.iterdir()) and not description.is_file():
-                raise ValueError(f"{root} is not empty and has no dataset_description.json, so it is not a BIDS dataset. Choose an empty or new folder.")
-            if session.mri is None or not session.mri.scans: raise ValueError("The session has no MRI scans.")
-            matches = session.getScanRunMatches() if session.scanRunCorrespondence is not None else []
-            if not matches:
-                raise ValueError("No MRI scans are matched to behavioral runs, so the functional runs and their events are unknown. Match them first with pglActionsMRI.matchScansToRuns or session.setScanRunMatches().")
-
-            # Labels: letters and digits only.
-            clean = lambda text: re.sub(r"[^A-Za-z0-9]", "", str(text or ""))
-            subject = clean(self.subjectLabel if self.subjectLabel is not None else session.subjectID)
-            if not subject: raise ValueError("The session has no subject ID. Supply subjectLabel.")
-            if self.sessionLabel is not None: sessionLabel = clean(self.sessionLabel)
-            else:
-                acquired = session.info().get("acquisitionDateTime")
-                sessionLabel = datetime.fromisoformat(acquired).strftime("%Y%m%d") if acquired else ""
-            if not sessionLabel: raise ValueError("The acquisition date is unknown. Supply sessionLabel.")
-            prefix = f"sub-{subject}_ses-{sessionLabel}"
-            sessionPath = Path(f"sub-{subject}") / f"ses-{sessionLabel}"
-            if (root / sessionPath).exists():
-                raise ValueError(f"{root / sessionPath} already exists. Export to another dataset folder, choose another sessionLabel, or remove that folder first.")
-            derivativesPath = Path("derivatives") / "pgl" / sessionPath
-            if self.derivatives and (root / derivativesPath).exists():
-                raise ValueError(f"{root / derivativesPath} already exists. Remove it first, or export without derivatives.")
-
-            scans = list(session.mri.scans)
-            byScan = dict(matches)
-            selected = sorted(byScan) if self.scanIndices is None else sorted(self.scanIndices)
-            unmatched = [index for index in selected if index not in byScan]
-            if unmatched: raise ValueError(f"Scan(s) {unmatched} are not matched to a run. Matched scans: {sorted(byScan)}.")
-            label = lambda index: " ".join((scans[index].name or f"Scan {index}").split(": ")[0].split())
-
-            # Functional runs, numbered within each task in acquisition order.
-            func, runCounts = [], {}
-            for scanIndex in selected:
-                runIndex = byScan[scanIndex]
-                run = session.runs[runIndex]
-                events, taskName = self._events(run)
-                task = clean(taskName)
-                if not task: raise ValueError(f"Run {runIndex}: the task name {taskName!r} has no letters or digits.")
-                runCounts[task] = runCounts.get(task, 0) + 1
-                stem = f"{prefix}_task-{task}_run-{runCounts[task]:02d}"
-                func.append({"scanIndex": scanIndex, "runIndex": runIndex, "name": label(scanIndex), "taskName": taskName, "task": task, "stem": stem, "pglVersion": str(getattr(run.data, "pglVersion", "") or ""), "path": str(sessionPath / "func" / f"{stem}_bold"), "discarded": session.mri.getDiscardedVolumes(scanIndex), "events": events})
-
-            # Anatomy found by name, or the scans given.
-            anat, notes = [], []
-            if self.anatomy:
-                candidates = self.anatomyScanIndices if self.anatomyScanIndices is not None else [index for index in range(len(scans)) if index not in byScan]
-                counts = {}
-                for scanIndex in candidates:
-                    if not 0 <= scanIndex < len(scans): raise ValueError(f"anatomyScanIndices {scanIndex} is out of range.")
-                    kind = self._classifyAnatomy(scans[scanIndex])
-                    if kind is None:
-                        if self.anatomyScanIndices is None: continue
-                        kind = ("T1w", ())
-                        notes.append(f"Scan {scanIndex} ({label(scanIndex)}) was not recognized as an anatomy type; exporting it as T1w.")
-                    counts[kind] = counts.get(kind, 0) + 1
-                    anat.append({"scanIndex": scanIndex, "name": label(scanIndex), "kind": kind})
-                seen = {}
-                for record in anat:
-                    suffix, entities = record["kind"]
-                    run = ""
-                    if counts[record["kind"]] > 1:
-                        seen[record["kind"]] = seen.get(record["kind"], 0) + 1
-                        run = f"_run-{seen[record['kind']]:02d}"
-                    record["stem"] = f"{prefix}{''.join(f'_{key}-{value}' for key, value in entities)}{run}_{suffix}"
-                    record["path"] = str(sessionPath / "anat" / record["stem"])
-
-            # Without the metadata BIDS requires for MP2RAGE, export UNI as T1w only.
-            required = ("InversionTime", "FlipAngle", "MagneticFieldStrength", "RepetitionTimeExcitation", "RepetitionTimePreparation", "NumberShots")
-            inversions = [record for record in anat if record["kind"][0] == "MP2RAGE"]
-            missing = sorted({key for record in inversions for key in required if key not in self._sidecar(scans[record["scanIndex"]])})
-            if missing:
-                dropped = [record for record in anat if record["kind"][0] in ("MP2RAGE", "T1map")]
-                for record in anat:
-                    if record["kind"][0] == "UNIT1":
-                        record["kind"] = ("T1w", (("acq", "mp2rage"),))
-                        record["stem"] = f"{prefix}_acq-mp2rage_T1w"
-                        record["path"] = str(sessionPath / "anat" / record["stem"])
-                anat = [record for record in anat if record not in dropped]
-                notes.append(f"The MP2RAGE inversion images lack required BIDS metadata ({', '.join(missing)}), so the UNI image is exported as acq-mp2rage_T1w and scan(s) {[record['scanIndex'] for record in dropped]} are left out.")
-
-            # Field maps: reverse phase-encode and spin-echo EPIs on the functional grid.
-            fmap, skippedFieldMaps = [], []
-            if self.fieldMaps:
-                fmap, skippedFieldMaps = self._planFieldMaps(session, func, {record["scanIndex"] for record in anat} | set(byScan), prefix, sessionPath, label)
-
-            # Derivatives: current motion-corrected stages.
-            derived, derivedNote = [], None
-            if self.derivatives:
-                derived, derivedNote = self._planDerivatives(session, func, derivativesPath)
-
-            return {"root": root, "subject": subject, "session": sessionLabel, "sessionPath": sessionPath, "derivativesPath": derivativesPath, "func": func, "anat": anat, "fmap": fmap, "skippedFieldMaps": skippedFieldMaps, "derivatives": derived, "derivativesNote": derivedNote, "notes": notes, "newDataset": not description.is_file()}
-
-        # ==============================================================
-        def _events(self, run):
-            """Return the run's events rows (onset from its first kept volume) and the task name."""
-            import math
-
-            from .pglImage import blankStimulusNum
-
-            info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, includeBlank=True)
-            grouped = info is not None
-            if not grouped: info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True)
-            if info is None: raise ValueError(f"Run {run.experimentSettings.runName if run.experimentSettings else ''}: no task with trials was found. Check taskName.")
-            triggers = [float(event.timestamp) for event in run.data.events if event.type == "volumeTrigger"]
-            if not triggers: raise ValueError("A matched run has no volume triggers, so event onsets cannot be referenced to the scan.")
-
-            duration = "n/a"
-            if self.segmentNum is not None:
-                try:
-                    duration, _ = pglActionsMRI.GLMsingle()._resolveStimDuration(run, info, self.segmentNum, None)
-                except ValueError:
-                    duration = "n/a"
-
-            # TSV cells: no tabs or newlines, n/a when empty.
-            cell = lambda value: " ".join(str(value).split()) or "n/a"
-            rows = []
-            for group in range(info.nGroups):
-                stimulusID = info.stimulusIds[group] if grouped else None
-                trialType = "blank" if grouped and info.stimulusNums[group] == blankStimulusNum else str(info.groupNames[group]) if grouped else "trial"
-                for trialNum, timestamp in zip(info.trialNums[group], info.onsetTimestamps[group]):
-                    if not math.isfinite(timestamp): continue
-                    rows.append({"onset": timestamp - triggers[0], "duration": duration, "trial_type": cell(trialType), "trial_number": int(trialNum), "stim_id": cell(stimulusID) if stimulusID is not None else "n/a"})
-            rows.sort(key=lambda row: (row["onset"], row["trial_number"]))
-            return rows, info.taskName
-
-        # ==============================================================
-        @staticmethod
-        def _sidecar(scan):
-            """Return the scan's sidecar, opening its file so the neighboring JSON is read."""
-            scan.data
-            return dict(scan.sidecar)
-
-        # ==============================================================
-        @staticmethod
-        def _classifyAnatomy(scan):
-            """Return (suffix, ((entity, value), ...)) for a recognized 3D anatomy, or None."""
-            import re
-
-            dims = scan.getScanSummary(readHeaders=False)["scanDims"]
-            if dims is None or (len(dims) > 3 and dims[3] > 1) or min(dims[:3]) < 32: return None
-            text = " ".join(str(value) for value in (scan.name, scan.sidecar.get("SeriesDescription"), scan.sidecar.get("ProtocolName")) if value).lower()
-            if re.search(r"scout|localizer|b1map|flash", text): return None
-            return pglActionsMRI.exportBIDS._anatomyKindFromText(text)
-
-        # ==============================================================
-        @staticmethod
-        def _anatomyKindFromText(text):
-            """Return (suffix, ((entity, value), ...)) for an anatomy recognized by its lowercase name text (scan name, series
-            description, protocol), or None. Also used to find the scan a brain mask is computed in (mriBrainMaskAFNI)."""
-            import re
-
-            if "mp2rage" in text:
-                if re.search(r"inv-?1(?![0-9])", text): return ("MP2RAGE", (("inv", "1"),))
-                if re.search(r"inv-?2(?![0-9])", text): return ("MP2RAGE", (("inv", "2"),))
-                if re.search(r"uni", text): return ("UNIT1", ())
-                if re.search(r"t1_?images|t1_?map", text): return ("T1map", ())
-                return None
-            if re.search(r"flair", text): return ("FLAIR", ())
-            if re.search(r"t2w|t2_space|space_t2|(?<![a-z0-9])t2(?![a-z0-9*])", text): return ("T2w", ())
-            if re.search(r"t1w|mprage|spgr|(?<![a-z0-9])t1(?![a-z0-9])", text): return ("T1w", ())
-            return None
-
-        # ==============================================================
-        @staticmethod
-        def _planFieldMaps(session, func, excluded, prefix, sessionPath, label):
-            """Return (field-map records, skipped scans with reasons)."""
-            import re
-
-            import numpy as np
-
-            scans = list(session.mri.scans)
-            if not func: return [], []
-            funcShape = scans[func[0]["scanIndex"]].getScanSummary(readHeaders=False)["scanDims"][:3]
-            pattern = re.compile(r"rev_?pe|reverse|topup|fmap|field_?map|pepolar|ep2d_se|spin_?echo|(?<![a-z0-9])se(?![a-z0-9])", re.IGNORECASE)
-            candidates = [index for index in range(len(scans)) if index not in excluded and pattern.search(label(index)) and list(scans[index].getScanSummary(readHeaders=False)["scanDims"][:3]) == list(funcShape)]
-            records, skipped = [], []
-            for scanIndex in candidates:
-                scan = scans[scanIndex]
-                image = scan.data
-                direction = scan.sidecar.get("PhaseEncodingDirection")
-                if not isinstance(direction, str) or direction.rstrip("-") not in ("i", "j", "k"):
-                    skipped.append({"scanIndex": scanIndex, "name": label(scanIndex), "reason": "no PhaseEncodingDirection in its sidecar"})
-                    continue
-                # Direction label from where phase encoding points in RAS space.
-                axis = "ijk".index(direction[0])
-                vector = np.asarray(image.affine)[:3, axis] * (-1 if direction.endswith("-") else 1)
-                component = int(np.argmax(np.abs(vector)))
-                labels = (("RL", "LR"), ("AP", "PA"), ("SI", "IS"))[component]
-                records.append({"scanIndex": scanIndex, "name": label(scanIndex), "dir": labels[1] if vector[component] > 0 else labels[0], "acq": "se" if re.search(r"ep2d_se|spin_?echo|(?<![a-z0-9])se(?![a-z0-9])", label(scanIndex), re.IGNORECASE) else "bold"})
-
-            # Number duplicates, and point each run at the nearest field-map set.
-            counts, seen = {}, {}
-            for record in records: counts[(record["acq"], record["dir"])] = counts.get((record["acq"], record["dir"]), 0) + 1
-            for record in records:
-                key = (record["acq"], record["dir"])
-                run = ""
-                if counts[key] > 1:
-                    seen[key] = seen.get(key, 0) + 1
-                    run = f"_run-{seen[key]:02d}"
-                record["stem"] = f"{prefix}_acq-{record['acq']}_dir-{record['dir']}{run}_epi"
-                record["path"] = str(sessionPath / "fmap" / record["stem"])
-                record["intendedFor"] = []
-            # Sets are field maps acquired together (consecutive scan indices).
-            sets = []
-            for record in records:
-                if sets and record["scanIndex"] - sets[-1][-1]["scanIndex"] <= 2: sets[-1].append(record)
-                else: sets.append([record])
-            for runRecord in func:
-                if not sets: break
-                nearest = min(sets, key=lambda members: min(abs(member["scanIndex"] - runRecord["scanIndex"]) for member in members))
-                for member in nearest: member["intendedFor"].append(runRecord["path"])
-            # Leave out sets that no exported run uses, for example when scanIndices selects a few runs.
-            return [record for record in records if record["intendedFor"]], skipped
-
-        # ==============================================================
-        @staticmethod
-        def _planDerivatives(session, func, derivativesPath):
-            """Return (derivative records, note) for runs whose current stage is motion corrected."""
-            from .pglMRI import pglMRIData
-            from .pglPipeline import pglActionStatus
-
-            stages, _ = session.mri._getCommittedImageStages()
-            motionProducts = [record for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS for record in entry.actionProducts if record.get("kind") == "rigidMotion" and record.get("recordStatus") == "committed"]
-            records, missing = [], []
-            for runRecord in func:
-                scan = session.mri.scans[runRecord["scanIndex"]]
-                stage = pglMRIData._resolveImageStage(scan.uuid, stages)
-                if stage is None:
-                    missing.append(runRecord["scanIndex"])
-                    continue
-                motion = next(((product, item) for product in motionProducts for item in product["metadata"].get("scans", []) if item.get("scanUUID") == scan.uuid), None)
-                records.append({"scanIndex": runRecord["scanIndex"], "stageID": stage["stageID"], "stem": runRecord["stem"], "path": str(derivativesPath / "func" / runRecord["stem"]), "rawPath": runRecord["path"], "motion": motion})
-            note = f"Scan(s) {missing} have no motion-corrected images, so they have no derivatives. Run pglActionsMRI.mriEstimateMotionAFNI first." if missing else None
-            return records, note
-
-        # ==============================================================
-        def _printPlan(self, plan):
-            pglMessages.printHeader("BIDS export plan")
-            pglMessages.print(f"Dataset: {plan['root']}{' (new)' if plan['newDataset'] else ''}")
-            pglMessages.print(f"Subject sub-{plan['subject']}, session ses-{plan['session']}:")
-            for record in plan["func"]:
-                removed = f", without removed volume(s) {record['discarded'][0]}–{record['discarded'][-1]}" if record["discarded"] else ""
-                pglMessages.print(f"  func  scan {record['scanIndex']:>2} ↔ run {record['runIndex']}: {record['stem']}_bold (+ {len(record['events'])} events){removed}")
-            for record in plan["anat"]: pglMessages.print(f"  anat  scan {record['scanIndex']:>2} {record['name']}: {record['stem']}")
-            for record in plan["fmap"]: pglMessages.print(f"  fmap  scan {record['scanIndex']:>2} {record['name']}: {record['stem']} (for {len(record['intendedFor'])} run(s))")
-            for record in plan["derivatives"]: pglMessages.print(f"  derivatives  scan {record['scanIndex']:>2}: {record['stem']}_desc-preproc_bold" + (", motion parameters" if record["motion"] else ""))
-            for note in plan["notes"]: pglMessages.warning(note, level=1)
-            if plan["skippedFieldMaps"]:
-                names = ", ".join(f"{record['scanIndex']} ({record['name']})" for record in plan["skippedFieldMaps"])
-                pglMessages.warning(f"Field-map scans {names} were left out: they have no PhaseEncodingDirection in their sidecars. Scans loaded from Flywheel NIfTI files lack the dcm2niix sidecar; load the session from DICOM (pglActions.loadFlywheel, the default) to export field maps.", level=1)
-            if plan["derivativesNote"]: pglMessages.warning(plan["derivativesNote"], level=1)
-
-        ################################################################
-        # Write everything into staging, then move it into the dataset
-        ################################################################
-        def _run(self, session):
-            import json
-            import os
-            import shutil
-            import tempfile
-            from pathlib import Path
-
-            import nibabel as nib
-            import numpy as np
-
-            from .pglInfo import pglInfo
-
-            self._summary = None
-            try:
-                plan = self._plan(session)
-            except (TypeError, ValueError) as error:
-                self.setError(f"Nothing was exported: {error}")
-                return None
-
-            root = plan["root"]
-            root.mkdir(exist_ok=True)
-            staging = Path(tempfile.mkdtemp(prefix=".pgl-bids-", dir=root))
-            written = []
-
-            def writeJSON(path, value):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-
-            def writeImage(scanIndex, relative, discarded):
-                """Copy the cached acquisition, leaving out removed leading volumes; return the file name."""
-                scan = session.mri.scans[scanIndex]
-                scan.data   # resolves the local cached copy and the sidecar
-                source = Path(scan.localPath)
-                extension = ".nii.gz" if source.name.lower().endswith(".nii.gz") else ".nii"
-                path = staging / f"{relative}{extension}"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if discarded:
-                    image = nib.load(str(source))
-                    first = max(discarded) + 1
-                    if sorted(discarded) != list(range(first)): raise ValueError(f"Scan {scanIndex}: removed volumes must be leading volumes to export.")
-                    nib.save(image.slicer[..., first:], str(path))
-                else:
-                    shutil.copyfile(source, path)
-                written.append(path)
-                return path
-
-            try:
-                for position, record in enumerate(plan["func"]):
-                    statusOutput(f"Writing functional run {position + 1} of {len(plan['func'])}: scan {record['scanIndex']}")
-                    path = writeImage(record["scanIndex"], record["path"], record["discarded"])
-                    record["file"] = path.name
-                    scan = session.mri.scans[record["scanIndex"]]
-                    sidecar = dict(scan.sidecar)
-                    sidecar["TaskName"] = record["taskName"]
-                    if "RepetitionTime" not in sidecar: sidecar["RepetitionTime"] = float(nib.load(str(path)).header.get_zooms()[3])
-                    if record["discarded"] and not sidecar.get("NumberOfVolumesDiscardedByUser"): sidecar["NumberOfVolumesDiscardedByUser"] = len(record["discarded"])
-                    writeJSON(staging / f"{record['path']}.json", sidecar)
-                    eventsPath = staging / f"{record['path'][:-len('_bold')]}_events.tsv"
-                    lines = ["onset\tduration\ttrial_type\ttrial_number\tstim_id"]
-                    for row in record["events"]:
-                        duration = row["duration"] if row["duration"] == "n/a" else f"{row['duration']:.4f}"
-                        lines.append(f"{row['onset']:.4f}\t{duration}\t{row['trial_type']}\t{row['trial_number']}\t{row['stim_id']}")
-                    eventsPath.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                    written.append(eventsPath)
-
-                for record in plan["anat"]:
-                    statusOutput(f"Writing anatomy: scan {record['scanIndex']}")
-                    writeImage(record["scanIndex"], record["path"], [])
-                    writeJSON(staging / f"{record['path']}.json", dict(session.mri.scans[record["scanIndex"]].sidecar))
-
-                for record in plan["fmap"]:
-                    statusOutput(f"Writing field map: scan {record['scanIndex']}")
-                    writeImage(record["scanIndex"], record["path"], [])
-                    # IntendedFor names the functional files with their actual extensions.
-                    files = {run["path"]: run["file"] for run in plan["func"]}
-                    sidecar = dict(session.mri.scans[record["scanIndex"]].sidecar)
-                    sidecar["IntendedFor"] = [f"bids::{Path(path).parent / files[path]}" for path in record["intendedFor"]]
-                    writeJSON(staging / f"{record['path']}.json", sidecar)
-
-                for position, record in enumerate(plan["derivatives"]):
-                    statusOutput(f"Writing motion-corrected run {position + 1} of {len(plan['derivatives'])}: scan {record['scanIndex']}")
-                    path = staging / f"{record['path']}_desc-preproc_bold.nii"
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    _, tr, indices = pglActionsMRI.exportToMLR._writeCorrected(session.mri, {"scanIndex": record["scanIndex"], "stageID": record["stageID"]}, path, staging)
-                    written.append(path)
-                    rawFile = next(run["file"] for run in plan["func"] if run["scanIndex"] == record["scanIndex"])
-                    writeJSON(path.with_name(path.name[:-len(".nii")] + ".json"), {"TaskName": next(run["taskName"] for run in plan["func"] if run["scanIndex"] == record["scanIndex"]), "RepetitionTime": tr, "SkullStripped": False, "Sources": [f"bids:raw:{Path(record['rawPath']).parent / rawFile}"], "Description": f"PGL image stage {record['stageID']}: within-run motion correction (and run alignment, when it was applied), on the acquisition grid."})
-                    if record["motion"]:
-                        product, item = record["motion"]
-                        resolved = pglProductSelector(productID=product["productID"], kind="rigidMotion").resolve(session)
-                        parametersFile = resolved.getFile(role=item["motionParametersRole"]) if resolved is not None else None
-                        if parametersFile is None: raise ValueError(f"Scan {record['scanIndex']}: the motion parameters could not be retrieved.")
-                        parameters = np.loadtxt(parametersFile, ndmin=2)
-                        if parameters.shape[0] != item["volumeCount"]: raise ValueError(f"Scan {record['scanIndex']}: the motion parameters do not have one row per volume.")
-                        columns = ["afni_roll", "afni_pitch", "afni_yaw", "afni_dS", "afni_dL", "afni_dP"]
-                        tablePath = path.with_name(f"{record['stem']}_desc-motion_timeseries.tsv")
-                        tablePath.write_text("\t".join(columns) + "\n" + "".join("\t".join(f"{value:.6f}" for value in parameters[index]) + "\n" for index in indices), encoding="utf-8")
-                        written.append(tablePath)
-                        writeJSON(tablePath.with_suffix(".json"), {**{name: {"Description": f"AFNI 3dvolreg {name[5:]} relative to volume {item['referenceVolumeIndex']}", "Units": "degrees" if index < 3 else "mm"} for index, name in enumerate(columns)}, "Sources": [f"bids:raw:{Path(record['rawPath']).parent / rawFile}"]})
-
-                # Move the session folders into the dataset, then add dataset files.
-                for relative in (plan["sessionPath"], plan["derivativesPath"]):
-                    if not (staging / relative).exists(): continue
-                    if (root / relative).exists(): raise ValueError(f"{root / relative} appeared during the export; nothing was moved there.")
-                    (root / relative).parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(staging / relative, root / relative)
-            finally:
-                shutil.rmtree(staging, ignore_errors=True)
-
-            repository = pglInfo.getRepoState()
-            generatedBy = [{"Name": "PGL", "Version": str(repository.get("version") or ""), "Description": f"pglActionsMRI.exportBIDS, commit {repository.get('commit') or 'unknown'}"}]
-            descriptionPath = root / "dataset_description.json"
-            description = json.loads(descriptionPath.read_text(encoding="utf-8")) if descriptionPath.is_file() else {"Name": session.experimentName or "PGL export", "BIDSVersion": self.bidsVersion, "DatasetType": "raw", "GeneratedBy": generatedBy}
-            changed = not descriptionPath.is_file()
-            for key, value in (("Authors", list(self.authors) if self.authors else None), ("License", self.license)):
-                if value and key not in description:
-                    description[key] = value
-                    changed = True
-            if changed: writeJSON(descriptionPath, description)
-            if not (root / "README").is_file():
-                (root / "README").write_text(f"{session.experimentName or 'PGL'} data exported from PGL with pglActionsMRI.exportBIDS.\n\nEvent onsets are in seconds from the first volume of each run; volumes removed before steady state are counted in NumberOfVolumesDiscardedByUser.\n", encoding="utf-8")
-            participants = root / "participants.tsv"
-            rows = participants.read_text(encoding="utf-8").splitlines() if participants.is_file() else ["participant_id"]
-            if f"sub-{plan['subject']}" not in [row.split("\t")[0] for row in rows]:
-                participants.write_text("\n".join(rows + [f"sub-{plan['subject']}" + "\tn/a" * (len(rows[0].split("\t")) - 1)]) + "\n", encoding="utf-8")
-            for task in sorted({record["task"] for record in plan["func"]}):
-                path = root / f"task-{task}_events.json"
-                versions = sorted({record["pglVersion"] for record in plan["func"] if record["task"] == task and record["pglVersion"]})
-                if not path.is_file():
-                    writeJSON(path, {
-                        "StimulusPresentation": {"SoftwareName": "PGL", **({"SoftwareVersion": ", ".join(versions)} if versions else {})},
-                        "onset": {"Description": "Start of segment" + (f" {self.segmentNum} (zero-based)" if self.segmentNum is not None else "s: trial START") + ", in seconds from the first volume of the run", "Units": "s"},
-                        "duration": {"Description": "Configured length of that task segment", "Units": "s"},
-                        "trial_type": {"Description": "Stimulus name, or blank for a trial without a stimulus"},
-                        "trial_number": {"Description": "Zero-based trial number in the PGL task"},
-                        "stim_id": {"Description": "PGL stimulus identifier"},
-                    })
-            if plan["derivatives"] and not (root / "derivatives" / "pgl" / "dataset_description.json").is_file():
-                writeJSON(root / "derivatives" / "pgl" / "dataset_description.json", {"Name": f"{session.experimentName or 'PGL'} motion correction", "BIDSVersion": self.bidsVersion, "DatasetType": "derivative", "GeneratedBy": generatedBy, "SourceDatasets": [{"URL": "bids:raw"}], "DatasetLinks": {"raw": "../../"}})
-
-            files = sorted(str(path.relative_to(staging)) for path in written)
-            sizes = {name: (root / name).stat().st_size for name in files if (root / name).is_file()}
-            self.registerProduct(
-                f"BIDS export sub-{plan['subject']} ses-{plan['session']} at {root}", "bidsDataset", session=session,
-                metadata={
-                    "schemaVersion": 1,
-                    "destination": str(root),
-                    "subject": plan["subject"],
-                    "session": plan["session"],
-                    "bidsVersion": self.bidsVersion,
-                    "segmentNum": self.segmentNum,
-                    "func": [{key: record[key] for key in ("scanIndex", "runIndex", "taskName", "stem", "discarded")} | {"nEvents": len(record["events"]), "scanUUID": session.mri.scans[record["scanIndex"]].uuid} for record in plan["func"]],
-                    "anat": [{"scanIndex": record["scanIndex"], "stem": record["stem"], "scanUUID": session.mri.scans[record["scanIndex"]].uuid} for record in plan["anat"]],
-                    "fmap": [{"scanIndex": record["scanIndex"], "stem": record["stem"], "intendedFor": record["intendedFor"]} for record in plan["fmap"]],
-                    "derivatives": [{"scanIndex": record["scanIndex"], "stageID": record["stageID"]} for record in plan["derivatives"]],
-                    "files": [{"path": name, "size_bytes": sizes.get(name)} for name in files],
-                },
-            )
-            self._summary = {"root": str(root), "sessionPath": str(root / plan["sessionPath"]), "nFiles": len(files), "nBytes": sum(size for size in sizes.values() if size)}
-            return session
-
-        # ==============================================================
-        def _afterSuccess(self, session):
-            if self._summary is None: return
-            pglMessages.message(f"Exported {self._summary['nFiles']} files ({self._summary['nBytes'] / 1e9:.2f} GB) to {self._summary['sessionPath']}")
-            pglMessages.message(f"Validate with: deno run -A jsr:@bids/validator {self._summary['root']}")
-
-    ################################################################
-    # Export a GLMsingle analysis with diagnostic overlays and an interrogator
-    ################################################################
-    class exportGLMsingleToMLR(pglAction):
-        """Add a committed GLMsingle fit to an existing PGL-exported mrTools session.
-
-        When an analysis named analysisName already exists in the session, a
-        dialog offers to replace it or to save under another name (suggested
-        as analysisName_2, _3, ...). confirm=False replaces it without asking.
-        """
-
-        product = Instance(pglProductSelector, default_value=None, allow_none=True, help="GLMsingle product selector. None uses the latest committed fit.")
-        sessionDirectory = Unicode(default_value=None, allow_none=True, isPath=True, help="mrTools session folder. None uses the remembered folder, export history, or a folder picker.")
-        browse = Bool(False, help="Choose a mrTools session folder even when an export is already known.")
-        model = Enum(["B", "C", "D"], default_value=None, allow_none=True, help="GLMsingle model. None uses the highest retained trial-beta model.")
-        analysisName = Unicode("GLMsingle", help="Name for the new analysis in mrLoadRet.")
-        confirm = Bool(True, help="When analysisName already exists, ask whether to replace it or save under another name. False replaces it without asking.")
-
-        ################################################################
-        # Resolve the committed fit and its retained matrix payloads
-        ################################################################
-        def _fit(self, session):
-            import json
-
-            from .pglPipeline import pglActionStatus
-
-            selector = self.product
-            if selector is None:
-                identifier = next((
-                    record["productID"] for entry in reversed(session.actionHistory)
-                    if entry.actionStatus == pglActionStatus.SUCCESS
-                    for record in reversed(entry.actionProducts)
-                    if record.get("kind") == "GLMsingleAnalysis" and record.get("recordStatus") == "committed"
-                ), None)
-                if identifier is None: raise ValueError("Run GLMsingle before exporting its overlay.")
-                selector = pglProductSelector(productID=identifier, kind="GLMsingleAnalysis")
-            product = selector.resolve(session)
-            if product is None or product.kind != "GLMsingleAnalysis":
-                raise ValueError("Select a committed GLMsingleAnalysis product.")
-            path = product._getFile("analysis.json")
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-            if manifest.get("operation") != "GLMsingleAnalysis" or manifest.get("productID") != product.productID or manifest.get("voxelOrder") != "C":
-                raise ValueError("The GLMsingle manifest has an incompatible fit identity or voxel order.")
-
-            roles = set(product.listMatrices())
-            fields = {"betasmd": ("voxel", "trial"), "R2": ("voxel",), "HRFindex": ("voxel",)}
-            model = self.model or next((
-                choice for choice in ("D", "C", "B") if all(f"type{choice.lower()}.{field}" in roles for field in fields)
-            ), None)
-            if model is None: raise ValueError("This fit has no retained Type B, C, or D trial-beta model.")
-
-            arrays = {}
-            for field, dims in fields.items():
-                data = product._getMatrix(f"type{model.lower()}.{field}").requireData()
-                if data.dims != dims or data.dtype.kind not in "iuf":
-                    raise ValueError(f"Type {model} {field} has incompatible dimensions or dtype.")
-                arrays[field] = data.data
-            for field, role in (("onoffR2", "typea.onoffR2"), ("FRACvalue", f"type{model.lower()}.FRACvalue")):
-                if role in roles: arrays[field] = product._getMatrix(role).requireData().data
-            if "onoffR2" not in arrays:
-                pglMessages.warning("This fit has no saved on-off R². To export that overlay, refit with retainIntermediateModels=True.", level=1)
-            return manifest, model, arrays
-
-        ################################################################
-        # Match fit runs to the exported scans and confirm a common voxel grid
-        ################################################################
-        @staticmethod
-        def _matchScans(directory, fit, exported):
-            import nibabel as nib
-            import numpy as np
-
-            progress = currentProgress()
-            group = exported.get("group")
-            if exported.get("schemaVersion") not in (1, 2) or group not in ("Raw", "motionComp"):
-                raise ValueError("Use a session created by exportToMLR.")
-            scans = exported["scans"]
-            if [record["scanNumber"] for record in scans] != list(range(1, len(scans) + 1)):
-                raise ValueError("The mrTools export has an invalid scan order.")
-            byUUID = {record["scanUUID"]: record for record in scans}
-            if len(byUUID) != len(scans): raise ValueError("The mrTools export has duplicate scan identities.")
-            unitsToMM = {"mm": 1.0, "m": 1000.0, "um": 0.001}
-            matched = []
-            reference = None
-            runs = fit["runs"]
-            for index, run in enumerate(runs):
-                if progress is not None:
-                    progress(index / len(runs), f"Checking scan geometry — scan {index + 1} of {len(runs)}")
-                record = byUUID.get(run["scanUUID"])
-                if record is None:
-                    raise ValueError(f"Fit scan {run['scanIndex']} is missing from the mrTools export.")
-                if record["stageID"] != run["input"]["sourceStageID"] or record["volumeIndices"] != run["volumeIndices"]:
-                    raise ValueError(f"Fit scan {run['scanIndex']} uses a different image stage or volume order. Export the MRI stages used by GLMsingle.")
-                filename = record["filename"]
-                if not isinstance(filename, str) or "/" in filename or "\\" in filename or not filename.endswith((".nii", ".nii.gz")):
-                    raise ValueError("The mrTools export has an invalid time-series filename.")
-                image, tr = pglActionsMRI.exportToMLR._readNifti(directory / group / "TSeries" / filename, 4)
-                shape = tuple(run["spatialShape"])
-                units = unitsToMM.get(run["spatialUnits"])
-                imageUnits = unitsToMM.get(image.header.get_xyzt_units()[0])
-                if units is None or imageUnits is None:
-                    raise ValueError(f"Fit scan {run['scanIndex']} has unrecognized spatial units.")
-                affine = np.asarray(run["affine"], dtype=float)[:3] * units
-                if (
-                    image.shape != (*shape, run["nVolumes"]) or not np.isclose(tr, run["trSeconds"], atol=1e-6, rtol=0)
-                    or not np.allclose(image.affine[:3] * imageUnits, affine, atol=1e-3, rtol=0)
-                ):
-                    raise ValueError(f"Fit scan {run['scanIndex']} and its exported NIfTI have different geometry or timing.")
-                if reference is None: reference = (shape, affine)
-                if shape != reference[0] or not np.allclose(affine, reference[1], atol=1e-3, rtol=0):
-                    raise ValueError("The fitted runs do not share a common voxel grid. Align the runs and refit before exporting.")
-                matched.append({"scanNumber": record["scanNumber"], "filename": filename})
-            if not matched or len({record["scanNumber"] for record in matched}) != len(matched):
-                raise ValueError("The GLMsingle fit has missing or duplicate scan identities.")
-            return group, matched, reference[0]
-
-        ################################################################
-        # Estimate noise-ceiling SNR for a block of voxels
-        ################################################################
-        @staticmethod
-        def _ncsnr(betas, repeatedColumns):
-            import numpy as np
-
-            # Match the voxel plot: weight repeated conditions equally, and
-            # subtract residual noise in the condition means from signal variance.
-            count = np.zeros(betas.shape[0], dtype=int)
-            mean = np.zeros(betas.shape[0])
-            sumSquares = np.zeros(betas.shape[0])
-            noise = np.zeros(betas.shape[0])
-            residual = np.zeros(betas.shape[0])
-            for columns in repeatedColumns:
-                values = betas[:, columns].astype(np.float64)
-                finite = np.isfinite(values)
-                n = finite.sum(axis=1)
-                valid = n >= 2
-                values = values[valid]
-                finite = finite[valid]
-                n = n[valid]
-                conditionMean = np.where(finite, values, 0).sum(axis=1) / n
-                variance = np.square(np.where(finite, values - conditionMean[:, None], 0)).sum(axis=1) / (n - 1)
-                count[valid] += 1
-                delta = conditionMean - mean[valid]
-                mean[valid] += delta / count[valid]
-                sumSquares[valid] += delta * (conditionMean - mean[valid])
-                noise[valid] += variance
-                residual[valid] += variance / n
-
-            valid = (count >= 2) & (noise > 0)
-            result = np.full(len(count), np.nan, dtype=np.float32)
-            signal = np.maximum(sumSquares[valid] / (count[valid] - 1) - residual[valid] / count[valid], 0)
-            result[valid] = np.sqrt(signal / (noise[valid] / count[valid]))
-            return result
-
-        ################################################################
-        # Write the voxel-readable beta sidecar and overlay data for MATLAB
-        ################################################################
-        def _writeFit(self, staging, fit, arrays, shape, model):
-            from time import monotonic
-
-            import h5py
-            import numpy as np
-            from scipy.io import savemat
-
-            progress = currentProgress()
-            nVoxels, nTrials = fit["nVoxels"], fit["nTrials"]
-            if (
-                nVoxels != np.prod(shape) or nTrials < 1 or arrays["betasmd"].shape != (nVoxels, nTrials)
-                or arrays["R2"].shape != (nVoxels,) or arrays["HRFindex"].shape != (nVoxels,)
-            ):
-                raise ValueError("The GLMsingle arrays disagree with the saved voxel and trial counts.")
-            conditions = fit["conditions"]
-            trials = fit["trials"]
-            if [row["conditionIndex"] for row in conditions] != list(range(len(conditions))) or [row["betaIndex"] for row in trials] != list(range(nTrials)):
-                raise ValueError("The GLMsingle condition or beta ordering is invalid.")
-            conditionIndices = [row["conditionIndex"] for row in trials]
-            if not conditions or any(type(index) is not int or not 0 <= index < len(conditions) for index in conditionIndices):
-                raise ValueError("A GLMsingle trial refers to an unknown condition.")
-
-            settings = fit["savedLibraryParams"]
-            library = np.asarray(settings["hrflibrary"], dtype=float)
-            if library.ndim != 2 or not library.size or not np.isfinite(library).all() or fit["hrfIndexBase"] != 0:
-                raise ValueError("The fitted HRF library or its index convention is invalid.")
-            indices = np.asarray(arrays["HRFindex"], dtype=float)
-            # GLMsingle's single-HRF branch can report 1 for its sole template.
-            if library.shape[1] == 1: indices = np.where(indices == 1, 0, indices)
-            valid = np.isfinite(indices) & (indices >= 0) & (indices < library.shape[1]) & (indices == np.floor(indices))
-            hrfColumns = np.where(valid, indices + 1, 0).astype(np.uint32)
-            tr = float(fit["tr"])
-            if not np.isfinite(tr) or tr <= 0: raise ValueError("The GLMsingle fit has no valid HRF sampling interval.")
-
-            betas = arrays["betasmd"]
-            columnsByCondition = [[] for _ in conditions]
-            for column, condition in enumerate(conditionIndices):
-                columnsByCondition[condition].append(column)
-            repeatedColumns = [columns for columns in columnsByCondition if len(columns) >= 2]
-            ncsnr = np.empty(nVoxels, dtype=np.float32)
-            if progress is not None:
-                progress(0.04, f"Writing betas and estimating ncsnr — 0/{nVoxels:,} voxels")
-                lastReport = monotonic()
-            # Read whole stored voxel chunks so each compressed chunk is read once,
-            # grouping small chunks to about 64 MiB. Unchunked arrays use 64 MiB blocks.
-            rowBytes = nTrials * betas.dtype.itemsize
-            targetRows = max(1, (64 * 1024**2) // rowBytes)
-            storedRows = getattr(betas, "chunks", None)
-            storedRows = list(storedRows[0]) if storedRows and isinstance(storedRows[0], tuple) else []
-            boundaries, start, rows = [], 0, 0
-            for size in storedRows or [targetRows] * (-(-nVoxels // targetRows)):
-                rows += size
-                if rows >= targetRows:
-                    boundaries.append((start, min(start + rows, nVoxels)))
-                    start, rows = start + rows, 0
-            if start < nVoxels: boundaries.append((start, nVoxels))
-
-            def readBlock(bounds):
-                import dask
-
-                # Decompress the chunks of one block in parallel.
-                with dask.config.set(scheduler="threads"):
-                    return np.asarray(betas[bounds[0]:bounds[1]])
-
-            from concurrent.futures import ThreadPoolExecutor
-
-            with h5py.File(staging / f"{self.analysisName}_betas.h5", "x") as output, ThreadPoolExecutor(max_workers=1) as reader:
-                target = output.create_dataset(
-                    "betas", shape=betas.shape, dtype=betas.dtype,
-                    chunks=(min(nVoxels, 64), min(nTrials, 256)), compression="gzip",
-                )
-                # Read the next block while writing and scoring the current one.
-                pending = reader.submit(readBlock, boundaries[0])
-                for position, (start, stop) in enumerate(boundaries):
-                    block = pending.result()
-                    if position + 1 < len(boundaries): pending = reader.submit(readBlock, boundaries[position + 1])
-                    target[start:stop] = block
-                    ncsnr[start:stop] = self._ncsnr(block, repeatedColumns)
-                    del block
-                    if progress is not None:
-                        now = monotonic()
-                        if stop == nVoxels or now - lastReport >= 0.5:
-                            progress(0.04 + 0.86 * stop / nVoxels, f"Writing betas and estimating ncsnr — {stop:,}/{nVoxels:,} voxels")
-                            lastReport = now
-
-            if progress is not None: progress(0.91, "Preparing mrTools overlays")
-            maps = [
-                ("r2", f"Type {model} R2", arrays["R2"], [0, 100]),
-                ("ncsnr", "ncsnr", ncsnr, None),
-                ("hrfIndex", "HRF index", np.where(valid, hrfColumns, np.nan), [1, max(2, library.shape[1])]),
-            ]
-            if "onoffR2" in arrays: maps.insert(1, ("onoffR2", "On-off R2", arrays["onoffR2"], [0, 100]))
-            if "FRACvalue" in arrays: maps.append(("ridgeFraction", "Ridge fraction", arrays["FRACvalue"], [0, 1]))
-
-            overlays = []
-            payload = {
-                "hrfColumns": hrfColumns,
-                "hrfLibrary": library,
-                "hrfTimes": np.arange(library.shape[0]) * tr,
-                "conditionIndices": np.asarray(conditionIndices) + 1,
-            }
-            for key, name, values, limits in maps:
-                values = np.asarray(values)
-                if values.shape != (nVoxels,) or values.dtype.kind not in "iuf":
-                    raise ValueError(f"Overlay {name!r} disagrees with the saved voxel grid.")
-                if limits is None:
-                    finite = values[np.isfinite(values)]
-                    limits = [0, float(finite.max()) if finite.size and finite.max() > 0 else 1]
-                payload[key] = values.reshape(shape, order="C")
-                # R² maps use hot; others keep mrTools' default jet. Every overlay
-                # names one so MATLAB decodes the list as a struct array.
-                overlays.append({"key": key, "name": name, "range": limits, "colormap": "hot" if key in ("r2", "onoffR2") else "jet"})
-            if progress is not None: progress(0.97, "Saving mrTools overlay data")
-            savemat(staging / "fit.mat", payload, do_compression=True)
-            return overlays, [str(row["name"]) for row in conditions], "Beta (% BOLD)" if settings.get("wantpercentbold") else "Beta"
-
-        ################################################################
-        # Build and reload a native multi-overlay mrTools analysis in staging
-        ################################################################
-        @staticmethod
-        def _initialize(staging, matlab):
-            pglActionsMRI._runMLRBatch(staging, matlab, "initializeGLMsingle.m", """
-assert(~isempty(which('glmSinglePlot')), 'glmSinglePlot is unavailable. Use the mrTools checkout containing the GLMsingle interrogator.');
-config = jsondecode(fileread('analysis.json'));
-assert(isvarname(config.name), 'Use an analysis name that is a valid MATLAB variable.');
-fit = load('fit.mat');
-cd('session');
-view = newView('Volume');
-assert(~isempty(view), 'mrTools could not open the staged session.');
-group = viewGet(view, 'groupNum', config.group);
-assert(~isempty(group), 'The exported mrTools group is unavailable.');
-view = viewSet(view, 'currentGroup', group);
-
-overlay.groupName = config.group;
-overlay.interrogator = 'glmSinglePlot';
-overlay.data = cell(1, viewGet(view, 'nScans'));
-overlay.params.scanList = [config.scans.scanNumber];
-overlay.params.tseriesFile = {config.scans.filename};
-for i = 1:numel(config.scans)
-    scan = config.scans(i).scanNumber;
-    assert(strcmp(viewGet(view, 'tseriesFile', scan), config.scans(i).filename), 'The mrTools scan order changed.');
-end
-for i = 1:numel(config.overlays)
-    spec = config.overlays(i);
-    overlay.name = spec.name;
-    overlay.range = spec.range(:)';
-    assert(any(strcmp(spec.colormap, {'hot', 'jet'})), 'Unsupported overlay colormap.');
-    overlay.colormap = feval(spec.colormap, 256);
-    for scan = overlay.params.scanList
-        overlay.data{scan} = fit.(spec.key);
-    end
-    overlays(i) = overlay;
-end
-
-analysis.name = config.name;
-analysis.groupName = config.group;
-analysis.type = 'pglGLMsingle';
-analysis.overlays = overlays;
-analysis.curOverlay = 1;
-analysis.params.pglGLMsingle = config;
-analysis.params.pglGLMsingle.hrfColumns = fit.hrfColumns;
-analysis.params.pglGLMsingle.hrfLibrary = fit.hrfLibrary;
-analysis.params.pglGLMsingle.hrfTimes = fit.hrfTimes;
-analysis.params.pglGLMsingle.conditionIndices = fit.conditionIndices;
-view = viewSet(view, 'newAnalysis', analysis);
-saveAnalysis(view, config.name, 0);
-
-folder = viewGet(view, 'analysisDir');
-filename = [config.name '.mat'];
-assert(isfile(fullfile(folder, filename)), 'The GLMsingle analysis was not saved.');
-view = viewSet(view, 'deleteAnalysis', viewGet(view, 'currentAnalysis'));
-view = loadAnalysis(view, filename, folder);
-saved = viewGet(view, 'analysis');
-assert(numel(saved.overlays) == numel(config.overlays), 'The GLMsingle overlays failed to reload.');
-for i = 1:numel(saved.overlays)
-    spec = config.overlays(i);
-    assert(strcmp(saved.overlays(i).name, spec.name) && strcmp(saved.overlays(i).interrogator, 'glmSinglePlot'), 'The saved GLMsingle overlay identity changed.');
-    assert(isequal(saved.overlays(i).colormap, feval(spec.colormap, 256)), 'The saved GLMsingle overlay colormap changed.');
-    for scan = [config.scans.scanNumber]
-        assert(isequaln(saved.overlays(i).data{scan}, fit.(spec.key)), 'The saved GLMsingle overlay data changed.');
-    end
-end
-fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
-""", "PGL_GLM_OVERLAY_VERIFIED")
-
-        ################################################################
-        # Export the overlay and plot data beside one another without overwrite
-        ################################################################
-        @operationProgress("Exporting GLMsingle to mrTools")
-        def _run(self, session):
-            import json
-            import os
-            import re
-            import shutil
-            from pathlib import Path
-            from tempfile import TemporaryDirectory
-
-            from .pglExternalTools import pglMATLAB, pglToolSetupError
-            from .pglPipeline import pglActionStatus
-
-            progress = currentProgress()
-            try:
-                if session.mri is None: raise ValueError("Attach the MRI data and GLMsingle fit before exporting.")
-                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", self.analysisName):
-                    raise ValueError("Use an analysisName that starts with a letter and contains up to 63 letters, numbers, or underscores.")
-                progress(0, "Resolving the mrTools session folder")
-                directory = session.mri._resolveMLRDirectory(self.sessionDirectory, browse=self.browse, requireExport=True)
-                if directory is None:
-                    self.status = pglActionStatus.SKIPPED
-                    pglMessages.message("GLMsingle export canceled. No mrTools session was selected.")
-                    return
-                with (directory / "Etc" / "pglExport.json").open(encoding="utf-8") as source:
-                    exported = json.load(source)
-                fit, model, arrays = progressCall(progress, 0.04, 0.12, "Loading the saved GLMsingle fit", self._fit, session)
-                group, matched, shape = progressCall(
-                    progress, 0.12, 0.19, "Checking scan geometry", self._matchScans, directory, fit, exported,
-                )
-                analysisDirectory = directory / group / "pglGLMsingle"
-                analysisPath = analysisDirectory / f"{self.analysisName}.mat"
-                sidecarPath = analysisDirectory / f"{self.analysisName}_betas.h5"
-                replacing = False
-                if any(os.path.lexists(path) for path in (analysisPath, sidecarPath)):
-                    name = self._askExisting(analysisDirectory)
-                    if name is None:
-                        self.status = pglActionStatus.SKIPPED
-                        pglMessages.message(f"GLMsingle export canceled. The existing analysis {self.analysisName} was kept.")
-                        return
-                    replacing = name == self.analysisName
-                    # History records the name actually written.
-                    self.analysisName = name
-                    analysisPath = analysisDirectory / f"{name}.mat"
-                    sidecarPath = analysisDirectory / f"{name}_betas.h5"
-                progress(0.19, "Checking MATLAB availability")
-                matlab = pglMATLAB()
-                progressCall(progress, 0.19, 0.28, "Checking MATLAB availability", matlab._requireAvailable)
-                with TemporaryDirectory(prefix=".pgl-glmsingle-", dir=directory) as temporary:
-                    staging = Path(temporary)
-                    stagedSession = staging / "session"
-                    (stagedSession / group).mkdir(parents=True)
-                    shutil.copyfile(directory / "mrSession.mat", stagedSession / "mrSession.mat")
-                    overlays, labels, betaLabel = progressCall(
-                        progress, 0.28, 0.82, "Preparing beta and HRF data", self._writeFit, staging, fit, arrays, shape, model,
-                    )
-                    (staging / "analysis.json").write_text(json.dumps({
-                        "name": self.analysisName, "group": group, "scans": matched, "shape": shape,
-                        "productID": fit["productID"], "model": model, "conditionLabels": labels,
-                        "betaLabel": betaLabel, "betaFile": sidecarPath.name, "nTrials": fit["nTrials"],
-                        "overlays": overlays,
-                    }, ensure_ascii=True), encoding="utf-8")
-                    progressCall(progress, 0.82, 0.97, "Building and verifying the analysis in MATLAB", self._initialize, staging, matlab)
-
-                    # Publish the sidecar first. The analysis file marks a complete export.
-                    progress(0.97, "Publishing the verified GLMsingle analysis")
-                    analysisDirectory.mkdir(exist_ok=True)
-                    stagedAnalysis = stagedSession / group / "pglGLMsingle" / analysisPath.name
-                    if replacing:
-                        # Remove the old analysis file first, so a half-finished
-                        # replacement is never mistaken for a complete export.
-                        analysisPath.unlink(missing_ok=True)
-                        os.replace(staging / sidecarPath.name, sidecarPath)
-                        os.replace(stagedAnalysis, analysisPath)
-                    else:
-                        os.link(staging / sidecarPath.name, sidecarPath)
-                        try:
-                            os.link(stagedAnalysis, analysisPath)
-                        except BaseException:
-                            sidecarPath.unlink()
-                            raise
-            except pglToolSetupError:
-                raise
-            except (ValueError, KeyError, OSError, RuntimeError) as error:
-                self.setError(errorString=f"Could not export the GLMsingle overlay. {error}")
-                return
-
-            pglMessages.message(f"{'Replaced' if replacing else 'Exported'} {len(overlays)} Type {model} GLMsingle overlays and the interrogator data {'in' if replacing else 'to'} {analysisPath}")
-            return session
-
-        ################################################################
-        # Ask whether to replace an existing analysis or use another name
-        ################################################################
-        def _askExisting(self, analysisDirectory):
-            """Return the analysis name to write (analysisName replaces it), or None when canceled."""
-            import itertools
-            import re
-            from datetime import datetime
-
-            from .pglDialog import pglDialogs
-
-            taken = lambda name: any((analysisDirectory / f"{name}{suffix}").exists() for suffix in (".mat", "_betas.h5"))
-            if not self.confirm:
-                pglMessages.message(f"Replacing the existing GLMsingle analysis {self.analysisName} (confirm=False).")
-                return self.analysisName
-            suggestion = next(f"{self.analysisName}_{number}" for number in itertools.count(2) if not taken(f"{self.analysisName}_{number}"))
-
-            # ==============================================================
-            def checkName(text):
-                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", text): return "Use a name that starts with a letter and contains up to 63 letters, numbers, or underscores."
-                if taken(text): return f"An analysis named {text} already exists in this session."
-                return None
-
-            existing = analysisDirectory / f"{self.analysisName}.mat"
-            when = f", written {datetime.fromtimestamp(existing.stat().st_mtime).strftime('%Y-%m-%d %H:%M')}" if existing.exists() else ""
-            answer = pglDialogs.confirm(
-                f"A GLMsingle analysis named {self.analysisName} already exists in {analysisDirectory}{when}.\n\nReplace it, or save this fit as a separate analysis?",
-                title="GLMsingle analysis exists",
-                confirmButtonText="Replace",
-                additionalButtons=[pglDialogs.textButton("Save as:", suggestion, validator=checkName)],
-            )
-            if answer is True: return self.analysisName
-            if isinstance(answer, tuple): return answer[1]
-            return None
 
     ################################################################
     # The scans linked to runs, and a scan's volume count
@@ -4129,6 +2530,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         if figures:
             plt.show(block=False)
             
+    _actionHeader_motion = "Motion correction"
+
     ################################################################
     # Estimate within-run motion using AFNI
     ################################################################
@@ -5352,6 +3755,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             figures = product.display()
             if figures: plt.show(block=False)
 
+    _actionHeader_anatomy = "Anatomy, surfaces and alignment"
+
     ################################################################
     # Choose the scan used for alignments
     ################################################################
@@ -5481,7 +3886,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             scans = list(session.mri.scans)
             targetGrids = []
             for index in targets:
-                try: grid = cls._gridMM(cls._scanSummary(scans[index], index))
+                try: grid = cls._gridMM(scans[index], cls._scanSummary(scans[index], index))
                 except (TypeError, ValueError, OSError): grid = None
                 if grid is not None: targetGrids.append(grid)
 
@@ -5501,7 +3906,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if rank is None:
                     rejected.append((index, name, contrast))
                     continue
-                grid, voxel = cls._gridMM(summary), summary["voxelDims"]
+                grid, voxel = cls._gridMM(scan, summary), summary["voxelDims"]
                 if grid is None or voxel is None:
                     rejected.append((index, name, "no coded qform or voxel size in millimeters"))
                     continue
@@ -5554,15 +3959,11 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
         # ==============================================================
         @staticmethod
-        def _gridMM(summary):
-            """(shape, qform in millimeters) from a scan summary, or None without a coded qform in known units."""
-            import numpy as np
-
-            scale = {"mm": 1.0, "m": 1000.0, "um": 0.001}.get(summary.get("spatialUnits"))
-            if not summary.get("qform_code") or summary.get("qform") is None or scale is None or summary.get("scanDims") is None: return None
-            qform = np.asarray(summary["qform"], dtype=float)
-            if qform.shape != (4, 4) or not np.isfinite(qform).all(): return None
-            qform[:3] *= scale
+        def _gridMM(scan, summary):
+            """(shape, qform in millimeters) of a scan: its shape from its summary and its qform from pglMRIScan.getTransforms; None
+            without a coded qform in known units."""
+            qform = scan.getTransforms()["qform"]
+            if qform is None or summary.get("scanDims") is None: return None
             return tuple(int(value) for value in summary["scanDims"][:3]), qform
 
         # ==============================================================
@@ -5770,12 +4171,15 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         ################################################################
         # Read one scan as a 3D image with its qform in millimeters
         ################################################################
-        def _loadScanImage(self, session, scanIndex):
+        @classmethod
+        def _loadScanImage(cls, session, scanIndex):
+            """One scan as a 3D image: a time series' current data averaged over time, or an anatomy's acquisition image; with its
+            qform in millimeters and its transforms, from pglMRIScan.getTransforms (also used by pglActionsMRI.mriAlignToCanonical)."""
             import nibabel as nib
             import numpy as np
 
             scan = session.mri.scans[scanIndex]
-            dims = self._scanSummary(scan, scanIndex)["scanDims"]
+            dims = cls._scanSummary(scan, scanIndex)["scanDims"]
             if dims[3] > 1:
                 # Time series: the current committed stage, averaged over time.
                 matrix = session.mri.getDataMatrix(scanIndex)
@@ -5785,8 +4189,6 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 shape = tuple(int(value) for value in metadata["spatialShape"])
                 pglMessages.message(f"Averaging scan {scanIndex} over {data.shape[1]} volumes")
                 volume = np.asarray(data.mean(dim="volume").values, dtype=np.float32).reshape(shape)
-                transforms = (metadata.get("nifti") or {}).get("transforms") or {}
-                units = metadata.get("spatialUnits")
                 stageID = metadata["sourceStageID"]
                 nVolumes = int(data.shape[1])
             else:
@@ -5794,20 +4196,15 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 volume = np.asarray(nib.load(str(source["localPath"])).dataobj, dtype=np.float32)
                 if volume.ndim == 4: volume = volume[..., 0]
                 shape = tuple(int(value) for value in volume.shape)
-                transforms = source["nifti"]["transforms"]
-                units = {1: "m", 2: "mm", 3: "um"}.get(source["nifti"]["fields"]["xyzt_units"] & 7, "unknown")
                 stageID = source["sourceStageID"]
                 nVolumes = 1
 
-            if not transforms.get("qform_code"):
-                raise ValueError(f"Scan {scanIndex} has no coded qform, so its position in magnet space is unknown.")
-            scale = {"mm": 1.0, "m": 1000.0, "um": 0.001}.get(units)
-            if scale is None: raise ValueError(f"Scan {scanIndex} has unknown spatial units, so its qform cannot be read in millimeters.")
-            qform = np.asarray(transforms["qform"], dtype=float)
-            if qform.shape != (4, 4) or not np.isfinite(qform).all(): raise ValueError(f"Scan {scanIndex} has an invalid qform.")
-            qform[:3] *= scale
+            # where the scan is: its current header (pglMRIScan.getTransforms), the same for its every stage (stages keep the acquisition grid)
+            transforms = scan.getTransforms()
+            if transforms["qform"] is None:
+                raise ValueError(f"Scan {scanIndex} has no coded qform in known spatial units, so its position in magnet space is unknown.")
             volume[~np.isfinite(volume)] = 0
-            return {"scanIndex": scanIndex, "scanUUID": scan.uuid, "sourceStageID": stageID, "shape": shape, "nVolumes": nVolumes, "qformMM": qform, "volume": volume}
+            return {"scanIndex": scanIndex, "scanUUID": scan.uuid, "sourceStageID": stageID, "shape": shape, "nVolumes": nVolumes, "qformMM": transforms["qform"], "transforms": transforms, "volume": volume}
 
         ################################################################
         # Carry a mask to another grid through the two qforms
@@ -5832,14 +4229,18 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
 
         # ==============================================================
         @staticmethod
-        def _writeNifti(values, qform, path):
-            """Write a 3D image with the given millimeter qform as both transforms."""
+        def _writeNifti(values, affine, path, *, scan=None):
+            """Write a 3D image. On a scan's grid (scan given), with the scan's qform and sform (pglMRIScan.writeTransforms);
+            otherwise (an input for an external tool, such as AFNI) with the given millimeter affine as both transforms."""
             import nibabel as nib
 
-            image = nib.Nifti1Image(values, qform)
-            image.set_qform(qform, code=1)
-            image.set_sform(qform, code=1)
-            image.header.set_xyzt_units("mm")
+            image = nib.Nifti1Image(values, affine)
+            if scan is not None:
+                scan.writeTransforms(image)
+            else:
+                image.set_qform(affine, code=1)
+                image.set_sform(affine, code=1)
+                image.header.set_xyzt_units("mm")
             nib.save(image, str(path))
 
         ################################################################
@@ -5925,7 +4326,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             sourceRecord = {key: source[key] for key in ("scanIndex", "scanUUID", "sourceStageID", "nVolumes")}
             sourceRecord.update({"name": maskRecord["name"], "spatialShape": list(source["shape"]), "qformMM": source["qformMM"].tolist(), "voxelCount": int(sourceMask.sum()), "fraction": float(sourceMask.mean()), "maskRole": "maskSource.nii.gz", "figureRole": "figures/maskSource.png", "selection": maskRecord["selection"]})
             path = workspace / "maskSource.nii.gz"
-            self._writeNifti(sourceMask.astype(np.uint8), source["qformMM"], path)
+            self._writeNifti(sourceMask.astype(np.uint8), source["qformMM"], path, scan=session.mri.scans[source["scanIndex"]])
             pending.append(("maskSource.nii.gz", path, "application/gzip"))
             path = workspace / "figures" / "maskSource.png"
             self._maskFigure(source["volume"], sourceMask, f"Mask source, scan {source['scanIndex']}: {maskRecord['name'].split(': ')[0]}\n{sourceRecord['voxelCount']:,} voxels in mask ({sourceRecord['fraction']:.1%})", path, maxSlices=120)
@@ -5942,7 +4343,7 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 if scanRecord["voxelCount"] == 0:
                     raise ValueError(f"The mask does not overlap scan {record['scanIndex']}. Check that the mask scan and this scan come from the same session.")
                 path = workspace / f"{stem}_mask.nii.gz"
-                self._writeNifti(mask.astype(np.uint8), target["qformMM"], path)
+                self._writeNifti(mask.astype(np.uint8), target["qformMM"], path, scan=session.mri.scans[record["scanIndex"]])
                 pending.append((scanRecord["maskRole"], path, "application/gzip"))
                 path = workspace / "figures" / f"{stem}_mask.png"
                 self._maskFigure(target["volume"], mask, f"Scan {record['scanIndex']}: {record['name'].split(': ')[0]}\n{scanRecord['voxelCount']:,} voxels in mask ({scanRecord['fraction']:.1%})", path)
@@ -6065,13 +4466,14 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                 sphere.reg, thickness, curv, sulc, area and the parcellation
                 labels, with a figure of the white and pial outlines.
             freesurferSubject: the whole subject folder as a .tar.gz.
-        By default the session's canonical anatomy (session.mri.
-        getCanonicalAnatomy()) is set to these products: the anatomy that
-        other sessions are aligned to. Running again replaces the products;
-        history keeps the earlier ones.
+        The session becomes the canonical session (session.mri.
+        getCanonicalSession()): the one whose anatomy other sessions align to.
+        Running again replaces the products; history keeps the earlier ones.
+        The figure of the surfaces is shown after it runs.
 
-        highResolution=None keeps sub-millimeter voxels (-cm) when the input
-        voxels are smaller than 0.95 mm, and resamples to 1 mm otherwise.
+        highResolution=None (Automatic) keeps sub-millimeter voxels (-cm) when
+        the input voxels are smaller than 0.95 mm, and resamples to 1 mm
+        otherwise.
 
         Usage:
             session.configure(pglActionsMRI.mriSetAlignmentScan)
@@ -6080,16 +4482,14 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             session.getProduct("surfaces")
         """
 
+        command = Unicode(default_value=None, allow_none=True, help=_pglSurfaceReconstruction._commandHelp("recon-all", "pglFreeSurfer.reconAllCommand")).tag(commandFunction="optionsCommand", commandFrom=_pglSurfaceReconstruction.commandOptions, traitDisplayName="Command")
         inputScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to reconstruct (a T1-weighted anatomy). None uses the session's alignment scan (set by mriSetAlignmentScan), or, when that is an MP2RAGE INV2, its UNI image.")
-        subjectID = Unicode("subject", help="FreeSurfer subject name: the subject folder's name in freesurferSubject.")
         threads = Int(default_value=None, min=1, allow_none=True, help="Threads for recon-all (-threads). None uses every CPU thread on the computer it runs on.")
-        highResolution = Bool(default_value=None, allow_none=True, help="Keep sub-millimeter voxels (-cm). None: when the input voxels are smaller than 0.95 mm.")
-        threeTesla = Bool(True, help="Use FreeSurfer's 3T atlas and settings (-3T).")
+        highResolution = Enum([None, True, False], default_value=None, allow_none=True, itemLabelsFunction="getResolutionLabels", traitDisplayName="Resolution", help="The reconstruction's voxel size: the input's (sub-millimeter, -cm) or 1 mm. Automatic (None): the input's when its voxels are smaller than 0.95 mm.")
         extraArguments = List(Unicode(), default_value=[], help="More recon-all options, appended as given.")
-        setCanonical = Bool(True, help="Make these products the session's canonical anatomy (the anatomy other sessions align to).")
-        showSurfaces = Bool(True, help="Show the figure of the surfaces on slices after success.")
-        freesurferDirectory = Unicode(default_value=None, allow_none=True, help="FreeSurfer home folder. None uses the configured or installed FreeSurfer.")
-        timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for recon-all. None has no limit.")
+        # settings of earlier versions, dropped when history is rebuilt: the session always becomes the canonical session and the figure is
+        # always shown; the subject is the session's subject ID and -3T follows the scan's field strength; the FreeSurfer used is the installed one
+        _retiredSettings = ("setCanonical", "showSurfaces", "subjectID", "threeTesla", "freesurferDirectory", "timeout")
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
@@ -6118,10 +4518,19 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             super().configure(session=session)
 
         # ==============================================================
-        def _settingsText(self):
-            import os
+        @staticmethod
+        def _toolClass():
+            from .pglExternalTools import pglFreeSurfer
+            return pglFreeSurfer
 
-            return f"recon-all -all{' -3T' if self.threeTesla else ''}, {self.threads or os.cpu_count() or 1} thread(s)" + (f", {' '.join(self.extraArguments)}" if self.extraArguments else "")
+        # ==============================================================
+        def optionsCommand(self):
+            """recon-all's command line for these options (pglFreeSurfer.reconAllCommand), with placeholders for values decided where it runs."""
+            return self._toolClass().reconAllCommand(subjectID=None, threads=self.threads, highResolution=self.highResolution, threeTesla=None, extraArguments=self.extraArguments)
+
+        # ==============================================================
+        def _settingsText(self):
+            return ("Edited command: " if self.command is not None else "Command: ") + self.getCommand()
 
         ################################################################
         # Run recon-all and register the products
@@ -6130,20 +4539,20 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             from .pglExternalTools import pglFreeSurfer
 
             self._productIDs = None
-            tool = pglFreeSurfer(directory=self.freesurferDirectory)
+            tool = pglFreeSurfer()
             home, _ = tool._checkReady()
             toolVersion = (home / "build-stamp.txt").read_text(encoding="utf-8", errors="replace").strip()
 
-            def runReconstruction(inputImage, subjects, highResolution, workspace):
-                return tool.reconAll(inputImage, subjectsDirectory=subjects, subjectID=self.subjectID, threads=self.threads, highResolution=highResolution, threeTesla=self.threeTesla, extraArguments=self.extraArguments, timeout=self.timeout, cacheDirectory=workspace)
+            def runReconstruction(inputImage, subjects, plan, workspace):
+                return tool.reconAll(inputImage, subjectsDirectory=subjects, subjectID=plan["subject"], highResolution=plan["highResolution"], threeTesla=plan["threeTesla"], command=self.getCommand(), cacheDirectory=workspace)
 
             self._reconstruct(session, "FreeSurfer", runReconstruction, toolVersion, self._settingsText())
             return session
 
         # ==============================================================
         def _afterSuccess(self, session):
-            if self.setCanonical: pglMessages.message("These surfaces are now the session's canonical anatomy. Save it with session.saveSession().")
-            if self.showSurfaces: self._showSurfaceFigure(session)
+            pglMessages.message("This is now the canonical session: other sessions align to its anatomy. Save it with session.saveSession().")
+            self._showSurfaceFigure(session)
 
     ################################################################
     # Gray and white matter surfaces and segmentation with FastSurfer
@@ -6163,8 +4572,9 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
         freesurferSubject), so later actions use either. With
         freesurferParcellation=True (default) FastSurfer also makes
         FreeSurfer's Desikan aparc and ribbon (--fsaparc), so the files match
-        recon-all's; its own DKT parcellation is aparc.DKTatlas+aseg. By
-        default the session's canonical anatomy is set to these products.
+        recon-all's; its own DKT parcellation is aparc.DKTatlas+aseg. The
+        session becomes the canonical session (session.mri.getCanonicalSession()),
+        and the figure of the surfaces is shown after it runs.
 
         Usage:
             session.configure(pglActionsMRI.mriSetAlignmentScan)
@@ -6173,18 +4583,16 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             session.getProduct("surfaces")
         """
 
+        command = Unicode(default_value=None, allow_none=True, help=_pglSurfaceReconstruction._commandHelp("run_fastsurfer.sh", "pglFastSurfer.fastSurferCommand")).tag(commandFunction="optionsCommand", commandFrom=_pglSurfaceReconstruction.commandOptions + ["device", "freesurferParcellation"], traitDisplayName="Command")
         inputScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to reconstruct (a T1-weighted anatomy). None uses the session's alignment scan (set by mriSetAlignmentScan), or, when that is an MP2RAGE INV2, its UNI image.")
-        subjectID = Unicode("subject", help="FreeSurfer subject name: the subject folder's name in freesurferSubject.")
         threads = Int(default_value=None, min=1, allow_none=True, help="Thread budget (--threads). None uses every CPU thread on the computer it runs on.")
         device = Enum(["auto", "mps", "cpu"], default_value="auto", help="Where the segmentation network runs: auto (the GPU when available), mps or cpu.")
-        highResolution = Bool(default_value=None, allow_none=True, help="Keep sub-millimeter voxels (--vox_size min). None: when the input voxels are smaller than 0.95 mm.")
-        threeTesla = Bool(True, help="Use the 3T atlas for the talairach registration (--3T).")
+        highResolution = Enum([None, True, False], default_value=None, allow_none=True, itemLabelsFunction="getResolutionLabels", traitDisplayName="Resolution", help="The reconstruction's voxel size: the input's (sub-millimeter, --vox_size min) or 1 mm. Automatic (None): the input's when its voxels are smaller than 0.95 mm.")
         freesurferParcellation = Bool(True, help="Also make FreeSurfer's Desikan aparc and ribbon (--fsaparc), so the files match recon-all's.")
         extraArguments = List(Unicode(), default_value=[], help="More run_fastsurfer.sh options, appended as given.")
-        setCanonical = Bool(True, help="Make these products the session's canonical anatomy (the anatomy other sessions align to).")
-        showSurfaces = Bool(True, help="Show the figure of the surfaces on slices after success.")
-        fastsurferDirectory = Unicode(default_value=None, allow_none=True, help="FastSurfer folder. None uses the configured or installed FastSurfer.")
-        timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for FastSurfer. None has no limit.")
+        # settings of earlier versions, dropped when history is rebuilt: the session always becomes the canonical session and the figure is
+        # always shown; the subject is the session's subject ID and --3T follows the scan's field strength; the FastSurfer used is the installed one
+        _retiredSettings = ("setCanonical", "showSurfaces", "subjectID", "threeTesla", "fastsurferDirectory", "timeout")
 
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
@@ -6213,13 +4621,20 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             super().configure(session=session)
 
         # ==============================================================
-        def _settingsText(self):
-            import os
+        @staticmethod
+        def _toolClass():
+            from .pglExternalTools import pglFastSurfer
+            return pglFastSurfer
 
-            options = [f"device {self.device}", f"{self.threads or os.cpu_count() or 1} thread(s)"]
-            if self.threeTesla: options.append("--3T")
-            if self.freesurferParcellation: options.append("--fsaparc")
-            return "run_fastsurfer.sh, " + ", ".join(options) + (f", {' '.join(self.extraArguments)}" if self.extraArguments else "")
+        # ==============================================================
+        def optionsCommand(self):
+            """run_fastsurfer.sh's command line for these options (pglFastSurfer.fastSurferCommand), with placeholders for values decided where it runs."""
+            return self._toolClass().fastSurferCommand(subjectID=None, threads=self.threads, device=self.device, highResolution=self.highResolution, threeTesla=None,
+                                                       freesurferParcellation=self.freesurferParcellation, extraArguments=self.extraArguments)
+
+        # ==============================================================
+        def _settingsText(self):
+            return ("Edited command: " if self.command is not None else "Command: ") + self.getCommand()
 
         ################################################################
         # Run FastSurfer and register the products
@@ -6228,25 +4643,657 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             from .pglExternalTools import pglFastSurfer
 
             self._productIDs = None
-            tool = pglFastSurfer(directory=self.fastsurferDirectory)
+            tool = pglFastSurfer()
             home, _ = tool._checkReady()
             build = home / "BUILD.info"
             toolVersion = build.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip() if build.is_file() else tool.release
 
-            def runReconstruction(inputImage, subjects, highResolution, workspace):
-                return tool.run(inputImage, subjectsDirectory=subjects, subjectID=self.subjectID, threads=self.threads, device=self.device, highResolution=highResolution, threeTesla=self.threeTesla, freesurferParcellation=self.freesurferParcellation, extraArguments=self.extraArguments, timeout=self.timeout, cacheDirectory=workspace)
+            def runReconstruction(inputImage, subjects, plan, workspace):
+                return tool.run(inputImage, subjectsDirectory=subjects, subjectID=plan["subject"], highResolution=plan["highResolution"], threeTesla=plan["threeTesla"], command=self.getCommand(), cacheDirectory=workspace)
 
             self._reconstruct(session, "FastSurfer", runReconstruction, toolVersion, self._settingsText())
             return session
 
         # ==============================================================
         def _afterSuccess(self, session):
-            if self.setCanonical: pglMessages.message("These surfaces are now the session's canonical anatomy. Save it with session.saveSession().")
-            if self.showSurfaces: self._showSurfaceFigure(session)
+            pglMessages.message("This is now the canonical session: other sessions align to its anatomy. Save it with session.saveSession().")
+            self._showSurfaceFigure(session)
 
-    ############################            
+    ################################################################
+    # Align a session to a canonical anatomy (AFNI 3dAllineate)
+    ################################################################
+    class mriAlignToCanonical(_pglCanonicalSession, pglAction):
+        """Align the session's scans to a canonical anatomy made by FreeSurfer or FastSurfer.
+
+        The canonical anatomy is that of canonicalSessionID, the checkpoint
+        saved after pglActionsMRI.mriFreeSurfer or mriFastSurfer ran (usually
+        another session of the same subject, loaded from this session's
+        database); with canonicalSessionID=None (default), this session's own.
+        Its anatomy, surfaces and segmentation products are the ones its
+        canonical anatomy names, or, when it names none, its products named
+        anatomy, surfaces and segmentation.
+
+        The session's alignment scan (set by pglActionsMRI.mriSetAlignmentScan,
+        or alignmentScan to choose another) is registered to the anatomy's
+        brainmask.mgz with AFNI 3dAllineate: a rigid fit (shift and rotate)
+        with the cost function cost. That gives scanner2canonical, the
+        transform from this session's scanner space to the canonical anatomy's
+        (FreeSurfer's orig.mgz vox2ras). Every scan of the session shares the
+        scanner space, so it aligns each of them: each scan's sform
+        (scan2canonical) is set to scanner2canonical·qform_i (scan2scanner;
+        pglMRIScan.setSform, sform_code 2), always from its own qform, in
+        its current header, saved with the session. Everything that reads a
+        scan's position does so through session.mri.getTransforms(i), so the
+        new sforms reach the viewers, masks and exports. The acquisition files
+        are not changed.
+
+        scanner2canonical and the anatomy it names are kept as the alignment's record
+        (session.mri.getAnatomyAlignment()). The product holds two figures of the white (yellow) and
+        pial (red) surfaces drawn on the alignment scan, placed by its qform
+        alone and aligned, and the matrices. The history records how far the
+        alignment moved the scans and how well the scan matches the anatomy
+        before and after (correlation inside the brain).
+
+        Configuring with a session prints the plan as a preview; the alignment
+        scan and the anatomy are resolved again when it runs.
+
+        Usage:
+            session.configure(pglActionsMRI.mriSetAlignmentScan)
+            session.configure(pglActionsMRI.mriAlignToCanonical, canonicalSessionID=76)
+            session = session.run()
+            session.mri.getTransforms(10)["sform"]
+            session.getProduct("anatomyAlignment").display()
+        """
+
+        canonicalSessionID = Int(default_value=None, min=0, allow_none=True, help="Checkpoint (session ID) with the canonical anatomy to align to: the one saved after mriFreeSurfer or mriFastSurfer ran. None uses the anatomy this session is already aligned to, else this session's own.")
+        alignmentScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to register to the anatomy. None uses the session's alignment scan (set by mriSetAlignmentScan).")
+        cost = Enum(["lpa", "nmi", "lpc", "ls", "mi"], default_value="lpa", help="3dAllineate cost function: lpa (default; local Pearson, for anatomies of different contrast such as an MP2RAGE INV2 and a T1), nmi (normalized mutual information), lpc (for an EPI), ls (same contrast) or mi.")
+        outputName = Unicode("anatomyAlignment", help="Name of the alignment product (its figures and matrices).")
+        outputLabel = Unicode("Alignment to the canonical anatomy", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
+        showAlignment = Bool(True, help="Show the figures of the surfaces on the aligned scan after success.")
+        afniDirectory = Unicode(default_value=None, allow_none=True, help="AFNI executable directory.")
+        timeout = Float(default_value=None, allow_none=True, help="Timeout in seconds for 3dAllineate. None has no limit.")
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+            self._productID = None
+
+        ################################################################
+        # Configure: a preview of the plan
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            from .pglPipeline import pglActionStatus
+
+            self.status = pglActionStatus.INITIALIZED
+            self.configureTraits(**kwargs)
+            if session is None:
+                super().configure()
+                return
+            # a preview only: the alignment scan and the anatomy are resolved again when it runs
+            try:
+                self._printPlan(session, self._scanIndex(session))
+            except _pglNoAlignmentScan:
+                _noteNoAlignmentScanYet("mriAlignToCanonical")
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"mriAlignToCanonical: {error}")
+                return
+            super().configure(session=session)
+
+        # ==============================================================
+        def _scanIndex(self, session):
+            """The scan to register: alignmentScan, else the session's alignment scan."""
+            from .pglSession import pglSession
+
+            if not isinstance(session, pglSession) or session.mri is None or not session.mri.scans:
+                raise ValueError("An alignment to an anatomy needs a session with MRI scans.")
+            if self.alignmentScan is not None:
+                if not 0 <= self.alignmentScan < len(session.mri.scans):
+                    raise ValueError(f"alignmentScan {self.alignmentScan} is out of range; valid scans are 0 through {len(session.mri.scans) - 1}.")
+                return self.alignmentScan
+            index = session.mri.getAlignmentScan()
+            if index is None:
+                raise _pglNoAlignmentScan("The session has no alignment scan to register. Run pglActionsMRI.mriSetAlignmentScan first, or set alignmentScan.")
+            return index
+
+        # ==============================================================
+        def _printPlan(self, session, index):
+            name = (session.mri.scans[index].name or f"Scan {index}").replace("\n", " ").replace("\r", " ").split(": ")[0]
+            source = "alignmentScan" if self.alignmentScan is not None else "the session's alignment scan"
+            canonicalSessionID = self._canonicalSessionID(session)
+            anatomy = "this session's canonical anatomy" if canonicalSessionID is None else f"the canonical anatomy of checkpoint {canonicalSessionID}"
+            pglMessages.printHeader("alignment to the canonical anatomy")
+            pglMessages.print(f"Register scan {index}: {name} ({source})")
+            pglMessages.print(f"  to {anatomy} (its brainmask.mgz), with AFNI 3dAllineate: rigid, cost {self.cost}.")
+            pglMessages.print(f"  Every scan's sform (scan2canonical) becomes scanner2canonical·qform (pglMRIScan.setSform); {len(session.mri.scans)} scans.")
+
+        ################################################################
+        # Resample the scan onto the anatomy's grid
+        ################################################################
+        @staticmethod
+        def _resample(values, scan2scanner, shape, orig2canonical, scanner2canonical):
+            """The scan (values, placed in its scanner space by scan2scanner, its qform in mm) on the anatomy's grid (shape, orig2canonical),
+            moved by scanner2canonical: trilinear, zero outside the scan. Slice by slice to bound memory."""
+            import numpy as np
+            from scipy.ndimage import map_coordinates
+
+            toScan = np.linalg.inv(scan2scanner) @ np.linalg.inv(scanner2canonical) @ orig2canonical
+            result = np.zeros(shape, dtype=np.float32)
+            ij = np.indices(shape[:2]).reshape(2, -1).astype(float)
+            for k in range(shape[2]):
+                points = toScan[:3, :2] @ ij + toScan[:3, 2:3] * k + toScan[:3, 3:4]
+                result[:, :, k] = map_coordinates(values, points, order=1, cval=0.0).reshape(shape[:2])
+            return result
+
+        # ==============================================================
+        @staticmethod
+        def _match(anatomy, scan):
+            """Correlation of the anatomy's and the scan's intensities in the brain (the anatomy's nonzero voxels the scan covers), or None."""
+            import numpy as np
+
+            inside = (anatomy > 0) & (scan != 0)
+            if inside.sum() < 1000: return None
+            return float(np.corrcoef(anatomy[inside], scan[inside])[0, 1])
+
+        # ==============================================================
+        @staticmethod
+        def _movement(matrix):
+            """How far a rigid matrix moves the head: its rotation in degrees, and the largest shift (mm) of a point within 80 mm of the anatomy's center."""
+            import numpy as np
+
+            rotation = matrix[:3, :3]
+            degrees = float(np.degrees(np.arccos(np.clip((np.trace(rotation) - 1) / 2, -1, 1))))
+            corners = np.array([[x, y, z] for x in (-80, 80) for y in (-80, 80) for z in (-80, 80)], dtype=float).T
+            shift = float(np.linalg.norm(rotation @ corners + matrix[:3, 3:4] - corners, axis=0).max())
+            return {"rotationDegrees": round(degrees, 3), "translationMM": round(float(np.linalg.norm(matrix[:3, 3])), 3), "maximumShiftMM": round(shift, 3)}
+
+        ################################################################
+        # Register, store R, draw, and register the product
+        ################################################################
+        def _run(self, session):
+            from pathlib import Path
+
+            import nibabel as nib
+            import numpy as np
+
+            from .pglExternalTools import pglAFNI, pglExternalTool
+            from .pglPipeline import pglActionStatus
+
+            self._productID = None
+            self._executionApplication = {"schemaVersion": 1, "operation": "anatomyAlignment", "applicationStatus": "notStarted"}
+            if not self.outputName.strip() or any(character in self.outputName for character in ("\x00", "\n", "\r", "/")):
+                raise ValueError("outputName must be nonblank and contain no slashes, NULs, or newlines.")
+            # chosen from the session as it is now, and printed in the log
+            index = self._scanIndex(session)
+            self._printPlan(session, index)
+            scan = session.mri.scans[index]
+            name = (scan.name or f"Scan {index}").replace("\n", " ").replace("\r", " ").split(": ")[0]
+
+            anatomySession = self._canonicalSession(session)
+            label = "This session" if anatomySession is session else f"Checkpoint {anatomySession.sessionID}"
+            products, canonical = self._canonicalProducts(anatomySession, label)
+            anatomyProduct = products["anatomy"]
+            imageRole = "mri/brainmask.mgz" if "mri/brainmask.mgz" in anatomyProduct.listArtifacts() else "mri/orig.mgz"
+            anatomyPath = anatomyProduct.getFile(imageRole)
+            if anatomyPath is None: raise ValueError(f"The anatomy's {imageRole} could not be retrieved.")
+
+            # in the session's working folder in the cache (pglSession._workingFolder)
+            workspace = session._workingFolder("anatomyAlignment")
+            (workspace / "figures").mkdir()
+            anatomyImage = nib.load(str(anatomyPath))
+            anatomyValues = np.asarray(anatomyImage.dataobj, dtype=np.float32)
+            anatomyAffine = np.asarray(anatomyImage.affine, dtype=float)
+            basePath = workspace / "anatomy.nii.gz"
+            pglActionsMRI.mriBrainMaskAFNI._writeNifti(anatomyValues, anatomyAffine, basePath)
+            source = pglActionsMRI.mriBrainMaskAFNI._loadScanImage(session, index)
+            sourcePath = workspace / "alignmentScan.nii.gz"
+            pglActionsMRI.mriBrainMaskAFNI._writeNifti(source["volume"], source["qformMM"], sourcePath)
+
+            pglMessages.message(f"Registering scan {index} to the anatomy with AFNI 3dAllineate (cost {self.cost})")
+            result = pglAFNI(directory=self.afniDirectory).alignToAnatomy(sourcePath, basePath, cost=self.cost, cacheDirectory=workspace, timeout=self.timeout)
+            if result is None: raise RuntimeError("AFNI did not return an alignment.")
+            alignment = result.provenance["invocation"]["result"]["outputs"]["alignment"]
+            # this session's scanner space to the canonical anatomy's (the source is in scanner space, the base in canonical space)
+            scanner2canonical = np.asarray(alignment["source2base"], dtype=float)
+            movement = self._movement(scanner2canonical)
+
+            # The scan before (placed by its qform alone) and after alignment, on the anatomy's grid.
+            pglMessages.message("Drawing the surfaces on the scan before and after alignment")
+            before = self._resample(source["volume"], source["qformMM"], anatomyValues.shape, anatomyAffine, np.eye(4))
+            after = self._resample(source["volume"], source["qformMM"], anatomyValues.shape, anatomyAffine, scanner2canonical)
+            match = {"before": self._match(anatomyValues, before), "after": self._match(anatomyValues, after)}
+            subject = self._subjectFolder(products, workspace / "subject")
+            pending = []
+            for state, values, text in (("after", after, "aligned"), ("before", before, "placed by its qform alone (before alignment)")):
+                path = workspace / "figures" / f"{state}.png"
+                correlation = f", correlation with the anatomy {match[state]:.3f}" if match[state] is not None else ""
+                _pglSurfaceReconstruction._surfaceFigure(subject, path, title=f"Scan {index} ({name}), {text}{correlation}\nwhite (yellow) and pial (red) surfaces of {label.lower()}'s canonical anatomy", volume=(values, anatomyAffine))
+                pending.append((f"figures/{state}.png", path, "image/png"))
+            del before, after
+
+            matrixPath = workspace / "scanner2canonical.txt"
+            np.savetxt(matrixPath, scanner2canonical, fmt="%.8f", header=f"scanner2canonical: scanner RAS (mm) of this session -> scanner RAS of the canonical anatomy ({label.lower()}); scan2canonical_i (sform_i) = scanner2canonical @ scan2scanner_i (qform_i)")
+            pending.append(("scanner2canonical.txt", matrixPath, "text/plain"))
+            afniFile = result.provenance["invocation"]["result"]["outputs"]["aff12"]
+            pending.append(("alignment.aff12.1D", Path(afniFile["localPath"]), "text/plain"))
+
+            # Attach the files, keeping extensions at the end of versioned names.
+            files = {}
+            for role, path, mediaType in pending:
+                attachmentName = _pglSurfaceReconstruction._attachmentName(session, self.outputName, role)
+                identity = pglExternalTool._fileIdentity(path)
+                session.addDerivedFile(attachmentName, path, mediaType=mediaType)
+                if any(session.derivedFiles[attachmentName][key] != identity[key] for key in ("sha256", "size_bytes")):
+                    raise ValueError("An alignment file changed while it was attached.")
+                files[role] = attachmentName
+
+            reference = None
+            if anatomySession is not session:
+                from .pglDatabase import pglDatabase
+                reference = pglDatabase._getBoundCheckpointReference(anatomySession)
+            metadata = anatomyProduct.metadata
+            anatomyRecord = {
+                "sessionID": anatomySession.sessionID if anatomySession is not session else None,
+                "databaseName": reference["databaseName"] if reference else None,
+                "databaseID": reference["databaseID"] if reference else None,
+                "tool": metadata.get("tool"), "subjectID": metadata.get("subjectID"),
+                "productIDs": {productName: product.productID for productName, product in products.items()},
+                "canonical": canonical is not None, "image": imageRole,
+            }
+            record = {"schemaVersion": 1, "scanner2canonical": scanner2canonical.tolist(), "scanUUID": scan.uuid, "anatomy": anatomyRecord, "cost": self.cost, "afniVersion": result.provenance["invocation"]["result"].get("reportedVersion")}
+            type(session.mri)._checkAnatomyAlignment(record)
+
+            # Running again with the same name replaces the earlier alignment product.
+            previous = next((
+                productRecord["productID"] for entry in reversed(session.actionHistory)
+                if entry.actionStatus == pglActionStatus.SUCCESS
+                for productRecord in entry.actionProducts
+                if productRecord.get("name") == self.outputName and productRecord.get("kind") == "anatomyAlignment" and productRecord.get("recordStatus") == "committed"
+            ), None)
+            product = self.registerProduct(
+                self.outputName, "anatomyAlignment", session=session, files=files, supersedesProductID=previous, invocationIDs=[result.invocationID], label=self.outputLabel,
+                metadata={
+                    "schemaVersion": 1, "operation": "anatomyAlignment", "backend": "AFNI 3dAllineate",
+                    "scan": {"scanIndex": index, "scanUUID": scan.uuid, "name": name, "sourceStageID": source["sourceStageID"], "qformMM": source["qformMM"].tolist()},
+                    "anatomy": anatomyRecord, "scanner2canonical": scanner2canonical.tolist(), "cost": self.cost, "movement": movement, "match": match,
+                    "mapping": "scan2canonical_i (sform_i) = scanner2canonical · scan2scanner_i (qform_i, in millimeters) for every scan i of the session.",
+                    "supportArtifacts": [{"role": role, "relativePath": role} for role in ("figures/after.png", "figures/before.png")],
+                },
+            )
+            self._productID = product["productID"]
+            # Each scan's sform: R·its qform, in its current header (the one place a scan's position is read from).
+            applied, unplaced = [], []
+            for scanIndex, eachScan in enumerate(session.mri.scans):
+                qform = eachScan.getTransforms()["qform"]
+                if qform is None:
+                    unplaced.append(scanIndex)
+                    continue
+                eachScan.setSform(scanner2canonical @ qform, code=2)
+                applied.append(scanIndex)
+            if unplaced: pglMessages.warning(f"Scans {', '.join(str(value) for value in unplaced)} have no coded qform in known units, so their sforms were not set.", level=1)
+            previousAlignment = session.mri.getAnatomyAlignment()
+            session.mri.anatomyAlignment = record
+            self._executionApplication.update({"applicationStatus": "applied", "productID": self._productID, "scanIndex": index, "scanUUID": scan.uuid, "anatomy": anatomyRecord,
+                                               "scanner2canonical": scanner2canonical.tolist(), "movement": movement, "match": match, "sformsSet": applied, "replacedAlignment": previousAlignment is not None})
+
+            correlation = f" Correlation with the anatomy: {match['before']:.3f} before, {match['after']:.3f} after." if None not in match.values() else ""
+            pglMessages.message(f"The alignment moves the scans {movement['rotationDegrees']:.2f}° and {movement['translationMM']:.2f} mm (up to {movement['maximumShiftMM']:.2f} mm within 80 mm of the center).{correlation}")
+            return session
+
+        # ==============================================================
+        def _afterSuccess(self, session):
+            pglMessages.message("The session is aligned to the canonical anatomy: each scan's sform now maps it to the anatomy (session.mri.getTransforms(scan)). Save it with session.saveSession().")
+            if not self.showAlignment or self._productID is None: return
+            product = session.getProduct(productID=self._productID)
+            if product is not None: product.display()
+
+        ################################################################
+        # Show the figures, with a menu to choose before or after
+        ################################################################
+        @classmethod
+        def displayProduct(cls, product, *, state="after", cacheDirectory=None):
+            """Show the surfaces on the aligned scan, with a menu to show the scan before alignment, in a notebook.
+
+            state selects the figure shown first: "after" (default) or "before". Outside a notebook, shows that figure only.
+            """
+            entries = [("Aligned", "figures/after.png"), ("Before alignment (qform alone)", "figures/before.png")]
+            first = "figures/before.png" if state == "before" else "figures/after.png"
+            try:
+                from IPython import get_ipython
+                shell = get_ipython()
+                inNotebook = shell is not None and "IPKernelApp" in shell.config
+            except ImportError:
+                inNotebook = False
+            if not inNotebook: return product.displayArtifacts(role=first, cacheDirectory=cacheDirectory)
+
+            import ipywidgets as widgets
+            from IPython.display import Image, display
+
+            menu = widgets.Dropdown(options=entries, value=first, description="Show", layout=widgets.Layout(width="60%"))
+            output = widgets.Output()
+
+            def show(role):
+                path = product.getFile(role=role, cacheDirectory=cacheDirectory)
+                with output:
+                    output.clear_output(wait=True)
+                    if path is None: pglMessages.warning(f"The alignment figure {role} could not be retrieved.", level=1)
+                    else: display(Image(filename=str(path)))
+
+            menu.observe(lambda change: show(change["new"]), names="value")
+            display(widgets.VBox([menu, output]))
+            show(first)
+            return None
+
+    ################################################################
+    # Visual areas from the Benson atlas (neuropythy), as ROIs
+    ################################################################
+    class mriBensonAtlas(_pglCanonicalSession, pglAction):
+        """Put the Benson retinotopy atlas on the canonical anatomy and make an ROI of each visual area.
+
+        Neuropythy (pglNeuropythy) carries the Benson atlas (benson14, version
+        4.0; Benson & Winawer 2018) from fsaverage onto the canonical
+        anatomy's surfaces through their sphere.reg: each vertex of visual
+        cortex gets its visual area, eccentricity, polar angle and pRF size.
+        Each area of each hemisphere becomes an ROI, as mrTools'
+        mlrImportNeuropythy makes them: the voxels of FreeSurfer's orig.mgz
+        grid that the cortex between the white and pial surfaces passes
+        through (sampled at corticalDepths), with roi2canonical, orig.mgz's
+        vox2ras. Each area is an ROI of both hemispheres (V1, V2, V3, hV4,
+        VO1, VO2, LO1, LO2, TO1, TO2, V3b, V3a) and one of each hemisphere
+        (lV1, rV1, ...), in group group of the session's ROIs:
+        session.mri.rois.benson.V1 (or session.mri.getROI("benson", "V1")). Their voxels in any scan
+        are computed when asked for, through the scan's alignment
+        (roi.getScanCoords(scan)), so a session aligned to the canonical
+        anatomy (pglActionsMRI.mriAlignToCanonical) shows them in its scans.
+
+        The anatomy is that of the canonical session: canonicalSessionID,
+        or with None the session this one is aligned to, else this session
+        (the checkpoint saved after mriFreeSurfer or mriFastSurfer ran). ROIs
+        usually belong in the canonical session; made in another session, they
+        are still on the canonical anatomy's grid. The ROI product
+        (kind "rois") also keeps neuropythy's maps (surf/<hemi>.benson14_*.mgz
+        and, with volumeExport, mri/benson14_*.mgz) and a figure of the ROIs
+        on slices. Neuropythy and FreeSurfer (for fsaverage) must be installed
+        (pglNeuropythy().install(); pglFreeSurfer().install()).
+
+        Usage:
+            session.configure(pglActionsMRI.mriBensonAtlas)
+            session = session.run()
+            session.mri.rois.benson.lV1.getScanCoords(10)
+        """
+
+        command = Unicode(default_value=None, allow_none=True, help="The neuropythy command line that runs. It follows the options below as they change; check Free edit to edit it as text instead (the options are then not used), and uncheck it to drop the edits. {subject} is the canonical anatomy's subject folder, filled in where it runs. None: the command the options make (pglNeuropythy.atlasCommand).").tag(commandFunction="optionsCommand", commandFrom=["volumeExport"], traitDisplayName="Command")
+        canonicalSessionID = Int(default_value=None, min=0, allow_none=True, help="Checkpoint (session ID) with the canonical anatomy: the one saved after mriFreeSurfer or mriFastSurfer ran. None uses the anatomy this session is aligned to, else this session's own.")
+        group = Unicode("benson", help="The ROI group the visual areas go in: session.mri.rois.<group>. An earlier group of this name is replaced.")
+        corticalDepths = List(Float(), default_value=[round(0.1 * step, 1) for step in range(11)], help="Where between the white (0) and pial (1) surfaces the cortex is sampled for each ROI's voxels (as mrTools' mlrMakeROIFromSurfaceVertices).")
+        volumeExport = Bool(True, help="Also keep neuropythy's maps as volumes on the anatomy's grid (mri/benson14_*.mgz; --volume-export), e.g. for Freeview.")
+        outputName = Unicode("bensonAtlas", help="Name of the ROI product.")
+        outputLabel = Unicode("Benson atlas visual areas", help="Readable title of the product, shown in the database viewer's history.")
+
+        # the visual areas by their number in the atlas (pglNeuropythy.bensonAreas), each with its hue (as mrTools: hsv over the areas)
+        hemispheres = {"lh": ("l", "left"), "rh": ("r", "right")}
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+            self._productID = None
+
+        ################################################################
+        # Configure: a preview of the plan
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            from .pglPipeline import pglActionStatus
+
+            self.status = pglActionStatus.INITIALIZED
+            self.configureTraits(**kwargs)
+            if session is None:
+                super().configure()
+                return
+            # a preview only: the anatomy is resolved again when it runs
+            try:
+                self._printPlan(session)
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"mriBensonAtlas: {error}")
+                return
+            super().configure(session=session)
+
+        # ==============================================================
+        def optionsCommand(self):
+            """neuropythy's atlas command line for these options (pglNeuropythy.atlasCommand)."""
+            from .pglExternalTools import pglNeuropythy
+            return pglNeuropythy.atlasCommand(atlases=("benson14",), volumeExport=self.volumeExport)
+
+        # ==============================================================
+        def getCommand(self):
+            """The command line that runs: command when edited freely, else the one the options make."""
+            return self.command if self.command is not None else self.optionsCommand()
+
+        # ==============================================================
+        def _printPlan(self, session):
+            import re
+
+            if session.mri is None: raise ValueError("The Benson atlas needs a session with MRI data.")
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", self.group): raise ValueError(f"group must be an identifier (letters, digits, _), not {self.group!r}.")
+            if not self.corticalDepths or not all(0 <= depth <= 1 for depth in self.corticalDepths): raise ValueError("corticalDepths must be between 0 (white) and 1 (pial).")
+            sessionID = self._canonicalSessionID(session)
+            pglMessages.printHeader("Benson atlas")
+            pglMessages.print(f"Put the Benson atlas on {'this session' if sessionID is None else f'checkpoint {sessionID}'}'s canonical anatomy with neuropythy.")
+            pglMessages.print(f"  Command: {self.getCommand()}")
+            pglMessages.print(f"  ROIs V1, lV1, rV1, V2, ... (36) in session.mri.rois.{self.group}, sampled at {len(self.corticalDepths)} cortical depths.")
+            if sessionID is None and not session.mri._holdsCanonical():
+                pglMessages.print("  This session holds no canonical anatomy and is not aligned to one: set canonicalSessionID, or run mriAlignToCanonical first.")
+
+        ################################################################
+        # Run neuropythy, make the ROIs, and register the product
+        ################################################################
+        def _run(self, session):
+            from pathlib import Path
+
+            import matplotlib
+            import nibabel as nib
+            import numpy as np
+
+            from .pglExternalTools import pglExternalTool, pglNeuropythy
+            from .pglPipeline import pglActionStatus
+
+            self._productID = None
+            self._printPlan(session)
+            anatomySession = self._canonicalSession(session)
+            label = "This session" if anatomySession is session else f"Checkpoint {anatomySession.sessionID}"
+            products, canonical = self._canonicalProducts(anatomySession, label)
+            if "segmentation" not in products: raise ValueError(f"{label} has no segmentation product, which neuropythy needs (ribbon.mgz).")
+            tool = pglNeuropythy()
+
+            # A subject folder of links to the products' files: neuropythy writes its maps beside them
+            workspace = session._workingFolder("bensonAtlas")
+            subject = workspace / "subject"
+            roles = {"anatomy": ["mri/orig.mgz", "mri/T1.mgz", "mri/brainmask.mgz"], "segmentation": ["mri/ribbon.mgz", "mri/aseg.mgz"],
+                     "surfaces": [f"surf/{hemi}.{name}" for name in ("white", "pial", "sphere", "sphere.reg", "inflated", "curv", "thickness", "sulc") for hemi in ("lh", "rh")]}
+            roles = {name: [role for role in names if role in products[name].listArtifacts()] for name, names in roles.items()}
+            self._subjectFolder(products, subject, roles)
+            (subject / "label").mkdir(exist_ok=True)
+
+            pglMessages.message("Putting the Benson atlas on the anatomy with neuropythy")
+            result = tool.atlas(subject, command=self.getCommand(), cacheDirectory=workspace)
+            if result is None: raise RuntimeError("neuropythy did not finish.")
+
+            # Each area of each hemisphere: the orig.mgz voxels the cortex passes through, from white (0) to pial (1)
+            orig = nib.load(str(subject / "mri" / "orig.mgz"))
+            orig2canonical, tkr2orig = orig.header.get_vox2ras(), np.linalg.inv(orig.header.get_vox2ras_tkr())
+            shape = [int(value) for value in orig.shape[:3]]
+            hues = matplotlib.colormaps["hsv"](np.linspace(0, 1, len(pglNeuropythy.bensonAreas), endpoint=False))[:, :3]
+            depths = np.asarray(self.corticalDepths, dtype=float)
+            coords, records = {}, {}
+            for hemi, (prefix, side) in self.hemispheres.items():
+                varea = np.asarray(nib.load(str(subject / "surf" / f"{hemi}.benson14_varea.mgz")).get_fdata()).reshape(-1).round().astype(int)
+                white = nib.freesurfer.read_geometry(str(subject / "surf" / f"{hemi}.white"))[0]
+                pial = nib.freesurfer.read_geometry(str(subject / "surf" / f"{hemi}.pial"))[0]
+                if not len(varea) == len(white) == len(pial): raise ValueError(f"neuropythy's {hemi} map has {len(varea)} values for {len(white)} vertices.")
+                for number, area in pglNeuropythy.bensonAreas.items():
+                    vertices = np.flatnonzero(varea == number)
+                    if not len(vertices): continue
+                    points = (white[vertices][None] + depths[:, None, None] * (pial[vertices] - white[vertices])[None]).reshape(-1, 3)
+                    voxels = np.rint(points @ tkr2orig[:3, :3].T + tkr2orig[:3, 3]).astype(np.int64)
+                    voxels = np.unique(voxels[np.all((voxels >= 0) & (voxels < np.asarray(shape)), axis=1)], axis=0).astype(np.int16)
+                    name = f"{prefix}{area}"
+                    coords[name] = voxels
+                    records[name] = {"label": f"{area} ({side})", "area": area, "hemisphere": side, "color": [round(float(value), 4) for value in hues[number - 1]],
+                                     "voxelCount": int(len(voxels)), "vertexCount": int(len(vertices)), "shape": shape, "file": "rois.npz",
+                                     "transforms": {"roi2canonical": orig2canonical.tolist()}}
+            if not coords: raise ValueError("neuropythy labeled no visual areas on the anatomy.")
+            hemisphereCoords, hemisphereRecords = dict(coords), dict(records)
+
+            # Each area of both hemispheres (V1 is lV1 and rV1 together), listed before its hemispheres
+            ordered, orderedRecords = {}, {}
+            for number, area in pglNeuropythy.bensonAreas.items():
+                sides = [f"{prefix}{area}" for prefix, _ in self.hemispheres.values() if f"{prefix}{area}" in coords]
+                if not sides: continue
+                ordered[area] = np.unique(np.concatenate([coords[name] for name in sides]), axis=0).astype(np.int16)
+                orderedRecords[area] = {**records[sides[0]], "label": f"{area} (both hemispheres)" if len(sides) == 2 else records[sides[0]]["label"], "hemisphere": "both" if len(sides) == 2 else records[sides[0]]["hemisphere"],
+                                        "voxelCount": int(len(ordered[area])), "vertexCount": sum(records[name]["vertexCount"] for name in sides)}
+                for name in sides: ordered[name], orderedRecords[name] = coords[name], records[name]
+            coords, records = ordered, orderedRecords
+            roiPath = workspace / "rois.npz"
+            np.savez_compressed(roiPath, **coords)
+
+            pglMessages.message("Drawing the ROIs on slices")
+            figure = workspace / "rois.png"
+            backdrop = subject / "mri" / ("T1.mgz" if (subject / "mri" / "T1.mgz").exists() else "orig.mgz")
+            self._roiFigure(backdrop, hemisphereCoords, hemisphereRecords, figure, title=f"Benson atlas visual areas on {label.lower()}'s canonical anatomy")
+
+            # Attach the ROIs, the figure and neuropythy's maps
+            pending = [("rois.npz", roiPath, "application/octet-stream"), ("figures/rois.png", figure, "image/png")]
+            pending += [(f"surf/{path.name}", path, "application/octet-stream") for path in sorted((subject / "surf").glob("?h.benson14_*.mgz"))]
+            pending += [(f"mri/{path.name}", path, "application/octet-stream") for path in sorted((subject / "mri").glob("benson14_*.mgz"))]
+            files = {}
+            for role, path, mediaType in pending:
+                attachmentName = _pglSurfaceReconstruction._attachmentName(session, self.outputName, role)
+                identity = pglExternalTool._fileIdentity(path)
+                session.addDerivedFile(attachmentName, path, mediaType=mediaType)
+                if any(session.derivedFiles[attachmentName][key] != identity[key] for key in ("sha256", "size_bytes")): raise ValueError(f"{role} changed while it was attached.")
+                files[role] = attachmentName
+
+            reference = None
+            if anatomySession is not session:
+                from .pglDatabase import pglDatabase
+                reference = pglDatabase._getBoundCheckpointReference(anatomySession)
+            anatomyRecord = {"sessionID": anatomySession.sessionID if anatomySession is not session else None, "databaseName": reference["databaseName"] if reference else None,
+                             "databaseID": reference["databaseID"] if reference else None, "subjectID": products["anatomy"].metadata.get("subjectID"),
+                             "productIDs": {name: product.productID for name, product in products.items()}, "canonical": canonical is not None}
+            previous = next((record["productID"] for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS for record in entry.actionProducts
+                             if record.get("name") == self.outputName and record.get("kind") == "rois" and record.get("recordStatus") == "committed"), None)
+            version = result.provenance["invocation"]["result"].get("reportedVersion") if isinstance(result.provenance, dict) else None
+            product = self.registerProduct(
+                self.outputName, "rois", session=session, files=files, supersedesProductID=previous, invocationIDs=[result.invocationID], label=self.outputLabel,
+                metadata={"schemaVersion": 1, "operation": "roiAtlas", "atlas": "benson14", "atlasVersion": "4.0", "tool": "neuropythy", "toolVersion": version or pglNeuropythy.release,
+                          "command": self.getCommand(), "group": self.group, "anatomy": anatomyRecord, "corticalDepths": [float(value) for value in depths], "rois": records,
+                          "areas": {str(number): area for number, area in pglNeuropythy.bensonAreas.items()},
+                          "supportArtifacts": [{"role": "figures/rois.png", "relativePath": "figures/rois.png"}]},
+            )
+            self._productID = product["productID"]
+            session.mri.setROIs(self.group, self._productID, list(coords))
+            self._executionApplication = {"schemaVersion": 1, "operation": "roiAtlas", "applicationStatus": "applied", "productID": self._productID, "group": self.group,
+                                          "rois": {name: record["voxelCount"] for name, record in records.items()}, "anatomy": anatomyRecord}
+            pglMessages.message(f"{len(coords)} ROIs in session.mri.rois.{self.group}: " + ", ".join(f"{name} ({record['voxelCount']})" for name, record in records.items()))
+            if anatomySession is not session and not session.mri.getAnatomyAlignment():
+                pglMessages.warning("This session is not aligned to that canonical anatomy, so its scans cannot show these ROIs yet: run pglActionsMRI.mriAlignToCanonical.", level=1)
+            return session
+
+        # ==============================================================
+        @staticmethod
+        def _roiFigure(backdrop, coords, records, path, *, title):
+            """The ROIs as colored, half-transparent voxels on sagittal (each hemisphere), coronal and axial slices of the anatomy."""
+            import nibabel as nib
+            import numpy as np
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.figure import Figure
+            from matplotlib.patches import Patch
+
+            image = nib.as_closest_canonical(nib.load(str(backdrop)))
+            volume = np.asarray(image.dataobj, dtype=np.float32)
+            # the ROI voxels on the backdrop's RAS-ordered grid (as_closest_canonical only flips and swaps axes)
+            toRAS = np.linalg.inv(image.affine) @ nib.load(str(backdrop)).affine
+            labels = np.zeros(volume.shape, dtype=np.int16)
+            names = list(coords)
+            for index, name in enumerate(names, start=1):
+                voxels = np.rint(coords[name] @ toRAS[:3, :3].T + toRAS[:3, 3]).astype(int)
+                labels[tuple(voxels.T)] = index
+            colors = np.vstack([[0, 0, 0]] + [records[name]["color"] for name in names])
+            inside = np.argwhere(labels > 0)
+            center = inside.mean(axis=0).round().astype(int)
+            vmax = float(np.percentile(volume[volume > 0], 99.5)) if (volume > 0).any() else 1.0
+            figure = Figure(figsize=(12, 8.6))
+            FigureCanvasAgg(figure)
+            # the slices go through V1 of each hemisphere (the calcarine, with V2 and V3 beside it), else through all the ROIs
+            def middle(name):
+                return np.argwhere(labels == names.index(name) + 1).mean(axis=0).round().astype(int) if name in names else center
+            leftCenter, rightCenter = middle("lV1"), middle("rV1")
+            both = ((leftCenter + rightCenter) / 2).round().astype(int)
+            views = [("Sagittal, left", 0, int(leftCenter[0])), ("Sagittal, right", 0, int(rightCenter[0])), ("Coronal", 1, int(both[1])), ("Axial", 2, int(both[2]))]
+            for index, (viewName, axis, position) in enumerate(views):
+                position = int(np.clip(position, 0, volume.shape[axis] - 1))
+                plane, planeLabels = np.take(volume, position, axis=axis).T, np.take(labels, position, axis=axis).T
+                ax = figure.add_axes([(index % 2) * 0.5, 0.52 - (index // 2) * 0.47 + 0.02, 0.49, 0.42])
+                ax.imshow(plane, cmap="gray", vmin=0, vmax=vmax, origin="lower", interpolation="nearest")
+                overlay = np.zeros(planeLabels.shape + (4,))
+                overlay[..., :3] = colors[planeLabels]
+                overlay[..., 3] = (planeLabels > 0) * 0.55
+                ax.imshow(overlay, origin="lower", interpolation="nearest")
+                ax.set_axis_off()
+                ax.text(0.01, 0.98, f"{viewName} (slice {position})", transform=ax.transAxes, color="white", fontsize=9, va="top", bbox={"facecolor": "black", "alpha": 0.6, "edgecolor": "none", "pad": 1.5})
+            areas = {}
+            for name in names: areas.setdefault(records[name]["area"], records[name]["color"])
+            figure.legend(handles=[Patch(facecolor=color, label=area) for area, color in areas.items()], loc="lower center", ncol=len(areas), frameon=False, labelcolor="white", fontsize=9)
+            figure.suptitle(title, fontsize=11, color="white", y=0.995)
+            figure.savefig(str(path), dpi=130, facecolor="black")
+
+        # ==============================================================
+        def _afterSuccess(self, session):
+            pglMessages.message(f"The ROIs are in session.mri.rois.{self.group}. Save the session with session.saveSession().")
+            if self._productID is None: return
+            product = session.getProduct(productID=self._productID)
+            if product is not None: product.display()
+
+        ################################################################
+        # Open the ROIs in Freeview
+        ################################################################
+        @classmethod
+        def productViewers(cls, product):
+            """Benson atlas products open in Freeview (pglDerivedProduct.viewers) when they kept the volume maps."""
+            return ["Freeview"] if product.kind == "rois" and "mri/benson14_varea.mgz" in product.listArtifacts() else []
+
+        # ==============================================================
+        @classmethod
+        def openProduct(cls, product, viewer, *, session, cacheDirectory=None):
+            """Open the visual areas (mri/benson14_varea.mgz, colored as the ROIs) over the canonical anatomy's T1 in Freeview."""
+            from .pglExternalTools import pglFreeSurfer, pglNeuropythy
+
+            if viewer != "Freeview": raise ValueError(f"{viewer!r} is not a viewer of ROI products.")
+            metadata = product.metadata
+            anatomyRecord = metadata["anatomy"]
+            anatomySession = session
+            if anatomyRecord.get("sessionID") is not None:
+                from .pglDatabase import pglDatabase
+                anatomySession = pglDatabase.loadSession(anatomyRecord["sessionID"], settingsName=anatomyRecord.get("databaseName"))
+                if anatomySession is None: raise ValueError(f"checkpoint {anatomyRecord['sessionID']}, with the canonical anatomy, could not be loaded.")
+            anatomy = anatomySession.getProduct(productID=anatomyRecord["productIDs"]["anatomy"])
+            backdrop = anatomy.getFile("mri/T1.mgz" if "mri/T1.mgz" in anatomy.listArtifacts() else "mri/orig.mgz", cacheDirectory=cacheDirectory)
+            areas = product.getFile("mri/benson14_varea.mgz", cacheDirectory=cacheDirectory)
+            if backdrop is None or areas is None: raise ValueError("the anatomy or the visual area map could not be retrieved.")
+            # a lookup table of the areas in the ROIs' colors, beside the map
+            colors = {}
+            for record in metadata["rois"].values(): colors.setdefault(record["area"], record["color"])
+            lut = areas.parent / "benson14_varea_lut.txt"
+            lut.write_text("0 Unknown 0 0 0 0\n" + "".join(f"{number} {area} {' '.join(str(int(round(255 * value))) for value in colors.get(area, (1, 1, 1)))} 0\n"
+                                                           for number, area in pglNeuropythy.bensonAreas.items()))
+            pglMessages.message(f"Opening {product.name} in Freeview")
+            return pglFreeSurfer().freeview([backdrop, (areas, f"colormap=lut:lut={lut}:opacity=0.55")], viewport="sagittal")
+
+    _actionHeader_models = "Models"
+
+    ############################
     # GLMsingle
-    ############################            
+    ############################
     class GLMsingle(pglAction):
         """Fit GLMsingle models and publish beta weights and diagnostics.
 
@@ -6997,6 +6044,8 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
                         "spatialShape": shape,
                         "affine": deepcopy(mriMetadata["affine"]),
                         "spatialUnits": deepcopy(mriMetadata["spatialUnits"]),
+                        # the scan's grid in the scanner (pglMRIScan.getTransforms), which an alignment does not change
+                        "qformMM": None if scan.getTransforms()["qform"] is None else scan.getTransforms()["qform"].tolist(),
                         "input": deepcopy(matrix.provenance),
                         "omittedTrialNums": deepcopy(info.omittedTrialNums),
                     })
@@ -8396,3 +7445,1784 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             product = session.getProduct(productID=records[0]["productID"])
             if product is None: return
             product.display()
+
+    _actionHeader_export = "Export to mrTools and BIDS"
+
+    ################################################################
+    # Export a new mrTools session
+    ################################################################
+    class exportToMLR(pglAction):
+        """Export scans, anatomies, and matched stimulus timing to mrTools.
+
+        When the session folder already exists, configuring with a session
+        opens a dialog comparing its time series with what this export would
+        write (size, volumes, voxel size, TR, and, for PGL exports, the same
+        acquisitions). Connect records the existing folder as this session's
+        mrTools export without writing anything; Create new exports to the
+        next free numbered folder, such as session_2026-12-01_2.
+        existingFolder="connect", "new", or "stop" chooses without a dialog.
+
+        Each matched scan gets Etc/stimvols-scan-NNNN.mat, linked in
+        mrSession.mat so getStimvol and the event-related and GLM GUIs use it.
+        Its default condition pools every stimulus onset. Its variables, chosen
+        by varname (a popup in the GUIs; needs an mrTools with stimvol
+        variables), are:
+            stimulusVsBlank: conditions "stimulus" (every stimulus onset) and
+                "blank" (every blank trial between the first and last stimulus,
+                so leading and trailing blanks are left out); blank is omitted
+                for runs with no such blanks.
+            allStimuli: one condition "stimulus" with every stimulus onset.
+        Onsets are the start of segmentNum (or trial START), on volumes
+        counted from the first exported volume.
+
+        Usage:
+            session.configure(pglActionsMRI.exportToMLR, destination="~/proj/mlr")
+            session = session.run()
+        """
+
+        destination = Unicode("", isPath=True, pathType="directory", help="Local parent directory for the session-named mrTools folder. Missing directories are created.")
+        scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Ordered zero-based MRI scan indices. None uses the saved scan/run matches.")
+        anatomyScanIndex = Int(default_value=None, min=0, allow_none=True, help="Zero-based index of the anatomical acquisition. None exports all labeled anatomies.")
+        anatomyFile = Unicode("", isPath=True, pathType="file", help="Optional local anatomical NIfTI in place of a scan from the session.")
+        exportStimVolumes = Bool(True, help="Export stimulus timing (stimvols) for each scan with usable matched behavioral timing: one pooled stimulus condition, plus the variables stimulusVsBlank and allStimuli for mrTools analyses.")
+        taskName = Unicode(default_value=None, allow_none=True, help="Task for stimulus timing. None uses the matched run's main task.")
+        segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based onset segment for stimulus timing. None uses trial START.")
+        sessionName = Unicode(default_value=None, allow_none=True, help="Name of the exported mrTools session folder. None uses the session name recorded in the pglRuns.")
+        outputLabel = Unicode("mrTools session export", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
+        existingFolder = Enum(["ask", "connect", "new", "stop"], default_value="ask", help="When the session folder exists: ask (dialog when configured with a session), connect to it, create a new numbered folder, or stop.")
+
+        ################################################################
+        # Configure, asking what to do when the session folder exists
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            import os
+
+            from .pglPipeline import pglActionStatus
+
+            self.status = pglActionStatus.INITIALIZED
+            self.configureTraits(**kwargs)
+            if session is not None and self.existingFolder == "ask" and self.destination.strip():
+                try:
+                    group, scans, _ = self._plan(session)
+                    directory = self._folderPath(session, [record["runIndex"] for record in scans])
+                except (TypeError, ValueError) as error:
+                    pglMessages.warning(f"exportToMLR: {error}")
+                    return
+                if os.path.lexists(directory):
+                    choice = self._askExisting(session, directory, group, scans)
+                    if choice is None:
+                        pglMessages.message("mrTools export cancelled; the action was not configured.")
+                        return
+                    self.existingFolder = choice
+            super().configure(session=session)
+
+        # ==============================================================
+        def _askExisting(self, session, directory, group, scans):
+            """Show the comparison and return "connect", "new", or None."""
+            from .pglDialog import pglDialogs
+
+            newFolder = self._nextFreeFolder(directory)
+            details = self._describeExisting(session, directory, group, scans)
+            pglMessages.message(details, format=False, wrapText=False)
+            createLabel = f"Create {newFolder.name}"
+            result = pglDialogs.confirm(
+                f"An mrTools session folder already exists at {directory}. Connect uses that folder as this session's mrTools session and writes nothing to it. "
+                f"Create {newFolder.name} exports this session to a new folder instead.",
+                title="mrTools session already exists",
+                details=details,
+                confirmButtonText="Connect",
+                additionalButtons=[createLabel],
+            )
+            if result is True: return "connect"
+            return "new" if result == createLabel else None
+
+        # ==============================================================
+        @staticmethod
+        def _nextFreeFolder(directory):
+            import os
+
+            suffix = 2
+            while os.path.lexists(directory.with_name(f"{directory.name}_{suffix}")): suffix += 1
+            return directory.with_name(f"{directory.name}_{suffix}")
+
+        ################################################################
+        # Compare an existing mrTools folder with the planned export
+        ################################################################
+        def _describeExisting(self, session, directory, group, scans):
+            """Return readable text comparing folder time series with the export.
+
+            Reads NIfTI headers and Etc/pglExport.json only, never voxel data.
+            """
+            import json
+
+            import nibabel as nib
+            import numpy as np
+
+            def describe(shape, volumes, voxelSize, tr):
+                size = "×".join(str(value) for value in shape) if shape else "?"
+                voxels = "×".join(f"{value:.2f}" for value in voxelSize) + " mm" if voxelSize else "? mm"
+                return f"{size}, {volumes if volumes is not None else '?'} volumes, {voxels}, TR {f'{tr:.3f} s' if tr else '?'}"
+
+            lines = [f"Existing folder: {directory}"]
+            hasSession = (directory / "mrSession.mat").is_file()
+            lines.append(f"  mrSession.mat: {'present' if hasSession else 'missing — this is not an mrTools session, so Connect will fail'}")
+            manifest = None
+            manifestPath = directory / "Etc" / "pglExport.json"
+            if manifestPath.is_file():
+                try:
+                    manifest = json.loads(manifestPath.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    manifest = None
+            if manifest is not None:
+                lines.append(f"  Made by exportToMLR: yes ({manifest.get('group', '?')} group, {len(manifest.get('scans', []))} scans)")
+            else:
+                lines.append("  Made by exportToMLR: no Etc/pglExport.json, so exportGLMsingleToMLR cannot add fits to it")
+            groups = sorted(path.parent.name for path in directory.glob("*/TSeries") if path.is_dir())
+            for name in groups:
+                count = len([path for path in (directory / name / "TSeries").iterdir() if path.name.lower().endswith((".nii", ".nii.gz"))])
+                lines.append(f"  Group {name}: {count} time series")
+            anatomy = directory / "Anatomy"
+            if anatomy.is_dir():
+                names = sorted(path.name for path in anatomy.iterdir() if path.name.lower().endswith((".nii", ".nii.gz")))
+                lines.append(f"  Anatomy: {len(names)} file(s)" + (f": {', '.join(names[:4])}" + (", ..." if len(names) > 4 else "") if names else ""))
+
+            # Compare with the group this export would write, else the folder's PGL group.
+            folderGroup = group if (directory / group / "TSeries").is_dir() else (manifest or {}).get("group", group)
+            seriesDirectory = directory / folderGroup / "TSeries"
+            series = sorted(path for path in seriesDirectory.iterdir() if path.name.lower().endswith((".nii", ".nii.gz"))) if seriesDirectory.is_dir() else []
+            manifestScans = {record.get("filename"): record for record in (manifest or {}).get("scans", []) if isinstance(record, dict)}
+            lines.append("")
+            lines.append(f"Comparing the folder's {len(series)} time series in {folderGroup}/TSeries with this session's {len(scans)} matched {group} scans:")
+
+            matches = sameAcquisitions = 0
+            for position in range(max(len(series), len(scans))):
+                lines.append("")
+                folderInfo = sessionInfo = None
+                if position < len(series):
+                    path = series[position]
+                    try:
+                        header = nib.load(str(path)).header
+                        shape = header.get_data_shape()
+                        zooms = header.get_zooms()
+                        units = header.get_xyzt_units()[1]
+                        tr = float(zooms[3]) * {"sec": 1.0, "msec": 0.001, "usec": 1e-6}.get(units, 1.0) if len(zooms) > 3 else None
+                        folderInfo = (tuple(int(value) for value in shape[:3]), int(shape[3]) if len(shape) > 3 else 1, tuple(float(value) for value in zooms[:3]), tr)
+                        lines.append(f"  {position + 1:>2}. folder : {path.name} — {describe(*folderInfo)}")
+                    except Exception as error:
+                        lines.append(f"  {position + 1:>2}. folder : {path.name} — header unreadable ({type(error).__name__})")
+                else:
+                    lines.append(f"  {position + 1:>2}. folder : (none)")
+                if position < len(scans):
+                    record = scans[position]
+                    scan = session.mri.scans[record["scanIndex"]]
+                    summary = scan.getScanSummary(readHeaders=False)
+                    dims = summary.get("scanDims") or [None] * 4
+                    acquisition = scan.sourceMetadata.get("acquisition") if isinstance(scan.sourceMetadata, dict) else None
+                    timestamp = acquisition.get("timestamp") if isinstance(acquisition, dict) else None
+                    acquired = ""
+                    if timestamp:
+                        # Show acquisition times in local time.
+                        try:
+                            from datetime import datetime
+                            local = datetime.fromisoformat(str(timestamp)).astimezone()
+                            acquired = f", acquired {local.strftime('%Y-%m-%d %H:%M:%S')} {local.tzname()}"
+                        except ValueError:
+                            acquired = f", acquired {timestamp}"
+                    # Volumes removed by mriRemoveSteadyStateVolumes are not exported.
+                    sessionInfo = (tuple(int(value) for value in dims[:3]), int(dims[3]) - len(session.mri.getDiscardedVolumes(record["scanIndex"])), tuple(float(value) for value in summary.get("voxelDims") or ()), summary.get("trSeconds"))
+                    lines.append(f"      session: scan {record['scanIndex']} {scan.name.split(': ')[0]}{acquired} — {describe(*sessionInfo)}")
+                else:
+                    lines.append("      session: (none)")
+
+                if folderInfo is None or sessionInfo is None:
+                    lines.append("      ✗ only one side has this scan")
+                    continue
+                differences = []
+                if folderInfo[0] != sessionInfo[0]: differences.append("size")
+                if folderInfo[1] != sessionInfo[1]: differences.append(f"volumes {folderInfo[1]} vs {sessionInfo[1]}")
+                if len(folderInfo[2]) != len(sessionInfo[2]) or not np.allclose(folderInfo[2], sessionInfo[2], atol=0.01): differences.append("voxel size")
+                if folderInfo[3] is None or sessionInfo[3] is None or abs(folderInfo[3] - sessionInfo[3]) > 0.001: differences.append("TR")
+                exported = manifestScans.get(series[position].name)
+                if exported is not None:
+                    if exported.get("scanUUID") == record["scanUUID"]: sameAcquisitions += 1
+                    else: differences.append(f"different acquisition (exported from scan {exported.get('scanIndex')})")
+                if differences: lines.append("      ✗ differs: " + ", ".join(differences))
+                else:
+                    matches += 1
+                    lines.append("      ✓ matches")
+
+            lines.append("")
+            verdict = f"Summary: {matches} of {max(len(series), len(scans))} scans match in size, volumes, voxel size and TR."
+            if manifest is not None: verdict += f" {sameAcquisitions} are the same acquisitions as this session's scans."
+            else: verdict += " Acquisition times are not recorded in a folder made outside PGL."
+            lines.append(verdict)
+            return "\n".join(lines)
+
+        ################################################################
+        # Choose the session name from the override or the pglRuns
+        ################################################################
+        def _sessionName(self, session, runIndices=None):
+            if self.sessionName is not None and self.sessionName.strip(): return self.sessionName.strip()
+            runs = list(session.runs or [])
+            # Prefer the runs matched to exported scans, and fall back to every run.
+            indices = [index for index in (runIndices or []) if index is not None and 0 <= index < len(runs)] or range(len(runs))
+            names = []
+            for index in indices:
+                name = (runs[index].experimentSettings.sessionName or "").strip()
+                if name and name not in names: names.append(name)
+            if len(names) > 1:
+                raise ValueError(f"The pglRuns record different session names: {', '.join(names)}. Set sessionName to choose the mrTools session folder name.")
+            if names: return names[0]
+            # Runs without a session name fall back to the session labels.
+            labels = (session.experimentName, session.subjectID)
+            parts = [label.strip() for label in labels if label and label.strip()]
+            if session.sessionID is not None: parts.append(f"session{session.sessionID}")
+            return "_".join(parts)
+
+        ################################################################
+        # Find the export folder from the destination and session name
+        ################################################################
+        def _folderPath(self, session, runIndices=None):
+            """Return the session folder path, whether or not it exists."""
+            import re
+            from pathlib import Path
+
+            if not self.destination.strip() or "://" in self.destination or any(char in self.destination for char in ("\x00", "\n", "\r")):
+                raise ValueError("Supply a local parent directory as destination.")
+            parent = Path(self.destination).expanduser().resolve()
+            if parent.exists() and not parent.is_dir():
+                raise ValueError(f"Destination must be a directory: {parent}.")
+
+            name = self._sessionName(session, runIndices)
+            # A session label must remain a single folder name on the export filesystem.
+            name = re.sub(r"[\\/:\x00-\x1f\x7f]", "_", name)
+            if name in ("", ".", ".."): name = f"session-{session.uuid}"
+            return parent / name
+
+        # ==============================================================
+        def _destinationDirectory(self, session, runIndices=None):
+            """Return (folder, connect) after applying existingFolder."""
+            import os
+
+            directory = self._folderPath(session, runIndices)
+            if not os.path.lexists(directory): return directory, False
+            if self.existingFolder == "connect": return directory, True
+            if self.existingFolder == "new": return self._nextFreeFolder(directory), False
+            raise FileExistsError(
+                f"Session folder already exists: {directory}. Configure exportToMLR with session=... to compare it and choose, "
+                "or set existingFolder=\"connect\" to use it or existingFolder=\"new\" to export to a new numbered folder."
+            )
+
+        # ==============================================================
+        def _connect(self, session, directory):
+            """Record an existing mrTools folder as this session's export."""
+            from .pglExternalTools import pglExternalTool
+            from .pglPipeline import pglActionStatus
+
+            if not (directory / "mrSession.mat").is_file():
+                raise ValueError(f"{directory} has no mrSession.mat, so it is not an mrTools session. Set existingFolder=\"new\" to export to a new folder.")
+            manifestPath = directory / "Etc" / "pglExport.json"
+            productName = f"mrTools export at {directory}"
+            previous = next((
+                record["productID"] for entry in reversed(session.actionHistory)
+                if entry.actionStatus == pglActionStatus.SUCCESS
+                for record in entry.actionProducts
+                if record.get("name") == productName and record.get("kind") == "mrToolsSession"
+                and record.get("recordStatus") == "committed"
+            ), None)
+            self.registerProduct(
+                productName, "mrToolsSession", session=session, supersedesProductID=previous,
+                metadata={
+                    "sessionDirectory": str(directory),
+                    "connectedExisting": True,
+                    "manifestPath": "Etc/pglExport.json" if manifestPath.is_file() else None,
+                    "manifestIdentity": pglExternalTool._fileIdentity(manifestPath) if manifestPath.is_file() else None,
+                },
+            )
+            session.mri.mlrDirectory = str(directory)
+            pglMessages.message(f"Connected this session to the existing mrTools session at {directory}. Nothing was written to it.")
+            return session
+
+        ################################################################
+        # Resolve matched scans and committed stages
+        ################################################################
+        def _plan(self, session):
+            from .pglMRI import pglMRIData
+
+            mri = session.mri
+            if mri is None: raise ValueError("Attach MRI scans to the PGL session before exporting.")
+            matches = dict(session.getScanRunMatches()) if session.scanRunCorrespondence is not None else {}
+            if self.scanIndices is None and not matches:
+                raise ValueError("No matched MRI scans. Match scans and runs in the session, or supply scanIndices explicitly.")
+            scans = pglActionsMRI._selectAcquisitionScans(mri, list(matches) if self.scanIndices is None else self.scanIndices)
+            stages, _ = mri._getCommittedImageStages()
+            for number, record in enumerate(scans, 1):
+                index = record["scanIndex"]
+                acquisition = mri.scans[index]
+                stage = pglMRIData._resolveImageStage(acquisition.uuid, stages)
+                record.update({
+                    "scanNumber": number,
+                    "runIndex": matches.get(index),
+                    "description": acquisition.name,
+                    "stageID": stage["stageID"] if stage else f"acquisition:{acquisition.uuid}",
+                })
+            rawIndices = [scan["scanIndex"] for scan in scans if scan["stageID"].startswith("acquisition:")]
+            if rawIndices and len(rawIndices) != len(scans):
+                raise ValueError(f"Selected scans have mixed motion-correction status. Scans without a replacement: {rawIndices}. Correct those scans or choose a consistent subset.")
+
+            excluded = {record["scanIndex"] for record in scans} | set(matches)
+            return "Raw" if rawIndices else "motionComp", scans, self._planAnatomies(mri, excluded)
+
+        ################################################################
+        # Select explicit or labeled anatomies and retain human-readable names
+        ################################################################
+        def _planAnatomies(self, mri, excluded):
+            import re
+            from pathlib import Path
+
+            if self.anatomyFile:
+                if self.anatomyScanIndex is not None:
+                    raise ValueError("Supply either anatomyFile or anatomyScanIndex.")
+                path = Path(self.anatomyFile).expanduser().resolve(strict=True)
+                return [(None, path, path.name)]
+
+            index = self.anatomyScanIndex
+            if index is not None and (not 0 <= index < len(mri.scans) or index in excluded):
+                raise ValueError("Choose a valid anatomyScanIndex outside the functional scans and saved matches.")
+
+            anatomyPattern = re.compile(r"(?<![a-z0-9])(?:t[12]w?|mp[-_ ]?rage|spgr|flair|bold[-_ ]*flash|anat(?:omy|omical)?)(?![a-z0-9])", re.IGNORECASE)
+            indices = [index] if index is not None else [i for i in range(len(mri.scans)) if i not in excluded]
+            anatomies = []
+            for scanIndex in indices:
+                scan = mri.scans[scanIndex]
+                label, filename = scan._getScanLabel()
+                descriptions = [scan.sidecar.get(key) for key in ("SeriesDescription", "ProtocolName")]
+                labels = [value for value in (label, *descriptions, filename) if isinstance(value, str) and value.strip() and value != "(unlabeled)"]
+                if index is not None or any(anatomyPattern.search(value) for value in labels):
+                    anatomies.append((scanIndex, scan, labels[0] if labels else "anatomy"))
+            if not anatomies:
+                raise ValueError("No labeled anatomical scans were found. Supply anatomyScanIndex or anatomyFile.")
+            return anatomies
+
+        ################################################################
+        # Copy one acquisition or anatomy while retaining its file encoding
+        ################################################################
+        @staticmethod
+        def _copyNifti(source, directory, stem):
+            import shutil
+            from pathlib import Path
+
+            if isinstance(source, Path):
+                sourceName = source.name
+            else:
+                sourceName = source._backing.path if source._backing is not None else source.localPath
+            if not sourceName.lower().endswith((".nii", ".nii.gz")):
+                raise ValueError(f"{stem} needs an attached .nii or .nii.gz source.")
+            suffix = ".nii.gz" if sourceName.lower().endswith(".nii.gz") else ".nii"
+            path = directory / f"{stem}{suffix}"
+            if isinstance(source, Path):
+                shutil.copyfile(source, path)
+            elif source.data is not None and source.localPath:
+                # Opening the scan verifies (and, once, downloads) its local cached copy.
+                shutil.copyfile(source.localPath, path)
+            elif source.exportSource(path) is None:
+                raise ValueError(f"Could not export MRI acquisition {source.name}. Check that its source is available.")
+            # the scan's qform and sform (pglMRIScan.getTransforms, e.g. its sform after mriAlignToCanonical), not the file's own
+            if not isinstance(source, Path): source.writeTransformsToFile(path)
+            return path
+
+        ################################################################
+        # Read the geometry and timing mrInit needs from a staged NIfTI
+        ################################################################
+        @staticmethod
+        def _readNifti(path, dimensions, *, skipOtherDimensions=False):
+            import nibabel as nib
+            import numpy as np
+
+            image = nib.load(str(path))
+            singletonVolume = dimensions == 3 and len(image.shape) == 4 and image.shape[3] == 1
+            validDimensions = len(image.shape) == dimensions or singletonVolume
+            if not validDimensions and skipOtherDimensions: return None
+            if not isinstance(image, nib.Nifti1Image) or not validDimensions or min(image.shape) < 1:
+                raise ValueError(f"{path.name} must be a nonempty {dimensions}D NIfTI-1 image for mrTools.")
+            if not np.isfinite(image.affine).all() or not np.linalg.det(image.affine[:3, :3]):
+                raise ValueError(f"{path.name} has invalid spatial geometry.")
+            if dimensions == 3: return image
+
+            # mrInit reads timing from the actual file and prompts for an unusual TR.
+            _, units = image.header.get_xyzt_units()
+            scale = {"sec": 1.0, "msec": 0.001, "usec": 0.000001}.get(units)
+            trSeconds = image.header.get_zooms()[3] * scale if scale is not None else None
+            mrInitTR = trSeconds / 10 if units == "usec" else trSeconds
+            if mrInitTR is None or not 0.01 <= mrInitTR <= 100:
+                raise ValueError(f"{path.name} needs a NIfTI header TR that mrInit accepts without prompting. Check its time units and TR.")
+            return image, float(trSeconds)
+
+        ################################################################
+        # Reconstruct the stored corrected tensor in original voxel order
+        ################################################################
+        @classmethod
+        def _writeCorrected(cls, mri, record, path, workingDirectory):
+            import base64
+            from tempfile import TemporaryFile
+
+            import nibabel as nib
+            import numpy as np
+
+            index = record["scanIndex"]
+            matrix = mri.getDataMatrix(index, stageID=record["stageID"])
+            if matrix is None: raise ValueError(f"Scan {index} has no retained corrected matrix.")
+            try:
+                replacement = matrix.provenance["sourceProvenance"]
+                if replacement.get("sourceProvenance", {}).get("operation") != "motionCorrection":
+                    raise ValueError(f"Scan {index}'s current image stage is not a motion-correction result. Choose an original or motion-corrected run set.")
+                data = matrix.requireData()
+                metadata = data.attrs["pglMRI"]
+                spatialShape = tuple(metadata["spatialShape"])
+                affine = np.asarray(metadata["affine"])
+                tr = metadata["trSeconds"]
+                if tr is None: raise ValueError(f"Scan {index}'s corrected matrix has no TR. Check the acquisition metadata.")
+
+                snapshot = metadata["nifti"]
+                headerType = nib.Nifti1Header if snapshot["niftiVersion"] == 1 else nib.Nifti2Header
+                headerBytes = snapshot.get("workingHeader") or snapshot.get("raw")
+                if not headerBytes: raise ValueError(f"Scan {index}'s corrected matrix is missing its NIfTI header snapshot.")
+                header = headerType(base64.b64decode(headerBytes["header"]))
+                if not np.allclose(header.get_best_affine(), affine, rtol=0, atol=1e-6):
+                    raise ValueError(f"Scan {index}'s corrected affine disagrees with its recorded NIfTI geometry.")
+                outputHeader = nib.Nifti1Header.from_header(header)
+                outputHeader.set_data_dtype(np.float32)
+                spatialUnits, _ = header.get_xyzt_units()
+                outputHeader.set_xyzt_units(spatialUnits, "sec")
+
+                # Disk-backed storage keeps peak memory bounded by one volume.
+                volumeCount = data.sizes["volume"]
+                with TemporaryFile(dir=workingDirectory) as scratch:
+                    shape = (*spatialShape, volumeCount)
+                    buffer = np.memmap(scratch, dtype=np.float32, mode="w+", shape=shape, order="F")
+                    for volume in range(volumeCount):
+                        buffer[..., volume] = np.asarray(data.data[:, volume]).reshape(spatialShape, order="C")
+                    image = nib.Nifti1Image(buffer, affine, header=outputHeader)
+                    # the scan's qform and sform (pglMRIScan.getTransforms): corrected images keep the acquisition grid
+                    mri.scans[index].writeTransforms(image)
+                    image.header.set_zooms((*header.get_zooms()[:3], tr))
+                    image.header.set_slope_inter(1, 0)
+                    nib.save(image, str(path))
+                    del image, buffer
+
+                exported, exportedTR = cls._readNifti(path, 4)
+                if exported.shape != shape or not np.allclose(exported.affine, mri.scans[index].getTransforms()["affine"], rtol=0, atol=1e-5) or not np.isclose(exportedTR, tr):
+                    raise ValueError(f"Scan {index}'s exported geometry or TR disagrees with the corrected matrix.")
+                return exported, exportedTR, list(metadata["volumeIndices"])
+            finally:
+                matrix.close()
+
+        ################################################################
+        # Write the pooled, one-based mrTools stimvols for a matched scan
+        ################################################################
+        def _writeStimVolumes(self, session, record, etc):
+            import numpy as np
+            from scipy.io import savemat
+
+            from .pglExternalTools import pglExternalTool
+            from .pglMRI import pglMRINiftiMetadata
+
+            runIndex = record["runIndex"]
+            if not self.exportStimVolumes or runIndex is None: return None
+            label = f"Scan {record['scanIndex']}, run {runIndex}"
+            run = session.runs[runIndex]
+            indices = record["volumeIndices"]
+            if any(right != left + 1 for left, right in zip(indices, indices[1:])):
+                pglMessages.warning(f"{label}: stimulus timing requires consecutive volumes in acquisition order. Export a contiguous stage to include it.", level=1)
+                return None
+
+            try:
+                info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True)
+                if info is None:
+                    raise ValueError("No usable task or segment was found. Check taskName and segmentNum.")
+                # Blank trials are the pooled trials with blanks minus those without.
+                # Leading and trailing blanks (before the first or after the last
+                # stimulus) are left out, keeping only blanks between stimuli.
+                allInfo = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True, includeBlank=True)
+                stimulusTrials = set(int(trial) for trial in info.trialNums[0])
+                firstStimulus, lastStimulus = (min(stimulusTrials), max(stimulusTrials)) if stimulusTrials else (0, -1)
+                blankOnsets = [(volume, timestamp) for trial, volume, timestamp in zip(allInfo.trialNums[0], allInfo.volumes[0], allInfo.onsetTimestamps[0]) if int(trial) not in stimulusTrials and firstStimulus < int(trial) < lastStimulus]
+                data = run.data
+                if data is None: raise ValueError("The matched run has no recorded volume triggers.")
+                triggerTimes = [event.timestamp for event in data.events if event.type == "volumeTrigger"]
+                if record["stageID"].startswith("acquisition:"):
+                    nAcquired = record["acquiredVolumeCount"]
+                else:
+                    scan = session.mri.scans[record["scanIndex"]]
+                    snapshot = scan.sourceMetadata.get("nifti")
+                    if snapshot is None:
+                        snapshot = pglMRINiftiMetadata.readBacking(scan._backing) if scan._backing is not None else pglMRINiftiMetadata.read(scan.localPath)
+                    nAcquired = snapshot["fields"]["dim"][4]
+                # Leading volumes removed with their triggers still count as acquired.
+                triggerOffset = run.getDiscardedVolumeCount()
+                if len(triggerTimes) + triggerOffset != nAcquired:
+                    raise ValueError(
+                        f"Found {len(triggerTimes)} behavioral triggers (plus {triggerOffset} removed) for {nAcquired} acquired volumes. "
+                        "Check the scan/run match and trigger log."
+                    )
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
+                pglMessages.warning(f"{label}: stimulus timing unavailable. {error}", level=1)
+                return None
+
+            rows = {volume: index for index, volume in enumerate(indices, 1)}
+            halfTR = record["trSeconds"] / 2
+
+            # ==============================================================
+            def onsetVolumes(onsets):
+                """One-based exported volumes of onsets inside the scan; duplicates combined."""
+                kept = [
+                    rows[volume + triggerOffset] for volume, timestamp in onsets
+                    if volume is not None and volume + triggerOffset in rows and triggerTimes[0] - halfTR <= timestamp < triggerTimes[-1] + halfTR
+                ]
+                return sorted(set(kept)), len(onsets) - len(kept), len(kept) - len(set(kept))
+
+            stimVolumes, outsideCount, coincidentCount = onsetVolumes(list(zip(info.volumes[0], info.onsetTimestamps[0])))
+            blankVolumes, blankOutside, blankCoincident = onsetVolumes(blankOnsets)
+            if outsideCount or coincidentCount:
+                pglMessages.warning(
+                    f"{label}: excluded {outsideCount} onsets outside the exported scan and combined "
+                    f"{coincidentCount} onsets that share a volume.", level=1,
+                )
+            if blankOutside or blankCoincident:
+                pglMessages.warning(f"{label}: excluded {blankOutside} blank trials outside the exported scan and combined {blankCoincident} that share a volume.", level=1)
+
+            # ==============================================================
+            def cells(values):
+                """A MATLAB 1xN cell array."""
+                array = np.empty((1, len(values)), dtype=object)
+                for position, value in enumerate(values): array[0, position] = value
+                return array
+
+            # Conditions are skipped when empty, so a run without blanks has no "blank" condition.
+            row = lambda values: np.asarray(values, dtype=np.float64).reshape(1, -1)
+            variables = {"stimulusVsBlank": [("stimulus", stimVolumes), ("blank", blankVolumes)], "allStimuli": [("stimulus", stimVolumes)]}
+            variables = {name: [(condition, values) for condition, values in conditions if values] for name, conditions in variables.items()}
+            path = etc / f"stimvols-scan-{record['scanNumber']:04d}.mat"
+            condition = info.groupNames[0]
+            savemat(path, {
+                "stimvol": cells([row(stimVolumes)]),
+                "stimNames": cells([condition]),
+                "variables": {name: {"stimvol": cells([row(values) for _, values in conditions]), "stimNames": cells([name for name, _ in conditions])} for name, conditions in variables.items()},
+            })
+            return {
+                "variables": [{"name": name, "stimNames": [condition for condition, _ in conditions], "counts": [len(values) for _, values in conditions]} for name, conditions in variables.items()],
+                "blankCount": len(blankVolumes),
+                "filename": path.name,
+                "condition": condition,
+                "taskName": info.taskName,
+                "segmentNum": info.segmentNum,
+                "onsetCount": len(stimVolumes),
+                "blankTrialCount": len(info.omittedTrialNums["blankStimulus"]),
+                "missingSegmentCount": len(info.omittedTrialNums["missingSegmentStart"]),
+                "outsideScanCount": outsideCount,
+                "coincidentOnsetCount": coincidentCount,
+                **pglExternalTool._fileIdentity(path),
+            }
+
+        ################################################################
+        # Initialize and reopen the staged session in isolated MATLAB
+        ################################################################
+        @staticmethod
+        def _initialize(staging, matlab):
+            pglActionsMRI._runMLRBatch(staging, matlab, "initializeMrTools.m", """
+assert(~isempty(which('mrInit')), 'mrInit is unavailable. Configure the mrTools directory in PGL.');
+cd('session');
+manifest = jsondecode(fileread(fullfile('Etc', 'pglExport.json')));
+runs = manifest.scans;
+groupParams.name = {runs.filename};
+groupParams.description = {runs.description};
+groupParams.totalFrames = [runs.volumeCount];
+groupParams.nFrames = [runs.volumeCount];
+groupParams.junkFrames = zeros(1, numel(runs));
+sessionParams = struct('description', manifest.description, 'subject', manifest.subject, ...
+    'operator', '', 'magnet', '', 'coil', '', 'pulseSequence', '', 'pulseSequenceText', '');
+mrInit(sessionParams, groupParams, 'makeReadme=0');
+assert(isfile('mrSession.mat'), 'mrInit did not create mrSession.mat.');
+
+view = newView('Volume');
+assert(~isempty(view), 'mrTools could not open the staged session.');
+if strcmp(manifest.group, 'motionComp')
+    view = viewSet(view, 'renameGroup', 'motionComp', 1);
+end
+for scan = 1:numel(runs)
+    params = viewGet(view, 'scanParams', scan, 1);
+    params.originalGroupName = {manifest.group};
+    params.framePeriod = runs(scan).trSeconds;
+    params.niftiHdr.hdr_name = fullfile(manifest.group, 'TSeries', runs(scan).filename);
+    params.niftiHdr.img_name = params.niftiHdr.hdr_name;
+    view = viewSet(view, 'scanParams', params, scan, 1);
+    if ~isempty(runs(scan).stimulusTiming)
+        view = viewSet(view, 'stimFileName', runs(scan).stimulusTiming.filename, scan, 1);
+    end
+end
+saveSession(0);
+
+[~, groups] = loadSession(pwd);
+assert(numel(groups) == 1 && strcmp(groups.name, manifest.group), 'mrTools group verification failed.');
+assert(numel(groups.scanParams) == numel(runs), 'mrTools scan count verification failed.');
+for scan = 1:numel(runs)
+    params = groups.scanParams(scan);
+    assert(strcmp(params.fileName, runs(scan).filename), 'mrTools scan order verification failed.');
+    assert(params.totalFrames == runs(scan).volumeCount && params.nFrames == runs(scan).volumeCount, ...
+        'mrTools frame count verification failed.');
+    assert(abs(params.framePeriod - runs(scan).trSeconds) < 1e-7, 'mrTools TR verification failed.');
+    assert(isfile(fullfile(manifest.group, 'TSeries', params.fileName)), 'mrTools time series is missing.');
+    timing = runs(scan).stimulusTiming;
+    if ~isempty(timing)
+        assert(isequal(groups.auxParams(scan).stimFileName, timing.filename), 'The stimulus link did not persist in mrSession.mat.');
+        view = viewSet(view, 'curScan', scan);
+        stimfiles = viewGet(view, 'stimFile', scan, 1);
+        [volumes, names] = getStimvol(view);
+        assert(iscell(stimfiles) && numel(stimfiles) == 1 && strcmp(stimfiles{1}.filetype, 'stimvol'), ...
+            'mrTools could not load the linked stimulus file.');
+        assert(isequal(names, {timing.condition}) && numel(volumes{1}) == timing.onsetCount ...
+            && isequal(volumes{1}, stimfiles{1}.stimvol{1}), 'mrTools changed the linked stimulus condition or volumes.');
+        % Each stimvol variable, when this mrTools supports them.
+        if isfield(timing, 'variables') && ~isempty(timing.variables) && ~isempty(strfind(fileread(which('getStimvol')), 'variables'))
+            for variable = reshape(timing.variables, 1, [])
+                [volumes, names] = getStimvol(view, variable.name);
+                expectedNames = cellstr(variable.stimNames);
+                assert(isequal(reshape(names, 1, []), reshape(expectedNames, 1, [])), 'mrTools returned conditions %s for variable %s.', strjoin(names, ', '), variable.name);
+                assert(isequal(cellfun(@numel, volumes(:))', variable.counts(:)'), 'mrTools returned different event counts for variable %s.', variable.name);
+            end
+            fprintf('PGL verified stimvol variables for scan %i\\n', scan);
+        end
+    end
+end
+for anatomyIndex = 1:numel(manifest.anatomies)
+    filename = manifest.anatomies(anatomyIndex).filename;
+    [anatomy, header] = mlrImageLoad(fullfile('Anatomy', filename));
+    assert(~isempty(anatomy) && ~isempty(header), 'mrTools could not load the exported anatomy %s.', filename);
+end
+fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
+""", "PGL_MRTOOLS_EXPORT_VERIFIED")
+
+        ################################################################
+        # Publish the verified session without replacing an existing target
+        ################################################################
+        @staticmethod
+        def _publish(stagedSession, destination):
+            # Reserve the name exclusively and publish mrSession.mat last.
+            destination.mkdir()
+            moved = []
+            try:
+                paths = sorted(stagedSession.iterdir(), key=lambda path: path.name == "mrSession.mat")
+                for path in paths:
+                    path.rename(destination / path.name)
+                    moved.append(path)
+            except BaseException:
+                for path in reversed(moved):
+                    (destination / path.name).rename(path)
+                destination.rmdir()
+                raise
+
+        ################################################################
+        # Run the export through the ordinary PGL action runner
+        ################################################################
+        def _run(self, session):
+            import json
+            import re
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+
+            import nibabel as nib
+
+            from .pglExternalTools import pglExternalTool, pglMATLAB, pglToolSetupError
+            from .pglPipeline import pglActionStatus
+
+            try:
+                group, scans, anatomies = self._plan(session)
+                destination, connect = self._destinationDirectory(session, [record["runIndex"] for record in scans])
+                if connect: return self._connect(session, destination)
+                matlab = pglMATLAB()
+                matlab._requireAvailable()
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(prefix=".pgl-mrtools-", dir=destination.parent) as temporary:
+                    staging = Path(temporary)
+                    stagedSession = staging / "session"
+                    timeSeries = stagedSession / "Raw" / "TSeries"
+                    anatomyDirectory = stagedSession / "Anatomy"
+                    etc = stagedSession / "Etc"
+                    for directory in (timeSeries, anatomyDirectory, etc):
+                        directory.mkdir(parents=True)
+
+                    automaticAnatomies = self.anatomyScanIndex is None and not self.anatomyFile
+                    anatomyRecords = []
+                    for scanIndex, anatomy, label in anatomies:
+                        name = re.sub(r"\.nii(?:\.gz)?$", "", label, flags=re.IGNORECASE)
+                        stem = re.sub(r"[^A-Za-z0-9-]+", "_", name).strip("_-")[:180] or "anatomy"
+                        if scanIndex is not None: stem += f"_scan{scanIndex}"
+                        path = self._copyNifti(anatomy, anatomyDirectory, stem)
+                        if self._readNifti(path, 3, skipOtherDimensions=automaticAnatomies) is None:
+                            pglMessages.warning(f"Skipping anatomy candidate {label} at scan {scanIndex}. It contains multiple volumes or lacks three spatial dimensions.", level=1)
+                            path.unlink()
+                            continue
+                        anatomyRecords.append({"filename": path.name, "scanIndex": scanIndex, "scanUUID": getattr(anatomy, "uuid", None)})
+                    if not anatomyRecords:
+                        raise ValueError("No anatomical volumes could be exported. Supply a 3D anatomyScanIndex or anatomyFile.")
+                    for record in scans:
+                        stem = f"scan-{record['scanNumber']:04d}"
+                        pglMessages.message(f"Exporting MRI scan {record['scanIndex']} to {group}/TSeries")
+                        if group == "Raw":
+                            path = self._copyNifti(session.mri.scans[record["scanIndex"]], timeSeries, stem)
+                            image, tr = self._readNifti(path, 4)
+                            record["acquiredVolumeCount"] = image.shape[3]
+                            indices = list(range(image.shape[3]))
+                            # Rewrite without volumes removed by mriRemoveSteadyStateVolumes.
+                            discarded = set(session.mri.getDiscardedVolumes(record["scanIndex"]))
+                            if discarded:
+                                indices = [index for index in indices if index not in discarded]
+                                if indices != list(range(indices[0], indices[-1] + 1)):
+                                    raise ValueError(f"Scan {record['scanIndex']}: removed volumes must be leading volumes to export.")
+                                # The slicer reads the kept volumes into memory before the file is replaced.
+                                nib.save(image.slicer[..., indices[0]:indices[-1] + 1], str(path))
+                                image, tr = self._readNifti(path, 4)
+                        else:
+                            path = timeSeries / f"{stem}.nii"
+                            image, tr, indices = self._writeCorrected(session.mri, record, path, staging)
+                        record.update({
+                            "filename": path.name,
+                            "volumeCount": image.shape[3],
+                            "volumeIndices": indices,
+                            "trSeconds": tr,
+                        })
+                        record["stimulusTiming"] = self._writeStimVolumes(session, record, etc)
+                    manifestPath = etc / "pglExport.json"
+                    manifestPath.write_text(json.dumps({
+                        "schemaVersion": 2,
+                        "group": group,
+                        "subject": session.subjectID or "",
+                        "description": session.description or session.experimentName or "",
+                        "scans": scans,
+                        "anatomies": anatomyRecords,
+                    }, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                    self._initialize(staging, matlab)
+                    productName = f"mrTools export at {destination}"
+                    previous = next((
+                        record["productID"] for entry in reversed(session.actionHistory)
+                        if entry.actionStatus == pglActionStatus.SUCCESS
+                        for record in entry.actionProducts
+                        if record.get("name") == productName and record.get("kind") == "mrToolsSession"
+                        and record.get("recordStatus") == "committed"
+                    ), None)
+                    self.registerProduct(
+                        productName, "mrToolsSession", session=session, supersedesProductID=previous,
+                        metadata={
+                            "sessionDirectory": str(destination),
+                            "manifestPath": "Etc/pglExport.json",
+                            "manifestIdentity": pglExternalTool._fileIdentity(manifestPath),
+                        },
+                    )
+                    self._publish(stagedSession, destination)
+                    session.mri.mlrDirectory = str(destination)
+            except pglToolSetupError:
+                raise
+            except (ValueError, OSError, RuntimeError) as error:
+                self.setError(errorString=f"Could not export an mrTools session. {error}")
+                return
+
+            pglMessages.message(f"Exported mrTools session to {destination}")
+            return session
+
+    ################################################################
+    # Export the session's MRI data as a BIDS dataset
+    ################################################################
+    class exportBIDS(pglAction):
+        """Export this session's MRI scans and trial events as a BIDS dataset.
+
+        Writes into destination, a BIDS dataset folder that is created if
+        missing (its parent must exist). Other subjects and sessions already
+        in the dataset are kept; an existing folder for this subject and
+        session is never replaced, so the export stops instead.
+
+        sub-<subject>/ses-<session>/:
+            func/: each scan matched to a run (session.getScanRunMatches()), as
+                _task-<task>_run-<NN>_bold.nii.gz with its JSON sidecar
+                (TaskName and RepetitionTime added) and _events.tsv. Volumes
+                removed by mriRemoveSteadyStateVolumes are left out and the
+                sidecar's NumberOfVolumesDiscardedByUser records them.
+                Events: onset in seconds from the first exported volume
+                (negative before it), duration from the task's fixed segment
+                length (n/a otherwise), trial_type (stimulus name, or "blank"),
+                trial_number and stim_id. Onsets are the start of segmentNum,
+                or trial START when segmentNum=None.
+            anat/: anatomical scans found by name (or anatomyScanIndices):
+                MP2RAGE parts as inv-1/inv-2_MP2RAGE, UNIT1 and T1map, other
+                scans as T1w, T2w or FLAIR. When the inversion images lack the
+                metadata BIDS requires for MP2RAGE (RepetitionTimeExcitation,
+                RepetitionTimePreparation, NumberShots and others, which
+                dcm2niix usually does not write), the UNI image is exported as
+                _acq-mp2rage_T1w and the inversion images and T1 map are left
+                out with a warning.
+            fmap/: reverse phase-encode and spin-echo EPI scans as
+                _acq-<se|bold>_dir-<XX>_epi, with IntendedFor listing the runs
+                closest in acquisition order. Needs PhaseEncodingDirection in
+                the sidecars, which scans converted from DICOM have.
+        derivatives/pgl/ (derivatives=True): the current motion-corrected
+            images as _desc-preproc_bold.nii and AFNI motion parameters as
+            _desc-motion_timeseries.tsv. Slow when images are stored remotely.
+
+        dataset_description.json, README, participants.tsv and
+        task-<task>_events.json are created when missing; participants.tsv
+        gains this subject. authors and license go into
+        dataset_description.json (added to an existing one if it lacks them).
+        The events description names the PGL version that ran each task. Files are written to a hidden staging folder and
+        moved into place only after every file was written.
+
+        Usage:
+            session.exportBIDS("~/data/bids/nsd-mini")
+            session.exportBIDS("~/data/bids/nsd-mini", derivatives=True)
+        Validate with: deno run -A jsr:@bids/validator ~/data/bids/nsd-mini
+        """
+
+        destination = Unicode("", help="BIDS dataset folder; created if missing (its parent must exist)")
+        subjectLabel = Unicode(default_value=None, allow_none=True, help="BIDS subject label; None uses the session subject ID without punctuation")
+        sessionLabel = Unicode(default_value=None, allow_none=True, help="BIDS session label; None uses the acquisition date as YYYYMMDD")
+        outputLabel = Unicode("BIDS dataset export", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
+        scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Matched functional scans to export; None exports every matched scan")
+        taskName = Unicode(default_value=None, allow_none=True, help="Behavioral task for the events; None uses each run's main task")
+        segmentNum = Int(default_value=0, min=0, allow_none=True, help="Zero-based segment whose start is each event onset; None uses trial START")
+        anatomy = Bool(True, help="Export anatomical scans to anat/")
+        anatomyScanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Anatomical scans to export; None finds them by name")
+        fieldMaps = Bool(True, help="Export reverse phase-encode and spin-echo EPI scans to fmap/")
+        derivatives = Bool(False, help="Also export the current motion-corrected images and motion parameters to derivatives/pgl")
+        authors = List(Unicode(), default_value=None, allow_none=True, help="Dataset authors for dataset_description.json, one name per entry")
+        license = Unicode(default_value=None, allow_none=True, help="Dataset license for dataset_description.json, for example 'CC0' or 'PDDL'")
+
+        bidsVersion = "1.10.0"
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+            self._summary = None
+
+        ################################################################
+        # Configure and print the plan
+        ################################################################
+        def configure(self, *, session=None, **kwargs) -> None:
+            super().configure(session=session, **kwargs)
+            if session is None: return
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                pglMessages.warning(f"exportBIDS: {error}")
+                return
+            self._printPlan(plan)
+
+        ################################################################
+        # Decide every file to write, without writing anything
+        ################################################################
+        def _plan(self, session):
+            import re
+            from datetime import datetime
+            from pathlib import Path
+
+            from .pglSession import pglSession
+
+            if not isinstance(session, pglSession): raise TypeError("Supply a pglSession.")
+            if not self.destination.strip(): raise ValueError("Supply the BIDS dataset folder, for example session.exportBIDS('~/data/bids/myStudy').")
+            root = Path(self.destination).expanduser().absolute()
+            if not root.parent.is_dir(): raise ValueError(f"The parent folder {root.parent} does not exist. Create it first.")
+            if root.exists() and not root.is_dir(): raise ValueError(f"{root} exists and is not a folder.")
+            description = root / "dataset_description.json"
+            if root.is_dir() and any(root.iterdir()) and not description.is_file():
+                raise ValueError(f"{root} is not empty and has no dataset_description.json, so it is not a BIDS dataset. Choose an empty or new folder.")
+            if session.mri is None or not session.mri.scans: raise ValueError("The session has no MRI scans.")
+            matches = session.getScanRunMatches() if session.scanRunCorrespondence is not None else []
+            if not matches:
+                raise ValueError("No MRI scans are matched to behavioral runs, so the functional runs and their events are unknown. Match them first with pglActionsMRI.matchScansToRuns or session.setScanRunMatches().")
+
+            # Labels: letters and digits only.
+            clean = lambda text: re.sub(r"[^A-Za-z0-9]", "", str(text or ""))
+            subject = clean(self.subjectLabel if self.subjectLabel is not None else session.subjectID)
+            if not subject: raise ValueError("The session has no subject ID. Supply subjectLabel.")
+            if self.sessionLabel is not None: sessionLabel = clean(self.sessionLabel)
+            else:
+                acquired = session.info().get("acquisitionDateTime")
+                sessionLabel = datetime.fromisoformat(acquired).strftime("%Y%m%d") if acquired else ""
+            if not sessionLabel: raise ValueError("The acquisition date is unknown. Supply sessionLabel.")
+            prefix = f"sub-{subject}_ses-{sessionLabel}"
+            sessionPath = Path(f"sub-{subject}") / f"ses-{sessionLabel}"
+            if (root / sessionPath).exists():
+                raise ValueError(f"{root / sessionPath} already exists. Export to another dataset folder, choose another sessionLabel, or remove that folder first.")
+            derivativesPath = Path("derivatives") / "pgl" / sessionPath
+            if self.derivatives and (root / derivativesPath).exists():
+                raise ValueError(f"{root / derivativesPath} already exists. Remove it first, or export without derivatives.")
+
+            scans = list(session.mri.scans)
+            byScan = dict(matches)
+            selected = sorted(byScan) if self.scanIndices is None else sorted(self.scanIndices)
+            unmatched = [index for index in selected if index not in byScan]
+            if unmatched: raise ValueError(f"Scan(s) {unmatched} are not matched to a run. Matched scans: {sorted(byScan)}.")
+            label = lambda index: " ".join((scans[index].name or f"Scan {index}").split(": ")[0].split())
+
+            # Functional runs, numbered within each task in acquisition order.
+            func, runCounts = [], {}
+            for scanIndex in selected:
+                runIndex = byScan[scanIndex]
+                run = session.runs[runIndex]
+                events, taskName = self._events(run)
+                task = clean(taskName)
+                if not task: raise ValueError(f"Run {runIndex}: the task name {taskName!r} has no letters or digits.")
+                runCounts[task] = runCounts.get(task, 0) + 1
+                stem = f"{prefix}_task-{task}_run-{runCounts[task]:02d}"
+                func.append({"scanIndex": scanIndex, "runIndex": runIndex, "name": label(scanIndex), "taskName": taskName, "task": task, "stem": stem, "pglVersion": str(getattr(run.data, "pglVersion", "") or ""), "path": str(sessionPath / "func" / f"{stem}_bold"), "discarded": session.mri.getDiscardedVolumes(scanIndex), "events": events})
+
+            # Anatomy found by name, or the scans given.
+            anat, notes = [], []
+            if self.anatomy:
+                candidates = self.anatomyScanIndices if self.anatomyScanIndices is not None else [index for index in range(len(scans)) if index not in byScan]
+                counts = {}
+                for scanIndex in candidates:
+                    if not 0 <= scanIndex < len(scans): raise ValueError(f"anatomyScanIndices {scanIndex} is out of range.")
+                    kind = self._classifyAnatomy(scans[scanIndex])
+                    if kind is None:
+                        if self.anatomyScanIndices is None: continue
+                        kind = ("T1w", ())
+                        notes.append(f"Scan {scanIndex} ({label(scanIndex)}) was not recognized as an anatomy type; exporting it as T1w.")
+                    counts[kind] = counts.get(kind, 0) + 1
+                    anat.append({"scanIndex": scanIndex, "name": label(scanIndex), "kind": kind})
+                seen = {}
+                for record in anat:
+                    suffix, entities = record["kind"]
+                    run = ""
+                    if counts[record["kind"]] > 1:
+                        seen[record["kind"]] = seen.get(record["kind"], 0) + 1
+                        run = f"_run-{seen[record['kind']]:02d}"
+                    record["stem"] = f"{prefix}{''.join(f'_{key}-{value}' for key, value in entities)}{run}_{suffix}"
+                    record["path"] = str(sessionPath / "anat" / record["stem"])
+
+            # Without the metadata BIDS requires for MP2RAGE, export UNI as T1w only.
+            required = ("InversionTime", "FlipAngle", "MagneticFieldStrength", "RepetitionTimeExcitation", "RepetitionTimePreparation", "NumberShots")
+            inversions = [record for record in anat if record["kind"][0] == "MP2RAGE"]
+            missing = sorted({key for record in inversions for key in required if key not in self._sidecar(scans[record["scanIndex"]])})
+            if missing:
+                dropped = [record for record in anat if record["kind"][0] in ("MP2RAGE", "T1map")]
+                for record in anat:
+                    if record["kind"][0] == "UNIT1":
+                        record["kind"] = ("T1w", (("acq", "mp2rage"),))
+                        record["stem"] = f"{prefix}_acq-mp2rage_T1w"
+                        record["path"] = str(sessionPath / "anat" / record["stem"])
+                anat = [record for record in anat if record not in dropped]
+                notes.append(f"The MP2RAGE inversion images lack required BIDS metadata ({', '.join(missing)}), so the UNI image is exported as acq-mp2rage_T1w and scan(s) {[record['scanIndex'] for record in dropped]} are left out.")
+
+            # Field maps: reverse phase-encode and spin-echo EPIs on the functional grid.
+            fmap, skippedFieldMaps = [], []
+            if self.fieldMaps:
+                fmap, skippedFieldMaps = self._planFieldMaps(session, func, {record["scanIndex"] for record in anat} | set(byScan), prefix, sessionPath, label)
+
+            # Derivatives: current motion-corrected stages.
+            derived, derivedNote = [], None
+            if self.derivatives:
+                derived, derivedNote = self._planDerivatives(session, func, derivativesPath)
+
+            return {"root": root, "subject": subject, "session": sessionLabel, "sessionPath": sessionPath, "derivativesPath": derivativesPath, "func": func, "anat": anat, "fmap": fmap, "skippedFieldMaps": skippedFieldMaps, "derivatives": derived, "derivativesNote": derivedNote, "notes": notes, "newDataset": not description.is_file()}
+
+        # ==============================================================
+        def _events(self, run):
+            """Return the run's events rows (onset from its first kept volume) and the task name."""
+            import math
+
+            from .pglImage import blankStimulusNum
+
+            info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, includeBlank=True)
+            grouped = info is not None
+            if not grouped: info = run.getTrialsInfo(taskName=self.taskName, segmentNum=self.segmentNum, groupAll=True)
+            if info is None: raise ValueError(f"Run {run.experimentSettings.runName if run.experimentSettings else ''}: no task with trials was found. Check taskName.")
+            triggers = [float(event.timestamp) for event in run.data.events if event.type == "volumeTrigger"]
+            if not triggers: raise ValueError("A matched run has no volume triggers, so event onsets cannot be referenced to the scan.")
+
+            duration = "n/a"
+            if self.segmentNum is not None:
+                try:
+                    duration, _ = pglActionsMRI.GLMsingle()._resolveStimDuration(run, info, self.segmentNum, None)
+                except ValueError:
+                    duration = "n/a"
+
+            # TSV cells: no tabs or newlines, n/a when empty.
+            cell = lambda value: " ".join(str(value).split()) or "n/a"
+            rows = []
+            for group in range(info.nGroups):
+                stimulusID = info.stimulusIds[group] if grouped else None
+                trialType = "blank" if grouped and info.stimulusNums[group] == blankStimulusNum else str(info.groupNames[group]) if grouped else "trial"
+                for trialNum, timestamp in zip(info.trialNums[group], info.onsetTimestamps[group]):
+                    if not math.isfinite(timestamp): continue
+                    rows.append({"onset": timestamp - triggers[0], "duration": duration, "trial_type": cell(trialType), "trial_number": int(trialNum), "stim_id": cell(stimulusID) if stimulusID is not None else "n/a"})
+            rows.sort(key=lambda row: (row["onset"], row["trial_number"]))
+            return rows, info.taskName
+
+        # ==============================================================
+        @staticmethod
+        def _sidecar(scan):
+            """Return the scan's sidecar, opening its file so the neighboring JSON is read."""
+            scan.data
+            return dict(scan.sidecar)
+
+        # ==============================================================
+        @staticmethod
+        def _classifyAnatomy(scan):
+            """Return (suffix, ((entity, value), ...)) for a recognized 3D anatomy, or None."""
+            import re
+
+            dims = scan.getScanSummary(readHeaders=False)["scanDims"]
+            if dims is None or (len(dims) > 3 and dims[3] > 1) or min(dims[:3]) < 32: return None
+            text = " ".join(str(value) for value in (scan.name, scan.sidecar.get("SeriesDescription"), scan.sidecar.get("ProtocolName")) if value).lower()
+            if re.search(r"scout|localizer|b1map|flash", text): return None
+            return pglActionsMRI.exportBIDS._anatomyKindFromText(text)
+
+        # ==============================================================
+        @staticmethod
+        def _anatomyKindFromText(text):
+            """Return (suffix, ((entity, value), ...)) for an anatomy recognized by its lowercase name text (scan name, series
+            description, protocol), or None. Also used to find the scan a brain mask is computed in (mriBrainMaskAFNI)."""
+            import re
+
+            if "mp2rage" in text:
+                if re.search(r"inv-?1(?![0-9])", text): return ("MP2RAGE", (("inv", "1"),))
+                if re.search(r"inv-?2(?![0-9])", text): return ("MP2RAGE", (("inv", "2"),))
+                if re.search(r"uni", text): return ("UNIT1", ())
+                if re.search(r"t1_?images|t1_?map", text): return ("T1map", ())
+                return None
+            if re.search(r"flair", text): return ("FLAIR", ())
+            if re.search(r"t2w|t2_space|space_t2|(?<![a-z0-9])t2(?![a-z0-9*])", text): return ("T2w", ())
+            if re.search(r"t1w|mprage|spgr|(?<![a-z0-9])t1(?![a-z0-9])", text): return ("T1w", ())
+            return None
+
+        # ==============================================================
+        @staticmethod
+        def _planFieldMaps(session, func, excluded, prefix, sessionPath, label):
+            """Return (field-map records, skipped scans with reasons)."""
+            import re
+
+            import numpy as np
+
+            scans = list(session.mri.scans)
+            if not func: return [], []
+            funcShape = scans[func[0]["scanIndex"]].getScanSummary(readHeaders=False)["scanDims"][:3]
+            pattern = re.compile(r"rev_?pe|reverse|topup|fmap|field_?map|pepolar|ep2d_se|spin_?echo|(?<![a-z0-9])se(?![a-z0-9])", re.IGNORECASE)
+            candidates = [index for index in range(len(scans)) if index not in excluded and pattern.search(label(index)) and list(scans[index].getScanSummary(readHeaders=False)["scanDims"][:3]) == list(funcShape)]
+            records, skipped = [], []
+            for scanIndex in candidates:
+                scan = scans[scanIndex]
+                scan.data   # resolves the sidecar
+                qform = scan.getTransforms()["qform"]
+                direction = scan.sidecar.get("PhaseEncodingDirection")
+                if not isinstance(direction, str) or direction.rstrip("-") not in ("i", "j", "k"):
+                    skipped.append({"scanIndex": scanIndex, "name": label(scanIndex), "reason": "no PhaseEncodingDirection in its sidecar"})
+                    continue
+                # Direction label from where phase encoding points in RAS space.
+                axis = "ijk".index(direction[0])
+                if qform is None:
+                    skipped.append({"scanIndex": scanIndex, "name": label(scanIndex), "reason": "no coded qform in known spatial units"})
+                    continue
+                vector = qform[:3, axis] * (-1 if direction.endswith("-") else 1)
+                component = int(np.argmax(np.abs(vector)))
+                labels = (("RL", "LR"), ("AP", "PA"), ("SI", "IS"))[component]
+                records.append({"scanIndex": scanIndex, "name": label(scanIndex), "dir": labels[1] if vector[component] > 0 else labels[0], "acq": "se" if re.search(r"ep2d_se|spin_?echo|(?<![a-z0-9])se(?![a-z0-9])", label(scanIndex), re.IGNORECASE) else "bold"})
+
+            # Number duplicates, and point each run at the nearest field-map set.
+            counts, seen = {}, {}
+            for record in records: counts[(record["acq"], record["dir"])] = counts.get((record["acq"], record["dir"]), 0) + 1
+            for record in records:
+                key = (record["acq"], record["dir"])
+                run = ""
+                if counts[key] > 1:
+                    seen[key] = seen.get(key, 0) + 1
+                    run = f"_run-{seen[key]:02d}"
+                record["stem"] = f"{prefix}_acq-{record['acq']}_dir-{record['dir']}{run}_epi"
+                record["path"] = str(sessionPath / "fmap" / record["stem"])
+                record["intendedFor"] = []
+            # Sets are field maps acquired together (consecutive scan indices).
+            sets = []
+            for record in records:
+                if sets and record["scanIndex"] - sets[-1][-1]["scanIndex"] <= 2: sets[-1].append(record)
+                else: sets.append([record])
+            for runRecord in func:
+                if not sets: break
+                nearest = min(sets, key=lambda members: min(abs(member["scanIndex"] - runRecord["scanIndex"]) for member in members))
+                for member in nearest: member["intendedFor"].append(runRecord["path"])
+            # Leave out sets that no exported run uses, for example when scanIndices selects a few runs.
+            return [record for record in records if record["intendedFor"]], skipped
+
+        # ==============================================================
+        @staticmethod
+        def _planDerivatives(session, func, derivativesPath):
+            """Return (derivative records, note) for runs whose current stage is motion corrected."""
+            from .pglMRI import pglMRIData
+            from .pglPipeline import pglActionStatus
+
+            stages, _ = session.mri._getCommittedImageStages()
+            motionProducts = [record for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS for record in entry.actionProducts if record.get("kind") == "rigidMotion" and record.get("recordStatus") == "committed"]
+            records, missing = [], []
+            for runRecord in func:
+                scan = session.mri.scans[runRecord["scanIndex"]]
+                stage = pglMRIData._resolveImageStage(scan.uuid, stages)
+                if stage is None:
+                    missing.append(runRecord["scanIndex"])
+                    continue
+                motion = next(((product, item) for product in motionProducts for item in product["metadata"].get("scans", []) if item.get("scanUUID") == scan.uuid), None)
+                records.append({"scanIndex": runRecord["scanIndex"], "stageID": stage["stageID"], "stem": runRecord["stem"], "path": str(derivativesPath / "func" / runRecord["stem"]), "rawPath": runRecord["path"], "motion": motion})
+            note = f"Scan(s) {missing} have no motion-corrected images, so they have no derivatives. Run pglActionsMRI.mriEstimateMotionAFNI first." if missing else None
+            return records, note
+
+        # ==============================================================
+        def _printPlan(self, plan):
+            pglMessages.printHeader("BIDS export plan")
+            pglMessages.print(f"Dataset: {plan['root']}{' (new)' if plan['newDataset'] else ''}")
+            pglMessages.print(f"Subject sub-{plan['subject']}, session ses-{plan['session']}:")
+            for record in plan["func"]:
+                removed = f", without removed volume(s) {record['discarded'][0]}–{record['discarded'][-1]}" if record["discarded"] else ""
+                pglMessages.print(f"  func  scan {record['scanIndex']:>2} ↔ run {record['runIndex']}: {record['stem']}_bold (+ {len(record['events'])} events){removed}")
+            for record in plan["anat"]: pglMessages.print(f"  anat  scan {record['scanIndex']:>2} {record['name']}: {record['stem']}")
+            for record in plan["fmap"]: pglMessages.print(f"  fmap  scan {record['scanIndex']:>2} {record['name']}: {record['stem']} (for {len(record['intendedFor'])} run(s))")
+            for record in plan["derivatives"]: pglMessages.print(f"  derivatives  scan {record['scanIndex']:>2}: {record['stem']}_desc-preproc_bold" + (", motion parameters" if record["motion"] else ""))
+            for note in plan["notes"]: pglMessages.warning(note, level=1)
+            if plan["skippedFieldMaps"]:
+                names = ", ".join(f"{record['scanIndex']} ({record['name']})" for record in plan["skippedFieldMaps"])
+                pglMessages.warning(f"Field-map scans {names} were left out: they have no PhaseEncodingDirection in their sidecars. Scans loaded from Flywheel NIfTI files lack the dcm2niix sidecar; load the session from DICOM (pglActions.loadFlywheel, the default) to export field maps.", level=1)
+            if plan["derivativesNote"]: pglMessages.warning(plan["derivativesNote"], level=1)
+
+        ################################################################
+        # Write everything into staging, then move it into the dataset
+        ################################################################
+        def _run(self, session):
+            import json
+            import os
+            import shutil
+            import tempfile
+            from pathlib import Path
+
+            import nibabel as nib
+            import numpy as np
+
+            from .pglInfo import pglInfo
+
+            self._summary = None
+            try:
+                plan = self._plan(session)
+            except (TypeError, ValueError) as error:
+                self.setError(f"Nothing was exported: {error}")
+                return None
+
+            root = plan["root"]
+            root.mkdir(exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=".pgl-bids-", dir=root))
+            written = []
+
+            def writeJSON(path, value):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+            def writeImage(scanIndex, relative, discarded):
+                """Copy the cached acquisition, leaving out removed leading volumes; return the file name."""
+                scan = session.mri.scans[scanIndex]
+                scan.data   # resolves the local cached copy and the sidecar
+                source = Path(scan.localPath)
+                extension = ".nii.gz" if source.name.lower().endswith(".nii.gz") else ".nii"
+                path = staging / f"{relative}{extension}"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if discarded:
+                    image = nib.load(str(source))
+                    first = max(discarded) + 1
+                    if sorted(discarded) != list(range(first)): raise ValueError(f"Scan {scanIndex}: removed volumes must be leading volumes to export.")
+                    nib.save(image.slicer[..., first:], str(path))
+                else:
+                    shutil.copyfile(source, path)
+                written.append(path)
+                return path
+
+            try:
+                for position, record in enumerate(plan["func"]):
+                    statusOutput(f"Writing functional run {position + 1} of {len(plan['func'])}: scan {record['scanIndex']}")
+                    path = writeImage(record["scanIndex"], record["path"], record["discarded"])
+                    record["file"] = path.name
+                    scan = session.mri.scans[record["scanIndex"]]
+                    sidecar = dict(scan.sidecar)
+                    sidecar["TaskName"] = record["taskName"]
+                    if "RepetitionTime" not in sidecar: sidecar["RepetitionTime"] = float(nib.load(str(path)).header.get_zooms()[3])
+                    if record["discarded"] and not sidecar.get("NumberOfVolumesDiscardedByUser"): sidecar["NumberOfVolumesDiscardedByUser"] = len(record["discarded"])
+                    writeJSON(staging / f"{record['path']}.json", sidecar)
+                    eventsPath = staging / f"{record['path'][:-len('_bold')]}_events.tsv"
+                    lines = ["onset\tduration\ttrial_type\ttrial_number\tstim_id"]
+                    for row in record["events"]:
+                        duration = row["duration"] if row["duration"] == "n/a" else f"{row['duration']:.4f}"
+                        lines.append(f"{row['onset']:.4f}\t{duration}\t{row['trial_type']}\t{row['trial_number']}\t{row['stim_id']}")
+                    eventsPath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    written.append(eventsPath)
+
+                for record in plan["anat"]:
+                    statusOutput(f"Writing anatomy: scan {record['scanIndex']}")
+                    writeImage(record["scanIndex"], record["path"], [])
+                    writeJSON(staging / f"{record['path']}.json", dict(session.mri.scans[record["scanIndex"]].sidecar))
+
+                for record in plan["fmap"]:
+                    statusOutput(f"Writing field map: scan {record['scanIndex']}")
+                    writeImage(record["scanIndex"], record["path"], [])
+                    # IntendedFor names the functional files with their actual extensions.
+                    files = {run["path"]: run["file"] for run in plan["func"]}
+                    sidecar = dict(session.mri.scans[record["scanIndex"]].sidecar)
+                    sidecar["IntendedFor"] = [f"bids::{Path(path).parent / files[path]}" for path in record["intendedFor"]]
+                    writeJSON(staging / f"{record['path']}.json", sidecar)
+
+                for position, record in enumerate(plan["derivatives"]):
+                    statusOutput(f"Writing motion-corrected run {position + 1} of {len(plan['derivatives'])}: scan {record['scanIndex']}")
+                    path = staging / f"{record['path']}_desc-preproc_bold.nii"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _, tr, indices = pglActionsMRI.exportToMLR._writeCorrected(session.mri, {"scanIndex": record["scanIndex"], "stageID": record["stageID"]}, path, staging)
+                    written.append(path)
+                    rawFile = next(run["file"] for run in plan["func"] if run["scanIndex"] == record["scanIndex"])
+                    writeJSON(path.with_name(path.name[:-len(".nii")] + ".json"), {"TaskName": next(run["taskName"] for run in plan["func"] if run["scanIndex"] == record["scanIndex"]), "RepetitionTime": tr, "SkullStripped": False, "Sources": [f"bids:raw:{Path(record['rawPath']).parent / rawFile}"], "Description": f"PGL image stage {record['stageID']}: within-run motion correction (and run alignment, when it was applied), on the acquisition grid."})
+                    if record["motion"]:
+                        product, item = record["motion"]
+                        resolved = pglProductSelector(productID=product["productID"], kind="rigidMotion").resolve(session)
+                        parametersFile = resolved.getFile(role=item["motionParametersRole"]) if resolved is not None else None
+                        if parametersFile is None: raise ValueError(f"Scan {record['scanIndex']}: the motion parameters could not be retrieved.")
+                        parameters = np.loadtxt(parametersFile, ndmin=2)
+                        if parameters.shape[0] != item["volumeCount"]: raise ValueError(f"Scan {record['scanIndex']}: the motion parameters do not have one row per volume.")
+                        columns = ["afni_roll", "afni_pitch", "afni_yaw", "afni_dS", "afni_dL", "afni_dP"]
+                        tablePath = path.with_name(f"{record['stem']}_desc-motion_timeseries.tsv")
+                        tablePath.write_text("\t".join(columns) + "\n" + "".join("\t".join(f"{value:.6f}" for value in parameters[index]) + "\n" for index in indices), encoding="utf-8")
+                        written.append(tablePath)
+                        writeJSON(tablePath.with_suffix(".json"), {**{name: {"Description": f"AFNI 3dvolreg {name[5:]} relative to volume {item['referenceVolumeIndex']}", "Units": "degrees" if index < 3 else "mm"} for index, name in enumerate(columns)}, "Sources": [f"bids:raw:{Path(record['rawPath']).parent / rawFile}"]})
+
+                # Move the session folders into the dataset, then add dataset files.
+                for relative in (plan["sessionPath"], plan["derivativesPath"]):
+                    if not (staging / relative).exists(): continue
+                    if (root / relative).exists(): raise ValueError(f"{root / relative} appeared during the export; nothing was moved there.")
+                    (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(staging / relative, root / relative)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+
+            repository = pglInfo.getRepoState()
+            generatedBy = [{"Name": "PGL", "Version": str(repository.get("version") or ""), "Description": f"pglActionsMRI.exportBIDS, commit {repository.get('commit') or 'unknown'}"}]
+            descriptionPath = root / "dataset_description.json"
+            description = json.loads(descriptionPath.read_text(encoding="utf-8")) if descriptionPath.is_file() else {"Name": session.experimentName or "PGL export", "BIDSVersion": self.bidsVersion, "DatasetType": "raw", "GeneratedBy": generatedBy}
+            changed = not descriptionPath.is_file()
+            for key, value in (("Authors", list(self.authors) if self.authors else None), ("License", self.license)):
+                if value and key not in description:
+                    description[key] = value
+                    changed = True
+            if changed: writeJSON(descriptionPath, description)
+            if not (root / "README").is_file():
+                (root / "README").write_text(f"{session.experimentName or 'PGL'} data exported from PGL with pglActionsMRI.exportBIDS.\n\nEvent onsets are in seconds from the first volume of each run; volumes removed before steady state are counted in NumberOfVolumesDiscardedByUser.\n", encoding="utf-8")
+            participants = root / "participants.tsv"
+            rows = participants.read_text(encoding="utf-8").splitlines() if participants.is_file() else ["participant_id"]
+            if f"sub-{plan['subject']}" not in [row.split("\t")[0] for row in rows]:
+                participants.write_text("\n".join(rows + [f"sub-{plan['subject']}" + "\tn/a" * (len(rows[0].split("\t")) - 1)]) + "\n", encoding="utf-8")
+            for task in sorted({record["task"] for record in plan["func"]}):
+                path = root / f"task-{task}_events.json"
+                versions = sorted({record["pglVersion"] for record in plan["func"] if record["task"] == task and record["pglVersion"]})
+                if not path.is_file():
+                    writeJSON(path, {
+                        "StimulusPresentation": {"SoftwareName": "PGL", **({"SoftwareVersion": ", ".join(versions)} if versions else {})},
+                        "onset": {"Description": "Start of segment" + (f" {self.segmentNum} (zero-based)" if self.segmentNum is not None else "s: trial START") + ", in seconds from the first volume of the run", "Units": "s"},
+                        "duration": {"Description": "Configured length of that task segment", "Units": "s"},
+                        "trial_type": {"Description": "Stimulus name, or blank for a trial without a stimulus"},
+                        "trial_number": {"Description": "Zero-based trial number in the PGL task"},
+                        "stim_id": {"Description": "PGL stimulus identifier"},
+                    })
+            if plan["derivatives"] and not (root / "derivatives" / "pgl" / "dataset_description.json").is_file():
+                writeJSON(root / "derivatives" / "pgl" / "dataset_description.json", {"Name": f"{session.experimentName or 'PGL'} motion correction", "BIDSVersion": self.bidsVersion, "DatasetType": "derivative", "GeneratedBy": generatedBy, "SourceDatasets": [{"URL": "bids:raw"}], "DatasetLinks": {"raw": "../../"}})
+
+            files = sorted(str(path.relative_to(staging)) for path in written)
+            sizes = {name: (root / name).stat().st_size for name in files if (root / name).is_file()}
+            self.registerProduct(
+                f"BIDS export sub-{plan['subject']} ses-{plan['session']} at {root}", "bidsDataset", session=session,
+                metadata={
+                    "schemaVersion": 1,
+                    "destination": str(root),
+                    "subject": plan["subject"],
+                    "session": plan["session"],
+                    "bidsVersion": self.bidsVersion,
+                    "segmentNum": self.segmentNum,
+                    "func": [{key: record[key] for key in ("scanIndex", "runIndex", "taskName", "stem", "discarded")} | {"nEvents": len(record["events"]), "scanUUID": session.mri.scans[record["scanIndex"]].uuid} for record in plan["func"]],
+                    "anat": [{"scanIndex": record["scanIndex"], "stem": record["stem"], "scanUUID": session.mri.scans[record["scanIndex"]].uuid} for record in plan["anat"]],
+                    "fmap": [{"scanIndex": record["scanIndex"], "stem": record["stem"], "intendedFor": record["intendedFor"]} for record in plan["fmap"]],
+                    "derivatives": [{"scanIndex": record["scanIndex"], "stageID": record["stageID"]} for record in plan["derivatives"]],
+                    "files": [{"path": name, "size_bytes": sizes.get(name)} for name in files],
+                },
+            )
+            self._summary = {"root": str(root), "sessionPath": str(root / plan["sessionPath"]), "nFiles": len(files), "nBytes": sum(size for size in sizes.values() if size)}
+            return session
+
+        # ==============================================================
+        def _afterSuccess(self, session):
+            if self._summary is None: return
+            pglMessages.message(f"Exported {self._summary['nFiles']} files ({self._summary['nBytes'] / 1e9:.2f} GB) to {self._summary['sessionPath']}")
+            pglMessages.message(f"Validate with: deno run -A jsr:@bids/validator {self._summary['root']}")
+
+    ################################################################
+    # Export a GLMsingle analysis with diagnostic overlays and an interrogator
+    ################################################################
+    class exportGLMsingleToMLR(pglAction):
+        """Add a committed GLMsingle fit to an existing PGL-exported mrTools session.
+
+        When an analysis named analysisName already exists in the session, a
+        dialog offers to replace it or to save under another name (suggested
+        as analysisName_2, _3, ...). confirm=False replaces it without asking.
+        """
+
+        product = Instance(pglProductSelector, default_value=None, allow_none=True, help="GLMsingle product selector. None uses the latest committed fit.")
+        sessionDirectory = Unicode(default_value=None, allow_none=True, isPath=True, help="mrTools session folder. None uses the remembered folder, export history, or a folder picker.")
+        browse = Bool(False, help="Choose a mrTools session folder even when an export is already known.")
+        model = Enum(["B", "C", "D"], default_value=None, allow_none=True, help="GLMsingle model. None uses the highest retained trial-beta model.")
+        analysisName = Unicode("GLMsingle", help="Name for the new analysis in mrLoadRet.")
+        confirm = Bool(True, help="When analysisName already exists, ask whether to replace it or save under another name. False replaces it without asking.")
+
+        ################################################################
+        # Resolve the committed fit and its retained matrix payloads
+        ################################################################
+        def _fit(self, session):
+            import json
+
+            from .pglPipeline import pglActionStatus
+
+            selector = self.product
+            if selector is None:
+                identifier = next((
+                    record["productID"] for entry in reversed(session.actionHistory)
+                    if entry.actionStatus == pglActionStatus.SUCCESS
+                    for record in reversed(entry.actionProducts)
+                    if record.get("kind") == "GLMsingleAnalysis" and record.get("recordStatus") == "committed"
+                ), None)
+                if identifier is None: raise ValueError("Run GLMsingle before exporting its overlay.")
+                selector = pglProductSelector(productID=identifier, kind="GLMsingleAnalysis")
+            product = selector.resolve(session)
+            if product is None or product.kind != "GLMsingleAnalysis":
+                raise ValueError("Select a committed GLMsingleAnalysis product.")
+            path = product._getFile("analysis.json")
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            if manifest.get("operation") != "GLMsingleAnalysis" or manifest.get("productID") != product.productID or manifest.get("voxelOrder") != "C":
+                raise ValueError("The GLMsingle manifest has an incompatible fit identity or voxel order.")
+
+            roles = set(product.listMatrices())
+            fields = {"betasmd": ("voxel", "trial"), "R2": ("voxel",), "HRFindex": ("voxel",)}
+            model = self.model or next((
+                choice for choice in ("D", "C", "B") if all(f"type{choice.lower()}.{field}" in roles for field in fields)
+            ), None)
+            if model is None: raise ValueError("This fit has no retained Type B, C, or D trial-beta model.")
+
+            arrays = {}
+            for field, dims in fields.items():
+                data = product._getMatrix(f"type{model.lower()}.{field}").requireData()
+                if data.dims != dims or data.dtype.kind not in "iuf":
+                    raise ValueError(f"Type {model} {field} has incompatible dimensions or dtype.")
+                arrays[field] = data.data
+            for field, role in (("onoffR2", "typea.onoffR2"), ("FRACvalue", f"type{model.lower()}.FRACvalue")):
+                if role in roles: arrays[field] = product._getMatrix(role).requireData().data
+            if "onoffR2" not in arrays:
+                pglMessages.warning("This fit has no saved on-off R². To export that overlay, refit with retainIntermediateModels=True.", level=1)
+            return manifest, model, arrays
+
+        ################################################################
+        # Match fit runs to the exported scans and confirm a common voxel grid
+        ################################################################
+        @staticmethod
+        def _matchScans(directory, fit, exported):
+            import nibabel as nib
+            import numpy as np
+
+            progress = currentProgress()
+            group = exported.get("group")
+            if exported.get("schemaVersion") not in (1, 2) or group not in ("Raw", "motionComp"):
+                raise ValueError("Use a session created by exportToMLR.")
+            scans = exported["scans"]
+            if [record["scanNumber"] for record in scans] != list(range(1, len(scans) + 1)):
+                raise ValueError("The mrTools export has an invalid scan order.")
+            byUUID = {record["scanUUID"]: record for record in scans}
+            if len(byUUID) != len(scans): raise ValueError("The mrTools export has duplicate scan identities.")
+            unitsToMM = {"mm": 1.0, "m": 1000.0, "um": 0.001}
+            matched = []
+            reference = None
+            runs = fit["runs"]
+            for index, run in enumerate(runs):
+                if progress is not None:
+                    progress(index / len(runs), f"Checking scan geometry — scan {index + 1} of {len(runs)}")
+                record = byUUID.get(run["scanUUID"])
+                if record is None:
+                    raise ValueError(f"Fit scan {run['scanIndex']} is missing from the mrTools export.")
+                if record["stageID"] != run["input"]["sourceStageID"] or record["volumeIndices"] != run["volumeIndices"]:
+                    raise ValueError(f"Fit scan {run['scanIndex']} uses a different image stage or volume order. Export the MRI stages used by GLMsingle.")
+                filename = record["filename"]
+                if not isinstance(filename, str) or "/" in filename or "\\" in filename or not filename.endswith((".nii", ".nii.gz")):
+                    raise ValueError("The mrTools export has an invalid time-series filename.")
+                image, tr = pglActionsMRI.exportToMLR._readNifti(directory / group / "TSeries" / filename, 4)
+                shape = tuple(run["spatialShape"])
+                units = unitsToMM.get(run["spatialUnits"])
+                imageUnits = unitsToMM.get(image.header.get_xyzt_units()[0])
+                if units is None or imageUnits is None:
+                    raise ValueError(f"Fit scan {run['scanIndex']} has unrecognized spatial units.")
+                # The voxel grid is compared by qform (where the scanner placed it), which an alignment's sform does not change;
+                # fits made before GLMsingle recorded qformMM recorded only the file's affine.
+                affine = np.asarray(run["qformMM"], dtype=float)[:3] if run.get("qformMM") is not None else np.asarray(run["affine"], dtype=float)[:3] * units
+                exportedQform, qformCode = image.get_qform(coded=True)
+                if (
+                    image.shape != (*shape, run["nVolumes"]) or not np.isclose(tr, run["trSeconds"], atol=1e-6, rtol=0)
+                    or exportedQform is None or not np.allclose(exportedQform[:3] * imageUnits, affine, atol=1e-3, rtol=0)
+                ):
+                    raise ValueError(f"Fit scan {run['scanIndex']} and its exported NIfTI have different geometry or timing.")
+                if reference is None: reference = (shape, affine)
+                if shape != reference[0] or not np.allclose(affine, reference[1], atol=1e-3, rtol=0):
+                    raise ValueError("The fitted runs do not share a common voxel grid. Align the runs and refit before exporting.")
+                matched.append({"scanNumber": record["scanNumber"], "filename": filename})
+            if not matched or len({record["scanNumber"] for record in matched}) != len(matched):
+                raise ValueError("The GLMsingle fit has missing or duplicate scan identities.")
+            return group, matched, reference[0]
+
+        ################################################################
+        # Estimate noise-ceiling SNR for a block of voxels
+        ################################################################
+        @staticmethod
+        def _ncsnr(betas, repeatedColumns):
+            import numpy as np
+
+            # Match the voxel plot: weight repeated conditions equally, and
+            # subtract residual noise in the condition means from signal variance.
+            count = np.zeros(betas.shape[0], dtype=int)
+            mean = np.zeros(betas.shape[0])
+            sumSquares = np.zeros(betas.shape[0])
+            noise = np.zeros(betas.shape[0])
+            residual = np.zeros(betas.shape[0])
+            for columns in repeatedColumns:
+                values = betas[:, columns].astype(np.float64)
+                finite = np.isfinite(values)
+                n = finite.sum(axis=1)
+                valid = n >= 2
+                values = values[valid]
+                finite = finite[valid]
+                n = n[valid]
+                conditionMean = np.where(finite, values, 0).sum(axis=1) / n
+                variance = np.square(np.where(finite, values - conditionMean[:, None], 0)).sum(axis=1) / (n - 1)
+                count[valid] += 1
+                delta = conditionMean - mean[valid]
+                mean[valid] += delta / count[valid]
+                sumSquares[valid] += delta * (conditionMean - mean[valid])
+                noise[valid] += variance
+                residual[valid] += variance / n
+
+            valid = (count >= 2) & (noise > 0)
+            result = np.full(len(count), np.nan, dtype=np.float32)
+            signal = np.maximum(sumSquares[valid] / (count[valid] - 1) - residual[valid] / count[valid], 0)
+            result[valid] = np.sqrt(signal / (noise[valid] / count[valid]))
+            return result
+
+        ################################################################
+        # Write the voxel-readable beta sidecar and overlay data for MATLAB
+        ################################################################
+        def _writeFit(self, staging, fit, arrays, shape, model):
+            from time import monotonic
+
+            import h5py
+            import numpy as np
+            from scipy.io import savemat
+
+            progress = currentProgress()
+            nVoxels, nTrials = fit["nVoxels"], fit["nTrials"]
+            if (
+                nVoxels != np.prod(shape) or nTrials < 1 or arrays["betasmd"].shape != (nVoxels, nTrials)
+                or arrays["R2"].shape != (nVoxels,) or arrays["HRFindex"].shape != (nVoxels,)
+            ):
+                raise ValueError("The GLMsingle arrays disagree with the saved voxel and trial counts.")
+            conditions = fit["conditions"]
+            trials = fit["trials"]
+            if [row["conditionIndex"] for row in conditions] != list(range(len(conditions))) or [row["betaIndex"] for row in trials] != list(range(nTrials)):
+                raise ValueError("The GLMsingle condition or beta ordering is invalid.")
+            conditionIndices = [row["conditionIndex"] for row in trials]
+            if not conditions or any(type(index) is not int or not 0 <= index < len(conditions) for index in conditionIndices):
+                raise ValueError("A GLMsingle trial refers to an unknown condition.")
+
+            settings = fit["savedLibraryParams"]
+            library = np.asarray(settings["hrflibrary"], dtype=float)
+            if library.ndim != 2 or not library.size or not np.isfinite(library).all() or fit["hrfIndexBase"] != 0:
+                raise ValueError("The fitted HRF library or its index convention is invalid.")
+            indices = np.asarray(arrays["HRFindex"], dtype=float)
+            # GLMsingle's single-HRF branch can report 1 for its sole template.
+            if library.shape[1] == 1: indices = np.where(indices == 1, 0, indices)
+            valid = np.isfinite(indices) & (indices >= 0) & (indices < library.shape[1]) & (indices == np.floor(indices))
+            hrfColumns = np.where(valid, indices + 1, 0).astype(np.uint32)
+            tr = float(fit["tr"])
+            if not np.isfinite(tr) or tr <= 0: raise ValueError("The GLMsingle fit has no valid HRF sampling interval.")
+
+            betas = arrays["betasmd"]
+            columnsByCondition = [[] for _ in conditions]
+            for column, condition in enumerate(conditionIndices):
+                columnsByCondition[condition].append(column)
+            repeatedColumns = [columns for columns in columnsByCondition if len(columns) >= 2]
+            ncsnr = np.empty(nVoxels, dtype=np.float32)
+            if progress is not None:
+                progress(0.04, f"Writing betas and estimating ncsnr — 0/{nVoxels:,} voxels")
+                lastReport = monotonic()
+            # Read whole stored voxel chunks so each compressed chunk is read once,
+            # grouping small chunks to about 64 MiB. Unchunked arrays use 64 MiB blocks.
+            rowBytes = nTrials * betas.dtype.itemsize
+            targetRows = max(1, (64 * 1024**2) // rowBytes)
+            storedRows = getattr(betas, "chunks", None)
+            storedRows = list(storedRows[0]) if storedRows and isinstance(storedRows[0], tuple) else []
+            boundaries, start, rows = [], 0, 0
+            for size in storedRows or [targetRows] * (-(-nVoxels // targetRows)):
+                rows += size
+                if rows >= targetRows:
+                    boundaries.append((start, min(start + rows, nVoxels)))
+                    start, rows = start + rows, 0
+            if start < nVoxels: boundaries.append((start, nVoxels))
+
+            def readBlock(bounds):
+                import dask
+
+                # Decompress the chunks of one block in parallel.
+                with dask.config.set(scheduler="threads"):
+                    return np.asarray(betas[bounds[0]:bounds[1]])
+
+            from concurrent.futures import ThreadPoolExecutor
+
+            with h5py.File(staging / f"{self.analysisName}_betas.h5", "x") as output, ThreadPoolExecutor(max_workers=1) as reader:
+                target = output.create_dataset(
+                    "betas", shape=betas.shape, dtype=betas.dtype,
+                    chunks=(min(nVoxels, 64), min(nTrials, 256)), compression="gzip",
+                )
+                # Read the next block while writing and scoring the current one.
+                pending = reader.submit(readBlock, boundaries[0])
+                for position, (start, stop) in enumerate(boundaries):
+                    block = pending.result()
+                    if position + 1 < len(boundaries): pending = reader.submit(readBlock, boundaries[position + 1])
+                    target[start:stop] = block
+                    ncsnr[start:stop] = self._ncsnr(block, repeatedColumns)
+                    del block
+                    if progress is not None:
+                        now = monotonic()
+                        if stop == nVoxels or now - lastReport >= 0.5:
+                            progress(0.04 + 0.86 * stop / nVoxels, f"Writing betas and estimating ncsnr — {stop:,}/{nVoxels:,} voxels")
+                            lastReport = now
+
+            if progress is not None: progress(0.91, "Preparing mrTools overlays")
+            maps = [
+                ("r2", f"Type {model} R2", arrays["R2"], [0, 100]),
+                ("ncsnr", "ncsnr", ncsnr, None),
+                ("hrfIndex", "HRF index", np.where(valid, hrfColumns, np.nan), [1, max(2, library.shape[1])]),
+            ]
+            if "onoffR2" in arrays: maps.insert(1, ("onoffR2", "On-off R2", arrays["onoffR2"], [0, 100]))
+            if "FRACvalue" in arrays: maps.append(("ridgeFraction", "Ridge fraction", arrays["FRACvalue"], [0, 1]))
+
+            overlays = []
+            payload = {
+                "hrfColumns": hrfColumns,
+                "hrfLibrary": library,
+                "hrfTimes": np.arange(library.shape[0]) * tr,
+                "conditionIndices": np.asarray(conditionIndices) + 1,
+            }
+            for key, name, values, limits in maps:
+                values = np.asarray(values)
+                if values.shape != (nVoxels,) or values.dtype.kind not in "iuf":
+                    raise ValueError(f"Overlay {name!r} disagrees with the saved voxel grid.")
+                if limits is None:
+                    finite = values[np.isfinite(values)]
+                    limits = [0, float(finite.max()) if finite.size and finite.max() > 0 else 1]
+                payload[key] = values.reshape(shape, order="C")
+                # R² maps use hot; others keep mrTools' default jet. Every overlay
+                # names one so MATLAB decodes the list as a struct array.
+                overlays.append({"key": key, "name": name, "range": limits, "colormap": "hot" if key in ("r2", "onoffR2") else "jet"})
+            if progress is not None: progress(0.97, "Saving mrTools overlay data")
+            savemat(staging / "fit.mat", payload, do_compression=True)
+            return overlays, [str(row["name"]) for row in conditions], "Beta (% BOLD)" if settings.get("wantpercentbold") else "Beta"
+
+        ################################################################
+        # Build and reload a native multi-overlay mrTools analysis in staging
+        ################################################################
+        @staticmethod
+        def _initialize(staging, matlab):
+            pglActionsMRI._runMLRBatch(staging, matlab, "initializeGLMsingle.m", """
+assert(~isempty(which('glmSinglePlot')), 'glmSinglePlot is unavailable. Use the mrTools checkout containing the GLMsingle interrogator.');
+config = jsondecode(fileread('analysis.json'));
+assert(isvarname(config.name), 'Use an analysis name that is a valid MATLAB variable.');
+fit = load('fit.mat');
+cd('session');
+view = newView('Volume');
+assert(~isempty(view), 'mrTools could not open the staged session.');
+group = viewGet(view, 'groupNum', config.group);
+assert(~isempty(group), 'The exported mrTools group is unavailable.');
+view = viewSet(view, 'currentGroup', group);
+
+overlay.groupName = config.group;
+overlay.interrogator = 'glmSinglePlot';
+overlay.data = cell(1, viewGet(view, 'nScans'));
+overlay.params.scanList = [config.scans.scanNumber];
+overlay.params.tseriesFile = {config.scans.filename};
+for i = 1:numel(config.scans)
+    scan = config.scans(i).scanNumber;
+    assert(strcmp(viewGet(view, 'tseriesFile', scan), config.scans(i).filename), 'The mrTools scan order changed.');
+end
+for i = 1:numel(config.overlays)
+    spec = config.overlays(i);
+    overlay.name = spec.name;
+    overlay.range = spec.range(:)';
+    assert(any(strcmp(spec.colormap, {'hot', 'jet'})), 'Unsupported overlay colormap.');
+    overlay.colormap = feval(spec.colormap, 256);
+    for scan = overlay.params.scanList
+        overlay.data{scan} = fit.(spec.key);
+    end
+    overlays(i) = overlay;
+end
+
+analysis.name = config.name;
+analysis.groupName = config.group;
+analysis.type = 'pglGLMsingle';
+analysis.overlays = overlays;
+analysis.curOverlay = 1;
+analysis.params.pglGLMsingle = config;
+analysis.params.pglGLMsingle.hrfColumns = fit.hrfColumns;
+analysis.params.pglGLMsingle.hrfLibrary = fit.hrfLibrary;
+analysis.params.pglGLMsingle.hrfTimes = fit.hrfTimes;
+analysis.params.pglGLMsingle.conditionIndices = fit.conditionIndices;
+view = viewSet(view, 'newAnalysis', analysis);
+saveAnalysis(view, config.name, 0);
+
+folder = viewGet(view, 'analysisDir');
+filename = [config.name '.mat'];
+assert(isfile(fullfile(folder, filename)), 'The GLMsingle analysis was not saved.');
+view = viewSet(view, 'deleteAnalysis', viewGet(view, 'currentAnalysis'));
+view = loadAnalysis(view, filename, folder);
+saved = viewGet(view, 'analysis');
+assert(numel(saved.overlays) == numel(config.overlays), 'The GLMsingle overlays failed to reload.');
+for i = 1:numel(saved.overlays)
+    spec = config.overlays(i);
+    assert(strcmp(saved.overlays(i).name, spec.name) && strcmp(saved.overlays(i).interrogator, 'glmSinglePlot'), 'The saved GLMsingle overlay identity changed.');
+    assert(isequal(saved.overlays(i).colormap, feval(spec.colormap, 256)), 'The saved GLMsingle overlay colormap changed.');
+    for scan = [config.scans.scanNumber]
+        assert(isequaln(saved.overlays(i).data{scan}, fit.(spec.key)), 'The saved GLMsingle overlay data changed.');
+    end
+end
+fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
+""", "PGL_GLM_OVERLAY_VERIFIED")
+
+        ################################################################
+        # Export the overlay and plot data beside one another without overwrite
+        ################################################################
+        @operationProgress("Exporting GLMsingle to mrTools")
+        def _run(self, session):
+            import json
+            import os
+            import re
+            import shutil
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+
+            from .pglExternalTools import pglMATLAB, pglToolSetupError
+            from .pglPipeline import pglActionStatus
+
+            progress = currentProgress()
+            try:
+                if session.mri is None: raise ValueError("Attach the MRI data and GLMsingle fit before exporting.")
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", self.analysisName):
+                    raise ValueError("Use an analysisName that starts with a letter and contains up to 63 letters, numbers, or underscores.")
+                progress(0, "Resolving the mrTools session folder")
+                directory = session.mri._resolveMLRDirectory(self.sessionDirectory, browse=self.browse, requireExport=True)
+                if directory is None:
+                    self.status = pglActionStatus.SKIPPED
+                    pglMessages.message("GLMsingle export canceled. No mrTools session was selected.")
+                    return
+                with (directory / "Etc" / "pglExport.json").open(encoding="utf-8") as source:
+                    exported = json.load(source)
+                fit, model, arrays = progressCall(progress, 0.04, 0.12, "Loading the saved GLMsingle fit", self._fit, session)
+                group, matched, shape = progressCall(
+                    progress, 0.12, 0.19, "Checking scan geometry", self._matchScans, directory, fit, exported,
+                )
+                analysisDirectory = directory / group / "pglGLMsingle"
+                analysisPath = analysisDirectory / f"{self.analysisName}.mat"
+                sidecarPath = analysisDirectory / f"{self.analysisName}_betas.h5"
+                replacing = False
+                if any(os.path.lexists(path) for path in (analysisPath, sidecarPath)):
+                    name = self._askExisting(analysisDirectory)
+                    if name is None:
+                        self.status = pglActionStatus.SKIPPED
+                        pglMessages.message(f"GLMsingle export canceled. The existing analysis {self.analysisName} was kept.")
+                        return
+                    replacing = name == self.analysisName
+                    # History records the name actually written.
+                    self.analysisName = name
+                    analysisPath = analysisDirectory / f"{name}.mat"
+                    sidecarPath = analysisDirectory / f"{name}_betas.h5"
+                progress(0.19, "Checking MATLAB availability")
+                matlab = pglMATLAB()
+                progressCall(progress, 0.19, 0.28, "Checking MATLAB availability", matlab._requireAvailable)
+                with TemporaryDirectory(prefix=".pgl-glmsingle-", dir=directory) as temporary:
+                    staging = Path(temporary)
+                    stagedSession = staging / "session"
+                    (stagedSession / group).mkdir(parents=True)
+                    shutil.copyfile(directory / "mrSession.mat", stagedSession / "mrSession.mat")
+                    overlays, labels, betaLabel = progressCall(
+                        progress, 0.28, 0.82, "Preparing beta and HRF data", self._writeFit, staging, fit, arrays, shape, model,
+                    )
+                    (staging / "analysis.json").write_text(json.dumps({
+                        "name": self.analysisName, "group": group, "scans": matched, "shape": shape,
+                        "productID": fit["productID"], "model": model, "conditionLabels": labels,
+                        "betaLabel": betaLabel, "betaFile": sidecarPath.name, "nTrials": fit["nTrials"],
+                        "overlays": overlays,
+                    }, ensure_ascii=True), encoding="utf-8")
+                    progressCall(progress, 0.82, 0.97, "Building and verifying the analysis in MATLAB", self._initialize, staging, matlab)
+
+                    # Publish the sidecar first. The analysis file marks a complete export.
+                    progress(0.97, "Publishing the verified GLMsingle analysis")
+                    analysisDirectory.mkdir(exist_ok=True)
+                    stagedAnalysis = stagedSession / group / "pglGLMsingle" / analysisPath.name
+                    if replacing:
+                        # Remove the old analysis file first, so a half-finished
+                        # replacement is never mistaken for a complete export.
+                        analysisPath.unlink(missing_ok=True)
+                        os.replace(staging / sidecarPath.name, sidecarPath)
+                        os.replace(stagedAnalysis, analysisPath)
+                    else:
+                        os.link(staging / sidecarPath.name, sidecarPath)
+                        try:
+                            os.link(stagedAnalysis, analysisPath)
+                        except BaseException:
+                            sidecarPath.unlink()
+                            raise
+            except pglToolSetupError:
+                raise
+            except (ValueError, KeyError, OSError, RuntimeError) as error:
+                self.setError(errorString=f"Could not export the GLMsingle overlay. {error}")
+                return
+
+            pglMessages.message(f"{'Replaced' if replacing else 'Exported'} {len(overlays)} Type {model} GLMsingle overlays and the interrogator data {'in' if replacing else 'to'} {analysisPath}")
+            return session
+
+        ################################################################
+        # Ask whether to replace an existing analysis or use another name
+        ################################################################
+        def _askExisting(self, analysisDirectory):
+            """Return the analysis name to write (analysisName replaces it), or None when canceled."""
+            import itertools
+            import re
+            from datetime import datetime
+
+            from .pglDialog import pglDialogs
+
+            taken = lambda name: any((analysisDirectory / f"{name}{suffix}").exists() for suffix in (".mat", "_betas.h5"))
+            if not self.confirm:
+                pglMessages.message(f"Replacing the existing GLMsingle analysis {self.analysisName} (confirm=False).")
+                return self.analysisName
+            suggestion = next(f"{self.analysisName}_{number}" for number in itertools.count(2) if not taken(f"{self.analysisName}_{number}"))
+
+            # ==============================================================
+            def checkName(text):
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", text): return "Use a name that starts with a letter and contains up to 63 letters, numbers, or underscores."
+                if taken(text): return f"An analysis named {text} already exists in this session."
+                return None
+
+            existing = analysisDirectory / f"{self.analysisName}.mat"
+            when = f", written {datetime.fromtimestamp(existing.stat().st_mtime).strftime('%Y-%m-%d %H:%M')}" if existing.exists() else ""
+            answer = pglDialogs.confirm(
+                f"A GLMsingle analysis named {self.analysisName} already exists in {analysisDirectory}{when}.\n\nReplace it, or save this fit as a separate analysis?",
+                title="GLMsingle analysis exists",
+                confirmButtonText="Replace",
+                additionalButtons=[pglDialogs.textButton("Save as:", suggestion, validator=checkName)],
+            )
+            if answer is True: return self.analysisName
+            if isinstance(answer, tuple): return answer[1]
+            return None

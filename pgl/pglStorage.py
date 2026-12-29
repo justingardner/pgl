@@ -2400,8 +2400,8 @@ class _pglCache:
     An index (pglCache.sqlite) records each file's area, size, SHA-256 and
     last use. A file is hashed once, when it is added, and trusted afterwards
     while its size is unchanged. A file another area already holds is hard
-    linked rather than copied. Limits (pglCache.json, set from the database
-    viewer) remove the least recently used files when adding one would
+    linked rather than copied. Limits (the database settings' sessionCacheLimitGB
+    and cacheLimitGB; see limits()) remove the least recently used files when adding one would
     exceed them; the file just added is always kept, and unsaved areas (the
     only copy of their files) are never removed by them. Clearing (clear())
     keeps an unsaved area while the process that made it runs.
@@ -2410,7 +2410,11 @@ class _pglCache:
     thread and alongside other processes using the same folder.
     """
     INDEX_NAME = "pglCache.sqlite"
+    # where earlier versions kept the limits (now the database settings'); skipped where an old copy remains
     SETTINGS_NAME = "pglCache.json"
+    # the total limit when the database settings set none (with half the space the cache could use, if that is smaller), and how often the limits are read
+    DEFAULT_TOTAL_BYTES = 250 * 10**9
+    LIMITS_SECONDS = 60
     # a file's last use is written at most this often (seconds)
     TOUCH_SECONDS = 60
     # leftover partial downloads older than this are removed (seconds)
@@ -2974,27 +2978,51 @@ class _pglCache:
     ################################################################
     # =====================================================================
     def limits(self):
-        """{"sessionLimitBytes": bytes or None, "totalLimitBytes": bytes or None} (None: no limit)."""
+        """{"sessionLimitBytes": bytes or None (no limit), "totalLimitBytes": bytes, "totalAutomatic": whether the total is the default}.
+
+        The one place the limits are read: from the database settings that
+        keep their cache in this folder (pglDatabaseSettings cacheDir,
+        sessionCacheLimitGB and cacheLimitGB), the smallest when several share
+        it. With none set, there is no limit per session, and the total is
+        DEFAULT_TOTAL_BYTES or half of what the cache could use on its disk
+        (the disk's free space plus what the cache holds), whichever is
+        smaller. Read again at most every LIMITS_SECONDS.
+        """
+        import time
+        cached = getattr(self, "_limitsRead", None)
+        if cached is not None and time.monotonic() - cached[0] < self.LIMITS_SECONDS: return dict(cached[1])
+        from .pglDatabase import pglDatabase
+        sessionLimits, totalLimits = [], []
         try:
-            document = json.loads((self.root / self.SETTINGS_NAME).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            document = {}
-        result = {}
-        for key in ("sessionLimitBytes", "totalLimitBytes"):
-            value = document.get(key)
-            result[key] = int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
-        return result
+            with pglMessages.collectWarnings(): settingsList = pglDatabase.getSettings(returnSettingsList=True) or []
+        except Exception:
+            settingsList = []
+        for settings in settingsList:
+            try:
+                if Path(str(settings.cacheDir)).expanduser().resolve() != self.root: continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if settings.sessionCacheLimitGB: sessionLimits.append(int(settings.sessionCacheLimitGB * 1e9))
+            if settings.cacheLimitGB: totalLimits.append(int(settings.cacheLimitGB * 1e9))
+        result = {"sessionLimitBytes": min(sessionLimits) if sessionLimits else None,
+                  "totalLimitBytes": min(totalLimits) if totalLimits else self._defaultTotalLimit(), "totalAutomatic": not totalLimits}
+        self._limitsRead = (time.monotonic(), result)
+        return dict(result)
 
     # =====================================================================
-    def setLimits(self, *, sessionLimitBytes=None, totalLimitBytes=None):
-        """Set the per-session and total limits (None: no limit), and apply them."""
-        import tempfile
-        document = {"sessionLimitBytes": sessionLimitBytes, "totalLimitBytes": totalLimitBytes}
-        self.root.mkdir(parents=True, exist_ok=True)
-        handle, name = tempfile.mkstemp(prefix=".partial-", dir=str(self.root))
-        with os.fdopen(handle, "w", encoding="utf-8") as target: json.dump(document, target, indent=2)
-        os.replace(name, self.root / self.SETTINGS_NAME)
-        self.background(lambda: self.enforceLimits(None))
+    def _defaultTotalLimit(self):
+        """The total limit when none is set: DEFAULT_TOTAL_BYTES or half of the disk's free space plus what the cache holds, whichever is smaller
+        (counting what the cache holds keeps the limit steady as the cache fills its disk)."""
+        import shutil
+        try:
+            free = shutil.disk_usage(self.root if self.root.exists() else self.root.parent).free
+        except OSError:
+            return self.DEFAULT_TOTAL_BYTES
+        try:
+            held = self._db().execute("SELECT COALESCE(SUM(size), 0) FROM (SELECT MAX(size) AS size FROM files GROUP BY CASE WHEN sha256 IS NOT NULL AND kind = 'files' THEN sha256 || ':' || size ELSE path END)").fetchone()[0]
+        except Exception:
+            held = 0
+        return int(min(self.DEFAULT_TOTAL_BYTES, (free + held) / 2))
 
     # =====================================================================
     def enforceLimits(self, area, *, keep=None):
@@ -3005,7 +3033,6 @@ class _pglCache:
         the total counts each distinct file once and removes all its links together.
         """
         limits = self.limits()
-        if limits["sessionLimitBytes"] is None and limits["totalLimitBytes"] is None: return
         db = self._db()
         if limits["sessionLimitBytes"] is not None:
             areas = [area] if area is not None else [row[0] for row in db.execute("SELECT DISTINCT area FROM files")]
@@ -3279,6 +3306,13 @@ class _pglCache:
 
     # =====================================================================
     @classmethod
+    def limitsText(cls, limits):
+        """limits() as text, e.g. "no limit per session, 250.00 GB in total (automatic)"."""
+        session = "no limit" if limits["sessionLimitBytes"] is None else cls.formatBytes(limits["sessionLimitBytes"])
+        return f"{session} per session, {cls.formatBytes(limits['totalLimitBytes'])} in total" + (" (automatic)" if limits.get("totalAutomatic") else "")
+
+    # =====================================================================
+    @classmethod
     def formatSummary(cls, summary, *, titles=None, databases=None):
         """summary() as text: disk use and limits, then each area's files by kind.
 
@@ -3294,10 +3328,9 @@ class _pglCache:
         # one column width for every area, so the counts line up
         width = max([len(name) for entry in summary["areas"] for name in entry["categories"]] + [len("Unrecognized files")])
         limits = summary["limits"]
-        def limitText(value): return "none" if value is None else cls.formatBytes(value)
         lines.append(f"Cache folder : {summary['root']}")
         lines.append(f"Disk used    : {cls.formatBytes(summary['diskBytes'])}")
-        lines.append(f"Limits       : {limitText(limits['sessionLimitBytes'])} per session, {limitText(limits['totalLimitBytes'])} in total")
+        lines.append(f"Limits       : {cls.limitsText(limits)} (database settings)")
         if not summary["areas"] and not summary["strays"]:
             lines += ["", "The cache is empty."]
         for entry in summary["areas"]:
