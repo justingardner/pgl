@@ -1947,6 +1947,12 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
             # reached, but the runner's commit and the database's schema differ: one of them is behind the other
             advice = ("Apply the database's pending migrations (Update schema in the database viewer)" if "not up to date" in detail.lower() else
                       "Commit the PGL with the database's migrations here and run setup() again, so the runner's checkout has them")
+        elif re.search(r"Permission denied reading PostgreSQL configuration: (ssh|sftp)://", detail):
+            # the database's files are on its server, read over SSH: from there, as this computer's user, with nothing typed
+            from urllib.parse import urlsplit
+            server = urlsplit(re.search(r"(ssh|sftp)://\S+", detail).group(0)).hostname or "the database's server"
+            advice = (f"Runs on {host} read the database's files on {server} over SSH, logging in there by themselves (no password or Duo to answer): "
+                      f"that needs an SSH key on {host} that {server} accepts (its public key in ~/.ssh/authorized_keys on {server}).")
         elif cls.HANDS_CONNECTION:
             advice = (f"Runs on {host} reach the database with this computer's settings {settingsName!r} and the database password saved here: check that "
                       f"this computer reaches it (pglDatabase.status(settingsName={settingsName!r})), with the password stored (database settings: password, Store in keychain).")
@@ -2195,6 +2201,12 @@ pgl_container() {
         [ -n "$value" ] && export "APPTAINERENV_$name=$value"
     done
     [ -n "$L_SCRATCH_JOB" ] && export APPTAINERENV_TMPDIR="$L_SCRATCH_JOB"
+    # Apptainer's underlay, not its overlay: Sherlock's overlay is fuse-overlayfs, which holds a file open for each file the container
+    # opens, and on the login nodes (256 open files a user's process) importing PGL runs it out ("Too many open files"). Given as a
+    # variable (the flag is deprecated): an Apptainer without it ignores the variable
+    export APPTAINER_UNDERLAY=1
+    # on a login node (no Slurm job), one thread for numerical libraries, which otherwise start one for each of its 128 CPUs
+    if [ -z "$SLURM_JOB_ID" ]; then export APPTAINERENV_OPENBLAS_NUM_THREADS=1 APPTAINERENV_OMP_NUM_THREADS=1 APPTAINERENV_MKL_NUM_THREADS=1; fi
     return 0
 }
 pgl_python() { pgl_container && "$apptainer" exec --cleanenv "$image" /opt/pgl/bin/python "$@"; }

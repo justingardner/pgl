@@ -470,6 +470,12 @@ class _pglRunOutputDialog(QDialog):
         self.status.setWordWrap(True)
         self.status.setStyleSheet(f"font-size: {self.FONT_SIZE}pt;")
         row.addWidget(self.status, 1)
+        # the output as plain text on the clipboard (e.g. to paste into a message)
+        self.copyButton = QPushButton("Copy output")
+        self.copyButton.setAutoDefault(False)
+        self.copyButton.setToolTip("Copy everything shown above to the clipboard, as plain text")
+        self.copyButton.clicked.connect(self._copyOutput)
+        row.addWidget(self.copyButton)
         self.closeButton = QPushButton("Close")
         self.closeButton.setAutoDefault(False)
         self.closeButton.clicked.connect(self.close)
@@ -488,6 +494,15 @@ class _pglRunOutputDialog(QDialog):
         self.attentionShown.connect(self._showAttention)
         self.attentionEnded.connect(self._endAttention)
         _pglThreadOutput.install()
+
+    # ================================================================
+    def _copyOutput(self):
+        """Put the output (and the line saying how it ended) on the clipboard as plain text; the button says Copied for a moment."""
+        text = self.output.toPlainText().rstrip()
+        if not self.running and self.status.text(): text += "\n" + self.status.text()
+        QApplication.clipboard().setText(text + "\n")
+        self.copyButton.setText("Copied")
+        QTimer.singleShot(1500, self, lambda: self.copyButton.setText("Copy output"))
 
     # ================================================================
     def _start(self):
