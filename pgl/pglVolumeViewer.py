@@ -1280,6 +1280,71 @@ class _pglColorButton(QToolButton):
         self.colorChosen.emit(self.color)
 
 
+class _pglColoringControls(QWidget):
+    """The ROIs and Overlay buttons, each with the opacity slider beside it, at the right end of a row of the controls (so that the
+    rows' line up): whether what the row draws (a surfaces row's surfaces, the 3D view's planes) is colored by the ROIs shown and by
+    the overlay, and how opaque those colors are laid over it, the row's own, apart from the other rows'. The ROIs button is greyed
+    out while there are no ROIs shown (setAvailable), keeping whether it is pressed; the Overlay button stays clickable, pressed
+    before an overlay is chosen it colors once there is one. changed is emitted on any change."""
+    changed = Signal()
+
+    # =====================================================================
+    def __init__(self, what, rois=True, overlay=True):
+        """what: what the row draws, for the tooltips (e.g. "outlines on the slices"); rois and overlay: whether each button starts pressed."""
+        super().__init__()
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.roiButton, self.overlayButton = QToolButton(), QToolButton()
+        self.roiButton.setText("ROIs"); self.overlayButton.setText("Overlay")
+        self.roiTip = f"Color the {what} by the ROIs shown (the ROIs button in the top bar chooses them), in their colors"
+        self.overlayTip = f"Color the {what} by the overlay (the Overlay button in the top bar chooses it), in its colormap"
+        self.roiButton.setToolTip(self.roiTip); self.overlayButton.setToolTip(self.overlayTip)
+        for button, pressed in ((self.roiButton, rois), (self.overlayButton, overlay)): button.setCheckable(True); button.setChecked(pressed)
+        self.roiAlphaSlider, self.overlayAlphaSlider = QSlider(Qt.Horizontal), QSlider(Qt.Horizontal)
+        for slider, value in ((self.roiAlphaSlider, 50), (self.overlayAlphaSlider, 70)): slider.setRange(5, 100); slider.setFixedWidth(56); slider.setValue(value)
+        self.roiAlphaSlider.setToolTip(f"How opaque the ROIs' colors are laid over the {what}")
+        self.overlayAlphaSlider.setToolTip(f"How opaque the overlay's colors are laid over the {what}")
+        for widget in (self.roiButton, self.roiAlphaSlider, self.overlayButton, self.overlayAlphaSlider): layout.addWidget(widget)
+        for button in (self.roiButton, self.overlayButton): button.toggled.connect(lambda checked: self.changed.emit())
+        for slider in (self.roiAlphaSlider, self.overlayAlphaSlider): slider.valueChanged.connect(lambda value: self.changed.emit())
+        self.roiAvailable, self.shown = True, True
+
+    # =====================================================================
+    def state(self):
+        """{rois, overlay (whether colored by each), roiAlpha, overlayAlpha (how opaque those colors, 0.05 to 1)}."""
+        return {"rois": self.roiButton.isChecked(), "overlay": self.overlayButton.isChecked(),
+                "roiAlpha": self.roiAlphaSlider.value() / 100, "overlayAlpha": self.overlayAlphaSlider.value() / 100}
+
+    # =====================================================================
+    def setState(self, state):
+        """Set the controls from state (as state() gives it; keys missing or unreadable are left), without emitting changed."""
+        for key, button in (("rois", self.roiButton), ("overlay", self.overlayButton)):
+            if state.get(key) is not None:
+                with QSignalBlocker(button): button.setChecked(state[key] in (True, "true", "1", 1))
+        for key, slider in (("roiAlpha", self.roiAlphaSlider), ("overlayAlpha", self.overlayAlphaSlider)):
+            try:
+                with QSignalBlocker(slider): slider.setValue(int(round(min(max(float(state[key]), 0.05), 1.0) * 100)))
+            except (KeyError, TypeError, ValueError):
+                pass
+
+    # =====================================================================
+    def setAvailable(self, rois, overlay):
+        """Whether there are ROIs shown and an overlay shown to color by: None when there are, else why not, said in the tooltips; the ROIs
+        button (and its slider) is greyed out while there are none."""
+        self.roiAvailable = rois is None
+        for button, why, tip in ((self.roiButton, rois, self.roiTip), (self.overlayButton, overlay, self.overlayTip)):
+            button.setToolTip(tip if why is None else f"{tip}\n\n{why}")
+        self.setShown(self.shown)
+
+    # =====================================================================
+    def setShown(self, shown):
+        """Whether the row draws anything (e.g. a surfaces row with hemisphere None): greyed out when it does not."""
+        self.shown = bool(shown)
+        for widget in (self.roiButton, self.roiAlphaSlider): widget.setEnabled(self.shown and self.roiAvailable)
+        for widget in (self.overlayButton, self.overlayAlphaSlider): widget.setEnabled(self.shown)
+
+
 class _pglSurfaceRow(QWidget):
     """A row of the controls choosing the canonical anatomy's surfaces drawn, as outlines on the slice views or as solid surfaces in the
     3D view: the hemispheres (None, Left, Right or Both), and for them the white matter surface (the check left of the slider, with
@@ -1324,34 +1389,25 @@ class _pglSurfaceRow(QWidget):
         alphaLabel = QLabel("α"); alphaLabel.setObjectName("barLabel")
         self.alphaSlider = QSlider(Qt.Horizontal); self.alphaSlider.setRange(5, 100); self.alphaSlider.setFixedWidth(70)
         for widget in (alphaLabel, self.alphaSlider): widget.setToolTip(f"How opaque the {what} are drawn")
-        self.roiButton, self.overlayButton = QToolButton(), QToolButton()
-        self.roiButton.setText("ROIs"); self.overlayButton.setText("Overlay")
-        self.roiTip = f"Color the {what} by the ROIs shown (the ROIs button in the top bar chooses them), in their colors"
-        self.overlayTip = (f"Color the {what} by the overlay (chosen in the top bar), in its colormap: each vertex takes the\n"
-                           "overlay's value at the voxel nearest it")
-        self.roiButton.setToolTip(self.roiTip); self.overlayButton.setToolTip(self.overlayTip)
-        for button in (self.roiButton, self.overlayButton): button.setCheckable(True)
-        # each coloring's opacity, beside its button: these rows' own, apart from the slices' ROI and overlay opacity
-        self.roiAlphaSlider, self.overlayAlphaSlider = QSlider(Qt.Horizontal), QSlider(Qt.Horizontal)
-        for slider in (self.roiAlphaSlider, self.overlayAlphaSlider): slider.setRange(5, 100); slider.setFixedWidth(56)
-        self.roiAlphaSlider.setToolTip(f"How opaque the ROIs' colors are laid over the {what}")
-        self.overlayAlphaSlider.setToolTip(f"How opaque the overlay's colors are laid over the {what}")
+        # the colorings by the ROIs and the overlay (each vertex takes the overlay's value at the voxel nearest it), at the right end
+        self.coloring = _pglColoringControls(what, rois=False, overlay=False)
+        self.coloring.overlayTip += ": each vertex takes the\noverlay's value at the voxel nearest it"
+        self.coloring.setAvailable(None, None)
         # the rest where the other rows have their "of …" label and extra control
         rest = QWidget(); restLayout = QHBoxLayout(rest); restLayout.setContentsMargins(0, 0, 0, 0); restLayout.setSpacing(8)
-        for widget in (self.midCheck, alphaLabel, self.alphaSlider, self.roiButton, self.roiAlphaSlider, self.overlayButton, self.overlayAlphaSlider):
-            restLayout.addWidget(widget)
+        for widget in (self.midCheck, alphaLabel, self.alphaSlider): restLayout.addWidget(widget)
         restLayout.addStretch(1)
         rest.setMinimumWidth(_pglSliderRow.OF_WIDTH + _pglSliderRow.EXTRA_WIDTH + 8)
         for widget in (self.label, self.hemisphereSelector, self.whiteColor, self.whiteCheck): layout.addWidget(widget)
         layout.addWidget(self.depthSlider, stretch=1)
-        for widget in (self.pialCheck, self.pialColor, self.depthSpin, rest): layout.addWidget(widget)
+        for widget in (self.pialCheck, self.pialColor, self.depthSpin, rest, self.coloring): layout.addWidget(widget)
         self.setDepth(0.5)
-        for slider, value in ((self.alphaSlider, 100), (self.roiAlphaSlider, 50), (self.overlayAlphaSlider, 70)):
-            with QSignalBlocker(slider): slider.setValue(value)
+        with QSignalBlocker(self.alphaSlider): self.alphaSlider.setValue(100)
         self.hemisphereSelector.currentIndexChanged.connect(self.hemisphereChosen)
-        for check in (self.whiteCheck, self.midCheck, self.pialCheck, self.roiButton, self.overlayButton): check.toggled.connect(lambda checked: self.changed.emit())
+        for check in (self.whiteCheck, self.midCheck, self.pialCheck): check.toggled.connect(lambda checked: self.changed.emit())
         for button in (self.whiteColor, self.pialColor): button.colorChosen.connect(lambda color: self.changed.emit())
-        for slider in (self.alphaSlider, self.roiAlphaSlider, self.overlayAlphaSlider): slider.valueChanged.connect(lambda value: self.changed.emit())
+        self.alphaSlider.valueChanged.connect(lambda value: self.changed.emit())
+        self.coloring.changed.connect(self.changed.emit)
         self.depthSlider.valueChanged.connect(lambda value: self.depthChosen(value / 100))
         self.depthSpin.valueChanged.connect(self.depthChosen)
         self.hemisphereChosen(emit=False)
@@ -1374,19 +1430,13 @@ class _pglSurfaceRow(QWidget):
         drawn = self.hemisphereSelector.currentData() != "none"
         for widget in (self.whiteCheck, self.pialCheck, self.midCheck, self.depthSlider, self.depthSpin, self.whiteColor, self.pialColor, self.alphaSlider):
             widget.setEnabled(drawn)
-        for button, slider in ((self.roiButton, self.roiAlphaSlider), (self.overlayButton, self.overlayAlphaSlider)):
-            available = drawn and button.property("available") is not False
-            button.setEnabled(available); slider.setEnabled(available)
+        self.coloring.setShown(drawn)
         if emit: self.changed.emit()
 
     # =====================================================================
     def setColoringAvailable(self, rois, overlay):
-        """Whether there are ROIs shown and an overlay shown to color by: each button is greyed out while there is not (keeping whether it
-        is pressed, so it colors as soon as there is), its tooltip saying what to choose; rois and overlay are None when available, else why not."""
-        for button, why, tip in ((self.roiButton, rois, self.roiTip), (self.overlayButton, overlay, self.overlayTip)):
-            button.setProperty("available", why is None)
-            button.setToolTip(tip if why is None else f"{tip}\n\n{why}")
-        self.hemisphereChosen(emit=False)
+        """Whether there are ROIs shown and an overlay shown to color by (_pglColoringControls.setAvailable)."""
+        self.coloring.setAvailable(rois, overlay)
 
     # =====================================================================
     def state(self):
@@ -1395,8 +1445,7 @@ class _pglSurfaceRow(QWidget):
         roiAlpha and overlayAlpha (how opaque those colorings, 0.05 to 1)}."""
         return {"hemisphere": self.hemisphereSelector.currentData(), "white": self.whiteCheck.isChecked(), "mid": self.midCheck.isChecked(),
                 "pial": self.pialCheck.isChecked(), "depth": self.depthSpin.value(), "whiteColor": self.whiteColor.color, "pialColor": self.pialColor.color,
-                "alpha": self.alphaSlider.value() / 100, "rois": self.roiButton.isChecked(), "overlay": self.overlayButton.isChecked(),
-                "roiAlpha": self.roiAlphaSlider.value() / 100, "overlayAlpha": self.overlayAlphaSlider.value() / 100}
+                "alpha": self.alphaSlider.value() / 100, **self.coloring.state()}
 
     # =====================================================================
     def setState(self, state):
@@ -1405,7 +1454,7 @@ class _pglSurfaceRow(QWidget):
         with QSignalBlocker(self.hemisphereSelector):
             index = self.hemisphereSelector.findData(state.get("hemisphere"))
             if index >= 0: self.hemisphereSelector.setCurrentIndex(index)
-        for key, check in (("white", self.whiteCheck), ("mid", self.midCheck), ("pial", self.pialCheck), ("rois", self.roiButton), ("overlay", self.overlayButton)):
+        for key, check in (("white", self.whiteCheck), ("mid", self.midCheck), ("pial", self.pialCheck)):
             if state.get(key) is not None:
                 with QSignalBlocker(check): check.setChecked(flag(state[key]))
         for key, button in (("whiteColor", self.whiteColor), ("pialColor", self.pialColor)):
@@ -1414,11 +1463,11 @@ class _pglSurfaceRow(QWidget):
             self.setDepth(state["depth"])
         except (KeyError, TypeError, ValueError):
             pass
-        for key, slider in (("alpha", self.alphaSlider), ("roiAlpha", self.roiAlphaSlider), ("overlayAlpha", self.overlayAlphaSlider)):
-            try:
-                with QSignalBlocker(slider): slider.setValue(int(round(min(max(float(state[key]), 0.05), 1.0) * 100)))
-            except (KeyError, TypeError, ValueError):
-                pass
+        try:
+            with QSignalBlocker(self.alphaSlider): self.alphaSlider.setValue(int(round(min(max(float(state["alpha"]), 0.05), 1.0) * 100)))
+        except (KeyError, TypeError, ValueError):
+            pass
+        self.coloring.setState(state)
         self.hemisphereChosen(emit=False)
 
 
@@ -1486,6 +1535,12 @@ class _pglOverlayDialog(QDialog):
         grid.addWidget(self.cutoffCheck, 1, 0); grid.addWidget(self.cutoffSlider, 1, 1); grid.addWidget(self.cutoffSpin, 1, 2)
         grid.setColumnStretch(1, 1); grid.setColumnMinimumWidth(0, 84)
         layout.addLayout(grid)
+        # changes show at once, so the dialog only needs closing
+        buttons = QHBoxLayout(); buttons.addStretch(1)
+        closeButton = QPushButton("Close"); closeButton.setAutoDefault(False); closeButton.setToolTip("Close the overlays dialog (the overlay stays as chosen)")
+        closeButton.clicked.connect(self.close)
+        buttons.addWidget(closeButton)
+        layout.addLayout(buttons)
         self.range = (0.0, 1.0)
         self.sourceList.currentRowChanged.connect(self.sourceChosen)
         self.overlayList.currentRowChanged.connect(self.overlayChosen)
@@ -2154,18 +2209,9 @@ _ROI_PALETTE = ((0.93, 0.17, 0.17), (0.16, 0.56, 1.0), (1.0, 0.84, 0.0), (0.15, 
 
 # =========================================================================
 def _roiStem(roi):
-    """An ROI's name without its hemisphere (lV1 and rV1 are V1; lh.V1 and V1_rh too), so ROIs of both hemispheres can share a color.
-
-    The hemisphere recorded with the ROI (left or right) tells a prefix l or r
-    from a name that begins with one (lLO1 is LO1, but LO1 stays LO1).
-    """
-    import re
-    name, hemisphere = roi["name"], str(roi.get("hemisphere") or "").lower()
-    stripped = re.sub(r"^(?:lh|rh|left|right)[._-]|[._-](?:lh|rh|left|right)$", "", name, flags=re.IGNORECASE)
-    if stripped != name: return stripped
-    if hemisphere in ("left", "right") and len(name) > 1 and name[0] == hemisphere[0]: return name[1:]
-    if not hemisphere and re.match(r"^[lr][A-Z0-9]", name): return name[1:]
-    return name
+    """An ROI's name without its hemisphere (lV1 and rV1 are V1): pglMRIROI.stem of its name and hemisphere."""
+    from .pglMRI import pglMRIROI
+    return pglMRIROI.stem(roi["name"], roi.get("hemisphere"))
 
 
 # =========================================================================
@@ -2255,7 +2301,9 @@ def _roiContrastColors(rois, pairHemispheres=True, faces=None):
     neighbors), then the largest (so the largest get the palette's first
     colors), each with the palette color farthest (CIE L*a*b*) from its
     neighbors' (any far enough counts as far), then the one used least, so
-    colors repeat only between ROIs apart.
+    colors repeat only between ROIs apart. ROIs in a family of areas (a
+    colorGroup, e.g. the early visual areas) take their color in its scheme
+    (groupColor, pglMRIROI.groupColor) instead.
     """
     keys = [(roi["group"], roi.get("checkpoint"), _roiStem(roi) if pairHemispheres else roi["name"]) for roi in rois]
     familyOf = {key: number for number, key in enumerate(dict.fromkeys(keys))}
@@ -2274,7 +2322,7 @@ def _roiContrastColors(rois, pairHemispheres=True, faces=None):
         color = min(range(len(lab)), key=lambda c: (-min(distance[c], 45.0), used[c], c))
         chosen[family] = color
         used[color] += 1
-    return [tuple(_ROI_PALETTE[chosen[family]]) for family in families]
+    return [tuple(roi["groupColor"]) if roi.get("groupColor") is not None else tuple(_ROI_PALETTE[chosen[family]]) for roi, family in zip(rois, families)]
 
 
 # =========================================================================
@@ -2290,17 +2338,74 @@ def _swatchIcon(color, size=14):
 
 
 ###########################################################################
+class _pglViewerSettings(QDialog):
+    """The viewer's settings (the Settings button in the top bar), kept between sessions: the colors surfaces are drawn in by default
+    (the white matter surface's and the pial surface's), with a button giving the surfaces shown those colors again."""
+
+    # =====================================================================
+    def __init__(self, viewer):
+        from .pglMRI import pglMRISurface
+        super().__init__(viewer)
+        self.viewer = viewer
+        self.setWindowTitle("Viewer settings")
+        self.setPalette(_pglTraitsDialog._darkPalette())
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+        title = QLabel("Surface colors"); title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+        grid = QGridLayout(); grid.setHorizontalSpacing(10); grid.setVerticalSpacing(8)
+        self.colorButtons = {}
+        for row, (surface, text) in enumerate((("white", "White matter surface"), ("pial", "Pial surface"))):
+            button = _pglColorButton(viewer.defaultSurfaceColors[surface], f"the {text.lower()}, by default")
+            button.colorChosen.connect(partial(viewer.setDefaultSurfaceColor, surface))
+            grid.addWidget(QLabel(text), row, 0); grid.addWidget(button, row, 1)
+            self.colorButtons[surface] = button
+        grid.setColumnStretch(2, 1)
+        layout.addLayout(grid)
+        note = QLabel("New surface rows start in these colors. They are kept for the next time the viewer opens.")
+        note.setObjectName("barLabel"); note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QHBoxLayout()
+        apply = QPushButton("Use for the surfaces shown"); apply.setAutoDefault(False)
+        apply.setToolTip("Give the slice outlines and the 3D surfaces these colors again")
+        apply.clicked.connect(viewer.revertSurfaceColors)
+        builtIn = QPushButton("PGL's colors"); builtIn.setAutoDefault(False)
+        builtIn.setToolTip(f"Make PGL's own colors the defaults again (white matter {pglMRISurface.COLORS['white']}, pial {pglMRISurface.COLORS['pial']})")
+        builtIn.clicked.connect(self.builtInColors)
+        closeButton = QPushButton("Close"); closeButton.setAutoDefault(False); closeButton.clicked.connect(self.close)
+        for button in (apply, builtIn): buttons.addWidget(button)
+        buttons.addStretch(1)
+        buttons.addWidget(closeButton)
+        layout.addLayout(buttons)
+        self.resize(460, self.sizeHint().height())
+
+    # =====================================================================
+    def builtInColors(self):
+        """Make PGL's surface colors (pglMRISurface.COLORS) the defaults again."""
+        from .pglMRI import pglMRISurface
+        for surface, color in pglMRISurface.COLORS.items():
+            self.viewer.setDefaultSurfaceColor(surface, color)
+            self.colorButtons[surface].setColor(color)
+
+
+###########################################################################
 class _pglROIDialog(QDialog):
     """The ROIs dialog (the ROIs button): which ROIs are drawn, each one's color, and their opacity.
 
     The ROIs are listed by group, each checked to draw it, with its color
-    (click it to choose another) and its size (voxels, or surface vertices). A filter narrows the
-    list. With "Same color for both hemispheres", ROIs whose names differ only
+    (click it to choose another) and its size (voxels, or surface vertices).
+    In a group, each row is one area (pglMRIROI.stem: V1 for V1, lV1 and rV1)
+    in three columns: the ROI of both hemispheres (or of none recorded),
+    the left hemisphere's and the right's, so an atlas's areas line up
+    (CELLS). A filter narrows the list. With "Same color for both hemispheres", ROIs whose names differ only
     by hemisphere (lV1, rV1 and V1) share their color, by default and when
     one is changed. Reset colors gives every ROI its default color again,
     chosen so that ROIs that touch look different. Changes show at once.
     """
-    COLUMNS = ("ROI", "Color", "Size", "Label")
+    # each row's cells: the ROIs of both hemispheres, of the left and of the right, each a name (checked to draw it), color and size
+    CELLS = (("both", "Both"), ("left", "Left"), ("right", "Right"))
+    CELLWIDTH = 3
 
     # =====================================================================
     def __init__(self, viewer):
@@ -2309,7 +2414,7 @@ class _pglROIDialog(QDialog):
         self.viewer = viewer
         self.setWindowTitle("ROIs")
         self.setPalette(_pglTraitsDialog._darkPalette())
-        self.resize(460, 620)
+        self.resize(860, 620)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
@@ -2317,7 +2422,8 @@ class _pglROIDialog(QDialog):
         self.filterEdit.textChanged.connect(self.applyFilter)
         layout.addWidget(self.filterEdit)
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(len(self.COLUMNS)); self.tree.setHeaderLabels(list(self.COLUMNS))
+        self.tree.setColumnCount(len(self.CELLS) * self.CELLWIDTH)
+        self.tree.setHeaderLabels([text for _, title in self.CELLS for text in (title, "", "")])
         self.tree.setRootIsDecorated(True); self.tree.setUniformRowHeights(True); self.tree.setAlternatingRowColors(False)
         self.tree.header().setStretchLastSection(True)
         self.tree.setToolTip("Check an ROI to draw it; click its color to choose another")
@@ -2351,81 +2457,114 @@ class _pglROIDialog(QDialog):
 
     # =====================================================================
     def fill(self):
-        """One item per group (from this session, or the checkpoint with the canonical anatomy), with its ROIs under it."""
+        """One item per group (from this session, or the checkpoint with the canonical anatomy), with its ROIs under it, one area per
+        row: its ROIs of both hemispheres, the left and the right side by side (a second row when an area has two of one side)."""
         from PySide6.QtWidgets import QTreeWidgetItem
         groups = {}
         for index, roi in enumerate(self.viewer.rois): groups.setdefault((roi["group"], roi.get("checkpoint")), []).append(index)
+        sides = [side for side, _ in self.CELLS]
+        # self.items: each ROI's (row item, cell); self.groupItems: each group's item and its ROIs
+        self.groupItems = []
         for (group, checkpoint), indices in groups.items():
-            parent = QTreeWidgetItem([group if checkpoint is None else f"{group} (checkpoint {checkpoint})", "", "", f"{len(indices)} ROIs"])
-            parent.setFlags(parent.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
+            parent = QTreeWidgetItem([f"{group if checkpoint is None else f'{group} (checkpoint {checkpoint})'}  ·  {len(indices)} ROIs"])
+            parent.setFlags(parent.flags() | Qt.ItemIsUserCheckable)
             parent.setToolTip(0, "This session's ROIs" if checkpoint is None else f"ROIs of checkpoint {checkpoint}, which holds the canonical anatomy this session is aligned to")
             self.tree.addTopLevelItem(parent)
+            parent.setFirstColumnSpanned(True)
+            self.groupItems.append((parent, indices))
+            # the rows: each area's ROIs by side, in the order the areas come
+            rows = []
             for index in indices:
                 roi = self.viewer.rois[index]
-                size = f"{roi['vertexCount']:,} vertices" if roi.get("roiType") == "vertices" else f"{roi.get('voxelCount', len(roi['coords'])):,} voxels"
-                item = QTreeWidgetItem([roi["name"], "", size, roi.get("label") or ""])
+                side = str(roi.get("hemisphere") or "").lower()
+                cell = sides.index(side) if side in ("left", "right") else 0
+                stem = _roiStem(roi)
+                row = next((row for row in rows if row[0] == stem and row[1][cell] is None), None)
+                if row is None:
+                    row = (stem, [None] * len(sides))
+                    rows.append(row)
+                row[1][cell] = index
+            for _, cells in rows:
+                item = QTreeWidgetItem()
+                for cell, index in enumerate(cells):
+                    if index is None: continue
+                    roi, column = self.viewer.rois[index], cell * self.CELLWIDTH
+                    size = f"{roi['vertexCount']:,} vertices" if roi.get("roiType") == "vertices" else f"{roi.get('voxelCount', len(roi['coords'])):,} voxels"
+                    item.setText(column, roi["name"]); item.setText(column + 2, size)
+                    item.setData(column, Qt.UserRole, index)
+                    item.setTextAlignment(column + 2, Qt.AlignRight | Qt.AlignVCenter)
+                    item.setToolTip(column, roi.get("label") or roi["name"])
+                    item.setToolTip(column + 1, "Click to choose its color")
+                    self.items[index] = (item, column)
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                item.setData(0, Qt.UserRole, index)
-                item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
-                item.setToolTip(1, "Click to choose its color")
                 parent.addChild(item)
-                self.items[index] = item
             parent.setExpanded(True)
-        # each column as wide as what it shows (a group's name, an ROI's checkbox and name), the label taking the rest
+        # each column as wide as what it shows
         header = self.tree.header()
-        for column in range(3): header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        for column in range(self.tree.columnCount() - 1): header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        # the last (the right hemisphere's sizes) takes the rest, so the header has no blank end
+        header.setStretchLastSection(True)
 
     # =====================================================================
     def sync(self):
-        """Show the viewer's state: which ROIs are drawn, their colors, the opacity and whether hemispheres share colors."""
+        """Show the viewer's state: which ROIs are drawn (and each group, all, some or none), their colors, the opacity and whether hemispheres share colors."""
         with QSignalBlocker(self.tree):
-            for index, item in self.items.items():
-                item.setCheckState(0, Qt.Checked if index in self.viewer.roiShown else Qt.Unchecked)
-                item.setIcon(1, _swatchIcon(self.viewer.roiColor(index)))
+            for index, (item, column) in self.items.items():
+                item.setCheckState(column, Qt.Checked if index in self.viewer.roiShown else Qt.Unchecked)
+                item.setIcon(column + 1, _swatchIcon(self.viewer.roiColor(index)))
+            for parent, indices in self.groupItems:
+                shown = sum(index in self.viewer.roiShown for index in indices)
+                parent.setCheckState(0, Qt.Checked if shown == len(indices) else Qt.PartiallyChecked if shown else Qt.Unchecked)
         with QSignalBlocker(self.pairCheck): self.pairCheck.setChecked(self.viewer.pairHemispheres)
         with QSignalBlocker(self.opacitySlider): self.opacitySlider.setValue(int(round(self.viewer.roiAlpha * 100)))
 
     # =====================================================================
     def itemChanged(self, item, column):
-        """A check changed (an ROI's, or a group's, which checks each of its ROIs): draw the ROIs checked, once they have all changed."""
-        if column != 0 or self.applying: return
+        """A check changed: an ROI's draws it or not; a group's draws all of its ROIs or none."""
+        group = next((indices for parent, indices in self.groupItems if parent is item), None)
+        if group is not None:
+            shown = item.checkState(0) != Qt.Unchecked
+            QTimer.singleShot(0, lambda: self.viewer.setROIsShown(self.viewer.roiShown | set(group) if shown else self.viewer.roiShown - set(group)))
+            return
+        if column % self.CELLWIDTH or self.applying: return
         self.applying = True
         QTimer.singleShot(0, self.applyChecks)
 
     # =====================================================================
     def applyChecks(self):
         self.applying = False
-        self.viewer.setROIsShown({index for index, roiItem in self.items.items() if roiItem.checkState(0) == Qt.Checked})
+        self.viewer.setROIsShown({index for index, (item, column) in self.items.items() if item.checkState(column) == Qt.Checked})
 
     # =====================================================================
     def itemClicked(self, item, column):
         """A click on an ROI's color: choose another."""
         from PySide6.QtWidgets import QColorDialog
-        index = item.data(0, Qt.UserRole)
-        if column != 1 or index is None: return
+        if column % self.CELLWIDTH != 1: return
+        index = item.data(column - 1, Qt.UserRole)
+        if index is None: return
         roi = self.viewer.rois[index]
         color = QColorDialog.getColor(QColor.fromRgbF(*self.viewer.roiColor(index)), self, f"Color of {roi['name']}")
         if color.isValid(): self.viewer.setROIColor(index, (color.redF(), color.greenF(), color.blueF()))
 
     # =====================================================================
+    def listed(self, index):
+        """Whether the filter lists an ROI: its name or label has the filter's text (ignoring case)."""
+        text = self.filterEdit.text().strip().lower()
+        roi = self.viewer.rois[index]
+        return not text or text in roi["name"].lower() or text in (roi.get("label") or "").lower()
+
+    # =====================================================================
     def applyFilter(self, text):
-        """List only the ROIs whose name or label has text (ignoring case), and the groups that have one."""
-        text = text.strip().lower()
-        for row in range(self.tree.topLevelItemCount()):
-            parent = self.tree.topLevelItem(row)
-            anyShown = False
-            for child in range(parent.childCount()):
-                item = parent.child(child)
-                shown = not text or text in item.text(0).lower() or text in item.text(3).lower()
-                item.setHidden(not shown)
-                anyShown |= shown
-            parent.setHidden(not anyShown)
+        """List only the rows with an ROI the filter lists, and the groups that have one."""
+        rows = {}
+        for index, (item, _) in self.items.items(): rows[id(item)] = (item, rows.get(id(item), (item, False))[1] or self.listed(index))
+        for item, shown in rows.values(): item.setHidden(not shown)
+        for parent, _ in self.groupItems: parent.setHidden(all(parent.child(child).isHidden() for child in range(parent.childCount())))
 
     # =====================================================================
     def showListed(self, shown):
         """Show all or hide all: the ROIs the filter lists."""
-        listed = {index for index, item in self.items.items() if not item.isHidden() and not item.parent().isHidden()}
+        listed = {index for index in self.items if self.listed(index)}
         self.viewer.setROIsShown(self.viewer.roiShown | listed if shown else self.viewer.roiShown - listed)
 
 
@@ -2909,6 +3048,8 @@ class pglVolumeViewer(QDialog):
         # (_pglSurfaceRow.state: the hemispheres, which surfaces, and the depth of the mid-cortical one); the mid-cortical surfaces
         # made (pglMRISurface.atDepth), the last few by (hemisphere, depth), and the depth of each the 3D view has, {key: depth}
         from .pglMRI import pglMRISurface
+        # the colors surfaces are drawn in by default (the settings dialog's, kept between sessions), and that dialog
+        self.defaultSurfaceColors, self.settingsDialog = dict(pglMRISurface.COLORS), None
         self.outlines2D = {"hemisphere": "both", "white": True, "mid": False, "pial": True, "depth": 0.5, "whiteColor": pglMRISurface.COLORS["white"],
                            "pialColor": pglMRISurface.COLORS["pial"], "alpha": 1.0, "rois": False, "overlay": False, "roiAlpha": 0.5, "overlayAlpha": 0.7}
         self.surfaces3D = dict(self.outlines2D)
@@ -2918,6 +3059,8 @@ class pglVolumeViewer(QDialog):
         self._vertexColors, self._colors3D, self._roiMasks = weakref.WeakKeyDictionary(), {}, {}
         # whether the 3D view shows the planes through the cursor (with the outlines the slice outlines row chooses on them)
         self.slices3D = True
+        # whether the 3D view's planes show the ROIs and the overlay, and how opaque (_pglColoringControls.state)
+        self.planes3D = {"rois": True, "overlay": True, "roiAlpha": 0.5, "overlayAlpha": 0.7}
         # the space coordinates are shown and typed in (_pglViewerVolume.coordinateSpaces' key): the magnet through the qform, unless chosen
         self.coordinateChoice = "qform"
         if not isinstance(volumes, (list, tuple)): volumes = [volumes]
@@ -3283,11 +3426,14 @@ class pglVolumeViewer(QDialog):
         self.roiButton.setVisible(bool(self.rois))
         self.roiButton.clicked.connect(self.openROIDialog)
         self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
-        self.headerButton = toggle("Header", "Show the scan's header, qform and sform, and alignment tools", False)
+        # the viewer's settings, kept between sessions (the header pane opens by its arrow at the right)
+        self.settingsButton = QToolButton(); self.settingsButton.setText("Settings…")
+        self.settingsButton.setToolTip("The viewer's settings, kept for the next time: the colors surfaces are drawn in by default")
+        self.settingsButton.clicked.connect(self.openSettings)
         for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlayDialogButton, self.roiButton): bar.addWidget(widget)
         bar.addStretch(1)
         for widget in (self.colormapSelector, barLabel("Contrast"), self.windowLow, barLabel("to"), self.windowHigh, self.autoButton,
-                       barLabel("γ"), self.gammaSpin, self.crosshairButton, self.headerButton):
+                       barLabel("γ"), self.gammaSpin, self.crosshairButton, self.settingsButton):
             bar.addWidget(widget)
         root.addWidget(topBar)
 
@@ -3421,6 +3567,11 @@ class pglVolumeViewer(QDialog):
         reset3D.clicked.connect(self.view3D.resetView)
         layout3D.addWidget(reset3D)
         layout3D.addStretch(1)
+        # whether the planes show the ROIs and the overlay, and how opaque, apart from the slice views (lined up with the surfaces rows')
+        self.planeColoring = _pglColoringControls("3D view's planes")
+        self.planeColoring.setState(self.planes3D)
+        self.planeColoring.changed.connect(self.planeColoringChanged)
+        layout3D.addWidget(self.planeColoring)
         controlLayout.addWidget(self.row3D)
 
         # montage: show every Nth tile
@@ -3471,9 +3622,6 @@ class pglVolumeViewer(QDialog):
         self.autoButton.clicked.connect(self.autoWindow)
         self.gammaSpin.valueChanged.connect(self.gammaChanged)
         self.crosshairButton.toggled.connect(self.displayOptionsChanged)
-        self.headerButton.toggled.connect(self.headerToggled)
-        self.splitter.splitterMoved.connect(self.syncHeaderButton)
-        for tab in self.splitter.tabs(): tab.clicked.connect(self.syncHeaderButton)
         # the ROI pane: redrawn when it comes into view, and for the ROI chosen; its voxels worked out again when their choices change
         for signal in [self.splitter.splitterMoved, self.roiPanel.chosen] + [tab.clicked for tab in self.splitter.arrows["left"]]: signal.connect(self.scheduleROIPanel)
         self.roiPanel.goTo.connect(self.goToROI)
@@ -3543,17 +3691,22 @@ class pglVolumeViewer(QDialog):
         # how surfaces are shown, and whether the 3D view shows the planes
         value = self.preferences.value("view3D/slices")
         if value is not None: self.slices3D = value in (True, "true", "1", 1)
-        # the surfaces' rows, as they were left
+        # the default surface colors (the settings'), then the surfaces' rows, as they were left (in those colors, the first time)
+        for surface in self.defaultSurfaceColors:
+            color = self.preferences.value(f"settings/surfaceColors/{surface}")
+            if isinstance(color, str) and QColor(color).isValid(): self.defaultSurfaceColors[surface] = QColor(color).name()
         for row, prefix in ((self.outlineRow, "slices/outlines"), (self.surfaceRow, "view3D/surfaces")):
+            row.setState({"whiteColor": self.defaultSurfaceColors["white"], "pialColor": self.defaultSurfaceColors["pial"]})
             row.setState({key: self.preferences.value(f"{prefix}/{key}") for key in row.state()})
         self.outlines2D, self.surfaces3D = self.outlineRow.state(), self.surfaceRow.state()
+        self.planeColoring.setState({key: self.preferences.value(f"view3D/planes/{key}") for key in self.planes3D})
+        self.planes3D = self.planeColoring.state()
         with QSignalBlocker(self.slicesCheck): self.slicesCheck.setChecked(self.slices3D)
         self.updateSliceChecks()
         with QSignalBlocker(self.viewSelector): self.viewSelector.setCurrentIndex(self.viewSelector.findData(self.mode))
         with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
         with QSignalBlocker(self.orientationSelector): self.orientationSelector.setCurrentIndex(self.orientationSelector.findData(self.montageOrientation))
         self.splitter.restorePane(self.preferences)
-        self.syncHeaderButton()
         # the ROIs: their opacity, whether hemispheres share colors, the colors chosen and (by name) those drawn last time
         self.restoreROIPreferences()
         # the time series panel keeps its height and its plot choices, but opens only when a point is double clicked (or by its arrow)
@@ -3576,6 +3729,7 @@ class pglVolumeViewer(QDialog):
             for state, prefix in ((self.outlines2D, "slices/outlines"), (self.surfaces3D, "view3D/surfaces")):
                 for key, value in state.items(): self.preferences.setValue(f"{prefix}/{key}", value)
         self.preferences.setValue("view3D/slices", self.slices3D)
+        for key, value in self.planes3D.items(): self.preferences.setValue(f"view3D/planes/{key}", value)
         self.preferences.setValue("controls/shown", self.controlsDivider.paneShown())
         self.preferences.setValue("overlay/colormap", self.defaultOverlayColormap)
         self.preferences.setValue("overlay/opacity", self.overlayAlpha)
@@ -3602,16 +3756,24 @@ class pglVolumeViewer(QDialog):
 
     # +++++++++++++++++++++++++++++++ layout ++++++++++++++++++++++++++++++++
     # =====================================================================
-    def headerToggled(self, checked):
-        """The Header button: open the header pane (to the right of the views), or close it."""
-        if checked: self.splitter.showPane("right", minimumSize=400)
-        elif self.splitter.paneOpen("right"): self.splitter.togglePane("right")
-        self.syncHeaderButton()
+    def openSettings(self):
+        """The Settings button: the viewer's settings dialog (_pglViewerSettings)."""
+        if self.settingsDialog is None: self.settingsDialog = _pglViewerSettings(self)
+        self.settingsDialog.show(); self.settingsDialog.raise_(); self.settingsDialog.activateWindow()
 
     # =====================================================================
-    def syncHeaderButton(self, *args):
-        """Keep the Header button showing whether the header pane is open (it can also be opened by its arrow or by dragging)."""
-        with QSignalBlocker(self.headerButton): self.headerButton.setChecked(self.splitter.paneOpen("right"))
+    def setDefaultSurfaceColor(self, surface, color):
+        """Make color ("#rrggbb") the one the white or pial surface (surface) is drawn in by default, kept for the next time."""
+        self.defaultSurfaceColors[surface] = QColor(color).name()
+        self.preferences.setValue(f"settings/surfaceColors/{surface}", self.defaultSurfaceColors[surface])
+
+    # =====================================================================
+    def revertSurfaceColors(self):
+        """Give the surfaces rows (the slice outlines and the 3D surfaces) the default surface colors again."""
+        colors = {"whiteColor": self.defaultSurfaceColors["white"], "pialColor": self.defaultSurfaceColors["pial"]}
+        for row in (self.outlineRow, self.surfaceRow): row.setState(colors)
+        self.surfaceRowChanged()
+
     # =====================================================================
     def placeViews(self):
         """Put the views the mode shows in the grid, and hide the rest."""
@@ -4402,7 +4564,7 @@ class pglVolumeViewer(QDialog):
             geometry = vol.sliceGeometry(view)
             plane = _pglViewerVolume.cutSlice(frame, geometry, self.cursor[geometry["kS"]])
             col, row = _pglViewerVolume.voxelToPixel(geometry, self.cursor)
-            image = self.overlaid(_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), geometry)
+            image = self.overlaid(_toImage(plane, vol.displayWindow(), self.colormap, self.gamma), geometry, coloring=self.planes3D)
             planes[view] = (image, corners[view], (col + 0.5, row + 0.5))
         self.view3D.showCrosshair = self.crosshair
         if self.view3D.drawsSurfaces:
@@ -4494,8 +4656,8 @@ class pglVolumeViewer(QDialog):
         return other.displayWindow(), f"Image intensity of {other.name}"
 
     # =====================================================================
-    def overlayPlane(self, geometry, sliceIndex=None):
-        """The overlay's slice (the cursor's, or sliceIndex) as an image to draw over the scan's, or None."""
+    def overlayPlane(self, geometry, sliceIndex=None, alpha=None):
+        """The overlay's slice (the cursor's, or sliceIndex) as an image to draw over the scan's (alpha opaque, else overlayAlpha), or None."""
         shown = self.overlayRange()
         if shown is None: return None
         if sliceIndex is None: sliceIndex = self.cursor[geometry["kS"]]
@@ -4506,12 +4668,22 @@ class pglVolumeViewer(QDialog):
         cutoff = self.overlayCutoff()
         if cutoff is not None:
             with np.errstate(invalid="ignore"): plane = np.where(plane >= cutoff, plane, np.nan)
-        return _toOverlayImage(plane, shown[0], self.overlayColormap, self.overlayAlpha)
+        return _toOverlayImage(plane, shown[0], self.overlayColormap, self.overlayAlpha if alpha is None else alpha)
 
     # =====================================================================
-    def overlaid(self, image, geometry, sliceIndex=None):
-        """A slice's image with the overlay and the ROIs shown drawn over it."""
-        return _withOverlay(_withOverlay(image, self.overlayPlane(geometry, sliceIndex)), self.roiPlane(geometry, sliceIndex))
+    def overlaid(self, image, geometry, sliceIndex=None, coloring=None):
+        """A slice's image with the overlay and the ROIs shown drawn over it: at the slices' opacities (overlayAlpha, roiAlpha), or as
+        coloring chooses (the 3D view's planes', _pglColoringControls.state: whether each is drawn, and how opaque)."""
+        if coloring is None: return _withOverlay(_withOverlay(image, self.overlayPlane(geometry, sliceIndex)), self.roiPlane(geometry, sliceIndex))
+        overlay = self.overlayPlane(geometry, sliceIndex, alpha=coloring["overlayAlpha"]) if coloring["overlay"] else None
+        rois = self.roiPlane(geometry, sliceIndex, alpha=coloring["roiAlpha"]) if coloring["rois"] else None
+        return _withOverlay(_withOverlay(image, overlay), rois)
+
+    # =====================================================================
+    def planeColoringChanged(self):
+        """The 3D row's ROIs and Overlay buttons or their opacities changed: draw the planes so."""
+        self.planes3D = self.planeColoring.state()
+        self.render()
 
     # ++++++++++++++++++++++++++++++ surfaces +++++++++++++++++++++++++++++++
     # =====================================================================
@@ -4555,13 +4727,14 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def syncSurfaceColoring(self):
-        """The surfaces rows' ROIs and Overlay buttons: greyed out (saying why) while there are no ROIs shown or no overlay shown to color by."""
-        if not self.surfaces: return
+        """The ROIs and Overlay buttons of the surfaces rows and the 3D row: the ROIs buttons greyed out while there are no ROIs shown, each
+        tooltip saying why one has nothing to color by."""
         if not self.rois: rois = "This session has no ROIs."
         elif not self.roiShown: rois = "Choose ROIs to show with the ROIs… button in the top bar first."
         else: rois = None
         overlay = "Choose an overlay with the Overlay button in the top bar first." if self.overlayChoice is None else self.overlayProblem()
         for row in (self.outlineRow, self.surfaceRow): row.setColoringAvailable(rois, overlay)
+        self.planeColoring.setAvailable(rois, overlay)
 
     # =====================================================================
     def outlinePieces(self, surface, state, canonical2scan, axis, position):
@@ -4696,8 +4869,9 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def updateSliceChecks(self):
-        """The plane checks apply only while Slices is checked."""
+        """The plane checks, and the planes' ROIs and Overlay buttons, apply only while Slices is checked."""
         for check in self.planeChecks.values(): check.setEnabled(self.slices3D)
+        self.planeColoring.setShown(self.slices3D)
 
     # =====================================================================
     def canonical2scan(self, volume=None):
@@ -5120,15 +5294,17 @@ class pglVolumeViewer(QDialog):
         return labels
 
     # =====================================================================
-    def roiPlane(self, geometry, sliceIndex=None):
-        """The ROIs shown in a slice (the cursor's, or sliceIndex) as an image to draw over the scan's: each ROI's voxels in its color, half transparent; or None."""
+    def roiPlane(self, geometry, sliceIndex=None, alpha=None):
+        """The ROIs shown in a slice (the cursor's, or sliceIndex) as an image to draw over the scan's: each ROI's voxels in its color, alpha
+        opaque (else roiAlpha); or None."""
         labels = self.roiLabels()
         if labels is None: return None
         if sliceIndex is None: sliceIndex = self.cursor[geometry["kS"]]
         plane = _pglViewerVolume.cutSlice(labels, geometry, sliceIndex)
         if not plane.any(): return None
         colors = np.zeros((len(self.rois) + 1, 4), dtype=np.uint8)
-        for index in range(len(self.rois)): colors[index + 1] = [int(round(255 * float(value))) for value in self.roiColor(index)[:3]] + [int(round(255 * self.roiAlpha))]
+        opacity = self.roiAlpha if alpha is None else alpha
+        for index in range(len(self.rois)): colors[index + 1] = [int(round(255 * float(value))) for value in self.roiColor(index)[:3]] + [int(round(255 * opacity))]
         rgba = colors[plane]
         # Qt's ARGB32 is BGRA in memory on little-endian machines
         bgra = np.ascontiguousarray(rgba[..., [2, 1, 0, 3]])

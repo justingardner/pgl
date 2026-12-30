@@ -960,6 +960,7 @@ class _pglBox(QGraphicsObject):
     """
     WIDTH, HEIGHT, RADIUS = 200, 54, 10
     COLORS = ("#273a2e", "#4f8a5b")  # (fill, border)
+    LABELCOLOR = "#7d838c"  # the label at the top right
     # a deleted session's box: a dotted border, and the whole box paler
     faded = False
     # a box filled in bands, left to right, of equal width: their (fill, border) colors (e.g. a block's run plans); None for one fill
@@ -1027,7 +1028,7 @@ class _pglBox(QGraphicsObject):
         painter.setFont(detailFont); painter.setPen(QColor("#b4b9c0"))
         detail = QFontMetrics(detailFont).elidedText(self.detail, Qt.ElideRight, self.WIDTH - 24)
         painter.drawText(QRectF(12, 29, self.WIDTH - 24, 17), Qt.AlignLeft | Qt.AlignVCenter, detail)
-        painter.setPen(QColor("#7d838c"))
+        painter.setPen(QColor(self.LABELCOLOR))
         painter.drawText(QRectF(12, 8, self.WIDTH - 24, 18), Qt.AlignRight | Qt.AlignVCenter, self.label)
         if self.dropTarget: self.paintDropTarget(painter)
 
@@ -1452,13 +1453,20 @@ class _pglScanBox(_pglBox):
     record is one entry of pglDatabaseViewer.scanRecords (scanIndex, name,
     fileName, series, acquiredAt, nVolumes, trSeconds, dims, runIndex: the
     run it is matched to, or None). zone is the time zone to show its
-    acquisition time in (the runs'), else this computer's.
+    acquisition time in (the runs'), else this computer's. role is
+    "alignment" for the session's alignment scan (pglMRI.getAlignmentScan),
+    "canonical" for the scan a canonical session's anatomy was made from
+    (pglMRI.getCanonicalScan), else None: these are a lighter blue-violet,
+    and say so at the top right.
     """
     WIDTH = 330
     COLORS = ("#332b45", "#7a64a8")
+    ROLECOLORS = ("#343a66", "#a3acf2")
+    ROLETEXT = {"alignment": ("alignment scan", "The session's alignment scan (pglActionsMRI.mriSetAlignmentScan)"),
+                "canonical": ("canonical", "The scan this canonical session's anatomy was reconstructed from (pglMRI.getCanonicalSession)")}
 
     # =====================================================================
-    def __init__(self, record, zone=None):
+    def __init__(self, record, zone=None, role=None):
         record = dict(record)
         if record["acquiredAt"] is not None: record["acquiredAt"] = record["acquiredAt"].astimezone(zone)
         self.record = record
@@ -1470,12 +1478,18 @@ class _pglScanBox(_pglBox):
         if record["acquiredAt"] is not None: parts.insert(0, f"{record['acquiredAt']:%H:%M}")
         detail = " · ".join(parts) or "MRI scan"
         lines = [f"MRI scan {self.scanIndex}: {record['name']}", detail]
+        self.role = role
+        label = f"scan {self.scanIndex}"
+        if role is not None:
+            self.COLORS, self.LABELCOLOR = self.ROLECOLORS, "#c4caf8"
+            label = f"{self.ROLETEXT[role][0]} {self.scanIndex}"
+            lines.insert(1, self.ROLETEXT[role][1])
         if record["series"] is not None: lines.append(f"Series {record['series']}")
         if record["fileName"] != record["name"]: lines.append(f"File: {record['fileName']}")
         if record["acquiredAt"] is not None: lines.append(f"Acquired: {self.formatTime(record['acquiredAt'])}")
         lines.append(f"Matched to run {record['runIndex']}" if record["runIndex"] is not None else "Not matched to a run")
         lines.append("Double-click to view the images (with any other selected scans)")
-        super().__init__(("scan", self.scanIndex), record["name"], detail, f"scan {self.scanIndex}", "\n".join(lines))
+        super().__init__(("scan", self.scanIndex), record["name"], detail, label, "\n".join(lines))
 
 
 class _pglMenuBox(_pglBox):
@@ -2076,8 +2090,9 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         MRI scans: None for a session without scans; {"state": "loading"} while
         they are read; else {"state": "done", "scans": [...], "matches":
         [(scanIndex, runIndex)], "note": text to show instead, or "",
-        "alignmentScan": the alignment scan's index or None, "alignmentKnown":
-        whether it has been read}.
+        "alignmentScan": the alignment scan's index or None, "canonicalScan":
+        the scan a canonical session's anatomy was made from or None,
+        "alignmentKnown": whether both have been read}.
         Matched runs and scans share a row inside a frame, with a two-headed
         arrow between them. what names them (e.g. ("runs", sessionID)): drawn
         again, they stay scrolled where they were (keepScroll).
@@ -2140,7 +2155,9 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
                     self.scene().addItem(box)
                     self.boxes[box.runIndex] = box
                 if scanIndex is not None:
-                    box = _pglScanBox(scanByIndex[scanIndex], zone)
+                    # the canonical scan is named so even when it is also the alignment scan
+                    role = "canonical" if scanIndex == scans.get("canonicalScan") else "alignment" if scanIndex == scans.get("alignmentScan") else None
+                    box = _pglScanBox(scanByIndex[scanIndex], zone, role)
                     box.setPos(scanLeft, y)
                     self.scene().addItem(box)
                     self.boxes[box.key] = box
@@ -6617,8 +6634,9 @@ class pglDatabaseViewer(QDialog):
     def scanColumn(self, sessionID):
         """The scans column of a session's run view (see _pglSessionGraph.setRuns): None without MRI."""
         if sessionID in self.scanCache:
-            # with its alignment scan, once read from the loaded session
-            return {**self.scanCache[sessionID], "alignmentScan": self.alignmentScanCache.get(sessionID), "alignmentKnown": sessionID in self.alignmentScanCache}
+            # with its alignment and canonical scans, once read from the loaded session
+            roles = self.alignmentScanCache.get(sessionID) or {}
+            return {**self.scanCache[sessionID], "alignmentScan": roles.get("alignment"), "canonicalScan": roles.get("canonical"), "alignmentKnown": sessionID in self.alignmentScanCache}
         return {"state": "loading"} if self.hasScans(sessionID) else None
 
     # =====================================================================
@@ -6636,37 +6654,40 @@ class pglDatabaseViewer(QDialog):
         Thread(target=self.readScanSummariesJob, args=args, name="pglDatabaseScanSummaries", daemon=True).start()
 
     # =====================================================================
-    def loadAlignmentScan(self, sessionID):
-        """Read the session's alignment scan (pglMRI.getAlignmentScan) on its worker, once: it is not in the scan summaries, so it waits
+    def loadAlignmentScan(self, sessionID, shown=True):
+        """Read the session's alignment and canonical scans (pglMRI.getAlignmentScan, getCanonicalScan) on its worker, once (shown False: for a
+        session whose runs are not shown, asked for by its menu): they are not in the scan summaries, so it waits
         for the session to load (as it does anyway, ahead of a click on a run)."""
         if not self.hasScans(sessionID) or sessionID in self.alignmentScanCache or sessionID in self.loadingAlignmentScans: return
         self.loadingAlignmentScans.add(sessionID)
-        self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.readAlignmentScanJob, self.sessionGeneration, sessionID, self.databaseSelector.currentText() or None))
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.TASKS, partial(self.readAlignmentScanJob, self.sessionGeneration, sessionID, self.databaseSelector.currentText() or None, shown))
 
     # =====================================================================
-    def readAlignmentScanJob(self, generation, sessionID, settingsName):
-        """Worker: the session's alignment scan (index or None), for receiveAlignmentScan; skipped if the session is no longer shown."""
-        found, index = False, None
+    def readAlignmentScanJob(self, generation, sessionID, settingsName, shown=True):
+        """Worker: the session's alignment and canonical scans ({alignment, canonical}: indices or None), for receiveAlignmentScan; skipped if
+        the session is no longer shown (unless shown is False: asked for by its menu)."""
+        found, roles = False, None
         try:
-            if generation == self.sessionGeneration and sessionID == self.runSession:
+            if generation == self.sessionGeneration and (sessionID == self.runSession or not shown):
                 # loaded one at a time, as sessions loaded ahead are (preloadSessionJob)
                 with self.preloadLock: session = self.workerSession(generation, sessionID, settingsName)
-                index, found = (session.mri.getAlignmentScan() if session.mri is not None else None), True
+                mri = session.mri
+                roles, found = {"alignment": mri.getAlignmentScan() if mri is not None else None, "canonical": mri.getCanonicalScan() if mri is not None else None}, True
         except _pglSessionLoadFailed:
             pass
         try:
-            self.alignmentScanReady.emit(generation, sessionID, index, found)
+            self.alignmentScanReady.emit(generation, sessionID, roles, found)
         except RuntimeError:
             pass  # The viewer closed while the session loaded.
 
     # =====================================================================
     @Slot(int, object, object, bool)
-    def receiveAlignmentScan(self, generation, sessionID, index, found):
-        """A session's alignment scan is read (found), or was not (read again next time it is shown): keep it and redraw its runs if shown."""
+    def receiveAlignmentScan(self, generation, sessionID, roles, found):
+        """A session's alignment and canonical scans are read (found; roles as readAlignmentScanJob gives), or were not (read again next time it is shown): keep them and redraw its runs if shown."""
         if generation != self.sessionGeneration: return
         self.loadingAlignmentScans.discard(sessionID)
         if not found: return
-        self.alignmentScanCache[sessionID] = index
+        self.alignmentScanCache[sessionID] = roles
         if self.runSession == sessionID and sessionID in self.runCache and sessionID in self.scanCache: self.sessionGraph.setRuns(self.runCache[sessionID], self.scanColumn(sessionID), what=("runs", sessionID))
 
     # =====================================================================
@@ -6946,9 +6967,10 @@ class pglDatabaseViewer(QDialog):
         self.showView(self.runSession, ("scan", scanIndex))
 
     # =====================================================================
-    def openScans(self, scanIndices):
-        """Open double-clicked MRI scans in the volume viewer, retrieving their files in the background."""
-        sessionID = self.runSession
+    def openScans(self, scanIndices, sessionID=None):
+        """Open MRI scans in the volume viewer (double-clicked, or from a session's menu), retrieving their files in the background:
+        of sessionID, else the session whose runs are shown."""
+        if sessionID is None: sessionID = self.runSession
         state = self.scanCache.get(sessionID) or {}
         records = {scan["scanIndex"]: scan for scan in state.get("scans", [])}
         scanIndices = [scanIndex for scanIndex in scanIndices if scanIndex in records]
@@ -11168,6 +11190,18 @@ class pglDatabaseViewer(QDialog):
             showRun.setToolTip(f"Bring back run {endedRun['runID']}'s box, with its error and log, for everyone (it was dismissed)" if restore
                                else f"How run {endedRun['runID']} ended, with its error and log")
             showRun.setEnabled(not restore or self.connectedPostgres is not None)
+        # its MRI scans in the volume viewer, set apart: those linked to runs, all of them, the alignment scan (each when there is one)
+        scanChoices = self.sessionScanChoices(record)
+        scanActions = {}
+        if scanChoices is not None:
+            menu.addSeparator()
+            if not scanChoices:
+                reading = menu.addAction("Reading the session's scans…")
+                reading.setEnabled(False); reading.setToolTip("Right-click again in a moment to view them")
+            for text, tip, scanIndices in scanChoices:
+                action = menu.addAction(text); action.setToolTip(tip)
+                action.setEnabled(scanIndices is not None)
+                if scanIndices is not None: scanActions[action] = scanIndices
         # Apply action…, set apart: one action from PGL's action collections, run on the session as a pipeline is
         menu.addSeparator()
         applyAction = menu.addAction("Apply action…")
@@ -11214,6 +11248,32 @@ class pglDatabaseViewer(QDialog):
         elif chosen is not None and chosen is deleteSession: self.deleteSessionFromMenu(record)
         elif chosen is not None and chosen is undeleteSession: self.askUndelete(record)
         elif chosen in qaActions: self.setSessionQA(record, qaActions[chosen])
+        elif chosen in scanActions: self.openScans(scanActions[chosen], sessionID=record["sessionID"])
+
+    # =====================================================================
+    def sessionScanChoices(self, record):
+        """A session's scans its menu offers to view: None for a session without MRI; [] while its scans are read (started here);
+        else [(text, tooltip, scanIndices: None while not known)], each only when there is one: "View linked scans…" (those matched
+        to runs), "All scans…" and "Alignment scan…" (pglMRI.getAlignmentScan, read from the loaded session, started here)."""
+        sessionID = record["sessionID"]
+        if "mri" not in (record.get("modalities") or ()) or record.get("deleted"): return None
+        state = self.scanCache.get(sessionID)
+        if state is None or state.get("state") != "done":
+            # the alignment scan first: loadScans would ask for it only for the session whose runs are shown
+            self.loadAlignmentScan(sessionID, shown=False)
+            self.loadScans(sessionID)
+            return []
+        self.loadAlignmentScan(sessionID, shown=False)
+        scans = [scan["scanIndex"] for scan in state.get("scans", [])]
+        linked = sorted({scanIndex for scanIndex, _ in state.get("matches", [])})
+        choices = []
+        if linked: choices.append(("View linked scans…", f"Open the {len(linked)} scan{'s' if len(linked) != 1 else ''} linked to runs in the volume viewer", linked))
+        if scans: choices.append(("All scans…", f"Open all {len(scans)} of the session's MRI scans in the volume viewer", scans))
+        if sessionID not in self.alignmentScanCache: choices.append(("Alignment scan…", "Finding the alignment scan: right-click again in a moment", None))
+        elif (self.alignmentScanCache[sessionID] or {}).get("alignment") is not None:
+            index = self.alignmentScanCache[sessionID]["alignment"]
+            choices.append(("Alignment scan…", f"Open the alignment scan (scan {index}) in the volume viewer", [index]))
+        return choices
 
     # =====================================================================
     def applyPipeline(self, record):

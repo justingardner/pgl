@@ -449,10 +449,10 @@ class _pglCanonicalSession:
         reference = pglDatabase._getBoundCheckpointReference(session)
         settingsName = reference["databaseName"] if reference is not None else None
         pglMessages.message(f"Loading checkpoint {sessionID}, which has the canonical anatomy" + (f", from the {settingsName} database" if settingsName else ""))
-        loaded = pglDatabase.loadSession(sessionID, settingsName=settingsName)
-        if loaded is None:
-            raise ValueError(f"Checkpoint {sessionID} could not be loaded" + (f" from the {settingsName} database" if settingsName else "") + ". Check canonicalSessionID.")
-        return loaded
+        # in this session's database (its UUID checked)
+        from .pglMRI import pglMRI
+        return pglMRI._loadReferencedSession({"sessionID": sessionID, "databaseName": settingsName, "databaseID": reference["databaseID"] if reference is not None else None},
+                                             "with the canonical anatomy (canonicalSessionID)")
 
     # ==============================================================
     @staticmethod
@@ -4942,7 +4942,8 @@ end
             self._productID = product["productID"]
             # Each scan's sform: R·its qform, in its current header (the one place a scan's position is read from), with the canonical
             # anatomy it places the scan in (pglMRIScan.getCanonical), so ROIs on that anatomy are placed in it
-            placedIn = {"anatomyProductID": products["anatomy"].productID, "sessionID": anatomyRecord["sessionID"], "databaseName": anatomyRecord["databaseName"]}
+            placedIn = {"anatomyProductID": products["anatomy"].productID, "sessionID": anatomyRecord["sessionID"], "databaseName": anatomyRecord["databaseName"],
+                        "databaseID": anatomyRecord["databaseID"]}
             applied, unplaced = [], []
             for scanIndex, eachScan in enumerate(session.mri.scans):
                 qform = eachScan.getTransforms()["qform"]
@@ -5110,7 +5111,6 @@ end
         def _run(self, session):
             from pathlib import Path
 
-            import matplotlib
             import nibabel as nib
             import numpy as np
 
@@ -5141,7 +5141,8 @@ end
             # Each area of each hemisphere: the vertices of the canonical anatomy's surfaces neuropythy gives that area. They are kept as
             # vertices; their voxels in a scan are computed when asked for (pglMRIROI.getScanCoords), at the depth and shares asked for
             from .pglMRI import pglMRI, pglMRIROI, pglMRISurface
-            hues = matplotlib.colormaps["hsv"](np.linspace(0, 1, len(pglNeuropythy.bensonAreas), endpoint=False))[:, :3]
+            # each area in its family's colors (the early visual areas, VO, LO, TO: pglMRIROI.COLOR_GROUPS)
+            def areaColor(area): return [round(float(value), 4) for value in pglMRIROI.schemeColor(area, pglMRIROI.groupOf(area))]
             arrays, records, surfaces = {}, {}, {}
             transforms = pglMRI._anatomyTransforms(products["anatomy"])
             for hemi, (prefix, side) in self.hemispheres.items():
@@ -5154,7 +5155,7 @@ end
                     if not len(vertices): continue
                     name = f"{prefix}{area}"
                     arrays[f"{name}.{hemi}"] = vertices
-                    records[name] = {"type": "vertices", "label": f"{area} ({side})", "area": area, "hemisphere": side, "color": [round(float(value), 4) for value in hues[number - 1]],
+                    records[name] = {"type": "vertices", "label": f"{area} ({side})", "area": area, "hemisphere": side, "colorGroup": pglMRIROI.groupOf(area), "color": areaColor(area),
                                      "vertexCount": {hemi: int(len(vertices))}, "file": "rois.npz"}
             if not records: raise ValueError("neuropythy labeled no visual areas on the anatomy.")
             hemisphereRecords = dict(records)
@@ -5165,7 +5166,8 @@ end
                 sides = [f"{prefix}{area}" for prefix, _ in self.hemispheres.values() if f"{prefix}{area}" in records]
                 if not sides: continue
                 if len(sides) == 2:
-                    ordered[area] = {"type": "vertices", "label": f"{area} (both hemispheres)", "area": area, "hemisphere": "both", "color": records[sides[0]]["color"], "combines": sides,
+                    ordered[area] = {"type": "vertices", "label": f"{area} (both hemispheres)", "area": area, "hemisphere": "both", "colorGroup": records[sides[0]]["colorGroup"],
+                                     "color": records[sides[0]]["color"], "combines": sides,
                                      "vertexCount": {hemi: count for name in sides for hemi, count in records[name]["vertexCount"].items()}}
                 for name in sides: ordered[name] = records[name]
             records = ordered
@@ -5327,9 +5329,8 @@ end
             anatomyRecord = metadata["anatomy"]
             anatomySession = session
             if anatomyRecord.get("sessionID") is not None:
-                from .pglDatabase import pglDatabase
-                anatomySession = pglDatabase.loadSession(anatomyRecord["sessionID"], settingsName=anatomyRecord.get("databaseName"))
-                if anatomySession is None: raise ValueError(f"checkpoint {anatomyRecord['sessionID']}, with the canonical anatomy, could not be loaded.")
+                from .pglMRI import pglMRI
+                anatomySession = pglMRI._loadReferencedSession(anatomyRecord, "with the canonical anatomy")
             anatomy = anatomySession.getProduct(productID=anatomyRecord["productIDs"]["anatomy"])
             backdrop = anatomy.getFile("mri/T1.mgz" if "mri/T1.mgz" in anatomy.listArtifacts() else "mri/orig.mgz", cacheDirectory=cacheDirectory)
             areas = product.getFile("mri/benson14_varea.mgz", cacheDirectory=cacheDirectory)

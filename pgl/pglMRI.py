@@ -1796,11 +1796,14 @@ class pglMRIScan(pglTraitSettings):
     def getCanonical(self):
         """Information: The canonical anatomy this scan is placed in, or None.
 
-        Returns a copy of {anatomyProductID, sessionID, databaseName, form}:
-        anatomyProductID is the canonical anatomy's product (FreeSurfer's
-        orig.mgz, whose scanner RAS is canonical space), sessionID and
-        databaseName the checkpoint holding it (None for the session
-        holding it), and form which of the scan's transforms
+        Returns a copy of {anatomyProductID, sessionID, databaseName,
+        databaseID, form}: anatomyProductID is the canonical anatomy's
+        product (FreeSurfer's orig.mgz, whose scanner RAS is canonical
+        space), sessionID, databaseName and databaseID the checkpoint
+        holding it and its database (the settings name it was loaded with,
+        and the database's UUID, which identifies it wherever the session
+        is exported; all None for the session holding it, and databaseID
+        absent from records made before it was recorded), and form which of the scan's transforms
         (getTransforms) maps its voxels into canonical space: "sform" after
         pglActionsMRI.mriAlignToCanonical (setSform), "qform" in the
         session holding the canonical anatomy (pglMRI.setCanonicalSession).
@@ -1817,10 +1820,10 @@ class pglMRIScan(pglTraitSettings):
     @staticmethod
     def _checkCanonical(record):
         """Raise ValueError unless record is a scan's canonical record (getCanonical)."""
-        if (type(record) is not dict or set(record) - {"anatomyProductID", "sessionID", "databaseName", "form"} or type(record.get("anatomyProductID")) is not str
+        if (type(record) is not dict or set(record) - {"anatomyProductID", "sessionID", "databaseName", "databaseID", "form"} or type(record.get("anatomyProductID")) is not str
                 or not record["anatomyProductID"] or record.get("form") not in ("sform", "qform") or type(record.get("sessionID")) not in (int, type(None))
-                or type(record.get("databaseName")) not in (str, type(None))):
-            raise ValueError("A scan's canonical anatomy names its anatomy product (anatomyProductID), the checkpoint holding it (sessionID, databaseName; None for this session) and which transform maps the scan into it (form: sform or qform).")
+                or type(record.get("databaseName")) not in (str, type(None)) or type(record.get("databaseID")) not in (str, type(None))):
+            raise ValueError("A scan's canonical anatomy names its anatomy product (anatomyProductID), the checkpoint holding it and its database (sessionID, databaseName, databaseID: the database's UUID; None for this session) and which transform maps the scan into it (form: sform or qform).")
 
     # ========================================================================
     def _setCanonical(self, record):
@@ -2074,6 +2077,19 @@ class pglMRI(pglActionable, pglHelp):
         return next((index for index, scan in enumerate(self.scans) if scan.uuid == self.alignmentScan), None)
 
     # ========================================================================
+    def getCanonicalScan(self):
+        """Information: The zero-based index of the scan the canonical anatomy was reconstructed from, when this session holds it, else None.
+
+        Only a session that is itself canonical (getCanonicalSession is set and
+        it is not aligned to another session's anatomy) has one: its record's
+        scanUUID, as an index. None also when that scan is no longer in the
+        session.
+        """
+        if not self._holdsCanonical(): return None
+        scanUUID = self.canonicalSession.get("scanUUID")
+        return next((index for index, scan in enumerate(self.scans) if scan.uuid == scanUUID), None)
+
+    # ========================================================================
     def getCanonicalSession(self):
         """Information: The reconstruction that makes this the canonical session (the one other sessions align to), or None.
 
@@ -2132,7 +2148,7 @@ class pglMRI(pglActionable, pglHelp):
         current = scan.getCanonical()
         matched = self.canonicalSession is not None and (self.canonicalSession.get("scannerMatch") or {}).get("match") is True
         if matched and self.anatomyAlignment is None and scan.getTransforms()["qform"] is not None:
-            scan._setCanonical({"anatomyProductID": self.canonicalSession["productIDs"]["anatomy"], "sessionID": None, "databaseName": None, "form": "qform"})
+            scan._setCanonical({"anatomyProductID": self.canonicalSession["productIDs"]["anatomy"], "sessionID": None, "databaseName": None, "databaseID": None, "form": "qform"})
         elif current is not None and current.get("form") == "qform":
             scan._setCanonical(None)
 
@@ -3196,16 +3212,34 @@ class pglMRI(pglActionable, pglHelp):
         if self.anatomyAlignment is None: return None
         anatomy = self.anatomyAlignment["anatomy"]
         if anatomy.get("sessionID") is None: return self._getSession(), anatomy["productIDs"]
-        key = (anatomy.get("databaseName"), anatomy["sessionID"])
+        key = (anatomy.get("databaseID") or anatomy.get("databaseName"), anatomy["sessionID"])
         session = pglMRI._canonicalCheckpoints.pop(key, None)
-        if session is None:
-            from .pglDatabase import pglDatabase
-            session = pglDatabase.loadSession(anatomy["sessionID"], settingsName=anatomy.get("databaseName"))
-            if session is None: raise ValueError(f"Checkpoint {anatomy['sessionID']}, with the canonical anatomy, could not be loaded.")
+        if session is None: session = pglMRI._loadReferencedSession(anatomy, "with the canonical anatomy")
         # the most recently used last; the oldest beyond two go
         pglMRI._canonicalCheckpoints[key] = session
         for old in list(pglMRI._canonicalCheckpoints)[:-2]: pglMRI._canonicalCheckpoints.pop(old, None)
         return session, anatomy["productIDs"]
+
+    # =====================================================================
+    @staticmethod
+    def _loadReferencedSession(reference, what):
+        """The checkpoint a record names ({sessionID, databaseName, databaseID}, as getAnatomyAlignment's anatomy), loaded: the one way a
+        session named in another is loaded. It loads with the database settings named databaseName, and must then be in the database
+        recorded (databaseID, the database's UUID; records made before it was recorded are not checked), so a settings name that now
+        means another database is not taken for it. what says what the checkpoint holds, for the error (e.g. "with the canonical
+        anatomy"). Raises ValueError when it cannot be loaded or is in another database."""
+        from .pglDatabase import pglDatabase
+
+        sessionID, databaseName, databaseID = reference["sessionID"], reference.get("databaseName"), reference.get("databaseID")
+        where = f" from the {databaseName} database" if databaseName else ""
+        session = pglDatabase.loadSession(sessionID, settingsName=databaseName)
+        if session is None: raise ValueError(f"Checkpoint {sessionID}, {what}, could not be loaded{where}.")
+        if databaseID is not None:
+            loaded = pglDatabase._getBoundCheckpointReference(session)
+            if loaded is None or loaded["databaseID"] != databaseID:
+                raise ValueError(f"Checkpoint {sessionID}{where} is in another database (UUID {loaded['databaseID'] if loaded else 'unknown'}) than the one "
+                                 f"recorded (UUID {databaseID}), so it is not the checkpoint {what}. Use the database settings for the database with UUID {databaseID}.")
+        return session
 
     # =====================================================================
     def _canonicalAnatomyProducts(self):
@@ -9166,6 +9200,82 @@ class pglMRIROI:
     @property
     def color(self): return tuple(self._info.get("color", (1.0, 0.0, 0.0)))
 
+    # ---- color groups: ROIs of a family of areas (the early visual areas, LO1 and LO2, ...) colored in related shades
+    # well-known families of visual areas, each area's color in its family's scheme (ROIs named for them, by their area or their
+    # name without its hemisphere, take these: colorGroup, groupColor)
+    COLOR_GROUPS = {
+        "early visual": {"V1": "#4c78db", "V2": "#59a5e8", "V3": "#45c4d9", "V3a": "#8b8fe8", "V3b": "#b39deb", "V3ab": "#9f96ea", "hV4": "#5bbe73"},
+        "ventral occipital": {"VO1": "#c066c9", "VO2": "#de9ae3"},
+        "lateral occipital": {"LO1": "#f2a541", "LO2": "#f7c873"},
+        "temporal occipital": {"TO1": "#e8606f", "TO2": "#f29bb0"},
+    }
+    # the base colors of groups recorded with ROIs (colorGroup) that are not above, in turn; each member is a shade of its group's
+    GROUP_HUES = ("#4c78db", "#f2a541", "#e8606f", "#c066c9", "#5bbe73", "#45c4d9", "#e0c341")
+
+    # ========================================================================
+    @staticmethod
+    def stem(name, hemisphere=None):
+        """An ROI's name without its hemisphere (lV1 and rV1 are V1; lh.V1 and V1_rh too), so ROIs of both hemispheres can be paired.
+
+        The hemisphere recorded with the ROI (left or right) tells a prefix l or
+        r from a name that begins with one (lLO1 is LO1, but LO1 stays LO1).
+        """
+        import re
+
+        hemisphere = str(hemisphere or "").lower()
+        stripped = re.sub(r"^(?:lh|rh|left|right)[._-]|[._-](?:lh|rh|left|right)$", "", name, flags=re.IGNORECASE)
+        if stripped != name: return stripped
+        if hemisphere in ("left", "right") and len(name) > 1 and name[0] == hemisphere[0]: return name[1:]
+        if not hemisphere and re.match(r"^[lr][A-Z0-9]", name): return name[1:]
+        return name
+
+    # ========================================================================
+    @property
+    def area(self):
+        """The area the ROI is of, both hemispheres alike: the one recorded with it (e.g. by mriBensonAtlas), else its name without its hemisphere (stem)."""
+        return self._info.get("area") or self.stem(self.name, self.hemisphere)
+
+    # ========================================================================
+    @property
+    def colorGroup(self):
+        """The family of areas the ROI is colored with (e.g. "early visual"), or None: the one recorded with it (colorGroup), else the
+        well-known family (COLOR_GROUPS) its area is in."""
+        return self._info.get("colorGroup") or pglMRIROI.groupOf(self.area)
+
+    # ========================================================================
+    @property
+    def groupColor(self):
+        """The ROI's color in its family's scheme, (r, g, b) from 0 to 1, or None without a colorGroup (pglMRIROI.schemeColor; the
+        members of a recorded group not in COLOR_GROUPS are its product's ROIs of that group, in order)."""
+        group = self.colorGroup
+        if group is None: return None
+        rois = self.product.metadata.get("rois") or {}
+        groups = list(dict.fromkeys(info.get("colorGroup") for info in rois.values() if info.get("colorGroup") and info.get("colorGroup") not in pglMRIROI.COLOR_GROUPS))
+        members = list(dict.fromkeys(info.get("area") or self.stem(key, info.get("hemisphere")) for key, info in rois.items() if info.get("colorGroup") == group))
+        return pglMRIROI.schemeColor(self.area, group, members=members, groupIndex=groups.index(group) if group in groups else 0)
+
+    # ========================================================================
+    @staticmethod
+    def groupOf(area):
+        """The well-known family of areas (COLOR_GROUPS) an area is in (ignoring case), or None."""
+        key = str(area or "").lower()
+        return next((group for group, colors in pglMRIROI.COLOR_GROUPS.items() if key in (name.lower() for name in colors)), None)
+
+    # ========================================================================
+    @staticmethod
+    def schemeColor(area, group, members=(), groupIndex=0):
+        """An area's color in its group's scheme, (r, g, b) from 0 to 1: its color in COLOR_GROUPS, else a shade of the group's base
+        color (COLOR_GROUPS' first, or GROUP_HUES[groupIndex] for another group), lighter the later it is in members."""
+        from matplotlib.colors import to_rgb
+
+        colors = {name.lower(): color for name, color in pglMRIROI.COLOR_GROUPS.get(group, {}).items()}
+        if str(area).lower() in colors: return tuple(round(value, 4) for value in to_rgb(colors[str(area).lower()]))
+        base = np.asarray(to_rgb(next(iter(colors.values())) if colors else pglMRIROI.GROUP_HUES[groupIndex % len(pglMRIROI.GROUP_HUES)]))
+        members = list(members) or [area]
+        rank = members.index(area) if area in members else len(members)
+        mix = 0.55 * rank / max(len(members), 1)
+        return tuple(round(float(value), 4) for value in base + (1 - base) * mix)
+
     @property
     def roiType(self):
         """"vertices" (of the canonical anatomy's surfaces) or "voxels" (of a grid)."""
@@ -9196,12 +9306,12 @@ class pglMRIROI:
 
     @property
     def canonical(self):
-        """The canonical anatomy the ROI is on: {anatomyProductID, surfacesProductID, sessionID, databaseName} (the checkpoint holding it;
-        sessionID None for the session that made the ROI), from its product's anatomy record; None when that is not recorded."""
+        """The canonical anatomy the ROI is on: {anatomyProductID, surfacesProductID, sessionID, databaseName, databaseID} (the checkpoint
+        holding it and its database's UUID; None for the session that made the ROI), from its product's anatomy record; None when that is not recorded."""
         anatomy = self.product.metadata.get("anatomy") or {}
         productIDs = anatomy.get("productIDs") or {}
         if not productIDs.get("anatomy"): return None
-        return {"anatomyProductID": productIDs["anatomy"], "surfacesProductID": productIDs.get("surfaces"), "sessionID": anatomy.get("sessionID"), "databaseName": anatomy.get("databaseName")}
+        return {"anatomyProductID": productIDs["anatomy"], "surfacesProductID": productIDs.get("surfaces"), "sessionID": anatomy.get("sessionID"), "databaseName": anatomy.get("databaseName"), "databaseID": anatomy.get("databaseID")}
 
     # ========================================================================
     def _stored(self):
@@ -9698,10 +9808,12 @@ class pglMRIROI:
             entry = product.getProducingAction()
         made = None if entry is None else {"action": entry.actionName, "version": entry.actionVersion, "date": entry.runDateTime}
         simple = (str, int, float, bool)
-        skip = {"schemaVersion", "label", "hemisphere", "color", "voxelCount", "file", "group", "command", "type"}
+        skip = {"schemaVersion", "label", "hemisphere", "color", "voxelCount", "file", "group", "command", "type", "area", "colorGroup"}
         details = {key: value for source in (product.metadata, self._info) for key, value in source.items() if isinstance(value, simple) and key not in skip}
         canonical = self.canonical or {}
+        groupColor = self.groupColor
         record = {"group": self.group, "name": self.name, "label": self.label, "hemisphere": self.hemisphere, "color": list(self.color), "roiType": self.roiType,
+                  "area": self.area, "colorGroup": self.colorGroup, "groupColor": None if groupColor is None else list(groupColor),
                   "anatomyProductID": canonical.get("anatomyProductID"), "surfacesProductID": canonical.get("surfacesProductID"), "combines": self.combines,
                   "productID": self.productID, "productName": product.name, "productLabel": product.label, "made": made, "details": details}
         if self.roiType == "voxels":
