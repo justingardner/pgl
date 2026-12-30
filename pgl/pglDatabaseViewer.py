@@ -28,7 +28,7 @@ from datetime import datetime
 from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QRegularExpression, QSettings, QSize, Qt, QSignalBlocker, Signal, Slot, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRegularExpressionValidator, QTextDocument
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsLineItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
     QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
     QMenu, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
@@ -1561,6 +1561,8 @@ class _pglPinnedTop:
     def initPinned(self):
         # the items pinned, each with its place (y) at the top of the drawing; the band behind them, and its height
         self.pinned, self.pinnedBand, self.pinnedBottom = [], None, 0.0
+        # the band's width (None: across the drawing), for items pinned over one column (a pipeline's steps)
+        self.pinnedWidth = None
         self.verticalScrollBar().valueChanged.connect(self.placePinned)
         # what is drawn (e.g. ("runs", sessionID)), and where each drawing was last scrolled to (keepScroll)
         self.drawnWhat, self.scrollPlaces = None, {}
@@ -1590,7 +1592,7 @@ class _pglPinnedTop:
     # =====================================================================
     def clearPinned(self):
         """Forget the items pinned (before the scene is cleared, which deletes them)."""
-        self.pinned, self.pinnedBand, self.pinnedBottom = [], None, 0.0
+        self.pinned, self.pinnedBand, self.pinnedBottom, self.pinnedWidth = [], None, 0.0, None
 
     # =====================================================================
     def pinTop(self, items, gap=None):
@@ -1618,7 +1620,7 @@ class _pglPinnedTop:
     def placePinnedAt(self, offset):
         if not self.pinned: return
         for item, y in self.pinned: item.setY(y + offset)
-        width = max(self.scene().sceneRect().right(), self.mapToScene(self.viewport().rect().topRight()).x())
+        width = self.pinnedWidth or max(self.scene().sceneRect().right(), self.mapToScene(self.viewport().rect().topRight()).x())
         self.pinnedBand.setRect(0, offset, width, self.pinnedBottom)
         # only once something has scrolled under it (at the top it would clip the first row's edge)
         self.pinnedBand.setVisible(offset > 0)
@@ -2407,8 +2409,9 @@ class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
         self.placePinned()
 
     # =====================================================================
-    def addArrow(self, points, color, width=1.4):
-        """A line through points (behind the boxes) with an arrowhead at the last, pointing along the last segment."""
+    def addArrow(self, points, color, width=1.4, parent=None):
+        """A line through points (behind the boxes) with an arrowhead at the last, pointing along the last segment; in parent's
+        coordinates, as its child, if given (e.g. a pipeline's steps column)."""
         path = QPainterPath(points[0])
         for point in points[1:-1]: path.lineTo(point)
         tip, before = points[-1], points[-2]
@@ -2419,11 +2422,13 @@ class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
         path.lineTo(tip.x() - 6 * ux, tip.y() - 6 * uy)
         line = QGraphicsPathItem(path)
         line.setPen(QPen(color, width)); line.setZValue(-1)
-        self.scene().addItem(line)
+        if parent is not None: line.setParentItem(parent)
+        else: self.scene().addItem(line)
         back = QPointF(tip.x() - 7 * ux, tip.y() - 7 * uy)
         head = QGraphicsPolygonItem(QPolygonF([tip, QPointF(back.x() - 4 * uy, back.y() + 4 * ux), QPointF(back.x() + 4 * uy, back.y() - 4 * ux)]))
         head.setPen(QPen(Qt.NoPen)); head.setBrush(color); head.setZValue(-1)
-        self.scene().addItem(head)
+        if parent is not None: head.setParentItem(parent)
+        else: self.scene().addItem(head)
 
     # =====================================================================
     def setHistory(self, entries, edits=None, selected=None, what=None):
@@ -2732,9 +2737,13 @@ class _pglCatalogGraph(_pglHistoryGraph):
     off the run order slotCleared(its index). Its Save and Revert buttons
     above the runs send buttonPressed("save") and buttonPressed("revert").
 
-    setPipeline draws a pipeline being edited: the actions of an action
-    collection (chosen in a dropdown, which sends menuChosen(its choice)),
-    and beside them the pipeline's steps, ending with a dashed box. Dragging
+    setPipeline draws a pipeline being edited: its steps in the first
+    column, ending with a dashed box, under the back box and Save and Revert
+    (scrolled up and down on their own); and beside them the actions of an
+    action collection (chosen in a dropdown, which sends menuChosen(its
+    choice)), which do not scroll up and down but fill as many columns as
+    the view's height needs (again as it is resized), scrolled left and right
+    behind the steps' column. Dragging
     an action onto a step or the dashed box sends slotDropped(("action",
     (collection, name)), that step's index), and a step onto another
     slotDropped(("step", its index), the other's index). Dropping either on
@@ -2767,6 +2776,10 @@ class _pglCatalogGraph(_pglHistoryGraph):
         self.dragSource, self.dragItem, self.dragStart, self.dragGhost, self.dragOffset, self.dropSlot = None, None, None, None, None, None
         # the kinds of box a drag can drop on (a session plan's runs; a pipeline's steps and the box after them)
         self.dropTypes = ()
+        # a pipeline being edited (setPipeline): its steps' column and the actions' columns, laid out again as the view is resized
+        self.flow = None
+        self.horizontalScrollBar().valueChanged.connect(self.placeFlow)
+        self.verticalScrollBar().valueChanged.connect(self.placeFlow)
 
     # =====================================================================
     def contextMenuEvent(self, event):
@@ -2783,6 +2796,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
         """Clear the boxes (ending any drag: the boxes it was of are gone) and show text instead."""
         if self.dragGhost is not None: QApplication.restoreOverrideCursor()
         self.dragSource, self.dragItem, self.dragGhost, self.dropSlot = None, None, None, None
+        self.flow = None
         super().showMessage(text)
 
     # =====================================================================
@@ -2844,7 +2858,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
                 self.dragGhost.setAcceptHoverEvents(False)
                 self.dragGhost.setOpacity(0.75)
                 self.dragGhost.setZValue(_pglPinnedTop.PINNEDZ + 10)
-                self.dragOffset = self.mapToScene(self.dragStart) - self.dragItem.pos()
+                self.dragOffset = self.mapToScene(self.dragStart) - self.dragItem.scenePos()
                 self.scene().addItem(self.dragGhost)
                 QApplication.setOverrideCursor(Qt.ClosedHandCursor)
             if self.dragGhost is not None:
@@ -2905,28 +2919,179 @@ class _pglCatalogGraph(_pglHistoryGraph):
 
     # =====================================================================
     def setPipeline(self, actions, steps, *, back, heading, menu, actionsHeading, stepsHeading, changed=False, selected=None):
-        """A pipeline being edited: a dropdown (menu: (text, tooltip, choices as
-        (text, value), the value chosen)) over the actions of the collection
-        chosen (actions: _pglActionClassBox, or text for a group's heading), to
-        drag beside them into its steps (steps: _pglStepBox, then a dashed
-        _pglSlotBox for the next), with arrows from each to the next. Back,
-        heading, Save and Revert are as for setSessionPlan.
+        """A pipeline being edited. The first column: the back box (back: (text,
+        tooltip)), the heading (the pipeline's name) under it, Save (green, once
+        changed) and Revert, and the pipeline's steps (steps: _pglStepBox, then a dashed _pglSlotBox
+        for the next) with arrows from each to the next; it scrolls up and down,
+        its top rows staying in view. Beside it: a dropdown (menu: (text,
+        tooltip, choices as (text, value), the value chosen)) over the actions of
+        the collection chosen (actions: _pglActionClassBox, or text for a group's
+        heading), to drag into the steps. They do not scroll up and down, but run
+        on into further columns where the view is too short (laid out again as it
+        is resized: flowActions), and scroll left and right behind the first
+        column. Selects the box whose key is selected.
         """
-        menuBox = _pglMenuBox(self.SESSIONWIDTH, menu[0], menu[1])
+        self.showMessage("")
+        width, x = self.SESSIONWIDTH, self.MARGIN
+        # the steps' column: kept at the left as the view scrolls left and right (placeFlow), over the actions scrolled behind it
+        column = QGraphicsRectItem()
+        column.setPen(QPen(Qt.NoPen))
+        column.setZValue(2)
+        self.scene().addItem(column)
+        # the actions: in a frame kept in view (placeFlow) right of the steps' column, which hides (and stops clicks and hovers on)
+        # what scrolls out of it; inside it, the actions scroll left and right, but not up and down
+        frame = QGraphicsRectItem()
+        frame.setPen(QPen(Qt.NoPen))
+        frame.setFlag(QGraphicsItem.ItemClipsChildrenToShape)
+        self.scene().addItem(frame)
+        content = QGraphicsRectItem(frame)
+        content.setPen(QPen(Qt.NoPen))
+        # a line between the steps' column and the actions, kept in view with the frame
+        divider = QGraphicsLineItem(frame)
+        divider.setPen(QPen(QColor("#3a3d42"), 1))
+
+        def addText(text, color, left, top, parent, elide=None):
+            item = QGraphicsSimpleTextItem(text, parent)
+            item.setBrush(QColor(color))
+            if elide is not None:
+                shown = QFontMetrics(item.font()).elidedText(text, Qt.ElideRight, int(elide))
+                if shown != text: item.setText(shown); item.setToolTip(text)
+            item.setPos(left + 2, top)
+            return item
+
+        # the first column's top rows, staying in view as its steps scroll: the back box, the pipeline's name, Save and Revert,
+        # and the steps' heading
+        y = self.MARGIN
+        backBox = _pglBackBox(*back)
+        backBox.WIDTH = width
+        backBox.setParentItem(column); backBox.setPos(x, y)
+        y += backBox.HEIGHT + self.VGAP + 4
+        title = addText(heading, "#eaecef", x, y, column, elide=width - 4)
+        y += title.boundingRect().height() + self.VGAP
+        half, what = (width - self.VGAP) / 2, "the pipeline"
+        buttons = (_pglButtonBox("save", "Save", f"Save {what} in the database" if changed else f"{what.capitalize()} is saved", half, enabled=changed, highlighted=changed),
+                   _pglButtonBox("revert", "Revert", f"Go back to {what} as saved" if changed else f"{what.capitalize()} is as saved", half, enabled=changed))
+        for index, button in enumerate(buttons):
+            button.HEIGHT = backBox.HEIGHT
+            button.setParentItem(column); button.setPos(x + index * (half + self.VGAP), y)
+        y += backBox.HEIGHT + self.VGAP + 4
+        stepsTitle = addText(stepsHeading, "#9aa0a6", x, y, column, elide=width - 4)
+        y += stepsTitle.boundingRect().height() + self.VGAP
+        pinned = [backBox, title, *buttons, stepsTitle]
+
+        # the steps: down from each to the next, with a _pglGapTarget over each arrow (at the index of the step below)
+        previous = None
+        for box in steps:
+            box.WIDTH = width
+            box.setParentItem(column); box.setPos(x, y)
+            if box.key is not None and box.key == selected: box.setSelected(True)
+            if previous is not None:
+                middle = x + width / 2
+                self.addArrow([QPointF(middle, previous.y() + previous.HEIGHT), QPointF(middle, y - 1)], QColor("#8b9099"), parent=column)
+                gap = _pglGapTarget(box.index, width, y - previous.y() - previous.HEIGHT)
+                gap.setParentItem(column); gap.setPos(x, previous.y() + previous.HEIGHT)
+            previous = box
+            y += box.HEIGHT + self.STEP
+        stepsBottom = y
+
+        # the actions' heading and dropdown, at the top of the second column
+        left = x + width + self.COLUMNGAP
+        top = self.MARGIN
+        item = addText(actionsHeading, "#9aa0a6", left, top, content, elide=width - 4)
+        top += item.boundingRect().height() + self.VGAP
+        menuBox = _pglMenuBox(width, menu[0], menu[1])
         menuBox.choices, menuBox.current = menu[2], menu[3]
-        self.setColumns([menuBox] + list(actions), steps, back=back, heading=heading, leftHeading=actionsHeading, rightHeading=stepsHeading,
-                        changed=changed, what="the pipeline", selected=selected, gaps=True)
+        menuBox.setParentItem(content); menuBox.setPos(left, top)
+        top += menuBox.HEIGHT + self.VGAP + 4
+        # the actions, and each group's heading (with a line above it, but for the first in a column)
+        pieces = []
+        for piece in actions:
+            if isinstance(piece, str):
+                line = QGraphicsLineItem(0, 0, width, 0, content)
+                line.setPen(QPen(QColor("#5f6368"), 1)); line.setZValue(-1)
+                pieces.append(("heading", addText(piece, "#9aa0a6", 0, 0, content), line))
+                continue
+            piece.WIDTH = width
+            piece.setParentItem(content)
+            if piece.key is not None and piece.key == selected: piece.setSelected(True)
+            pieces.append(("box", piece, None))
+        self.flow = dict(column=column, frame=frame, content=content, divider=divider, pieces=pieces, left=left, top=top,
+                         frameLeft=x + width + self.COLUMNGAP / 2, stepsBottom=stepsBottom, right=left + width, height=None)
+        self.pinTop(pinned)
+        # the band behind the pinned rows covers the steps' column only, moving with it
+        self.pinnedWidth = self.flow["frameLeft"]
+        self.pinnedBand.setParentItem(column)
         self.dropTypes = (_pglSlotBox, _pglStepBox, _pglGapTarget)
+        self.flowActions()
 
     # =====================================================================
-    def setColumns(self, left, right, *, back, heading, leftHeading, rightHeading, add=None, changed=False, what="the changes", selected=None, gaps=False):
+    def flowActions(self):
+        """Lay out a pipeline's actions (setPipeline) top to bottom in columns as tall as the view, starting another where the
+        next would not fit (a group's heading with at least its first action), then size the drawing to them and the steps."""
+        flow = self.flow
+        height = self.viewport().height()
+        flow["height"] = height
+        bottom = max(height - self.MARGIN, flow["top"] + 1)
+        x, y, columnTop = flow["left"], flow["top"], flow["top"]
+        for index, (kind, item, line) in enumerate(flow["pieces"]):
+            if kind == "heading":
+                below = flow["pieces"][index + 1][1] if index + 1 < len(flow["pieces"]) and flow["pieces"][index + 1][0] == "box" else None
+                need = 8 + item.boundingRect().height() + 2 + self.VGAP + (below.HEIGHT if below is not None else 0)
+                if y + need > bottom and y > columnTop: x, y = x + self.SESSIONWIDTH + self.HGAP / 2, columnTop
+                # a line between groups, but none above a group heading a column
+                line.setVisible(y > columnTop)
+                if y > columnTop:
+                    line.setPos(x, y + 3)
+                    y += 8
+                item.setPos(x + 2, y + 2)
+                y += 2 + item.boundingRect().height() + self.VGAP
+                continue
+            if y + item.HEIGHT > bottom and y > columnTop: x, y = x + self.SESSIONWIDTH + self.HGAP / 2, columnTop
+            item.setPos(x, y)
+            y += item.HEIGHT + self.VGAP
+        flow["right"] = x + self.SESSIONWIDTH
+        self.fitScene()
+
+    # =====================================================================
+    def fitScene(self):
+        """For a pipeline being edited: scroll left and right over the actions' columns, and up and down over the steps."""
+        if self.flow is None: return super().fitScene()
+        self.scene().setSceneRect(QRectF(0, 0, self.flow["right"] + self.MARGIN, self.flow["stepsBottom"] + self.MARGIN))
+        self.placePinned()
+        self.placeFlow()
+
+    # =====================================================================
+    def placeFlow(self, *_):
+        """Keep a pipeline's steps' column at the left as the view scrolls left and right, and its actions at the top as it scrolls
+        up and down, in the frame right of the steps that hides those scrolled behind them."""
+        flow = self.flow
+        if flow is None: return
+        corner = self.mapToScene(0, 0)
+        scrollX, scrollY = max(0.0, corner.x()), max(0.0, corner.y())
+        viewport = self.viewport().size()
+        sceneHeight = max(self.scene().sceneRect().height(), viewport.height())
+        flow["column"].setX(scrollX)
+        flow["column"].setRect(0, 0, flow["frameLeft"], sceneHeight)
+        flow["frame"].setPos(scrollX, scrollY)
+        flow["frame"].setRect(flow["frameLeft"], 0, max(0, viewport.width() - flow["frameLeft"]), viewport.height())
+        flow["content"].setPos(-scrollX, 0)
+        flow["divider"].setLine(flow["frameLeft"] + 0.5, 0, flow["frameLeft"] + 0.5, viewport.height())
+
+    # =====================================================================
+    def resizeEvent(self, event):
+        """A pipeline's actions fill columns as tall as the view: laid out again when its height changes."""
+        super().resizeEvent(event)
+        if self.flow is None: return
+        if self.viewport().height() != self.flow["height"]: self.flowActions()
+        else: self.placeFlow()
+
+    # =====================================================================
+    def setColumns(self, left, right, *, back, heading, leftHeading, rightHeading, add=None, changed=False, what="the changes", selected=None):
         """Two columns under a back box and heading: boxes to drag (left; text
         there is a group's heading), ending with a dashed box (add: (text,
         tooltip)) if given; and beside them the boxes they are dragged onto
-        (right), with arrows from each to the next (and, if gaps, a
-        _pglGapTarget over each arrow, at the index of the box below). Save
-        (green) and Revert, beside the back box, are enabled once what they
-        save is changed.
+        (right), with arrows from each to the next. Save (green) and Revert,
+        beside the back box, are enabled once what they save is changed.
         """
         self.showMessage("")
         x, y = self.MARGIN, self.MARGIN
@@ -2994,10 +3159,6 @@ class _pglCatalogGraph(_pglHistoryGraph):
             if previous is not None:
                 middle = rightX + box.WIDTH / 2
                 self.addArrow([QPointF(middle, previous.y() + previous.HEIGHT), QPointF(middle, y - 1)], QColor("#8b9099"))
-                if gaps:
-                    gap = _pglGapTarget(box.index, box.WIDTH, y - previous.y() - previous.HEIGHT)
-                    gap.setPos(rightX, previous.y() + previous.HEIGHT)
-                    self.scene().addItem(gap)
             previous = box
             y += box.HEIGHT + self.STEP
         self.pinTop(pinned)
