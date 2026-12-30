@@ -2920,8 +2920,8 @@ class _pglCatalogGraph(_pglHistoryGraph):
     # =====================================================================
     def setPipeline(self, actions, steps, *, back, heading, menu, actionsHeading, stepsHeading, changed=False, selected=None):
         """A pipeline being edited. The first column: the back box (back: (text,
-        tooltip)), the heading (the pipeline's name) under it, Save (green, once
-        changed) and Revert, and the pipeline's steps (steps: _pglStepBox, then a dashed _pglSlotBox
+        tooltip)), the heading (the pipeline's name) and the steps' heading under
+        it, Save (green, once changed) and Revert, and the pipeline's steps (steps: _pglStepBox, then a dashed _pglSlotBox
         for the next) with arrows from each to the next; it scrolls up and down,
         its top rows staying in view. Beside it: a dropdown (menu: (text,
         tooltip, choices as (text, value), the value chosen)) over the actions of
@@ -2959,15 +2959,17 @@ class _pglCatalogGraph(_pglHistoryGraph):
             item.setPos(left + 2, top)
             return item
 
-        # the first column's top rows, staying in view as its steps scroll: the back box, the pipeline's name, Save and Revert,
-        # and the steps' heading
+        # the first column's top rows, staying in view as its steps scroll: the back box, the pipeline's name, the steps' heading,
+        # and Save and Revert
         y = self.MARGIN
         backBox = _pglBackBox(*back)
         backBox.WIDTH = width
         backBox.setParentItem(column); backBox.setPos(x, y)
         y += backBox.HEIGHT + self.VGAP + 4
         title = addText(heading, "#eaecef", x, y, column, elide=width - 4)
-        y += title.boundingRect().height() + self.VGAP
+        y += title.boundingRect().height() + 2
+        stepsTitle = addText(stepsHeading, "#9aa0a6", x, y, column, elide=width - 4)
+        y += stepsTitle.boundingRect().height() + self.VGAP
         half, what = (width - self.VGAP) / 2, "the pipeline"
         buttons = (_pglButtonBox("save", "Save", f"Save {what} in the database" if changed else f"{what.capitalize()} is saved", half, enabled=changed, highlighted=changed),
                    _pglButtonBox("revert", "Revert", f"Go back to {what} as saved" if changed else f"{what.capitalize()} is as saved", half, enabled=changed))
@@ -2975,9 +2977,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
             button.HEIGHT = backBox.HEIGHT
             button.setParentItem(column); button.setPos(x + index * (half + self.VGAP), y)
         y += backBox.HEIGHT + self.VGAP + 4
-        stepsTitle = addText(stepsHeading, "#9aa0a6", x, y, column, elide=width - 4)
-        y += stepsTitle.boundingRect().height() + self.VGAP
-        pinned = [backBox, title, *buttons, stepsTitle]
+        pinned = [backBox, title, stepsTitle, *buttons]
 
         # the steps: down from each to the next, with a _pglGapTarget over each arrow (at the index of the step below)
         previous = None
