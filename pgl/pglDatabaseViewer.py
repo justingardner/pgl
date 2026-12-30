@@ -1260,6 +1260,18 @@ class _pglActionRunBox(_pglBox):
         return f"Failed at {step}" if step else "Failed"
 
     # =====================================================================
+    @staticmethod
+    def runnerName(record):
+        """The action runner a run runs on, by its name (as the run recorded it: pglActionRunner.runnerName, in its configuration;
+        or, while being started here, startRun's); for a run that recorded none, its kind (This computer, Sherlock, or the computer)."""
+        if record.get("runnerName"): return record["runnerName"]
+        try: configuration = json.loads(record.get("configurationJSON") or "{}")
+        except (TypeError, ValueError): configuration = {}
+        if configuration.get("runnerName"): return configuration["runnerName"]
+        kind = configuration.get("runner") or record.get("runner")
+        return {"local": "This computer", "sherlock": "Sherlock"}.get(kind) or configuration.get("host") or kind or "this computer"
+
+    # =====================================================================
     @classmethod
     def tooltip(cls, record):
         if record["runID"] < 0:
@@ -1272,7 +1284,7 @@ class _pglActionRunBox(_pglBox):
                  f"Saves its result as checkpoint {record['checkpointName']!r}"]
         if record.get("resultSessionID") is not None:
             lines.append(f"Checkpoint {record['resultSessionID']} holds what is done" + (" so far" if record["condition"] in cls.ACTIVE else ", with the rest waiting to run"))
-        if record["host"]: lines.append(f"Running on {record['host']} (process {record['pid']})")
+        if record["host"]: lines.append(f"Running on {cls.runnerName(record)} ({record['host']}, process {record['pid']})")
         if record["error"]: lines.append(record["error"].splitlines()[0])
         if record.get("note"): lines.append(record["note"].splitlines()[0])
         lines.append("Click for its details" + (" and Cancel run…" if record["condition"] in cls.ACTIVE else ""))
@@ -4267,6 +4279,8 @@ class _pglActionRunView(QWidget):
         self.clock.timeout.connect(self.showTimes)
         self.clock.start()
         self.readingLog = False
+        # when what the log shows was read (or stored), and whether the run had ended then (see showLogHeading); None: not shown
+        self.logReadAt = None
         # what is shown: (runID, logFileID) of a whole log read once the run had ended, so it is not read again
         self.fullLog = None
         # the database the runs are in (the viewer's connection: set by it), to read logs stored there (migration 0034); stored
@@ -4297,8 +4311,9 @@ class _pglActionRunView(QWidget):
         states = {"preparing": "Preparing: recording the run and setting it up to start", "starting": "Preparing: its process is being prepared and started", "running": "Running", "cancelling": "Cancelling (it stops at its next report)", "silent": "Not responding",
                   "succeeded": "Succeeded", "failed": "Failed", "cancelled": "Cancelled", "lost": "Lost: its process ended without saying how"}
         self.stateLabel.setText(states.get(condition, condition))
-        self.whereLabel.setText(f"{record['host']}, process {record['pid']}" + (f" · pgl {record['pglVersion']}" if record["pglVersion"] else "") if record["host"] else
-                                f"{record['runnerName']}, not started yet" if record.get("runnerName") else "not started yet")
+        runnerName = _pglActionRunBox.runnerName(record)
+        self.whereLabel.setText(f"{runnerName} ({record['host']}, process {record['pid']})" + (f" · pgl {record['pglVersion']}" if record["pglVersion"] else "") if record["host"] else
+                                f"{runnerName}, not started yet")
         self.noteLabel.setText(record.get("note") or "")
         self.noteLabel.setVisible(bool(record.get("note")))
         lines = []
@@ -4341,10 +4356,21 @@ class _pglActionRunView(QWidget):
     def showTimes(self):
         record = self.record
         if record is None: return
+        self.showLogHeading()
         seconds = _pglActionRunBox.since(record, "runSeconds")
         text = f"{_pglActionBox.shortDuration(seconds)} so far" if record["condition"] in _pglActionRunBox.ACTIVE else _pglActionBox.shortDuration(seconds)
         if record["condition"] == "silent": text += f"; last heard from {_pglActionBox.shortDuration(_pglActionRunBox.since(record, 'silenceSeconds'))} ago"
         self.timeLabel.setText(text or "–")
+
+    # =====================================================================
+    def showLogHeading(self):
+        """The log's heading: "Log: read 35 s ago", how old what is shown is (logReadAt), and while the run goes on that it is read
+        again about once a minute (as its stored copy is updated)."""
+        if self.logReadAt is None: return self.logHeading.setText("")
+        readAt, ended = self.logReadAt
+        seconds = max(0.0, time.time() - readAt)
+        age = f"{seconds:.0f} s" if seconds < 60 else _pglActionBox.shortDuration(seconds)
+        self.logHeading.setText(f"Log: read {age} ago" + ("" if ended else " (updates expected every ~60s)"))
 
     # =====================================================================
     def readLog(self, record):
@@ -4410,13 +4436,15 @@ class _pglActionRunView(QWidget):
         log, whole = self.logLines(text, maxBytes)
         if log is not None and ended and whole: self.fullLog = (runID, self.record.get("logFileID") if storedAt else None)
         where = os.path.basename(self.record["logPath"] or "") + (f" on {self.record['host']}" if self.record["runner"] != "local" else "")
+        # the heading says how old what is shown is (showLogHeading, each second): a stored copy's age is from when it was stored
+        self.logReadAt = (storedAt.timestamp() if hasattr(storedAt, "timestamp") else time.time(), ended) if log is not None else None
         if storedAt:
             when = storedAt.astimezone().strftime("%Y-%m-%d %H:%M:%S") if hasattr(storedAt, "astimezone") else ""
-            heading = f"Its log, as stored in the database{' at ' + when if when else ''}{'' if ended else ' (stored again about once a minute while it runs)'}, scrolled to its last message:"
+            detail = f"The copy of its log stored in the database{' at ' + when if when else ''}{'' if ended else ' (stored again about once a minute while it runs)'}"
         else:
-            heading = f"Its log ({where}), scrolled to its last message:" if whole else f"The end of its log ({where}; the last {maxBytes // 1024:,} KB), scrolled to its last message:"
-        self.logHeading.setText("" if log is None else heading)
-        self.logHeading.setToolTip(self.record["logPath"] or "")
+            detail = f"Its log ({where})" if whole else f"The end of its log ({where}; the last {maxBytes // 1024:,} KB)"
+        self.showLogHeading()
+        self.logHeading.setToolTip(f"{detail}, scrolled to its last message.\n{self.record['logPath'] or ''}".rstrip())
         self.logHeading.setVisible(log is not None)
         self.logText.setVisible(log is not None)
         self.boxLayout.setStretch(self.boxLayout.count() - 1, 0 if log is not None else 1)

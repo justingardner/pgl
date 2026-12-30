@@ -1453,12 +1453,14 @@ class pglExternalTool:
         """Hash a regular local file without loading its contents into RAM.
 
         showProgress:
-            None: report automatically for files of at least 16 MiB.
-            True: report regardless of file size.
+            None: report automatically for files of at least 16 MiB, in text
+                only when hashing takes 10 seconds or more (so routine checks
+                of large scans print nothing; a slow one is not taken for a hang).
+            True: report regardless of file size, start to end.
             False: remain quiet.
 
         Reporting includes:
-            Start and completion messages.
+            Start and completion messages (None: once 10 seconds have passed).
             Byte-level progress through pglProgress.
             Text updates every 10 seconds, captured by the action console tee.
 
@@ -1493,6 +1495,8 @@ class pglExternalTool:
 
             expectedSize = before.st_size
             report = expectedSize >= 16 * 1024 * 1024 if showProgress is None else showProgress
+            # automatic: reporting (its heading, the bar and the text) starts only once hashing has taken TEXTSECONDS
+            TEXTSECONDS = 10
             label = str(path).replace("\r", "\\r").replace("\n", "\\n")
             started = time.monotonic()
             lastBarUpdate = started
@@ -1501,7 +1505,7 @@ class pglExternalTool:
             with ExitStack() as resources:
                 progress = None
 
-                if report:
+                def begin():
                     # Plain text is intentional: notebook widgets alone do not
                     # become part of the saved Python stdout transcript.
                     statusOutput(
@@ -1509,10 +1513,13 @@ class pglExternalTool:
                         f"  Reading {expectedSize / (1024 ** 2):,.1f} MiB",
                         flush=True,
                     )
-                    progress = resources.enter_context(
+                    bar = resources.enter_context(
                         pglProgress(f"Hashing {path.name}")
                     )
-                    progress(0, "Reading file bytes for SHA-256 verification")
+                    bar(0, "Reading file bytes for SHA-256 verification")
+                    return bar
+
+                if report and showProgress is True: progress = begin()
 
                 while True:
                     block = source.read(1024 * 1024)
@@ -1526,6 +1533,9 @@ class pglExternalTool:
 
                     if report:
                         now = time.monotonic()
+                        if progress is None:
+                            if now - started < TEXTSECONDS: continue
+                            progress, lastTextUpdate = begin(), now
 
                         # Limit UI updates; keep hashing independent of display
                         # refresh speed and avoid flooding the notebook.
@@ -1537,7 +1547,7 @@ class pglExternalTool:
                             )
                             lastBarUpdate = now
 
-                        if now - lastTextUpdate >= 10:
+                        if now - lastTextUpdate >= TEXTSECONDS:
                             elapsed = now - started
                             percent = 100 * size / max(expectedSize, 1)
                             rate = size / (1024 ** 2) / max(elapsed, 0.001)
@@ -1558,7 +1568,7 @@ class pglExternalTool:
                 ):
                     raise ValueError(f"File changed during hashing: {label}")
 
-                if report:
+                if progress is not None:
                     elapsed = time.monotonic() - started
                     progress.finish(f"SHA-256 complete — {size / (1024 ** 2):,.1f} MiB")
                     statusOutput(

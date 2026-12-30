@@ -97,6 +97,7 @@ class pglActionRunner(HasTraits):
     checkpointName = Unicode(default_value=None, allow_none=True, help="Name of the checkpoint the result is saved as; None uses the pipeline's name (resuming: the checkpoint's)")
     resume = Bool(False, help="Run the steps waiting to run on the checkpoint (sessionID), from a run that stopped part way, instead of a pipeline")
     settingsName = Unicode(default_value=None, allow_none=True, help="Database settings to use; None uses the default")
+    runnerName = Unicode(default_value=None, allow_none=True, help="The name of the action runner settings it was made from (pglActionRunnerSettings.runner() sets it), recorded with the run so the database viewer can say where it runs; None for a runner made directly")
     runID = Int(default_value=None, allow_none=True, help="The run, once started (its row in action_runs)")
 
     # what kind of runner this is, as recorded (action_runs.runner); subclasses set it
@@ -448,6 +449,7 @@ class pglActionRunner(HasTraits):
     def _configuration(self, profile):
         """What is recorded about how and where the run runs (action_runs.configuration_json); subclasses add theirs."""
         configuration = {"version": 1, "runner": self.RUNNER, "settingsName": profile.name}
+        if self.runnerName: configuration["runnerName"] = self.runnerName
         if self.resume: configuration["resume"] = True
         if self.recipe is not None: configuration["recipe"] = self.recipe
         return configuration
@@ -2870,8 +2872,8 @@ class pglActionRunnerSettings(pglTraitSettings):
     # =====================================================================
     def runner(self, **traits):
         """A runner (not started) for runs where these settings say, with traits (pipeline, sessionID, settingsName, ...), e.g.
-        runner(pipeline="GLM Pipeline", sessionID=31).start()."""
-        options = {}
+        runner(pipeline="GLM Pipeline", sessionID=31).start(). The run records these settings' name (runnerName)."""
+        options = {"runnerName": self.name}
         # (SSH with no computer given: the server of this runner's database)
         if self.runsOn != self.LOCAL: options["host"] = self.runnerHost(self._checkWith())
         if self.runsOn == self.SHERLOCK: options.update(partition=self.partition, timeLimit=self.timeLimit, cpus=self.cpus, memory=self.memory, container=self.container)
