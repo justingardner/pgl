@@ -2472,8 +2472,9 @@ class _pglROIDialog(QDialog):
     In a group, each row is one area (pglMRIROI.stem: V1 for V1, lV1 and rV1)
     in three columns: the ROI of both hemispheres (or of none recorded),
     the left hemisphere's and the right's, so an atlas's areas line up
-    (CELLS), with All and None buttons over each column drawing all of its
-    ROIs or none. A filter narrows the list. With "Same color for both hemispheres", ROIs whose names differ only
+    (CELLS). The first row of each group has All and None over each column,
+    drawing all of the group's ROIs in it, or none. A filter narrows the
+    list. With "Same color for both hemispheres", ROIs whose names differ only
     by hemisphere (lV1, rV1 and V1) share their color, by default and when
     one is changed. Reset colors gives every ROI its default color again,
     chosen so that ROIs that touch look different. Changes show at once.
@@ -2500,27 +2501,15 @@ class _pglROIDialog(QDialog):
         # the cells' columns, then an empty one taking the room left (so each size stays beside its name)
         self.tree.setColumnCount(len(self.CELLS) * self.CELLWIDTH + 1)
         self.tree.setHeaderLabels([text for _, title in self.CELLS for text in (title, "", "")] + [""])
-        self.tree.setRootIsDecorated(True); self.tree.setUniformRowHeights(True); self.tree.setAlternatingRowColors(False)
+        # (rows of their own heights: each group's row of buttons is taller)
+        self.tree.setRootIsDecorated(True); self.tree.setUniformRowHeights(False); self.tree.setAlternatingRowColors(False)
         self.tree.header().setStretchLastSection(True)
         self.tree.setToolTip("Check an ROI to draw it; click its color to choose another")
-        # over each column, All and None: draw all of its ROIs (those the filter lists), or none (placed over the column: placeCellButtons)
-        self.cellBar = QWidget(); self.cellBar.setFixedHeight(26)
-        self.cellButtons = []
-        for side, title in self.CELLS:
-            box = QWidget(self.cellBar)
-            boxLayout = QHBoxLayout(box); boxLayout.setContentsMargins(0, 0, 0, 0); boxLayout.setSpacing(4)
-            which = {"both": "of both hemispheres (or of none recorded)", "left": "of the left hemisphere", "right": "of the right hemisphere"}[side]
-            for text, shown in (("All", True), ("None", False)):
-                button = QToolButton(); button.setText(text); button.setAutoRaise(False)
-                button.setToolTip(f"Draw {'every' if shown else 'none of the'} ROI{'' if shown else 's'} {which} (those the filter lists)")
-                button.clicked.connect(partial(self.showSide, side, shown))
-                boxLayout.addWidget(button)
-            self.cellButtons.append(box)
-        layout.addWidget(self.cellBar)
         layout.addWidget(self.tree, stretch=1)
         self.tree.header().sectionResized.connect(lambda *args: self.placeCellButtons())
         self.tree.header().geometriesChanged.connect(self.placeCellButtons)
         self.tree.horizontalScrollBar().valueChanged.connect(lambda value: self.placeCellButtons())
+        self.tree.itemExpanded.connect(lambda item: QTimer.singleShot(0, self.placeCellButtons))
         self.pairCheck = QCheckBox("Same color for both hemispheres (lV1, rV1 and V1)")
         self.pairCheck.setToolTip("ROIs whose names differ only by hemisphere share their color: by default, and when one of them is given another")
         layout.addWidget(self.pairCheck)
@@ -2557,7 +2546,7 @@ class _pglROIDialog(QDialog):
         for index, roi in enumerate(self.viewer.rois): groups.setdefault((roi["group"], roi.get("checkpoint")), []).append(index)
         sides = [side for side, _ in self.CELLS]
         # self.items: each ROI's (row item, cell); self.groupItems: each group's item and its ROIs
-        self.groupItems, self.sideOf = [], {}
+        self.groupItems, self.sideOf, self.buttonRows = [], {}, []
         for (group, checkpoint), indices in groups.items():
             parent = QTreeWidgetItem([f"{group if checkpoint is None else f'{group} (checkpoint {checkpoint})'}  ·  {len(indices)} ROIs"])
             parent.setFlags(parent.flags() | Qt.ItemIsUserCheckable)
@@ -2565,6 +2554,24 @@ class _pglROIDialog(QDialog):
             self.tree.addTopLevelItem(parent)
             parent.setFirstColumnSpanned(True)
             self.groupItems.append((parent, indices))
+            # first under it, All and None over each column: the group's ROIs in that column (placed over the columns: placeCellButtons)
+            buttonRow = QTreeWidgetItem(); buttonRow.setFlags(Qt.ItemIsEnabled)
+            parent.addChild(buttonRow)
+            buttonRow.setFirstColumnSpanned(True)
+            strip = QWidget(); strip.setFixedHeight(26)
+            boxes = []
+            for side, title in self.CELLS:
+                box = QWidget(strip)
+                boxLayout = QHBoxLayout(box); boxLayout.setContentsMargins(0, 0, 0, 0); boxLayout.setSpacing(4)
+                which = {"both": "of both hemispheres (or of none recorded)", "left": "of the left hemisphere", "right": "of the right hemisphere"}[side]
+                for text, shown in (("All", True), ("None", False)):
+                    button = QToolButton(); button.setText(text)
+                    button.setToolTip(f"Draw {'every' if shown else 'none of the'} ROI{'' if shown else 's'} of {group} {which} (those the filter lists)")
+                    button.clicked.connect(partial(self.showSide, side, shown, indices))
+                    boxLayout.addWidget(button)
+                boxes.append(box)
+            self.tree.setItemWidget(buttonRow, 0, strip)
+            self.buttonRows.append((buttonRow, strip, boxes))
             # the rows: each area's ROIs by side, in the order the areas come
             rows = []
             for index in indices:
@@ -2653,16 +2660,22 @@ class _pglROIDialog(QDialog):
         rows = {}
         for index, (item, _) in self.items.items(): rows[id(item)] = (item, rows.get(id(item), (item, False))[1] or self.listed(index))
         for item, shown in rows.values(): item.setHidden(not shown)
-        for parent, _ in self.groupItems: parent.setHidden(all(parent.child(child).isHidden() for child in range(parent.childCount())))
+        buttonRows = {id(row) for row, _, _ in self.buttonRows}
+        for parent, _ in self.groupItems:
+            parent.setHidden(all(parent.child(child).isHidden() for child in range(parent.childCount()) if id(parent.child(child)) not in buttonRows))
+        self.placeCellButtons()
 
     # =====================================================================
     def placeCellButtons(self):
-        """Put each column's All and None buttons over the column's name (where the tree has scrolled it)."""
+        """Put each group's All and None buttons over its columns: the first column's where its ROIs' checks are, the others' over their
+        names (where the tree has scrolled them)."""
         header = self.tree.header()
-        left = self.tree.viewport().mapTo(self, QPoint(0, 0)).x() - self.cellBar.x()
-        for cell, box in enumerate(self.cellButtons):
-            box.adjustSize()
-            box.move(left + header.sectionViewportPosition(cell * self.CELLWIDTH), (self.cellBar.height() - box.height()) // 2)
+        for _, strip, boxes in self.buttonRows:
+            left = strip.mapTo(self.tree.viewport(), QPoint(0, 0)).x()
+            for cell, box in enumerate(boxes):
+                box.adjustSize()
+                x = 0 if cell == 0 else header.sectionViewportPosition(cell * self.CELLWIDTH) - left
+                box.move(x, (strip.height() - box.height()) // 2)
 
     # =====================================================================
     def showEvent(self, event):
@@ -2675,9 +2688,10 @@ class _pglROIDialog(QDialog):
         self.placeCellButtons()
 
     # =====================================================================
-    def showSide(self, side, shown):
-        """A column's All or None: draw all of its ROIs (both hemispheres', the left's or the right's) that the filter lists, or none of them."""
-        chosen = {index for index, each in self.sideOf.items() if each == side and self.listed(index)}
+    def showSide(self, side, shown, indices):
+        """A group's All or None over a column: draw all of the group's ROIs (indices) in it (both hemispheres', the left's or the right's)
+        that the filter lists, or none of them."""
+        chosen = {index for index in indices if self.sideOf.get(index) == side and self.listed(index)}
         self.viewer.setROIsShown(self.viewer.roiShown | chosen if shown else self.viewer.roiShown - chosen)
 
     # =====================================================================
