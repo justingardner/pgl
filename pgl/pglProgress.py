@@ -293,6 +293,28 @@ class pglProgress:
         pglMessages.warning(f"Progress display failed ({type(error).__name__}); the operation will continue.", level=0)
 
     @staticmethod
+    def computeArray(values, progress=None, description="Reading"):
+        """A numpy array of values (a numpy, dask or xarray array), computed with progress (callable(fraction, description), e.g.
+        a pglProgress) told the share of its dask tasks done (e.g. chunks read from storage) as they finish. Only this compute
+        reports to progress: the callback is given to it alone, not installed for every dask compute (other threads' included)."""
+        import numpy as np
+
+        data = getattr(values, "data", values) if not isinstance(values, np.ndarray) else values
+        if progress is None or not hasattr(data, "dask"): return np.asarray(data)
+        import dask
+        from dask.callbacks import Callback
+
+        class report(Callback):
+            def _start_state(self, dsk, state):
+                self.total = max(1, sum(len(state[key]) for key in ("ready", "waiting", "running", "finished")))
+                progress(0.0, description)
+
+            def _posttask(self, key, result, dsk, state, workerID):
+                progress(len(state["finished"]) / self.total, description)
+
+        return np.asarray(dask.compute(data, callbacks=[report()._callback])[0])
+
+    @staticmethod
     def fileSections(records, progress=None):
         """Yield each record with a byte-weighted child section.
 

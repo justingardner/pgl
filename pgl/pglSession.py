@@ -3986,7 +3986,7 @@ class pglSession(pglActionable, pglHelp):
     ################################################################
     # Resolve a registered derived file
     ################################################################
-    def getDerivedFile(self, name, *, cacheDirectory=None):
+    def getDerivedFile(self, name, *, cacheDirectory=None, progress=None):
         """Attachments: Return a verified local Path, or None for an unknown attachment.
 
         Delegates local verification and deferred checkpoint retrieval to
@@ -3995,12 +3995,16 @@ class pglSession(pglActionable, pglHelp):
         cacheDirectory optionally overrides the restored local cache location.
         Missing or corrupt registered payloads raise.
 
+        progress: optional callable(fraction, description), e.g. a pglProgress,
+        told how much of the file has arrived while it downloads (not called
+        for a file that is already local).
+
         Example:
             path = session.getDerivedFile("notes")
         """
         from .pglDatabase import pglDatabase
 
-        return pglDatabase.getSessionDerivedFile(self, name, cacheDirectory=cacheDirectory)
+        return pglDatabase.getSessionDerivedFile(self, name, cacheDirectory=cacheDirectory, progress=progress)
     
     # +++++++++++++++++++++++++++ loadSession +++++++++++++++++++++++++++++++
     @classmethod

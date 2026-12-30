@@ -2710,7 +2710,7 @@ class pglDerivedProduct:
     ################################################################
     # Resolve a declared payload through its existing attachment
     ################################################################
-    def getFile(self, session=None, role=None, *, cacheDirectory=None):
+    def getFile(self, session=None, role=None, *, cacheDirectory=None, progress=None):
         """Return a verified local artifact path using the bound session.
 
         Preferred:
@@ -2726,6 +2726,9 @@ class pglDerivedProduct:
 
         Never reloads a session, regenerates a payload, or substitutes another
         product automatically. Ordinary failures warn and return None.
+
+        progress: optional callable(fraction, description), e.g. a pglProgress,
+        told how much of the file has arrived while it downloads.
         """
         from numbers import Integral
 
@@ -2734,7 +2737,7 @@ class pglDerivedProduct:
             # the normal single-argument call to specify only the artifact role.
             if isinstance(session, (str, Integral)) and role is None:
                 role, session = session, None
-            return self._getFile(self._artifactRole(role), session, cacheDirectory=cacheDirectory)
+            return self._getFile(self._artifactRole(role), session, cacheDirectory=cacheDirectory, progress=progress)
 
         except Exception as error:
             pglMessages.warning(f"Product file could not be resolved: {error}")
@@ -2995,7 +2998,7 @@ class pglDerivedProduct:
             return False
 
     # ================================================================
-    def _getFile(self, role, session=None, *, cacheDirectory=None):
+    def _getFile(self, role, session=None, *, cacheDirectory=None, progress=None):
         """Resolve an attachment with its recorded identity or raise one error."""
         session = self._requireOwner(session)
         self._findProducingAction(session)
@@ -3007,7 +3010,7 @@ class pglDerivedProduct:
             raise ValueError("The product payload is not attached; it may have been discarded.")
         if any(attachment.get(field) != artifact[field] for field in ("sha256", "size_bytes")):
             raise ValueError("The attachment identity differs from the recorded product.")
-        path = session.getDerivedFile(artifact["attachmentName"], cacheDirectory=cacheDirectory)
+        path = session.getDerivedFile(artifact["attachmentName"], cacheDirectory=cacheDirectory, progress=progress)
         if path is None: raise ValueError("The registered product payload is unavailable.")
         return path
 
@@ -3091,6 +3094,8 @@ class pglDerivedProduct:
     ################################################################
     # the overlays each kind of product holds, for products registered without overlays= (declareOverlays): {kind: declare(record)}
     _overlayDeclarations = {}
+    # whether PGL's action modules, which declare their kinds' overlays as they load, have been loaded for _declaredOverlays
+    _overlayModulesLoaded = False
     # the transforms an overlay can be placed by (from its voxels to a space getTransform knows; AGENTS.md's overlay space)
     OVERLAY_TRANSFORMS = ("overlay2scan", "overlay2orig", "overlay2canonical")
     # what an overlay declaration leaves out: name (role), label (name), colormap, range and cutoff
@@ -3109,7 +3114,12 @@ class pglDerivedProduct:
     # ================================================================
     @classmethod
     def _declaredOverlays(cls, record):
-        """The overlays declareOverlays gives for a product record, [] when its kind declares none."""
+        """The overlays declareOverlays gives for a product record, [] when its kind declares none. PGL's action modules are loaded
+        the first time a kind has no declaration (pglActionCollection._collections): each declares its kinds' overlays as it loads,
+        so whether a caller imported them (e.g. pglActionsMRI for GLMsingle's) does not change what listOverlays gives."""
+        if record.get("kind") not in cls._overlayDeclarations and not pglDerivedProduct._overlayModulesLoaded:
+            pglDerivedProduct._overlayModulesLoaded = True
+            pglActionCollection._collections()
         declare = cls._overlayDeclarations.get(record.get("kind"))
         return list(declare(record) or []) if declare is not None else []
 
@@ -3167,22 +3177,24 @@ class pglDerivedProduct:
         return deepcopy(declared) if declared is not None else self._checkOverlays(self._declaredOverlays(self._record), roles={item["role"] for item in self._declaredOverlays(self._record)})
 
     # ================================================================
-    def getOverlay(self, role):
+    def getOverlay(self, role, progress=None):
         """One of its overlays (listOverlays) by role, read and placed: {role, name, label, colormap, range, cutoff, transform,
         shape, data (float32, x by y by z, with frames last when it has several, e.g. one per run), frameNames (a name for each frame,
         or None), scanIndex (the scan overlay2scan names, as it is now; None for the others), spaces ({space: overlay2space}, its
         recorded transform composed with the session's (pglMRI.getTransform): scanner and canonical through overlay2scan's scan,
         canonical through orig2canonical for overlay2orig, canonical itself for overlay2canonical)}. None, with a warning saying
-        why, when it cannot be read."""
+        why, when it cannot be read. progress: optional callable(fraction, description), e.g. a pglProgress, told how much has been
+        read while it is (a matrix's chunks, or a file's download)."""
         try:
-            return self._getOverlay(role)
+            return self._getOverlay(role, progress=progress)
         except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
             pglMessages.warning(f"Overlay {role!r} of {self.name!r} could not be read: {pglMessages.formatError(error)}")
             return None
 
     # ================================================================
-    def _getOverlay(self, role):
+    def _getOverlay(self, role, progress=None):
         import numpy as np
+        from .pglProgress import pglProgress
 
         overlay = next((item for item in self.listOverlays() if item["role"] == role), None)
         if overlay is None: raise ValueError(f"It has no overlay {role!r}: listOverlays() gives those it has.")
@@ -3194,12 +3206,12 @@ class pglDerivedProduct:
             values = self._getMatrix(role).requireData()
             if values.dims[0] != "voxel" or len(values.dims) > 2: raise ValueError(f"Matrix {role!r} has dimensions {values.dims}, not voxels (and frames).")
             if len(values.dims) == 2 and values.dims[1] in values.coords: frameNames = [str(value) for value in np.asarray(values.coords[values.dims[1]].values)]
-            data = np.asarray(values.values)
+            data = pglProgress.computeArray(values, progress, f"Reading {role}")
         elif role in self.listArtifacts():
             import nibabel
 
             # only its values: where it is comes from the session's transforms, not the file's header
-            data = np.asarray(nibabel.load(str(self._getFile(role))).dataobj)
+            data = np.asarray(nibabel.load(str(self._getFile(role, progress=progress))).dataobj)
         else:
             raise ValueError(f"It has no matrix or file {role!r}.")
         transform = overlay["transform"]

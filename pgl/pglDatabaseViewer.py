@@ -1456,12 +1456,14 @@ class _pglScanBox(_pglBox):
     acquisition time in (the runs'), else this computer's. role is
     "alignment" for the session's alignment scan (pglMRI.getAlignmentScan),
     "canonical" for the scan a canonical session's anatomy was made from
-    (pglMRI.getCanonicalScan), else None: these are a lighter blue-violet,
-    and say so at the top right.
+    (pglMRI.getCanonicalScan), else None: these are magenta (the alignment
+    scan) and a lighter blue-violet (the canonical scan), and say so at the
+    top right.
     """
     WIDTH = 330
     COLORS = ("#332b45", "#7a64a8")
-    ROLECOLORS = ("#343a66", "#a3acf2")
+    # each role's (fill, border) and label color
+    ROLECOLORS = {"alignment": ("#4a2748", "#e07ad6", "#f4bdee"), "canonical": ("#343a66", "#a3acf2", "#c4caf8")}
     ROLETEXT = {"alignment": ("alignment scan", "The session's alignment scan (pglActionsMRI.mriSetAlignmentScan)"),
                 "canonical": ("canonical", "The scan this canonical session's anatomy was reconstructed from (pglMRI.getCanonicalSession)")}
 
@@ -1481,7 +1483,8 @@ class _pglScanBox(_pglBox):
         self.role = role
         label = f"scan {self.scanIndex}"
         if role is not None:
-            self.COLORS, self.LABELCOLOR = self.ROLECOLORS, "#c4caf8"
+            fill, border, self.LABELCOLOR = self.ROLECOLORS[role]
+            self.COLORS = (fill, border)
             label = f"{self.ROLETEXT[role][0]} {self.scanIndex}"
             lines.insert(1, self.ROLETEXT[role][1])
         if record["series"] is not None: lines.append(f"Series {record['series']}")

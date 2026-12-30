@@ -3144,7 +3144,7 @@ class pglMRI(pglActionable, pglHelp):
     def _viewerOverlays(self):
         """The products' overlays (getOverlays) for the volume viewer, each read only when it is chosen: [{key (product ID/role),
         source (the action and product, for the viewer's list of where overlays come from), name, label, colormap, range, cutoff,
-        checkpoint, placement (what its recorded transform places it by, e.g. "scan 8's voxels"), load (reads it: getOverlay's data, frameNames and spaces; raises ValueError saying why it cannot)}]. Another
+        checkpoint, placement (what its recorded transform places it by, e.g. "scan 8's voxels"), load (load(progress=None) reads it: getOverlay's data, frameNames and spaces, progress told how far along it is; raises ValueError saying why it cannot)}]. Another
         checkpoint's are placed only in canonical space, its scanner space not being this session's."""
         overlays = []
         try:
@@ -3156,9 +3156,9 @@ class pglMRI(pglActionable, pglHelp):
             where = "" if overlay["checkpoint"] is None else f", checkpoint {overlay['checkpoint']}"
             source = f"{overlay['actionName']}: {overlay['productLabel']} (action {overlay['actionNum']}{where})"
             # the product keeps its session only weakly: hold it while the viewer may read the overlay
-            def load(product=overlay["product"], role=overlay["role"], session=overlay["product"]._owner(), elsewhere=overlay["checkpoint"] is not None):
+            def load(progress=None, product=overlay["product"], role=overlay["role"], session=overlay["product"]._owner(), elsewhere=overlay["checkpoint"] is not None):
                 with pglMessages.collectWarnings() as warned:
-                    read = product.getOverlay(role)
+                    read = product.getOverlay(role, progress=progress)
                 if read is None: raise ValueError(" ".join(str(warning) for warning in warned) or "it could not be read")
                 spaces = {space: matrix for space, matrix in read["spaces"].items() if not (elsewhere and space == "scanner")}
                 if not spaces: raise ValueError("it cannot be placed in this session's canonical space")

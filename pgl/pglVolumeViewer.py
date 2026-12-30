@@ -203,7 +203,7 @@ class _pglViewerVolume:
         return np.asarray(self.data[index + (Ellipsis,)], dtype=float).reshape(-1)
 
     # =====================================================================
-    def statistics(self):
+    def statistics(self, progress=None):
         """Each voxel's mean and standard deviation over frames, and the lowest and highest values in the whole volume, worked out once.
 
         A dict: "mean" and "sd" (arrays x, y, z of float32, NaN where a voxel
@@ -211,9 +211,12 @@ class _pglViewerVolume:
         frames at a time; a compressed file (read from its start for each
         part) is read once, unscaled, with its scaling applied part by part.
         Non-finite values are left out. The standard deviation divides by the
-        number of frames (as numpy's std).
+        number of frames (as numpy's std). progress: optional callable(fraction,
+        description), e.g. a pglProgress, told the share of frames read.
         """
         if self._statistics is not None: return self._statistics
+        def done(count):
+            if progress is not None: progress(count / max(self.nFrames, 1), "Reading frames")
         total, squares = np.zeros(self.shape3), np.zeros(self.shape3)
         count = np.zeros(self.shape3, dtype=np.int64)
         low, high = np.inf, -np.inf
@@ -235,12 +238,18 @@ class _pglViewerVolume:
         if compressed and len(self.frameShape) <= 1:
             unscaled = np.asarray(self.data.get_unscaled()).reshape(self.shape3 + (-1,))
             slope, inter = float(getattr(self.data, "slope", 1.0)), float(getattr(self.data, "inter", 0.0))
-            for first in range(0, unscaled.shape[-1], step): include(unscaled[..., first:first + step], slope, inter)
+            for first in range(0, unscaled.shape[-1], step):
+                include(unscaled[..., first:first + step], slope, inter)
+                done(min(first + step, unscaled.shape[-1]))
             del unscaled
         elif len(self.frameShape) == 1:
-            for first in range(0, self.nFrames, step): include(self.data[..., first:first + step])
+            for first in range(0, self.nFrames, step):
+                include(self.data[..., first:first + step])
+                done(min(first + step, self.nFrames))
         elif self.frameShape:
-            for frameIndex in range(self.nFrames): include(self.frame(frameIndex))
+            for frameIndex in range(self.nFrames):
+                include(self.frame(frameIndex))
+                done(frameIndex + 1)
         else:
             include(self.data[...])
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -715,16 +724,20 @@ class _pgl3DCamera:
         # how far the picture is moved from the middle of the view (pixels, right and down)
         self.pan = QPointF(0, 0)
         self.showCrosshair = True
+        # how opaque the planes are drawn (1: opaque)
+        self.planeAlpha = 1.0
         self.title = "3D"
         self.lastPos, self.dragMode = None, None
         self.setMinimumSize(180, 180)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
     # =====================================================================
-    def setContent(self, planes, extent, cursorMM, title="3D"):
+    def setContent(self, planes, extent, cursorMM, title="3D", alpha=1.0):
         """planes: {view: (image, corners, split)}: corners are the 3D points (mm) of the image's top-left, top-right,
-        bottom-right and bottom-left; split is the image (column, row) where the other two planes cross it."""
+        bottom-right and bottom-left; split is the image (column, row) where the other two planes cross it. alpha: how opaque the
+        planes are drawn (0.05 to 1)."""
         self.planes, self.extent, self.cursorMM, self.title = planes, extent, cursorMM, title
+        self.planeAlpha = min(max(float(alpha), 0.05), 1.0)
         self.update()
 
     # =====================================================================
@@ -866,13 +879,15 @@ class _pgl3DView(_pgl3DCamera, QWidget):
                     projected = [self.project(q) for q in quad]
                     depth = self.project(sum(quad) / 4)[1]
                     pieces.append((depth, image, QRectF(c0, r0, c1 - c0, r1 - r0), [p for p, _ in projected]))
-        # farthest first (larger depth is farther from the viewer)
+        # farthest first (larger depth is farther from the viewer), each as opaque as the planes are
+        painter.setOpacity(self.planeAlpha)
         for depth, image, source, corners in sorted(pieces, key=lambda piece: -piece[0]):
             transform = QTransform()
             sourceQuad = QPolygonF([source.topLeft(), source.topRight(), source.bottomRight(), source.bottomLeft()])
             if not QTransform.quadToQuad(sourceQuad, QPolygonF(corners), transform): continue
             painter.setTransform(transform)
             painter.drawImage(source, image, source)
+        painter.setOpacity(1.0)
         painter.resetTransform()
         self.paintBox(painter)
 
@@ -967,8 +982,9 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         void main() { gl_Position = box2clip * vec4(position, 1.0); imagePoint = corner; }""", """#version 410 core
         in vec2 imagePoint;
         uniform sampler2D image;
+        uniform float alpha;
         out vec4 fragment;
-        void main() { fragment = texture(image, imagePoint); }""")
+        void main() { vec4 color = texture(image, imagePoint); fragment = vec4(color.rgb, color.a * alpha); }""")
     LINE_SHADERS = ("""#version 410 core
         layout(location = 0) in vec3 position;
         uniform mat4 box2clip;
@@ -1172,24 +1188,35 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         if self._programs and (self.planes or self.surfacesShown):
             functions.glEnable(self.GL_DEPTH_TEST)
             box2clip = self.box2clip()
-            # the planes: each image on its four corners (image top-left at texture point (0, 0))
-            program = self._programs["plane"]
-            program.bind()
-            program.setUniformValue("box2clip", self._matrix(box2clip))
-            program.setUniformValue("image", 0)
-            self._planeArray.bind()
-            # pushed back a little, so outlines lying on them are drawn in front
-            functions.glEnable(self.GL_POLYGON_OFFSET_FILL); functions.glPolygonOffset(1.0, 1.0)
-            for view, (image, corners, split) in self.planes.items():
-                points = np.hstack([np.asarray(corners, dtype=np.float32), np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)])
-                self._planeBuffer.bind(); self._planeBuffer.write(0, points.tobytes(), points.nbytes)
-                texture = self.planeTexture(view, image)
-                texture.bind(0)
-                functions.glDrawArrays(self.GL_TRIANGLE_FAN, 0, 4)
-                texture.release(0)
-            functions.glDisable(self.GL_POLYGON_OFFSET_FILL)
-            self._planeArray.release()
-            program.release()
+            seeThrough = self.planeAlpha < 0.999
+
+            def drawPlanes():
+                """The planes: each image on its four corners (image top-left at texture point (0, 0)). Opaque, before the surfaces; see-through,
+                after them, blended over what is behind, the farthest first, hidden where a surface is in front but not hiding it."""
+                program = self._programs["plane"]
+                program.bind()
+                program.setUniformValue("box2clip", self._matrix(box2clip))
+                program.setUniformValue("image", 0)
+                program.setUniformValue1f("alpha", self.planeAlpha)
+                self._planeArray.bind()
+                # pushed back a little, so outlines lying on them are drawn in front
+                functions.glEnable(self.GL_POLYGON_OFFSET_FILL); functions.glPolygonOffset(1.0, 1.0)
+                order = list(self.planes.items())
+                if seeThrough:
+                    functions.glEnable(self.GL_BLEND); functions.glBlendFunc(self.GL_SRC_ALPHA, self.GL_ONE_MINUS_SRC_ALPHA); functions.glDepthMask(False)
+                    order.sort(key=lambda item: -self.project(np.mean(np.asarray(item[1][1], dtype=float), axis=0))[1])
+                for view, (image, corners, split) in order:
+                    points = np.hstack([np.asarray(corners, dtype=np.float32), np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)])
+                    self._planeBuffer.bind(); self._planeBuffer.write(0, points.tobytes(), points.nbytes)
+                    texture = self.planeTexture(view, image)
+                    texture.bind(0)
+                    functions.glDrawArrays(self.GL_TRIANGLE_FAN, 0, 4)
+                    texture.release(0)
+                if seeThrough: functions.glDisable(self.GL_BLEND); functions.glDepthMask(True)
+                functions.glDisable(self.GL_POLYGON_OFFSET_FILL)
+                self._planeArray.release()
+                program.release()
+            if self.planes and not seeThrough: drawPlanes()
             # the surfaces
             if self.surfacesShown:
                 program = self._programs["surface"]
@@ -1220,6 +1247,7 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
                     drawSurfaces()
                     functions.glDisable(self.GL_BLEND); functions.glDepthFunc(self.GL_LESS)
                 program.release()
+            if self.planes and seeThrough: drawPlanes()
             # the outlines on the planes, hidden where a surface is in front of them
             if self.outlines and self.planes:
                 program = self._programs["line"]
@@ -1405,6 +1433,110 @@ class _pglColoringControls(QWidget):
         for widget in (self.overlayButton, self.overlayAlphaSlider): widget.setEnabled(self.shown)
 
 
+class _pglCutoffBox(QFrame):
+    """The overlay cutoffs (above the Slices row's ROIs and Overlay buttons, as wide): a list of the overlays whose cutoffs apply, the
+    overlay shown (greyed out until it is read, in bold once it is; its action's default cutoff applies while it is shown) and every
+    overlay whose cutoff the user set above its lowest value (they stay, their cutoffs still applying to whatever overlay is shown, set
+    back to their lowest too, until the viewer closes; another overlay is dropped from the list as soon as one is chosen in its place);
+    under it, the cutoff of the one
+    chosen in the list, its number and a slider over its values. A voxel of the overlay shown is drawn only where each listed
+    overlay's value is at or above its cutoff. cutoffChosen(key, value) is emitted as the user moves a cutoff, chosen(key) as they
+    choose an overlay in the list."""
+    cutoffChosen = Signal(str, float)
+    chosen = Signal(str)
+    TIP = ("The overlays whose cutoffs apply: the one shown, and those whose cutoffs were set (they stay, still applying). The overlay shown\n"
+           "is drawn only where each one's value is at or above its cutoff, in every view (the slices, montages, the 3D view and the surfaces\n"
+           "colored by it), as mrLoadRet's clip. Choose one to set its cutoff below; at its lowest value it cuts nothing.")
+
+    # =====================================================================
+    def __init__(self):
+        from PySide6.QtWidgets import QListWidget
+        super().__init__()
+        self.setObjectName("cutoffBox")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(4)
+        title = QLabel("Overlay cutoffs"); title.setObjectName("barLabel")
+        self.list = QListWidget(); self.list.setObjectName("cutoffList")
+        # at least three lines, else as tall as the rows beside the box leave it (its own wish, a long list's, is ignored)
+        self.list.setMinimumHeight(3 * self.list.fontMetrics().height() + 12)
+        self.list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.list.setToolTip(self.TIP); title.setToolTip(self.TIP)
+        cutoffRow = QHBoxLayout(); cutoffRow.setSpacing(8)
+        self.cutoffLabel = QLabel("Cutoff")
+        self.spin = QDoubleSpinBox(); self.spin.setKeyboardTracking(False); self.spin.setFixedWidth(96)
+        self.spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        _steadyNumbers(self.spin)
+        cutoffRow.addWidget(self.cutoffLabel); cutoffRow.addStretch(1); cutoffRow.addWidget(self.spin)
+        self.slider = QSlider(Qt.Horizontal); self.slider.setRange(0, 1000)
+        for widget in (self.cutoffLabel, self.spin, self.slider): widget.setToolTip("The cutoff of the overlay chosen above: its values below it are not drawn (at its lowest, none are cut)")
+        layout.addWidget(title); layout.addWidget(self.list, stretch=1); layout.addLayout(cutoffRow); layout.addWidget(self.slider)
+        self.entries, self.range = [], (0.0, 1.0)
+        self.list.currentRowChanged.connect(self.rowChosen)
+        self.slider.valueChanged.connect(lambda value: self.valueChosen(self.range[0] + (self.range[1] - self.range[0]) * value / 1000))
+        self.spin.valueChanged.connect(self.valueChosen)
+
+    # =====================================================================
+    def setEntries(self, entries, selected):
+        """Show entries, [{key, name, tip, known (its values read), low, high (its values' range, when known), value (its cutoff, or
+        None), shown (the overlay drawn)}], with the one keyed selected chosen (else the first known)."""
+        from PySide6.QtWidgets import QListWidgetItem
+        self.entries = list(entries)
+        known = [entry["key"] for entry in self.entries if entry["known"]]
+        if selected not in known: selected = known[0] if known else None
+        with QSignalBlocker(self.list):
+            self.list.clear()
+            for entry in self.entries:
+                if not entry["known"]: state = "loading…"
+                elif entry["value"] is None or entry["value"] <= entry["low"]: state = "no cutoff"
+                else: state = f"≥ {entry['value']:.{self.decimals(entry)}f}"
+                item = QListWidgetItem(f"{entry['name']}   {state}")
+                item.setData(Qt.UserRole, entry["key"])
+                item.setToolTip(entry["tip"])
+                if not entry["known"]: item.setFlags(item.flags() & ~Qt.ItemIsEnabled & ~Qt.ItemIsSelectable)
+                if entry["shown"]:
+                    font = item.font(); font.setBold(True); item.setFont(font)
+                self.list.addItem(item)
+            self.list.setCurrentRow(next((row for row, entry in enumerate(self.entries) if entry["key"] == selected), -1))
+        self.showCutoff()
+
+    # =====================================================================
+    @staticmethod
+    def decimals(entry):
+        """Decimals to show a cutoff in, from the range of the overlay's values."""
+        return int(min(max(3 - np.floor(np.log10(max(abs(entry["high"] - entry["low"]), 1e-12))), 0), 6))
+
+    # =====================================================================
+    def selectedEntry(self):
+        row = self.list.currentRow()
+        return self.entries[row] if 0 <= row < len(self.entries) and self.entries[row]["known"] else None
+
+    # =====================================================================
+    def showCutoff(self):
+        """The chosen overlay's cutoff on the number and the slider (greyed out without one chosen)."""
+        entry = self.selectedEntry()
+        for widget in (self.cutoffLabel, self.spin, self.slider): widget.setEnabled(entry is not None)
+        if entry is None: return
+        low, high = entry["low"], entry["high"]
+        self.range = (low, high if high > low else low + 1)
+        value = low if entry["value"] is None else min(max(entry["value"], low), high)
+        with QSignalBlocker(self.spin), QSignalBlocker(self.slider):
+            self.spin.setDecimals(self.decimals(entry)); self.spin.setRange(low, high); self.spin.setSingleStep((high - low) / 100 or 1)
+            self.spin.setValue(value)
+            self.slider.setValue(int(round(1000 * (value - self.range[0]) / (self.range[1] - self.range[0]))))
+
+    # =====================================================================
+    def rowChosen(self, row):
+        self.showCutoff()
+        entry = self.selectedEntry()
+        if entry is not None: self.chosen.emit(entry["key"])
+
+    # =====================================================================
+    def valueChosen(self, value):
+        entry = self.selectedEntry()
+        if entry is not None: self.cutoffChosen.emit(entry["key"], float(value))
+
+
 class _pglSurfaceRow(QWidget):
     """A row of the controls choosing the canonical anatomy's surfaces drawn, as outlines on the slice views or as solid surfaces in the
     3D view: the hemispheres (None, Left, Right or Both), and for them the white matter surface (the check left of the slider, with
@@ -1448,21 +1580,21 @@ class _pglSurfaceRow(QWidget):
         _steadyNumbers(self.depthSpin)
         for widget in (self.depthSlider, self.depthSpin): widget.setToolTip("The mid-cortical surface's depth: 0 is the white matter surface, 1 the pial surface, 0.5 halfway")
         # how opaque, and the colorings: by the ROIs shown, by the overlay
-        alphaLabel = QLabel("α"); alphaLabel.setObjectName("barLabel")
+        self.alphaLabel = QLabel("α"); self.alphaLabel.setObjectName("barLabel")
         self.alphaSlider = QSlider(Qt.Horizontal); self.alphaSlider.setRange(5, 100); self.alphaSlider.setFixedWidth(70)
-        for widget in (alphaLabel, self.alphaSlider): widget.setToolTip(f"How opaque the {what} are drawn")
+        for widget in (self.alphaLabel, self.alphaSlider): widget.setToolTip(f"How opaque the {what} are drawn")
         # the colorings by the ROIs and the overlay (each vertex takes the overlay's value at the voxel nearest it), at the right end
         self.coloring = _pglColoringControls(what, rois=False, overlay=False)
         self.coloring.overlayTip += ": each vertex takes the\noverlay's value at the voxel nearest it"
         self.coloring.setAvailable(None, None)
         # the rest where the other rows have their "of …" label and extra control
-        rest = QWidget(); restLayout = QHBoxLayout(rest); restLayout.setContentsMargins(0, 0, 0, 0); restLayout.setSpacing(8)
-        for widget in (self.midCheck, alphaLabel, self.alphaSlider): restLayout.addWidget(widget)
+        self.rest = QWidget(); restLayout = QHBoxLayout(self.rest); restLayout.setContentsMargins(0, 0, 0, 0); restLayout.setSpacing(8)
+        for widget in (self.midCheck, self.alphaLabel, self.alphaSlider): restLayout.addWidget(widget)
         restLayout.addStretch(1)
-        rest.setMinimumWidth(_pglSliderRow.OF_WIDTH + _pglSliderRow.EXTRA_WIDTH + 8)
+        self.rest.setMinimumWidth(_pglSliderRow.OF_WIDTH + _pglSliderRow.EXTRA_WIDTH + 8)
         for widget in (self.label, self.hemisphereSelector, self.whiteColor, self.whiteCheck): layout.addWidget(widget)
         layout.addWidget(self.depthSlider, stretch=1)
-        for widget in (self.pialCheck, self.pialColor, self.depthSpin, rest, self.coloring): layout.addWidget(widget)
+        for widget in (self.pialCheck, self.pialColor, self.depthSpin, self.rest, self.coloring): layout.addWidget(widget)
         self.setDepth(0.5)
         with QSignalBlocker(self.alphaSlider): self.alphaSlider.setValue(100)
         self.hemisphereSelector.currentIndexChanged.connect(self.hemisphereChosen)
@@ -1473,6 +1605,15 @@ class _pglSurfaceRow(QWidget):
         self.depthSlider.valueChanged.connect(lambda value: self.depthChosen(value / 100))
         self.depthSpin.valueChanged.connect(self.depthChosen)
         self.hemisphereChosen(emit=False)
+
+    # =====================================================================
+    def alphaOffset(self):
+        """How far the α label's left edge is from the row's right end (in pixels): the same at any width, as everything right of the
+        slider has a fixed width. The part holding the α is laid out here, so it is known while the row is hidden (and so that the
+        style's margins around check boxes, which the widgets' sizes leave out, are counted)."""
+        def width(widget): return max(widget.sizeHint().width(), widget.minimumWidth())
+        self.rest.resize(width(self.rest), self.rest.height()); self.rest.layout().activate()
+        return width(self.coloring) + self.layout().spacing() + width(self.rest) - self.alphaLabel.x()
 
     # =====================================================================
     def setDepth(self, depth):
@@ -1534,7 +1675,7 @@ class _pglSurfaceRow(QWidget):
 
 
 class _pglOverlayDialog(QDialog):
-    """The overlays dialog (the Overlay button in the top bar): what is drawn over the scan, in which colormap, how opaque, and the cutoff.
+    """The overlays dialog (the Overlay button in the top bar): what is drawn over the scan, and in which colormap.
 
     From lists where overlays come from: the viewer (a map it computes from
     the scan, such as tSNR, or another scan loaded, to check alignment), and
@@ -1542,10 +1683,9 @@ class _pglOverlayDialog(QDialog):
     GLMsingle's R², mriNCSNR's ncsnr, the Benson atlas's polar angle, ...).
     Choosing one lists its overlays; choosing an overlay draws it. Each
     colormap is shown as a swatch; a product's overlay starts in the one
-    its action chose. With Cutoff checked, values below the cutoff are not
-    drawn, in every view of the overlay (the slices, montages, the 3D view
-    and the surfaces colored by it), as mrLoadRet's clip does. Changes show
-    at once.
+    its action chose. Changes show at once. How opaque the overlay is
+    drawn, and its cutoff, are set in the controls under the views (the
+    Slices row), not here.
     """
 
     # =====================================================================
@@ -1582,35 +1722,15 @@ class _pglOverlayDialog(QDialog):
         layout.addLayout(lists, stretch=1)
         self.descriptionLabel = QLabel(); self.descriptionLabel.setWordWrap(True); self.descriptionLabel.setObjectName("barLabel")
         layout.addWidget(self.descriptionLabel)
-        # how opaque, and the cutoff (with its check box turning it on and off)
-        grid = QGridLayout(); grid.setHorizontalSpacing(8); grid.setVerticalSpacing(6)
-        self.alphaSlider = QSlider(Qt.Horizontal); self.alphaSlider.setRange(5, 100)
-        self.alphaLabel = QLabel(); self.alphaLabel.setFixedWidth(84); self.alphaLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        for widget in (self.alphaSlider, self.alphaLabel): widget.setToolTip("How opaque the overlay is drawn over the slices (the surfaces' rows set their own)")
-        self.cutoffCheck = QCheckBox("Cutoff")
-        self.cutoffCheck.setToolTip("Draw only values at or above the cutoff, in every view of the overlay (as mrLoadRet's clip)")
-        self.cutoffSlider = QSlider(Qt.Horizontal); self.cutoffSlider.setRange(0, 1000)
-        self.cutoffSpin = QDoubleSpinBox(); self.cutoffSpin.setKeyboardTracking(False); self.cutoffSpin.setFixedWidth(84); self.cutoffSpin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        _steadyNumbers(self.cutoffSpin)
-        for widget in (self.cutoffSlider, self.cutoffSpin): widget.setToolTip("Values below this are not drawn (with Cutoff checked)")
-        grid.addWidget(QLabel("Opacity"), 0, 0); grid.addWidget(self.alphaSlider, 0, 1); grid.addWidget(self.alphaLabel, 0, 2)
-        grid.addWidget(self.cutoffCheck, 1, 0); grid.addWidget(self.cutoffSlider, 1, 1); grid.addWidget(self.cutoffSpin, 1, 2)
-        grid.setColumnStretch(1, 1); grid.setColumnMinimumWidth(0, 84)
-        layout.addLayout(grid)
         # changes show at once, so the dialog only needs closing
         buttons = QHBoxLayout(); buttons.addStretch(1)
         closeButton = QPushButton("Close"); closeButton.setAutoDefault(False); closeButton.setToolTip("Close the overlays dialog (the overlay stays as chosen)")
         closeButton.clicked.connect(self.close)
         buttons.addWidget(closeButton)
         layout.addLayout(buttons)
-        self.range = (0.0, 1.0)
         self.sourceList.currentRowChanged.connect(self.sourceChosen)
         self.overlayList.currentRowChanged.connect(self.overlayChosen)
         self.colormapList.currentRowChanged.connect(self.colormapChosen)
-        self.alphaSlider.valueChanged.connect(lambda value: self.viewer.setOverlayAlpha(value / 100))
-        self.cutoffCheck.toggled.connect(lambda checked: self.cutoffChosen())
-        self.cutoffSlider.valueChanged.connect(lambda value: self.cutoffChosen(self.range[0] + (self.range[1] - self.range[0]) * value / 1000))
-        self.cutoffSpin.valueChanged.connect(lambda value: self.cutoffChosen(value))
         self.sources = []
 
     # =====================================================================
@@ -1646,23 +1766,6 @@ class _pglOverlayDialog(QDialog):
                 for name in colormaps: self.colormapList.addItem(QListWidgetItem(self.swatch(name), name))
             self.colormapList.setCurrentRow(colormaps.index(viewer.overlayColormap))
             self.colormapList.setEnabled(choice is not None)
-        with QSignalBlocker(self.alphaSlider): self.alphaSlider.setValue(int(round(viewer.overlayAlpha * 100)))
-        self.alphaLabel.setText(f"{int(round(viewer.overlayAlpha * 100))}%")
-        self.alphaSlider.setEnabled(choice is not None)
-        # the cutoff, over the overlay's values
-        found = viewer.overlayDataRange()
-        enabled, value = viewer.overlayCutoffState()
-        for widget in (self.cutoffCheck, self.cutoffSlider, self.cutoffSpin): widget.setEnabled(found is not None)
-        if found is not None:
-            low, high = found
-            self.range = (low, high if high > low else low + 1)
-            decimals = int(min(max(3 - np.floor(np.log10(max(abs(high - low), 1e-12))), 0), 6))
-            with QSignalBlocker(self.cutoffSpin), QSignalBlocker(self.cutoffSlider), QSignalBlocker(self.cutoffCheck):
-                self.cutoffSpin.setDecimals(decimals); self.cutoffSpin.setRange(low, high); self.cutoffSpin.setSingleStep((high - low) / 100 or 1)
-                value = low if value is None else value
-                self.cutoffSpin.setValue(value)
-                self.cutoffSlider.setValue(int(round(1000 * (value - self.range[0]) / (self.range[1] - self.range[0]))))
-                self.cutoffCheck.setChecked(enabled)
         self.descriptionLabel.setText(viewer.overlayDescription())
 
     # =====================================================================
@@ -1695,15 +1798,6 @@ class _pglOverlayDialog(QDialog):
     def colormapChosen(self, row):
         item = self.colormapList.item(row)
         if item is not None: self.viewer.setOverlayColormap(item.text())
-
-    # =====================================================================
-    def cutoffChosen(self, value=None):
-        """The cutoff turned on or off, or moved (value): tell the viewer, and show it on both the slider and the number."""
-        if value is None: value = self.cutoffSpin.value()
-        with QSignalBlocker(self.cutoffSpin), QSignalBlocker(self.cutoffSlider):
-            self.cutoffSpin.setValue(value)
-            self.cutoffSlider.setValue(int(round(1000 * (value - self.range[0]) / (self.range[1] - self.range[0]))))
-        self.viewer.setOverlayCutoff(self.cutoffCheck.isChecked(), float(value))
 
 
 class _pglColorbar(QWidget):
@@ -2111,6 +2205,39 @@ class _pglTimeSeriesPanel(QWidget):
 
 
 ###########################################################################
+class _pglStatusBox(QLabel):
+    """The top bar's status box: what the viewer is doing, with a blue bar filling it from the left as far along as the work is
+    (setFraction; None draws none, for work whose progress is not known)."""
+    FILL, BACKGROUND = "#24497f", "#1e1f22"
+
+    # =====================================================================
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("statusBox")
+        self.fraction = None
+
+    # =====================================================================
+    def setFraction(self, fraction):
+        fraction = None if fraction is None else min(max(float(fraction), 0.0), 1.0)
+        if fraction == self.fraction: return
+        self.fraction = fraction
+        self.update()
+
+    # =====================================================================
+    def paintEvent(self, event):
+        # its background, and the bar, under the style's border and the text (the style sheet leaves the background clear)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        outline = QPainterPath(); outline.addRoundedRect(rect, 4, 4)
+        painter.fillPath(outline, QColor(self.BACKGROUND))
+        if self.fraction:
+            painter.setClipPath(outline)
+            painter.fillRect(QRectF(rect.left(), rect.top(), rect.width() * self.fraction, rect.height()), QColor(self.FILL))
+        painter.end()
+        super().paintEvent(event)
+
+
 class _pglPaneDivider(QFrame):
     """A divider above a pane at the bottom of a window, drawn as _pglPaneSplitter's are: its arrow (or a click anywhere on it) hides
     the pane, giving its room to what is above, and shows it again at its own height. The arrow points down while the pane is shown
@@ -2210,6 +2337,8 @@ class _pglSliderRow(QWidget):
         self.ofLabel = QLabel()
         self.ofLabel.setObjectName("ofLabel")
         self.ofLabel.setFixedWidth(self.OF_WIDTH)
+        # against its right end, which alignToAlpha lines up with the surfaces rows' α
+        self.ofLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         _steadyNumbers(self.ofLabel)
         layout.addWidget(self.leftEnd)
         layout.addWidget(self.slider, stretch=1)
@@ -2221,6 +2350,13 @@ class _pglSliderRow(QWidget):
         layout.addWidget(slot)
         self.slider.valueChanged.connect(self.sliderChanged)
         self.spin.valueChanged.connect(self.spinChanged)
+
+    # =====================================================================
+    def alignToAlpha(self, offset):
+        """Shorten the row so that its "of …" text ends where an α label begins offset pixels from the row's right end (the surfaces
+        rows', _pglSurfaceRow.alphaOffset): the slider gives up the room, and the extra control (e.g. the frame rate) stands past it."""
+        layout = self.layout()
+        layout.setContentsMargins(0, 0, max(0, offset - layout.spacing() - self.EXTRA_WIDTH), 0)
 
     # =====================================================================
     def sliderChanged(self, value):
@@ -2404,15 +2540,15 @@ def _swatchIcon(color, size=14):
 SELECTOR_WIDTH = 108
 
 # the colors each surfaces row draws the white matter and pial surfaces in by default (the settings dialog changes them): bright on the
-# slices' outlines, pale (shaded) for the 3D view's solid surfaces
-SURFACE_COLORS = {"outlines": {"white": "#f6f435", "pial": "#ff2a2a"}, "surfaces": {"white": "#b5c3d3", "pial": "#bcd7ee"}}
+# slices' outlines, one pale (shaded) color for the 3D view's solid surfaces
+SURFACE_COLORS = {"outlines": {"white": "#f6f435", "pial": "#ff2a2a"}, "surfaces": {"white": "#b5c3d3", "pial": "#b5c3d3"}}
 SURFACE_ROWS = (("outlines", "Slice outlines"), ("surfaces", "3D surfaces"))
 
 
 class _pglViewerSettings(QDialog):
     """The viewer's settings (the Settings button in the top bar), kept between sessions: the colors surfaces are drawn in by default
-    (the white matter surface's and the pial surface's, for the slice outlines and for the 3D surfaces), with a button giving the
-    surfaces shown those colors again."""
+    (the white matter surface's and the pial surface's), for the slice outlines and for the 3D surfaces, each row with Apply giving
+    the viewer's surfaces of that row those colors."""
 
     # =====================================================================
     def __init__(self, viewer):
@@ -2435,37 +2571,23 @@ class _pglViewerSettings(QDialog):
                 button.colorChosen.connect(partial(viewer.setDefaultSurfaceColor, rowKey, surface))
                 grid.addWidget(button, row, column, Qt.AlignCenter)
                 self.colorButtons[rowKey, surface] = button
-        grid.setColumnStretch(3, 1)
+            apply = QPushButton("Apply"); apply.setAutoDefault(False)
+            apply.setToolTip(f"Give the viewer's {rowText.lower()} these colors")
+            apply.clicked.connect(partial(viewer.applySurfaceColors, rowKey))
+            grid.addWidget(apply, row, 3)
+        grid.setColumnStretch(4, 1)
         layout.addLayout(grid)
-        note = QLabel("New surface rows start in these colors. They are kept for the next time the viewer opens.")
-        note.setObjectName("barLabel"); note.setWordWrap(True)
-        layout.addWidget(note)
         buttons = QHBoxLayout()
-        apply = QPushButton("Use for the surfaces shown"); apply.setAutoDefault(False)
-        apply.setToolTip("Give the slice outlines and the 3D surfaces these colors again")
-        apply.clicked.connect(viewer.revertSurfaceColors)
-        builtIn = QPushButton("PGL's colors"); builtIn.setAutoDefault(False)
-        builtIn.setToolTip("Make PGL's own colors the defaults again: " + "; ".join(f"{text.lower()} white matter {SURFACE_COLORS[key]['white']}, pial {SURFACE_COLORS[key]['pial']}" for key, text in SURFACE_ROWS))
-        builtIn.clicked.connect(self.builtInColors)
-        closeButton = QPushButton("Close"); closeButton.setAutoDefault(False); closeButton.clicked.connect(self.close)
-        for button in (apply, builtIn): buttons.addWidget(button)
         buttons.addStretch(1)
+        closeButton = QPushButton("Close"); closeButton.setAutoDefault(False); closeButton.clicked.connect(self.close)
         buttons.addWidget(closeButton)
         layout.addLayout(buttons)
-        self.resize(460, self.sizeHint().height())
-
-    # =====================================================================
-    def builtInColors(self):
-        """Make PGL's surface colors (SURFACE_COLORS) the defaults again."""
-        for rowKey, colors in SURFACE_COLORS.items():
-            for surface, color in colors.items():
-                self.viewer.setDefaultSurfaceColor(rowKey, surface, color)
-                self.colorButtons[rowKey, surface].setColor(color)
+        self.resize(420, self.sizeHint().height())
 
 
 ###########################################################################
 class _pglROIDialog(QDialog):
-    """The ROIs dialog (the ROIs button): which ROIs are drawn, each one's color, and their opacity.
+    """The ROIs dialog (the ROIs button): which ROIs are drawn, and each one's color.
 
     The ROIs are listed by group, each checked to draw it, with its color
     (click it to choose another) and its size (voxels, or surface vertices).
@@ -2513,12 +2635,6 @@ class _pglROIDialog(QDialog):
         self.pairCheck = QCheckBox("Same color for both hemispheres (lV1, rV1 and V1)")
         self.pairCheck.setToolTip("ROIs whose names differ only by hemisphere share their color: by default, and when one of them is given another")
         layout.addWidget(self.pairCheck)
-        opacityRow = QHBoxLayout()
-        opacityRow.addWidget(QLabel("Opacity"))
-        self.opacitySlider = QSlider(Qt.Horizontal); self.opacitySlider.setRange(5, 100)
-        self.opacitySlider.setToolTip("How opaque the ROIs are drawn over the scan")
-        opacityRow.addWidget(self.opacitySlider, stretch=1)
-        layout.addLayout(opacityRow)
         buttons = QHBoxLayout()
         for text, tip, slot in (("Show all", "Draw every ROI listed (those the filter shows)", partial(self.showListed, True)),
                                 ("Hide all", "Draw none of the ROIs listed (those the filter shows)", partial(self.showListed, False)),
@@ -2534,7 +2650,6 @@ class _pglROIDialog(QDialog):
         self.tree.itemChanged.connect(self.itemChanged)
         self.tree.itemClicked.connect(self.itemClicked)
         self.pairCheck.toggled.connect(self.viewer.setPairHemispheres)
-        self.opacitySlider.valueChanged.connect(lambda value: self.viewer.setROIOpacity(value / 100))
         self.sync()
 
     # =====================================================================
@@ -2608,7 +2723,7 @@ class _pglROIDialog(QDialog):
 
     # =====================================================================
     def sync(self):
-        """Show the viewer's state: which ROIs are drawn (and each group, all, some or none), their colors, the opacity and whether hemispheres share colors."""
+        """Show the viewer's state: which ROIs are drawn (and each group, all, some or none), their colors and whether hemispheres share colors."""
         with QSignalBlocker(self.tree):
             for index, (item, column) in self.items.items():
                 item.setCheckState(column, Qt.Checked if index in self.viewer.roiShown else Qt.Unchecked)
@@ -2617,7 +2732,6 @@ class _pglROIDialog(QDialog):
                 shown = sum(index in self.viewer.roiShown for index in indices)
                 parent.setCheckState(0, Qt.Checked if shown == len(indices) else Qt.PartiallyChecked if shown else Qt.Unchecked)
         with QSignalBlocker(self.pairCheck): self.pairCheck.setChecked(self.viewer.pairHemispheres)
-        with QSignalBlocker(self.opacitySlider): self.opacitySlider.setValue(int(round(self.viewer.roiAlpha * 100)))
 
     # =====================================================================
     def itemChanged(self, item, column):
@@ -3138,6 +3252,8 @@ class pglVolumeViewer(QDialog):
     seriesRead = Signal(object, object, object)
     statisticsRead = Signal(int, object)
     overlayLoaded = Signal(int, object, object)
+    # how far along something being done on a thread is (its activity's key, fraction done), for the status box
+    activityProgress = Signal(object, float)
     COMPUTED_OVERLAYS = (("None", None),) + tuple((label, kind) for kind, label in _pglViewerVolume.COMPUTED_MAPS.items())
     VIEW_MODES = (("Three views", "three"), ("Three views + 3D", "multi"), ("3D", "3d"), ("Sagittal", "sagittal"), ("Coronal", "coronal"),
                   ("Axial", "axial"), ("All slices", "slices"), ("All frames", "frames"), ("All scans", "scans"))
@@ -3160,6 +3276,11 @@ class pglVolumeViewer(QDialog):
         # each overlay's colormap when chosen (by overlayKey; others use their own: a product's, else defaultOverlayColormap), and
         # each one's cutoff ([on, value]: values below value are not drawn while on)
         self.overlayColormaps, self.overlayCutoffs = {}, {}
+        # the overlays whose cutoffs were set above their lowest values (by key, in that order: they stay in the cutoffs' box, their cutoffs
+        # applying to every overlay shown), each overlay's choice by key (to read its values), and the one chosen in the box
+        self.cutoffPinned, self.cutoffChoices, self.cutoffSelected = [], {}, None
+        # each computed map's range of values, (scan, kind): (its values, (lowest, highest))
+        self._computedRanges = {}
         self.overlayDialog = None
         # ROIs that can be drawn over the scans (pglMRI._viewerROIs): [{group, name, label, roiType, coords, space and roi2space (voxel
         # ROIs) or vertices (vertex ROIs: {hemisphere: indices}), checkpoint, made, ...}]
@@ -3167,6 +3288,8 @@ class pglVolumeViewer(QDialog):
         # label volume of the ROIs shown
         self.rois = list(rois or [])
         self.roiShown, self.roiAlpha = set(), 0.5
+        # whether the slice views draw the ROIs shown and the overlay (the Slices row's buttons; at roiAlpha and overlayAlpha)
+        self.sliceShown = {"rois": True, "overlay": True}
         self._roiVoxels, self._roiLabels = {}, {}
         # each ROI's shares in each scan (roiOverlap), and the cortex sampled in each scan for the vertex ROIs (cortexSampling)
         self._roiOverlaps, self._cortexSamplings, self._cortexSurfaces = {}, {}, None
@@ -3192,6 +3315,8 @@ class pglVolumeViewer(QDialog):
         # whether the 3D view shows the planes through the cursor (with the outlines the slice outlines row chooses on them)
         # the planes through the cursor the 3D view shows (VIEW_NAMES order; none for none)
         self.shownPlanes = list(VIEW_NAMES)
+        # how opaque the 3D view draws its planes
+        self.planesAlpha = 1.0
         # whether the 3D view's planes show the ROIs and the overlay, and how opaque (_pglColoringControls.state)
         self.planes3D = {"rois": True, "overlay": True, "roiAlpha": 0.5, "overlayAlpha": 0.7}
         # the space coordinates are shown and typed in (_pglViewerVolume.coordinateSpaces' key): the magnet through the qform, unless chosen
@@ -3227,12 +3352,18 @@ class pglVolumeViewer(QDialog):
         self.seriesShown, self.seriesWanted, self.seriesReading = None, None, False
         # scans whose statistics (for the time series' Full range axis and computed overlays) are being read
         self.statisticsReading = set()
+        # what the viewer is doing in the background, said in the top bar's status box (setActivity): {key: (text, when it started)},
+        # and a note shown for a while; the box counts the seconds each has taken, once a second
+        self.activities, self.statusNote = {}, ""
+        self.statusTimer = QTimer(self); self.statusTimer.setInterval(1000)
+        self.statusTimer.timeout.connect(self.showStatus)
 
         self.buildInterface()
         # Enter in a field must not press a button
         for button in self.findChildren(QPushButton): button.setAutoDefault(False); button.setDefault(False)
         self.restorePreferences()
         self.syncOverlayChoices()
+        self.alignSliderRows()
         self.finished.connect(self.savePreferences)
         self.updateModeChoices()
         self.placeViews()
@@ -3459,6 +3590,13 @@ class pglVolumeViewer(QDialog):
             QDialog { background-color: #1e1f22; }
             QWidget#topBar, QWidget#controls, QWidget#infoBar { background-color: #26282c; }
             QWidget#topBar { border-bottom: 1px solid #3a3d42; }
+            QWidget#infoBar { border-top: 1px solid #3a3d42; }
+            QFrame#cutoffBox { border: 1px solid #3a3d42; border-radius: 4px; }
+            QListWidget#cutoffList { background-color: #1e1f22; color: #eaecef; border: 1px solid #3a3d42; border-radius: 3px; outline: none; font-size: 12px; }
+            QListWidget#cutoffList::item { padding: 1px 4px; }
+            QListWidget#cutoffList::item:selected { background-color: #2f5fb3; color: #ffffff; }
+            QListWidget#cutoffList::item:disabled { color: #6b7078; }
+            QLabel#statusBox { background-color: transparent; color: #c8ccd2; border: 1px solid #3a3d42; border-radius: 4px; padding: 2px 8px; font-size: 12px; }
             QWidget#controls { border-top: 1px solid #3a3d42; }
             QLabel#barLabel, QLabel#ofLabel { color: #9aa0a6; }
             QLabel#sliderEnd { color: #f0c674; font-weight: bold; }
@@ -3499,11 +3637,6 @@ class pglVolumeViewer(QDialog):
             QToolButton#paneTab { padding: 0; }
             QFrame#paneDivider { background-color: #3a3d42; }
             QFrame#paneDivider:hover { background-color: #4a4d53; }
-            #buttonBar QPushButton {
-                background-color: #34373c; color: #eaecef; border: 1px solid #3a3d42; border-radius: 6px;
-                padding: 7px 20px; font-size: 13px; min-width: 84px;
-            }
-            #buttonBar QPushButton:hover { background-color: #3f4247; }
         """)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -3566,7 +3699,11 @@ class pglVolumeViewer(QDialog):
         self.settingsButton.setToolTip("The viewer's settings, kept for the next time: the colors the slice outlines and 3D surfaces are drawn in by default")
         self.settingsButton.clicked.connect(self.openSettings)
         for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlayDialogButton, self.roiButton): bar.addWidget(widget)
-        bar.addStretch(1)
+        # what the viewer is doing (reading an overlay, computing a map, placing ROIs: setActivity), across to the colormap
+        self.statusBox = _pglStatusBox()
+        self.statusBox.setMinimumWidth(0); self.statusBox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.statusBox.setToolTip("What the viewer is doing: reading an overlay, computing a map, placing the ROIs")
+        bar.addWidget(self.statusBox, stretch=1)
         for widget in (self.colormapSelector, barLabel("Contrast"), self.windowLow, barLabel("to"), self.windowHigh, self.autoButton,
                        barLabel("γ"), self.gammaSpin, self.crosshairButton, self.settingsButton):
             bar.addWidget(widget)
@@ -3622,10 +3759,14 @@ class pglVolumeViewer(QDialog):
         controlLayout = QVBoxLayout(controls)
         controlLayout.setContentsMargins(12, 8, 12, 8)
         controlLayout.setSpacing(4)
+        # the position, coordinates, frame and scan rows in a column, the overlay cutoffs beside them (above the Slices row's buttons)
+        upperColumn = QVBoxLayout(); upperColumn.setContentsMargins(0, 0, 0, 0); upperColumn.setSpacing(4)
+        # (kept: updateControls puts the position rows in order in it)
+        self.positionLayout = upperColumn
         self.positionRows = [_pglSliderRow(f"{VIEW_NAMES[w].capitalize()} slice") for w in range(3)]
         for worldAxis, row in enumerate(self.positionRows):
             row.valueChanged.connect(partial(self.positionChanged, worldAxis))
-            controlLayout.addWidget(row)
+            upperColumn.addWidget(row)
         worldRow = QWidget()
         worldLayout = QHBoxLayout(worldRow)
         worldLayout.setContentsMargins(0, 0, 0, 0)
@@ -3649,18 +3790,41 @@ class pglVolumeViewer(QDialog):
         self.worldNote = QLabel(); self.worldNote.setObjectName("ofLabel")
         worldLayout.addWidget(self.worldNote)
         worldLayout.addStretch(1)
-        controlLayout.addWidget(worldRow)
+        upperColumn.addWidget(worldRow)
 
         self.fpsSpin = QSpinBox(); self.fpsSpin.setRange(1, 60); self.fpsSpin.setValue(10); self.fpsSpin.setSuffix(" fps"); self.fpsSpin.setFixedWidth(84)
         self.fpsSpin.setToolTip("Animation speed (frames or scans per second)")
         self.frameRow = _pglSliderRow("Frame", play=True, extra=self.fpsSpin)
         self.frameRow.valueChanged.connect(self.setFrame)
         self.frameRow.playToggled.connect(self.playFrames)
-        controlLayout.addWidget(self.frameRow)
+        upperColumn.addWidget(self.frameRow)
         self.scanRow = _pglSliderRow("Scan", play=True)
         self.scanRow.valueChanged.connect(self.setScan)
         self.scanRow.playToggled.connect(self.playScans)
-        controlLayout.addWidget(self.scanRow)
+        upperColumn.addWidget(self.scanRow)
+        upperColumn.addStretch(1)
+        self.cutoffBox = _pglCutoffBox()
+        self.cutoffBox.cutoffChosen.connect(lambda key, value: self.setOverlayCutoff(value, self.cutoffChoices[key]))
+        self.cutoffBox.chosen.connect(self.cutoffEntryChosen)
+        upper = QHBoxLayout(); upper.setContentsMargins(0, 0, 0, 0); upper.setSpacing(8)
+        upper.addLayout(upperColumn, stretch=1); upper.addWidget(self.cutoffBox)
+        controlLayout.addLayout(upper)
+
+        # the slice views: whether the ROIs and the overlay are drawn on the slices, and how opaque (lined up with the surfaces rows' buttons)
+        self.slicesRow = QWidget()
+        slicesLayout = QHBoxLayout(self.slicesRow)
+        slicesLayout.setContentsMargins(0, 0, 0, 0)
+        slicesLayout.setSpacing(8)
+        slicesTitle = QLabel("Slices"); slicesTitle.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
+        slicesLayout.addWidget(slicesTitle)
+        # the space the surfaces rows give their mid-cortical check and α
+        slicesLayout.addStretch(1)
+        self.sliceColoring = _pglColoringControls("slice views")
+        self.sliceColoring.roiAlphaSlider.setToolTip("How opaque the ROIs are drawn on the slice views (the surfaces rows and the 3D view's planes set their own)")
+        self.sliceColoring.overlayAlphaSlider.setToolTip("How opaque the overlay is drawn on the slice views (the surfaces rows and the 3D view's planes set their own)")
+        self.sliceColoring.changed.connect(self.sliceColoringChanged)
+        slicesLayout.addWidget(self.sliceColoring)
+        controlLayout.addWidget(self.slicesRow)
 
         # the surfaces: as outlines on the slice views, and as solid surfaces in the 3D view (which needs OpenGL for them)
         self.outlineRow = _pglSurfaceRow("Slice outlines", "outlines on the slices (and on the 3D view's planes)")
@@ -3694,6 +3858,20 @@ class pglVolumeViewer(QDialog):
         reset3D.clicked.connect(self.view3D.resetView)
         layout3D.addWidget(reset3D)
         layout3D.addStretch(1)
+        # how opaque the planes are, under the surfaces rows' α (laid out as their part after the number: a space as wide as their
+        # mid-cortical check, held by one never shown)
+        rest3D = QWidget(); restLayout = QHBoxLayout(rest3D); restLayout.setContentsMargins(0, 0, 0, 0); restLayout.setSpacing(8)
+        ghost = QCheckBox("mid-cortical"); ghost.setMinimumWidth(ghost.sizeHint().width() + 8)
+        policy = ghost.sizePolicy(); policy.setRetainSizeWhenHidden(True); ghost.setSizePolicy(policy); ghost.hide()
+        planeAlphaLabel = QLabel("α"); planeAlphaLabel.setObjectName("barLabel")
+        self.planeAlphaSlider = QSlider(Qt.Horizontal); self.planeAlphaSlider.setRange(5, 100); self.planeAlphaSlider.setFixedWidth(70)
+        self.planeAlphaSlider.setValue(100)
+        for widget in (planeAlphaLabel, self.planeAlphaSlider): widget.setToolTip("How opaque the 3D view's planes are drawn (see-through, the surfaces show through them)")
+        self.planeAlphaSlider.valueChanged.connect(self.planesAlphaChanged)
+        for widget in (ghost, planeAlphaLabel, self.planeAlphaSlider): restLayout.addWidget(widget)
+        restLayout.addStretch(1)
+        rest3D.setMinimumWidth(_pglSliderRow.OF_WIDTH + _pglSliderRow.EXTRA_WIDTH + 8)
+        layout3D.addWidget(rest3D)
         # whether the planes show the ROIs and the overlay, and how opaque, apart from the slice views (lined up with the surfaces rows')
         self.planeColoring = _pglColoringControls("3D view's planes")
         self.planeColoring.setState(self.planes3D)
@@ -3721,23 +3899,20 @@ class pglVolumeViewer(QDialog):
         self.controlsDivider = _pglPaneDivider(controls, "controls")
         root.addWidget(self.controlsDivider)
         root.addWidget(controls)
-        # the cursor's voxel and values, below the controls and shown whether or not they are
+        # the bottom row, as slim as the top bar and always shown (the controls above it can be closed all the way): the cursor's
+        # voxel and values, and Close at the right
         infoBar = QWidget(); infoBar.setObjectName("infoBar")
         infoLayout = QHBoxLayout(infoBar)
-        infoLayout.setContentsMargins(12, 4, 12, 6)
+        infoLayout.setContentsMargins(12, 6, 12, 6)
         self.infoLine = QLabel(); self.infoLine.setObjectName("infoLine")
         self.infoLine.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        infoLayout.addWidget(self.infoLine)
+        # (the line can be long: it is cut at the right rather than widening the window)
+        self.infoLine.setMinimumWidth(0); self.infoLine.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        infoLayout.addWidget(self.infoLine, stretch=1)
+        closeButton = QToolButton(); closeButton.setText("Close"); closeButton.setToolTip("Close the viewer")
+        closeButton.clicked.connect(self.close)
+        infoLayout.addWidget(closeButton)
         root.addWidget(infoBar)
-
-        # Close at the bottom right, as in the database viewer
-        buttonBar = QWidget(); buttonBar.setObjectName("buttonBar")
-        buttonLayout = QHBoxLayout(buttonBar)
-        buttonLayout.setContentsMargins(24, 8, 24, 8)
-        buttonLayout.addStretch()
-        closeButton = QPushButton("Close"); closeButton.clicked.connect(self.close)
-        buttonLayout.addWidget(closeButton)
-        root.addWidget(buttonBar)
 
         # signals
         self.scanSelector.currentIndexChanged.connect(lambda index: self.setScan(self.scanSelector.itemData(index)))
@@ -3765,6 +3940,7 @@ class pglVolumeViewer(QDialog):
         self.seriesRead.connect(self.receiveSeries, Qt.QueuedConnection)
         self.timeSeries.fullRangeWanted.connect(self.showFullRange)
         self.statisticsRead.connect(self.receiveStatistics, Qt.QueuedConnection)
+        self.activityProgress.connect(self.setActivityProgress, Qt.QueuedConnection)
         self.overlayLoaded.connect(self.receiveOverlay, Qt.QueuedConnection)
         self.view3D.rotated.connect(self.view3DRotated)
         self.montage.tileClicked.connect(self.tileClicked)
@@ -3836,6 +4012,11 @@ class pglVolumeViewer(QDialog):
         self.planeColoring.setState({key: self.preferences.value(f"view3D/planes/{key}") for key in self.planes3D})
         self.planes3D = self.planeColoring.state()
         self.planeSelector.setPlanes(self.shownPlanes)
+        try:
+            self.planesAlpha = min(max(float(self.preferences.value("view3D/planeAlpha", self.planesAlpha)), 0.05), 1.0)
+        except (TypeError, ValueError):
+            pass
+        with QSignalBlocker(self.planeAlphaSlider): self.planeAlphaSlider.setValue(int(round(self.planesAlpha * 100)))
         self.updateSliceChecks()
         with QSignalBlocker(self.viewSelector): self.viewSelector.setCurrentIndex(self.viewSelector.findData(self.mode))
         with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
@@ -3843,6 +4024,11 @@ class pglVolumeViewer(QDialog):
         self.splitter.restorePane(self.preferences)
         # the ROIs: their opacity, whether hemispheres share colors, the colors chosen and (by name) those drawn last time
         self.restoreROIPreferences()
+        # whether the slice views draw the ROIs and the overlay (their opacities restored with the ROIs' and the overlay's)
+        for key in self.sliceShown:
+            value = self.preferences.value(f"slices/{key}")
+            if value is not None: self.sliceShown[key] = value in (True, "true", "1", 1)
+        self.syncSliceColoring()
         # the time series panel keeps its height and its plot choices, but opens only when a point is double clicked (or by its arrow)
         self.timeSeries.setChoices(self.preferences.value("timeSeries/plot"), self.preferences.value("timeSeries/seriesRange"), self.preferences.value("timeSeries/fourierRange"))
         self.seriesSplitter.restorePane(self.preferences)
@@ -3864,10 +4050,12 @@ class pglVolumeViewer(QDialog):
                 for key, value in state.items(): self.preferences.setValue(f"{prefix}/{key}", value)
         import json
         self.preferences.setValue("view3D/shownPlanes", json.dumps(self.shownPlanes))
+        self.preferences.setValue("view3D/planeAlpha", self.planesAlpha)
         for key, value in self.planes3D.items(): self.preferences.setValue(f"view3D/planes/{key}", value)
         self.preferences.setValue("controls/shown", self.controlsDivider.paneShown())
         self.preferences.setValue("overlay/colormap", self.defaultOverlayColormap)
         self.preferences.setValue("overlay/opacity", self.overlayAlpha)
+        for key, value in self.sliceShown.items(): self.preferences.setValue(f"slices/{key}", value)
         self.splitter.savePane(self.preferences)
         if self.rois:
             import json
@@ -3881,6 +4069,21 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("timeSeries/plot", self.timeSeries.plotMode())
         self.preferences.setValue("timeSeries/seriesRange", self.timeSeries.choices["series"])
         self.preferences.setValue("timeSeries/fourierRange", self.timeSeries.choices["fourier"])
+
+    # =====================================================================
+    def showEvent(self, event):
+        super().showEvent(event)
+        # the widgets' sizes are final once styled and shown
+        self.alignSliderRows()
+
+    # =====================================================================
+    def alignSliderRows(self):
+        """Shorten the position, frame and scan rows so that their "of …" text ends where the Slice outlines row's α begins."""
+        # the cutoffs' box as wide as the Slices row's buttons (their size once styled), so it stands right over them
+        self.cutoffBox.setFixedWidth(self.sliceColoring.sizeHint().width())
+        # (the rows stand in a column left of the cutoffs' box: their right end is the box's width and a space short of the row's)
+        offset = self.outlineRow.alphaOffset() - self.cutoffBox.maximumWidth() - 8
+        for row in self.positionRows + [self.frameRow, self.scanRow]: row.alignToAlpha(offset)
 
     # =====================================================================
     def closeEvent(self, event):
@@ -3904,10 +4107,10 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue(f"settings/{row}Colors/{surface}", self.defaultSurfaceColors[row][surface])
 
     # =====================================================================
-    def revertSurfaceColors(self):
-        """Give the surfaces rows (the slice outlines and the 3D surfaces) their default surface colors again."""
-        for row, key in ((self.outlineRow, "outlines"), (self.surfaceRow, "surfaces")):
-            row.setState({"whiteColor": self.defaultSurfaceColors[key]["white"], "pialColor": self.defaultSurfaceColors[key]["pial"]})
+    def applySurfaceColors(self, key):
+        """Give a surfaces row (key: "outlines", the slice outlines, or "surfaces", the 3D surfaces) its default surface colors."""
+        row = {"outlines": self.outlineRow, "surfaces": self.surfaceRow}[key]
+        row.setState({"whiteColor": self.defaultSurfaceColors[key]["white"], "pialColor": self.defaultSurfaceColors[key]["pial"]})
         self.surfaceRowChanged()
 
     # =====================================================================
@@ -3992,7 +4195,8 @@ class pglVolumeViewer(QDialog):
             # a scan of a few slices shown in a single plane: show its own plane
             thinView = self.vol.fewSliceView()
             if thinView is not None and self.mode in self.SINGLE_VIEWS: self.setMode(thinView, chosen=False)
-            if isinstance(self.overlayChoice, str): self.requestStatistics(self.scanIndex)
+            # a computed map drawn, or whose cutoff applies, needs the new scan's statistics
+            if isinstance(self.overlayChoice, str) or any(isinstance(self.cutoffChoices[key], str) for key in self.cutoffPinned): self.requestStatistics(self.scanIndex)
             self.syncOverlayChoices()
         with QSignalBlocker(self.scanSelector): self.scanSelector.setCurrentIndex(self.scanIndex)
         self.updateControls()
@@ -4102,6 +4306,8 @@ class pglVolumeViewer(QDialog):
         statistics, and a product's map to be read, each on a thread when not known yet."""
         if choice == self.overlayChoice: return
         self.overlayChoice = choice
+        # the overlay chosen is the one whose cutoff the cutoffs' box sets
+        if choice is not None: self.cutoffSelected = self.overlayKey(choice)
         if isinstance(choice, str): self.requestStatistics(self.scanIndex)
         if isinstance(choice, tuple): self.requestOverlay(choice[1])
         self.syncOverlayChoices()
@@ -4112,13 +4318,10 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def syncOverlayChoices(self):
         """Show what is drawn on the Overlay button and in the overlays dialog."""
-        choice = self.overlayChoice
-        if choice is None: name = "None"
-        elif isinstance(choice, str): name = _pglViewerVolume.COMPUTED_MAPS[choice]
-        elif isinstance(choice, int): name = self.volumes[choice].name
-        else: name = self.productOverlays[choice[1]]["name"]
+        name = self.overlayName()
         shown = name if len(name) <= 24 else name[:23] + "…"
         self.overlayDialogButton.setText(f"Overlay: {shown}…")
+        self.syncCutoffBox()
         if self.overlayDialog is not None and self.overlayDialog.isVisible(): self.overlayDialog.sync()
 
     # =====================================================================
@@ -4131,50 +4334,105 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def setOverlayAlpha(self, alpha):
+        """How opaque the overlay is drawn on the slice views (0.05 to 1), shown on the Slices row's slider."""
         self.overlayAlpha = min(max(float(alpha), 0.05), 1.0)
-        if self.overlayDialog is not None: self.overlayDialog.alphaLabel.setText(f"{int(round(self.overlayAlpha * 100))}%")
+        self.syncSliceColoring()
         if self.overlayChoice is not None: self.render()
 
     # =====================================================================
-    def overlayCutoffState(self):
-        """The overlay's cutoff, (on, value): a product's map starts with its action's (on), others off; value None until set."""
-        key = self.overlayKey()
-        if key is None: return False, None
-        if key not in self.overlayCutoffs:
-            cutoff = self.productOverlays[self.overlayChoice[1]].get("cutoff") if isinstance(self.overlayChoice, tuple) else None
-            self.overlayCutoffs[key] = [cutoff is not None, cutoff]
-        return tuple(self.overlayCutoffs[key])
+    def overlayName(self, choice=False):
+        """An overlay's name (choice; the one drawn by default), or "None"."""
+        choice = self.overlayChoice if choice is False else choice
+        if choice is None: return "None"
+        if isinstance(choice, str): return _pglViewerVolume.COMPUTED_MAPS[choice]
+        if isinstance(choice, int): return self.volumes[choice].name
+        return self.productOverlays[choice[1]]["name"]
 
     # =====================================================================
-    def setOverlayCutoff(self, on, value):
-        """Draw only the overlay's values at or above value (while on), in every view of it."""
-        key = self.overlayKey()
+    def overlayCutoffValue(self, choice=False):
+        """The cutoff set for an overlay (choice; the one drawn by default), or None: a product's map starts with its action's."""
+        choice = self.overlayChoice if choice is False else choice
+        key = self.overlayKey(choice)
+        if key is None: return None
+        if key not in self.overlayCutoffs: self.overlayCutoffs[key] = self.productOverlays[choice[1]].get("cutoff") if isinstance(choice, tuple) else None
+        return self.overlayCutoffs[key]
+
+    # =====================================================================
+    def overlayCutoff(self, choice=False):
+        """The cutoff an overlay (choice; the one drawn by default) applies: its values below it are not drawn; None when it has none, or
+        it is at the overlay's lowest value, or the overlay's values are not known yet."""
+        choice = self.overlayChoice if choice is False else choice
+        value, found = self.overlayCutoffValue(choice), self.overlayDataRange(choice)
+        return value if value is not None and found is not None and value > found[0] else None
+
+    # =====================================================================
+    def setOverlayCutoff(self, value, choice=False):
+        """Set an overlay's cutoff (choice; the one drawn by default): its values below value are not drawn (None, or its lowest value,
+        cuts nothing). Set above its lowest value, the overlay stays in the cutoffs' box, its cutoff applying to every overlay shown;
+        an overlay whose cutoff is only its action's default is dropped from the box once another overlay is chosen."""
+        choice = self.overlayChoice if choice is False else choice
+        key = self.overlayKey(choice)
         if key is None: return
-        self.overlayCutoffs[key] = [bool(on), float(value)]
+        self.overlayCutoffs[key] = None if value is None else float(value)
+        self.cutoffChoices[key] = choice
+        if self.overlayCutoff(choice) is not None and key not in self.cutoffPinned: self.cutoffPinned.append(key)
+        self.cutoffSelected = key
+        self.syncCutoffBox()
         self.render()
         self.updateInfo()
 
     # =====================================================================
-    def overlayCutoff(self):
-        """The cutoff in use: values below it are not drawn; None when it is off."""
-        on, value = self.overlayCutoffState()
-        return value if on and value is not None else None
+    def cutoffEntries(self):
+        """The overlays the cutoffs' box lists, as choices: those whose cutoffs were set, then the overlay drawn (if not among them)."""
+        choices = [self.cutoffChoices[key] for key in self.cutoffPinned]
+        if self.overlayChoice is not None and self.overlayKey() not in self.cutoffPinned: choices.append(self.overlayChoice)
+        return choices
 
     # =====================================================================
-    def overlayDataRange(self):
-        """The overlay's values, (lowest, highest), for the cutoff's range; None until they are known (or with no overlay)."""
-        choice = self.overlayChoice
+    def activeCutoffs(self):
+        """The cutoffs that apply to the overlay drawn: [(choice, cutoff)] of the overlays listed in the cutoffs' box with a cutoff."""
+        return [(choice, cutoff) for choice, cutoff in ((choice, self.overlayCutoff(choice)) for choice in self.cutoffEntries()) if cutoff is not None]
+
+    # =====================================================================
+    def syncCutoffBox(self):
+        """Show the overlays whose cutoffs apply, and the cutoff of the one chosen, in the cutoffs' box."""
+        entries = []
+        for choice in self.cutoffEntries():
+            key = self.overlayKey(choice)
+            self.cutoffChoices[key] = choice
+            found = self.overlayDataRange(choice)
+            source = self.productOverlays[choice[1]]["source"] if isinstance(choice, tuple) else "the viewer"
+            entries.append({"key": key, "name": self.overlayName(choice), "tip": f"{self.overlayName(choice)} ({source})" + ("" if found is None else f": values {found[0]:.4g} to {found[1]:.4g}"),
+                            "known": found is not None, "low": None if found is None else found[0], "high": None if found is None else found[1],
+                            "value": self.overlayCutoffValue(choice), "shown": choice == self.overlayChoice})
+        self.cutoffBox.setEntries(entries, self.cutoffSelected)
+
+    # =====================================================================
+    def cutoffEntryChosen(self, key):
+        """An overlay chosen in the cutoffs' box: its cutoff is the one the box's slider sets."""
+        self.cutoffSelected = key
+
+    # =====================================================================
+    def overlayDataRange(self, choice=False):
+        """An overlay's values (choice; the one drawn by default), (lowest, highest), for its cutoff's range; None until they are known
+        (or with no overlay)."""
+        choice = self.overlayChoice if choice is False else choice
+        if choice is None: return None
         if isinstance(choice, tuple):
             loaded = self._overlayVolumes.get(choice[1])
             return None if loaded is None else loaded["dataRange"]
-        shown = self.overlayRange()
-        if shown is None: return None
         if isinstance(choice, str):
-            values = self.computedMap()[0]
-            finite = values[np.isfinite(values)]
-            return (float(finite.min()), float(finite.max())) if finite.size else shown[0]
-        statistics = self.volumes[choice]._statistics
-        return tuple(statistics["fullRange"]) if statistics is not None else tuple(shown[0])
+            computed = self.computedMap(choice)
+            if computed is None: return None
+            # worked out once for each map (it is asked for at every drawing while its cutoff applies)
+            cached = self._computedRanges.get((self.scanIndex, choice))
+            if cached is not None and cached[0] is computed[0]: return cached[1]
+            finite = computed[0][np.isfinite(computed[0])]
+            found = (float(finite.min()), float(finite.max())) if finite.size else tuple(computed[1])
+            self._computedRanges[(self.scanIndex, choice)] = (computed[0], found)
+            return found
+        other = self.volumes[choice]
+        return tuple(other._statistics["fullRange"]) if other._statistics is not None else tuple(other.displayWindow())
 
     # =====================================================================
     def overlayDescription(self):
@@ -4216,8 +4474,15 @@ class pglVolumeViewer(QDialog):
         voxels to its voxels), order (of interpolation: 1, linear, for a scan; 0, nearest, for a map, as mrLoadRet)), else None (a
         computed map, none, or a map not read yet or not placed in the shown scan: overlayProblem says why). A product's map is placed
         through a space both it and the shown scan are in: canonical, else this session's scanner space."""
-        choice, vol = self.overlayChoice, self.vol
-        if isinstance(choice, int) and choice != self.scanIndex:
+        if isinstance(self.overlayChoice, int) and self.overlayChoice == self.scanIndex: return None
+        return self.overlaySource(self.overlayChoice)
+
+    # =====================================================================
+    def overlaySource(self, choice):
+        """An overlay that is another volume (choice: a scan, the shown one too, or a product's map), as overlayOther gives it: (volume,
+        mapping, order), or None (a computed map, none, or a map not read yet or not placed in the shown scan)."""
+        vol = self.vol
+        if isinstance(choice, int):
             other = self.volumes[choice]
             return other, np.linalg.solve(other.transform()[0], vol.transform()[0]), 1
         if isinstance(choice, tuple):
@@ -4229,20 +4494,88 @@ class pglVolumeViewer(QDialog):
         return None
 
     # =====================================================================
+    def setActivity(self, key, text=None, repaint=False):
+        """Say what the viewer is doing in the status box (text, e.g. "Loading Type A on-off R²"), with the seconds it has taken, under key
+        until it is done (text None). Several at once are shown together. repaint: show it at once, for work done here rather than on a thread."""
+        import time
+        if text is None: self.activities.pop(key, None)
+        else: self.activities[key] = (text,) + self.activities.get(key, (None, time.monotonic(), None))[1:]
+        if self.activities and not self.statusTimer.isActive(): self.statusTimer.start()
+        elif not self.activities: self.statusTimer.stop()
+        self.showStatus()
+        if repaint: self.statusBox.repaint()
+
+    # =====================================================================
+    def setActivityProgress(self, key, fraction):
+        """How far along the activity under key is (0 to 1), shown as a percent and by the status box's blue bar; ignored once it is done."""
+        if key not in self.activities: return
+        text, started, _ = self.activities[key]
+        self.activities[key] = (text, started, float(fraction))
+        self.showStatus()
+
+    # =====================================================================
+    def progressReporter(self, key):
+        """For a thread: a progress callable(fraction, description) (as pglProgress) sending the activity under key's progress to the
+        status box, in whole percents (activityProgress)."""
+        last = [-1]
+        def report(fraction=None, description=None):
+            if fraction is None: return
+            percent = int(min(max(float(fraction), 0.0), 1.0) * 100)
+            if percent == last[0]: return
+            last[0] = percent
+            try:
+                self.activityProgress.emit(key, percent / 100)
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        return report
+
+    # =====================================================================
+    def setStatusNote(self, text, seconds=10):
+        """Show text in the status box for a while (e.g. that an overlay could not be read), after anything being done."""
+        self.statusNote = text
+        self.showStatus()
+        # (with the viewer as its context, so it does not fire once the viewer is gone)
+        if text: QTimer.singleShot(int(seconds * 1000), self, partial(self.clearStatusNote, text))
+
+    # =====================================================================
+    def clearStatusNote(self, text):
+        """The note's time is up: clear it, unless another took its place."""
+        if self.statusNote != text: return
+        self.statusNote = ""
+        self.showStatus()
+
+    # =====================================================================
+    def showStatus(self):
+        """The status box: each thing being done with how far along it is (e.g. "Loading Type A on-off R²…  45%"), or, when that is not
+        known, the seconds it has taken ("Placing ROIs in bold…  3 s"), then any note."""
+        import time
+        now = time.monotonic()
+        # how far along each is: its percent when known (the bar shows it too), else the seconds it has taken
+        parts = [f"{what}…  " + (f"{int(now - started)} s" if fraction is None else f"{int(round(fraction * 100))}%") for what, started, fraction in self.activities.values()]
+        text = "   ·   ".join(parts + ([self.statusNote] if self.statusNote else []))
+        self.statusBox.setText(text)
+        # the bar: as far as the furthest behind of those whose progress is known
+        fractions = [fraction for _, _, fraction in self.activities.values() if fraction is not None]
+        self.statusBox.setFraction(min(fractions) if fractions else None)
+        self.statusBox.setToolTip(text or "What the viewer is doing: reading an overlay, computing a map, placing the ROIs")
+
+    # =====================================================================
     def requestOverlay(self, index):
         """A product's map (productOverlays[index]) if read; otherwise read it on a thread (receiveOverlay keeps it) and return None."""
         if index in self._overlayVolumes: return self._overlayVolumes[index]
         if index not in self._overlayLoading and index not in self._overlayProblems:
             self._overlayLoading.add(index)
-            Thread(target=self.loadOverlayJob, args=(index, self.productOverlays[index]), name="pglVolumeOverlay", daemon=True).start()
+            overlay = self.productOverlays[index]
+            self.setActivity(("overlay", index), f"Loading {overlay['name']}")
+            Thread(target=self.loadOverlayJob, args=(index, overlay, self.progressReporter(("overlay", index))), name="pglVolumeOverlay", daemon=True).start()
         return None
 
     # =====================================================================
-    def loadOverlayJob(self, index, overlay):
-        """Thread: read a product's map (its load(), or the data given), and the range it is colored over (its own, else its values'
-        0.5th to 99.5th percentiles) and the range of its values (for the cutoff)."""
+    def loadOverlayJob(self, index, overlay, progress=None):
+        """Thread: read a product's map (its load(progress), or the data given), and the range it is colored over (its own, else its
+        values' 0.5th to 99.5th percentiles) and the range of its values (for the cutoff); progress is told how far the reading is."""
         try:
-            read = overlay["load"]() if overlay.get("load") is not None else {key: overlay[key] for key in ("data", "frameNames", "spaces")}
+            read = overlay["load"](progress=progress) if overlay.get("load") is not None else {key: overlay[key] for key in ("data", "frameNames", "spaces")}
             data = np.asarray(read["data"], dtype=np.float32)
             finite = data[np.isfinite(data)]
             if not finite.size: raise ValueError("it has no finite values")
@@ -4266,9 +4599,11 @@ class pglVolumeViewer(QDialog):
         """A product's map is read: keep it, and draw it if it is the overlay chosen."""
         self._overlayLoading.discard(index)
         overlay = self.productOverlays[index]
+        self.setActivity(("overlay", index))
         if problem is not None:
             self._overlayProblems[index] = problem
             pglMessages.warning(f"The overlay {overlay['name']} ({overlay['source']}) could not be read: {problem}", level=1)
+            self.setStatusNote(f"Could not load {overlay['name']}: {problem}")
         else:
             volume = _pglViewerVolume.fromArray(result.pop("data"), name=overlay["name"])
             self._overlayVolumes[index] = {**result, "volume": volume}
@@ -4449,14 +4784,16 @@ class pglVolumeViewer(QDialog):
         if volume._statistics is not None: return volume._statistics
         if index not in self.statisticsReading:
             self.statisticsReading.add(index)
-            Thread(target=self.readStatisticsJob, args=(index, volume), name="pglVolumeStatistics", daemon=True).start()
+            computing = _pglViewerVolume.COMPUTED_MAPS[self.overlayChoice] if isinstance(self.overlayChoice, str) and index == self.scanIndex else "statistics"
+            self.setActivity(("statistics", index), f"Computing {computing}" + ("" if len(self.volumes) == 1 else f" of {volume.name}"))
+            Thread(target=self.readStatisticsJob, args=(index, volume, self.progressReporter(("statistics", index))), name="pglVolumeStatistics", daemon=True).start()
         return None
 
     # =====================================================================
-    def readStatisticsJob(self, index, volume):
-        """Thread: read the scan's statistics (kept by the volume)."""
+    def readStatisticsJob(self, index, volume, progress=None):
+        """Thread: read the scan's statistics (kept by the volume), progress told how far along it is."""
         try:
-            volume.statistics()
+            volume.statistics(progress=progress)
             problem = None
         except Exception as error:
             problem = pglMessages.formatError(error)
@@ -4470,11 +4807,14 @@ class pglVolumeViewer(QDialog):
         """A scan's statistics are read: give its time series the full range, and draw its computed overlay."""
         self.statisticsReading.discard(index)
         volume = self.volumes[index]
+        self.setActivity(("statistics", index))
         if problem is not None:
             pglMessages.warning(f"Could not compute the statistics of {volume.name} (for the time series' full range and the overlay): {problem}", level=1)
+            self.setStatusNote(f"Could not compute the statistics of {volume.name}: {problem}")
             return
         if self.seriesShown is not None and self.seriesShown[0] == index: self.timeSeries.setFullRange(volume._statistics["fullRange"])
-        if isinstance(self.overlayChoice, str) and index == self.scanIndex:
+        if index == self.scanIndex: self.syncCutoffBox()
+        if index == self.scanIndex and (isinstance(self.overlayChoice, str) or any(isinstance(choice, str) for choice, _ in self.activeCutoffs())):
             self.updateInfo()
             self.render()
             self.scheduleROIPanel()
@@ -4567,7 +4907,7 @@ class pglVolumeViewer(QDialog):
         single = self.mode if self.mode in self.SINGLE_VIEWS else self.montageOrientation if self.mode in self.MONTAGES else None
         sliceWorld = VIEW_AXES[single][0] if single else None
         order = [sliceWorld] + [w for w in range(3) if w != sliceWorld] if single else [0, 1, 2]
-        layout = self.positionRows[0].parentWidget().layout()
+        layout = self.positionLayout
         for position, worldAxis in enumerate(order):
             row = self.positionRows[worldAxis]
             layout.removeWidget(row); layout.insertWidget(position, row)
@@ -4596,6 +4936,8 @@ class pglVolumeViewer(QDialog):
         self.surfaceRow.setEnabled(aligned and self.view3D.drawsSurfaces)
         self.surfaceRow.setToolTip(unaligned or ("" if self.view3D.drawsSurfaces else "The 3D view needs OpenGL to show surfaces"))
         self.row3D.setVisible(self.mode in ("multi", "3d"))
+        # the slice views' ROIs and overlay, greyed out without slice views (the cutoff applies in every view)
+        self.sliceColoring.setShown(self.mode != "3d")
         self.montageRow.setVisible(self.mode in ("slices", "frames"))
         lo, hi = vol.displayWindow()
         with QSignalBlocker(self.windowLow), QSignalBlocker(self.windowHigh):
@@ -4708,7 +5050,7 @@ class pglVolumeViewer(QDialog):
             shown = self.surfaceKeys3D() if canonical2box is not None else {}
             self.view3D.showSurfaces(list(shown), canonical2box, alpha=self.surfaces3D["alpha"], colors=shown)
             self.view3D.setOutlines(self.planeOutlines(planes), alpha=self.outlines2D["alpha"])
-        self.view3D.setContent(planes, extent, (cx, cy, cz), "3D")
+        self.view3D.setContent(planes, extent, (cx, cy, cz), "3D", alpha=self.planesAlpha)
 
     # =====================================================================
     def montageSlices(self):
@@ -4745,7 +5087,8 @@ class pglVolumeViewer(QDialog):
                 series = self._frameSeries[key]
             frames = self.montageFrames()
             # the overlay is the same for every frame (a computed map, or the other scan's frame shown)
-            overlay, roiOverlay = self.overlayPlane(geometry), self.roiPlane(geometry)
+            overlay = self.overlayPlane(geometry) if self.sliceShown["overlay"] else None
+            roiOverlay = self.roiPlane(geometry) if self.sliceShown["rois"] else None
             tiles = []
             for index in frames:
                 plane = series[index]
@@ -4769,10 +5112,12 @@ class pglVolumeViewer(QDialog):
             self.montage.setTiles(tiles, labels, sizes, self.scanIndex, cursorPixel, f"{view.capitalize()} slice through the cursor in every scan")
 
     # =====================================================================
-    def computedMap(self):
-        """The computed overlay of the shown scan, (values, (low, high)), or None (none chosen, a scan of one frame, or still being computed)."""
-        if not isinstance(self.overlayChoice, str) or self.vol.nFrames <= 1: return None
-        return self.vol.computedMap(self.overlayChoice)
+    def computedMap(self, choice=False):
+        """A computed overlay (choice, e.g. "tsnr"; the one drawn by default) of the shown scan, (values, (low, high)), or None (not a
+        computed map, a scan of one frame, or still being computed)."""
+        choice = self.overlayChoice if choice is False else choice
+        if not isinstance(choice, str) or self.vol.nFrames <= 1: return None
+        return self.vol.computedMap(choice)
 
     # =====================================================================
     def overlayRange(self):
@@ -4792,28 +5137,73 @@ class pglVolumeViewer(QDialog):
         return other.displayWindow(), f"Image intensity of {other.name}"
 
     # =====================================================================
+    def overlaySlice(self, choice, geometry, sliceIndex):
+        """An overlay's values (choice) on a slice of the shown scan (float, NaN outside it), or None when they are not known."""
+        if isinstance(choice, str):
+            computed = self.computedMap(choice)
+            return None if computed is None else _pglViewerVolume.cutSlice(computed[0], geometry, sliceIndex)
+        source = self.overlaySource(choice)
+        if source is None: return None
+        other, mapping, order = source
+        return self.resampledPlane(other, geometry, sliceIndex, mapping=mapping, order=order)
+
+    # =====================================================================
+    def withCutoffs(self, values, valuesOf):
+        """values (of the overlay drawn) with NaN where a cutoff in the cutoffs' box cuts (activeCutoffs: where that overlay's value is
+        below its cutoff, or not known); valuesOf(choice) gives an overlay's values at the same places (None when not known yet: its
+        cutoff waits)."""
+        for choice, cutoff in self.activeCutoffs():
+            other = values if choice == self.overlayChoice else valuesOf(choice)
+            if other is None: continue
+            with np.errstate(invalid="ignore"): values = np.where(np.asarray(other) >= cutoff, values, np.nan)
+        return values
+
+    # =====================================================================
     def overlayPlane(self, geometry, sliceIndex=None, alpha=None):
         """The overlay's slice (the cursor's, or sliceIndex) as an image to draw over the scan's (alpha opaque, else overlayAlpha), or None."""
         shown = self.overlayRange()
         if shown is None: return None
         if sliceIndex is None: sliceIndex = self.cursor[geometry["kS"]]
-        if isinstance(self.overlayChoice, str): plane = _pglViewerVolume.cutSlice(self.computedMap()[0], geometry, sliceIndex)
-        else:
-            other, mapping, order = self.overlayOther()
-            plane = self.resampledPlane(other, geometry, sliceIndex, mapping=mapping, order=order)
-        cutoff = self.overlayCutoff()
-        if cutoff is not None:
-            with np.errstate(invalid="ignore"): plane = np.where(plane >= cutoff, plane, np.nan)
+        plane = self.overlaySlice(self.overlayChoice, geometry, sliceIndex)
+        if plane is None: return None
+        # the cutoffs: of the overlay drawn, and of those set in the cutoffs' box
+        plane = self.withCutoffs(plane, lambda choice: self.overlaySlice(choice, geometry, sliceIndex))
         return _toOverlayImage(plane, shown[0], self.overlayColormap, self.overlayAlpha if alpha is None else alpha)
 
     # =====================================================================
     def overlaid(self, image, geometry, sliceIndex=None, coloring=None):
-        """A slice's image with the overlay and the ROIs shown drawn over it: at the slices' opacities (overlayAlpha, roiAlpha), or as
-        coloring chooses (the 3D view's planes', _pglColoringControls.state: whether each is drawn, and how opaque)."""
-        if coloring is None: return _withOverlay(_withOverlay(image, self.overlayPlane(geometry, sliceIndex)), self.roiPlane(geometry, sliceIndex))
+        """A slice's image with the overlay and the ROIs shown drawn over it, as coloring chooses (_pglColoringControls.state: whether
+        each is drawn, and how opaque; the 3D view's planes' is planes3D): by default as the slice views draw them (sliceColoringState)."""
+        if coloring is None: coloring = self.sliceColoringState()
         overlay = self.overlayPlane(geometry, sliceIndex, alpha=coloring["overlayAlpha"]) if coloring["overlay"] else None
         rois = self.roiPlane(geometry, sliceIndex, alpha=coloring["roiAlpha"]) if coloring["rois"] else None
         return _withOverlay(_withOverlay(image, overlay), rois)
+
+    # =====================================================================
+    def sliceColoringState(self):
+        """How the slice views draw the ROIs shown and the overlay, as _pglColoringControls.state: whether each (sliceShown), and how
+        opaque (roiAlpha, overlayAlpha)."""
+        return {**self.sliceShown, "roiAlpha": self.roiAlpha, "overlayAlpha": self.overlayAlpha}
+
+    # =====================================================================
+    def sliceColoringChanged(self):
+        """The Slices row's ROIs or Overlay button, or an opacity, changed: draw the slices so (the opacities through their setters)."""
+        state = self.sliceColoring.state()
+        self.sliceShown = {"rois": state["rois"], "overlay": state["overlay"]}
+        if state["roiAlpha"] != self.roiAlpha: self.setROIOpacity(state["roiAlpha"])
+        if state["overlayAlpha"] != self.overlayAlpha: self.setOverlayAlpha(state["overlayAlpha"])
+        self.render()
+
+    # =====================================================================
+    def syncSliceColoring(self):
+        """Show how the slice views draw the ROIs and the overlay on the Slices row's buttons and sliders."""
+        self.sliceColoring.setState(self.sliceColoringState())
+
+    # =====================================================================
+    def planesAlphaChanged(self, value):
+        """The 3D row's α: how opaque the planes are drawn."""
+        self.planesAlpha = value / 100
+        self.render()
 
     # =====================================================================
     def planeColoringChanged(self):
@@ -4871,6 +5261,7 @@ class pglVolumeViewer(QDialog):
         overlay = "Choose an overlay with the Overlay button in the top bar first." if self.overlayChoice is None else self.overlayProblem()
         for row in (self.outlineRow, self.surfaceRow): row.setColoringAvailable(rois, overlay)
         self.planeColoring.setAvailable(rois, overlay)
+        self.sliceColoring.setAvailable(rois, overlay)
 
     # =====================================================================
     def outlinePieces(self, surface, state, canonical2scan, axis, position):
@@ -4913,7 +5304,8 @@ class pglVolumeViewer(QDialog):
             else:
                 other, mapping, _ = self.overlayOther()
                 source = (id(other), self.frameIndex(other), mapping.tobytes())
-            overlayKey = (choice, self.scanIndex, source, window, self.overlayColormap, overlayAlpha, self.overlayCutoff(), self.vol.transform()[0].tobytes(), self.canonical2scan().tobytes())
+            cutoffs = tuple((self.overlayKey(choice), cutoff) for choice, cutoff in self.activeCutoffs())
+            overlayKey = (choice, self.scanIndex, source, window, self.overlayColormap, overlayAlpha, cutoffs, self.vol.transform()[0].tobytes(), self.canonical2scan().tobytes())
         if useROIs:
             shown = tuple(sorted(self.roiShown))
             roiKey = (shown, tuple(tuple(self.roiColor(index)) for index in shown), roiAlpha)
@@ -4945,18 +5337,27 @@ class pglVolumeViewer(QDialog):
         """The overlay's value at each vertex of a surface (mesh, canonical space): its value at the voxel nearest the vertex (the shown
         scan's for a computed map, the other scan's for a scan overlaid, through both scans' transforms); NaN outside it."""
         voxels = mesh.voxelVertices(self.canonical2scan())
-        if isinstance(self.overlayChoice, str): data, points = self.computedMap()[0], voxels
+        values = self.overlayAtVoxels(self.overlayChoice, voxels)
+        # the cutoffs (the overlay drawn's, and those set in the cutoffs' box): values they cut are not drawn here either
+        return self.withCutoffs(values, lambda choice: self.overlayAtVoxels(choice, voxels))
+
+    # =====================================================================
+    def overlayAtVoxels(self, choice, voxels):
+        """An overlay's values (choice) at points in the shown scan's voxels ((n, 3)): its value at the voxel nearest each (NaN outside
+        it), or None when its values are not known."""
+        if isinstance(choice, str):
+            computed = self.computedMap(choice)
+            if computed is None: return None
+            data, points = computed[0], voxels
         else:
-            other, mapping, _ = self.overlayOther()
+            source = self.overlaySource(choice)
+            if source is None: return None
+            other, mapping, _ = source
             data, points = other.frame(self.frameIndex(other)), voxels @ mapping[:3, :3].T + mapping[:3, 3]
         nearest = np.rint(points).astype(np.int64)
         inside = np.all((nearest >= 0) & (nearest < np.asarray(data.shape[:3])), axis=1)
         values = np.full(len(nearest), np.nan, dtype=np.float32)
         values[inside] = np.asarray(data)[tuple(nearest[inside].T)]
-        # the cutoff: values below it are not drawn here either
-        cutoff = self.overlayCutoff()
-        if cutoff is not None:
-            with np.errstate(invalid="ignore"): values[values < cutoff] = np.nan
         return values
 
     # =====================================================================
@@ -5005,8 +5406,9 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def updateSliceChecks(self):
-        """The planes' ROIs and Overlay buttons apply only while there are planes shown."""
+        """The planes' α, ROIs and Overlay buttons apply only while there are planes shown."""
         self.planeColoring.setShown(bool(self.shownPlanes))
+        self.planeAlphaSlider.setEnabled(bool(self.shownPlanes))
 
     # =====================================================================
     def canonical2scan(self, volume=None):
@@ -5140,6 +5542,7 @@ class pglVolumeViewer(QDialog):
     def setROIOpacity(self, alpha):
         """How opaque the ROIs are drawn (0.05 to 1)."""
         self.roiAlpha = min(max(float(alpha), 0.05), 1.0)
+        self.syncSliceColoring()
         if self.roiShown: self.render()
 
     # =====================================================================
@@ -5402,10 +5805,12 @@ class pglVolumeViewer(QDialog):
             surfaces, volume = self.cortexSurfaces(), self.volumes[volumeIndex]
             scan2canonical = volume.spaces.get("canonical")
             if surfaces is None or scan2canonical is None: return None
-            # said on the info line while it works (directly: updateInfo would ask for the ROIs' voxels again)
-            self.infoLine.setText(f"Placing the surface ROIs in {volume.name} (depth {depth[0]:g}{'' if depth[0] == depth[1] else ' to ' + format(depth[1], 'g')})…")
-            self.infoLine.repaint()
-            self._cortexSamplings[key] = pglMRIROI.sampleCortex(surfaces, np.linalg.inv(scan2canonical), volume.shape3, depth)
+            # said in the status box while it works (here, not on a thread: shown at once)
+            self.setActivity("cortexSampling", f"Placing ROIs in {volume.name}", repaint=True)
+            try:
+                self._cortexSamplings[key] = pglMRIROI.sampleCortex(surfaces, np.linalg.inv(scan2canonical), volume.shape3, depth)
+            finally:
+                self.setActivity("cortexSampling")
             while len(self._cortexSamplings) > 4: self._cortexSamplings.pop(next(iter(self._cortexSamplings)))
         return self._cortexSamplings[key]
 

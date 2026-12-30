@@ -13408,7 +13408,7 @@ class pglDatabase(pglAccounts):
     ################################################################
     # +++++++++++++++++++++++++ getSessionDerivedFile +++++++++++++++++++++++++
     @classmethod
-    def getSessionDerivedFile(cls, session, name, *, cacheDirectory=None):
+    def getSessionDerivedFile(cls, session, name, *, cacheDirectory=None, progress=None):
         """Return a verified local Path, or None for an unknown attachment.
 
         Local action outputs are verified in place.
@@ -13419,6 +13419,10 @@ class pglDatabase(pglAccounts):
 
         The cache must be trusted and caller-owned. Concurrent modification
         of attachments or payload files is unsupported.
+
+        progress: optional callable(fraction, description) told how much of a
+        download has arrived (e.g. a pglProgress); not called for a file that
+        is already local.
         """
         import hashlib
         import json
@@ -13474,7 +13478,7 @@ class pglDatabase(pglAccounts):
             if record is not None and {"sha256": record["sha256"], "size_bytes": record["size_bytes"]} != expected:
                 raise ValueError(f"Derived file integrity mismatch: {name!r}")
             try:
-                return Path(checkpointFile(backing["path"]))
+                return Path(checkpointFile(backing["path"], progress=progress))
             except ValueError:
                 pass  # no session cache: keep a copy below
 
@@ -13528,6 +13532,7 @@ class pglDatabase(pglAccounts):
                     size += len(block)
                     if size > expected["size_bytes"]:
                         raise ValueError(f"Derived payload exceeds its recorded size: {name!r}")
+                    if progress is not None: progress(size / max(expected["size_bytes"], 1), f"Downloading {filename}")
                     digest.update(block)
                     if target.write(block) != len(block):
                         raise OSError("Incomplete derived-file cache write.")
@@ -31344,7 +31349,7 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         return False
 
     # ++++++++++++++++++++++++++++++ localFile ++++++++++++++++++++++++++++++
-    def localFile(self, path, *, uncompressed=False, inPlace=True):
+    def localFile(self, path, *, uncompressed=False, inPlace=True, progress=None):
         """A verified local file holding a checkpoint file (a Path): its copy in the session cache, downloaded if needed.
 
         A file in storage on this computer is used where it is (inPlace False
@@ -31356,6 +31361,10 @@ class pglCheckpointFilesystem(AbstractFileSystem):
         the session cache's derived/), made while the file downloads, or from
         the cached file. Raises ValueError without a cache to hold copies, and
         OSError if no stored copy can be read and verified.
+
+        progress: optional callable(fraction, description) told how much of a
+        download has arrived (e.g. a pglProgress); not called for a file found
+        locally.
         """
         name = self._logicalPath(path)
         entry = self.info(name)
@@ -31391,13 +31400,18 @@ class pglCheckpointFilesystem(AbstractFileSystem):
             return cache.uncompressedCopy(local, relative=f"{area}/derived/{name[:-3]}", area=area, sourceKey=identity[0])
         if self._fileCache is None:
             raise ValueError(f"Reading {name!r} into a local file needs a cache folder (cacheDir in the database settings).")
-        return self._download(name, decompress=decompress)
+        return self._download(name, decompress=decompress, progress=progress)
 
     # ++++++++++++++++++++++++++++++ _download ++++++++++++++++++++++++++++++
-    def _download(self, name, *, decompress=False):
-        """Download a checkpoint file into the session cache, hashing it as it arrives; returns its path (or its uncompressed copy's)."""
+    def _download(self, name, *, decompress=False, progress=None):
+        """Download a checkpoint file into the session cache, hashing it as it arrives; returns its path (or its uncompressed copy's).
+        progress: optional callable(fraction, description), told the share of the file that has arrived as it does."""
         cache, area = self._fileCache
         record = self._payloads[name]
+        # bytes arrived, for progress (back to 0 when another copy is tried)
+        arrived = [0]
+        def report():
+            if progress is not None: progress(arrived[0] / max(record["size_bytes"], 1), f"Downloading {posixpath.basename(name)}")
         relative = f"{area}/files/{name}"
         derivedRelative = f"{area}/derived/{name[:-3]}"
         partial = cache.partialFile(relative)
@@ -31409,11 +31423,15 @@ class pglCheckpointFilesystem(AbstractFileSystem):
                     def write(piece):
                         if target.write(piece) != len(piece): raise OSError("Incomplete cache write.")
                         if gunzip is not None: gunzip.feed(piece)
+                        arrived[0] += len(piece)
+                        report()
                     @staticmethod
                     def reset():
                         target.seek(0)
                         target.truncate()
                         if gunzip is not None: gunzip.reset()
+                        arrived[0] = 0
+                        report()
                 self._streamVerified(name, sink)
             path = cache.publish(partial, relative, area=area, sha256=record["sha256"], size=record["size_bytes"])
             if gunzip is None: return path
