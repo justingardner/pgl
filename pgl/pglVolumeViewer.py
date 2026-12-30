@@ -713,6 +713,8 @@ class _pgl3DCamera:
     zoom, double click to reset), where a point of the box
     (mm, R, A and S increasing) lands on the screen, and the title, box, crosshairs and letters drawn over what the view shows."""
     DEFAULT_VIEW = (-35.0, 25.0)
+    # the zoom it starts at, and returns to on a reset
+    DEFAULT_ZOOM = 1.0
 
     # =====================================================================
     def initCamera(self):
@@ -720,7 +722,7 @@ class _pgl3DCamera:
         self.extent = (1.0, 1.0, 1.0)
         self.cursorMM = (0.5, 0.5, 0.5)
         self.azimuth, self.elevation = self.DEFAULT_VIEW
-        self.zoom = 1.0
+        self.zoom = self.DEFAULT_ZOOM
         # how far the picture is moved from the middle of the view (pixels, right and down)
         self.pan = QPointF(0, 0)
         self.showCrosshair = True
@@ -775,12 +777,12 @@ class _pgl3DCamera:
 
     # =====================================================================
     def paintBox(self, painter):
-        """The bounding box, the lines where the planes cross, and R, A and S at the positive end of each axis."""
+        """The bounding box (unless showBox is off), the lines where the planes cross, and R, A and S at the positive end of each axis."""
         painter.setRenderHint(QPainter.Antialiasing, True)
         ex, ey, ez = self.extent
         boxCorners = [(x, y, z) for x in (0, ex) for y in (0, ey) for z in (0, ez)]
         painter.setPen(QPen(QColor(150, 155, 165, 110), 1))
-        for i, a in enumerate(boxCorners):
+        for i, a in enumerate(boxCorners if getattr(self, "showBox", True) else []):
             for b in boxCorners[i + 1:]:
                 if sum(1 for u, v in zip(a, b) if u != v) == 1: painter.drawLine(self.project(a)[0], self.project(b)[0])
         if self.showCrosshair:
@@ -824,7 +826,7 @@ class _pgl3DCamera:
     # =====================================================================
     def resetView(self):
         """Back to the default angle, zoom and position."""
-        self.zoom = 1.0
+        self.zoom = self.DEFAULT_ZOOM
         self.pan = QPointF(0, 0)
         self.setView(*self.DEFAULT_VIEW)
         self.rotated.emit(self.azimuth, self.elevation)
@@ -949,6 +951,8 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
     """
     rotated = Signal(float, float)
     drawsSurfaces = True
+    # whether it draws the scan's box around what it shows (the surface view does not: only the letters)
+    showBox = True
     GL_TRIANGLES, GL_TRIANGLE_FAN, GL_FLOAT, GL_UNSIGNED_INT, GL_DEPTH_TEST = 0x0004, 0x0006, 0x1406, 0x1405, 0x0B71
     GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_LINES, GL_POLYGON_OFFSET_FILL = 0x4000, 0x0100, 0x0001, 0x8037
     GL_BLEND, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_LESS, GL_LEQUAL = 0x0BE2, 0x0302, 0x0303, 0x0201, 0x0203
@@ -1453,28 +1457,50 @@ class _pglCutoffBox(QFrame):
         from PySide6.QtWidgets import QListWidget
         super().__init__()
         self.setObjectName("cutoffBox")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(4)
-        title = QLabel("Overlay cutoffs"); title.setObjectName("barLabel")
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(8, 6, 8, 6)
+        self.grid.setHorizontalSpacing(8); self.grid.setVerticalSpacing(4)
+        self.title = QLabel("Overlay cutoffs"); self.title.setObjectName("barLabel")
         self.list = QListWidget(); self.list.setObjectName("cutoffList")
-        # at least three lines, else as tall as the rows beside the box leave it (its own wish, a long list's, is ignored)
-        self.list.setMinimumHeight(3 * self.list.fontMetrics().height() + 12)
+        # as tall as the rows beside the box leave it (its own wish, a long list's, is ignored), at least the lines setWide gives
         self.list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
-        self.list.setToolTip(self.TIP); title.setToolTip(self.TIP)
-        cutoffRow = QHBoxLayout(); cutoffRow.setSpacing(8)
+        self.list.setToolTip(self.TIP); self.title.setToolTip(self.TIP)
         self.cutoffLabel = QLabel("Cutoff")
         self.spin = QDoubleSpinBox(); self.spin.setKeyboardTracking(False); self.spin.setFixedWidth(96)
         self.spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         _steadyNumbers(self.spin)
-        cutoffRow.addWidget(self.cutoffLabel); cutoffRow.addStretch(1); cutoffRow.addWidget(self.spin)
         self.slider = QSlider(Qt.Horizontal); self.slider.setRange(0, 1000)
-        for widget in (self.cutoffLabel, self.spin, self.slider): widget.setToolTip("The cutoff of the overlay chosen above: its values below it are not drawn (at its lowest, none are cut)")
-        layout.addWidget(title); layout.addWidget(self.list, stretch=1); layout.addLayout(cutoffRow); layout.addWidget(self.slider)
+        for widget in (self.cutoffLabel, self.spin, self.slider): widget.setToolTip("The cutoff of the overlay chosen in the list: its values below it are not drawn (at its lowest, none are cut)")
+        self.wide = None
+        self.setWide(False)
         self.entries, self.range = [], (0.0, 1.0)
         self.list.currentRowChanged.connect(self.rowChosen)
         self.slider.valueChanged.connect(lambda value: self.valueChosen(self.range[0] + (self.range[1] - self.range[0]) * value / 1000))
         self.spin.valueChanged.connect(self.valueChosen)
+
+    # =====================================================================
+    def setWide(self, wide):
+        """Lay the box out tall (its title, the list of at least three lines, then the cutoff and its slider: over the Slices row's buttons)
+        or wide (the list of two lines between its title and the cutoff, with the slider under the number: beside the surface view's rows)."""
+        wide = bool(wide)
+        if wide == self.wide: return
+        self.wide = wide
+        for widget in (self.title, self.list, self.cutoffLabel, self.spin, self.slider): self.grid.removeWidget(widget)
+        for column in range(4): self.grid.setColumnStretch(column, 0)
+        for row in range(4): self.grid.setRowStretch(row, 0)
+        lines = 2 if wide else 3
+        self.list.setMinimumHeight(lines * self.list.fontMetrics().height() + 8)
+        if wide:
+            self.title.setText("Overlay\ncutoffs")
+            self.grid.addWidget(self.title, 0, 0, 2, 1, Qt.AlignVCenter); self.grid.addWidget(self.list, 0, 1, 2, 1)
+            self.grid.addWidget(self.cutoffLabel, 0, 2); self.grid.addWidget(self.spin, 0, 3); self.grid.addWidget(self.slider, 1, 2, 1, 2)
+            # the list takes the room (the slider is as long as the cutoff's label and number above it)
+            self.grid.setColumnStretch(1, 1)
+        else:
+            self.title.setText("Overlay cutoffs")
+            self.grid.addWidget(self.title, 0, 0, 1, 2); self.grid.addWidget(self.list, 1, 0, 1, 2)
+            self.grid.addWidget(self.cutoffLabel, 2, 0); self.grid.addWidget(self.spin, 2, 1, Qt.AlignRight); self.grid.addWidget(self.slider, 3, 0, 1, 2)
+            self.grid.setRowStretch(1, 1)
 
     # =====================================================================
     def setEntries(self, entries, selected):
@@ -1666,6 +1692,190 @@ class _pglSurfaceRow(QWidget):
             self.setDepth(state["depth"])
         except (KeyError, TypeError, ValueError):
             pass
+        try:
+            with QSignalBlocker(self.alphaSlider): self.alphaSlider.setValue(int(round(min(max(float(state["alpha"]), 0.05), 1.0) * 100)))
+        except (KeyError, TypeError, ValueError):
+            pass
+        self.coloring.setState(state)
+        self.hemisphereChosen(emit=False)
+
+
+class _pglNotchedSlider(QSlider):
+    """A horizontal slider with a notch at one value (notch), marked above and below its groove (the style draws no tick marks here)."""
+
+    # =====================================================================
+    def __init__(self, notch):
+        super().__init__(Qt.Horizontal)
+        self.notch = notch
+
+    # =====================================================================
+    def paintEvent(self, event):
+        from PySide6.QtWidgets import QStyle, QStyleOptionSlider
+        super().paintEvent(event)
+        option = QStyleOptionSlider(); self.initStyleOption(option)
+        groove = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderGroove, self)
+        handle = self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, self)
+        x = groove.x() + handle.width() / 2 + QStyle.sliderPositionFromValue(self.minimum(), self.maximum(), self.notch, groove.width() - handle.width())
+        painter = QPainter(self)
+        painter.setPen(QPen(QColor("#c8ccd2" if self.isEnabled() else "#5a5f66"), 2))
+        painter.drawLine(QPointF(x, 1), QPointF(x, 5)); painter.drawLine(QPointF(x, self.height() - 5), QPointF(x, self.height() - 1))
+        painter.end()
+
+
+class _pglSurfaceViewControls(QWidget):
+    """The surface view's controls, two rows laid out as the surfaces rows. Display surface: the hemispheres drawn (None, Left, Right or
+    Both), their color, and the surface drawn, on a slider from the white matter surface (left) through the pial surface (the notch
+    in the middle, where the slider catches) to the inflated surface (right), each point between two of them their interpolation (the
+    inflated hemispheres moved apart as they inflate, as freeview shows them); how opaque. Data surface: where the overlay and the
+    ROIs are taken from, from the white matter surface (0) to the pial surface (1), its slider under the white-to-pial half of the one
+    above (mrLoadRet's surface viewer draws its "outer surface" and takes the data from between its "inner" and "outer coords"
+    surfaces at a "cortical depth"), and whether the surface is colored by the ROIs shown and by the overlay, at opacities of its own.
+    changed is emitted on any change."""
+    changed = Signal()
+    # the slider's steps from the white matter surface to the pial surface (and again to the inflated one), and how near the middle it catches
+    STEPS, CATCH = 100, 4
+    END_WIDTH, STATE_WIDTH = 44, 96
+
+    # =====================================================================
+    def __init__(self):
+        super().__init__()
+        # one grid for both rows, so their sliders and the controls after them line up (the data surface's slider under the white-to-pial
+        # half of the display surface's), whatever each row has at its right end
+        grid = QGridLayout(self); grid.setContentsMargins(0, 0, 0, 0); grid.setHorizontalSpacing(8); grid.setVerticalSpacing(4)
+        def endLabel(text, alignment):
+            label = QLabel(text); label.setObjectName("barLabel"); label.setFixedWidth(self.END_WIDTH); label.setAlignment(alignment | Qt.AlignVCenter)
+            return label
+        # display surface
+        title = QLabel("Display surface")
+        self.hemisphereSelector = CenteredComboBox(); self.hemisphereSelector.setObjectName("barSelector")
+        for text, value in _pglSurfaceRow.HEMISPHERES: self.hemisphereSelector.addItem(text, value)
+        self.hemisphereSelector.setFixedWidth(SELECTOR_WIDTH)
+        self.hemisphereSelector.setCurrentIndex(self.hemisphereSelector.findData("both"))
+        self.hemisphereSelector.setToolTip("The hemispheres the surface view draws (None draws none)")
+        self.colorButton = _pglColorButton("#c9ccd1", "the surface (its sulci shaded darker)")
+        self.slider = _pglNotchedSlider(self.STEPS); self.slider.setRange(0, 2 * self.STEPS)
+        self.slider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.sliderTip = ("The surface drawn: the white matter surface at the left, the pial surface at the notch in the middle (where the slider\n"
+                          "catches), the inflated surface at the right; between two of them, their interpolation")
+        self.slider.setToolTip(self.sliderTip)
+        self.inflatedEnd = endLabel("inflated", Qt.AlignLeft); self.inflatedEnd.setFixedWidth(56)
+        self.stateLabel = QLabel(); self.stateLabel.setObjectName("ofLabel"); self.stateLabel.setFixedWidth(self.STATE_WIDTH)
+        self.stateLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        alphaLabel = QLabel("α"); alphaLabel.setObjectName("barLabel")
+        self.alphaSlider = QSlider(Qt.Horizontal); self.alphaSlider.setRange(5, 100); self.alphaSlider.setFixedWidth(70); self.alphaSlider.setValue(100)
+        for widget in (alphaLabel, self.alphaSlider): widget.setToolTip("How opaque the surface is drawn")
+        alpha = QWidget(); alphaLayout = QHBoxLayout(alpha); alphaLayout.setContentsMargins(0, 0, 0, 0); alphaLayout.setSpacing(8)
+        alphaLayout.addWidget(alphaLabel); alphaLayout.addWidget(self.alphaSlider); alphaLayout.addStretch(1)
+        # data surface: its slider as long as the white-to-pial half of the display surface's; the colorings (by what it samples) at its end
+        dataTitle = QLabel("Data surface")
+        self.depthSlider = QSlider(Qt.Horizontal); self.depthSlider.setRange(0, self.STEPS); self.depthSlider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.depthSpin = QDoubleSpinBox(); self.depthSpin.setRange(0.0, 1.0); self.depthSpin.setSingleStep(0.05); self.depthSpin.setDecimals(2)
+        self.depthSpin.setFixedWidth(84); self.depthSpin.setAlignment(Qt.AlignRight | Qt.AlignVCenter); self.depthSpin.setKeyboardTracking(False)
+        _steadyNumbers(self.depthSpin)
+        dataTip = ("Where the overlay and the ROIs are taken from: 0 is the white matter surface, 1 the pial surface, 0.5 halfway through the\n"
+                   "cortex (mrLoadRet's cortical depth, between its inner and outer coords surfaces); the display surface above is only where they are drawn")
+        for widget in (dataTitle, self.depthSlider, self.depthSpin): widget.setToolTip(dataTip)
+        half = QWidget(); halfLayout = QHBoxLayout(half); halfLayout.setContentsMargins(0, 0, 0, 0); halfLayout.setSpacing(0)
+        halfLayout.addWidget(self.depthSlider, stretch=1); halfLayout.addStretch(1)
+        self.coloring = _pglColoringControls("surface", rois=True, overlay=True)
+        self.coloring.overlayTip += ": each vertex takes the\noverlay's value at the voxel nearest its point on the data surface"
+        for column, widget in enumerate((title, self.hemisphereSelector, self.colorButton, endLabel("white", Qt.AlignRight), self.slider, self.inflatedEnd, self.stateLabel, alpha)):
+            grid.addWidget(widget, 0, column)
+        grid.addWidget(dataTitle, 1, 0); grid.addWidget(endLabel("white", Qt.AlignRight), 1, 3); grid.addWidget(half, 1, 4)
+        grid.addWidget(self.depthSpin, 1, 6, Qt.AlignRight); grid.addWidget(self.coloring, 1, 7)
+        grid.setColumnStretch(4, 1)
+        self.inflatedAvailable = True
+        self.setDepth(0.5)
+        self.setPosition(1.0)
+        self.hemisphereSelector.currentIndexChanged.connect(self.hemisphereChosen)
+        self.colorButton.colorChosen.connect(lambda color: self.changed.emit())
+        self.slider.valueChanged.connect(self.positionMoved)
+        self.alphaSlider.valueChanged.connect(lambda value: self.changed.emit())
+        self.coloring.changed.connect(self.changed.emit)
+        self.depthSlider.valueChanged.connect(lambda value: self.depthChosen(value / self.STEPS))
+        self.depthSpin.valueChanged.connect(self.depthChosen)
+        self.hemisphereChosen(emit=False)
+
+    # =====================================================================
+    def setInflatedAvailable(self, available):
+        """Whether there are inflated surfaces: without them the slider ends at the pial surface."""
+        self.inflatedAvailable = bool(available)
+        position = self.position()
+        with QSignalBlocker(self.slider): self.slider.setRange(0, (2 if available else 1) * self.STEPS)
+        self.inflatedEnd.setText("inflated" if available else "pial")
+        self.slider.setToolTip(self.sliderTip if available else self.sliderTip + "\n\nThis reconstruction kept no inflated surfaces: the slider ends at the pial surface")
+        self.setPosition(position)
+
+    # =====================================================================
+    def position(self):
+        """The surface drawn: 0 the white matter surface, 1 the pial surface, 2 the inflated surface, between them their interpolation."""
+        return self.slider.value() / self.STEPS
+
+    # =====================================================================
+    def setPosition(self, position):
+        """Show the surface drawn (position, as position() gives it) on the slider and its label, without emitting changed."""
+        position = min(max(float(position), 0.0), 2.0 if self.inflatedAvailable else 1.0)
+        with QSignalBlocker(self.slider): self.slider.setValue(int(round(position * self.STEPS)))
+        self.showPosition()
+
+    # =====================================================================
+    def showPosition(self):
+        position = self.position()
+        if position <= 0: text = "white"
+        elif position < 1: text = f"{position * 100:.0f}% to pial"
+        elif position == 1: text = "pial"
+        elif position < 2: text = f"{(position - 1) * 100:.0f}% inflated"
+        else: text = "inflated"
+        self.stateLabel.setText(text)
+
+    # =====================================================================
+    def positionMoved(self, value):
+        """The slider moved: it catches at the pial surface (the notch) when near it."""
+        if value != self.STEPS and abs(value - self.STEPS) <= self.CATCH:
+            with QSignalBlocker(self.slider): self.slider.setValue(self.STEPS)
+        self.showPosition()
+        self.changed.emit()
+
+    # =====================================================================
+    def setDepth(self, depth):
+        """Show the data surface's depth (0 white, 1 pial) on its slider and number, without emitting changed."""
+        depth = min(max(float(depth), 0.0), 1.0)
+        with QSignalBlocker(self.depthSlider), QSignalBlocker(self.depthSpin):
+            self.depthSlider.setValue(int(round(depth * self.STEPS))); self.depthSpin.setValue(depth)
+
+    # =====================================================================
+    def depthChosen(self, depth):
+        self.setDepth(depth)
+        self.changed.emit()
+
+    # =====================================================================
+    def hemisphereChosen(self, *args, emit=True):
+        """The controls apply only while a hemisphere is drawn."""
+        shown = self.hemisphereSelector.currentData() != "none"
+        for widget in (self.colorButton, self.slider, self.alphaSlider, self.depthSlider, self.depthSpin): widget.setEnabled(shown)
+        self.coloring.setShown(shown)
+        if emit: self.changed.emit()
+
+    # =====================================================================
+    def state(self):
+        """{hemisphere ("none", "left", "right" or "both"), position (the display surface: 0 white, 1 pial, 2 inflated), color ("#rrggbb"),
+        alpha (how opaque, 0.05 to 1), depth (the data surface: 0 white, 1 pial), rois and overlay (whether colored by them), roiAlpha and
+        overlayAlpha (how opaque those colorings)}."""
+        return {"hemisphere": self.hemisphereSelector.currentData(), "position": self.position(), "color": self.colorButton.color,
+                "alpha": self.alphaSlider.value() / 100, "depth": self.depthSpin.value(), **self.coloring.state()}
+
+    # =====================================================================
+    def setState(self, state):
+        """Set the controls from state (as state() gives it; keys missing or unreadable are left), without emitting changed."""
+        with QSignalBlocker(self.hemisphereSelector):
+            index = self.hemisphereSelector.findData(state.get("hemisphere"))
+            if index >= 0: self.hemisphereSelector.setCurrentIndex(index)
+        if isinstance(state.get("color"), str) and QColor(state["color"]).isValid(): self.colorButton.setColor(state["color"])
+        for key, setter in (("position", self.setPosition), ("depth", self.setDepth)):
+            try:
+                setter(state[key])
+            except (KeyError, TypeError, ValueError):
+                pass
         try:
             with QSignalBlocker(self.alphaSlider): self.alphaSlider.setValue(int(round(min(max(float(state["alpha"]), 0.05), 1.0) * 100)))
         except (KeyError, TypeError, ValueError):
@@ -3256,8 +3466,10 @@ class pglVolumeViewer(QDialog):
     activityProgress = Signal(object, float)
     COMPUTED_OVERLAYS = (("None", None),) + tuple((label, kind) for kind, label in _pglViewerVolume.COMPUTED_MAPS.items())
     VIEW_MODES = (("Three views", "three"), ("Three views + 3D", "multi"), ("3D", "3d"), ("Sagittal", "sagittal"), ("Coronal", "coronal"),
-                  ("Axial", "axial"), ("All slices", "slices"), ("All frames", "frames"), ("All scans", "scans"))
+                  ("Axial", "axial"), ("All slices", "slices"), ("All frames", "frames"), ("All scans", "scans"), ("Surfaces", "surface"))
     SINGLE_VIEWS = ("sagittal", "coronal", "axial")
+    # how wide the overlay cutoffs are beside the surface view's rows
+    WIDE_CUTOFFS = 400
     MONTAGES = ("slices", "frames", "scans")
     # the most tiles a montage of frames shows at once (every Nth frame beyond that)
     MAX_TILES = 400
@@ -3309,6 +3521,8 @@ class pglVolumeViewer(QDialog):
                            "pialColor": SURFACE_COLORS["outlines"]["pial"], "alpha": 1.0, "rois": False, "overlay": False, "roiAlpha": 0.5, "overlayAlpha": 0.7}
         self.surfaces3D = {**self.outlines2D, "whiteColor": SURFACE_COLORS["surfaces"]["white"], "pialColor": SURFACE_COLORS["surfaces"]["pial"]}
         self._midSurfaces, self._midDepths3D = OrderedDict(), {}
+        # the surface view's: each hemisphere's display surface ((side, position): surface), the box it looks at, and what it was given
+        self._displaySurfaces, self._surfaceViewBox, self._surfaceViewShown, self._surfaceViewColors = {}, None, {}, {}
         # each surface's vertex colors (vertexColors), by mesh, the last few colorings of each; and those the 3D view has, by key
         import weakref
         self._vertexColors, self._colors3D, self._roiMasks = weakref.WeakKeyDictionary(), {}, {}
@@ -3721,6 +3935,15 @@ class pglVolumeViewer(QDialog):
         self.view3D = _pgl3DGLView() if useOpenGL else _pgl3DView()
         if self.view3D.drawsSurfaces: self.view3D.setSurfaces({index: {"vertices": surface["mesh"].vertices, "faces": surface["mesh"].faces,
                                                                          "curvature": surface["mesh"].curvature, "color": surface["color"]} for index, surface in enumerate(self.surfaces)})
+        # the surface view (with OpenGL and surfaces): only the canonical anatomy's surfaces, in its own camera
+        self.surfaceView = None
+        if useOpenGL:
+            self.surfaceView = _pgl3DGLView()
+            self.surfaceView.showBox, self.surfaceView.showCrosshair = False, False
+            # (its box holds the inflated hemispheres moved apart: closer in, the brain fills the view)
+            self.surfaceView.DEFAULT_ZOOM = self.surfaceView.zoom = 1.5
+        # offered only when there are surfaces to show (and OpenGL to show them)
+        else: self.viewSelector.removeItem(self.viewSelector.findData("surface"))
         self.montage = _pglMontageView()
         self.viewArea = QWidget()
         self.viewGrid = QGridLayout(self.viewArea)
@@ -3728,7 +3951,7 @@ class pglVolumeViewer(QDialog):
         self.viewGrid.setSpacing(4)
         # every view is the view area's from the start (placeViews shows those the mode shows): one never shown would otherwise have
         # no parent and be left for Python to delete as the process ends, after Qt has gone, crashing the application on quitting
-        for widget in list(self.sliceViews.values()) + [self.view3D, self.montage]: widget.setParent(self.viewArea); widget.hide()
+        for widget in self.allViews(): widget.setParent(self.viewArea); widget.hide()
         self.headerPanel = self.buildHeaderPanel()
         # the ROI pane to the left of the views (with ROIs given) and the header's to their right. Each retracts to its side (the arrow on
         # its divider; the Header button for the header), starting closed, and can be pulled over the views (as the database viewer's
@@ -3767,7 +3990,7 @@ class pglVolumeViewer(QDialog):
         for worldAxis, row in enumerate(self.positionRows):
             row.valueChanged.connect(partial(self.positionChanged, worldAxis))
             upperColumn.addWidget(row)
-        worldRow = QWidget()
+        self.worldRow = worldRow = QWidget()
         worldLayout = QHBoxLayout(worldRow)
         worldLayout.setContentsMargins(0, 0, 0, 0)
         worldLayout.setSpacing(8)
@@ -3806,7 +4029,7 @@ class pglVolumeViewer(QDialog):
         self.cutoffBox = _pglCutoffBox()
         self.cutoffBox.cutoffChosen.connect(lambda key, value: self.setOverlayCutoff(value, self.cutoffChoices[key]))
         self.cutoffBox.chosen.connect(self.cutoffEntryChosen)
-        upper = QHBoxLayout(); upper.setContentsMargins(0, 0, 0, 0); upper.setSpacing(8)
+        self.upperLayout = upper = QHBoxLayout(); upper.setContentsMargins(0, 0, 0, 0); upper.setSpacing(8)
         upper.addLayout(upperColumn, stretch=1); upper.addWidget(self.cutoffBox)
         controlLayout.addLayout(upper)
 
@@ -3894,6 +4117,15 @@ class pglVolumeViewer(QDialog):
         montageLayout.addWidget(self.montageNote)
         montageLayout.addStretch(1)
         controlLayout.addWidget(self.montageRow)
+
+        # the surface view's controls: the display surface and the data surface (shown in that mode only)
+        self.surfaceViewControls = _pglSurfaceViewControls()
+        self.surfaceViewControls.setInflatedAvailable(any(surface.get("surface") == "inflated" for surface in self.surfaces))
+        self.surfaceViewControls.changed.connect(self.surfaceViewChanged)
+        # the overlay cutoffs move beside them in the surface view (placeCutoffBox), laid out wide
+        self.surfaceArea = QHBoxLayout(); self.surfaceArea.setContentsMargins(0, 0, 0, 0); self.surfaceArea.setSpacing(12)
+        self.surfaceArea.addWidget(self.surfaceViewControls, stretch=1)
+        controlLayout.addLayout(self.surfaceArea)
 
         # a divider above the controls whose arrow hides them, giving the views their room, and brings them back
         self.controlsDivider = _pglPaneDivider(controls, "controls")
@@ -4012,6 +4244,7 @@ class pglVolumeViewer(QDialog):
         self.planeColoring.setState({key: self.preferences.value(f"view3D/planes/{key}") for key in self.planes3D})
         self.planes3D = self.planeColoring.state()
         self.planeSelector.setPlanes(self.shownPlanes)
+        self.surfaceViewControls.setState({key: self.preferences.value(f"surfaceView/{key}") for key in self.surfaceViewControls.state()})
         try:
             self.planesAlpha = min(max(float(self.preferences.value("view3D/planeAlpha", self.planesAlpha)), 0.05), 1.0)
         except (TypeError, ValueError):
@@ -4052,6 +4285,7 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("view3D/shownPlanes", json.dumps(self.shownPlanes))
         self.preferences.setValue("view3D/planeAlpha", self.planesAlpha)
         for key, value in self.planes3D.items(): self.preferences.setValue(f"view3D/planes/{key}", value)
+        for key, value in self.surfaceViewControls.state().items(): self.preferences.setValue(f"surfaceView/{key}", value)
         self.preferences.setValue("controls/shown", self.controlsDivider.paneShown())
         self.preferences.setValue("overlay/colormap", self.defaultOverlayColormap)
         self.preferences.setValue("overlay/opacity", self.overlayAlpha)
@@ -4077,12 +4311,27 @@ class pglVolumeViewer(QDialog):
         self.alignSliderRows()
 
     # =====================================================================
+    def placeCutoffBox(self, surfaceMode):
+        """The overlay cutoffs: beside the surface view's rows, wide (surfaceMode), else beside the position rows, over the Slices row's buttons."""
+        box = self.cutoffBox
+        if surfaceMode == box.wide: return
+        (self.upperLayout if surfaceMode else self.surfaceArea).removeWidget(box)
+        box.setWide(surfaceMode)
+        if surfaceMode:
+            box.setFixedWidth(self.WIDE_CUTOFFS)
+            self.surfaceArea.addWidget(box)
+        else:
+            box.setFixedWidth(self.sliceColoring.sizeHint().width())
+            self.upperLayout.addWidget(box)
+
+    # =====================================================================
     def alignSliderRows(self):
         """Shorten the position, frame and scan rows so that their "of …" text ends where the Slice outlines row's α begins."""
-        # the cutoffs' box as wide as the Slices row's buttons (their size once styled), so it stands right over them
-        self.cutoffBox.setFixedWidth(self.sliceColoring.sizeHint().width())
+        # the cutoffs' box as wide as the Slices row's buttons (their size once styled), so it stands right over them (wide beside the surface view's rows)
+        tall = self.sliceColoring.sizeHint().width()
+        if not self.cutoffBox.wide: self.cutoffBox.setFixedWidth(tall)
         # (the rows stand in a column left of the cutoffs' box: their right end is the box's width and a space short of the row's)
-        offset = self.outlineRow.alphaOffset() - self.cutoffBox.maximumWidth() - 8
+        offset = self.outlineRow.alphaOffset() - tall - 8
         for row in self.positionRows + [self.frameRow, self.scanRow]: row.alignToAlpha(offset)
 
     # =====================================================================
@@ -4116,7 +4365,7 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def placeViews(self):
         """Put the views the mode shows in the grid, and hide the rest."""
-        for widget in list(self.sliceViews.values()) + [self.view3D, self.montage]:
+        for widget in self.allViews():
             self.viewGrid.removeWidget(widget)
             widget.hide()
         for index in range(3):
@@ -4125,6 +4374,7 @@ class pglVolumeViewer(QDialog):
             "three": [(self.sliceViews["sagittal"], 0, 0), (self.sliceViews["coronal"], 0, 1), (self.sliceViews["axial"], 0, 2)],
             "multi": [(self.sliceViews["sagittal"], 0, 0), (self.sliceViews["coronal"], 0, 1), (self.sliceViews["axial"], 1, 0), (self.view3D, 1, 1)],
             "3d": [(self.view3D, 0, 0)],
+            "surface": [(self.surfaceView, 0, 0)],
         }
         placed = placements.get(self.mode) or ([(self.sliceViews[self.mode], 0, 0)] if self.mode in self.SINGLE_VIEWS else [(self.montage, 0, 0)])
         for widget, row, column in placed:
@@ -4134,8 +4384,15 @@ class pglVolumeViewer(QDialog):
         self.orientationSelector.setVisible(self.mode in self.MONTAGES)
 
     # =====================================================================
+    def allViews(self):
+        """Every view widget: the slice views, the 3D view, the surface view (with OpenGL and surfaces) and the montage."""
+        return list(self.sliceViews.values()) + [self.view3D] + ([self.surfaceView] if self.surfaceView is not None else []) + [self.montage]
+
+    # =====================================================================
     def modeAvailable(self, mode):
-        """Whether a view mode has anything to show: all scans needs several scans, all frames a scan with several frames."""
+        """Whether a view mode has anything to show: all scans needs several scans, all frames a scan with several frames, the surface
+        view the canonical anatomy's surfaces (and OpenGL)."""
+        if mode == "surface": return self.surfaceView is not None and bool(self.surfaces)
         if mode == "scans": return len(self.volumes) > 1
         if mode == "frames": return self.vol.nFrames > 1
         return True
@@ -4921,13 +5178,18 @@ class pglVolumeViewer(QDialog):
             # (or 0.0: no "-0.0")
             for spin, value in zip(self.worldSpins, self.worldToCoordinates(self.world)): spin.setValue(round(float(value), 1) or 0.0)
         self.worldNote.setText(space["note"])
-        self.frameRow.setVisible(vol.nFrames > 1 or self.mode == "frames")
+        self.frameRow.setVisible((vol.nFrames > 1 or self.mode == "frames") and self.mode != "surface")
         timing = f"  ·  {self.frameIndex() * vol.trSeconds:.1f} s" if vol.trSeconds else ""
         self.frameRow.setState(self.frameIndex(), vol.nFrames, of=f"of {vol.nFrames}{timing}")
-        self.scanRow.setVisible(len(self.volumes) > 1)
+        self.scanRow.setVisible(len(self.volumes) > 1 and self.mode != "surface")
         self.scanRow.setState(self.scanIndex, len(self.volumes), of=vol.name)
         # the surfaces' rows: the outlines' with slice views and with the 3D view, which draws them on its planes (with OpenGL); the solid
         # surfaces' with the 3D view (greyed out where they cannot be drawn)
+        # the surface view shows only its own controls (with the overlay cutoffs, and the frame and scan, which choose the overlay's values)
+        surfaceMode = self.mode == "surface"
+        for widget in self.positionRows + [self.worldRow, self.slicesRow]: widget.setVisible(not surfaceMode)
+        self.surfaceViewControls.setVisible(surfaceMode)
+        self.placeCutoffBox(surfaceMode)
         self.outlineRow.setVisible(bool(self.surfaces) and (self.mode in self.SINGLE_VIEWS + ("three", "multi") or (self.mode == "3d" and self.view3D.drawsSurfaces)))
         self.surfaceRow.setVisible(bool(self.surfaces) and self.mode in ("multi", "3d"))
         aligned = self.canonical2scan() is not None
@@ -5003,6 +5265,7 @@ class pglVolumeViewer(QDialog):
             for view in VIEW_NAMES: self.renderSlice(view)
         if self.mode in ("multi", "3d"): self.render3D()
         if self.mode in self.MONTAGES: self.renderMontage()
+        if self.mode == "surface": self.renderSurfaceView()
 
     # =====================================================================
     def renderSlice(self, view):
@@ -5248,7 +5511,8 @@ class pglVolumeViewer(QDialog):
         mesh = pglMRISurface(pglMRISurface.atDepth(white["mesh"].vertices, pial["mesh"].vertices, depth), white["mesh"].faces,
                              name=f"{side}.mid", curvature=white["mesh"].curvature)
         surface = self._midSurfaces[key] = {"name": f"{side}.mid", "surface": "mid", "mesh": mesh}
-        while len(self._midSurfaces) > 4: self._midSurfaces.popitem(last=False)
+        # (each hemisphere's for the outlines, the 3D view's surfaces and the surface view's data surface)
+        while len(self._midSurfaces) > 8: self._midSurfaces.popitem(last=False)
         return surface
 
     # =====================================================================
@@ -5261,6 +5525,7 @@ class pglVolumeViewer(QDialog):
         overlay = "Choose an overlay with the Overlay button in the top bar first." if self.overlayChoice is None else self.overlayProblem()
         for row in (self.outlineRow, self.surfaceRow): row.setColoringAvailable(rois, overlay)
         self.planeColoring.setAvailable(rois, overlay)
+        self.surfaceViewControls.coloring.setAvailable(rois, overlay)
         self.sliceColoring.setAvailable(rois, overlay)
 
     # =====================================================================
@@ -5396,6 +5661,73 @@ class pglVolumeViewer(QDialog):
                 self._colors3D[key] = colors
             shown[key] = surface["color"]
         return shown
+
+    # =====================================================================
+    def surfaceViewChanged(self):
+        """The surface view's controls changed: draw the surface they choose."""
+        self.render()
+
+    # =====================================================================
+    def displaySurface(self, side, position):
+        """A hemisphere's display surface at position (0 white, 1 pial, 2 inflated: _pglSurfaceViewControls.position) as the surface view
+        draws it, {vertices (canonical mm), faces (the white surface's, which the others share), curvature}, or None without its
+        surfaces. Between the pial and the inflated surface, the inflated one is moved out to its side (45 mm when inflated, as
+        freeview shows inflated hemispheres) so the two hemispheres do not overlap."""
+        meshes = {surface["name"]: surface["mesh"] for surface in self.surfaces}
+        white, pial, inflated = (meshes.get(f"{side}.{name}") for name in ("white", "pial", "inflated"))
+        if white is None or pial is None: return None
+        key = (side, round(float(position), 4))
+        found = self._displaySurfaces.get(key)
+        if found is not None: return found
+        if position <= 1 or inflated is None: vertices = white.vertices + min(position, 1.0) * (pial.vertices - white.vertices)
+        else:
+            fraction = position - 1
+            moved = inflated.vertices + np.array([-45.0 if side == "lh" else 45.0, 0.0, 0.0])
+            vertices = pial.vertices + fraction * (moved - pial.vertices)
+        found = {"vertices": np.ascontiguousarray(vertices, dtype=np.float32), "faces": white.faces, "curvature": white.curvature}
+        # the one drawn now for each hemisphere is kept
+        self._displaySurfaces = {k: v for k, v in self._displaySurfaces.items() if k[0] != side}
+        self._displaySurfaces[key] = found
+        return found
+
+    # =====================================================================
+    def surfaceViewBox(self):
+        """Where the surface view's camera looks: (extent (mm), canonical2box), a box around every surface it can draw (white, pial and
+        the moved inflated ones of both hemispheres), so the picture holds still as the slider moves."""
+        if self._surfaceViewBox is None:
+            points = []
+            for surface in self.surfaces:
+                vertices = surface["mesh"].vertices
+                if surface.get("surface") == "inflated": vertices = vertices + np.array([-45.0 if surface["name"].startswith("lh") else 45.0, 0.0, 0.0])
+                points += [vertices.min(axis=0), vertices.max(axis=0)]
+            low, high = np.min(points, axis=0), np.max(points, axis=0)
+            canonical2box = np.eye(4); canonical2box[:3, 3] = -low
+            self._surfaceViewBox = (tuple(float(value) for value in high - low), canonical2box)
+        return self._surfaceViewBox
+
+    # =====================================================================
+    def renderSurfaceView(self):
+        """The surface view: each hemisphere chosen, at the display surface's position, colored by the ROIs and the overlay as taken from
+        the data surface (vertexColors on the mid-cortical surface at its depth: the same vertices, so their colors carry over)."""
+        state = self.surfaceViewControls.state()
+        sides = {"none": (), "left": ("lh",), "right": ("rh",)}.get(state["hemisphere"], ("lh", "rh"))
+        view, shown = self.surfaceView, {}
+        for side in sides:
+            surface = self.displaySurface(side, state["position"])
+            if surface is None: continue
+            key = f"{side}.display"
+            if self._surfaceViewShown.get(key) is not surface:
+                view.setSurface(key, {**surface, "color": state["color"]})
+                self._surfaceViewShown[key] = surface
+            data = self.midSurface(side, state["depth"])
+            colors = self.vertexColors({"name": key, "mesh": data["mesh"], "color": state["color"]}, state) if data is not None else None
+            if self._surfaceViewColors.get(key, False) is not colors:
+                view.setSurfaceColors(key, colors)
+                self._surfaceViewColors[key] = colors
+            shown[key] = state["color"]
+        extent, canonical2box = self.surfaceViewBox()
+        view.showSurfaces(list(shown), canonical2box, alpha=state["alpha"], colors=shown)
+        view.setContent({}, extent, tuple(value / 2 for value in extent), "Surfaces")
 
     # =====================================================================
     def planesChosen(self, planes):

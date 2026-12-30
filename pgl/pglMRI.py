@@ -3265,7 +3265,8 @@ class pglMRI(pglActionable, pglHelp):
 
     # =====================================================================
     def _viewerSurfaces(self):
-        """The canonical anatomy's white and pial surfaces for the volume viewer: [{name (e.g. lh.white), surface (white or pial), color
+        """The canonical anatomy's white, pial and (when its reconstruction kept them) inflated surfaces for the volume viewer (whose
+        surface view draws a surface from the white to the pial to the inflated one): [{name (e.g. lh.white), surface (white, pial or inflated), color
         (pglMRISurface.COLORS), vertices (canonical space), faces, curvature (?h.curv, or None), space}]. Empty, with a warning when
         they cannot be read, for a session neither holding nor aligned to a canonical anatomy (vertices are placed in canonical space
         through tkr2canonical (getTransform), and each scan shows them through its scan2canonical)."""
@@ -3277,13 +3278,15 @@ class pglMRI(pglActionable, pglHelp):
             tkr2canonical = self._anatomyTransforms(products["anatomy"])["tkr"]
             present = set(products["surfaces"].listArtifacts())
             surfaces = []
-            for name in ("white", "pial"):
+            for name in ("white", "pial", "inflated"):
                 for hemisphere in ("lh", "rh"):
+                    # the inflated surfaces are only for the surface view: a reconstruction without them still shows the rest
+                    if name == "inflated" and f"surf/{hemisphere}.{name}" not in present: continue
                     surfaceFile = products["surfaces"].getFile(f"surf/{hemisphere}.{name}")
                     if surfaceFile is None: raise ValueError(f"surf/{hemisphere}.{name} could not be retrieved")
                     curvatureFile = products["surfaces"].getFile(f"surf/{hemisphere}.curv") if f"surf/{hemisphere}.curv" in present else None
                     surface = pglMRISurface.load(surfaceFile, tkr2canonical, name=f"{hemisphere}.{name}", curvatureFile=curvatureFile)
-                    surfaces.append({"name": surface.name, "surface": name, "color": pglMRISurface.COLORS[name], "vertices": surface.vertices.astype(np.float32),
+                    surfaces.append({"name": surface.name, "surface": name, "color": pglMRISurface.COLORS.get(name, pglMRISurface.COLORS["white"]), "vertices": surface.vertices.astype(np.float32),
                                      "faces": surface.faces.astype(np.int32), "curvature": surface.curvature, "space": "canonical"})
             del anatomySession
             return surfaces
