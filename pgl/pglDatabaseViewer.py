@@ -4365,12 +4365,12 @@ class _pglActionRunView(QWidget):
     # =====================================================================
     def showLogHeading(self):
         """The log's heading: "Log: read 35 s ago", how old what is shown is (logReadAt), and while the run goes on that it is read
-        again about once a minute (as its stored copy is updated)."""
+        again every 1–2 minutes (its stored copy is updated about once a minute, and the runs are read about once a minute, out of step)."""
         if self.logReadAt is None: return self.logHeading.setText("")
         readAt, ended = self.logReadAt
         seconds = max(0.0, time.time() - readAt)
         age = f"{seconds:.0f} s" if seconds < 60 else _pglActionBox.shortDuration(seconds)
-        self.logHeading.setText(f"Log: read {age} ago" + ("" if ended else " (updates expected every ~60s)"))
+        self.logHeading.setText(f"Log: read {age} ago" + ("" if ended else " (updates expected every 1–2 min)"))
 
     # =====================================================================
     def readLog(self, record):
