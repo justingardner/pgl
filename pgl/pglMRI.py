@@ -2460,8 +2460,16 @@ class pglMRI(pglActionable, pglHelp):
 
     # ========================================================================
     def listROIs(self):
-        """Information: The session's ROI names by group: {group: [name, ...]}, read from roiRecords without retrieving any ROI."""
-        return {group: list(records) for group, records in self.roiRecords.items()}
+        """Information: The session's ROI names by group: {group: [name, ...]}, read from roiRecords without retrieving any ROI.
+
+        Each group's visual areas come in the visual hierarchy's order
+        (pglMRIROI.areaRank, by the name without its hemisphere: V1, lV1 and
+        rV1, then V2, ...), then its other ROIs in the order they were made.
+        """
+        def ordered(names):
+            ranks = [pglMRIROI.areaRank(pglMRIROI.stem(name)) for name in names]
+            return [name for _, _, name in sorted((rank if rank is not None else len(names) + 1000, position, name) for position, (name, rank) in enumerate(zip(names, ranks)))]
+        return {group: ordered(list(records)) for group, records in self.roiRecords.items()}
 
     # ========================================================================
     def getROI(self, group, name):
@@ -9202,12 +9210,12 @@ class pglMRIROI:
 
     # ---- color groups: ROIs of a family of areas (the early visual areas, LO1 and LO2, ...) colored in related shades
     # well-known families of visual areas, each area's color in its family's scheme (ROIs named for them, by their area or their
-    # name without its hemisphere, take these: colorGroup, groupColor)
+    # name without its hemisphere, take these: colorGroup, groupColor), in the visual hierarchy's order, which lists them (areaRank)
     COLOR_GROUPS = {
-        "early visual": {"V1": "#4c78db", "V2": "#59a5e8", "V3": "#45c4d9", "V3a": "#8b8fe8", "V3b": "#b39deb", "V3ab": "#9f96ea", "hV4": "#5bbe73"},
-        "ventral occipital": {"VO1": "#c066c9", "VO2": "#de9ae3"},
+        "early visual": {"V1": "#4c78db", "V2": "#59a5e8", "V3": "#45c4d9", "hV4": "#5bbe73", "V3a": "#8b8fe8", "V3b": "#b39deb", "V3ab": "#9f96ea"},
         "lateral occipital": {"LO1": "#f2a541", "LO2": "#f7c873"},
         "temporal occipital": {"TO1": "#e8606f", "TO2": "#f29bb0"},
+        "ventral occipital": {"VO1": "#c066c9", "VO2": "#de9ae3"},
     }
     # the base colors of groups recorded with ROIs (colorGroup) that are not above, in turn; each member is a shade of its group's
     GROUP_HUES = ("#4c78db", "#f2a541", "#e8606f", "#c066c9", "#5bbe73", "#45c4d9", "#e0c341")
@@ -9226,7 +9234,8 @@ class pglMRIROI:
         stripped = re.sub(r"^(?:lh|rh|left|right)[._-]|[._-](?:lh|rh|left|right)$", "", name, flags=re.IGNORECASE)
         if stripped != name: return stripped
         if hemisphere in ("left", "right") and len(name) > 1 and name[0] == hemisphere[0]: return name[1:]
-        if not hemisphere and re.match(r"^[lr][A-Z0-9]", name): return name[1:]
+        # without a hemisphere recorded: a prefix l or r before a capital or a digit (lV1), or before a known area (lhV4)
+        if not hemisphere and (re.match(r"^[lr][A-Z0-9]", name) or (name[:1] in ("l", "r") and pglMRIROI.areaRank(name[1:]) is not None)): return name[1:]
         return name
 
     # ========================================================================
@@ -9253,6 +9262,15 @@ class pglMRIROI:
         groups = list(dict.fromkeys(info.get("colorGroup") for info in rois.values() if info.get("colorGroup") and info.get("colorGroup") not in pglMRIROI.COLOR_GROUPS))
         members = list(dict.fromkeys(info.get("area") or self.stem(key, info.get("hemisphere")) for key, info in rois.items() if info.get("colorGroup") == group))
         return pglMRIROI.schemeColor(self.area, group, members=members, groupIndex=groups.index(group) if group in groups else 0)
+
+    # ========================================================================
+    @staticmethod
+    def areaRank(area):
+        """Where an area comes in the visual hierarchy (COLOR_GROUPS' order: V1, V2, V3, hV4, V3a, V3b, LO1, LO2, TO1, TO2, VO1, VO2),
+        ignoring case, or None for an area not there."""
+        order = [name.lower() for colors in pglMRIROI.COLOR_GROUPS.values() for name in colors]
+        key = str(area or "").lower()
+        return order.index(key) if key in order else None
 
     # ========================================================================
     @staticmethod

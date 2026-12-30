@@ -43,11 +43,11 @@ from threading import Thread
 
 import numpy as np
 
-from PySide6.QtCore import QByteArray, QDataStream, QPointF, QRectF, QSettings, Qt, QSignalBlocker, QTimer, Signal
+from PySide6.QtCore import QByteArray, QDataStream, QPoint, QPointF, QRectF, QSettings, Qt, QSignalBlocker, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPolygonF, QShortcut, QTransform, qRgb
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPushButton,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -1280,6 +1280,66 @@ class _pglColorButton(QToolButton):
         self.colorChosen.emit(self.color)
 
 
+class _pglStayOpenMenu(QMenu):
+    """A menu whose checkable items toggle without closing it, so several can be chosen at once."""
+
+    # =====================================================================
+    def mouseReleaseEvent(self, event):
+        action = self.actionAt(event.position().toPoint())
+        if action is not None and action.isEnabled() and action.isCheckable():
+            action.trigger()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+###########################################################################
+class _pglPlaneSelector(QToolButton):
+    """The 3D view's planes through the cursor to show (Sagittal, Coronal, Axial: several at once), or None, from a menu, as the
+    surfaces rows' hemisphere selectors (and as wide, in their place). Choosing None clears the planes; choosing a plane clears None.
+    changed is emitted with the planes chosen (a list in VIEW_NAMES order)."""
+    changed = Signal(list)
+    SHORT = {"sagittal": "Sag", "coronal": "Cor", "axial": "Ax"}
+
+    # =====================================================================
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("planeSelector")
+        self.setPopupMode(QToolButton.InstantPopup)
+        self.menu_ = _pglStayOpenMenu(self)
+        self.noneAction = self.menu_.addAction("None"); self.noneAction.setCheckable(True)
+        self.noneAction.triggered.connect(lambda checked: self.choose([]))
+        self.menu_.addSeparator()
+        self.planeActions = {}
+        for view in VIEW_NAMES:
+            action = self.menu_.addAction(view.capitalize()); action.setCheckable(True)
+            action.triggered.connect(lambda checked: self.choose([view for view, each in self.planeActions.items() if each.isChecked()]))
+            self.planeActions[view] = action
+        self.setMenu(self.menu_)
+        self.setToolTip("The planes through the cursor the 3D view shows (several at once), or None")
+        self.setPlanes(list(VIEW_NAMES))
+
+    # =====================================================================
+    def planes(self):
+        return [view for view in VIEW_NAMES if self.planeActions[view].isChecked()]
+
+    # =====================================================================
+    def setPlanes(self, planes):
+        """Show planes chosen (and None when there are none), without emitting changed."""
+        for view, action in self.planeActions.items():
+            with QSignalBlocker(action): action.setChecked(view in planes)
+        with QSignalBlocker(self.noneAction): self.noneAction.setChecked(not self.planes())
+        chosen = self.planes()
+        text = "None" if not chosen else "All" if len(chosen) == len(VIEW_NAMES) else chosen[0].capitalize() if len(chosen) == 1 else "+".join(self.SHORT[view] for view in chosen)
+        self.setText(text)
+
+    # =====================================================================
+    def choose(self, planes):
+        self.setPlanes(planes)
+        self.changed.emit(self.planes())
+
+
+###########################################################################
 class _pglColoringControls(QWidget):
     """The ROIs and Overlay buttons, each with the opacity slider beside it, at the right end of a row of the controls (so that the
     rows' line up): whether what the row draws (a surfaces row's surfaces, the 3D view's planes) is colored by the ROIs shown and by
@@ -1367,6 +1427,8 @@ class _pglSurfaceRow(QWidget):
         self.label = QLabel(label); self.label.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
         self.hemisphereSelector = CenteredComboBox(); self.hemisphereSelector.setObjectName("barSelector")
         for text, data in self.HEMISPHERES: self.hemisphereSelector.addItem(text, data)
+        # as wide as the 3D view's planes selector below them, so they line up
+        self.hemisphereSelector.setFixedWidth(SELECTOR_WIDTH)
         self.hemisphereSelector.setToolTip(f"The hemispheres whose surfaces are drawn as {what} (None draws none); the controls beside it apply to them")
         # white with its label before its box, so the two checks frame the slider, and each surface's color outside its check
         self.whiteCheck, self.pialCheck, self.midCheck = QCheckBox("white"), QCheckBox("pial"), QCheckBox("mid-cortical")
@@ -2338,13 +2400,22 @@ def _swatchIcon(color, size=14):
 
 
 ###########################################################################
+# the width of the surfaces rows' hemisphere selectors and the 3D view's planes selector, which line up under one another
+SELECTOR_WIDTH = 108
+
+# the colors each surfaces row draws the white matter and pial surfaces in by default (the settings dialog changes them): bright on the
+# slices' outlines, pale (shaded) for the 3D view's solid surfaces
+SURFACE_COLORS = {"outlines": {"white": "#f6f435", "pial": "#ff2a2a"}, "surfaces": {"white": "#b5c3d3", "pial": "#bcd7ee"}}
+SURFACE_ROWS = (("outlines", "Slice outlines"), ("surfaces", "3D surfaces"))
+
+
 class _pglViewerSettings(QDialog):
     """The viewer's settings (the Settings button in the top bar), kept between sessions: the colors surfaces are drawn in by default
-    (the white matter surface's and the pial surface's), with a button giving the surfaces shown those colors again."""
+    (the white matter surface's and the pial surface's, for the slice outlines and for the 3D surfaces), with a button giving the
+    surfaces shown those colors again."""
 
     # =====================================================================
     def __init__(self, viewer):
-        from .pglMRI import pglMRISurface
         super().__init__(viewer)
         self.viewer = viewer
         self.setWindowTitle("Viewer settings")
@@ -2354,14 +2425,17 @@ class _pglViewerSettings(QDialog):
         layout.setSpacing(10)
         title = QLabel("Surface colors"); title.setStyleSheet("font-weight: bold;")
         layout.addWidget(title)
-        grid = QGridLayout(); grid.setHorizontalSpacing(10); grid.setVerticalSpacing(8)
+        grid = QGridLayout(); grid.setHorizontalSpacing(14); grid.setVerticalSpacing(8)
         self.colorButtons = {}
-        for row, (surface, text) in enumerate((("white", "White matter surface"), ("pial", "Pial surface"))):
-            button = _pglColorButton(viewer.defaultSurfaceColors[surface], f"the {text.lower()}, by default")
-            button.colorChosen.connect(partial(viewer.setDefaultSurfaceColor, surface))
-            grid.addWidget(QLabel(text), row, 0); grid.addWidget(button, row, 1)
-            self.colorButtons[surface] = button
-        grid.setColumnStretch(2, 1)
+        for column, text in ((1, "White matter"), (2, "Pial")): grid.addWidget(QLabel(text), 0, column, Qt.AlignCenter)
+        for row, (rowKey, rowText) in enumerate(SURFACE_ROWS, start=1):
+            grid.addWidget(QLabel(rowText), row, 0)
+            for column, (surface, text) in enumerate((("white", "white matter surface"), ("pial", "pial surface")), start=1):
+                button = _pglColorButton(viewer.defaultSurfaceColors[rowKey][surface], f"the {text} in the {rowText.lower()}, by default")
+                button.colorChosen.connect(partial(viewer.setDefaultSurfaceColor, rowKey, surface))
+                grid.addWidget(button, row, column, Qt.AlignCenter)
+                self.colorButtons[rowKey, surface] = button
+        grid.setColumnStretch(3, 1)
         layout.addLayout(grid)
         note = QLabel("New surface rows start in these colors. They are kept for the next time the viewer opens.")
         note.setObjectName("barLabel"); note.setWordWrap(True)
@@ -2371,7 +2445,7 @@ class _pglViewerSettings(QDialog):
         apply.setToolTip("Give the slice outlines and the 3D surfaces these colors again")
         apply.clicked.connect(viewer.revertSurfaceColors)
         builtIn = QPushButton("PGL's colors"); builtIn.setAutoDefault(False)
-        builtIn.setToolTip(f"Make PGL's own colors the defaults again (white matter {pglMRISurface.COLORS['white']}, pial {pglMRISurface.COLORS['pial']})")
+        builtIn.setToolTip("Make PGL's own colors the defaults again: " + "; ".join(f"{text.lower()} white matter {SURFACE_COLORS[key]['white']}, pial {SURFACE_COLORS[key]['pial']}" for key, text in SURFACE_ROWS))
         builtIn.clicked.connect(self.builtInColors)
         closeButton = QPushButton("Close"); closeButton.setAutoDefault(False); closeButton.clicked.connect(self.close)
         for button in (apply, builtIn): buttons.addWidget(button)
@@ -2382,11 +2456,11 @@ class _pglViewerSettings(QDialog):
 
     # =====================================================================
     def builtInColors(self):
-        """Make PGL's surface colors (pglMRISurface.COLORS) the defaults again."""
-        from .pglMRI import pglMRISurface
-        for surface, color in pglMRISurface.COLORS.items():
-            self.viewer.setDefaultSurfaceColor(surface, color)
-            self.colorButtons[surface].setColor(color)
+        """Make PGL's surface colors (SURFACE_COLORS) the defaults again."""
+        for rowKey, colors in SURFACE_COLORS.items():
+            for surface, color in colors.items():
+                self.viewer.setDefaultSurfaceColor(rowKey, surface, color)
+                self.colorButtons[rowKey, surface].setColor(color)
 
 
 ###########################################################################
@@ -2398,7 +2472,8 @@ class _pglROIDialog(QDialog):
     In a group, each row is one area (pglMRIROI.stem: V1 for V1, lV1 and rV1)
     in three columns: the ROI of both hemispheres (or of none recorded),
     the left hemisphere's and the right's, so an atlas's areas line up
-    (CELLS). A filter narrows the list. With "Same color for both hemispheres", ROIs whose names differ only
+    (CELLS), with All and None buttons over each column drawing all of its
+    ROIs or none. A filter narrows the list. With "Same color for both hemispheres", ROIs whose names differ only
     by hemisphere (lV1, rV1 and V1) share their color, by default and when
     one is changed. Reset colors gives every ROI its default color again,
     chosen so that ROIs that touch look different. Changes show at once.
@@ -2422,12 +2497,30 @@ class _pglROIDialog(QDialog):
         self.filterEdit.textChanged.connect(self.applyFilter)
         layout.addWidget(self.filterEdit)
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(len(self.CELLS) * self.CELLWIDTH)
-        self.tree.setHeaderLabels([text for _, title in self.CELLS for text in (title, "", "")])
+        # the cells' columns, then an empty one taking the room left (so each size stays beside its name)
+        self.tree.setColumnCount(len(self.CELLS) * self.CELLWIDTH + 1)
+        self.tree.setHeaderLabels([text for _, title in self.CELLS for text in (title, "", "")] + [""])
         self.tree.setRootIsDecorated(True); self.tree.setUniformRowHeights(True); self.tree.setAlternatingRowColors(False)
         self.tree.header().setStretchLastSection(True)
         self.tree.setToolTip("Check an ROI to draw it; click its color to choose another")
+        # over each column, All and None: draw all of its ROIs (those the filter lists), or none (placed over the column: placeCellButtons)
+        self.cellBar = QWidget(); self.cellBar.setFixedHeight(26)
+        self.cellButtons = []
+        for side, title in self.CELLS:
+            box = QWidget(self.cellBar)
+            boxLayout = QHBoxLayout(box); boxLayout.setContentsMargins(0, 0, 0, 0); boxLayout.setSpacing(4)
+            which = {"both": "of both hemispheres (or of none recorded)", "left": "of the left hemisphere", "right": "of the right hemisphere"}[side]
+            for text, shown in (("All", True), ("None", False)):
+                button = QToolButton(); button.setText(text); button.setAutoRaise(False)
+                button.setToolTip(f"Draw {'every' if shown else 'none of the'} ROI{'' if shown else 's'} {which} (those the filter lists)")
+                button.clicked.connect(partial(self.showSide, side, shown))
+                boxLayout.addWidget(button)
+            self.cellButtons.append(box)
+        layout.addWidget(self.cellBar)
         layout.addWidget(self.tree, stretch=1)
+        self.tree.header().sectionResized.connect(lambda *args: self.placeCellButtons())
+        self.tree.header().geometriesChanged.connect(self.placeCellButtons)
+        self.tree.horizontalScrollBar().valueChanged.connect(lambda value: self.placeCellButtons())
         self.pairCheck = QCheckBox("Same color for both hemispheres (lV1, rV1 and V1)")
         self.pairCheck.setToolTip("ROIs whose names differ only by hemisphere share their color: by default, and when one of them is given another")
         layout.addWidget(self.pairCheck)
@@ -2464,7 +2557,7 @@ class _pglROIDialog(QDialog):
         for index, roi in enumerate(self.viewer.rois): groups.setdefault((roi["group"], roi.get("checkpoint")), []).append(index)
         sides = [side for side, _ in self.CELLS]
         # self.items: each ROI's (row item, cell); self.groupItems: each group's item and its ROIs
-        self.groupItems = []
+        self.groupItems, self.sideOf = [], {}
         for (group, checkpoint), indices in groups.items():
             parent = QTreeWidgetItem([f"{group if checkpoint is None else f'{group} (checkpoint {checkpoint})'}  ·  {len(indices)} ROIs"])
             parent.setFlags(parent.flags() | Qt.ItemIsUserCheckable)
@@ -2484,6 +2577,7 @@ class _pglROIDialog(QDialog):
                     row = (stem, [None] * len(sides))
                     rows.append(row)
                 row[1][cell] = index
+                self.sideOf[index] = sides[cell]
             for _, cells in rows:
                 item = QTreeWidgetItem()
                 for cell, index in enumerate(cells):
@@ -2502,7 +2596,7 @@ class _pglROIDialog(QDialog):
         # each column as wide as what it shows
         header = self.tree.header()
         for column in range(self.tree.columnCount() - 1): header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
-        # the last (the right hemisphere's sizes) takes the rest, so the header has no blank end
+        # the empty last column takes the rest, so the header has no blank end and the right hemisphere's sizes stay beside their names
         header.setStretchLastSection(True)
 
     # =====================================================================
@@ -2560,6 +2654,31 @@ class _pglROIDialog(QDialog):
         for index, (item, _) in self.items.items(): rows[id(item)] = (item, rows.get(id(item), (item, False))[1] or self.listed(index))
         for item, shown in rows.values(): item.setHidden(not shown)
         for parent, _ in self.groupItems: parent.setHidden(all(parent.child(child).isHidden() for child in range(parent.childCount())))
+
+    # =====================================================================
+    def placeCellButtons(self):
+        """Put each column's All and None buttons over the column's name (where the tree has scrolled it)."""
+        header = self.tree.header()
+        left = self.tree.viewport().mapTo(self, QPoint(0, 0)).x() - self.cellBar.x()
+        for cell, box in enumerate(self.cellButtons):
+            box.adjustSize()
+            box.move(left + header.sectionViewportPosition(cell * self.CELLWIDTH), (self.cellBar.height() - box.height()) // 2)
+
+    # =====================================================================
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self.placeCellButtons)
+
+    # =====================================================================
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.placeCellButtons()
+
+    # =====================================================================
+    def showSide(self, side, shown):
+        """A column's All or None: draw all of its ROIs (both hemispheres', the left's or the right's) that the filter lists, or none of them."""
+        chosen = {index for index, each in self.sideOf.items() if each == side and self.listed(index)}
+        self.viewer.setROIsShown(self.viewer.roiShown | chosen if shown else self.viewer.roiShown - chosen)
 
     # =====================================================================
     def showListed(self, shown):
@@ -3047,18 +3166,18 @@ class pglVolumeViewer(QDialog):
         # the surfaces drawn as outlines on the slice views and as solid surfaces in the 3D view, each chosen by a row of the controls
         # (_pglSurfaceRow.state: the hemispheres, which surfaces, and the depth of the mid-cortical one); the mid-cortical surfaces
         # made (pglMRISurface.atDepth), the last few by (hemisphere, depth), and the depth of each the 3D view has, {key: depth}
-        from .pglMRI import pglMRISurface
-        # the colors surfaces are drawn in by default (the settings dialog's, kept between sessions), and that dialog
-        self.defaultSurfaceColors, self.settingsDialog = dict(pglMRISurface.COLORS), None
-        self.outlines2D = {"hemisphere": "both", "white": True, "mid": False, "pial": True, "depth": 0.5, "whiteColor": pglMRISurface.COLORS["white"],
-                           "pialColor": pglMRISurface.COLORS["pial"], "alpha": 1.0, "rois": False, "overlay": False, "roiAlpha": 0.5, "overlayAlpha": 0.7}
-        self.surfaces3D = dict(self.outlines2D)
+        # the colors each surfaces row draws surfaces in by default (the settings dialog's, kept between sessions), and that dialog
+        self.defaultSurfaceColors, self.settingsDialog = {key: dict(colors) for key, colors in SURFACE_COLORS.items()}, None
+        self.outlines2D = {"hemisphere": "both", "white": True, "mid": False, "pial": True, "depth": 0.5, "whiteColor": SURFACE_COLORS["outlines"]["white"],
+                           "pialColor": SURFACE_COLORS["outlines"]["pial"], "alpha": 1.0, "rois": False, "overlay": False, "roiAlpha": 0.5, "overlayAlpha": 0.7}
+        self.surfaces3D = {**self.outlines2D, "whiteColor": SURFACE_COLORS["surfaces"]["white"], "pialColor": SURFACE_COLORS["surfaces"]["pial"]}
         self._midSurfaces, self._midDepths3D = OrderedDict(), {}
         # each surface's vertex colors (vertexColors), by mesh, the last few colorings of each; and those the 3D view has, by key
         import weakref
         self._vertexColors, self._colors3D, self._roiMasks = weakref.WeakKeyDictionary(), {}, {}
         # whether the 3D view shows the planes through the cursor (with the outlines the slice outlines row chooses on them)
-        self.slices3D = True
+        # the planes through the cursor the 3D view shows (VIEW_NAMES order; none for none)
+        self.shownPlanes = list(VIEW_NAMES)
         # whether the 3D view's planes show the ROIs and the overlay, and how opaque (_pglColoringControls.state)
         self.planes3D = {"rois": True, "overlay": True, "roiAlpha": 0.5, "overlayAlpha": 0.7}
         # the space coordinates are shown and typed in (_pglViewerVolume.coordinateSpaces' key): the magnet through the qform, unless chosen
@@ -3346,6 +3465,8 @@ class pglVolumeViewer(QDialog):
                 border: 1px solid #6b7078; border-radius: 4px; padding: 2px 8px;
             }
             QToolButton:checked { background-color: #2f5fb3; border-color: #4a8cff; }
+            QToolButton#planeSelector { font-size: 13px; padding: 1px 6px; }
+            QToolButton#planeSelector::menu-indicator { image: none; width: 0px; }
             QToolButton::menu-indicator { image: none; width: 0; }
             QToolButton:hover, QPushButton:hover { background-color: #3d4046; }
             QSlider::groove:horizontal { height: 4px; background: #3a3d42; border-radius: 2px; }
@@ -3428,7 +3549,7 @@ class pglVolumeViewer(QDialog):
         self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
         # the viewer's settings, kept between sessions (the header pane opens by its arrow at the right)
         self.settingsButton = QToolButton(); self.settingsButton.setText("Settings…")
-        self.settingsButton.setToolTip("The viewer's settings, kept for the next time: the colors surfaces are drawn in by default")
+        self.settingsButton.setToolTip("The viewer's settings, kept for the next time: the colors the slice outlines and 3D surfaces are drawn in by default")
         self.settingsButton.clicked.connect(self.openSettings)
         for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlayDialogButton, self.roiButton): bar.addWidget(widget)
         bar.addStretch(1)
@@ -3542,26 +3663,18 @@ class pglVolumeViewer(QDialog):
         layout3D.setSpacing(8)
         title3D = QLabel("3D view"); title3D.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
         layout3D.addWidget(title3D)
+        # the planes through the cursor shown (several, or None), where the surfaces rows have their hemispheres
+        self.planeSelector = _pglPlaneSelector(); self.planeSelector.setFixedWidth(SELECTOR_WIDTH)
+        self.planeSelector.setPlanes(self.shownPlanes)
+        self.planeSelector.changed.connect(self.planesChosen)
+        layout3D.addWidget(self.planeSelector)
         self.rotateSpin, self.tiltSpin = QSpinBox(), QSpinBox()
         for label, spin, low, high in (("Rotate", self.rotateSpin, -360, 360), ("Tilt", self.tiltSpin, -90, 90)):
             spin.setRange(low, high); spin.setSuffix("°"); spin.setFixedWidth(84); spin.setWrapping(label == "Rotate")
             spin.valueChanged.connect(self.viewAngleChanged)
             layout3D.addWidget(QLabel(label)); layout3D.addWidget(spin)
         self.view3DRotated(*self.view3D.DEFAULT_VIEW)
-        # the planes through the cursor (all, or each), and the surfaces
-        self.slicesCheck = QCheckBox("Slices:"); self.slicesCheck.setChecked(True)
-        self.slicesCheck.setToolTip("Show the planes through the cursor")
-        self.slicesCheck.toggled.connect(self.slices3DToggled)
-        layout3D.addWidget(self.slicesCheck)
-        self.planeChecks = {}
-        for view in VIEW_NAMES:
-            check = QCheckBox(view.capitalize()); check.setChecked(True)
-            check.toggled.connect(lambda checked: self.render())
-            self.planeChecks[view] = check
-            layout3D.addWidget(check)
         layout3D.addSpacing(12)
-        # the style draws a check box's label a little wider than it measures it: room so its last letter shows
-        for check in [self.slicesCheck] + list(self.planeChecks.values()): check.setMinimumWidth(check.sizeHint().width() + 8)
         reset3D = QToolButton(); reset3D.setText("Reset view")
         reset3D.setToolTip("Back to the first angle, zoom and position (or double click the view). Drag to turn it, right drag (or shift drag) to move it, scroll to zoom")
         reset3D.clicked.connect(self.view3D.resetView)
@@ -3689,19 +3802,26 @@ class pglVolumeViewer(QDialog):
             with QSignalBlocker(self.crosshairButton): self.crosshairButton.setChecked(value in (True, "true", "1", 1))
         self.crosshair = self.crosshairButton.isChecked()
         # how surfaces are shown, and whether the 3D view shows the planes
-        value = self.preferences.value("view3D/slices")
-        if value is not None: self.slices3D = value in (True, "true", "1", 1)
+        import json
+        try:
+            planes = json.loads(self.preferences.value("view3D/shownPlanes") or "null")
+        except (TypeError, ValueError):
+            planes = None
+        if isinstance(planes, list): self.shownPlanes = [view for view in VIEW_NAMES if view in planes]
+        # (before the planes were chosen each: the Slices check, off for none)
+        elif self.preferences.value("view3D/slices") in (False, "false", "0", 0): self.shownPlanes = []
         # the default surface colors (the settings'), then the surfaces' rows, as they were left (in those colors, the first time)
-        for surface in self.defaultSurfaceColors:
-            color = self.preferences.value(f"settings/surfaceColors/{surface}")
-            if isinstance(color, str) and QColor(color).isValid(): self.defaultSurfaceColors[surface] = QColor(color).name()
-        for row, prefix in ((self.outlineRow, "slices/outlines"), (self.surfaceRow, "view3D/surfaces")):
-            row.setState({"whiteColor": self.defaultSurfaceColors["white"], "pialColor": self.defaultSurfaceColors["pial"]})
-            row.setState({key: self.preferences.value(f"{prefix}/{key}") for key in row.state()})
+        for key, colors in self.defaultSurfaceColors.items():
+            for surface in colors:
+                color = self.preferences.value(f"settings/{key}Colors/{surface}")
+                if isinstance(color, str) and QColor(color).isValid(): colors[surface] = QColor(color).name()
+        for row, key, prefix in ((self.outlineRow, "outlines", "slices/outlines"), (self.surfaceRow, "surfaces", "view3D/surfaces")):
+            row.setState({"whiteColor": self.defaultSurfaceColors[key]["white"], "pialColor": self.defaultSurfaceColors[key]["pial"]})
+            row.setState({name: self.preferences.value(f"{prefix}/{name}") for name in row.state()})
         self.outlines2D, self.surfaces3D = self.outlineRow.state(), self.surfaceRow.state()
         self.planeColoring.setState({key: self.preferences.value(f"view3D/planes/{key}") for key in self.planes3D})
         self.planes3D = self.planeColoring.state()
-        with QSignalBlocker(self.slicesCheck): self.slicesCheck.setChecked(self.slices3D)
+        self.planeSelector.setPlanes(self.shownPlanes)
         self.updateSliceChecks()
         with QSignalBlocker(self.viewSelector): self.viewSelector.setCurrentIndex(self.viewSelector.findData(self.mode))
         with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
@@ -3728,7 +3848,8 @@ class pglVolumeViewer(QDialog):
         if self.surfaces:
             for state, prefix in ((self.outlines2D, "slices/outlines"), (self.surfaces3D, "view3D/surfaces")):
                 for key, value in state.items(): self.preferences.setValue(f"{prefix}/{key}", value)
-        self.preferences.setValue("view3D/slices", self.slices3D)
+        import json
+        self.preferences.setValue("view3D/shownPlanes", json.dumps(self.shownPlanes))
         for key, value in self.planes3D.items(): self.preferences.setValue(f"view3D/planes/{key}", value)
         self.preferences.setValue("controls/shown", self.controlsDivider.paneShown())
         self.preferences.setValue("overlay/colormap", self.defaultOverlayColormap)
@@ -3762,16 +3883,17 @@ class pglVolumeViewer(QDialog):
         self.settingsDialog.show(); self.settingsDialog.raise_(); self.settingsDialog.activateWindow()
 
     # =====================================================================
-    def setDefaultSurfaceColor(self, surface, color):
-        """Make color ("#rrggbb") the one the white or pial surface (surface) is drawn in by default, kept for the next time."""
-        self.defaultSurfaceColors[surface] = QColor(color).name()
-        self.preferences.setValue(f"settings/surfaceColors/{surface}", self.defaultSurfaceColors[surface])
+    def setDefaultSurfaceColor(self, row, surface, color):
+        """Make color ("#rrggbb") the one the white or pial surface (surface) is drawn in by default in a surfaces row (row: "outlines" or
+        "surfaces"), kept for the next time."""
+        self.defaultSurfaceColors[row][surface] = QColor(color).name()
+        self.preferences.setValue(f"settings/{row}Colors/{surface}", self.defaultSurfaceColors[row][surface])
 
     # =====================================================================
     def revertSurfaceColors(self):
-        """Give the surfaces rows (the slice outlines and the 3D surfaces) the default surface colors again."""
-        colors = {"whiteColor": self.defaultSurfaceColors["white"], "pialColor": self.defaultSurfaceColors["pial"]}
-        for row in (self.outlineRow, self.surfaceRow): row.setState(colors)
+        """Give the surfaces rows (the slice outlines and the 3D surfaces) their default surface colors again."""
+        for row, key in ((self.outlineRow, "outlines"), (self.surfaceRow, "surfaces")):
+            row.setState({"whiteColor": self.defaultSurfaceColors[key]["white"], "pialColor": self.defaultSurfaceColors[key]["pial"]})
         self.surfaceRowChanged()
 
     # =====================================================================
@@ -4559,7 +4681,7 @@ class pglVolumeViewer(QDialog):
         planes = {}
         frame = vol.frame(self.frameIndex())
         for view in VIEW_NAMES:
-            if not (self.slices3D and self.planeChecks[view].isChecked()): continue
+            if view not in self.shownPlanes: continue
             # the plane as the 2D views show it (the box itself shows which way is right)
             geometry = vol.sliceGeometry(view)
             plane = _pglViewerVolume.cutSlice(frame, geometry, self.cursor[geometry["kS"]])
@@ -4861,17 +4983,16 @@ class pglVolumeViewer(QDialog):
         return shown
 
     # =====================================================================
-    def slices3DToggled(self, checked):
-        """The 3D view's Slices check: show the planes through the cursor (each as its own check says), or none."""
-        self.slices3D = bool(checked)
+    def planesChosen(self, planes):
+        """The 3D view's planes selector: show these planes through the cursor (VIEW_NAMES), or none."""
+        self.shownPlanes = list(planes)
         self.updateSliceChecks()
         self.render()
 
     # =====================================================================
     def updateSliceChecks(self):
-        """The plane checks, and the planes' ROIs and Overlay buttons, apply only while Slices is checked."""
-        for check in self.planeChecks.values(): check.setEnabled(self.slices3D)
-        self.planeColoring.setShown(self.slices3D)
+        """The planes' ROIs and Overlay buttons apply only while there are planes shown."""
+        self.planeColoring.setShown(bool(self.shownPlanes))
 
     # =====================================================================
     def canonical2scan(self, volume=None):
@@ -4905,7 +5026,7 @@ class pglVolumeViewer(QDialog):
         """For the 3D view: the outlines the slice outlines row chooses (outlines2D, chosenSurfaces), as the slice views draw them, on its
         planes (views), in its box: [(color, (n, 2, 3) segments in box mm)], cut as the slice views cut them (pglMRISurface.sliceSegments
         through canonical2scan) and placed by scan2box."""
-        chosen = self.chosenSurfaces(self.outlines2D) if self.surfaces and self.slices3D and views else []
+        chosen = self.chosenSurfaces(self.outlines2D) if self.surfaces and self.shownPlanes and views else []
         if not chosen: return []
         canonical2scan = self.canonical2scan()
         if canonical2scan is None: return []
@@ -5033,9 +5154,10 @@ class pglVolumeViewer(QDialog):
         if flag("rois/follow") is not None: self.roiPanel.followCheck.setChecked(flag("rois/follow"))
         try:
             colors = json.loads(self.preferences.value("rois/colors") or "{}")
-            shown = set(json.loads(self.preferences.value("rois/shown") or "[]"))
+            saved = self.preferences.value("rois/shown")
+            shown = set(json.loads(saved or "[]"))
         except (TypeError, ValueError):
-            colors, shown = {}, set()
+            colors, saved, shown = {}, None, set()
         try:
             choices = json.loads(self.preferences.value("rois/voxelChoices") or "null")
             if isinstance(choices, dict): self.roiPanel.setChoices(choices)
@@ -5043,6 +5165,8 @@ class pglVolumeViewer(QDialog):
             pass
         if isinstance(colors, dict): self.roiCustomColors = {key: [float(part) for part in value] for key, value in colors.items() if isinstance(value, list) and len(value) == 3}
         self.roiShown = {index for index in range(len(self.rois)) if self.roiKey(index) in shown}
+        # the first time (none saved), the ROIs of both hemispheres (e.g. the Benson atlas's V1, not lV1 and rV1)
+        if saved is None: self.roiShown = {index for index, roi in enumerate(self.rois) if str(roi.get("hemisphere") or "").lower() == "both"}
         self.roiButton.setText(f"ROIs ({len(self.roiShown)})…" if self.roiShown else "ROIs…")
         self.syncROIPanelChoices()
         # the ROI panel starts at the first ROI drawn

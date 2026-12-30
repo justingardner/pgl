@@ -11253,8 +11253,8 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     def sessionScanChoices(self, record):
         """A session's scans its menu offers to view: None for a session without MRI; [] while its scans are read (started here);
-        else [(text, tooltip, scanIndices: None while not known)], each only when there is one: "View linked scans…" (those matched
-        to runs), "All scans…" and "Alignment scan…" (pglMRI.getAlignmentScan, read from the loaded session, started here)."""
+        else [(text, tooltip, scanIndices: None while not known)], each only when there is one: "View linked scans" (those matched
+        to runs), "View all scans" and "View alignment scan" (pglMRI.getAlignmentScan, read from the loaded session, started here)."""
         sessionID = record["sessionID"]
         if "mri" not in (record.get("modalities") or ()) or record.get("deleted"): return None
         state = self.scanCache.get(sessionID)
@@ -11267,12 +11267,12 @@ class pglDatabaseViewer(QDialog):
         scans = [scan["scanIndex"] for scan in state.get("scans", [])]
         linked = sorted({scanIndex for scanIndex, _ in state.get("matches", [])})
         choices = []
-        if linked: choices.append(("View linked scans…", f"Open the {len(linked)} scan{'s' if len(linked) != 1 else ''} linked to runs in the volume viewer", linked))
-        if scans: choices.append(("All scans…", f"Open all {len(scans)} of the session's MRI scans in the volume viewer", scans))
-        if sessionID not in self.alignmentScanCache: choices.append(("Alignment scan…", "Finding the alignment scan: right-click again in a moment", None))
+        if linked: choices.append(("View linked scans", f"Open the {len(linked)} scan{'s' if len(linked) != 1 else ''} linked to runs in the volume viewer", linked))
+        if scans: choices.append(("View all scans", f"Open all {len(scans)} of the session's MRI scans in the volume viewer", scans))
+        if sessionID not in self.alignmentScanCache: choices.append(("View alignment scan", "Finding the alignment scan: right-click again in a moment", None))
         elif (self.alignmentScanCache[sessionID] or {}).get("alignment") is not None:
             index = self.alignmentScanCache[sessionID]["alignment"]
-            choices.append(("Alignment scan…", f"Open the alignment scan (scan {index}) in the volume viewer", [index]))
+            choices.append(("View alignment scan", f"Open the alignment scan (scan {index}) in the volume viewer", [index]))
         return choices
 
     # =====================================================================
