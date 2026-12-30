@@ -31,7 +31,7 @@ from .pglMessages import pglMessages
 from .pglStorage import pglStorage, _pglCache, _pglGunzipWriter
 from .pglInfo import pglInfo
 from .pglSettings import pglTraitSettings
-from traitlets import Bool, Float, Instance, List, Unicode, default
+from traitlets import Bool, Float, Instance, List, Unicode, default, observe
 from .pglSettings import pglSettingsManager
 from .pglDialog import pglDialogs
 from .pglProgress import pglProgress, _pglStage
@@ -83,20 +83,146 @@ class pglDatabaseSettings(pglTraitSettings):
 
     name = Unicode("default", help="Display name for these settings")
     databasePath = Unicode("~/data/pgl", isPath=True, help="Directory containing the PostgreSQL configuration, server log, and database files. Supports ~ for the home directory.")
-    cacheDir = Unicode("~/data/pgl/cache", help="Local directory for files downloaded from the database (e.g. raw MNE files), kept within the cache limits below.", isPath=True)
-    sessionCacheLimitGB = Float(default_value=None, min=1.0, allow_none=True, noneText="No limit", traitDisplayName="Session cache limit (GB)", help="The most one session's files may take in the cache (cacheDir), in GB: the least recently used are removed first. Files made for a session not yet saved are never removed. None: no limit.")
-    cacheLimitGB = Float(default_value=None, min=1.0, allow_none=True, noneText="Automatic", traitDisplayName="Cache limit (GB)", help="The most the whole cache folder (cacheDir) may take, in GB: the least recently used files are removed first. None (Automatic): 250 GB or half the space the cache could use on its disk (its free space plus what the cache holds), whichever is smaller. When several database settings share a cache folder, the smallest limit applies.")
-    username = Unicode(help="Creator username for data-store provenance. Defaults to the account, if one is set, else the OS login username; editable to use a consistent identity across machines. Saves made with an account are recorded as that account's whatever this says.")
-    account = Unicode("", help="The database account to log in with, e.g. your SUNet ID. Leave it empty to use the database's shared login (pgl_app). An admin creates accounts (Accounts in the database viewer); put the password you were given in the password field below.")
-    stanfordSignIn = Bool(False, help="Sign in with Stanford (your SUNet ID and Duo, in your browser) instead of a password, if the database allows it (an admin turns it on: Accounts in the database viewer). Your account is the one for your SUNet ID; account and password are not used. A sign-in lasts 12 hours.")
-    password = Unicode("", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, help="Enter the existing PostgreSQL login password, then click Store in keychain to verify and save it securely. This does not change the server password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
-    sshPassword = Unicode("", traitDisplayName="SSH password", hasSetButton=True, buttonFunction="storeSSHPassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, help="For a database reached over SSH (databasePath ssh://[user@]host/...) whose server you log in to with a password rather than an SSH key: enter that login's password, then click Store in keychain to log in with it and, once that works, save it securely. Leave it empty when SSH keys let you log in without a password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    # ----- Cache: the folder files downloaded from the database are kept in, and what limits it (pglStorage limits()) -----
+    cacheDir = Unicode("~/data/pgl/cache", group="Cache", traitDisplayName="Cache folder", help="Local folder for files downloaded from the database (e.g. raw MNE files), kept within the limits below.", isPath=True)
+    sessionCacheLimitGB = Float(default_value=None, min=1.0, allow_none=True, noneText="No limit", traitDisplayName="Session cache limit (GB)", help="The most one session's files may take in the cache, in GB: the least recently used are removed first. Files made for a session not yet saved are never removed. None: no limit.")
+    cacheLimitGB = Float(default_value=250.0, min=1.0, allow_none=True, noneText="No limit", traitDisplayName="Cache limit (GB)", help="The most the whole cache folder may take, in GB: the least recently used files are removed first. None: no limit (the space kept free on its disk, below, still applies). When several database settings share a cache folder, the smallest limit applies.")
+    keepFreeGB = Float(50.0, min=0.0, traitDisplayName="Keep free on disk (GB)", contingentOn="keepFreeOnDisk", help="Space to leave free on the cache folder's disk, in GB: the cache is kept smaller than its limit when the disk would otherwise have less free than this (down to the minimum cache, below), so it never fills the disk.")
+    keepFreeOnDisk = Bool(True, sameRow=True, traitDisplayName="on", help="Keep this much free on the cache's disk")
+    minimumCacheGB = Float(20.0, min=0.0, traitDisplayName="Minimum cache (GB)", contingentOn="useMinimumCache", help="The cache is never made smaller than this, in GB, to keep space free on its disk (a cache too small to hold a session's files would download them again and again). The cache limit above still applies.")
+    useMinimumCache = Bool(True, sameRow=True, traitDisplayName="on", help="Never make the cache smaller than this to keep its disk free")
+    # ----- SSH: logging in to the database's server, for a database reached over SSH (databasePath ssh://[user@]host/...) -----
+    # the user in databasePath, shown and edited here (not saved apart from it: databasePath is the one place it is kept)
+    sshUsername = Unicode("", serialize=False, group="SSH", traitDisplayName="SSH username", placeholderFunction="sshUsernameHint", placeholderOn=["databasePath"], help="Who logs in to the database's server over SSH: the user in databasePath (ssh://user@host/...), which this edits. Empty: the User your SSH settings (~/.ssh/config) give that server, else your user name on this computer.")
+    sshPassword = Unicode("", traitDisplayName="SSH password", hasSetButton=True, buttonFunction="storeSSHPassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, placeholderFunction="sshPasswordHint", placeholderOn=["databasePath", "sshUsername"], contingentOn="sshPasswordless", contingentValues=[False], help="For a server you log in to with a password rather than an SSH key: enter that login's password, then click Store in keychain to log in with it and, once that works, save it securely (the field then says when it was saved). Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    sshPasswordless = Bool(True, sameRow=True, traitDisplayName="Passwordless", help="You log in to the database's server with an SSH key, so no SSH password is needed (the password field is grayed out). Untick it to store a password for a server that asks for one.")
+    # ----- Database account: the PostgreSQL login ordinary connections use (loginAccount) -----
+    account = Unicode("", group="Database account", traitDisplayName="Database account", contingentOn=["stanfordSignIn", "sharedLogin"], contingentValues={"stanfordSignIn": [False], "sharedLogin": [False]}, contingentHide=["stanfordSignIn"], help="The database account to log in with, e.g. your SUNet ID. An admin creates accounts (Accounts in the database viewer); put the password you were given in Database password below. Not used while Shared is ticked (the database's shared login, pgl_app).")
+    # the same account under Stanford's name for it, while signing in with SUNet ID
+    sunetID = Unicode("", property="account", serialize=False, traitDisplayName="SUNet ID", contingentOn="stanfordSignIn", contingentHide=True, help="Your SUNet ID (the part of your Stanford email before the @): signing in with Stanford logs in to the account for it.")
+    password = Unicode("", traitDisplayName="Database password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, placeholderFunction="passwordHint", placeholderOn=["databasePath", "account", "sharedLogin", "stanfordSignIn"], contingentOn="stanfordSignIn", contingentValues=[False], contingentHide=True, help="Enter the existing PostgreSQL login password (your account's, or the shared login's while Shared is ticked), then click Store in keychain to verify and save it securely (the field then says when it was saved). This does not change the server password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    sharedLogin = Bool(sameRow=True, traitDisplayName="Shared", contingentOn="stanfordSignIn", contingentValues=[False], contingentHide=True, help="Log in with the database's shared login (pgl_app) rather than your account. Ticked by default for settings without an account.")
+    # who saved what (provenance), not a login: only while logging in with the shared login, as the database records an account's saves as that account (see creatorName)
+    username = Unicode(traitDisplayName="Database creator name", contingentOn=["sharedLogin", "stanfordSignIn"], contingentValues={"sharedLogin": [True], "stanfordSignIn": [False]}, contingentHide=["stanfordSignIn"], help="The name recorded as the creator of what you save (provenance) while you log in with the shared login (Shared). Defaults to the account, if one is set, else your user name on this computer; editable to use the same name on every computer. Saves made with your own account (or signing in with Stanford) are recorded as that account, so this is then not used.")
+    stanfordSignIn = Bool(False, traitDisplayName="Sign in with SUNet ID", help="Sign in with your SUNet ID (and Duo, in your browser) instead of a password, if the database allows it (an admin turns it on: Accounts in the database viewer). Your account is the one for your SUNet ID; the password is not used. A sign-in lasts 12 hours.")
     
     # +++++++++++++++++++++++++++ _default_username +++++++++++++++++++++++++++
     @default("username")
     def _default_username(self):
         import getpass
         return self.account.strip() or getpass.getuser()
+
+    # +++++++++++++++++++++++++++ _default_sharedLogin ++++++++++++++++++++++++
+    @default("sharedLogin")
+    def _default_sharedLogin(self):
+        # settings saved before Shared existed: an empty account meant the shared login
+        return not self.account.strip()
+
+    # +++++++++++++++++++++++++ _default_sshPasswordless ++++++++++++++++++++++
+    @default("sshPasswordless")
+    def _default_sshPasswordless(self):
+        # settings saved before Passwordless existed: passwordless unless an SSH password is saved for the login
+        location = self._sshLocation(self.databasePath)
+        if location is None: return True
+        from .pglPostgres import _pglSSHLogin
+        try: return not _pglSSHLogin.savedWhen(_pglSSHLogin.login(location.hostname, location.username))
+        except Exception: return True
+
+    # +++++++++++++++++++++++++++++ loginAccount ++++++++++++++++++++++++++++++
+    def loginAccount(self):
+        """The database account ordinary connections log in as: "" for the database's shared login (pgl_app), while Shared is
+        ticked (and not signing in with Stanford, where the account is the SUNet ID), else the account. See pglPostgres.fromSettings."""
+        if self.sharedLogin and not self.stanfordSignIn: return ""
+        return self.account.strip()
+
+    # +++++++++++++++++++++++++++++ creatorName +++++++++++++++++++++++++++++++
+    def creatorName(self):
+        """Who what these settings save is recorded as (provenance: creators, QA flags, action history, runs): the account
+        logged in with (loginAccount), as the database stamps an account's saves with it whatever the client sends, else (the
+        shared login) the database creator name (username)."""
+        return self.loginAccount() or str(self.username or "").strip()
+
+    # ++++++++++++++++++++++++ SSH username (in databasePath) ++++++++++++++++++
+    # databasePath (ssh://user@host/...) is the one place the SSH user is kept: sshUsername shows and edits its user part
+    @staticmethod
+    def _sshLocation(databasePath):
+        """urlsplit of databasePath when it names a database reached over SSH (ssh:// or sftp:// with a host), else None."""
+        from urllib.parse import urlsplit
+        try: location = urlsplit(str(databasePath).strip())
+        except ValueError: return None
+        return location if location.scheme in ("ssh", "sftp") and location.hostname else None
+
+    @default("sshUsername")
+    def _default_sshUsername(self):
+        location = self._sshLocation(self.databasePath)
+        return (location.username or "") if location is not None else ""
+
+    @observe("sshUsername")
+    def _sshUsernameChanged(self, change):
+        location = self._sshLocation(self.databasePath)
+        if location is None: return
+        user = str(change["new"] or "").strip()
+        if user == (location.username or ""): return
+        host = location.netloc.rpartition("@")[2]
+        self.databasePath = location._replace(netloc=f"{user}@{host}" if user else host).geturl()
+
+    @observe("databasePath")
+    def _databasePathChanged(self, change):
+        # only once sshUsername has been read (its default reads databasePath then)
+        if "sshUsername" not in self._trait_values: return
+        location = self._sshLocation(change["new"])
+        user = (location.username or "") if location is not None else ""
+        if user != self.sshUsername.strip(): self.sshUsername = user
+
+    # +++++++++++++++++++++++++++++ sshUsernameHint +++++++++++++++++++++++++++
+    def sshUsernameHint(self):
+        """Gray hint for an empty SSH username: who logs in (from SSH's settings for the server), or that SSH is not used."""
+        location = self._sshLocation(self.databasePath)
+        if location is None: return "Not used: databasePath is not ssh://host/..."
+        # the User ssh's settings (~/.ssh/config) give this server, resolved without connecting
+        import shutil
+        import subprocess
+        try:
+            result = subprocess.run([shutil.which("ssh") or "ssh", "-G", *(["-p", str(location.port)] if location.port else []), location.hostname], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)
+            fields = dict(line.split(" ", 1) for line in result.stdout.splitlines() if " " in line)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return ""
+        return f"{fields['user'].strip()} (from your SSH settings)" if fields.get("user") else ""
+
+    # +++++++++++++++++++++++++++++ sshPasswordHint +++++++++++++++++++++++++++
+    def sshPasswordHint(self):
+        """Gray hint in the SSH password field: when the password for this login was saved in the keychain, if it was."""
+        location = self._sshLocation(self.databasePath)
+        if location is None: return ""
+        from .pglPostgres import _pglSSHLogin
+        try: when = _pglSSHLogin.savedWhen(_pglSSHLogin.login(location.hostname, location.username))
+        except Exception: return ""
+        return self._savedText(when)
+
+    # ++++++++++++++++++++++++++++++ passwordHint +++++++++++++++++++++++++++++
+    def passwordHint(self):
+        """Gray hint in the database password field: when the password for this login was saved in the keychain, if it was."""
+        from .pglPostgres import pglPostgres
+        try:
+            postgres = pglPostgres.fromSettings(settings=self)
+            when = postgres.passwordSavedWhen() if postgres is not None else None
+        except Exception: return ""
+        return self._savedText(when)
+
+    @staticmethod
+    def _savedText(when):
+        """"Password saved (Dec 30, 2026)" for a keychain item's saved date (a datetime, True when saved at an unknown date)."""
+        if not when: return ""
+        if when is True: return "Password saved"
+        return f"Password saved ({when.strftime('%b')} {when.day}, {when.year})"
+
+    # ++++++++++++++++++++++++++ updateTraitsFromDict +++++++++++++++++++++++++
+    def updateTraitsFromDict(self, data, filename=None, typeConverter=None):
+        """Restore settings, converting fields saved by older PGL versions: a cache limit saved as Automatic (None, before
+        keep free on disk existed) is the 250 GB default now (None now means no limit)."""
+        if isinstance(data, dict) and "cacheLimitGB" in data and data["cacheLimitGB"] is None and "keepFreeOnDisk" not in data:
+            data = dict(data, cacheLimitGB=self.traits()["cacheLimitGB"].default_value)
+        return super().updateTraitsFromDict(data, filename=filename, typeConverter=typeConverter)
 
     # +++++++++++++++++++++++++++++++++ save ++++++++++++++++++++++++++++++++++
     def save(self, filename=None, filesystem=None, filesystemPrefix=None):
@@ -905,7 +1031,7 @@ class pglDatabase(pglAccounts):
                     pglMessages.warning("Cannot load session: could not resolve PGL settings.", level=0)
                     return None
 
-                pglMessages.message(f"Loading sessionID={sessionID} from {resolvedSettings.name} database: {resolvedSettings.databasePath}, username={resolvedSettings.username}")
+                pglMessages.message(f"Loading sessionID={sessionID} from {resolvedSettings.name} database: {resolvedSettings.databasePath}, creator={resolvedSettings.creatorName()}")
                 postgres = pglPostgres.fromSettings(settings=resolvedSettings)
 
             except (TypeError, ValueError) as error:
@@ -1155,9 +1281,9 @@ class pglDatabase(pglAccounts):
                     pglMessages.warning("Cannot save session: could not resolve PGL settings.", level=0)
                     return None
 
-                username = resolvedSettings.username
+                username = resolvedSettings.creatorName()
                 if not isinstance(username, str) or not username.strip() or "\x00" in username:
-                    pglMessages.warning("Cannot save session: set a valid username in PGL settings.", level=0)
+                    pglMessages.warning("Cannot save session: set a valid database creator name in the database settings.", level=0)
                     return None
 
                 progress(0.01, "Loading PostgreSQL configuration")
@@ -2339,7 +2465,7 @@ class pglDatabase(pglAccounts):
         from .pglPostgres import pglPostgres
 
         resolvedSettings = cls.getSettings(settings=settings, settingsName=settingsName)
-        username = getattr(resolvedSettings, "username", None)
+        username = (resolvedSettings.creatorName() if resolvedSettings is not None else None)
         if resolvedSettings is None or not isinstance(username, str) or not username.strip():
             pglMessages.warning(f"Checkpoint {sessionID} was not removed: the database settings, with a username, could not be read.", level=1)
             return False
@@ -2623,10 +2749,10 @@ class pglDatabase(pglAccounts):
                     return None
 
                 postgres = postgres.withTimeouts(lockTimeoutSeconds=lockTimeoutSeconds, ioTimeoutSeconds=ioTimeoutSeconds, connectTimeoutSeconds=connectTimeoutSeconds)
-                username = resolvedSettings.username
+                username = resolvedSettings.creatorName()
 
                 if not isinstance(username, str) or not username.strip() or "\x00" in username:
-                    pglMessages.warning("Cannot save dataset: set a valid username in PGL settings.", level=0)
+                    pglMessages.warning("Cannot save dataset: set a valid database creator name in the database settings.", level=0)
                     return None
 
                 databaseIdentity = deepcopy(cls._checkpointDatabaseIdentity(postgres))
@@ -6326,9 +6452,9 @@ class pglDatabase(pglAccounts):
 
         resolvedSettings = pglDatabase.getSettings(settings=settings, settingsName=settingsName)
         if resolvedSettings is None: return None
-        username = resolvedSettings.username
+        username = resolvedSettings.creatorName()
         if not isinstance(username, str) or not username.strip() or "\x00" in username:
-            pglMessages.warning("Cannot clean storage: set a valid username in PGL settings. It is recorded on removed checkpoints.")
+            pglMessages.warning("Cannot clean storage: set a valid database creator name in the database settings. It is recorded on removed checkpoints.")
             return None
         postgres = pglDatabase._printPostgres(None, settings=resolvedSettings)
         if postgres is None: return None
@@ -6450,9 +6576,9 @@ class pglDatabase(pglAccounts):
             return None
         resolvedSettings = pglDatabase.getSettings(settings=settings, settingsName=settingsName)
         if resolvedSettings is None: return None
-        username = resolvedSettings.username
+        username = resolvedSettings.creatorName()
         if not isinstance(username, str) or not username.strip() or "\x00" in username:
-            pglMessages.warning("Cannot clean up the save: set a valid username in PGL settings. It is recorded as who cleaned it up.")
+            pglMessages.warning("Cannot clean up the save: set a valid database creator name in the database settings. It is recorded as who cleaned it up.")
             return None
         postgres = pglDatabase._printPostgres(None, settings=resolvedSettings)
         if postgres is None: return None
@@ -7497,7 +7623,7 @@ class pglDatabase(pglAccounts):
         from datetime import datetime
 
         if settings is not None:
-            profile, databasePath, username = settings.name, settings.databasePath, settings.username
+            profile, databasePath, username = settings.name, settings.databasePath, settings.creatorName()
         elif explicitPostgres and postgres is not None:
             profile, databasePath, username = "(explicit postgres)", "(not supplied; explicit postgres)", postgres.databaseUser
         else:
@@ -8017,13 +8143,13 @@ class pglDatabase(pglAccounts):
                         if row is None or row[0] not in (reference["recipeHash"], digest):
                             raise ValueError("The catalog entry changed. Reload the current recipe or save your edits under a new name.")
                         if row[0] != digest:
-                            author = cls.getOrCreateUser(connection, postgres, profile.username)
+                            author = cls.getOrCreateUser(connection, postgres, profile.creatorName())
                             connection.execute(sql.SQL("""
                                 UPDATE {} SET description=%s, recipe_json=%s, recipe_hash=%s,
                                     updated_by=%s, updated_at=statement_timestamp() WHERE pipeline_id=%s
                             """).format(table), (pipeline.description, recipe, digest, author, pipelineID))
                     else:
-                        author = cls.getOrCreateUser(connection, postgres, profile.username)
+                        author = cls.getOrCreateUser(connection, postgres, profile.creatorName())
                         row = connection.execute(sql.SQL("""
                             INSERT INTO {} (name, description, recipe_json, recipe_hash, created_by, updated_by)
                             VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (name) DO NOTHING RETURNING pipeline_id
@@ -8326,7 +8452,7 @@ class pglDatabase(pglAccounts):
                                 memberIDs.append(memberID)
                         orderIDs = None if order is None else [found[member][0] if member else None for member in order]
                         content, digest = cls._planContent(plan, memberIDs, orderIDs)
-                        author = cls.getOrCreateUser(connection, postgres, profile.username)
+                        author = cls.getOrCreateUser(connection, postgres, profile.creatorName())
                         # its name, unique among experiment plans, or within its experiment plan
                         if plan.kind == "experiment": taken = connection.execute(sql.SQL("SELECT 1 FROM {} WHERE kind='experiment' AND name=%s AND plan_id<>%s").format(plans), (name, planID if reference else 0)).fetchone()
                         else: taken = connection.execute(sql.SQL("SELECT 1 FROM {} WHERE experiment_plan_id=%s AND name=%s AND plan_id<>%s").format(plans), (experimentID, name, planID if reference else 0)).fetchone()
@@ -8654,7 +8780,7 @@ class pglDatabase(pglAccounts):
                         clashes = sorted({name for name in chosen if name in existing or chosen.count(name) > 1})
                         if clashes:
                             raise ValueError(f"Experiment plan {experimentName!r} would have more than one plan named {', '.join(repr(name) for name in clashes)} (names are unique within an experiment plan). Give the copies other names (names=).")
-                        author = cls.getOrCreateUser(connection, postgres, profile.username)
+                        author = cls.getOrCreateUser(connection, postgres, profile.creatorName())
                         # the plans that hold none first (run plans), then blocks, then session plans: each copy holds copies made before it
                         for planID in sorted(rows, key=lambda planID: ({"run": 0, "session": 2}[rows[planID][1]] + (rows[planID][1] == "run" and bool(members.get(planID))), planID)):
                             _, kind, _, description, content = rows[planID]
@@ -18797,9 +18923,9 @@ class pglDatabase(pglAccounts):
             username = None
             if deleted:
                 resolvedSettings = cls.getSettings(settings=settings, settingsName=settingsName)
-                username = getattr(resolvedSettings, "username", None)
+                username = (resolvedSettings.creatorName() if resolvedSettings is not None else None)
                 if not isinstance(username, str) or not username.strip() or "\x00" in username:
-                    pglMessages.warning("Cannot delete session: set a valid username in PGL settings. It is recorded as deleted_by.", level=1)
+                    pglMessages.warning("Cannot delete session: set a valid database creator name in the database settings. It is recorded as deleted_by.", level=1)
                     return None
 
             # A fresh transaction performs the authoritative checks.
@@ -20804,7 +20930,7 @@ class pglDatabase(pglAccounts):
             )
             return
 
-        target = f"{postgres.connectionHost}:{postgres.connectionPort} " + ("signed in with Stanford" if getattr(postgres, "_stanfordSignIn", False) else f"as {postgres.loginUser}")
+        target = f"{postgres.connectionHost}:{postgres.connectionPort} " + ("signed in with SUNet ID" if getattr(postgres, "_stanfordSignIn", False) else f"as {postgres.loginUser}")
         if postgres.connectionTransport == "ssh": target += f" via SSH to {postgres.sshHost}"
         if interactive:
             pglMessages.print("✅ PostgreSQL configuration is valid.")
@@ -20863,14 +20989,18 @@ class pglDatabase(pglAccounts):
             from .pglStanfordLoginService import pglStanfordSignIn
             signingIn = getattr(postgres, "_stanfordSignIn", False)
             if signingIn and pglStanfordSignIn.cached(postgres) is None and not (interactive and pglStanfordSignIn.interactive):
-                pglMessages.warning("Not signed in: sign in with Stanford (Sign in with Stanford in the database viewer).")
+                pglMessages.warning("Not signed in: sign in with your SUNet ID (Sign in with SUNet ID in the database viewer).")
                 return
             if not signingIn:
                 service, databaseUser = postgres._passwordStoreIdentity(user=postgres.loginUser)
+                # a password this process was handed (a run's or a runner's check, see pglPostgres._suppliedPasswords) first, as
+                # connect() does: where runs run (e.g. in Sherlock's container) there may be no keychain at all
+                password = pglPostgres._suppliedPasswords.get(postgres.loginUser)
 
                 try:
-                    store = postgres._passwordStore()
-                    password = store.get_password(service, databaseUser)
+                    if not password:
+                        store = postgres._passwordStore()
+                        password = store.get_password(service, databaseUser)
                 except Exception as error:
                     if not interactive:
                         pglMessages.warning(f"Could not read the saved PostgreSQL password ({type(error).__name__}). Check keychain access.")
@@ -28223,7 +28353,7 @@ class pglDatabase(pglAccounts):
         if not isinstance(destinationSettings, pglDatabaseSettings):
             raise TypeError("Destination profile is not pglDatabaseSettings.")
 
-        username = destinationSettings.username
+        username = destinationSettings.creatorName()
         if type(username) is not str or not username.strip() or "\x00" in username:
             raise ValueError("The destination profile needs a valid publication username.")
         destinationLabel = destinationSettings.name
@@ -29969,9 +30099,9 @@ class pglDatabase(pglAccounts):
             if resolved is None:
                 warn('database settings could not be resolved')
                 return None
-            username = resolved.username
+            username = resolved.creatorName()
             if not isinstance(username, str) or not username.strip() or '\x00' in username:
-                warn('a valid username is required in the database settings')
+                warn('a valid database creator name is required in the database settings')
                 return None
             postgres = pglPostgres.fromSettings(settings=resolved)
             if postgres is None:

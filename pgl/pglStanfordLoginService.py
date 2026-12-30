@@ -579,7 +579,7 @@ class pglStanfordSignIn:
         record = cls.cached(postgres)
         if record is not None: return record
         if not cls.interactive:
-            pglMessages.warning("Not signed in: sign in with Stanford (Sign in with Stanford in the database viewer).", level=0)
+            pglMessages.warning("Not signed in: sign in with your SUNet ID (Sign in with SUNet ID in the database viewer).", level=0)
             return None
         return cls.signIn(postgres)
 
@@ -607,7 +607,7 @@ class pglStanfordSignIn:
                     url = config["authorizationEndpoint"] + "?" + urllib.parse.urlencode(dict(
                         response_type="code", client_id=config["clientID"], redirect_uri=receiver.redirectURI, scope=config["scopes"],
                         state=state, nonce=nonce, code_challenge=challenge, code_challenge_method="S256"))
-                    pglMessages.message(f"Sign in with Stanford in your browser (if it did not open, go to {url}).")
+                    pglMessages.message(f"Sign in with your SUNet ID in your browser (if it did not open, go to {url}).")
                     cls._openBrowser(url)
                     answer = receiver.wait(state, cls.timeoutSeconds, cls._cancel)
                     if answer is None: return None
@@ -616,7 +616,7 @@ class pglStanfordSignIn:
             pglMessages.warning(f"Could not sign in: {error}", level=0)
             return None
         except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, ValueError) as error:
-            pglMessages.warning(f"Could not sign in with Stanford: {error}", level=0)
+            pglMessages.warning(f"Could not sign in with your SUNet ID: {error}", level=0)
             return None
         cls._remember(postgres, record)
         pglMessages.message(f"Signed in with Stanford as {record['account']}" + (" (a new account)" if record.get("created") else "") + ".")

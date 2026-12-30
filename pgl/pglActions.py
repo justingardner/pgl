@@ -540,7 +540,7 @@ class pglActions(pglActionCollection):
 
             try:
                 settings = pglDatabase.getSettings()
-                username = settings.username if settings is not None else ""
+                username = settings.creatorName() if settings is not None else ""
             except Exception:
                 username = ""
             return username.strip() if isinstance(username, str) and username.strip() else getpass.getuser()

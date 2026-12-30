@@ -155,6 +155,42 @@ class pglMessages:
         return attending()
 
     # ================================================================
+    # a thread's handler of fix() (setFixHandler), e.g. a window showing what that thread prints
+    _fixHandler = threading.local()
+
+    @classmethod
+    def setFixHandler(cls, handler):
+        """
+        fix() in this thread calls handler(title, text, commands, actions), which shows them (e.g. in a dialog).
+        handler None: fix() prints instead. Other threads are not affected.
+        """
+        cls._fixHandler.function = handler
+
+    # ================================================================
+    @classmethod
+    def fix(cls, title, text, commands="", actions=()):
+        """
+        Say what went wrong and how to fix it: title (what happened, in a line), text (what it means and what to
+        do), commands (shell commands to run, shown so they can be copied and pasted) and actions ((label,
+        function) pairs: buttons doing part of the fix, e.g. opening a terminal; called with no arguments). This
+        thread's fix handler (setFixHandler) shows it, e.g. in a dialog with a button copying the commands;
+        without one it is printed (actions left out). Returns at once.
+
+        Example:
+            pglMessages.fix("lagavulin refused the login", "Add an SSH key ...", "ssh-keygen -t ed25519 ...")
+        """
+        handler = getattr(cls._fixHandler, "function", None)
+        if handler is not None:
+            try:
+                handler(title, text, commands, list(actions))
+                return
+            except Exception:
+                pass
+        cls.print(title, emphasize=True)
+        cls.print(text)
+        if commands: cls.print("\n" + commands.rstrip() + "\n")
+
+    # ================================================================
     @classmethod
     def _width(cls):
         """(lineLength, wideColumns) for this thread: its own (setThreadWidth), else the shared ones."""

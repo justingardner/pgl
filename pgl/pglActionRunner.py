@@ -431,7 +431,7 @@ class pglActionRunner(HasTraits):
             configuration = json.dumps(self._configuration(profile))
             runID = pglDatabase._createActionRun(postgres, kind="pipeline", runner=self.RUNNER, inputSessionID=self.sessionID, pipelineID=pipelineID,
                                                  pipelineName=pipelineName, recipeHash=recipeHash, checkpointName=checkpointName,
-                                                 configurationJSON=configuration, username=profile.username)
+                                                 configurationJSON=configuration, username=profile.creatorName())
         except Exception as error:
             pglMessages.warning(f"The run did not start: {pglMessages.formatError(error)}")
             return None
@@ -535,9 +535,9 @@ class pglActionRunner(HasTraits):
         # a copy of its log in the database's storage, kept up to date as it goes (the last copy is stored as it ends, below)
         logStore = _pglRunLogStore(postgres, runID, logPath, interval=cls.HEARTBEAT_SECONDS)
         logStore.start()
-        # its actions' history records who started it (the username of the settings it was started with, handed to it here), not this
+        # its actions' history records who started it (the creator name of the settings it was started with, handed to it here), not this
         # process's login, and the kind of runner that ran it (pglExternalTools._ranByAndOn)
-        if str(profile.username or "").strip(): os.environ["PGL_RAN_BY"] = str(profile.username).strip()
+        if profile.creatorName(): os.environ["PGL_RAN_BY"] = profile.creatorName()
         if record.get("runner"): os.environ["PGL_RUNNER"] = str(record["runner"])
         pglMessages.message(f"Run {runID}: pipeline {record['pipelineName']!r} on checkpoint {record['inputSessionID']}, saved as {record['checkpointName']!r}.")
 
@@ -836,7 +836,7 @@ class pglActionRunner(HasTraits):
         if profile is None: raise RuntimeError(f"The database settings {settingsName or '(default)'!r} could not be read here.")
         postgres = pglPostgres.fromSettings(settings=profile)
         if postgres is None: raise RuntimeError(f"The database configuration of settings {profile.name!r} could not be read.")
-        data = dict(profile.toJSONdict(), username=profile.username, password="", sshPassword="")
+        data = dict(profile.toJSONdict(), username=profile.creatorName(), password="", sshPassword="")
         # a run is handed a login, so it does not sign in with Stanford itself (and a PGL there that predates signing in can read the settings)
         data.pop("stanfordSignIn", None)
         location, name = urlsplit(str(profile.databasePath).strip()), str(host).rpartition("@")[2].lower()
@@ -852,7 +852,7 @@ class pglActionRunner(HasTraits):
         if getattr(postgres, "_stanfordSignIn", False):
             from .pglStanfordLoginService import pglStanfordSignIn
             signIn = pglStanfordSignIn.cached(postgres)
-            if signIn is None: raise RuntimeError("you are not signed in with Stanford: sign in (Sign in with Stanford in the database viewer) and try again")
+            if signIn is None: raise RuntimeError("you are not signed in with your SUNet ID: sign in (Sign in with SUNet ID in the database viewer) and try again")
             return json.dumps({"settings": data, "user": signIn["login"], "password": signIn["password"], "login": signIn["login"]})
         return json.dumps({"settings": data, "user": postgres.loginUser, "password": postgres._readSavedPassword(postgres.loginUser)})
 
@@ -1300,7 +1300,106 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         for check in checks: cls._printCheck(*check)
         ready = all(ok is not False for ok, *_ in checks) and found is not None
         pglMessages.print(f"{host} is ready for runs." if ready else f"{host} is not ready for runs: see above. Setup (in the runner's settings, or {cls.__name__}.setup({host!r}, settingsName={settingsName!r})) fixes what it can.")
+        cls._offerFixes(host, found)
         return ready
+
+    # =====================================================================
+    # Fixes Verify offers for what must be fixed by hand (pglMessages.fix: what happened, what to do, the commands, and buttons)
+    # =====================================================================
+    # the place's name in a fix's buttons (None: its host name), and what a fix of the SSH key adds for this kind of runner
+    PLACE_NAME = None
+    KEY_NOTE = ""
+    # the key runs log in to the database's server with, made for them (no passphrase: a batch job cannot type one)
+    RUNS_KEY = "~/.ssh/pgl_runs"
+
+    @classmethod
+    def _offerFixes(cls, host, found):
+        """Offer the fix of what the check there found that must be fixed by hand: the database's server refusing runs' SSH login."""
+        detail = ((found or {}).get("database") or {}).get("detail") or ""
+        match = re.search(r"Permission denied reading PostgreSQL configuration: ((?:ssh|sftp)://\S+)", detail)
+        if match: cls._offerKeyFix(host, match.group(1))
+
+    # =====================================================================
+    @classmethod
+    def _offerKeyFix(cls, host, location):
+        """The database's files are on its server (location: ssh://server/path), which refused the login of runs on host: offer the
+        commands making host an SSH key the server accepts (RUNS_KEY), for the user this computer logs in there as, and, on macOS, a
+        button logging in to host in Terminal with them (_openTerminal)."""
+        from urllib.parse import unquote, urlsplit
+        url = urlsplit(location)
+        server = url.hostname or location
+        user = unquote(url.username) if url.username else cls._serverUser(server)
+        place = cls.PLACE_NAME or host.rpartition("@")[2]
+        key = cls.RUNS_KEY
+        commands = (f"# 1. a key for runs, without a passphrase (a batch job cannot type one); made once\n"
+                    f"mkdir -p ~/.ssh && chmod 700 ~/.ssh\n"
+                    f"[ -f {key} ] || ssh-keygen -q -t ed25519 -N \"\" -C \"PGL runs on {place}\" -f {key}\n"
+                    f"# 2. add it on {server}: asks once for {user}'s password there\n"
+                    f"echo \">>> Next: the password of {user} on {server} (your password there, not on {place})\"\n"
+                    f"ssh-copy-id -i {key}.pub {user}@{server}\n"
+                    f"# 3. runs log in to {server} as {user}, with that key\n"
+                    f"grep -qx \"Host {server}\" ~/.ssh/config 2>/dev/null || printf '\\nHost {server}\\n    User {user}\\n    IdentityFile {key}\\n' >> ~/.ssh/config\n"
+                    f"chmod 600 ~/.ssh/config\n"
+                    f"# 4. check: prints \"{server}: OK\" without asking for anything\n"
+                    f"ssh -o BatchMode=yes {server} true && echo \"{server}: OK\"\n")
+        title = f"Runs on {place} cannot log in to {server}, where the database's files are"
+        text = (f"The check ran on {place} the way runs do, and {server} refused its SSH login. Runs read the database's settings and files "
+                f"on {server} over SSH, logging in by themselves, with no password or Duo to answer: so {place} needs an SSH key that "
+                f"{server} accepts for {user}.\n\n"
+                f"To fix it, log in to {place} in a terminal and run the commands below, once (step 2 asks for {user}'s password on {server}). "
+                + (cls.KEY_NOTE + " " if cls.KEY_NOTE else "") + "Then press Verify again.\n\n"
+                f"Keep in mind that anyone who can log in to your account on {place} can then log in to {server} as {user}.")
+        actions = [(f"Log in to {place} in Terminal", lambda: cls._openTerminal(host, title, commands))] if sys.platform == "darwin" else []
+        pglMessages.fix(title, text, commands, actions)
+
+    # =====================================================================
+    @staticmethod
+    def _serverUser(server):
+        """The user this computer logs in to server as over SSH (its ssh configuration's User, from ssh -G), else this computer's user name."""
+        import getpass
+        try:
+            result = subprocess.run([shutil.which("ssh") or "ssh", "-G", server], capture_output=True, text=True, timeout=15, check=False)
+            for line in result.stdout.splitlines():
+                key, _, value = line.partition(" ")
+                if key == "user" and value.strip(): return value.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return getpass.getuser()
+
+    # =====================================================================
+    @classmethod
+    def _openTerminal(cls, host, title, commands):
+        """Open Terminal (macOS) logged in to host (through its shared connection if it is open; else logging in there, password and
+        Duo answered in Terminal), showing title and commands and offering to run them, then leaving a shell there. The script is sent
+        encoded (base64), so any login shell there (bash, tcsh) runs it, and removes itself as it starts."""
+        import base64
+        import tempfile
+        user, _, name = host.rpartition("@")
+        place = cls.PLACE_NAME or name
+        try:
+            command, name = cls._sshCommand(host, interactive=False)
+            login = f"Logging in to {place} ({name}) as {user or 'you'}, through the connection already open."
+        except Exception:
+            command = [shutil.which("ssh") or "ssh"] + (["-l", user] if user else [])
+            login = (f"Logging in to {place} ({name}) as {user or 'you'}.\n"
+                     f">>> When it asks for a password: {user + chr(39) + 's' if user else 'your'} password on {place}" + (", then approve Duo." if cls.DUO else "."))
+        delimiter = "PGL_FIX_END"
+        if delimiter in title + commands: raise ValueError(f"A fix must not contain {delimiter}.")
+        remote = ('rm -f "$0"\nclear\n'
+                  f"cat <<'{delimiter}'\n{title}\n\nThe commands that fix it:\n\n{commands.rstrip()}\n\n{delimiter}\n"
+                  "printf 'Run them now? [y/N] '\nread answer\n"
+                  'case "$answer" in [yY]*)\n    commands="$(mktemp)"\n'
+                  f"    cat > \"$commands\" <<'{delimiter}'\n{commands.rstrip()}\n{delimiter}\n"
+                  '    echo; bash -v "$commands"; rm -f "$commands";;\nesac\n'
+                  f"echo; echo {shlex.quote('This is a shell on ' + host + ': type exit to close it.')}\nexec bash -l\n")
+        encoded = base64.b64encode(remote.encode()).decode()
+        run = f"mkdir -p ~/{cls.REMOTE_HOME} && echo {encoded} | base64 --decode > ~/{cls.REMOTE_HOME}/fix.sh && exec bash ~/{cls.REMOTE_HOME}/fix.sh"
+        script = ('#!/bin/sh\nrm -f "$0"\nclear\n' + "".join(f"echo {shlex.quote(line)}\n" for line in login.splitlines())
+                  + "exec " + shlex.join(command + ["-t", name, run]) + "\n")
+        handle, path = tempfile.mkstemp(prefix="pglFix-", suffix=".command")
+        with os.fdopen(handle, "w") as file: file.write(script)
+        os.chmod(path, 0o700)
+        subprocess.run(["open", "-a", "Terminal", path], check=True, timeout=30)
 
     # =====================================================================
     @classmethod
@@ -2037,6 +2136,10 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     # made from it (<tag> + SIF_TAG_SUFFIX, an ORAS artifact), which Setup downloads (Sherlock's mksquashfs crashes making these images)
     IMAGE_REGISTRY = "ghcr.io/justingardner"
     SIF_TAG_SUFFIX = "-sif"
+    # in a fix's buttons; and where the SSH key runs use belongs (pglActionRunnerSSH._offerKeyFix)
+    PLACE_NAME = "Sherlock"
+    KEY_NOTE = ("Log in to Sherlock itself, not into the container: the container runs run in uses your home folder on Sherlock, so the "
+                "key and SSH settings made there are the ones runs use.")
     # the Slurm job that downloads an image (Setup): its limits; images kept besides the newest KEEP_IMAGES of each: those used in KEEP_DAYS
     PULL_TIME, PULL_CPUS, PULL_MEMORY = "2:00:00", 4, "16G"
     KEEP_IMAGES = 2

@@ -198,8 +198,8 @@ def getRuntimeEnvironment():
 def _ranByAndOn():
     """Who ran an execution and where, for its history: {"ranBy": {"username", "from"}, "ranOn": {"hostname", "runner"}}.
 
-    username: whoever started a run (pglActionRunner sets PGL_RAN_BY to the username of the settings it was started with), else the
-    username of the database settings (pglDatabaseSettings.username: the account, else the OS login), else the OS login; from: which
+    username: whoever started a run (pglActionRunner sets PGL_RAN_BY to the creator name of the settings it was started with), else the
+    creator name of the database settings (pglDatabaseSettings.creatorName(): the account, else the database creator name), else the OS login; from: which
     ("run", "settings" or "login"). hostname: the computer's name; runner: the kind of runner that ran it (PGL_RUNNER), or None."""
     import getpass
     import os
@@ -211,7 +211,7 @@ def _ranByAndOn():
         try:
             from .pglDatabase import pglDatabase
             with pglMessages.collectWarnings(): settings = pglDatabase.getSettings()
-            username, source = (str(settings.username).strip() or None) if settings is not None else None, "settings"
+            username, source = (str(settings.creatorName()).strip() or None) if settings is not None else None, "settings"
         except Exception:
             username = None
     if username is None:

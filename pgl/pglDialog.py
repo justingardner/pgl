@@ -440,6 +440,7 @@ class _pglRunOutputDialog(QDialog):
     printed = Signal(str)
     attentionShown = Signal(str, object)
     attentionEnded = Signal(object)
+    fixShown = Signal(str, str, str, object)
     asked = Signal(str, object)
     finished = Signal(object, str)
 
@@ -493,6 +494,8 @@ class _pglRunOutputDialog(QDialog):
         self.finished.connect(self._done)
         self.attentionShown.connect(self._showAttention)
         self.attentionEnded.connect(self._endAttention)
+        self.fixShown.connect(self._showFix)
+        self.fixes = []
         _pglThreadOutput.install()
 
     # ================================================================
@@ -515,6 +518,7 @@ class _pglRunOutputDialog(QDialog):
             _pglThreadOutput.route(self._emitPrinted)
             pglMessages.setThreadWidth(lambda: self.columns)
             pglMessages.setAttentionHandler(self._attentionFromThread)
+            pglMessages.setFixHandler(self._fixFromThread)
             try:
                 result, problem = function(ask=self._askFromThread), ""
             except Exception as error:
@@ -525,6 +529,7 @@ class _pglRunOutputDialog(QDialog):
                 _pglThreadOutput.route(None)
                 pglMessages.setThreadWidth(None)
                 pglMessages.setAttentionHandler(None)
+                pglMessages.setFixHandler(None)
             self._emit(self.finished, result, problem)
 
         threading.Thread(target=work, name=f"pglRunOutput:{self.title}", daemon=True).start()
@@ -659,6 +664,90 @@ class _pglRunOutputDialog(QDialog):
     def _endAttention(self, token):
         box = token.get("box")
         if box is not None and box.isVisible(): box.done(0)
+
+    # ================================================================
+    def _fixFromThread(self, title, text, commands, actions):
+        """pglMessages.fix in the thread: a dialog in front saying what happened and how to fix it (see _showFix)."""
+        if not self._emit(self.fixShown, title, text, commands, actions): raise RuntimeError("The window is gone.")
+
+    # ================================================================
+    def _showFix(self, title, text, commands, actions):
+        """A dialog in front (not blocking): title in bold red (what happened), text (what to do), the commands to run in a box with a
+        button copying them, a button for each action ((label, function): called here, a warning shown if it fails), and Close."""
+        from PySide6.QtWidgets import QPlainTextEdit
+        from PySide6.QtGui import QFontDatabase
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.title)
+        dialog.setStyleSheet(self.styleSheet())
+        layout = QVBoxLayout(dialog)
+        heading = QLabel(title)
+        heading.setTextFormat(Qt.TextFormat.PlainText)
+        heading.setWordWrap(True)
+        heading.setStyleSheet(f"font-size: {self.FONT_SIZE + 4}pt; font-weight: bold; color: {self.FAILED_COLOR};")
+        layout.addWidget(heading)
+        body = QLabel(text)
+        body.setTextFormat(Qt.TextFormat.PlainText)
+        body.setWordWrap(True)
+        body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        body.setStyleSheet(f"font-size: {self.FONT_SIZE}pt;")
+        layout.addWidget(body)
+        row = QHBoxLayout()
+        if commands:
+            box = QPlainTextEdit(commands.rstrip())
+            box.setReadOnly(True)
+            font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+            font.setPointSize(self.FONT_SIZE - 1)
+            box.setFont(font)
+            box.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            box.setStyleSheet(f"QPlainTextEdit {{ background-color: #26282c; color: {self.TEXT_COLOR}; border: 1px solid #3a3d42; }}")
+            lines = commands.rstrip().count("\n") + 1
+            box.setMinimumHeight(min(lines, 16) * box.fontMetrics().lineSpacing() + 24)
+            box.setMinimumWidth(min(max(len(line) for line in commands.splitlines()) + 4, 110) * box.fontMetrics().horizontalAdvance("M"))
+            layout.addWidget(box, 1)
+            copy = QPushButton("Copy commands")
+            copy.setAutoDefault(False)
+
+            def copyCommands():
+                QApplication.clipboard().setText(commands.rstrip() + "\n")
+                copy.setText("Copied")
+                QTimer.singleShot(1500, copy, lambda: copy.setText("Copy commands"))
+            copy.clicked.connect(copyCommands)
+            row.addWidget(copy)
+        for label, function in actions:
+            button = QPushButton(label)
+            button.setAutoDefault(False)
+
+            def act(_checked=False, label=label, function=function):
+                # an action opens something else (e.g. Terminal), which must be able to come in front of these windows
+                self._stopStayingOnTop()
+                try: function()
+                except Exception as error: QMessageBox.warning(dialog, self.title, f"{label} did not work: {pglMessages.formatError(error)}")
+            button.clicked.connect(act)
+            row.addWidget(button)
+        row.addStretch(1)
+        close = QPushButton("Close")
+        close.setAutoDefault(False)
+        close.clicked.connect(dialog.close)
+        row.addWidget(close)
+        layout.addLayout(row)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowModality(Qt.WindowModality.NonModal)
+        if self.onTop: dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.fixes.append(dialog)
+        dialog.destroyed.connect(lambda *_: self.fixes.remove(dialog) if dialog in self.fixes else None)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    # ================================================================
+    def _stopStayingOnTop(self):
+        """Let other programs' windows (e.g. a Terminal an action opened) come in front: this window, the dialog it was opened from and
+        its fix dialogs stop staying on top. Changed on their native windows, which hides none of them (as hiding the dialog, which runs
+        modally, would close it)."""
+        windows = [self, *self.fixes] + ([self.parentWidget().window()] if self.parentWidget() is not None else [])
+        for window in windows:
+            if window.windowHandle() is not None: window.windowHandle().setFlag(Qt.WindowStaysOnTopHint, False)
+        self.onTop = False
 
     # ================================================================
     def _askFromThread(self, question):
@@ -802,8 +891,15 @@ class _pglTraitsDialog(QDialog):
     empty) refuses characters that can't lead to a match and keeps the dialog
     from closing with OK until it matches. contingentOn="name" enables a control
     while that trait is True (Bool) or not empty (text or list), or, for a choice
-    (Enum), while it is one of the control's contingentValues (a list); with
-    contingentHide=True it is hidden, rather than gray, while not enabled. A text
+    (Enum), while it is one of the control's contingentValues (a list; for a
+    Boolean or text too, e.g. [False] to enable it while a Boolean is off); with
+    contingentHide=True it is hidden, rather than gray, while not enabled.
+    contingentOn can be a list of names, all of whose conditions must hold, with
+    contingentValues a dict of lists by name (names not in it as above), and
+    contingentHide a list of the names whose condition hides the control (the
+    others gray it), e.g. contingentOn=["stanfordSignIn", "sharedLogin"],
+    contingentValues={"stanfordSignIn": [False], "sharedLogin": [False]},
+    contingentHide=["stanfordSignIn"]. A text
     trait with choicesFunction="method" is a dropdown of method()'s choices (a list
     of values, or of (value, label) pairs), e.g. the names of settings profiles; a
     value not among them is shown too, marked not found. A trait with
@@ -2821,6 +2917,17 @@ class _pglTraitsDialog(QDialog):
     # ================================================================
     def _onButtonCheck(self, entry, generation, result):
         """Show the result of a button check (in the main thread), unless a newer check has started"""
+        # a text field's gray hint (placeholderFunction, see _refreshPlaceholders)
+        if "placeholderField" in entry:
+            field = entry["placeholderField"]
+            if generation != field.get("generation"): return
+            edit = field["edit"]
+            try:
+                edit.setProperty("pglHint", result)
+                if not edit.hasFocus(): edit.setPlaceholderText(result)
+            except RuntimeError:
+                pass
+            return
         if generation != entry["generation"]: return
         # a status box's text (see _runStatusBox)
         if "statusBox" in entry:
@@ -3937,11 +4044,22 @@ class _pglTraitsDialog(QDialog):
             key = (id(owner),) + tuple(str(getattr(owner, traitName, "")) for traitName in field["on"])
             if not force and key == field["key"]: continue
             field["key"] = key
-            try: hint = str(getattr(owner, field["function"])() or "")
-            except Exception: hint = ""
-            edit = field["edit"]
-            edit.setProperty("pglHint", hint)
-            if not edit.hasFocus(): edit.setPlaceholderText(hint)
+            # asked in a background thread (a hint may need the network, e.g. a database's configuration, which must not stall the
+            # dialog), shown by _onButtonCheck unless a newer one was asked for meanwhile
+            field["generation"] = field.get("generation", 0) + 1
+            method, generation, signal = getattr(owner, field["function"], None), field["generation"], self._checkSignal
+            try: from shiboken6 import isValid
+            except ImportError:
+                def isValid(obj): return True
+
+            def ask(method=method, field=field, generation=generation, signal=signal):
+                try: hint = str(method() or "") if callable(method) else ""
+                except Exception: hint = ""
+                try:
+                    if isValid(signal): signal.finished.emit({"placeholderField": field}, generation, hint)
+                except RuntimeError:
+                    pass
+            threading.Thread(target=ask, name=f"pglHint:{field['function']}", daemon=True).start()
 
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- RGB -----
@@ -4836,27 +4954,26 @@ class _pglTraitsDialog(QDialog):
 
             # Start from the field's ordinary enabled setting.
             enabled = bool(trait.metadata.get("enabled", True))
-            controllerName = trait.metadata.get("contingentOn")
+            controllerNames = trait.metadata.get("contingentOn")
+            hideOn = trait.metadata.get("contingentHide")
+            # hidden: a condition that hides the row (contingentHide True: any; a list: those it names) is not met
+            hidden = hideOn is True and not enabled
             problem = None
 
-            if controllerName:
-                if not isinstance(controllerName, str):
-                    problem = "contingentOn must name a Boolean, text or list trait."
+            if controllerNames:
+                names = [controllerNames] if isinstance(controllerNames, str) else controllerNames
+                values = trait.metadata.get("contingentValues")
+                if not isinstance(names, (list, tuple)) or not names or not all(isinstance(name, str) for name in names):
+                    problem = "contingentOn must name a Boolean, text, list or choice trait, or be a list of such names."
                 else:
-                    controller = owner.traits().get(controllerName)
-
-                    if controller is None:
-                        problem = f"controlling trait '{controllerName}' does not exist."
-                    elif isinstance(controller, Bool):
-                        enabled = enabled and bool(getattr(owner, controllerName))
-                    elif isinstance(controller, (Unicode, List)):
-                        # text or a list: enabled once it is not empty
-                        enabled = enabled and len(getattr(owner, controllerName) or "") > 0
-                    elif isinstance(controller, Enum) and trait.metadata.get("contingentValues") is not None:
-                        # a choice: enabled while it is one of contingentValues
-                        enabled = enabled and getattr(owner, controllerName) in trait.metadata["contingentValues"]
-                    else:
-                        problem = f"controlling trait '{controllerName}' is not Boolean, text, a list or a choice (Enum, with contingentValues)."
+                    for controllerName in names:
+                        # contingentValues: a list (for a single controller), or {controller name: list}
+                        wanted = values.get(controllerName) if isinstance(values, dict) else values
+                        met, problem = self._contingencyMet(owner, controllerName, wanted)
+                        if problem is not None: break
+                        if not met:
+                            enabled = False
+                            if hideOn is True or (isinstance(hideOn, (list, tuple)) and controllerName in hideOn): hidden = True
 
             if problem is not None:
                 # Ignore the invalid dependency, preserving ordinary behavior.
@@ -4872,13 +4989,13 @@ class _pglTraitsDialog(QDialog):
 
             widget = field["widget"]
             enabledByWidget[widget] = enabledByWidget.get(widget, True) and enabled
-            # contingentHide: hidden (with its section header) rather than gray while not enabled
-            if trait.metadata.get("contingentHide") and field.get("entry") is not None:
-                entry = field["entry"]
-                if self._contingentShown.get(id(entry["widget"]), enabled) != enabled: rowsChanged = True
-                self._contingentShown[id(entry["widget"])] = enabled
-                entry["layout"].setRowVisible(entry["widget"], enabled)
-                if entry.get("sectionHeader") is not None: entry["layout"].setRowVisible(entry["sectionHeader"], enabled)
+            # contingentHide: hidden (with its section header) rather than gray while its condition is not met
+            if hideOn and field.get("entry") is not None:
+                entry, shown = field["entry"], not hidden
+                if self._contingentShown.get(id(entry["widget"]), shown) != shown: rowsChanged = True
+                self._contingentShown[id(entry["widget"])] = shown
+                entry["layout"].setRowVisible(entry["widget"], shown)
+                if entry.get("sectionHeader") is not None: entry["layout"].setRowVisible(entry["sectionHeader"], shown)
             for entry in field["dependentRows"]:
                 widget = entry["row"]
                 childEnabled = bool(entry["trait"].metadata.get("enabled", True))
@@ -4901,6 +5018,20 @@ class _pglTraitsDialog(QDialog):
         # rows shown or hidden (e.g. another Runs on): fit the dialog's height to them, once the layout has them
         if rowsChanged and self.isVisible(): QTimer.singleShot(0, self._fitDialogToContents)
 
+    # ================================================================
+    @staticmethod
+    def _contingencyMet(owner, controllerName, wanted):
+        """(met, problem) for one contingentOn condition: controllerName's value is one of wanted (a list), or, with wanted None, a
+        Boolean is True or text or a list is not empty (a choice, an Enum, needs wanted). problem: why the condition cannot be read."""
+        controller = owner.traits().get(controllerName)
+        if controller is None: return True, f"controlling trait '{controllerName}' does not exist."
+        value = getattr(owner, controllerName)
+        if wanted is not None and isinstance(controller, (Bool, Unicode, List, Enum)): return value in wanted, None
+        if isinstance(controller, Bool): return bool(value), None
+        # text or a list: met once it is not empty
+        if isinstance(controller, (Unicode, List)): return len(value or "") > 0, None
+        return True, f"controlling trait '{controllerName}' is not Boolean, text, a list or a choice (Enum, with contingentValues)."
+
     ################################################################
     # Compact rows explicitly started by existing layout metadata
     ################################################################
@@ -4917,7 +5048,8 @@ class _pglTraitsDialog(QDialog):
                 Pair it with its immediately following controlling Boolean.
                 Subsequent consecutive Booleans may join the row.
 
-            sameRow=True on a text field, number, dropdown or Boolean:
+            sameRow=True on a text field (also one with an action button,
+            hasSetButton), number, dropdown or Boolean:
                 Put the control on the previous control's row, which can be an
                 ordinary row, a Boolean row or an inline pair. Text fields,
                 numbers and dropdowns show their traitDisplayName (or name)
@@ -4979,6 +5111,8 @@ class _pglTraitsDialog(QDialog):
             if isinstance(trait, Bool): return "checkbox" if isinstance(widget, QCheckBox) else None
             # settings lists add dependent rows; paths and set buttons are composite editors
             if isinstance(trait, List) and "settingsListKey" in trait.metadata: return None
+            # a text field with its action button (e.g. a password and Store in keychain) moves as one control
+            if isinstance(trait, Unicode) and trait.metadata.get("hasSetButton", False) and not trait.metadata.get("isPath", False): return "labeled"
             if isinstance(trait, Unicode): return "labeled" if isinstance(widget, QLineEdit) else None
             # Floats with finite bounds use a slider and need the full row width
             if isinstance(trait, Float) and trait.min is not None and trait.max is not None and math.isfinite(trait.min) and math.isfinite(trait.max): return None
@@ -5152,6 +5286,9 @@ class _pglTraitsDialog(QDialog):
             elif isinstance(control, QComboBox):
                 # drop the full-row minimum width; size to the choices
                 control.setMinimumWidth(0)
+            elif entry["trait"].metadata.get("hasSetButton", False):
+                # a text field and its action button: keep the button's own width
+                pass
             else:
                 # number editors: narrow the step buttons, which the dialog
                 # stylesheet otherwise widens for full rows

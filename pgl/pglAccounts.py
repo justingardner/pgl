@@ -830,7 +830,7 @@ class pglAccounts:
         postgres, reference = cls._sessionPostgres(session, "set the session's QA")
         if postgres is None: return False
         settings = pglDatabase.getSettings(settingsName=reference["databaseName"])
-        return cls._setQAFor(postgres, reference["sessionID"], state, comment, settings.username if settings is not None else "")
+        return cls._setQAFor(postgres, reference["sessionID"], state, comment, settings.creatorName() if settings is not None else "")
 
     # =====================================================================
     @classmethod

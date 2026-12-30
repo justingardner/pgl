@@ -129,6 +129,30 @@ class _pglReportingCursor(psycopg.Cursor):
 
 
 ###########################################################################
+# When a password was saved in the keychain
+###########################################################################
+def _keychainSavedWhen(service, account, readPassword):
+    """When the keychain's password for (service, account) was saved: a datetime (local time; on macOS, from the keychain's record of
+    the item, read without its password), True if one is saved but not when (readPassword() says whether one is, elsewhere), or
+    None if none is saved. For the hints the settings dialogs show in an empty password field (e.g. "Password saved (Dec 29, 2026)")."""
+    from datetime import datetime, timezone
+    security = shutil.which("security") if sys.platform == "darwin" else None
+    if security is not None:
+        try:
+            result = subprocess.run([security, "find-generic-password", "-s", service, "-a", account], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        if result is not None:
+            # 44: no such item
+            if result.returncode != 0: return None
+            match = re.search(r'"mdat"<timedate>=\S*\s+"(\d{14})Z', result.stdout)
+            if match: return datetime.strptime(match.group(1), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).astimezone()
+            return True
+    try: return True if readPassword() else None
+    except Exception: return None
+
+
+###########################################################################
 # SSH logins with a password saved in the keychain
 ###########################################################################
 class _pglSSHLogin:
@@ -178,22 +202,9 @@ class _pglSSHLogin:
     # =====================================================================
     @classmethod
     def savedWhen(cls, login):
-        """When the password for login was saved in the keychain: a datetime (local time; on macOS, from the keychain's record of
-        the item, read without its password), True if one is saved but not when, or None if none is saved."""
-        from datetime import datetime, timezone
-        security = shutil.which("security") if sys.platform == "darwin" else None
-        if security is not None:
-            try:
-                result = subprocess.run([security, "find-generic-password", "-s", cls.SERVICE, "-a", login], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
-            except (OSError, subprocess.SubprocessError):
-                result = None
-            if result is not None:
-                # 44: no such item
-                if result.returncode != 0: return None
-                match = re.search(r'"mdat"<timedate>=\S*\s+"(\d{14})Z', result.stdout)
-                if match: return datetime.strptime(match.group(1), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).astimezone()
-                return True
-        return True if cls.password(login) is not None else None
+        """When the password for login was saved in the keychain: a datetime (local time), True if one is saved but not when, or
+        None if none is saved (see _keychainSavedWhen)."""
+        return _keychainSavedWhen(cls.SERVICE, login, lambda: cls.password(login))
 
     # =====================================================================
     @classmethod
@@ -1336,7 +1347,9 @@ class pglPostgres(pglTraitSettings):
             postgres = cls.load(filename, filesystem=filesystem, storageOptions=storageOptions)
             # the settings' account (pglAccounts.py), or a run's login (handed to it, see pglActionRunner._receiveConnection)
             from .pglAccounts import _pglAccountRoles
-            postgres._loginUser = cls._suppliedLogin or _pglAccountRoles.accountRole(postgres, getattr(resolvedSettings, "account", ""))
+            # the settings' account, or the shared login when they say so (pglDatabaseSettings.loginAccount)
+            account = resolvedSettings.loginAccount() if callable(getattr(resolvedSettings, "loginAccount", None)) else getattr(resolvedSettings, "account", "")
+            postgres._loginUser = cls._suppliedLogin or _pglAccountRoles.accountRole(postgres, account)
             # signing in with Stanford instead (pglStanfordLoginService.py), unless this process was handed a login
             postgres._stanfordSignIn = not cls._suppliedLogin and bool(getattr(resolvedSettings, "stanfordSignIn", False))
             return postgres
@@ -1909,6 +1922,16 @@ class pglPostgres(pglTraitSettings):
         except Exception as error:
             pglMessages.warning(f"Could not read the saved password for {databaseUser!r} ({type(error).__name__}). Please enter it instead.", level=0)
             return None
+
+    def passwordSavedWhen(self, user=None):
+        """When the password of the database login user (None: loginUser, the login ordinary connections use) was saved in the
+        keychain, under the identity connect() reads it with: a datetime, True if saved but not when, or None (see _keychainSavedWhen)."""
+        service, databaseUser = self._passwordStoreIdentity(user=user)
+        store = self._passwordStore()
+
+        def readPassword():
+            return store.get_password(service, databaseUser) if store is not None else None
+        return _keychainSavedWhen(service, databaseUser, readPassword)
 
     def _saveVerifiedPassword(self, user, password, *, local=False):
         """Save only a credential the caller has already verified or installed."""

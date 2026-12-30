@@ -3526,14 +3526,14 @@ class _pglAccountsPage(QWidget):
         heading = QLabel("Signing in with Stanford")
         heading.setObjectName("accountsHeading")
         layout.addWidget(heading)
-        signInNote = QLabel("With this on, people whose database settings say Sign in with Stanford log in with their SUNet ID and Duo, in the browser, "
+        signInNote = QLabel("With this on, people whose database settings say Sign in with SUNet ID log in with their SUNet ID and Duo, in the browser, "
                             "instead of a password (each sign-in lasts 12 hours). Their account is the one linked to their SUNet ID, else the one named by it. "
                             "The database's login service must be set up on its server (pglStanfordLoginService).")
         signInNote.setObjectName("accountsNote")
         signInNote.setWordWrap(True)
         layout.addWidget(signInNote)
         signInRow = QHBoxLayout()
-        self.signInBox = QCheckBox("People may sign in with Stanford")
+        self.signInBox = QCheckBox("People may sign in with their SUNet ID")
         self.createAccountsBox = QCheckBox("A first sign-in creates the account")
         self.createAccountsBox.setToolTip("Someone signing in with no account here gets one, named by their SUNet ID, in the group new accounts join (admins raise its permissions)")
         self.workgroupsField = QLineEdit()
@@ -3601,7 +3601,7 @@ class _pglAccountsPage(QWidget):
                 who = "the shared login" if myAccount["shared"] else f"<b>{escape(myAccount['name'])}</b>" + (f" ({escape(myAccount['displayName'])})" if myAccount["displayName"] else "")
                 myGroups = ", ".join(myAccount["groups"]) or "no groups"
                 signIn = self.viewer.stanfordSignIn()
-                until = f" · signed in with Stanford until {datetime.fromtimestamp(signIn['expiresAt']).strftime('%H:%M')}" if signIn is not None else ""
+                until = f" · signed in with SUNet ID until {datetime.fromtimestamp(signIn['expiresAt']).strftime('%H:%M')}" if signIn is not None else ""
                 self.meLabel.setText(f"Logged in as {who} · {escape(myGroups)} · may: {escape(', '.join(myAccount['permissions']) or 'nothing')}{until}")
             signedIn = self.viewer.stanfordSignIn() is not None
             # a sign-in has no password of its own to change
@@ -4850,7 +4850,7 @@ class pglDatabaseViewer(QDialog):
         infoLayout.addWidget(self.updateSchemaButton)
         self.updateSchemaButton.hide()
         # shown when the database profile signs in with Stanford and is not signed in
-        self.signInButton = QPushButton("Sign in with Stanford")
+        self.signInButton = QPushButton("Sign in with SUNet ID")
         self.signInButton.setAutoDefault(False)
         self.signInButton.setToolTip("Sign in with your SUNet ID and Duo, in your browser")
         self.signInButton.clicked.connect(self.signInWithStanford)
@@ -5415,10 +5415,10 @@ class pglDatabaseViewer(QDialog):
                 admins = pglDatabaseViewer.migrationAdmins(postgres)
                 if admins is None: return detail, True, ("migrate", postgres, pending)
                 return pglDatabaseViewer.askAdminText(postgres, pending, admins), True, None
-            # signing in with Stanford (the profile's stanfordSignIn): not signed in, or the sign-in refused (Sign in with Stanford)
+            # signing in with Stanford (the profile's stanfordSignIn): not signed in, or the sign-in refused (Sign in with SUNet ID)
             if getattr(postgres, "_stanfordSignIn", False) and pglStanfordSignIn.cached(postgres) is None:
                 reason = re.sub(r"^\(.*?\)\s*", "", detail).strip()
-                return ("Not signed in · sign in with Stanford to use this database" if reason.startswith("Not signed in") else reason), True, ("signIn", postgres)
+                return ("Not signed in · sign in with your SUNet ID to use this database" if reason.startswith("Not signed in") else reason), True, ("signIn", postgres)
             try:
                 running = (postgres._sshServiceStatus() if postgres.connectionTransport == "ssh"
                            else pglDatabase.postgresStatus(postgres=postgres))
@@ -9731,7 +9731,7 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def signInWithStanford(self):
-        """Sign in with Stanford (the status bar's button): the browser opens Stanford's sign-in page, and the status bar waits
+        """Sign in with SUNet ID (the status bar's button): the browser opens Stanford's sign-in page, and the status bar waits
         (its button then cancels); once signed in, the database status is checked again."""
         if self.signingIn:
             pglStanfordSignIn.cancel()
@@ -9751,7 +9751,7 @@ class pglDatabaseViewer(QDialog):
                 try: record = pglStanfordSignIn.signIn(postgres)
                 except Exception as error:
                     record = None
-                    pglMessages.warning(f"Could not sign in with Stanford: {pglMessages.formatError(error)}")
+                    pglMessages.warning(f"Could not sign in with your SUNet ID: {pglMessages.formatError(error)}")
             try:
                 self.signInFinished.emit(generation, record is not None, re.sub(r"^\(.*?\)\s*", "", warnings[-1]).strip() if warnings else "")
             except RuntimeError:
@@ -9762,7 +9762,7 @@ class pglDatabaseViewer(QDialog):
     @Slot(int, bool, str)
     def receiveSignIn(self, generation, signedIn, problem):
         self.signingIn = False
-        self.signInButton.setText("Sign in with Stanford")
+        self.signInButton.setText("Sign in with SUNet ID")
         self.signInButton.setToolTip("Sign in with your SUNet ID and Duo, in your browser")
         if generation != self.statusGeneration: return
         if signedIn:
@@ -9830,7 +9830,7 @@ class pglDatabaseViewer(QDialog):
             QMessageBox.information(self, titles[state], "Say what the issue is.")
         settings = pglDatabase.getSettings(settingsName=self.databaseName())
         with pglMessages.collectWarnings() as warnings, self.busy():
-            flagged = pglDatabase._setQAFor(postgres, record["sessionID"], state, comment.strip(), settings.username if settings is not None else "")
+            flagged = pglDatabase._setQAFor(postgres, record["sessionID"], state, comment.strip(), settings.creatorName() if settings is not None else "")
         if not flagged:
             QMessageBox.warning(self, titles[state], "\n\n".join(re.sub(r"^\(.*?\)\s*", "", warning) for warning in warnings) or "The QA flag was not set.")
             return
@@ -11845,7 +11845,7 @@ def main():
     # The viewer has no terminal, so a terminal password prompt would wait
     # forever: cancel it instead (the viewer asks for passwords itself)
     pglPostgres._askPassword = staticmethod(lambda prompt, *, confirm=False: None)
-    # nor open the browser to sign in with Stanford unasked (the status bar's Sign in with Stanford does)
+    # nor open the browser to sign in with Stanford unasked (the status bar's Sign in with SUNet ID does)
     pglStanfordSignIn.interactive = False
     # Figures go in the viewer's panes: pyplot (e.g. a saved product's display) draws without windows of its own
     import matplotlib
