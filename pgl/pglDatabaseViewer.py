@@ -5463,6 +5463,8 @@ class pglDatabaseViewer(QDialog):
 
         buttonBar = QWidget()
         buttonBar.setObjectName("buttonBar")
+        # slim, as the two rows at the top: compact buttons (on this bar only, not the dialogs it opens)
+        buttonBar.setStyleSheet("QPushButton { padding: 3px 12px; min-width: 0px; }")
         controls = QHBoxLayout(buttonBar)
         controls.setContentsMargins(14, 4, 14, 4)
         controls.addWidget(settingsButton)
@@ -5511,8 +5513,6 @@ class pglDatabaseViewer(QDialog):
         self.statusSplitter.savePane(self.preferences)
         self.historyPage.savePane(self.preferences)
         self.preferences.sync()
-        # slim, as the two rows at the top: compact buttons (on this bar only, not the dialogs it opens)
-        buttonBar.setStyleSheet("QPushButton { padding: 3px 12px; min-width: 0px; }")
         if self.preferences.status() != QSettings.NoError:
             pglMessages.warning("Could not save database viewer preferences. Check access to the user preferences directory.")
 
