@@ -2305,7 +2305,7 @@ class pglMRI(pglActionable, pglHelp):
     # Named transforms between spaces (from2to), computed when asked for
     ################################################################
     # the spaces getTransform knows (AGENTS.md lists what each is); pglMRIROI.getTransform adds roi
-    transformSpaces = ("scan", "scanner", "canonical", "orig", "tkr")
+    transformSpaces = ("scan", "scanner", "canonical", "orig", "tkr", "talairach")
 
     # ========================================================================
     @staticmethod
@@ -2323,22 +2323,27 @@ class pglMRI(pglActionable, pglHelp):
         Spaces: scan (scanIndex's voxel indices), scanner (this session's
         scanner RAS in mm, the space of its qforms), canonical (the
         canonical anatomy's scanner RAS, which ROIs are in), orig (the voxel
-        indices of the canonical anatomy's FreeSurfer orig.mgz) and tkr
-        (FreeSurfer's tkregister RAS, the space of its surface vertices).
+        indices of the canonical anatomy's FreeSurfer orig.mgz), tkr
+        (FreeSurfer's tkregister RAS, the space of its surface vertices) and
+        talairach (FreeSurfer's Talairach space, which is MNI305 RAS in mm,
+        through the reconstruction's mri/transforms/talairach.xfm).
         Only these are recorded: each scan's qform (scan2scanner) and the
         transform its canonical record names (scan2canonical: the sform set
         by mriAlignToCanonical, or the qform in the session holding the
         canonical anatomy; pglMRIScan.getTransform reads both), the
         alignment's scanner2canonical (getAnatomyAlignment()), and orig.mgz's
         vox2ras and vox2ras-tkr (orig2canonical, orig2tkr), kept with the
-        canonical anatomy's product. Every other transform, such as
+        canonical anatomy's product, and its talairach.xfm
+        (canonical2talairach, a file of that product). Every other transform, such as
         canonical2scan or tkr2canonical, is an inverse or composition of
         those, made when asked for. Returns None when the session has no
         such transform: scan2canonical of a scan not placed in a canonical
-        anatomy, or a scan with no qform in known units.
+        anatomy, a scan with no qform in known units, or talairach when the
+        reconstruction kept no talairach.xfm.
 
         Example:
             session.mri.getTransform("canonical2scan", 10)
+            session.mri.getTransform("scan2talairach", 10)
         """
         source, target = self._splitTransformName(name, self.transformSpaces)
         if "scan" in (source, target) and (type(scanIndex) is not int or not 0 <= scanIndex < len(self.scans)):
@@ -2352,7 +2357,9 @@ class pglMRI(pglActionable, pglHelp):
             if space == "scan": return self.scans[scanIndex].getTransform("scan2canonical")
             if space == "scanner": return self._scanner2canonical()
             found = self._canonicalAnatomyProducts()
-            return None if found is None else self._anatomyTransforms(found[1]["anatomy"])[space]
+            if found is None: return None
+            if space == "talairach": return self._anatomyTalairach(found[1]["anatomy"])
+            return self._anatomyTransforms(found[1]["anatomy"])[space]
         sourceToCanonical, targetToCanonical = toCanonical(source), toCanonical(target)
         if sourceToCanonical is None or targetToCanonical is None: return None
         return np.linalg.inv(np.asarray(targetToCanonical, dtype=float)) @ np.asarray(sourceToCanonical, dtype=float)
@@ -2369,6 +2376,37 @@ class pglMRI(pglActionable, pglHelp):
         if orig2scanner is None or orig2tkr is None: raise ValueError(f"The canonical anatomy {anatomyProduct.name!r} does not record orig.mgz's transforms: run mriFreeSurfer or mriFastSurfer again.")
         orig2canonical, orig2tkr = np.asarray(orig2scanner, dtype=float), np.asarray(orig2tkr, dtype=float)
         return {"orig": orig2canonical, "tkr": orig2canonical @ np.linalg.inv(orig2tkr)}
+
+    # ========================================================================
+    # talairach2canonical of each canonical anatomy product read (by product ID): its talairach.xfm, read once
+    _talairachTransforms = {}
+
+    # ========================================================================
+    @classmethod
+    def _anatomyTalairach(cls, anatomyProduct):
+        """talairach2canonical of a canonical anatomy product: the inverse of its mri/transforms/talairach.xfm, which FreeSurfer
+        records as the linear transform from orig.mgz's scanner RAS (canonical) to its Talairach space (MNI305 RAS, mm); None when
+        the reconstruction kept none. The one place it is read (getTransform and pglMRIROI.getTransform use it); read once per product."""
+        key = anatomyProduct.productID
+        if key not in cls._talairachTransforms:
+            role = "mri/transforms/talairach.xfm"
+            path = anatomyProduct.getFile(role) if role in anatomyProduct.listArtifacts() else None
+            cls._talairachTransforms[key] = None if path is None else np.linalg.inv(cls._readXfm(path))
+        found = cls._talairachTransforms[key]
+        return None if found is None else found.copy()
+
+    # ========================================================================
+    @staticmethod
+    def _readXfm(path):
+        """The 4×4 matrix of an MNI .xfm file's linear transform (FreeSurfer's talairach.xfm): the three rows after "Linear_Transform =", with 0 0 0 1 below."""
+        from pathlib import Path
+
+        text = Path(path).read_text()
+        start = text.find("Linear_Transform")
+        if start < 0: raise ValueError(f"{path} holds no Linear_Transform.")
+        numbers = [float(value) for value in text[text.index("=", start) + 1:].replace(";", " ").split()[:12]]
+        if len(numbers) != 12: raise ValueError(f"{path}'s Linear_Transform is not three rows of four numbers.")
+        return np.vstack([np.asarray(numbers).reshape(3, 4), [0, 0, 0, 1]])
 
     # ========================================================================
     def _holdsCanonical(self):
@@ -3138,7 +3176,8 @@ class pglMRI(pglActionable, pglHelp):
     def _viewerItem(self, scanNum, *, cacheDirectory=None):
         """What the PGL volume viewer opens for a scan, for viewer() and the database viewer alike: {view (the local file read),
         source (the file shown in its header), name, transforms (pglMRIScan.getTransforms, so it shows where the session puts
-        the scan, e.g. its sform after mriAlignToCanonical), spaces (getTransform's scan2canonical, where ROIs and surfaces are drawn, for a scan placed in the session's canonical anatomy)}. Retrieves the
+        the scan, e.g. its sform after mriAlignToCanonical), spaces (getTransform's scan2canonical, where ROIs and surfaces are drawn, for a scan placed in the session's canonical anatomy, and
+        scan2talairach when its reconstruction kept a talairach.xfm)}. Retrieves the
         scan's acquisition to the cache when needed."""
         view, source = self._viewerFile(scanNum, cacheDirectory=cacheDirectory)
         scan = self.scans[scanNum]
@@ -3150,8 +3189,16 @@ class pglMRI(pglActionable, pglHelp):
         # anatomy this session is in (pglMRIScan.getCanonical), the one whose ROIs and surfaces the viewer is given
         placed = scan.getCanonical()
         scan2canonical = self.getTransform("scan2canonical", scanNum) if placed is not None and placed["anatomyProductID"] == self._canonicalAnatomyID() else None
-        return {"view": view, "source": source, "name": f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}", "transforms": scan.getTransforms(),
-                "spaces": {"canonical": scan2canonical} if scan2canonical is not None else {}}
+        spaces = {"canonical": scan2canonical} if scan2canonical is not None else {}
+        # and to FreeSurfer's Talairach space (MNI305), for coordinates there, when the canonical anatomy has its talairach.xfm
+        if scan2canonical is not None:
+            try:
+                scan2talairach = self.getTransform("scan2talairach", scanNum)
+            except Exception as error:
+                pglMessages.warning(f"Talairach coordinates are not offered for scan {scanNum}: {pglMessages.formatError(error)}", level=1)
+                scan2talairach = None
+            if scan2talairach is not None: spaces["talairach"] = scan2talairach
+        return {"view": view, "source": source, "name": f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}", "transforms": scan.getTransforms(), "spaces": spaces}
 
     ################################################################
     # The local file of a scan's original acquisition, for viewers
@@ -8897,7 +8944,7 @@ class pglMRISurface:
         return extents
 
     # ========================================================================
-    def sliceSegments(self, worldToVoxel, axis, position):
+    def sliceSegments(self, worldToVoxel, axis, position, *, nearestVertices=False):
         """The outline of the surface on one slice of a voxel grid.
 
         worldToVoxel:
@@ -8906,9 +8953,14 @@ class pglMRISurface:
         axis, position:
             The slice is the plane where voxel coordinate axis (0, 1 or 2)
             equals position.
+        nearestVertices:
+            Also return, for each segment end, the vertex nearer it of the
+            triangle edge it lies on ((n, 2) vertex indices), e.g. to color
+            the outline by values on the vertices.
 
         Returns an (n, 2, 3) array: each row is one line segment (its two
-        ends) in voxel coordinates, where a triangle crosses the plane. The
+        ends) in voxel coordinates, where a triangle crosses the plane (with
+        nearestVertices, a tuple of it and the (n, 2) vertices). The
         vertices in the grid and the triangles' sorted extents along the
         axis are kept (for the last few grids), so later slices take well
         under a millisecond.
@@ -8920,21 +8972,24 @@ class pglMRISurface:
         # the triangles with a corner below the plane and one on or above it: lowest in [position - span, position), highest >= position
         start, stop = np.searchsorted(lows, position - span, side="left"), np.searchsorted(lows, position, side="left")
         crossing = start + np.nonzero(highs[start:stop] >= position)[0]
-        if not len(crossing): return np.zeros((0, 2, 3))
+        if not len(crossing): return (np.zeros((0, 2, 3)), np.zeros((0, 2), dtype=np.int64)) if nearestVertices else np.zeros((0, 2, 3))
         faces = self.faces[order[crossing]]
         corners = grid["voxels"][faces]
         distance = corners[..., axis] - position
 
         # A crossing triangle has exactly two edges whose ends lie on opposite sides.
-        points = []
+        points, nearest = [], []
         for a, b in ((0, 1), (1, 2), (2, 0)):
             cut = (distance[:, a] >= 0) != (distance[:, b] >= 0)
             fraction = np.where(cut, distance[:, a] / np.where(cut, distance[:, a] - distance[:, b], 1.0), np.nan)
             points.append(corners[:, a] + fraction[:, None] * (corners[:, b] - corners[:, a]))
+            nearest.append(np.where(fraction < 0.5, faces[:, a], faces[:, b]))
         points = np.stack(points, axis=1)
         valid = ~np.isnan(points[..., 0])
         order = np.argsort(~valid, axis=1, kind="stable")[:, :2]
-        return np.take_along_axis(points, order[..., None], axis=1)
+        segments = np.take_along_axis(points, order[..., None], axis=1)
+        if not nearestVertices: return segments
+        return segments, np.take_along_axis(np.stack(nearest, axis=1), order, axis=1)
 
 
 ################################################################
@@ -9133,7 +9188,8 @@ class pglMRIROI:
         Spaces: roi (a voxel ROI's voxel indices), orig and tkr (the voxel
         indices of its canonical anatomy's orig.mgz, and FreeSurfer's
         tkregister RAS, the space of the surfaces a vertex ROI is on),
-        canonical, and scan and scanner (scan's, a pglMRIScan or the index
+        talairach (FreeSurfer's Talairach space, MNI305, through its
+        talairach.xfm), canonical, and scan and scanner (scan's, a pglMRIScan or the index
         of one of this session's scans). Only roi2canonical (a voxel ROI's)
         and the canonical anatomy's orig2canonical and orig2tkr
         (pglMRI.getTransform) are recorded, with the scan's own
@@ -9158,6 +9214,7 @@ class pglMRIROI:
                 if self.space != "canonical": raise ValueError(f"ROI {self.group}.{self.name} is in {self.space} space, not canonical.")
                 return np.asarray(next(iter(self._info["transforms"].values())), dtype=float)
             if space in ("orig", "tkr"): return pglMRI._anatomyTransforms(self._anatomyProduct("anatomy"))[space]
+            if space == "talairach": return pglMRI._anatomyTalairach(self._anatomyProduct("anatomy"))
             if space == "scan": return scanObject.getTransform("scan2canonical") if self._sameCanonical(scanObject) else None
             if scanObject is not None: return scanObject.getTransform("scanner2canonical") if self._sameCanonical(scanObject) else None
             return self._mri._scanner2canonical()

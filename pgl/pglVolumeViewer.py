@@ -10,7 +10,8 @@
 pglVolumeViewer combines the volume viewing of mrTools:
 
 - mlrVol: three linked orthogonal views (click one to move the others),
-  typed voxel and magnet coordinates, the header and its qform/sform, header
+  typed voxel and magnet coordinates (or canonical, or FreeSurfer's Talairach
+  space when the scan has them), the header and its qform/sform, header
   transform adjustments, and a second volume overlaid to check alignment.
 - mrLoadRet: a 3D view of three crossing planes that can be rotated, single
   planes, and three slices with the 3D view.
@@ -404,6 +405,30 @@ class _pglViewerVolume:
     # =====================================================================
     def voxelToWorld(self, voxel):
         return (self.transform()[0] @ np.array(list(voxel[:3]) + [1.0]))[:3]
+
+    # =====================================================================
+    def coordinateSpaces(self):
+        """The spaces its positions can be given in (mm), for the coordinates the viewer shows and takes: [{key, label (for the menu),
+        name (for the lines that show them), note, matrix (its voxels to the space)}]: the magnet through its qform; through its sform,
+        named canonical when the sform places it in the canonical anatomy (its canonical space, as mriAlignToCanonical sets it), else
+        magnet; canonical, when that is not its sform; and FreeSurfer's Talairach space (MNI305) when it is given (spaces)."""
+        spaces = []
+        if self.qform is not None:
+            spaces.append({"key": "qform", "label": "Magnet (qform)", "name": "magnet", "note": "mm in the magnet, through the qform", "matrix": self.qform})
+        canonical = self.spaces.get("canonical")
+        if self.sform is not None and self.sformCode > 0:
+            sformCanonical = canonical is not None and np.allclose(self.sform, canonical, atol=1e-3)
+            spaces.append({"key": "sform", "label": "Canonical (sform)" if sformCanonical else "Magnet (sform)", "name": "canonical" if sformCanonical else "magnet",
+                           "note": "mm in the canonical anatomy, through the sform" if sformCanonical else "mm in the magnet, through the sform", "matrix": self.sform})
+            if sformCanonical: canonical = None
+        if canonical is not None:
+            spaces.append({"key": "canonical", "label": "Canonical", "name": "canonical", "note": "mm in the canonical anatomy", "matrix": canonical})
+        if self.spaces.get("talairach") is not None:
+            spaces.append({"key": "talairach", "label": "Talairach (MNI305)", "name": "talairach",
+                           "note": "mm in FreeSurfer's Talairach space (MNI305), through its talairach.xfm", "matrix": self.spaces["talairach"]})
+        if not spaces:
+            spaces.append({"key": "voxel", "label": "Voxel axes (mm)", "name": "position", "note": "mm along the voxel axes (no qform or sform)", "matrix": self.transform()[0]})
+        return spaces
 
     # =====================================================================
     def worldToVoxel(self, world, clip=True):
@@ -909,23 +934,29 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
     drawsSurfaces = True
     GL_TRIANGLES, GL_TRIANGLE_FAN, GL_FLOAT, GL_UNSIGNED_INT, GL_DEPTH_TEST = 0x0004, 0x0006, 0x1406, 0x1405, 0x0B71
     GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_LINES, GL_POLYGON_OFFSET_FILL = 0x4000, 0x0100, 0x0001, 0x8037
+    GL_BLEND, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_LESS, GL_LEQUAL = 0x0BE2, 0x0302, 0x0303, 0x0201, 0x0203
     SURFACE_SHADERS = ("""#version 410 core
         layout(location = 0) in vec3 position;
         layout(location = 1) in vec3 normal;
         layout(location = 2) in float shade;
+        layout(location = 3) in vec3 vertexColor;
         uniform mat4 canonical2clip;
         uniform mat4 normal2view;
         uniform vec3 color;
-        out vec3 shaded;
+        // each vertex's own color (e.g. the ROIs or the overlay on it) instead of the surface's, and how opaque the surface is
+        uniform int useVertexColors;
+        uniform float alpha;
+        out vec4 shaded;
         void main() {
             gl_Position = canonical2clip * vec4(position, 1.0);
             // a light at the viewer: brightest facing it (y runs away from the viewer), lit on either side
             vec3 facing = normalize((normal2view * vec4(normal, 0.0)).xyz);
-            shaded = color * shade * (0.3 + 0.7 * abs(facing.y));
+            vec3 base = useVertexColors != 0 ? vertexColor : color;
+            shaded = vec4(base * shade * (0.3 + 0.7 * abs(facing.y)), alpha);
         }""", """#version 410 core
-        in vec3 shaded;
+        in vec4 shaded;
         out vec4 fragment;
-        void main() { fragment = vec4(shaded, 1.0); }""")
+        void main() { fragment = shaded; }""")
     PLANE_SHADERS = ("""#version 410 core
         layout(location = 0) in vec3 position;
         layout(location = 1) in vec2 corner;
@@ -941,18 +972,20 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         uniform mat4 box2clip;
         void main() { gl_Position = box2clip * vec4(position, 1.0); }""", """#version 410 core
         uniform vec3 color;
+        uniform float alpha;
         out vec4 fragment;
-        void main() { fragment = vec4(color, 1.0); }""")
+        void main() { fragment = vec4(color, alpha); }""")
 
     # =====================================================================
     def __init__(self):
         super().__init__()
         self.initCamera()
         self.setFormat(_openGLFormat())
-        # the surfaces ({key: {vertices (canonical), faces, curvature, color}}), those drawn, and the transform placing them in the box
-        self.surfaces, self.surfacesShown, self.canonical2box = {}, [], None
-        # where the surfaces cross the planes: [(color, (2n, 3) segment ends in box mm)]
-        self.outlines = []
+        # the surfaces ({key: {vertices (canonical), faces, curvature, color}}), those drawn, the transform placing them in the box, how
+        # opaque they are drawn, and each one's vertex colors ((n, 3), 0 to 1) when it is colored by vertex (setSurfaceColors)
+        self.surfaces, self.surfacesShown, self.canonical2box, self.surfaceAlpha, self.surfaceColors, self.shownColors = {}, [], None, 1.0, {}, {}
+        # where the surfaces cross the planes: [(color, (2n, 3) segment ends in box mm)], and how opaque they are drawn
+        self.outlines, self.outlineAlpha = [], 1.0
         self._surfaceBuffers, self._planeTextures, self._programs = {}, {}, None
 
     # =====================================================================
@@ -971,27 +1004,44 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         found = self._surfaceBuffers.get(key)
         if found is not None and self._programs:
             self.makeCurrent()
-            array, vertexBuffer, indexBuffer, count = found
+            array, vertexBuffer, indexBuffer, count, colorBuffer = found
             if previous is not None and previous["faces"] is surface["faces"]:
                 interleaved = self.vertexData(surface)
                 vertexBuffer.bind(); vertexBuffer.write(0, interleaved.tobytes(), interleaved.nbytes); vertexBuffer.release()
             else:
-                array.destroy(); vertexBuffer.destroy(); indexBuffer.destroy()
+                array.destroy(); vertexBuffer.destroy(); indexBuffer.destroy(); colorBuffer.destroy()
                 del self._surfaceBuffers[key]
             self.doneCurrent()
         self.update()
 
     # =====================================================================
-    def showSurfaces(self, keys, canonical2box):
-        """Draw the surfaces keys (of setSurfaces) placed in the box by canonical2box (4x4: canonical mm to box mm), or none (keys empty or canonical2box None)."""
+    def showSurfaces(self, keys, canonical2box, alpha=1.0, colors=None):
+        """Draw the surfaces keys (of setSurfaces) placed in the box by canonical2box (4x4: canonical mm to box mm), or none (keys empty or
+        canonical2box None), alpha opaque (1: solid; below, the nearest surface is drawn over what is behind it), each in its color
+        ("#rrggbb" in colors, else the one setSurfaces gave it)."""
         self.surfacesShown = [key for key in keys if key in self.surfaces] if canonical2box is not None else []
+        self.shownColors = dict(colors or {})
         self.canonical2box = None if canonical2box is None else np.asarray(canonical2box, dtype=float)
+        self.surfaceAlpha = min(max(float(alpha), 0.0), 1.0)
         self.update()
 
     # =====================================================================
-    def setOutlines(self, outlines):
-        """Draw where the surfaces cross the planes: [(color "#rrggbb", (n, 2, 3) segments in box mm)], or [] for none."""
+    def setSurfaceColors(self, key, colors):
+        """Color a surface by vertex: colors (n, 3), 0 to 1, one per vertex; or None for the surface's own color."""
+        colors = None if colors is None else np.ascontiguousarray(np.asarray(colors, dtype=np.float32).reshape(-1, 3))
+        self.surfaceColors[key] = colors
+        found = self._surfaceBuffers.get(key)
+        if found is not None and colors is not None and self._programs and key in self.surfaces and len(colors) == len(self.surfaces[key]["vertices"]):
+            self.makeCurrent()
+            found[4].bind(); found[4].write(0, colors.tobytes(), colors.nbytes); found[4].release()
+            self.doneCurrent()
+        self.update()
+
+    # =====================================================================
+    def setOutlines(self, outlines, alpha=1.0):
+        """Draw where the surfaces cross the planes: [(color ("#rrggbb" or QColor), (n, 2, 3) segments in box mm)], or [] for none, alpha opaque."""
         self.outlines = [(color, np.ascontiguousarray(np.asarray(segments, dtype=np.float32).reshape(-1, 3))) for color, segments in outlines if len(segments)]
+        self.outlineAlpha = min(max(float(alpha), 0.0), 1.0)
         self.update()
 
     # =====================================================================
@@ -1029,7 +1079,7 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         """Free the textures and buffers while their context still exists (it is going away)."""
         self.makeCurrent()
         for _, texture in self._planeTextures.values(): texture.destroy()
-        for array, vertexBuffer, indexBuffer, _ in self._surfaceBuffers.values(): array.destroy(); vertexBuffer.destroy(); indexBuffer.destroy()
+        for array, vertexBuffer, indexBuffer, _, colorBuffer in self._surfaceBuffers.values(): array.destroy(); vertexBuffer.destroy(); indexBuffer.destroy(); colorBuffer.destroy()
         if self._programs: self._planeArray.destroy(); self._planeBuffer.destroy(); self._lineArray.destroy(); self._lineBuffer.destroy()
         self._surfaceBuffers, self._planeTextures, self._programs = {}, {}, None
         self.doneCurrent()
@@ -1070,7 +1120,8 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
 
     # =====================================================================
     def surfaceBuffers(self, key):
-        """A surface's buffers on the graphics card (made the first time it is drawn): its vertex array, and how many indices it draws."""
+        """A surface's buffers on the graphics card (made the first time it is drawn): its vertex array, vertex buffer, index buffer, how many
+        indices it draws, and its vertex colors' buffer (setSurfaceColors)."""
         from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLVertexArrayObject
         found = self._surfaceBuffers.get(key)
         if found is not None: return found
@@ -1083,10 +1134,16 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         program = self._programs["surface"]
         for location, (count, offset) in enumerate(((3, 0), (3, 12), (1, 24))):
             program.enableAttributeArray(location); program.setAttributeBuffer(location, self.GL_FLOAT, offset, count, 28)
+        # its vertex colors (read only while it is colored by vertex), in a buffer of their own, rewritten when they change
+        colors = self.surfaceColors.get(key)
+        if colors is None or len(colors) * 7 != interleaved.size: colors = np.zeros((interleaved.size // 7, 3), dtype=np.float32)
+        colorBuffer = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer); colorBuffer.create(); colorBuffer.bind()
+        colorBuffer.allocate(colors.tobytes(), colors.nbytes)
+        program.enableAttributeArray(3); program.setAttributeBuffer(3, self.GL_FLOAT, 0, 3, 12)
         indexBuffer = QOpenGLBuffer(QOpenGLBuffer.IndexBuffer); indexBuffer.create(); indexBuffer.bind()
         indexBuffer.allocate(indices.tobytes(), indices.nbytes)
         array.release()
-        found = self._surfaceBuffers[key] = (array, vertexBuffer, indexBuffer, int(indices.size))
+        found = self._surfaceBuffers[key] = (array, vertexBuffer, indexBuffer, int(indices.size), colorBuffer)
         return found
 
     # =====================================================================
@@ -1141,20 +1198,33 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
                 normal2view[:3, :3] = self.rotation() @ np.linalg.inv(self.canonical2box[:3, :3]).T
                 program.setUniformValue("canonical2clip", self._matrix(canonical2clip))
                 program.setUniformValue("normal2view", self._matrix(normal2view))
+                program.setUniformValue1f("alpha", self.surfaceAlpha)
                 drawElements = _glDrawElements()
-                for key in self.surfacesShown:
-                    array, _, _, count = self.surfaceBuffers(key)
-                    color = QColor(self.surfaces[key]["color"])
-                    program.setUniformValue("color", color.redF(), color.greenF(), color.blueF())
-                    array.bind()
-                    drawElements(self.GL_TRIANGLES, count, self.GL_UNSIGNED_INT, None)
-                    array.release()
+
+                def drawSurfaces():
+                    for key in self.surfacesShown:
+                        array, _, _, count, _ = self.surfaceBuffers(key)
+                        color = QColor(self.shownColors.get(key) or self.surfaces[key]["color"])
+                        program.setUniformValue("color", color.redF(), color.greenF(), color.blueF())
+                        program.setUniformValue1i("useVertexColors", int(self.surfaceColors.get(key) is not None))
+                        array.bind()
+                        drawElements(self.GL_TRIANGLES, count, self.GL_UNSIGNED_INT, None)
+                        array.release()
+                if self.surfaceAlpha >= 0.999: drawSurfaces()
+                else:
+                    # see-through: first only their depth, so only the nearest surface is drawn, then it blended over the planes behind
+                    functions.glColorMask(False, False, False, False); drawSurfaces(); functions.glColorMask(True, True, True, True)
+                    functions.glEnable(self.GL_BLEND); functions.glBlendFunc(self.GL_SRC_ALPHA, self.GL_ONE_MINUS_SRC_ALPHA); functions.glDepthFunc(self.GL_LEQUAL)
+                    drawSurfaces()
+                    functions.glDisable(self.GL_BLEND); functions.glDepthFunc(self.GL_LESS)
                 program.release()
             # the outlines on the planes, hidden where a surface is in front of them
             if self.outlines and self.planes:
                 program = self._programs["line"]
                 program.bind()
                 program.setUniformValue("box2clip", self._matrix(box2clip))
+                program.setUniformValue1f("alpha", self.outlineAlpha)
+                if self.outlineAlpha < 0.999: functions.glEnable(self.GL_BLEND); functions.glBlendFunc(self.GL_SRC_ALPHA, self.GL_ONE_MINUS_SRC_ALPHA)
                 self._lineArray.bind(); self._lineBuffer.bind()
                 needed = sum(points.nbytes for _, points in self.outlines)
                 if needed > self._lineBuffer.size(): self._lineBuffer.allocate(2 * needed)
@@ -1168,6 +1238,7 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
                     program.setUniformValue("color", color.redF(), color.greenF(), color.blueF())
                     functions.glDrawArrays(self.GL_LINES, first, len(points))
                     first += len(points)
+                functions.glDisable(self.GL_BLEND)
                 self._lineArray.release()
                 program.release()
             functions.glDisable(self.GL_DEPTH_TEST)
@@ -1178,18 +1249,49 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         painter.end()
 
 
+class _pglColorButton(QToolButton):
+    """A small button showing a color; clicking it opens a color chooser. colorChosen is emitted with the color chosen ("#rrggbb")."""
+    colorChosen = Signal(str)
+
+    # =====================================================================
+    def __init__(self, color, what):
+        """color: the color shown first ("#rrggbb"); what: what it colors, for its tooltip and the chooser's title."""
+        super().__init__()
+        self.what = what
+        self.setFixedSize(26, 20)
+        self.setToolTip(f"The color of {what}: click to choose another")
+        self.clicked.connect(self.choose)
+        self.setColor(color)
+
+    # =====================================================================
+    def setColor(self, color):
+        """Show color ("#rrggbb"), without emitting colorChosen."""
+        self.color = QColor(color).name()
+        self.setStyleSheet(f"QToolButton {{ background-color: {self.color}; border: 1px solid #6b7078; border-radius: 3px; padding: 0px; }}")
+
+    # =====================================================================
+    def choose(self):
+        from PySide6.QtWidgets import QColorDialog
+        color = QColorDialog.getColor(QColor(self.color), self, f"Color of {self.what}")
+        if not color.isValid() or color.name() == self.color: return
+        self.setColor(color.name())
+        self.colorChosen.emit(self.color)
+
+
 class _pglSurfaceRow(QWidget):
     """A row of the controls choosing the canonical anatomy's surfaces drawn, as outlines on the slice views or as solid surfaces in the
-    3D view: the hemispheres (None, Left, Right or Both), and for them the white matter surface (the check left of the slider), the
-    pial surface (right of it) and a mid-cortical surface at the depth the slider and the number beside it give, from 0 at the white
-    matter surface to 1 at the pial surface. Laid out as _pglSliderRow, so its slider and number line up with the rows above.
-    changed is emitted on any change."""
+    3D view: the hemispheres (None, Left, Right or Both), and for them the white matter surface (the check left of the slider, with
+    its color left of it), the pial surface (right of it, its color right of it) and a mid-cortical surface at the depth the slider
+    and the number beside it give, from 0 at the white matter surface to 1 at the pial surface; then how opaque they are drawn, and
+    whether they are colored by the ROIs shown and by the overlay. Laid out as _pglSliderRow, so its slider and number line up with
+    the rows above. changed is emitted on any change."""
     changed = Signal()
     HEMISPHERES = (("None", "none"), ("Left", "left"), ("Right", "right"), ("Both", "both"))
 
     # =====================================================================
     def __init__(self, label, what):
         """label: the row's title; what: what is drawn, for the tooltips (e.g. "outlines on the slices")."""
+        from .pglMRI import pglMRISurface
         super().__init__()
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1197,14 +1299,16 @@ class _pglSurfaceRow(QWidget):
         self.label = QLabel(label); self.label.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
         self.hemisphereSelector = CenteredComboBox(); self.hemisphereSelector.setObjectName("barSelector")
         for text, data in self.HEMISPHERES: self.hemisphereSelector.addItem(text, data)
-        self.hemisphereSelector.setToolTip(f"The hemispheres whose surfaces are drawn as {what} (None draws none); the checks and the depth apply to them")
-        # white with its label before its box, so the two checks frame the slider
+        self.hemisphereSelector.setToolTip(f"The hemispheres whose surfaces are drawn as {what} (None draws none); the controls beside it apply to them")
+        # white with its label before its box, so the two checks frame the slider, and each surface's color outside its check
         self.whiteCheck, self.pialCheck, self.midCheck = QCheckBox("white"), QCheckBox("pial"), QCheckBox("mid-cortical")
         self.whiteCheck.setLayoutDirection(Qt.RightToLeft)
         self.whiteCheck.setToolTip(f"Draw the white matter surface (the boundary between white and gray matter) as {what}")
         self.pialCheck.setToolTip(f"Draw the pial surface (the outer boundary of the gray matter) as {what}")
-        depthTip = f"Draw a surface through the cortex as {what}, at the depth set beside it: 0 is the white matter surface, 1 the pial surface, 0.5 halfway"
-        self.midCheck.setToolTip(depthTip)
+        self.midCheck.setToolTip(f"Draw a surface through the cortex as {what}, at the depth set beside it: 0 is the white matter surface, 1 the pial surface,\n"
+                                 "0.5 halfway; its color is between the white matter surface's and the pial surface's")
+        self.whiteColor = _pglColorButton(pglMRISurface.COLORS["white"], "the white matter surface")
+        self.pialColor = _pglColorButton(pglMRISurface.COLORS["pial"], "the pial surface")
         # the style draws a check box's label a little wider than it measures it: room so its last letter shows
         for check in (self.whiteCheck, self.pialCheck, self.midCheck): check.setMinimumWidth(check.sizeHint().width() + 8)
         self.depthSlider = QSlider(Qt.Horizontal); self.depthSlider.setRange(0, 100)
@@ -1213,16 +1317,30 @@ class _pglSurfaceRow(QWidget):
         self.depthSpin.setFixedWidth(84); self.depthSpin.setAlignment(Qt.AlignRight | Qt.AlignVCenter); self.depthSpin.setKeyboardTracking(False)
         _steadyNumbers(self.depthSpin)
         for widget in (self.depthSlider, self.depthSpin): widget.setToolTip("The mid-cortical surface's depth: 0 is the white matter surface, 1 the pial surface, 0.5 halfway")
-        # the mid-cortical check where the other rows have their "of …" label, and room for their extra control
-        midSlot = QWidget(); midSlot.setFixedWidth(_pglSliderRow.OF_WIDTH)
-        midLayout = QHBoxLayout(midSlot); midLayout.setContentsMargins(0, 0, 0, 0); midLayout.addWidget(self.midCheck); midLayout.addStretch(1)
-        extraSlot = QWidget(); extraSlot.setFixedWidth(_pglSliderRow.EXTRA_WIDTH)
-        for widget in (self.label, self.hemisphereSelector, self.whiteCheck): layout.addWidget(widget)
+        # how opaque, and the colorings: by the ROIs shown, by the overlay
+        alphaLabel = QLabel("α"); alphaLabel.setObjectName("barLabel")
+        self.alphaSlider = QSlider(Qt.Horizontal); self.alphaSlider.setRange(5, 100); self.alphaSlider.setFixedWidth(70)
+        for widget in (alphaLabel, self.alphaSlider): widget.setToolTip(f"How opaque the {what} are drawn")
+        self.roiButton, self.overlayButton = QToolButton(), QToolButton()
+        self.roiButton.setText("ROIs"); self.overlayButton.setText("Overlay")
+        self.roiButton.setToolTip(f"Color the {what} by the ROIs shown (the ROIs button in the top bar chooses them), in their colors and opacity")
+        self.overlayButton.setToolTip(f"Color the {what} by the overlay (chosen in the top bar), in its colormap and opacity: each vertex takes the\n"
+                                      "overlay's value at the voxel nearest it")
+        for button in (self.roiButton, self.overlayButton): button.setCheckable(True)
+        # the rest where the other rows have their "of …" label and extra control
+        rest = QWidget(); restLayout = QHBoxLayout(rest); restLayout.setContentsMargins(0, 0, 0, 0); restLayout.setSpacing(8)
+        for widget in (self.midCheck, alphaLabel, self.alphaSlider, self.roiButton, self.overlayButton): restLayout.addWidget(widget)
+        restLayout.addStretch(1)
+        rest.setMinimumWidth(_pglSliderRow.OF_WIDTH + _pglSliderRow.EXTRA_WIDTH + 8)
+        for widget in (self.label, self.hemisphereSelector, self.whiteColor, self.whiteCheck): layout.addWidget(widget)
         layout.addWidget(self.depthSlider, stretch=1)
-        for widget in (self.pialCheck, self.depthSpin, midSlot, extraSlot): layout.addWidget(widget)
+        for widget in (self.pialCheck, self.pialColor, self.depthSpin, rest): layout.addWidget(widget)
         self.setDepth(0.5)
+        with QSignalBlocker(self.alphaSlider): self.alphaSlider.setValue(100)
         self.hemisphereSelector.currentIndexChanged.connect(self.hemisphereChosen)
-        for check in (self.whiteCheck, self.midCheck, self.pialCheck): check.toggled.connect(lambda checked: self.changed.emit())
+        for check in (self.whiteCheck, self.midCheck, self.pialCheck, self.roiButton, self.overlayButton): check.toggled.connect(lambda checked: self.changed.emit())
+        for button in (self.whiteColor, self.pialColor): button.colorChosen.connect(lambda color: self.changed.emit())
+        self.alphaSlider.valueChanged.connect(lambda value: self.changed.emit())
         self.depthSlider.valueChanged.connect(lambda value: self.depthChosen(value / 100))
         self.depthSpin.valueChanged.connect(self.depthChosen)
         self.hemisphereChosen(emit=False)
@@ -1241,16 +1359,25 @@ class _pglSurfaceRow(QWidget):
 
     # =====================================================================
     def hemisphereChosen(self, *args, emit=True):
-        """With None chosen, the checks and the depth are greyed out (they choose nothing)."""
-        for widget in (self.whiteCheck, self.pialCheck, self.midCheck, self.depthSlider, self.depthSpin):
+        """With None chosen, the rest of the row is greyed out (it chooses nothing)."""
+        for widget in (self.whiteCheck, self.pialCheck, self.midCheck, self.depthSlider, self.depthSpin, self.whiteColor, self.pialColor, self.alphaSlider,
+                       self.overlayButton) + ((self.roiButton,) if self.roiButton.property("available") is not False else ()):
             widget.setEnabled(self.hemisphereSelector.currentData() != "none")
         if emit: self.changed.emit()
 
     # =====================================================================
+    def setROIsAvailable(self, available):
+        """Whether there are ROIs to color by (the ROIs button is greyed out when not)."""
+        self.roiButton.setProperty("available", bool(available))
+        self.roiButton.setEnabled(bool(available) and self.hemisphereSelector.currentData() != "none")
+
+    # =====================================================================
     def state(self):
-        """{hemisphere ("none", "left", "right" or "both"), white, mid, pial (whether each is drawn), depth (0 to 1, the mid-cortical surface's)}."""
+        """{hemisphere ("none", "left", "right" or "both"), white, mid, pial (whether each is drawn), depth (0 to 1, the mid-cortical
+        surface's), whiteColor and pialColor ("#rrggbb"), alpha (how opaque, 0.05 to 1), rois and overlay (whether colored by them)}."""
         return {"hemisphere": self.hemisphereSelector.currentData(), "white": self.whiteCheck.isChecked(), "mid": self.midCheck.isChecked(),
-                "pial": self.pialCheck.isChecked(), "depth": self.depthSpin.value()}
+                "pial": self.pialCheck.isChecked(), "depth": self.depthSpin.value(), "whiteColor": self.whiteColor.color, "pialColor": self.pialColor.color,
+                "alpha": self.alphaSlider.value() / 100, "rois": self.roiButton.isChecked(), "overlay": self.overlayButton.isChecked()}
 
     # =====================================================================
     def setState(self, state):
@@ -1259,11 +1386,17 @@ class _pglSurfaceRow(QWidget):
         with QSignalBlocker(self.hemisphereSelector):
             index = self.hemisphereSelector.findData(state.get("hemisphere"))
             if index >= 0: self.hemisphereSelector.setCurrentIndex(index)
-        for key, check in (("white", self.whiteCheck), ("mid", self.midCheck), ("pial", self.pialCheck)):
+        for key, check in (("white", self.whiteCheck), ("mid", self.midCheck), ("pial", self.pialCheck), ("rois", self.roiButton), ("overlay", self.overlayButton)):
             if state.get(key) is not None:
                 with QSignalBlocker(check): check.setChecked(flag(state[key]))
+        for key, button in (("whiteColor", self.whiteColor), ("pialColor", self.pialColor)):
+            if isinstance(state.get(key), str) and QColor(state[key]).isValid(): button.setColor(state[key])
         try:
             self.setDepth(state["depth"])
+        except (KeyError, TypeError, ValueError):
+            pass
+        try:
+            with QSignalBlocker(self.alphaSlider): self.alphaSlider.setValue(int(round(min(max(float(state["alpha"]), 0.05), 1.0) * 100)))
         except (KeyError, TypeError, ValueError):
             pass
         self.hemisphereChosen(emit=False)
@@ -2482,7 +2615,10 @@ class pglVolumeViewer(QDialog):
             frames or scans at once. With a single plane chosen, a scan of
             a few slices (8 or fewer, e.g. a scout) is shown in its own plane.
         Position: sliders and boxes for each slice (voxel indices, from 0)
-            and for magnet coordinates (mm); click or drag in a view, scroll
+            and for coordinates (mm) in a space chosen beside them: the magnet
+            (through the qform, the default, or the sform), the canonical
+            anatomy, or FreeSurfer's Talairach space (MNI305), as the scan
+            has them; click or drag in a view, scroll
             to step its slice. Arrow keys step the slice (up/down) and the
             frame (left/right); space plays frames.
         Frames and scans: sliders with play buttons to animate.
@@ -2569,11 +2705,18 @@ class pglVolumeViewer(QDialog):
         # the surfaces drawn as outlines on the slice views and as solid surfaces in the 3D view, each chosen by a row of the controls
         # (_pglSurfaceRow.state: the hemispheres, which surfaces, and the depth of the mid-cortical one); the mid-cortical surfaces
         # made (pglMRISurface.atDepth), the last few by (hemisphere, depth), and the depth of each the 3D view has, {key: depth}
-        self.outlines2D = {"hemisphere": "both", "white": True, "mid": False, "pial": True, "depth": 0.5}
+        from .pglMRI import pglMRISurface
+        self.outlines2D = {"hemisphere": "both", "white": True, "mid": False, "pial": True, "depth": 0.5, "whiteColor": pglMRISurface.COLORS["white"],
+                           "pialColor": pglMRISurface.COLORS["pial"], "alpha": 1.0, "rois": False, "overlay": False}
         self.surfaces3D = dict(self.outlines2D)
         self._midSurfaces, self._midDepths3D = OrderedDict(), {}
+        # each surface's vertex colors (vertexColors), by mesh, the last few colorings of each; and those the 3D view has, by key
+        import weakref
+        self._vertexColors, self._colors3D, self._roiMasks = weakref.WeakKeyDictionary(), {}, {}
         # whether the 3D view shows the planes through the cursor (with the outlines the slice outlines row chooses on them)
         self.slices3D = True
+        # the space coordinates are shown and typed in (_pglViewerVolume.coordinateSpaces' key): the magnet through the qform, unless chosen
+        self.coordinateChoice = "qform"
         if not isinstance(volumes, (list, tuple)): volumes = [volumes]
         names = list(names or [])
         self.volumes = [self.asVolume(volume, names[index] if index < len(names) else None) for index, volume in enumerate(volumes)]
@@ -2977,14 +3120,19 @@ class pglVolumeViewer(QDialog):
         worldLayout = QHBoxLayout(worldRow)
         worldLayout.setContentsMargins(0, 0, 0, 0)
         worldLayout.setSpacing(8)
-        worldTitle = QLabel("Magnet (mm)"); worldTitle.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
-        worldLayout.addWidget(worldTitle)
+        # the space the coordinates are in (coordinateSpaces: those the scan shown has), then the coordinates
+        self.coordinateSelector = CenteredComboBox(); self.coordinateSelector.setObjectName("barSelector")
+        self.coordinateSelector.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
+        self.coordinateSelector.setToolTip("The space the coordinates here and in the line below are in: the magnet (through the qform or the sform),\n"
+                                           "the canonical anatomy (when the scan is placed in it), or FreeSurfer's Talairach space (MNI305)")
+        self.coordinateSelector.currentIndexChanged.connect(self.coordinateChosen)
+        worldLayout.addWidget(self.coordinateSelector)
         self.worldSpins = []
         for letter in ("R", "A", "S"):
             label = QLabel(letter); label.setObjectName("sliderEnd")
             spin = QDoubleSpinBox(); spin.setRange(-100000, 100000); spin.setDecimals(1); spin.setKeyboardTracking(False); spin.setFixedWidth(96)
             spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter); _steadyNumbers(spin)
-            spin.setToolTip(f"Magnet coordinate toward {letter} (mm), through the scan's transform; type one to move there")
+            spin.setToolTip(f"Coordinate toward {letter} (mm) in the space chosen beside them; type one to move there")
             spin.valueChanged.connect(self.worldChanged)
             worldLayout.addWidget(label); worldLayout.addWidget(spin)
             self.worldSpins.append(spin)
@@ -3009,6 +3157,7 @@ class pglVolumeViewer(QDialog):
         self.surfaceRow = _pglSurfaceRow("3D surfaces", "solid surfaces in the 3D view")
         for row, state in ((self.outlineRow, self.outlines2D), (self.surfaceRow, self.surfaces3D)):
             row.setState(state)
+            row.setROIsAvailable(bool(self.rois))
             row.changed.connect(self.surfaceRowChanged)
             controlLayout.addWidget(row)
 
@@ -3159,6 +3308,8 @@ class pglVolumeViewer(QDialog):
         with QSignalBlocker(self.overlayAlphaSlider): self.overlayAlphaSlider.setValue(int(round(self.overlayAlpha * 100)))
         orientation = self.preferences.value("montageOrientation")
         if orientation in VIEW_NAMES: self.montageOrientation = orientation
+        choice = self.preferences.value("coordinates")
+        if isinstance(choice, str) and choice: self.coordinateChoice = choice
         value = self.preferences.value("crosshair")
         if value is not None:
             with QSignalBlocker(self.crosshairButton): self.crosshairButton.setChecked(value in (True, "true", "1", 1))
@@ -3194,6 +3345,7 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("colormap", self.colormap)
         self.preferences.setValue("montageOrientation", self.montageOrientation)
         self.preferences.setValue("crosshair", self.crosshair)
+        self.preferences.setValue("coordinates", self.coordinateChoice)
         if self.surfaces:
             for state, prefix in ((self.outlines2D, "slices/outlines"), (self.surfaces3D, "view3D/surfaces")):
                 for key, value in state.items(): self.preferences.setValue(f"{prefix}/{key}", value)
@@ -3333,11 +3485,13 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def worldChanged(self, value):
-        """A typed world coordinate: move to the voxel there (if it is inside the scan)."""
-        world = [spin.value() for spin in self.worldSpins]
+        """A typed coordinate (in the space chosen, coordinateSpace): move to the voxel there (if it is inside the scan)."""
+        typed = [spin.value() for spin in self.worldSpins]
+        # the point in the world the scans are linked in (the displayed transform's), exactly as typed
+        world = (self.vol.transform()[0] @ np.linalg.inv(self.coordinateSpace()["matrix"]) @ np.array(typed + [1.0]))[:3]
         voxel = self.vol.worldToVoxel(world, clip=False)
         if voxel is None:
-            self.message = f"({world[0]:.1f}, {world[1]:.1f}, {world[2]:.1f}) mm is outside {self.vol.name}"
+            self.message = f"({typed[0]:.1f}, {typed[1]:.1f}, {typed[2]:.1f}) mm is outside {self.vol.name}"
             self.updateInfo()
             return
         self.cursor = voxel
@@ -3608,13 +3762,13 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def seriesTitle(self, volume, voxel, values):
-        """The panel's title: the scan, the voxel and its magnet coordinates, the frames, and the series' mean, sd and tSNR."""
-        magnet = volume.voxelToWorld(voxel)
+        """The panel's title: the scan, the voxel and its coordinates (in the space chosen), the frames, and the series' mean, sd and tSNR."""
+        space = self.coordinateSpace(volume)
         mean, sd = float(np.nanmean(values)), float(np.nanstd(values))
         frames = f"{len(values)} frames" + (f", TR {volume.trSeconds:g} s" if volume.trSeconds else "")
         statistics = f"mean {mean:.5g}, sd {sd:.4g}" + (f", tSNR {mean / sd:.1f}" if sd > 0 else "")
         parts = (volume.name, f"voxel [{', '.join(str(value) for value in voxel)}]",
-                 "magnet (" + ", ".join(f"{coordinate:.1f}" for coordinate in magnet) + ") mm", frames, statistics)
+                 f"{space['name']} (" + ", ".join(f"{coordinate:.1f}" for coordinate in self.voxelToCoordinates(voxel, volume)) + ") mm", frames, statistics)
         return "   ·   ".join(parts)
 
     # =====================================================================
@@ -3638,6 +3792,53 @@ class pglVolumeViewer(QDialog):
         self.activeView = self.montageOrientation
         self.setMode(self.montageOrientation)
 
+    # ++++++++++++++++++++++++++++ coordinates ++++++++++++++++++++++++++++++
+    # =====================================================================
+    def coordinateSpace(self, volume=None):
+        """The space coordinates are shown in for a scan (the one shown, or volume): the one chosen (coordinateChoice) when the scan has
+        it, else its first (the magnet through its qform), as _pglViewerVolume.coordinateSpaces gives it."""
+        spaces = (volume or self.vol).coordinateSpaces()
+        return next((space for space in spaces if space["key"] == self.coordinateChoice), spaces[0])
+
+    # =====================================================================
+    def voxelToCoordinates(self, voxel, volume=None):
+        """A voxel's coordinates (mm) in the space chosen (coordinateSpace)."""
+        return (self.coordinateSpace(volume)["matrix"] @ np.array(list(voxel[:3]) + [1.0]))[:3]
+
+    # =====================================================================
+    def worldToCoordinates(self, world):
+        """A point of the world the scans are linked in (the shown scan's displayed transform; self.world) in the space chosen, exactly."""
+        vol = self.vol
+        return (self.coordinateSpace()["matrix"] @ np.linalg.inv(vol.transform()[0]) @ np.array(list(world[:3]) + [1.0]))[:3]
+
+    # =====================================================================
+    def syncCoordinateChoices(self):
+        """The coordinates' menu: the spaces the scan shown has, with the one shown chosen (the one chosen, if the scan has it)."""
+        spaces = self.vol.coordinateSpaces()
+        shown = self.coordinateSpace()["key"]
+        with QSignalBlocker(self.coordinateSelector):
+            if [self.coordinateSelector.itemData(i) for i in range(self.coordinateSelector.count())] != [space["key"] for space in spaces] or \
+               [self.coordinateSelector.itemText(i) for i in range(self.coordinateSelector.count())] != [space["label"] for space in spaces]:
+                self.coordinateSelector.clear()
+                for space in spaces: self.coordinateSelector.addItem(space["label"], space["key"])
+            self.coordinateSelector.setCurrentIndex(self.coordinateSelector.findData(shown))
+
+    # =====================================================================
+    def coordinateChosen(self, index):
+        """Another space chosen for the coordinates: show them (and those in the line below and the time series' title) in it."""
+        key = self.coordinateSelector.itemData(index)
+        if key is None: return
+        self.coordinateChoice = key
+        self.updateControls()
+        self.refreshSeriesTitle()
+
+    # =====================================================================
+    def refreshSeriesTitle(self):
+        """The time series' title again (its coordinates in the space chosen now), for the series shown."""
+        values = getattr(self.timeSeries, "values", None)
+        if self.seriesShown is None or self.seriesReading or values is None or not self.seriesOpen(): return
+        self.timeSeries.title.setText(self.seriesTitle(self.volumes[self.seriesShown[0]], self.seriesShown[1], values))
+
     # ++++++++++++++++++++++++++++++ controls +++++++++++++++++++++++++++++++
     # =====================================================================
     def updateControls(self):
@@ -3655,9 +3856,12 @@ class pglVolumeViewer(QDialog):
             # sliders run toward R, A or S whichever way the voxel index runs
             row.setState(self.cursor[k], vol.shape3[k], label=WORLD_AXES[worldAxis], ends=WORLD_LETTERS[worldAxis], inverted=direction[worldAxis] < 0,
                          of=f"of {vol.shape3[k]}  (axis {k})")
+        self.syncCoordinateChoices()
+        space = self.coordinateSpace()
         with QSignalBlocker(self.worldSpins[0]), QSignalBlocker(self.worldSpins[1]), QSignalBlocker(self.worldSpins[2]):
-            for spin, value in zip(self.worldSpins, self.world): spin.setValue(float(value))
-        self.worldNote.setText(f"through the {vol.transform()[1]}")
+            # (or 0.0: no "-0.0")
+            for spin, value in zip(self.worldSpins, self.worldToCoordinates(self.world)): spin.setValue(round(float(value), 1) or 0.0)
+        self.worldNote.setText(space["note"])
         self.frameRow.setVisible(vol.nFrames > 1 or self.mode == "frames")
         timing = f"  ·  {self.frameIndex() * vol.trSeconds:.1f} s" if vol.trSeconds else ""
         self.frameRow.setState(self.frameIndex(), vol.nFrames, of=f"of {vol.nFrames}{timing}")
@@ -3681,24 +3885,25 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def updateInfo(self):
-        """The line under the controls: the cursor's voxel, magnet coordinates and value (with crosshairs off, those under the pointer).
+        """The line under the controls: the cursor's voxel, its coordinates (in the space chosen) and value (with crosshairs off, those under the pointer).
 
         Each number has a fixed width (the line is monospaced), so the line stays in place as they change.
         """
         vol = self.vol
         pointer = self.hoverVoxel is not None and not self.crosshair
         voxel = self.hoverVoxel if pointer else self.cursor
-        magnet = vol.voxelToWorld(voxel)
+        world = vol.voxelToWorld(voxel)
+        space = self.coordinateSpace()
         value = float(vol.frame(self.frameIndex())[tuple(voxel)])
         voxelText = ", ".join(f"{voxel[k]:>{len(str(vol.shape3[k] - 1))}d}" for k in range(3))
-        magnetText = ", ".join(f"{coordinate:6.1f}" for coordinate in magnet)
+        coordinateText = ", ".join(f"{coordinate:6.1f}" for coordinate in self.voxelToCoordinates(voxel))
         valueText = f"{value:>8.0f}" if value.is_integer() and abs(value) < 1e7 else f"{value:>8.4g}"
         frameText = f"   frame {self.frameIndex():>{len(str(max(vol.nFrames - 1, 0)))}d}" if vol.nFrames > 1 else ""
-        text = f"{'Pointer' if pointer else 'Cursor ':7s}  voxel [{voxelText}]   magnet ({magnetText}) mm   value {valueText}{frameText}"
+        text = f"{'Pointer' if pointer else 'Cursor ':7s}  voxel [{voxelText}]   {space['name']} ({coordinateText}) mm   value {valueText}{frameText}"
         if isinstance(self.overlayChoice, int):
             # another scan: its value at its voxel nearest this point in the head
             other = self.volumes[self.overlayChoice]
-            otherVoxel = other.worldToVoxel(magnet, clip=False)
+            otherVoxel = other.worldToVoxel(world, clip=False)
             if self.overlayChoice == self.scanIndex: text += "   overlay is the scan shown"
             elif otherVoxel is None: text += f"   {other.name} outside it"
             else: text += f"   {other.name} {float(other.frame(self.frameIndex(other))[tuple(otherVoxel)]):>8.4g}"
@@ -3770,8 +3975,9 @@ class pglVolumeViewer(QDialog):
         self.view3D.showCrosshair = self.crosshair
         if self.view3D.drawsSurfaces:
             canonical2box = self.canonical2box()
-            self.view3D.showSurfaces(self.surfaceKeys3D() if canonical2box is not None else [], canonical2box)
-            self.view3D.setOutlines(self.planeOutlines(planes))
+            shown = self.surfaceKeys3D() if canonical2box is not None else {}
+            self.view3D.showSurfaces(list(shown), canonical2box, alpha=self.surfaces3D["alpha"], colors=shown)
+            self.view3D.setOutlines(self.planeOutlines(planes), alpha=self.outlines2D["alpha"])
         self.view3D.setContent(planes, extent, (cx, cy, cz), "3D")
 
     # =====================================================================
@@ -3876,18 +4082,21 @@ class pglVolumeViewer(QDialog):
     def chosenSurfaces(self, state):
         """The surfaces a surfaces row chooses (state, as _pglSurfaceRow.state gives it): [(key, surface)], the white and pial
         surfaces keyed by their index in self.surfaces and each hemisphere's mid-cortical surface (midSurface) as "lh.mid" or "rh.mid";
-        each surface {name, color, mesh (pglMRISurface)}."""
+        each surface {name, color (the row's: the mid-cortical one's between the white matter surface's and the pial surface's), mesh (pglMRISurface)}."""
         sides = {"none": (), "left": ("lh",), "right": ("rh",)}.get(state["hemisphere"], ("lh", "rh"))
-        chosen = [(index, surface) for index, surface in enumerate(self.surfaces)
+        colors = {"white": state["whiteColor"], "pial": state["pialColor"]}
+        chosen = [(index, {**surface, "color": colors[surface["surface"]]}) for index, surface in enumerate(self.surfaces)
                   if surface["name"].split(".")[0] in sides and surface.get("surface") in ("white", "pial") and state[surface["surface"]]]
-        if state["mid"]: chosen += [(f"{side}.mid", surface) for side, surface in ((side, self.midSurface(side, state["depth"])) for side in sides) if surface is not None]
+        if state["mid"]:
+            low, high, depth = QColor(colors["white"]), QColor(colors["pial"]), state["depth"]
+            color = QColor.fromRgbF(*(a + depth * (b - a) for a, b in ((low.redF(), high.redF()), (low.greenF(), high.greenF()), (low.blueF(), high.blueF())))).name()
+            chosen += [(f"{side}.mid", {**surface, "color": color}) for side, surface in ((side, self.midSurface(side, depth)) for side in sides) if surface is not None]
         return chosen
 
     # =====================================================================
     def midSurface(self, side, depth):
-        """A hemisphere's mid-cortical surface at depth (0 the white matter surface, 1 the pial; pglMRISurface.atDepth), {name, color
-        (between the white surface's and the pial's), mesh}, with the white surface's triangles; the last few made are kept. None
-        without both of the hemisphere's surfaces."""
+        """A hemisphere's mid-cortical surface at depth (0 the white matter surface, 1 the pial; pglMRISurface.atDepth), {name, surface,
+        mesh}, with the white surface's triangles; the last few made are kept. None without both of the hemisphere's surfaces."""
         from .pglMRI import pglMRISurface
         key = (side, round(float(depth), 4))
         if key in self._midSurfaces:
@@ -3896,26 +4105,128 @@ class pglVolumeViewer(QDialog):
         meshes = {surface["name"]: surface for surface in self.surfaces}
         white, pial = meshes.get(f"{side}.white"), meshes.get(f"{side}.pial")
         if white is None or pial is None: return None
-        low, high = QColor(white["color"]), QColor(pial["color"])
-        color = QColor.fromRgbF(*(a + depth * (b - a) for a, b in ((low.redF(), high.redF()), (low.greenF(), high.greenF()), (low.blueF(), high.blueF()))))
         mesh = pglMRISurface(pglMRISurface.atDepth(white["mesh"].vertices, pial["mesh"].vertices, depth), white["mesh"].faces,
                              name=f"{side}.mid", curvature=white["mesh"].curvature)
-        surface = self._midSurfaces[key] = {"name": f"{side}.mid", "surface": "mid", "color": color.name(), "mesh": mesh}
+        surface = self._midSurfaces[key] = {"name": f"{side}.mid", "surface": "mid", "mesh": mesh}
         while len(self._midSurfaces) > 4: self._midSurfaces.popitem(last=False)
         return surface
 
     # =====================================================================
+    def outlinePieces(self, surface, state, canonical2scan, axis, position):
+        """A surface's outline on a slice of the shown scan (pglMRISurface.sliceSegments through canonical2scan, where voxel axis equals
+        position), in pieces of one color: [("#rrggbb", (n, 2, 3) segments in voxel coordinates)], each segment in the color of the vertex
+        nearer its first end when the surface is colored by vertex (vertexColors), else all in the surface's color."""
+        colors = self.vertexColors(surface, state)
+        if colors is None:
+            segments = surface["mesh"].sliceSegments(canonical2scan, axis, position)
+            return [(surface["color"], segments)] if len(segments) else []
+        segments, nearest = surface["mesh"].sliceSegments(canonical2scan, axis, position, nearestVertices=True)
+        if not len(segments): return []
+        # the colors in 32 steps each of red, green and blue, so there are few pieces
+        steps = np.rint(colors[nearest[:, 0]] * 31).astype(np.int32)
+        codes = (steps[:, 0] * 32 + steps[:, 1]) * 32 + steps[:, 2]
+        order = np.argsort(codes, kind="stable")
+        values, starts = np.unique(codes[order], return_index=True)
+        pieces = []
+        for code, group in zip(values, np.split(order, starts[1:])):
+            red, green, blue = code // 1024, (code // 32) % 32, code % 32
+            pieces.append((QColor.fromRgbF(red / 31, green / 31, blue / 31).name(), segments[group]))
+        return pieces
+
+    # =====================================================================
+    def vertexColors(self, surface, state):
+        """A surface's color at each vertex ((n, 3), 0 to 1) when its row colors it by the overlay or the ROIs shown, else None: its
+        color, with the overlay's color (in its colormap, at the value of the voxel nearest the vertex: overlayAtVertices) laid over
+        it at the overlay's opacity, then each ROI shown laid over that at the ROIs' opacity (roiVertices). The last few made for each
+        surface are kept."""
+        useOverlay = bool(state["overlay"]) and self.overlayRange() is not None and self.canonical2scan() is not None
+        useROIs = bool(state["rois"]) and bool(self.roiShown)
+        if not (useOverlay or useROIs): return None
+        mesh = surface["mesh"]
+        overlayKey = roiKey = None
+        if useOverlay:
+            window = tuple(self.overlayRange()[0])
+            choice = self.overlayChoice
+            source = id(self.computedMap()[0]) if isinstance(choice, str) else (self.frameIndex(self.volumes[choice]), self.volumes[choice].transform()[0].tobytes())
+            overlayKey = (choice, self.scanIndex, source, window, self.overlayColormap, self.overlayAlpha, self.vol.transform()[0].tobytes(), self.canonical2scan().tobytes())
+        if useROIs:
+            shown = tuple(sorted(self.roiShown))
+            roiKey = (shown, tuple(tuple(self.roiColor(index)) for index in shown), self.roiAlpha)
+        key = (surface["color"], overlayKey, roiKey)
+        made = self._vertexColors.setdefault(mesh, OrderedDict())
+        if key in made:
+            made.move_to_end(key)
+            return made[key]
+        base = QColor(surface["color"])
+        colors = np.tile(np.asarray([base.redF(), base.greenF(), base.blueF()], dtype=np.float32), (len(mesh.vertices), 1))
+        if useOverlay:
+            from matplotlib import colormaps
+            values = self.overlayAtVertices(mesh)
+            valid = np.isfinite(values)
+            low, high = overlayKey[3]
+            mapped = colormaps[self.overlayColormap](np.clip((values[valid] - low) / max(high - low, 1e-12), 0, 1))[:, :3].astype(np.float32)
+            colors[valid] = (1 - self.overlayAlpha) * colors[valid] + self.overlayAlpha * mapped
+        if useROIs:
+            side = surface["name"].split(".")[0]
+            for index in roiKey[0]:
+                vertices = self.roiVertices(index, side, mesh)
+                if len(vertices): colors[vertices] = (1 - self.roiAlpha) * colors[vertices] + self.roiAlpha * np.asarray(self.roiColor(index)[:3], dtype=np.float32)
+        made[key] = colors
+        while len(made) > 4: made.popitem(last=False)
+        return colors
+
+    # =====================================================================
+    def overlayAtVertices(self, mesh):
+        """The overlay's value at each vertex of a surface (mesh, canonical space): its value at the voxel nearest the vertex (the shown
+        scan's for a computed map, the other scan's for a scan overlaid, through both scans' transforms); NaN outside it."""
+        voxels = mesh.voxelVertices(self.canonical2scan())
+        if isinstance(self.overlayChoice, str): data, points = self.computedMap()[0], voxels
+        else:
+            other = self.volumes[self.overlayChoice]
+            mapping = np.linalg.solve(other.transform()[0], self.vol.transform()[0])
+            data, points = other.frame(self.frameIndex(other)), voxels @ mapping[:3, :3].T + mapping[:3, 3]
+        nearest = np.rint(points).astype(np.int64)
+        inside = np.all((nearest >= 0) & (nearest < np.asarray(data.shape[:3])), axis=1)
+        values = np.full(len(nearest), np.nan, dtype=np.float32)
+        values[inside] = np.asarray(data)[tuple(nearest[inside].T)]
+        return values
+
+    # =====================================================================
+    def roiVertices(self, index, side, mesh):
+        """The vertices of a hemisphere's surface (mesh) in ROI index: a vertex ROI's own vertices of that hemisphere (which every surface
+        of it shares), or those of a voxel ROI's that fall in its voxels (the voxel of its grid nearest each vertex)."""
+        roi = self.rois[index]
+        if roi["roiType"] == "vertices": return np.asarray((roi.get("vertices") or {}).get(side, []), dtype=np.int64)
+        if roi.get("space") != "canonical": return np.zeros(0, dtype=np.int64)
+        if index not in self._roiMasks:
+            coords = np.asarray(roi["coords"], dtype=np.int64).reshape(-1, 3)
+            mask = np.zeros(tuple(coords.max(axis=0) + 1) if len(coords) else (1, 1, 1), dtype=bool)
+            if len(coords): mask[tuple(coords.T)] = True
+            self._roiMasks[index] = mask
+        mask = self._roiMasks[index]
+        canonical2roi = np.linalg.inv(np.asarray(roi["roi2space"], dtype=float))
+        nearest = np.rint(mesh.vertices @ canonical2roi[:3, :3].T + canonical2roi[:3, 3]).astype(np.int64)
+        inside = np.all((nearest >= 0) & (nearest < np.asarray(mask.shape)), axis=1)
+        found = np.zeros(len(nearest), dtype=bool)
+        found[inside] = mask[tuple(nearest[inside].T)]
+        return np.nonzero(found)[0]
+
+    # =====================================================================
     def surfaceKeys3D(self):
-        """The 3D view's solid surfaces as its row chooses them (surfaces3D): keys of the view's surfaces (chosenSurfaces), giving the
-        view each mid-cortical surface when its depth changes."""
-        keys = []
+        """The 3D view's solid surfaces as its row chooses them (surfaces3D): {key of the view's surfaces (chosenSurfaces): its color},
+        giving the view each mid-cortical surface when its depth changes, and each surface's vertex colors (vertexColors) when they change."""
+        shown = {}
         for key, surface in self.chosenSurfaces(self.surfaces3D):
             if isinstance(key, str) and self._midDepths3D.get(key) != self.surfaces3D["depth"]:
                 self.view3D.setSurface(key, {"vertices": surface["mesh"].vertices, "faces": surface["mesh"].faces, "curvature": surface["mesh"].curvature,
                                              "color": surface["color"]})
                 self._midDepths3D[key] = self.surfaces3D["depth"]
-            keys.append(key)
-        return keys
+            colors = self.vertexColors(surface, self.surfaces3D)
+            if self._colors3D.get(key) is not colors:
+                self.view3D.setSurfaceColors(key, colors)
+                self._colors3D[key] = colors
+            shown[key] = surface["color"]
+        return shown
 
     # =====================================================================
     def slices3DToggled(self, checked):
@@ -3968,12 +4279,10 @@ class pglVolumeViewer(QDialog):
         scan2box = self.scan2box()
         outlines = []
         for key, surface in chosen:
-            pieces = []
             for view in views:
                 geometry = self.vol.sliceGeometry(view)
-                segments = surface["mesh"].sliceSegments(canonical2scan, geometry["kS"], float(self.cursor[geometry["kS"]]))
-                if len(segments): pieces.append(segments @ scan2box[:3, :3].T + scan2box[:3, 3])
-            if pieces: outlines.append((surface["color"], np.concatenate(pieces)))
+                for color, segments in self.outlinePieces(surface, self.outlines2D, canonical2scan, geometry["kS"], float(self.cursor[geometry["kS"]])):
+                    outlines.append((color, segments @ scan2box[:3, :3].T + scan2box[:3, 3]))
         return outlines
 
     # =====================================================================
@@ -3988,13 +4297,13 @@ class pglVolumeViewer(QDialog):
         if sliceIndex is None: sliceIndex = self.cursor[geometry["kS"]]
         outlines = []
         for key, surface in chosen:
-            segments = surface["mesh"].sliceSegments(canonical2scan, geometry["kS"], float(sliceIndex))
-            if not len(segments): continue
-            # voxel coordinates to image pixels (a voxel's center is half a pixel in)
-            across, up = segments[..., geometry["kH"]], segments[..., geometry["kV"]]
-            column = (geometry["nH"] - 1 - across if geometry["flipH"] else across) + 0.5
-            row = (geometry["nV"] - 1 - up if geometry["flipV"] else up) + 0.5
-            outlines.append((QColor(surface["color"]), _segmentPath(np.stack([column[:, 0], row[:, 0], column[:, 1], row[:, 1]], axis=1))))
+            for color, segments in self.outlinePieces(surface, self.outlines2D, canonical2scan, geometry["kS"], float(sliceIndex)):
+                # voxel coordinates to image pixels (a voxel's center is half a pixel in)
+                across, up = segments[..., geometry["kH"]], segments[..., geometry["kV"]]
+                column = (geometry["nH"] - 1 - across if geometry["flipH"] else across) + 0.5
+                row = (geometry["nV"] - 1 - up if geometry["flipV"] else up) + 0.5
+                color = QColor(color); color.setAlphaF(self.outlines2D["alpha"])
+                outlines.append((color, _segmentPath(np.stack([column[:, 0], row[:, 0], column[:, 1], row[:, 1]], axis=1))))
         return outlines
 
     # ++++++++++++++++++++++++++++++++ ROIs +++++++++++++++++++++++++++++++++
@@ -4549,6 +4858,7 @@ class pglVolumeViewer(QDialog):
         if keepWorld: self.cursor = self.vol.worldToVoxel(self.world)
         else: self.world = self.vol.voxelToWorld(self.cursor)
         self.refreshHeader()
+        self.refreshSeriesTitle()
         self.updateControls()
         self.render()
 

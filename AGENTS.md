@@ -53,7 +53,8 @@
     space of its qforms; `canonical`: the scanner RAS of the canonical
     anatomy (FreeSurfer's orig.mgz vox2ras), which other sessions are
     aligned to; `tkr`: FreeSurfer's tkregister RAS, the space of its
-    surface vertices.
+    surface vertices; `talairach`: FreeSurfer's Talairach space (MNI305
+    RAS in mm), reached from `canonical` by its talairach.xfm.
   Store only the transforms that are measured or recorded; compute
   inverses and compositions when they are asked for (as mrTools does), e.g.
   `canonical2roi` is the inverse of the stored `roi2canonical`, and
