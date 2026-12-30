@@ -3746,7 +3746,9 @@ class pglImportSettings(pglTraitSettings):
     cacheDir = Unicode("~/data/pgl/cache", isPath=True, visible=False, help="No longer used: Flywheel files are kept in the database settings' cacheDir.")
     # The dialog sends transient input directly to storeFlywheelApiKey().
     # The actual key must never be assigned to this settings trait.
+    # Store in keychain verifies it in a window beside the dialog (buttonWindow); the empty field says when one was saved (placeholderFunction)
     flywheelApiKey = Unicode("", hasSetButton=True, buttonFunction="storeFlywheelApiKey", buttonLabel="Store in keychain", isPassword=True, transientInput=True,
+        buttonWindow=True, buttonNoticeFunction="flywheelApiKeyNotice", buttonResultLabels=["API key verified and saved", "API key not saved"], placeholderFunction="flywheelApiKeyHint", placeholderOn=["uuid"],
         help=(
             "Enter the complete Flywheel API key, including its server hostname, "
             "then click Store in keychain to verify and save it securely. "
@@ -3808,6 +3810,21 @@ class pglImportSettings(pglTraitSettings):
             raise ValueError("Import settings require a valid UUID.") from None
 
         return "pgl.flywheel.v1", profileID
+
+    def flywheelApiKeyNotice(self):
+        """What Store in keychain's window says while it checks an API key."""
+        return "Verifying the API key with Flywheel …"
+
+    def flywheelApiKeyHint(self):
+        """What the empty API key field says: "API key saved (date)" when the keychain has this profile's key, else ""."""
+        from .pglPostgres import _keychainSavedText, _keychainSavedWhen
+        try:
+            service, account = self._flywheelCredentialIdentity()
+            store = self._flywheelCredentialStore()
+        except Exception:
+            return ""
+        def readKey(): return store.get_password(service, account) if store is not None else None
+        return _keychainSavedText(_keychainSavedWhen(service, account, readKey), "API key")
 
     def storeFlywheelApiKey(self, apiKey):
         """Verify and securely store transient dialog input.

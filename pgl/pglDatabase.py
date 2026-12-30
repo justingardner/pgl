@@ -94,13 +94,13 @@ class pglDatabaseSettings(pglTraitSettings):
     # ----- SSH: logging in to the database's server, for a database reached over SSH (databasePath ssh://[user@]host/...) -----
     # the user in databasePath, shown and edited here (not saved apart from it: databasePath is the one place it is kept)
     sshUsername = Unicode("", serialize=False, group="SSH", traitDisplayName="SSH username", placeholderFunction="sshUsernameHint", placeholderOn=["databasePath"], help="Who logs in to the database's server over SSH: the user in databasePath (ssh://user@host/...), which this edits. Empty: the User your SSH settings (~/.ssh/config) give that server, else your user name on this computer.")
-    sshPassword = Unicode("", traitDisplayName="SSH password", hasSetButton=True, buttonFunction="storeSSHPassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, placeholderFunction="sshPasswordHint", placeholderOn=["databasePath", "sshUsername"], contingentOn="sshPasswordless", contingentValues=[False], help="For a server you log in to with a password rather than an SSH key: enter that login's password, then click Store in keychain to log in with it and, once that works, save it securely (the field then says when it was saved). Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    sshPassword = Unicode("", traitDisplayName="SSH password", hasSetButton=True, buttonFunction="storeSSHPassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonNoticeFunction="sshPasswordNotice", buttonResultLabels=["Password verified and saved", "Password not saved"], placeholderFunction="sshPasswordHint", placeholderOn=["databasePath", "sshUsername"], contingentOn="sshPasswordless", contingentValues=[False], help="For a server you log in to with a password rather than an SSH key: enter that login's password, then click Store in keychain to log in with it and, once that works, save it securely (the field then says when it was saved). Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
     sshPasswordless = Bool(True, sameRow=True, traitDisplayName="Passwordless", help="You log in to the database's server with an SSH key, so no SSH password is needed (the password field is grayed out). Untick it to store a password for a server that asks for one.")
     # ----- Database account: the PostgreSQL login ordinary connections use (loginAccount) -----
     account = Unicode("", group="Database account", traitDisplayName="Database account", contingentOn=["stanfordSignIn", "sharedLogin"], contingentValues={"stanfordSignIn": [False], "sharedLogin": [False]}, contingentHide=["stanfordSignIn"], help="The database account to log in with, e.g. your SUNet ID. An admin creates accounts (Accounts in the database viewer); put the password you were given in Database password below. Not used while Shared is ticked (the database's shared login, pgl_app).")
     # the same account under Stanford's name for it, while signing in with SUNet ID
     sunetID = Unicode("", property="account", serialize=False, traitDisplayName="SUNet ID", contingentOn="stanfordSignIn", contingentHide=True, help="Your SUNet ID (the part of your Stanford email before the @): signing in with Stanford logs in to the account for it.")
-    password = Unicode("", traitDisplayName="Database password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, placeholderFunction="passwordHint", placeholderOn=["databasePath", "account", "sharedLogin", "stanfordSignIn"], contingentOn="stanfordSignIn", contingentValues=[False], contingentHide=True, help="Enter the existing PostgreSQL login password (your account's, or the shared login's while Shared is ticked), then click Store in keychain to verify and save it securely (the field then says when it was saved). This does not change the server password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    password = Unicode("", traitDisplayName="Database password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonNoticeFunction="passwordNotice", buttonResultLabels=["Password verified and saved", "Password not saved"], placeholderFunction="passwordHint", placeholderOn=["databasePath", "account", "sharedLogin", "stanfordSignIn"], contingentOn="stanfordSignIn", contingentValues=[False], contingentHide=True, help="Enter the existing PostgreSQL login password (your account's, or the shared login's while Shared is ticked), then click Store in keychain to verify and save it securely (the field then says when it was saved). This does not change the server password. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
     sharedLogin = Bool(sameRow=True, traitDisplayName="Shared", contingentOn="stanfordSignIn", contingentValues=[False], contingentHide=True, help="Log in with the database's shared login (pgl_app) rather than your account. Ticked by default for settings without an account.")
     # who saved what (provenance), not a login: only while logging in with the shared login, as the database records an account's saves as that account (see creatorName)
     username = Unicode(traitDisplayName="Database creator name", contingentOn=["sharedLogin", "stanfordSignIn"], contingentValues={"sharedLogin": [True], "stanfordSignIn": [False]}, contingentHide=["stanfordSignIn"], help="The name recorded as the creator of what you save (provenance) while you log in with the shared login (Shared). Defaults to the account, if one is set, else your user name on this computer; editable to use the same name on every computer. Saves made with your own account (or signing in with Stanford) are recorded as that account, so this is then not used.")
@@ -197,24 +197,35 @@ class pglDatabaseSettings(pglTraitSettings):
         from .pglPostgres import _pglSSHLogin
         try: when = _pglSSHLogin.savedWhen(_pglSSHLogin.login(location.hostname, location.username))
         except Exception: return ""
-        return self._savedText(when)
+        from .pglPostgres import _keychainSavedText
+        return _keychainSavedText(when)
+
+    # +++++++++++++++++++++++++++ sshPasswordNotice +++++++++++++++++++++++++++
+    def sshPasswordNotice(self):
+        """What Store in keychain's window says while it checks an SSH password."""
+        location = self._sshLocation(self.databasePath)
+        if location is None: return "Verifying the password …"
+        from .pglPostgres import _pglSSHLogin
+        return f"Verifying the password: logging in to {_pglSSHLogin.login(location.hostname, location.username)} with it …"
+
+    # ++++++++++++++++++++++++++++++ passwordNotice +++++++++++++++++++++++++++
+    def passwordNotice(self):
+        """What Store in keychain's window says while it checks a database password."""
+        who = "the shared login" if not self.loginAccount() else f"account {self.loginAccount()}"
+        return f"Verifying the password: logging in to the database as {who} with it …"
 
     # ++++++++++++++++++++++++++++++ passwordHint +++++++++++++++++++++++++++++
     def passwordHint(self):
         """Gray hint in the database password field: when the password for this login was saved in the keychain, if it was."""
         from .pglPostgres import pglPostgres
         try:
-            postgres = pglPostgres.fromSettings(settings=self)
-            when = postgres.passwordSavedWhen() if postgres is not None else None
+            # quietly: a database not reached now (e.g. off the VPN) just has no hint
+            with pglMessages.collectWarnings(quiet=True):
+                postgres = pglPostgres.fromSettings(settings=self)
+                when = postgres.passwordSavedWhen() if postgres is not None else None
         except Exception: return ""
-        return self._savedText(when)
-
-    @staticmethod
-    def _savedText(when):
-        """"Password saved (Dec 30, 2026)" for a keychain item's saved date (a datetime, True when saved at an unknown date)."""
-        if not when: return ""
-        if when is True: return "Password saved"
-        return f"Password saved ({when.strftime('%b')} {when.day}, {when.year})"
+        from .pglPostgres import _keychainSavedText
+        return _keychainSavedText(when)
 
     # ++++++++++++++++++++++++++ updateTraitsFromDict +++++++++++++++++++++++++
     def updateTraitsFromDict(self, data, filename=None, typeConverter=None):

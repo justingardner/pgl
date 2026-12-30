@@ -19,6 +19,11 @@ import threading
 #################################################################
 # messages and warnings
 #################################################################
+
+# the list collectWarnings() fills, which can also say whether its warnings are printed
+class _pglCollectedWarnings(list):
+    quiet = False
+
 class pglMessages:
     # Keep track of oneTimeWarnings
     _oneTimeWarnings = set()
@@ -282,11 +287,13 @@ class pglMessages:
     _warningCollectors = threading.local()
 
     @classmethod
-    def collectWarnings(cls):
+    def collectWarnings(cls, quiet=False):
         """
         Context manager that records the warnings shown while it is active (in this
         thread), e.g. to show why a save failed in a dialog. Warnings are still
-        printed as usual. Collectors can be nested; each gets every warning.
+        printed as usual, unless quiet (e.g. a hint looked up in the background,
+        where a database not reached now is no news). Collectors can be nested;
+        each gets every warning, and any quiet one keeps them from printing.
 
         Returns:
             list: filled with the text of each warning as it is shown
@@ -303,7 +310,8 @@ class pglMessages:
         def collecting():
             stack = getattr(cls._warningCollectors, "stack", None)
             if stack is None: stack = cls._warningCollectors.stack = []
-            warnings = []
+            warnings = _pglCollectedWarnings()
+            warnings.quiet = bool(quiet)
             stack.append(warnings)
             try: yield warnings
             finally:
@@ -320,8 +328,10 @@ class pglMessages:
         
         # do not print if the messageType is disabled or verbose is false
         if level < 1 and not cls._shouldPrint(messageType, verbose): return
-        # record it for any active collectWarnings()
-        for warnings in getattr(cls._warningCollectors, "stack", None) or []: warnings.append(str(msg))
+        # record it for any active collectWarnings(), and print it unless one of them is quiet
+        collectors = getattr(cls._warningCollectors, "stack", None) or []
+        for warnings in collectors: warnings.append(str(msg))
+        if any(getattr(warnings, "quiet", False) for warnings in collectors): return
         # get the callerNameDepth
         if callerNameDepth is None: callerNameDepth = 2
         else:

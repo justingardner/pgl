@@ -4020,10 +4020,11 @@ class _pglTraitsDialog(QDialog):
             except Exception as error:
                 # never show what was typed
                 if held[0] and held[0] in str(error):
-                    redacted = type(error)(str(error).replace(held[0], "*********"))
-                    redacted.rejected = getattr(error, "rejected", False)
-                    raise redacted from None
-                raise
+                    error = type(error)(str(error).replace(held[0], "*********"))
+                # whatever went wrong, nothing was set (e.g. a password not saved): the failed label, below the message saying why
+                try: error.rejected = True
+                except AttributeError: pass
+                raise error from None
             finally:
                 held[0] = None
         def finished(ok):

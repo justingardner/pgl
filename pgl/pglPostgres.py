@@ -152,6 +152,14 @@ def _keychainSavedWhen(service, account, readPassword):
     except Exception: return None
 
 
+def _keychainSavedText(when, what="Password"):
+    """The gray text an empty password field shows for _keychainSavedWhen's answer: "Password saved (Dec 30, 2026)", "Password
+    saved" (when not known), or "" (none saved). what names it (e.g. "API key"). The one wording every Store in keychain field uses."""
+    if not when: return ""
+    if when is True: return f"{what} saved"
+    return f"{what} saved ({when:%b} {when.day}, {when:%Y})"
+
+
 ###########################################################################
 # SSH logins with a password saved in the keychain
 ###########################################################################
@@ -584,7 +592,9 @@ class pglPostgresTransport:
             directory = tempfile.mkdtemp(prefix="pgl-ssh-", dir=temporaryRoot)
             controlPath = str(Path(directory) / "control")
             arguments = cls._sshArguments(ssh, postgres)
-            arguments[3:3] = ["-M", "-S", controlPath, "-o", "ControlPersist=no", "-o", "ForkAfterAuthentication=no"]
+            # (no ForkAfterAuthentication=no: without -f ssh stays in the foreground anyway, and OpenSSH before 8.7, e.g. Sherlock's 7.4,
+            # rejects the option, so the tunnel failed there)
+            arguments[3:3] = ["-M", "-S", controlPath, "-o", "ControlPersist=no"]
             arguments.append(postgres.sshHost)
             diagnostic = tempfile.TemporaryFile(mode="w+b")
             process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic)

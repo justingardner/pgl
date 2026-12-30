@@ -1463,6 +1463,9 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
     # =====================================================================
     # This computer's commit
     # =====================================================================
+    # when the uncommitted files were last warned about, by (commit, files)
+    _uncommittedWarned = {}
+
     @classmethod
     def _localCommit(cls, *, warn=False):
         """This checkout's latest commit (HEAD); with warn, warns about code with changes not committed (the run does not have them). None if PGL is not a git checkout here."""
@@ -1475,9 +1478,11 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
             return None
         if warn:
             changed = [line[3:].strip().strip('"') for line in status.splitlines() if line[3:].strip().strip('"').endswith(cls.CODE_SUFFIXES)]
-            if changed:
+            listed = ", ".join(changed)
+            # once for a setup and the verify it ends with (the same files and commit, within a few minutes)
+            if changed and time.monotonic() - pglActionRunnerSSH._uncommittedWarned.get((commit, listed), -1e9) > 300:
+                pglActionRunnerSSH._uncommittedWarned[(commit, listed)] = time.monotonic()
                 # the files, comma separated, set apart by a blank line before and after
-                listed = ", ".join(changed)
                 pglMessages.warning(f"The computer you are working on ({socket.gethostname()}) has PGL files that are not yet committed to the repository:\n\n{listed}\n\n"
                                     f"Runs on other computers use the last commit ({commit[:7]}), so they do not have these changes. "
                                     "If these are required to run the actions in this pipeline, you will need to commit and push the changes to the PGL GitHub repository.", level=1)
@@ -2042,7 +2047,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
         where = (" (local: this is the database's server)" if database.get("local") else " (over the network)") if database.get("ok") else ""
         detail = database.get("detail") or ""
         if database.get("ok"): advice = None
-        elif re.search(r"migration|schema is not up to date", detail, re.IGNORECASE):
+        elif re.search(r"pending migration|schema is not up to date|migrations are incompatible", detail, re.IGNORECASE):
             # reached, but the runner's commit and the database's schema differ: one of them is behind the other
             advice = ("Apply the database's pending migrations (Update schema in the database viewer)" if "not up to date" in detail.lower() else
                       "Commit the PGL with the database's migrations here and run setup() again, so the runner's checkout has them")
@@ -2052,11 +2057,17 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
             server = urlsplit(re.search(r"(ssh|sftp)://\S+", detail).group(0)).hostname or "the database's server"
             advice = (f"Runs on {host} read the database's files on {server} over SSH, logging in there by themselves (no password or Duo to answer): "
                       f"that needs an SSH key on {host} that {server} accepts (its public key in ~/.ssh/authorized_keys on {server}).")
+        elif re.search(r"SSH tunnel failed|SSH exited", detail):
+            # the database's files were read, but the tunnel to its PostgreSQL server was not made
+            advice = f"Runs on {host} could not open the SSH tunnel to the database's server: the message says why."
         elif cls.HANDS_CONNECTION:
             advice = (f"Runs on {host} reach the database with this computer's settings {settingsName!r} and the database password saved here: check that "
                       f"this computer reaches it (pglDatabase.status(settingsName={settingsName!r})), with the password stored (database settings: password, Store in keychain).")
         else: advice = f"Make a settings profile named {settingsName!r} on {host} (pglDatabase settings there) that reaches the database, with its password saved in that computer's keychain."
-        checks.append((bool(database.get("ok")), f"Database (profile {settingsName!r})", detail.splitlines()[0] + where if detail else "not checked", advice))
+        # the first line, and the cause on the next when the first only says the check failed (e.g. "... Migration status is unknown.")
+        lines = [line.strip() for line in detail.splitlines() if line.strip()]
+        shown = (lines[0] + (f" {lines[1]}" if len(lines) > 1 and "is unknown" in lines[0] else "")) if lines else "not checked"
+        checks.append((bool(database.get("ok")), f"Database (profile {settingsName!r})", shown + where, advice))
         if found.get("toolsProblem"): checks.append((False, "External tools", found["toolsProblem"], None))
         for tool in found.get("tools", []):
             name = tool["label"] + (f" ({tool['installation']})" if tool.get("installation") not in (None, "default") else "")
@@ -2470,8 +2481,8 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
     # =====================================================================
     @classmethod
     def setup(cls, host=None, settingsName=None, *, ask=True, partition=None, container=None, **options):
-        """Make or update on Sherlock what runs need, asking before each change (unless ask=False; ask can be a function asking
-        ask(question), returning whether to go ahead): this computer's latest commit (sent over SSH) with its checkout; the container
+        """Make or update on Sherlock what runs need, without asking (each step is needed for runs, and nothing is installed on Sherlock
+        itself; ask is accepted, as the other runners' setup() takes it, but not used): this computer's latest commit (sent over SSH) with its checkout; the container
         runs run in (container: a name in CONTAINERS), downloaded as a Slurm batch job in partition (Sherlock's login nodes are not for
         heavy work) into the group's home, shared with the group; and, for the container with FreeSurfer, your FreeSurfer license, copied
         from this computer. Nothing is installed on Sherlock itself. Then verify(). Returns whether it is ready."""
@@ -2490,7 +2501,7 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
             pglMessages.warning(f"{host} could not be reached over SSH: {pglMessages.formatError(error)}. {cls._sshAdvice(host)}")
             return False
         if not (facts.get("commit") and facts.get("checkout")):
-            if not cls._confirm(ask, f"Send commit {commit[:7]} to {host} and make its checkout in ~/{cls.REMOTE_HOME}/code?"): return again()
+            pglMessages.print(f"  Sending PGL (commit {commit[:7]}) to Sherlock, where runs use it (~/{cls.REMOTE_HOME}/code) …")
             problem = cls._readyCommit(host, commit, facts)
             if problem is not None:
                 pglMessages.warning(problem)
@@ -2502,29 +2513,26 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
             if cls._imagePublished(commit, container) is False:
                 pglMessages.warning(cls._unpublishedAdvice(commit, container))
                 return again()
-            question = (f"Download the {container} container ({cls._imageReference(commit, container)}) into {facts.get('images')} on Sherlock? "
-                        f"It is a Slurm job in partition {partition} that takes a few minutes, longer with FreeSurfer (at most {cls.PULL_TIME}).")
-            if not cls._confirm(ask, question): return again()
+            pglMessages.print(f"  The {container} container goes in {facts.get('images')} on Sherlock: downloading it takes a few minutes, longer with FreeSurfer.")
             code = cls._slurmJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container), str(cls.KEEP_IMAGES), str(cls.KEEP_DAYS)],
                                  f"Downloading the {container} container", partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY)
             if code is None: return False
             if code != 0:
                 pglMessages.warning(f"The {container} container could not be downloaded on {host}: see the output above.")
                 return False
-        if "freesurfer" in cls.CONTAINER_TOOLS[container] and not facts.get("fsLicense"): cls._copyFreeSurferLicense(host, ask)
+        if "freesurfer" in cls.CONTAINER_TOOLS[container] and not facts.get("fsLicense"): cls._copyFreeSurferLicense(host)
         return again()
 
     # =====================================================================
     @classmethod
-    def _copyFreeSurferLicense(cls, host, ask):
-        """Copy this computer's FreeSurfer license (pglFreeSurfer's license file) to Sherlock, where runs read it (pglFreeSurfer.defaultLicenseFile there), asking first."""
+    def _copyFreeSurferLicense(cls, host):
+        """Copy this computer's FreeSurfer license (pglFreeSurfer's license file) to Sherlock, where runs read it (pglFreeSurfer.defaultLicenseFile there)."""
         from .pglExternalTools import pglFreeSurfer
         local = pglFreeSurfer().licenseFile()
         if not local.is_file():
             pglMessages.print(f"  FreeSurfer needs its license on Sherlock ({pglFreeSurfer.defaultLicenseFile}), and this computer has none to copy ({local}). "
                               "Register for one (free: surfer.nmr.mgh.harvard.edu/registration.html) and put it there.")
             return
-        if not cls._confirm(ask, f"Copy your FreeSurfer license ({local}) to {pglFreeSurfer.defaultLicenseFile} on Sherlock, where runs read it?"): return
         target = '"$HOME/' + pglFreeSurfer.defaultLicenseFile.removeprefix("~/") + '"'
         script = f"license={shlex.quote(local.read_text(encoding='utf-8', errors='replace'))}\ntarget={target}\n" + 'mkdir -p "$(dirname "$target")" && (umask 077 && printf "%s" "$license" > "$target") && echo copied\n'
         result = cls._remote(host, script)
@@ -2657,7 +2665,7 @@ class pglActionRunnerSettings(pglTraitSettings):
     username = Unicode("", traitDisplayName="Login name", contingentOn="runsOn", contingentValues=[SSH], contingentHide=True, help="Who logs in there. Empty: the user in Computer, if it names one, else your user name on this computer")
     sunetID = Unicode("", property="username", serialize=False, traitDisplayName="SUNet ID", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Your SUNet ID, the name you log in to Sherlock with (the part of your Stanford email before the @). Filled in with your user name on this computer when Sherlock is chosen; change it if your SUNet ID is different")
     # Store in keychain logs in in a window beside the dialog (buttonWindow; Duo comes up as a dialog there, see pglMessages.attention), saying whether the password worked; the empty field says when one was saved (placeholderFunction)
-    password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonResultLabels=["Password verified", "Password rejected"], placeholderFunction="passwordHint", placeholderOn=["runsOn", "host", "username", "databaseSettings"], contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonNoticeFunction="passwordNotice", buttonResultLabels=["Password verified and saved", "Password not saved"], placeholderFunction="passwordHint", placeholderOn=["runsOn", "host", "username", "databaseSettings"], contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
     container = Enum(list(pglActionRunnerSherlock.CONTAINERS), default_value=pglActionRunnerSherlock.DEFAULT_CONTAINER, traitDisplayName="Container", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="What runs on Sherlock run in, so nothing is installed there: PGL's environment with AFNI (PGL), or the same with FreeSurfer (PGL with FreeSurfer, a larger download). MATLAB is in neither. Setup downloads the one chosen")
     partition = Unicode("normal", section="Slurm", traitDisplayName="Partition", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Slurm partition runs' batch jobs run in (e.g. normal, or your group's)")
     timeLimit = Unicode("12:00:00", traitDisplayName="Time limit", pattern=r"([0-9]+-)?[0-9]{1,3}(:[0-9]{2}){0,2}", patternHint="a time like 2:00:00, or 1-00:00:00 for a day", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Longest a run's batch job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
@@ -2946,6 +2954,18 @@ class pglActionRunnerSettings(pglTraitSettings):
         return ""
 
     # =====================================================================
+    def passwordNotice(self):
+        """What Store in keychain's window says while it checks the password."""
+        try:
+            runnerClass = self.runnerClass()
+            host = runnerClass._resolveHost(self.runnerHost(self._checkWith(), warn=False), self._checkWith(), warn=False)
+            login = runnerClass._login(host) if host else None
+        except Exception:
+            login = None
+        duo = " (approve the Duo push on your phone)" if self.runsOn == self.SHERLOCK else ""
+        return f"Verifying the password: logging in to {login} with it{duo} …" if login else "Verifying the password …"
+
+    # =====================================================================
     def passwordHint(self):
         """What the empty Password field says: "Password saved (date)" when the keychain has a password for this login, else ""."""
         from .pglPostgres import _pglSSHLogin
@@ -2957,8 +2977,8 @@ class pglActionRunnerSettings(pglTraitSettings):
             when = _pglSSHLogin.savedWhen(runnerClass._login(host)) if host else None
         except Exception:
             return ""
-        if when is None: return ""
-        return "Password saved" if when is True else f"Password saved ({when:%b} {when.day}, {when:%Y})"
+        from .pglPostgres import _keychainSavedText
+        return _keychainSavedText(when)
 
     # =====================================================================
     def save(self, filename=None, filesystem=None, filesystemPrefix=None):
