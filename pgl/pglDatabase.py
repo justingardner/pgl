@@ -397,6 +397,10 @@ class pglDatabase(pglAccounts):
     # None, or {"files": {(backendID, objectKey): identity}, "matrices": {(backendID, objectKey): bundle inventory}}
     _verifiedStorage = ContextVar("pglVerifiedStorage", default=None)
 
+    # told how much of a matrix being downloaded into the cache has arrived (_reportingMatrixDownloads): None, or
+    # callable(fraction, description)
+    _matrixDownloadProgress = ContextVar("pglMatrixDownloadProgress", default=None)
+
     # Checkpoint contracts that session export transfers byte for byte: the
     # contracts current saves write for behavioral, MNE, and MRI sessions.
     # Raw roots use the first set and their derived descendants the second.
@@ -16923,7 +16927,8 @@ class pglDatabase(pglAccounts):
     # ++++++++++++++++++++++++++ _cachedMatrixBundle ++++++++++++++++++++++++++
     @staticmethod
     def _cachedMatrixBundle(matrixCache, revisionID, descriptor):
-        """A matrix revision opened from this computer's cache (kept when it was saved here, see _cacheSavedMatrices), or None.
+        """A matrix revision opened from this computer's cache (kept when it was saved here, see _cacheSavedMatrices, or when
+        it was first read, see _downloadMatrixBundle), or None.
 
         matrixCache: (_pglCache, a session's area) of the database it belongs
         to. The kept matrix.json must be the registered descriptor; one that is
@@ -16948,6 +16953,90 @@ class pglDatabase(pglAccounts):
         except Exception as error:
             pglMessages.warning(f"Could not read matrix {revisionID} from the cache ({pglMessages.formatError(error)}); it is read from storage instead.", level=1)
             return None
+
+    # ++++++++++++++++++++++++ _reportingMatrixDownloads +++++++++++++++++++++
+    @classmethod
+    @contextmanager
+    def _reportingMatrixDownloads(cls, progress):
+        """While active, on this thread: progress (callable(fraction, description), e.g. a pglProgress) is told how much of a
+        matrix being downloaded into the cache when it is first read (_downloadMatrixBundle) has arrived."""
+        token = cls._matrixDownloadProgress.set(progress)
+        try: yield
+        finally: cls._matrixDownloadProgress.reset(token)
+
+    # +++++++++++++++++++++++++ _downloadMatrixBundle +++++++++++++++++++++++++
+    @classmethod
+    def _downloadMatrixBundle(cls, matrixCache, filesystem, bundlePath, revisionID, descriptor):
+        """Download a matrix revision's bundle from storage into this computer's cache and open it from there
+        (_cachedMatrixBundle), so it is read without downloading it again; None if it is not kept (it is read from storage).
+
+        matrixCache: (_pglCache, a session's area). Not kept: storage on this
+        computer (read where it is), and a bundle bigger than the cache's
+        limits. The bundle's files are listed in storage, downloaded (on an SSH
+        server in a few compressed streams, not file by file) into an unsaved area of the cache (on its disk, so they are linked, not
+        copied, into the session's folder by addMatrixBundle), checked against
+        the sizes listed, and opened only if its matrix.json is the
+        registered descriptor (the database records no other identity of a
+        matrix's files, so this is the check a read from storage makes).
+        Progress goes to _matrixDownloadProgress. Any failure: a warning and
+        None.
+        """
+        import shutil
+        from fsspec.implementations.local import LocalFileSystem
+        if isinstance(filesystem, LocalFileSystem): return None
+        cache, area = matrixCache
+        progress = cls._matrixDownloadProgress.get()
+        staging = None
+        try:
+            root = filesystem._strip_protocol(bundlePath).rstrip("/")
+            # on an SSH server, one remote command lists it (pglSSHFilesystem.listTree), rather than a few round trips per folder
+            tree = filesystem.listTree(root) if hasattr(filesystem, "listTree") else None
+            files = tree["files"] if tree is not None else {path: info.get("size") for path, info in filesystem.find(root, detail=True).items() if info.get("type") == "file"}
+            listed = {posixpath.relpath(path, root): int(size or 0) for path, size in files.items()}
+            if "matrix.json" not in listed: raise OSError(f"{bundlePath} has no matrix.json.")
+            total = sum(listed.values())
+            limits = cache.limits()
+            limit = min([value for value in (limits.get("sessionLimitBytes"), limits.get("totalLimitBytes")) if value is not None], default=None)
+            if limit is not None and total > limit: return None
+            stagingArea, staging = cache.newUnsavedArea("matrix being downloaded", name="matrixDownload")
+            cache.markSaved(stagingArea)
+            bundle = staging / f"matrix-{revisionID}"
+            description = f"Downloading matrix ({total / 1e6:.1f} MB)"
+            arrived = 0
+            if progress is not None: progress(0.0, description)
+
+            # =================================================================
+            def keep(key, content):
+                """Write one file of the bundle, checked against the size listed."""
+                nonlocal arrived
+                if len(content) != listed[key]: raise OSError(f"{key} arrived with {len(content)} bytes, not the {listed[key]} listed in storage.")
+                target = bundle / key
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+                arrived += len(content)
+                if progress is not None: progress(arrived / max(total, 1), description)
+
+            # in batches of about a fortieth of it (at least 1 MB), so progress moves; matrix.json last: a bundle with one holds
+            # all its files
+            keys = sorted(listed, key=lambda key: (key == "matrix.json", key))
+            batchBytes = max(1 << 20, total // 40)
+            batches, batchSize = [[]], 0
+            for key in keys:
+                if batches[-1] and (key == "matrix.json" or batchSize + listed[key] > batchBytes): batches, batchSize = batches + [[]], 0
+                batches[-1].append(key)
+                batchSize += listed[key]
+            for batch in batches:
+                # on an SSH server, one compressed stream (pglSSHFilesystem.readMany), rather than a few round trips per file
+                contents = filesystem.readMany([f"{root}/{key}" for key in batch], [listed[key] for key in batch]) if hasattr(filesystem, "readMany") else None
+                if contents is None: contents = [filesystem.cat_file(f"{root}/{key}") for key in batch]
+                for key, content in zip(batch, contents): keep(key, content)
+            cache.addMatrixBundle(bundle, area, revisionID)
+        except Exception as error:
+            pglMessages.warning(f"Could not keep matrix {revisionID} in the cache ({pglMessages.formatError(error)}); it is read from storage instead.", level=1)
+            return None
+        finally:
+            if staging is not None: shutil.rmtree(staging, ignore_errors=True)
+        return cls._cachedMatrixBundle(matrixCache, revisionID, descriptor)
 
     # ++++++++++++++++++++++++ _insertMatrixRevision ++++++++++++++++++++++++
     @staticmethod
@@ -17113,9 +17202,10 @@ class pglDatabase(pglAccounts):
         Call matrix.close() after its deferred readers are no longer needed.
         Derived xarray views must not outlive their source matrix's resources.
 
-        matrixCache: (_pglCache, a session's area). A copy kept there when the
-        matrix was saved from this computer (_cachedMatrixBundle) is read
-        instead of storage, with no backend access.
+        matrixCache: (_pglCache, a session's area). A copy kept there (when the
+        matrix was saved from this computer, or read before: _cachedMatrixBundle)
+        is read instead of storage, with no backend access. One not kept there
+        is downloaded into it first (_downloadMatrixBundle).
         """
         from contextlib import ExitStack
         from uuid import UUID
@@ -17159,6 +17249,13 @@ class pglDatabase(pglAccounts):
 
             if cls.encodeRawManifest(storedDescriptor) != cls.encodeRawManifest(descriptor):
                 raise ValueError("Published matrix descriptor differs from its registered metadata.")
+
+            # kept in the cache on its first read, then read from there (with no backend access)
+            if matrixCache is not None:
+                downloaded = cls._downloadMatrixBundle(matrixCache, filesystem, bundlePath, revisionID, descriptor)
+                if downloaded is not None:
+                    resources.close()
+                    return downloaded
 
             matrix = pglStorage._openMatrixPayload(filesystem, bundlePath, storedDescriptor)
 

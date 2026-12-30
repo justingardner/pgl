@@ -3049,21 +3049,23 @@ class pglDerivedProduct:
                       if isinstance(item, dict) and "matrixUUID" in item and "role" in item)
 
     # ================================================================
-    def getMatrix(self, role):
-        """Return a verified matrix attachment (MRI or session) by role or zero-based index."""
+    def getMatrix(self, role, progress=None):
+        """Return a verified matrix attachment (MRI or session) by role or zero-based index. Its values stay lazy; one not read
+        before on this computer is downloaded into the cache as it opens. progress: optional callable(fraction, description),
+        e.g. a pglProgress, told how much of that download has arrived."""
         from numbers import Integral
 
         try:
             if isinstance(role, Integral) and not isinstance(role, bool):
                 roles = self.listMatrices()
                 if 0 <= role < len(roles): role = roles[role]
-            return self._getMatrix(role)
+            return self._getMatrix(role, progress=progress)
         except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
             pglMessages.warning(f"Product matrix could not be resolved: {error}")
             return None
 
     # ================================================================
-    def _getMatrix(self, role):
+    def _getMatrix(self, role, progress=None):
         """Resolve a recorded matrix (MRI or session) using its UUID, provenance, and schema."""
         owner = self._requireOwner()
         self._findProducingAction(owner)
@@ -3080,7 +3082,9 @@ class pglDerivedProduct:
             superseded = self._supersededText(owner)
             if superseded is not None: raise ValueError(f"Matrix {role!r} was released because {superseded}")
             raise ValueError(f"Matrix {role!r} is unavailable. Use listMatrices() or reload the checkpoint containing it.")
-        data = matrix.requireData()
+        from .pglDatabase import pglDatabase
+        # a matrix read for the first time on this computer is downloaded into the cache as it opens (_downloadMatrixBundle)
+        with pglDatabase._reportingMatrixDownloads(progress): data = matrix.requireData()
         if (
             matrix.uuid != declared["matrixUUID"] or matrix.provenance.get("productID") != self.productID
             or matrix.provenance.get("outputRole") != role or list(data.dims) != declared["dimensions"]
@@ -3184,7 +3188,7 @@ class pglDerivedProduct:
         recorded transform composed with the session's (pglMRI.getTransform): scanner and canonical through overlay2scan's scan,
         canonical through orig2canonical for overlay2orig, canonical itself for overlay2canonical)}. None, with a warning saying
         why, when it cannot be read. progress: optional callable(fraction, description), e.g. a pglProgress, told how much has been
-        read while it is (a matrix's chunks, or a file's download)."""
+        read while it is (a matrix's download into the cache, the first time, and its chunks, or a file's download)."""
         try:
             return self._getOverlay(role, progress=progress)
         except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
@@ -3203,7 +3207,7 @@ class pglDerivedProduct:
         if mri is None: raise ValueError(f"Session {getattr(owner, 'sessionID', None)} has no MRI data to place it in.")
         frameNames = None
         if role in self.listMatrices():
-            values = self._getMatrix(role).requireData()
+            values = self._getMatrix(role, progress=progress).requireData()
             if values.dims[0] != "voxel" or len(values.dims) > 2: raise ValueError(f"Matrix {role!r} has dimensions {values.dims}, not voxels (and frames).")
             if len(values.dims) == 2 and values.dims[1] in values.coords: frameNames = [str(value) for value in np.asarray(values.coords[values.dims[1]].values)]
             data = pglProgress.computeArray(values, progress, f"Reading {role}")
