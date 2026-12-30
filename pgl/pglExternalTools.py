@@ -10669,7 +10669,8 @@ class pglNeuropythy(_pglSurferTool):
 
     directory:
         Neuropythy's folder, a Python environment of its own, e.g.
-        ~/proj/neuropythy/0.13.0. Blank checks ~/proj/neuropythy/0.13.0.
+        ~/proj/neuropythy/0.13.0. Blank checks ~/proj/neuropythy/0.13.0, then
+        /opt/neuropythy/0.13.0 (in PGL's runner containers).
 
     install() makes that environment (with this Python's venv, no
     administrator password) and installs neuropythy from PyPI into it.
@@ -10700,18 +10701,28 @@ class pglNeuropythy(_pglSurferTool):
             "type": "path",
             "default": "",
             "label": "Neuropythy folder",
-            "help": "Neuropythy's own Python environment, such as ~/proj/neuropythy/0.13.0. Blank checks ~/proj/neuropythy/0.13.0.",
+            "help": "Neuropythy's own Python environment, such as ~/proj/neuropythy/0.13.0. Blank checks ~/proj/neuropythy/0.13.0, then /opt/neuropythy/0.13.0 (in runner containers).",
         },
     }
 
     release = "0.13.0"
     defaultInstallPath = "~/proj/neuropythy"
+    # where PGL's runner containers have it (container/Dockerfile), checked after defaultInstallPath
+    containerInstallPath = "/opt/neuropythy"
     # the visual areas of the Benson atlas, by their varea number
     bensonAreas = {1: "V1", 2: "V2", 3: "V3", 4: "hV4", 5: "VO1", 6: "VO2", 7: "LO1", 8: "LO2", 9: "TO1", 10: "TO2", 11: "V3b", 12: "V3a"}
 
     # ========================================================================
     @classmethod
     def _installedVersion(cls): return cls.release
+
+    # ========================================================================
+    @classmethod
+    def _homeCandidates(cls):
+        """~/proj/neuropythy/<release>, then /opt/neuropythy/<release> (in PGL's runner containers)."""
+        from pathlib import Path
+
+        return super()._homeCandidates() + [Path(cls.containerInstallPath) / cls.release]
 
     # ========================================================================
     @classmethod

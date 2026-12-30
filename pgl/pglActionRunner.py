@@ -36,6 +36,11 @@ class _pglStartProblem(Exception):
     """A run could not be prepared to start (e.g. its code could not be sent, or its environment made): why, said to whoever started it."""
 
 
+###########################################################################
+class _pglImageNameError(ValueError):
+    """The container image of a commit could not be named (pglActionRunnerSherlock._image): said as it is, not as SSH failing."""
+
+
 class _pglStartCancelled(Exception):
     """A run was cancelled while it was prepared to start."""
 
@@ -1181,6 +1186,8 @@ class pglActionRunnerSSH(pglActionRunner):
             report(f"Preparing {host}: checking what it has")
             try:
                 facts = self._remoteFacts(host, commit, **self._runOptions())
+            except _pglImageNameError as error:
+                raise _pglStartProblem(str(error))
             except Exception as error:
                 raise _pglStartProblem(f"{host} could not be reached over SSH: {pglMessages.formatError(error).rstrip('.')}. {self._sshAdvice(host)}")
             if not (facts.get("commit") and facts.get("checkout")): report(f"Preparing {host}: sending commit {commit[:7]} and making its checkout")
@@ -1288,6 +1295,9 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         pglMessages.print(f"Checking {host} for runs (settings {settingsName!r}, commit {commit[:7]}):")
         try:
             facts = cls._remoteFacts(host, commit, **options)
+        except _pglImageNameError as error:
+            cls._printCheck(False, "Container", str(error), None)
+            return False
         except Exception as error:
             cls._printCheck(False, "SSH", f"{host} could not be reached: {pglMessages.formatError(error)}", cls._sshAdvice(host))
             return False
@@ -2097,9 +2107,10 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     for 12 hours (see _pglSSHLogin), shared by every program here, so a day's work needs one push. Checks made in the background (whether a
     run is alive, its log) never log in: they say nothing until a connection is open.
 
-    Runs run in a container (Apptainer), so nothing is installed on Sherlock: PGL's environment for runs, with AFNI ("PGL"), or the
-    same with FreeSurfer ("PGL with FreeSurfer"); MATLAB is in neither (CONTAINERS; container/Dockerfile). GitHub builds them when what
-    they are built from changes and publishes them (.github/workflows/runnerImages.yml); setup() downloads the one chosen as a Slurm batch
+    Runs run in a container (Apptainer), so nothing is installed on Sherlock: PGL's environment for runs (with dcm2niix, GLMsingle and
+    REMoDNaV) and the external tools container/containers.json lists for it: AFNI ("PGL"), AFNI and FreeSurfer ("PGL with FreeSurfer"),
+    or those of a container made with the runner settings' Make container (containers(); container/Dockerfile). MATLAB is in none.
+    GitHub builds them when what they are built from changes and publishes them (.github/workflows/runnerImages.yml); setup() downloads the one chosen as a Slurm batch
     job (Sherlock's login nodes are not for heavy work) into your group's home ($GROUP_HOME/pgl/images, shared with your group). As with
     pglActionRunnerSSH, the run uses this computer's latest commit of PGL, sent to Sherlock and checked out under ~/.pgl/runner, which the
     container's Python runs. start() submits the run as a batch job (sbatch, with partition, timeLimit, cpus and memory), which runs
@@ -2138,13 +2149,18 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     # a job missing from a listing is gone only if the listing was made this long after its run's record last changed (just before it was
     # submitted), so a job submitted since (e.g. by another program) is not taken for gone
     SUBMIT_SECONDS = 180.0
-    # the containers runs run in (Container, in the runner's settings): each one's image (container/Dockerfile, named by
-    # scripts/makeEnvironments.py's runnerImages()) and the external tools it has (others are not checked as needed)
-    CONTAINERS = {"PGL": "pgl-runner", "PGL with FreeSurfer": "pgl-runner-freesurfer"}
-    CONTAINER_TOOLS = {"PGL": ("dcm2niix", "afni", "glmsingle"), "PGL with FreeSurfer": ("dcm2niix", "afni", "glmsingle", "freesurfer")}
+    # the containers runs run in (Container, in the runner's settings) are listed in CONTAINERS_FILE (containers()), each with its image
+    # (container/Dockerfile, named by scripts/makeEnvironments.py's runnerImages()) and the external tools it has besides those of PGL's
+    # environment, which every container has (ENVIRONMENT_TOOLS); tools a container lacks are not checked as needed
+    CONTAINERS_FILE = "container/containers.json"
+    ENVIRONMENT_TOOLS = ("dcm2niix", "glmsingle", "remodnav")
+    # those of images built before CONTAINERS_FILE (named by scripts/makeEnvironments.py's runnerImages() as they were then)
+    LEGACY_ENVIRONMENT_TOOLS = ("dcm2niix", "glmsingle")
     DEFAULT_CONTAINER = "PGL"
     # where the images are published (.github/workflows/runnerImages.yml): each as a Docker image (<tag>) and as the Apptainer image
-    # made from it (<tag> + SIF_TAG_SUFFIX, an ORAS artifact), which Setup downloads (Sherlock's mksquashfs crashes making these images)
+    # made from it (<tag> + SIF_TAG_SUFFIX, an ORAS artifact), which Setup downloads (Sherlock's mksquashfs crashes making these images).
+    # The workflow publishes to the registry of the GitHub account the repository is in, so a fork builds into its own: images are
+    # downloaded from the registry of this checkout's GitHub remote, else (and for images it has not built) PGL's own (registries())
     IMAGE_REGISTRY = "ghcr.io/justingardner"
     SIF_TAG_SUFFIX = "-sif"
     # in a fix's buttons; and where the SSH key runs use belongs (pglActionRunnerSSH._offerKeyFix)
@@ -2158,7 +2174,7 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     timeLimit = Unicode("12:00:00", help="Longest the job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
     cpus = Int(4, min=1, help="CPUs for the job (Slurm --cpus-per-task)")
     memory = Unicode("32G", help="Memory for the job (Slurm --mem, e.g. 16G)")
-    container = Enum(list(CONTAINERS), default_value=DEFAULT_CONTAINER, help="The container the run runs in: PGL (with AFNI), or PGL with FreeSurfer")
+    container = Unicode(DEFAULT_CONTAINER, help="The container the run runs in, as containers() names them: PGL (with AFNI), PGL with FreeSurfer, or one made with Make container")
     # names the run's batch job (with its runID), set by start()
     _jobToken = None
     # image tags by commit (see _image); Slurm's listings of your jobs by host, (states by job name or None, when listed), and their lock;
@@ -2168,6 +2184,11 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     _slurmLock = threading.Lock()
     _partitions = {}
     PARTITION_SECONDS = 3600.0
+    # registries(), once worked out; the registry each image was found in, by (name, tag) (see _imageRegistry)
+    _registries = None
+    _imageRegistries = {}
+    # the tools of each container's image, by commit (see _imageTools)
+    _imageToolsByCommit = {}
 
     # =====================================================================
     def start(self):
@@ -2337,36 +2358,122 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
 
     # =====================================================================
     @classmethod
-    def _image(cls, commit, container=None):
-        """(name, tag) of the image of container (a name in CONTAINERS; None: DEFAULT_CONTAINER) for commit: named as the workflow that
-        builds the images names them (scripts/makeEnvironments.py's runnerImages()). Raises ValueError if it cannot be named."""
+    def containers(cls):
+        """The containers runs can run in, as CONTAINERS_FILE in this checkout lists them, in its order: {name: {"image", "label" (in its
+        images' tags; "" for none), "tools": the external tools it has (ENVIRONMENT_TOOLS, then those it lists)}}. The Make container
+        button in the runner settings (pglActionRunnerSettingsList.makeContainer) adds to it."""
+        try: entries = json.loads((Path(__file__).resolve().parents[1] / cls.CONTAINERS_FILE).read_text(encoding="utf-8"))["containers"]
+        except (OSError, ValueError, KeyError, TypeError): entries = []
+        containers = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("name") or not entry.get("image"): continue
+            containers[entry["name"]] = {"image": entry["image"], "label": entry.get("label", ""), "tools": cls.ENVIRONMENT_TOOLS + tuple(tool for tool in entry.get("tools", []) if tool not in cls.ENVIRONMENT_TOOLS)}
+        return containers or {cls.DEFAULT_CONTAINER: {"image": "pgl-runner", "label": "", "tools": cls.ENVIRONMENT_TOOLS + ("afni",)}}
+
+    # =====================================================================
+    @classmethod
+    def containerTools(cls, container=None):
+        """The external tools container (a name containers() lists; None: DEFAULT_CONTAINER) has; only PGL's environment's if it is not listed."""
+        return cls.containers().get(container or cls.DEFAULT_CONTAINER, {}).get("tools", cls.ENVIRONMENT_TOOLS)
+
+    # =====================================================================
+    @classmethod
+    def _imageTools(cls, commit, container=None):
+        """The external tools the container's image for commit has, as it was built (an image built before container/containers.json has
+        no REMoDNaV: LEGACY_ENVIRONMENT_TOOLS); containerTools(container) if the image cannot be named."""
+        try: cls._image(commit, container)
+        except ValueError: return cls.containerTools(container)
+        return pglActionRunnerSherlock._imageToolsByCommit[commit].get(container or cls.DEFAULT_CONTAINER, cls.containerTools(container))
+
+    # =====================================================================
+    @classmethod
+    def _environmentDefinition(cls):
+        """This checkout's ENVIRONMENT_DEFINITION (scripts/makeEnvironments.py), loaded as a module: what names the images
+        (runnerImages()) and the tools container/Dockerfile can install (RUNNER_TOOLS)."""
         import importlib.util
-        if container not in (None, *cls.CONTAINERS): raise ValueError(f"There is no container {container!r} for Sherlock; there are {', '.join(map(repr, cls.CONTAINERS))}.")
+        spec = importlib.util.spec_from_file_location("_pglEnvironmentDefinition", Path(__file__).resolve().parents[1] / cls.ENVIRONMENT_DEFINITION)
+        definition = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(definition)
+        return definition
+
+    # =====================================================================
+    @classmethod
+    def _image(cls, commit, container=None):
+        """(name, tag) of the image of container (a name containers() lists; None: DEFAULT_CONTAINER) for commit: named as the workflow
+        that builds the images names them (scripts/makeEnvironments.py's runnerImages(), from CONTAINERS_FILE at commit). Raises
+        _pglImageNameError (a ValueError) if it cannot be named (e.g. a container added since commit)."""
+        container = container or cls.DEFAULT_CONTAINER
         tags = pglActionRunnerSherlock._imageTags.get(commit)
         if tags is None:
             root = Path(__file__).resolve().parents[1]
-            spec = importlib.util.spec_from_file_location("_pglEnvironmentDefinition", root / cls.ENVIRONMENT_DEFINITION)
-            definition = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(definition)
-            tags = pglActionRunnerSherlock._imageTags[commit] = {name: tag for name, _, tag in definition.runnerImages(commit, root=root)}
-        name = cls.CONTAINERS[container or cls.DEFAULT_CONTAINER]
-        return name, tags[name]
+            try: images = cls._environmentDefinition().runnerImages(commit, root=root)
+            except (ValueError, OSError, ImportError, AttributeError, SyntaxError) as error: raise _pglImageNameError(str(error)) from error
+            tags = pglActionRunnerSherlock._imageTags[commit] = {image["container"]: (image["image"], image["tag"]) for image in images}
+            pglActionRunnerSherlock._imageToolsByCommit[commit] = {image["container"]: (cls.LEGACY_ENVIRONMENT_TOOLS if image.get("legacy") else cls.ENVIRONMENT_TOOLS) + tuple(image["tools"]) for image in images}
+        if container not in tags:
+            raise _pglImageNameError(f"Commit {commit[:7]} has no container {container!r} ({cls.CONTAINERS_FILE} there lists {', '.join(map(repr, tags)) or 'none'})"
+                             + (": commit and push it (Make container offers to), and GitHub builds it." if container in cls.containers() else "."))
+        return tags[container]
+
+    # =====================================================================
+    @classmethod
+    def registries(cls):
+        """The registries images are downloaded from, in the order they are tried: that of the GitHub account this checkout's remote is in
+        (the one its branch pushes to, else origin; e.g. ghcr.io/alice for github.com/alice/pgl), where the workflow builds them when
+        that is a fork, then PGL's own (IMAGE_REGISTRY), whose images a fork can use too (tags name what an image is built from, so the
+        same files give the same tag). Just IMAGE_REGISTRY when the remote is not on GitHub."""
+        if pglActionRunnerSherlock._registries is None:
+            root = Path(__file__).resolve().parents[1]
+
+            def git(*arguments):
+                try: return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=15).stdout.strip()
+                except (OSError, subprocess.TimeoutExpired): return ""
+
+            upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+            remote = upstream.split("/", 1)[0] if "/" in upstream else "origin"
+            match = re.search(r"github\.com[:/]+([A-Za-z0-9-]+)/", git("remote", "get-url", remote))
+            own = f"ghcr.io/{match.group(1).lower()}" if match else None
+            pglActionRunnerSherlock._registries = list(dict.fromkeys([registry for registry in (own, cls.IMAGE_REGISTRY) if registry]))
+        return pglActionRunnerSherlock._registries
+
+    # =====================================================================
+    @classmethod
+    def _imageRegistry(cls, commit, container=None):
+        """The registry the container's image for commit is downloaded from: the first of registries() that has it (asked over HTTPS;
+        remembered once found), else the first (where it is built once the commit is pushed)."""
+        name, tag = cls._image(commit, container)
+        registries = cls.registries()
+        found = pglActionRunnerSherlock._imageRegistries.get((name, tag))
+        if found is not None: return found
+        for registry in registries:
+            if cls._publishedAt(f"{registry}/{name}:{tag}{cls.SIF_TAG_SUFFIX}") is True:
+                pglActionRunnerSherlock._imageRegistries[(name, tag)] = registry
+                return registry
+        return registries[0]
 
     # =====================================================================
     @classmethod
     def _imageReference(cls, commit, container=None):
-        """Where the Apptainer image of the container for commit is published (downloaded with oras://): registry/name:tag-sif."""
+        """Where the Apptainer image of the container for commit is published (downloaded with oras://): registry/name:tag-sif, in the
+        registry _imageRegistry() chooses."""
         name, tag = cls._image(commit, container)
-        return f"{cls.IMAGE_REGISTRY}/{name}:{tag}{cls.SIF_TAG_SUFFIX}"
+        return f"{cls._imageRegistry(commit, container)}/{name}:{tag}{cls.SIF_TAG_SUFFIX}"
 
     # =====================================================================
     @classmethod
     def _imagePublished(cls, commit, container=None):
         """Whether the container's image for commit (_imageReference) can be downloaded without logging in (True), cannot (False: not
-        built yet, or its package is not public), or None if that cannot be told from here (e.g. no network). Asked of the registry over HTTPS."""
+        built yet, or its package is not public), or None if that cannot be told from here (e.g. no network)."""
+        return cls._publishedAt(cls._imageReference(commit, container))
+
+    # =====================================================================
+    @staticmethod
+    def _publishedAt(reference):
+        """Whether the image at reference (registry/name:tag) can be downloaded without logging in (True), cannot (False), or None if
+        that cannot be told from here. Asked of the registry over HTTPS."""
         import urllib.error
         import urllib.request
-        repository, _, tag = cls._imageReference(commit, container).rpartition(":")
+        repository, _, tag = reference.rpartition(":")
         registry, _, path = repository.partition("/")
         accept = ("application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
                   "application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json")
@@ -2383,8 +2490,11 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
     @classmethod
     def _unpublishedAdvice(cls, commit, container=None):
         """What to do when the container's image for commit cannot be downloaded."""
-        return (f"The {container or cls.DEFAULT_CONTAINER} container for commit {commit[:7]} ({cls._imageReference(commit, container)}) cannot be downloaded yet. "
+        registries = cls.registries()
+        where = f" (looked for in {' and '.join(registries)})" if len(registries) > 1 else ""
+        return (f"The {container or cls.DEFAULT_CONTAINER} container for commit {commit[:7]} ({cls._imageReference(commit, container)}) cannot be downloaded yet{where}. "
                 "GitHub builds it (the Runner images workflow, in the repository's Actions) once the commit is pushed to GitHub; with FreeSurfer that takes an hour or more. "
+                "In a fork of PGL, turn on Actions in it first (its Actions tab), once. "
                 "After a container's first build, make its package public, once (on GitHub: the package's settings, Change visibility). Then run Setup again.")
 
     # =====================================================================
@@ -2483,7 +2593,7 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
     def setup(cls, host=None, settingsName=None, *, ask=True, partition=None, container=None, **options):
         """Make or update on Sherlock what runs need, without asking (each step is needed for runs, and nothing is installed on Sherlock
         itself; ask is accepted, as the other runners' setup() takes it, but not used): this computer's latest commit (sent over SSH) with its checkout; the container
-        runs run in (container: a name in CONTAINERS), downloaded as a Slurm batch job in partition (Sherlock's login nodes are not for
+        runs run in (container: a name containers() lists), downloaded as a Slurm batch job in partition (Sherlock's login nodes are not for
         heavy work) into the group's home, shared with the group; and, for the container with FreeSurfer, your FreeSurfer license, copied
         from this computer. Nothing is installed on Sherlock itself. Then verify(). Returns whether it is ready."""
         host = cls._resolveHost(host, settingsName)
@@ -2497,6 +2607,9 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
 
         try:
             facts = cls._remoteFacts(host, commit, container=container)
+        except _pglImageNameError as error:
+            pglMessages.warning(str(error))
+            return False
         except Exception as error:
             pglMessages.warning(f"{host} could not be reached over SSH: {pglMessages.formatError(error)}. {cls._sshAdvice(host)}")
             return False
@@ -2520,7 +2633,7 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
             if code != 0:
                 pglMessages.warning(f"The {container} container could not be downloaded on {host}: see the output above.")
                 return False
-        if "freesurfer" in cls.CONTAINER_TOOLS[container] and not facts.get("fsLicense"): cls._copyFreeSurferLicense(host)
+        if "freesurfer" in cls.containerTools(container) and not facts.get("fsLicense"): cls._copyFreeSurferLicense(host)
         return again()
 
     # =====================================================================
@@ -2567,6 +2680,7 @@ exit 0
         if known is not None: facts["partitions"] = known
         elif facts.get("partitions", "").strip(): cls._partitions[host] = (facts["partitions"], time.monotonic())
         facts["container"] = container
+        facts["containerTools"] = list(cls._imageTools(commit, container))
         if facts.get("image"): facts["env"] = "yes"
         return facts
 
@@ -2591,7 +2705,7 @@ exit 0
             published = cls._imagePublished(commit, container)
             checks.append((False, "Container", f"{container} ({reference}) is not on Sherlock yet",
                            cls._unpublishedAdvice(commit, container) if published is False else "Setup downloads it (a Slurm job of a few minutes, longer with FreeSurfer)."))
-        if "freesurfer" in cls.CONTAINER_TOOLS[container] and not facts.get("fsLicense"):
+        if "freesurfer" in cls.containerTools(container) and not facts.get("fsLicense"):
             checks.append((None, "FreeSurfer license", f"{pglFreeSurfer.defaultLicenseFile} is not on Sherlock", "Setup copies yours there (or set FreeSurfer's license in External tools)."))
         return checks
 
@@ -2611,16 +2725,18 @@ exit 0
     # =====================================================================
     @classmethod
     def _foundChecks(cls, host, settingsName, facts, found):
-        """pglActionRunnerSSH's, with the tools the container does not have (CONTAINER_TOOLS) not counted as needed."""
+        """pglActionRunnerSSH's, with the tools the container does not have (containerTools) not counted as needed."""
         container = facts.get("container") or cls.DEFAULT_CONTAINER
-        has = cls.CONTAINER_TOOLS[container]
+        has = facts.get("containerTools") or cls.containerTools(container)
         labels = {tool["label"]: tool["toolName"] for tool in (found or {}).get("tools", [])}
         checks = []
         for ok, what, detail, fix in super()._foundChecks(host, settingsName, facts, found):
             toolName = next((name for label, name in labels.items() if what == label or what.startswith(f"{label} (")), None)
             if ok is False and toolName is not None and toolName not in has:
-                other = next((name for name, tools in cls.CONTAINER_TOOLS.items() if toolName in tools), None)
-                ok, fix = None, f"Not in the {container} container" + (f": choose {other} (Container, in the runner's settings) for it." if other else ".")
+                other = next((name for name, entry in cls.containers().items() if toolName in entry["tools"] and name != container), None)
+                if toolName in cls.ENVIRONMENT_TOOLS: other = None
+                ok, fix = None, f"Not in the {container} container" + (f": choose {other} (Container, in the runner's settings) for it." if other else
+                                                                         " (built before it was part of PGL's environment: containers built from a newer commit have it)." if toolName in cls.ENVIRONMENT_TOOLS else ".")
             checks.append((ok, what, detail, fix))
         return checks
 
@@ -2634,11 +2750,15 @@ exit 0
     @classmethod
     def _toolAdvice(cls, toolName, facts):
         container = facts.get("container") or cls.DEFAULT_CONTAINER
-        if toolName in cls.CONTAINER_TOOLS[container]:
+        if toolName in (facts.get("containerTools") or cls.containerTools(container)):
             return "It is in the container but did not work there: see why above" + (" (FreeSurfer needs its license on Sherlock: Setup copies yours)" if toolName == "freesurfer" else "") + "."
-        other = next((name for name, tools in cls.CONTAINER_TOOLS.items() if toolName in tools), None)
+        if toolName in cls.ENVIRONMENT_TOOLS:
+            return (f"This {container} container was built before it was part of PGL's environment. Containers built from a newer commit have it "
+                    "(GitHub builds them once that commit is pushed; then Setup).")
+        other = next((name for name, entry in cls.containers().items() if toolName in entry["tools"]), None)
         if other: return f"It is in the {other} container: choose it (Container, in the runner's settings), then Setup."
-        return f"It is not in Sherlock's containers ({', '.join(cls.CONTAINERS)}); runs that need it run elsewhere."
+        if toolName == "matlab": return f"It is not in Sherlock's containers ({', '.join(cls.containers())}): MATLAB is licensed. Runs that need it run elsewhere."
+        return f"It is not in Sherlock's containers ({', '.join(cls.containers())}): make one with it (Make container, in the action runner settings), or run elsewhere."
 
 
 ###########################################################################
@@ -2666,7 +2786,7 @@ class pglActionRunnerSettings(pglTraitSettings):
     sunetID = Unicode("", property="username", serialize=False, traitDisplayName="SUNet ID", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Your SUNet ID, the name you log in to Sherlock with (the part of your Stanford email before the @). Filled in with your user name on this computer when Sherlock is chosen; change it if your SUNet ID is different")
     # Store in keychain logs in in a window beside the dialog (buttonWindow; Duo comes up as a dialog there, see pglMessages.attention), saying whether the password worked; the empty field says when one was saved (placeholderFunction)
     password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonNoticeFunction="passwordNotice", buttonResultLabels=["Password verified and saved", "Password not saved"], placeholderFunction="passwordHint", placeholderOn=["runsOn", "host", "username", "databaseSettings"], contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
-    container = Enum(list(pglActionRunnerSherlock.CONTAINERS), default_value=pglActionRunnerSherlock.DEFAULT_CONTAINER, traitDisplayName="Container", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="What runs on Sherlock run in, so nothing is installed there: PGL's environment with AFNI (PGL), or the same with FreeSurfer (PGL with FreeSurfer, a larger download). MATLAB is in neither. Setup downloads the one chosen")
+    container = Unicode(pglActionRunnerSherlock.DEFAULT_CONTAINER, choicesFunction="containerChoices", traitDisplayName="Container", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="What runs on Sherlock run in, so nothing is installed there: PGL's environment (with dcm2niix, GLMsingle and REMoDNaV) and AFNI (PGL), the same with FreeSurfer (PGL with FreeSurfer, a larger download), or one made with Make container (container/containers.json lists them). MATLAB is in none. Setup downloads the one chosen")
     partition = Unicode("normal", section="Slurm", traitDisplayName="Partition", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Slurm partition runs' batch jobs run in (e.g. normal, or your group's)")
     timeLimit = Unicode("12:00:00", traitDisplayName="Time limit", pattern=r"([0-9]+-)?[0-9]{1,3}(:[0-9]{2}){0,2}", patternHint="a time like 2:00:00, or 1-00:00:00 for a day", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Longest a run's batch job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
     cpus = Int(4, min=1, traitDisplayName="CPUs", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="CPUs for a run's batch job (Slurm --cpus-per-task)")
@@ -2713,6 +2833,11 @@ class pglActionRunnerSettings(pglTraitSettings):
         profiles = [profile for profile in profiles if getattr(profile, "name", "")]
         if sshOnly: profiles = [profile for profile in profiles if pglDatabaseSettings._sshLocation(profile.databasePath) is not None]
         return [profile.name for profile in sorted(profiles, key=lambda profile: not getattr(profile, "isDefault", False))]
+
+    # =====================================================================
+    def containerChoices(self):
+        """The containers runs on Sherlock can run in (pglActionRunnerSherlock.containers()), for the dialog's dropdown."""
+        return list(pglActionRunnerSherlock.containers())
 
     # =====================================================================
     def databaseSettingsChoices(self):
@@ -3018,10 +3143,105 @@ class pglActionRunnerSettingsList(pglTraitSettings):
     """The runner settings, as pgl.actionRunnerSettings() edits them (add, copy, remove, and the default)."""
     settingsList = List(Instance(pglActionRunnerSettings), buttons=True, setDefault=True, settingsListKey="name", traitDisplayName="Choose action runner", help="Where pipeline runs run: add, copy, remove and edit them. The default is the one Run on chooses first.")
 
+    # Make container: a container for runs on Sherlock with the external tools chosen (makeContainer)
+    buttons = [("Make container", "makeContainer")]
+
     # =====================================================================
     def __init__(self, settingsList=None):
         super().__init__()
         self.settingsList = list(settingsList) if settingsList else pglActionRunnerSettings.starters()
+
+    # =====================================================================
+    def makeContainer(self):
+        """Make a container runs on Sherlock can run in, with the external tools chosen in a dialog (pglContainerSettings): it is added to
+        container/containers.json in this checkout of PGL, and then (asking first) committed and pushed to GitHub, which builds it
+        (.github/workflows/runnerImages.yml, about an hour; longer with FreeSurfer). Then choose it as an action runner's Container, for
+        Sherlock, and press Setup, which downloads it. Returns True when the containers changed (so the dialog lists the new one)."""
+        from .pglDialog import pglDialogs
+        sherlock = pglActionRunnerSherlock
+        chosen = pglDialogs.traitsDialog(pglContainerSettings())
+        if chosen is None: return None
+        name = " ".join(chosen.name.split())
+        tools = [toolName for toolName in pglContainerSettings.installableTools() if getattr(chosen, f"{toolName}Tool", False)]
+        containers = sherlock.containers()
+        if not name:
+            pglMessages.warning("The container was not made: give it a name (e.g. PGL with eye tracking). Press Make container again.")
+            return None
+        same = next((other for other in containers if other.casefold() == name.casefold()), None)
+        if same is not None:
+            pglMessages.warning(f"The container was not made: there is a container named {same!r} already. Press Make container again and choose another name.")
+            return None
+        twin = next((other for other, entry in containers.items() if set(entry["tools"]) == set(sherlock.ENVIRONMENT_TOOLS) | set(tools)), None)
+        if twin is not None:
+            pglMessages.warning(f"The container was not made: {twin!r} has those tools already. Choose it as the action runner's Container instead.")
+            return None
+        if "neuropythy" in tools and "freesurfer" not in tools:
+            pglMessages.warning("The container was not made: Neuropythy needs FreeSurfer (it carries atlases from FreeSurfer's fsaverage). Press Make container again and choose FreeSurfer too.")
+            return None
+        root = Path(__file__).resolve().parents[1]
+        path = root / sherlock.CONTAINERS_FILE
+        try:
+            listing = json.loads(path.read_text(encoding="utf-8"))
+            listing["containers"].append({"name": name, "image": "pgl-runner", "label": re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:40] or "custom", "tools": tools})
+            path.write_text(json.dumps(listing, indent=2) + "\n", encoding="utf-8")
+        except (OSError, ValueError, KeyError, AttributeError) as error:
+            pglMessages.warning(f"The container was not made: {path} could not be read and changed ({pglMessages.formatError(error)}). Is this a checkout of PGL's repository?")
+            return None
+        toolText = ", ".join(tools) or "no tools besides PGL's environment"
+        pglMessages.print(f"Added the container {name!r} ({toolText}) to {path}.")
+        self._offerContainerPush(root, name, toolText)
+        return True
+
+    # =====================================================================
+    @staticmethod
+    def _offerContainerPush(root, name, toolText):
+        """Offer to commit container/containers.json (only it) in root and push it to GitHub, which builds the container; say what happened."""
+        from .pglDialog import pglDialogs
+        relative = pglActionRunnerSherlock.CONTAINERS_FILE
+        # git never asks for a password here (there is no terminal to type it in): it fails instead, saying why
+        environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        environment.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+
+        def git(*arguments, timeout=60):
+            try: return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=timeout, env=environment)
+            except (OSError, subprocess.TimeoutExpired) as error: return subprocess.CompletedProcess(arguments, 1, "", pglMessages.formatError(error))
+
+        later = (f"Until it is committed and pushed, Sherlock cannot use it: commit {relative} and push it to GitHub "
+                 f"(git -C {root} commit --only {relative} && git -C {root} push), and GitHub builds it.")
+        branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
+        if not branch or branch == "HEAD" or not upstream:
+            pglMessages.warning(f"The container {name!r} was added to {relative}, but {root} is not on a branch that pushes to GitHub, so it was not committed. {later}")
+            return
+        fetched = git("fetch", "--quiet", timeout=120)
+        behind = git("rev-list", "--count", "HEAD..@{u}").stdout.strip()
+        ahead = git("rev-list", "--count", "@{u}..HEAD").stdout.strip()
+        if fetched.returncode == 0 and behind not in ("", "0"):
+            pglMessages.warning(f"The container {name!r} was added to {relative}, but this checkout is {behind} commit(s) behind {upstream}, so it was not pushed. "
+                                f"Pull first (git -C {root} pull), then commit and push it. {later}")
+            return
+        details = (f"This commits only {relative} (the container {name!r}: {toolText}) on {branch} and pushes it to {upstream}. "
+                   "GitHub then builds the container (the Runner images workflow, in the repository's Actions): about an hour, longer with FreeSurfer. "
+                   "Then choose it as the Container of an action runner for Sherlock and press Setup, which downloads it.")
+        if ahead not in ("", "0"): details += f"\n\nThis checkout has {ahead} other commit(s) not on GitHub yet: pushing sends them too."
+        if fetched.returncode != 0: details += f"\n\nGitHub could not be reached to compare ({(fetched.stderr or '').strip()}): pushing may fail."
+        if pglDialogs.confirm(f"Commit and push the {name} container to GitHub?", "Make container", details=details, confirmButtonText="Commit and push") is not True:
+            pglMessages.print(f"The container {name!r} was not committed. {later}")
+            return
+        committed = git("commit", "--only", "-m", f"Runner containers: {name} ({toolText}), made with Make container", "--", relative)
+        if committed.returncode != 0:
+            pglMessages.warning(f"{relative} could not be committed: {(committed.stderr or committed.stdout).strip()}. {later}")
+            return
+        commit = git("rev-parse", "--short", "HEAD").stdout.strip()
+        pushed = git("push", timeout=180)
+        if pushed.returncode != 0:
+            pglMessages.warning(f"Commit {commit} (the container {name!r}) was made, but could not be pushed to {upstream}: {(pushed.stderr or pushed.stdout).strip()}. "
+                                f"Push it (git -C {root} push), and GitHub builds the container.")
+            return
+        message = (f"Pushed commit {commit} (the container {name!r}: {toolText}) to {upstream}. GitHub is building it (the Runner images workflow, in the "
+                   "repository's Actions): about an hour, longer with FreeSurfer. Then choose it as the Container of an action runner for Sherlock and press Setup.")
+        pglMessages.print(message)
+        pglDialogs.alert(f"The {name} container is being built", "Make container", details=message, copyText=None)
 
 
 ###########################################################################
@@ -3151,6 +3371,45 @@ def _externalToolsListClass():
 
 
 pglExternalToolsList = _externalToolsListClass()
+
+
+# =========================================================================
+def _containerSettingsClass():
+    """The class of Make container's dialog (pglContainerSettings, see pglActionRunnerSettingsList.makeContainer): the container's name
+    and a check for each external tool registered (pglExternalTool.registeredTools). Those of PGL's environment, which every container
+    has, are checked and cannot be changed; those container/Dockerfile cannot install (MATLAB, which is licensed, and FastSurfer, which
+    PGL runs only on Apple-silicon Macs) cannot be chosen. Made once, as this module is imported, so the dialog's own process makes the
+    same class."""
+    from .pglExternalTools import pglExternalTool
+    sherlock = pglActionRunnerSherlock
+    # why a tool cannot be chosen (the rest container/Dockerfile cannot install)
+    unavailable = {"matlab": "MATLAB is licensed, so it is in no container", "fastsurfer": "PGL runs FastSurfer only on Apple-silicon Macs (FreeSurfer runs everywhere)"}
+    notes = {"freesurfer": " A larger container (about 10 GB more). Runs read its license on Sherlock (Setup copies yours).",
+             "neuropythy": " It needs FreeSurfer (its fsaverage): choose FreeSurfer too.", "afni": " AFNI's own build for Rocky Linux 8."}
+    # (none, where PGL is not a checkout of its repository: there is no Dockerfile to build from)
+    try: installable = tuple(sherlock._environmentDefinition().RUNNER_TOOLS)
+    except (OSError, ImportError, AttributeError, SyntaxError): installable = ()
+    namespace = {"__module__": __name__, "__qualname__": "pglContainerSettings", "okButtonLabel": "Create", "dialogTitle": "Make container",
+                 "__doc__": "Make container's choices: the container's name, and the external tools in it (see pglActionRunnerSettingsList.makeContainer).",
+                 "name": Unicode("", traitDisplayName="Name", help="The container's name, as an action runner's Container lists it (for Sherlock), e.g. PGL with eye tracking"),
+                 "installableTools": classmethod(lambda cls: installable)}
+    # the tools, in three sections: those to choose from; those every container has (checked, fixed); those none can have
+    tools = pglExternalTool.registeredTools()
+    chosen = [name for name in tools if name in installable and name not in sherlock.ENVIRONMENT_TOOLS]
+    always = [name for name in tools if name in sherlock.ENVIRONMENT_TOOLS]
+    never = [name for name in tools if name not in chosen and name not in always]
+    for names, section in ((chosen, "External tools"), (always, "In every container (PGL's environment)"), (never, "Not available")):
+        for number, toolName in enumerate(names):
+            label = tools[toolName].toolLabel or toolName
+            heading = {"section": section} if number == 0 else {}
+            if toolName in always: trait = Bool(True, enabled=False, traitDisplayName=label, help=f"{label} is part of PGL's environment, which every container has", **heading)
+            elif toolName in chosen: trait = Bool(toolName == "afni", traitDisplayName=label, help=f"Put {label} in the container.{notes.get(toolName, '')}", **heading)
+            else: trait = Bool(False, enabled=False, traitDisplayName=label, help=unavailable.get(toolName, f"container/Dockerfile cannot install {label} yet"), **heading)
+            namespace[f"{toolName}Tool"] = trait
+    return type("pglContainerSettings", (pglTraitSettings,), namespace)
+
+
+pglContainerSettings = _containerSettingsClass()
 
 
 ###########################################################################

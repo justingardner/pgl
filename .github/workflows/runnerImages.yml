@@ -1,11 +1,16 @@
-# Build the containers runs on Sherlock run in (container/Dockerfile) and publish them to GitHub's container registry as
-# ghcr.io/<owner>/pgl-runner and ghcr.io/<owner>/pgl-runner-freesurfer, each tagged by what it is built from
+# Build the containers runs on Sherlock run in (container/Dockerfile), one for each container container/containers.json lists, with
+# the external tools it lists, and publish them to GitHub's container registry as ghcr.io/<owner>/<image> (pgl-runner,
+# pgl-runner-freesurfer, or another its entry names), each tagged by what it is built from and the tools it has
 # (python3 scripts/makeEnvironments.py --runner-images, which pglActionRunnerSherlock uses too). Only images whose tag is not
-# published yet are built, so a push that changes nothing they are built from finishes in a minute.
+# published yet are built, so a push that changes nothing they are built from finishes in a minute. Containers added with the
+# action runner settings' Make container (pglActionRunnerSettingsList.makeContainer) are built when that change is pushed.
 #
 # Each is published twice: as a Docker image (<tag>), and as the Apptainer image (.sif) made from it (<tag>-sif, an ORAS artifact;
 # pglActionRunnerSherlock.SIF_TAG_SUFFIX), which is what Sherlock downloads. Made here, not on Sherlock, as Sherlock's mksquashfs
 # crashes (exit status 139) making these images.
+#
+# In a fork of PGL, this builds into the fork's own registry (ghcr.io/<its owner>), which pglActionRunnerSherlock downloads from
+# first (registries()); turn on Actions in the fork first (its Actions tab), once.
 #
 # Sherlock downloads them without logging in to GitHub, so each package must be public: after its first build, open it
 # (the repository's Packages, or github.com/<owner>?tab=packages), Package settings, Change visibility: Public. Once per package.
@@ -44,7 +49,8 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: echo "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
 
-      # each Docker image not published yet, as a line "name target tag" in missing.txt; each Apptainer image, "name tag" in sifs.txt
+      # each Docker image not published yet, as a line "name tag tools" in missing.txt (tools comma separated, "-" for none); each
+      # Apptainer image, "name tag" in sifs.txt
       - name: Find the images to build
         id: plan
         env:
@@ -62,9 +68,9 @@ jobs:
           }
           : > missing.txt; : > sifs.txt
           python3 scripts/makeEnvironments.py --runner-images > images.txt
-          while read -r name target tag; do
-            if published "$owner/$name" "$tag"; then echo "ghcr.io/$owner/$name:$tag is published"
-            else echo "ghcr.io/$owner/$name:$tag is to be built"; echo "$name $target $tag" >> missing.txt; fi
+          while read -r name tag tools; do
+            if published "$owner/$name" "$tag"; then echo "ghcr.io/$owner/$name:$tag ($tools) is published"
+            else echo "ghcr.io/$owner/$name:$tag ($tools) is to be built"; echo "$name $tag $tools" >> missing.txt; fi
             if published "$owner/$name" "$tag-sif"; then echo "ghcr.io/$owner/$name:$tag-sif is published"
             else echo "ghcr.io/$owner/$name:$tag-sif is to be made"; echo "$name $tag" >> sifs.txt; fi
           done < images.txt
@@ -87,16 +93,16 @@ jobs:
           sudo systemctl start docker
           df -h / /mnt
 
-      # built in turn, so the image with FreeSurfer reuses the layers of the one without
+      # built in turn, so each reuses the layers of PGL's environment the first one built
       - name: Build and publish
         if: steps.plan.outputs.build == 'true'
         run: |
           set -euo pipefail
           owner="${GITHUB_REPOSITORY_OWNER,,}"
-          while read -r name target tag; do
+          while read -r name tag tools; do
             image="ghcr.io/$owner/$name:$tag"
-            echo "::group::Build $image (target $target)"
-            docker build --file container/Dockerfile --target "$target" --build-arg "SOURCE=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --tag "$image" .
+            echo "::group::Build $image (tools: $tools)"
+            docker build --file container/Dockerfile --target pgl --build-arg "TOOLS=$tools" --build-arg "SOURCE=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --tag "$image" .
             echo "::endgroup::"
             docker push "$image"
             echo "Published $image"

@@ -406,6 +406,70 @@ def _pglSlideWindow(window, targetX, holder, onFinished=None):
     return animation
 
 
+class _pglAttentionBox(QObject):
+    """
+    Shows pglMessages.attention (something someone must do now, e.g. approve a Duo push on their phone) as a dialog in front of
+    window, from any thread: handler is what pglMessages.setAttentionHandler takes, in the thread that does the work. The dialog
+    says text large and bold, and that it closes by itself, which it does when attention's block ends (or it can be dismissed).
+    Made in the GUI thread. The run output window (_pglRunOutputDialog: Verify, Setup, Store in keychain) and the database
+    viewer's starting of runs (pglDatabaseViewer.startRun) show it the same way.
+    """
+    shown = Signal(str, object)
+    ended = Signal(object)
+    # the text's size (points; the line under it 8 smaller) and color
+    FONT_SIZE, COLOR = 22, "#3fb950"
+
+    # ================================================================
+    def __init__(self, window, title, onTop=None):
+        """window: the window it is in front of; title: its title; onTop: a function saying whether it stays on top of other windows (None: no)."""
+        super().__init__(window)
+        self.window, self.title, self.onTop = window, title, onTop or (lambda: False)
+        self.shown.connect(self._show)
+        self.ended.connect(self._end)
+
+    # ================================================================
+    def handler(self, text):
+        """pglMessages.attention in a thread: show text, returning the function that closes it (None if the window is gone)."""
+        token = {}
+        if not self._emit(self.shown, text, token): return None
+        return lambda: self._emit(self.ended, token)
+
+    # ================================================================
+    def _emit(self, signal, *values):
+        """Emit from the thread, unless the window is gone."""
+        try:
+            import shiboken6
+            if not shiboken6.isValid(self): return False
+        except ImportError:
+            pass
+        try:
+            signal.emit(*values)
+            return True
+        except RuntimeError:
+            return False
+
+    # ================================================================
+    def _show(self, text, token):
+        import html
+        box = QMessageBox(self.window)
+        box.setWindowTitle(self.title)
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(f"<p style='font-size: {self.FONT_SIZE}pt; font-weight: bold; color: {self.COLOR};'>{html.escape(text)}</p>"
+                    f"<p style='font-size: {self.FONT_SIZE - 8}pt;'>This closes by itself when it is done.</p>")
+        box.setStandardButtons(QMessageBox.StandardButton.Close)
+        box.button(QMessageBox.StandardButton.Close).setText("Dismiss")
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        if self.onTop(): box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
+        box.show()
+        box.raise_()
+        token["box"] = box
+
+    # ================================================================
+    def _end(self, token):
+        box = token.get("box")
+        if box is not None and box.isVisible(): box.done(0)
+
+
 class _pglRunOutputDialog(QDialog):
     """
     Runs function(ask=...) in a background thread and shows what it prints as it goes (what an
@@ -438,8 +502,6 @@ class _pglRunOutputDialog(QDialog):
     # rows of one symbol pglMessages prints around a warning or emphasized message (pglMessages.rule), and the color of what is inside
     RULES = (("❌", FAILED_COLOR), ("⚠️", MINOR_COLOR), ("✅", OK_COLOR), ("+=", None), ("=", None))
     printed = Signal(str)
-    attentionShown = Signal(str, object)
-    attentionEnded = Signal(object)
     fixShown = Signal(str, str, str, object)
     asked = Signal(str, object)
     finished = Signal(object, str)
@@ -492,8 +554,8 @@ class _pglRunOutputDialog(QDialog):
         self.printed.connect(self._append)
         self.asked.connect(self._ask)
         self.finished.connect(self._done)
-        self.attentionShown.connect(self._showAttention)
-        self.attentionEnded.connect(self._endAttention)
+        # pglMessages.attention in the thread: a dialog in front (_pglAttentionBox)
+        self.attention = _pglAttentionBox(self, title, onTop=lambda: self.onTop)
         self.fixShown.connect(self._showFix)
         self.fixes = []
         _pglThreadOutput.install()
@@ -517,7 +579,7 @@ class _pglRunOutputDialog(QDialog):
         def work():
             _pglThreadOutput.route(self._emitPrinted)
             pglMessages.setThreadWidth(lambda: self.columns)
-            pglMessages.setAttentionHandler(self._attentionFromThread)
+            pglMessages.setAttentionHandler(self.attention.handler)
             pglMessages.setFixHandler(self._fixFromThread)
             try:
                 result, problem = function(ask=self._askFromThread), ""
@@ -636,34 +698,6 @@ class _pglRunOutputDialog(QDialog):
         cursor.insertText(line + "\n", textFormat)
         self.output.setTextCursor(cursor)
         self.output.ensureCursorVisible()
-
-    # ================================================================
-    def _attentionFromThread(self, text):
-        """pglMessages.attention in the thread: a dialog in front saying text, closed (by the function returned) when its block ends."""
-        token = {}
-        if not self._emit(self.attentionShown, text, token): return None
-        return lambda: self._emit(self.attentionEnded, token)
-
-    # ================================================================
-    def _showAttention(self, text, token):
-        import html
-        box = QMessageBox(self)
-        box.setWindowTitle(self.title)
-        box.setTextFormat(Qt.TextFormat.RichText)
-        box.setText(f"<p style='font-size: {self.FONT_SIZE + 8}pt; font-weight: bold; color: {self.OK_COLOR};'>{html.escape(text)}</p>"
-                    f"<p style='font-size: {self.FONT_SIZE}pt;'>This closes by itself when it is done.</p>")
-        box.setStandardButtons(QMessageBox.StandardButton.Close)
-        box.button(QMessageBox.StandardButton.Close).setText("Dismiss")
-        box.setWindowModality(Qt.WindowModality.NonModal)
-        if self.onTop: box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
-        box.show()
-        box.raise_()
-        token["box"] = box
-
-    # ================================================================
-    def _endAttention(self, token):
-        box = token.get("box")
-        if box is not None and box.isVisible(): box.done(0)
 
     # ================================================================
     def _fixFromThread(self, title, text, commands, actions):

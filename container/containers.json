@@ -1,0 +1,20 @@
+{
+  "about": "The containers runs on Sherlock can run in (pglActionRunnerSherlock.containers()), each PGL's environment for runs (with dcm2niix, GLMsingle and REMoDNaV) plus the external tools listed (installed by container/Dockerfile: afni, freesurfer, edf2asc, neuropythy). Make container (in the action runner settings) adds one. GitHub builds each (.github/workflows/runnerImages.yml) and publishes it as image:tag, its tag named by scripts/makeEnvironments.py's runnerImages() (label-hash when it has a label, so containers made later share the public pgl-runner package).",
+  "containers": [
+    {
+      "name": "PGL",
+      "image": "pgl-runner",
+      "tools": [
+        "afni"
+      ]
+    },
+    {
+      "name": "PGL with FreeSurfer",
+      "image": "pgl-runner-freesurfer",
+      "tools": [
+        "afni",
+        "freesurfer"
+      ]
+    }
+  ]
+}

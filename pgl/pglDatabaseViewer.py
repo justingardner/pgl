@@ -11360,8 +11360,12 @@ class pglDatabaseViewer(QDialog):
         It shows at once as a box, "Preparing: <name>" (name: the pipeline's), the viewer's own record of it until the run's own is read,
         which is as soon as the runner has recorded it (actionRunRecorded), then every few seconds while it starts. Nothing pops up: if it
         does not start, its box says so (red, the reason in its details); what was said when it started (e.g. that it runs code not
-        committed) is in its details. what, where: what it runs and on what (None: what says), for what is said if it does not start."""
+        committed) is in its details. Only something to do now pops up: approving a Duo push, when starting it logs in to Sherlock
+        (pglMessages.attention, shown as Verify and Setup show it: _pglAttentionBox). what, where: what it runs and on what (None:
+        what says), for what is said if it does not start."""
+        from .pglDialog import _pglAttentionBox
         generation, settingsName = self.sessionGeneration, self.databaseName()
+        attention = _pglAttentionBox(self, f"Starting {name or what}")
         runnerName = runner.name if runner is not None else "this computer"
         self.preparingCount += 1
         token = -self.preparingCount
@@ -11383,6 +11387,7 @@ class pglDatabaseViewer(QDialog):
 
         def start():
             from .pglActionRunner import pglActionRunnerLocal
+            pglMessages.setAttentionHandler(attention.handler)
             with pglMessages.collectWarnings() as warnings:
                 try:
                     started = pglActionRunnerLocal(settingsName=settingsName, **settings) if runner is None else runner.runner(settingsName=settingsName, **settings)
@@ -11391,6 +11396,8 @@ class pglDatabaseViewer(QDialog):
                 except Exception as error:
                     runID = None
                     pglMessages.warning(pglMessages.formatError(error))
+                finally:
+                    pglMessages.setAttentionHandler(None)
             # said without the "(pglActionRunner:start)" each warning begins with
             said = [re.sub(r"^\(.*?\)\s*", "", warning) for warning in warnings]
             if runID is None:

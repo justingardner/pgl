@@ -101,6 +101,8 @@ MRI_PIP = [
     "flywheel-sdk",
     "fracridge",
     "GLMsingle @ git+https://github.com/cvnlab/GLMsingle.git",
+    # eye-movement events from gaze (pglREMoDNaV), the version PGL was checked with
+    "remodnav==1.1.2",
     "labjack-ljm",
     "pypng",
 ]
@@ -154,47 +156,72 @@ def renderEnvironment(*, omit=()):
 # ========================================================================
 # The container images runs on Sherlock run in (container/Dockerfile)
 # ========================================================================
-# what the images are built from: a change to any of these (in a commit) makes new images, with new tags
-RUNNER_IMAGE_DEFINITION = ["container", "install.py", "scripts/makeEnvironments.py"]
-# each image: its name, the Dockerfile stage (target) it is built from, and whether it has FreeSurfer
-RUNNER_IMAGES = [("pgl-runner", "pgl", False), ("pgl-runner-freesurfer", "pgl-freesurfer", True)]
+# what every image is built from: a change to any of these (in a commit) makes new images, with new tags
+RUNNER_IMAGE_DEFINITION = ["container/Dockerfile", "install.py", "scripts/makeEnvironments.py"]
+# the containers, each with its image and the external tools container/Dockerfile installs in it (pglActionRunnerSherlock.containers())
+RUNNER_CONTAINERS = "container/containers.json"
+# the tools container/Dockerfile can install (its TOOLS), and those whose version (read from PGL's code at the commit) is part of the tag
+RUNNER_TOOLS = ("afni", "freesurfer", "edf2asc", "neuropythy")
+VERSIONED_TOOLS = {"freesurfer": ("pglFreeSurfer", "version"), "neuropythy": ("pglNeuropythy", "release")}
 
 
 # ========================================================================
 def runnerImages(commit="HEAD", root=ROOT):
-    """The runner images of a commit of the git checkout root: [(name, Dockerfile target, tag)]. Each tag is a hash of what the image
-    is built from: the git objects of RUNNER_IMAGE_DEFINITION at commit and, for an image with FreeSurfer, the FreeSurfer version PGL
-    uses there (pglFreeSurfer.version). pglActionRunnerSherlock and the workflow that builds the images (.github/workflows/runnerImages.yml,
-    with --runner-images) both name images with this, so they agree."""
+    """The runner images of a commit of the git checkout root: one dict for each container in RUNNER_CONTAINERS, {"container": its name,
+    "image", "tag", "tools": the external tools container/Dockerfile installs in it (its TOOLS)}. Each tag is a hash of what that image
+    is built from: the git objects of RUNNER_IMAGE_DEFINITION at commit, its tools and the versions PGL uses there of those in
+    VERSIONED_TOOLS (so adding a container changes no other's tag), after its label if it has one. pglActionRunnerSherlock and the
+    workflow that builds the images (.github/workflows/runnerImages.yml, with --runner-images) both name images with this, so they agree."""
     def git(*arguments):
         result = subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=60)
         if result.returncode != 0: raise ValueError(f"The runner images could not be named from commit {commit} ({' '.join(arguments)}: {result.stderr.strip()}): it predates them, or is not in {root}.")
         return result.stdout
 
+    # a commit from before RUNNER_CONTAINERS: its two images, named as they were then (a hash of the container folder's, install.py's and
+    # this file's objects and, with FreeSurfer, its version), so images built then are still found
+    listed = subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{commit}:{RUNNER_CONTAINERS}"], capture_output=True, timeout=60).returncode == 0
+    if not listed:
+        objects = [git("rev-parse", f"{commit}:{path}").strip() for path in ["container", "install.py", "scripts/makeEnvironments.py"]]
+        version = classConstant(git("show", f"{commit}:pgl/pglExternalTools.py"), "pglFreeSurfer", "version")
+        # (and its environment then had no REMoDNaV: "legacy" says so)
+        return [{"container": name, "image": image, "tag": hashlib.sha256("\n".join(objects + ([f"freesurfer {version}"] if "freesurfer" in tools else [])).encode("utf-8")).hexdigest()[:12], "tools": tools, "legacy": True}
+                for name, image, tools in (("PGL", "pgl-runner", ["afni"]), ("PGL with FreeSurfer", "pgl-runner-freesurfer", ["afni", "freesurfer"]))]
     objects = [git("rev-parse", f"{commit}:{path}").strip() for path in RUNNER_IMAGE_DEFINITION]
+    containers = json.loads(git("show", f"{commit}:{RUNNER_CONTAINERS}"))["containers"]
+    source = None
     images = []
-    for name, target, hasFreeSurfer in RUNNER_IMAGES:
-        parts = objects + ([f"freesurfer {freeSurferVersion(git('show', f'{commit}:pgl/pglExternalTools.py'))}"] if hasFreeSurfer else [])
-        images.append((name, target, hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]))
+    for container in containers:
+        tools = sorted(set(container.get("tools", [])))
+        unknown = [tool for tool in tools if tool not in RUNNER_TOOLS]
+        if unknown: raise ValueError(f"Container {container['name']!r} lists tools container/Dockerfile cannot install: {', '.join(unknown)}.")
+        parts = objects + [f"tools {','.join(tools)}"]
+        for tool in tools:
+            if tool not in VERSIONED_TOOLS: continue
+            if source is None: source = git("show", f"{commit}:pgl/pglExternalTools.py")
+            parts.append(f"{tool} {classConstant(source, *VERSIONED_TOOLS[tool])}")
+        digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]
+        tag = f"{container['label']}-{digest}" if container.get("label") else digest
+        images.append({"container": container["name"], "image": container["image"], "tag": tag, "tools": tools})
     return images
 
 
 # ========================================================================
-def freeSurferVersion(source):
-    """The FreeSurfer version PGL uses (pglFreeSurfer.version), read from the source of pgl/pglExternalTools.py without importing it."""
+def classConstant(source, className, name):
+    """A string constant of a class (e.g. pglFreeSurfer.version), read from the source of pgl/pglExternalTools.py without importing it."""
     for node in ast.parse(source).body:
-        if not (isinstance(node, ast.ClassDef) and node.name == "pglFreeSurfer"): continue
+        if not (isinstance(node, ast.ClassDef) and node.name == className): continue
         for statement in node.body:
-            if isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "version" for target in statement.targets):
+            if isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name) and target.id == name for target in statement.targets):
                 if isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str): return statement.value.value
-    raise ValueError("pglFreeSurfer.version was not found in pgl/pglExternalTools.py.")
+    raise ValueError(f"{className}.{name} was not found in pgl/pglExternalTools.py.")
 
 
 # ========================================================================
 def main():
-    # --runner-images [commit]: the runner images, one "name target tag" line each (for .github/workflows/runnerImages.yml)
+    # --runner-images [commit]: the runner images, one "image tag tools" line each, tools comma separated ("-": none), for
+    # .github/workflows/runnerImages.yml
     if sys.argv[1:2] == ["--runner-images"]:
-        for image in runnerImages(*sys.argv[2:3]): print(*image)
+        for image in runnerImages(*sys.argv[2:3]): print(image["image"], image["tag"], ",".join(image["tools"]) or "-")
         return
     path = ROOT / "pgl.yml"
     contents = renderEnvironment(omit={"macos"})
