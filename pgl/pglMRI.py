@@ -3062,16 +3062,93 @@ class pglMRI(pglActionable, pglHelp):
             pglMessages.message(f"Opening MRI scan {scanNum} in the PGL volume viewer:")
             self.print(scanNum=scanNum)
             items.append(self._viewerItem(scanNum, cacheDirectory=cacheDirectory))
-        return self._openViewerItems(items, self._viewerROIs(), surfaces=self._viewerSurfaces(), title="MRI " + ", ".join(item["name"] for item in items))
+        return self._openViewerItems(items, self._viewerROIs(), surfaces=self._viewerSurfaces(), overlays=self._viewerOverlays(), title="MRI " + ", ".join(item["name"] for item in items))
 
     # =====================================================================
     @staticmethod
-    def _openViewerItems(items, rois, *, title, surfaces=None):
-        """Open pglVolumeViewer on scans (_viewerItem) with ROIs (_viewerROIs) and surfaces (_viewerSurfaces): for viewer() and the database viewer alike."""
+    def _openViewerItems(items, rois, *, title, surfaces=None, overlays=None):
+        """Open pglVolumeViewer on scans (_viewerItem) with ROIs (_viewerROIs), surfaces (_viewerSurfaces) and the products' overlays
+        (_viewerOverlays): for viewer() and the database viewer alike."""
         from .pglVolumeViewer import pglVolumeViewer
 
         return pglVolumeViewer.openFiles([item["view"] for item in items], names=[item["name"] for item in items], sourcePaths=[item["source"] for item in items],
-                                         transforms=[item["transforms"] for item in items], spaces=[item["spaces"] for item in items], rois=rois, surfaces=surfaces, title=title)
+                                         transforms=[item["transforms"] for item in items], spaces=[item["spaces"] for item in items], rois=rois, surfaces=surfaces,
+                                         overlays=overlays, title=title)
+
+    # =====================================================================
+    def getOverlays(self):
+        """Information: The maps the session's products hold that can be drawn over its scans (pglDerivedProduct.listOverlays), e.g. a
+        GLMsingle fit's R², mriNCSNR's ncsnr, or the Benson atlas's polar angle and eccentricity: [{product (pglDerivedProduct, whose
+        getOverlay(role) reads it), productID, productName, productLabel, kind, actionName (the action that made it), actionNum (its
+        history entry), checkpoint (None for this session's products, else the session ID of the checkpoint holding the canonical
+        anatomy, whose maps placed in orig or canonical space are offered too), role, name, label, colormap, range, cutoff,
+        transform (the one recorded: overlay2scan with its scan, overlay2orig or overlay2canonical), shape}], the newest first.
+        Products replaced by a later version are left out.
+
+        Example:
+            overlays = session.mri.getOverlays()
+            overlay = overlays[0]["product"].getOverlay(overlays[0]["role"])
+            overlay["data"].shape, overlay["spaces"]["canonical"]
+        """
+        from .pglPipeline import pglActionStatus, pglDerivedProduct
+
+        sources = [(self._getSession(), None)]
+        try:
+            found = self._canonicalAnatomySession()
+        except Exception as error:
+            pglMessages.warning(f"The canonical anatomy's overlays are not offered: {pglMessages.formatError(error)}", level=1)
+            found = None
+        if found is not None and found[0] is not self._getSession() and found[0].mri is not None: sources.append((found[0], found[0].sessionID))
+        overlays = []
+        for session, checkpoint in sources:
+            for actionNum in range(len(session.actionHistory) - 1, -1, -1):
+                entry = session.actionHistory[actionNum]
+                if entry.actionStatus != pglActionStatus.SUCCESS: continue
+                for record in entry.actionProducts:
+                    if record.get("recordStatus") != "committed": continue
+                    product = pglDerivedProduct(record, owner=session)
+                    declared = product.listOverlays()
+                    # another checkpoint's scans are not this session's: only its maps on the canonical anatomy
+                    if checkpoint is not None: declared = [overlay for overlay in declared if overlay["transform"]["name"] != "overlay2scan"]
+                    if not declared or product._supersededText(session) is not None: continue
+                    for overlay in declared:
+                        overlays.append({"product": product, "productID": product.productID, "productName": product.name, "productLabel": product.label, "kind": product.kind,
+                                         "actionName": entry.actionName, "actionNum": actionNum, "checkpoint": checkpoint, **overlay})
+        return overlays
+
+    # =====================================================================
+    def _viewerOverlays(self):
+        """The products' overlays (getOverlays) for the volume viewer, each read only when it is chosen: [{key (product ID/role),
+        source (the action and product, for the viewer's list of where overlays come from), name, label, colormap, range, cutoff,
+        checkpoint, placement (what its recorded transform places it by, e.g. "scan 8's voxels"), load (reads it: getOverlay's data, frameNames and spaces; raises ValueError saying why it cannot)}]. Another
+        checkpoint's are placed only in canonical space, its scanner space not being this session's."""
+        overlays = []
+        try:
+            found = self.getOverlays()
+        except Exception as error:
+            pglMessages.warning(f"The products' overlays are not offered in the viewer: {pglMessages.formatError(error)}", level=1)
+            return []
+        for overlay in found:
+            where = "" if overlay["checkpoint"] is None else f", checkpoint {overlay['checkpoint']}"
+            source = f"{overlay['actionName']}: {overlay['productLabel']} (action {overlay['actionNum']}{where})"
+            # the product keeps its session only weakly: hold it while the viewer may read the overlay
+            def load(product=overlay["product"], role=overlay["role"], session=overlay["product"]._owner(), elsewhere=overlay["checkpoint"] is not None):
+                with pglMessages.collectWarnings() as warned:
+                    read = product.getOverlay(role)
+                if read is None: raise ValueError(" ".join(str(warning) for warning in warned) or "it could not be read")
+                spaces = {space: matrix for space, matrix in read["spaces"].items() if not (elsewhere and space == "scanner")}
+                if not spaces: raise ValueError("it cannot be placed in this session's canonical space")
+                return {"data": read["data"], "frameNames": read["frameNames"], "spaces": spaces}
+            transform = overlay["transform"]
+            if transform["name"] == "overlay2scan":
+                scanIndex = next((index for index, scan in enumerate(self.scans) if scan.uuid == transform["scanUUID"]), transform.get("scanIndex"))
+                placement = f"scan {scanIndex}'s voxels" + ("" if np.allclose(transform["matrix"], np.eye(4)) else " (through its overlay2scan)")
+            else:
+                placement = "the canonical anatomy's orig.mgz voxels" if transform["name"] == "overlay2orig" else "mm in the canonical anatomy"
+                if not np.allclose(transform["matrix"], np.eye(4)): placement += f" (through its {transform['name']})"
+            overlays.append({"key": f"{overlay['productID']}/{overlay['role']}", "source": source, "checkpoint": overlay["checkpoint"], "placement": placement, "load": load,
+                             **{key: overlay[key] for key in ("name", "label", "colormap", "range", "cutoff")}})
+        return overlays
 
     # =====================================================================
     def _viewerROIs(self):
@@ -3198,6 +3275,9 @@ class pglMRI(pglActionable, pglHelp):
                 pglMessages.warning(f"Talairach coordinates are not offered for scan {scanNum}: {pglMessages.formatError(error)}", level=1)
                 scan2talairach = None
             if scan2talairach is not None: spaces["talairach"] = scan2talairach
+        # and its scanner space (through its qform), where the products' maps on this session's scans are placed when it has no canonical one
+        scan2scanner = self.getTransform("scan2scanner", scanNum)
+        if scan2scanner is not None: spaces["scanner"] = scan2scanner
         return {"view": view, "source": source, "name": f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}", "transforms": scan.getTransforms(), "spaces": spaces}
 
     ################################################################

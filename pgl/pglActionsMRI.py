@@ -5207,6 +5207,9 @@ end
             previous = next((record["productID"] for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS for record in entry.actionProducts
                              if record.get("name") == self.outputName and record.get("kind") == "rois" and record.get("recordStatus") == "committed"), None)
             version = result.provenance["invocation"]["result"].get("reportedVersion") if isinstance(result.provenance, dict) else None
+            # neuropythy's volume maps, as overlays on orig.mgz's voxels; values below each cutoff (the cortex it leaves unlabeled, 0) hidden
+            for role, (name, label, colormap, limits, cutoff) in self.OVERLAY_MAPS.items():
+                if role in files: self.registerOverlay(role, session=session, space="orig", anatomyProductID=products["anatomy"].productID, name=name, label=label, colormap=colormap, range=limits, cutoff=cutoff)
             product = self.registerProduct(
                 self.outputName, "rois", session=session, files=files, supersedesProductID=previous, invocationIDs=[result.invocationID], label=self.outputLabel,
                 metadata={"schemaVersion": 1, "operation": "roiAtlas", "atlas": "benson14", "atlasVersion": "4.0", "tool": "neuropythy", "toolVersion": version or pglNeuropythy.release,
@@ -5278,6 +5281,32 @@ end
             if self._productID is None: return
             product = session.getProduct(productID=self._productID)
             if product is not None: product.display()
+
+        ################################################################
+        # Its volume maps as overlays
+        ################################################################
+        # the volume maps neuropythy keeps (volumeExport) that viewers draw over scans: file: (name, colorbar label, colormap, range, cutoff)
+        OVERLAY_MAPS = {
+            "mri/benson14_angle.mgz": ("polar angle", "Polar angle\n(degrees from upper vertical)", "jet", [0, 180], 0.001),
+            "mri/benson14_eccen.mgz": ("eccentricity", "Eccentricity\n(degrees of visual angle)", "jet", [0, 20], 0.001),
+            "mri/benson14_sigma.mgz": ("pRF size", "pRF size\n(degrees of visual angle)", "viridis", None, 0.001),
+            "mri/benson14_varea.mgz": ("visual area", "Visual area (atlas number)", "tab20", [0, 20], 0.5),
+        }
+
+        # ==============================================================
+        @classmethod
+        def overlays(cls, record):
+            """The overlays of a Benson atlas product registered before it declared them (pglDerivedProduct.declareOverlays):
+            neuropythy's volume maps it kept, on the voxels of the canonical anatomy's orig.mgz (overlay2orig, the identity), as
+            the action now registers them (registerOverlay)."""
+            import numpy as np
+
+            metadata = record.get("metadata") or {}
+            anatomy = ((metadata.get("anatomy") or {}).get("productIDs") or {}).get("anatomy")
+            if metadata.get("operation") != "roiAtlas" or anatomy is None: return []
+            transform = {"name": "overlay2orig", "matrix": np.eye(4).tolist(), "anatomyProductID": anatomy}
+            return [{"role": role, "name": name, "label": label, "colormap": colormap, "range": limits, "cutoff": cutoff, "transform": transform}
+                    for role, (name, label, colormap, limits, cutoff) in cls.OVERLAY_MAPS.items() if role in (record.get("artifacts") or {})]
 
         ################################################################
         # Open the ROIs in Freeview
@@ -5638,6 +5667,58 @@ end
             params.setdefault("seed", 1)
             return params
 
+        # the maps of each model it can keep that viewers draw over scans: field: (name, colorbar label, colormap, range)
+        OVERLAY_FIELDS = {
+            "R2": ("R²", "Variance explained\n(R², %)", "hot", [0, 100]),
+            "onoffR2": ("on-off R²", "On-off variance explained\n(R², %)", "hot", [0, 100]),
+            "R2run": ("R² by run", "Variance explained\n(R², %)", "hot", [0, 100]),
+            "HRFindex": ("HRF index", "HRF library index (number)", "jet", None),
+            "HRFindexrun": ("HRF index by run", "HRF library index (number)", "jet", None),
+            "meanvol": ("mean volume", "Mean signal (scanner units)", "gray", None),
+            "FRACvalue": ("ridge fraction", "Ridge regression fraction\n(0-1)", "viridis", [0, 1]),
+        }
+
+        # ==============================================================
+        @classmethod
+        def _overlayFields(cls, declarations):
+            """(role, name, label, colormap, range) of each kept map (matrix declarations) that is an overlay (OVERLAY_FIELDS)."""
+            for item in declarations:
+                model, _, field = str(item.get("role", "")).partition(".")
+                if field in cls.OVERLAY_FIELDS and model.startswith("type") and list(item.get("dimensions", []))[:1] == ["voxel"]:
+                    name, label, colormap, limits = cls.OVERLAY_FIELDS[field]
+                    yield item["role"], f"Type {model[4:].upper()} {name}", label, colormap, limits
+
+        # ==============================================================
+        def _registerOverlays(self, session, prepared, declarations):
+            """Declare the fit's maps as overlays (registerOverlay), on the voxels of the scan of its first run. GLMsingle fits voxel
+            by voxel across its runs, so they are on one grid (run alignment puts the runs of one prescription on their reference's
+            voxels); the other runs' scans are its inputs (metadata's inputs). When the runs' scans are not on one grid (qforms that
+            differ), the maps are not offered, as which grid the voxels are on is not recorded."""
+            import numpy as np
+
+            runs = prepared["runs"]
+            qforms = [run.get("qformMM") for run in runs]
+            if all(qform is not None for qform in qforms) and any(not np.allclose(qform, qforms[0], atol=1e-3, rtol=0) for qform in qforms):
+                pglMessages.warning("The fitted runs' scans have different voxel grids (qforms), so the fit's maps are not offered as overlays. Align the runs onto one grid and fit again to see them.", level=1)
+                return
+            for role, name, label, colormap, limits in self._overlayFields(declarations):
+                self.registerOverlay(role, session=session, scan=runs[0]["scanIndex"], shape=runs[0]["spatialShape"], name=name, label=label, colormap=colormap, range=limits)
+
+        # ==============================================================
+        @classmethod
+        def overlays(cls, record):
+            """The overlays of a GLMsingle fit registered before fits declared them (pglDerivedProduct.declareOverlays): each kept map
+            of each model (OVERLAY_FIELDS), on the voxels of the scan of its first run (_registerOverlays), the first of its inputs."""
+            import numpy as np
+
+            metadata = record.get("metadata") or {}
+            inputs = metadata.get("inputs") or []
+            if not inputs or not isinstance(inputs[0], dict) or not inputs[0].get("scanUUID"): return []
+            transform = {"name": "overlay2scan", "matrix": np.eye(4).tolist(), "scanIndex": None, "scanUUID": inputs[0]["scanUUID"]}
+            return [{"role": role, "name": name, "label": label, "colormap": colormap, "range": limits, "transform": transform}
+                    for role, name, label, colormap, limits in cls._overlayFields(metadata.get("matrices", []))]
+
+        # ==============================================================
         def _defaultRetainRoles(self, matrices):
             """Return beta weights and compact fit measures for the selected model."""
             roleSets = {
@@ -7352,6 +7433,8 @@ end
                 attachmentAttempted = True
                 mri.dataMatrices = {**attachments, **opened}
 
+                # its maps, as overlays of the product
+                self._registerOverlays(session, prepared, declarations)
                 product = self.registerProduct(
                     outputName,
                     "GLMsingleAnalysis",
@@ -8905,37 +8988,8 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
         ################################################################
         @staticmethod
         def _ncsnr(betas, repeatedColumns):
-            import numpy as np
-
-            # Match the voxel plot: weight repeated conditions equally, and
-            # subtract residual noise in the condition means from signal variance.
-            count = np.zeros(betas.shape[0], dtype=int)
-            mean = np.zeros(betas.shape[0])
-            sumSquares = np.zeros(betas.shape[0])
-            noise = np.zeros(betas.shape[0])
-            residual = np.zeros(betas.shape[0])
-            for columns in repeatedColumns:
-                values = betas[:, columns].astype(np.float64)
-                finite = np.isfinite(values)
-                n = finite.sum(axis=1)
-                valid = n >= 2
-                values = values[valid]
-                finite = finite[valid]
-                n = n[valid]
-                conditionMean = np.where(finite, values, 0).sum(axis=1) / n
-                variance = np.square(np.where(finite, values - conditionMean[:, None], 0)).sum(axis=1) / (n - 1)
-                count[valid] += 1
-                delta = conditionMean - mean[valid]
-                mean[valid] += delta / count[valid]
-                sumSquares[valid] += delta * (conditionMean - mean[valid])
-                noise[valid] += variance
-                residual[valid] += variance / n
-
-            valid = (count >= 2) & (noise > 0)
-            result = np.full(len(count), np.nan, dtype=np.float32)
-            signal = np.maximum(sumSquares[valid] / (count[valid] - 1) - residual[valid] / count[valid], 0)
-            result[valid] = np.sqrt(signal / (noise[valid] / count[valid]))
-            return result
+            """ncsnr of a block of voxels: mriNCSNR.compute, the one way it is estimated."""
+            return pglActionsMRI.mriNCSNR.compute(betas, repeatedColumns)
 
         ################################################################
         # Write the voxel-readable beta sidecar and overlay data for MATLAB
@@ -9251,3 +9305,214 @@ fprintf('PGL_GLM_OVERLAY_VERIFIED\\n');
             if answer is True: return self.analysisName
             if isinstance(answer, tuple): return answer[1]
             return None
+
+    # ==================================================================
+    # Noise-ceiling SNR (ncsnr) of a GLMsingle fit's single-trial betas
+    # ==================================================================
+    class mriNCSNR(pglAction):
+        """Estimate each voxel's noise-ceiling signal-to-noise ratio (ncsnr) from a GLMsingle fit's single-trial betas.
+
+        ncsnr is the standard deviation of the response across conditions
+        (the signal) over that of the trial-to-trial variability of each
+        condition's response (the noise), from the conditions shown at least
+        twice (Allen et al. 2022, the Natural Scenes Dataset): each repeated
+        condition is weighted equally, and the noise left in the condition
+        means is taken out of the signal's variance. GLMsingle does not
+        give it. The betas are those of a committed GLMsingle fit (product;
+        None uses the newest), of its model (None: the highest kept of D,
+        C and B). The same estimate goes into exportGLMsingleToMLR's ncsnr
+        overlay.
+
+        The product (outputName, default "ncsnr"; kind ncsnr) holds the
+        matrix ncsnr (one value per voxel of the fitted scans' grid, NaN
+        where it cannot be estimated) and offers it as an overlay
+        (product.listOverlays(), session.mri.getOverlays()), which the
+        volume viewer draws over the scans. Running again with the same
+        outputName replaces the earlier product.
+
+        Usage:
+            session.configure(pglActionsMRI.mriNCSNR)
+            session = session.run()
+            session.getProduct("ncsnr").getMatrix("ncsnr")
+        """
+
+        product = Instance(pglProductSelector, default_value=None, allow_none=True, help="The GLMsingle fit whose betas are used. None uses the newest committed GLMsingle fit.")
+        model = Enum(["B", "C", "D"], default_value=None, allow_none=True, help="The GLMsingle model whose single-trial betas are used. None uses the highest kept (D, then C, then B).")
+        outputName = Unicode("ncsnr", help="Name of the ncsnr product.")
+        outputLabel = Unicode("Noise-ceiling SNR (ncsnr)", help="Readable title of the product, shown in the database viewer's history. outputName stays the name session.getProduct() selects it by.")
+
+        PRODUCT_KIND = "ncsnr"
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.version = "1.0"
+
+        ################################################################
+        # Configure: only the choices; the fit is found when it runs
+        ################################################################
+        def configure(self, *, session=None, **kwargs):
+            self.configureTraits(**kwargs)
+            self._validateOptions()
+            super().configure(session=session)
+
+        # ==============================================================
+        def _validateOptions(self):
+            """Validate again at execution because traits can be edited later."""
+            if not self.outputName.strip() or any(character in self.outputName for character in ("\x00", "\n", "\r", "/")):
+                raise ValueError("outputName must be nonblank and contain no slashes, NULs, or newlines.")
+
+        ################################################################
+        # Estimate ncsnr for a block of voxels
+        ################################################################
+        @staticmethod
+        def compute(betas, repeatedColumns):
+            """ncsnr of each voxel (row) of betas (voxels by trials), from the columns of each condition shown at least twice
+            (repeatedColumns, a list of column lists): NaN where fewer than two such conditions have two finite betas."""
+            import numpy as np
+
+            # Match the voxel plot: weight repeated conditions equally, and
+            # subtract residual noise in the condition means from signal variance.
+            count = np.zeros(betas.shape[0], dtype=int)
+            mean = np.zeros(betas.shape[0])
+            sumSquares = np.zeros(betas.shape[0])
+            noise = np.zeros(betas.shape[0])
+            residual = np.zeros(betas.shape[0])
+            for columns in repeatedColumns:
+                values = betas[:, columns].astype(np.float64)
+                finite = np.isfinite(values)
+                n = finite.sum(axis=1)
+                valid = n >= 2
+                values = values[valid]
+                finite = finite[valid]
+                n = n[valid]
+                conditionMean = np.where(finite, values, 0).sum(axis=1) / n
+                variance = np.square(np.where(finite, values - conditionMean[:, None], 0)).sum(axis=1) / (n - 1)
+                count[valid] += 1
+                delta = conditionMean - mean[valid]
+                mean[valid] += delta / count[valid]
+                sumSquares[valid] += delta * (conditionMean - mean[valid])
+                noise[valid] += variance
+                residual[valid] += variance / n
+
+            valid = (count >= 2) & (noise > 0)
+            result = np.full(len(count), np.nan, dtype=np.float32)
+            signal = np.maximum(sumSquares[valid] / (count[valid] - 1) - residual[valid] / count[valid], 0)
+            result[valid] = np.sqrt(signal / (noise[valid] / count[valid]))
+            return result
+
+        ################################################################
+        # Find the fit, estimate ncsnr, save it as a matrix product
+        ################################################################
+        def _run(self, session):
+            import json
+            import shutil
+            from uuid import uuid4
+
+            import numpy as np
+            import xarray as xr
+
+            from .pglData import pglDataMatrix
+            from .pglExternalTools import getExecutionRecorder
+            from .pglPipeline import pglActionStatus
+            from .pglStorage import pglStorage
+
+            self._validateOptions()
+            progress = currentProgress()
+            mri = session.mri
+            if mri is None: raise ValueError("The session has no MRI data, so it has no GLMsingle fit.")
+
+            # the fit: the one chosen, else the newest
+            selector = self.product
+            if selector is None:
+                identifier = next((record["productID"] for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS
+                                   for record in reversed(entry.actionProducts) if record.get("kind") == "GLMsingleAnalysis" and record.get("recordStatus") == "committed"), None)
+                if identifier is None: raise ValueError("The session has no GLMsingle fit: run pglActionsMRI.GLMsingle first.")
+                selector = pglProductSelector(productID=identifier, kind="GLMsingleAnalysis")
+            fit = selector.resolve(session)
+            if fit is None or fit.kind != "GLMsingleAnalysis": raise ValueError("product must select a committed GLMsingle fit (kind GLMsingleAnalysis).")
+            manifestPath = fit.getFile("analysis.json")
+            if manifestPath is None: raise ValueError(f"The GLMsingle fit {fit.name!r} has no manifest (analysis.json) to read its trials from.")
+            manifest = json.loads(manifestPath.read_text(encoding="utf-8"))
+            if manifest.get("productID") != fit.productID or manifest.get("voxelOrder") != "C": raise ValueError("The GLMsingle manifest has another fit's identity or voxel order.")
+            roles = set(fit.listMatrices())
+            model = self.model or next((choice for choice in ("D", "C", "B") if f"type{choice.lower()}.betasmd" in roles), None)
+            if model is None or f"type{model.lower()}.betasmd" not in roles: raise ValueError(f"The GLMsingle fit {fit.name!r} kept no Type {self.model or 'B, C or D'} single-trial betas.")
+            matrix = fit.getMatrix(f"type{model.lower()}.betasmd")
+            if matrix is None: raise ValueError(f"The Type {model} betas of {fit.name!r} could not be read (see the warning above).")
+            betas = matrix.requireData()
+            if tuple(betas.dims) != ("voxel", "trial"): raise ValueError(f"The Type {model} betas have dimensions {betas.dims}, not voxel and trial.")
+            nVoxels, nTrials = betas.shape
+            # its voxels are the fit's: placed as the fit's maps are (its overlays' transform), else by its first run's scan
+            run = manifest["runs"][0]
+            shape = [int(size) for size in run["spatialShape"]]
+            if int(np.prod(shape)) != nVoxels: raise ValueError(f"The betas have {nVoxels:,} voxels, not the {int(np.prod(shape)):,} of the fitted scans' grid {shape}.")
+            fitTransform = next((overlay["transform"] for overlay in fit.listOverlays() if overlay["transform"]["name"] == "overlay2scan"),
+                                {"name": "overlay2scan", "matrix": np.eye(4).tolist(), "scanUUID": run["scanUUID"]})
+            scanIndex = next((index for index, scan in enumerate(mri.scans) if scan.uuid == fitTransform["scanUUID"]), None)
+            if scanIndex is None: raise ValueError("The scan whose voxels the fit is on is no longer in the session.")
+
+            # each condition's trials (columns), from the manifest
+            conditions, trials = manifest["conditions"], manifest["trials"]
+            if [row["betaIndex"] for row in trials] != list(range(nTrials)) or any(not 0 <= row["conditionIndex"] < len(conditions) for row in trials):
+                raise ValueError("The GLMsingle manifest's trials do not match its betas.")
+            columnsByCondition = [[] for _ in conditions]
+            for column, row in enumerate(trials): columnsByCondition[row["conditionIndex"]].append(column)
+            repeatedColumns = [columns for columns in columnsByCondition if len(columns) >= 2]
+            if len(repeatedColumns) < 2: raise ValueError(f"ncsnr needs at least two conditions shown at least twice; this fit has {len(repeatedColumns)}.")
+
+            # in blocks of about 64 MB of betas
+            ncsnr = np.empty(nVoxels, dtype=np.float32)
+            blockRows = max(1, (64 * 1024**2) // max(1, nTrials * betas.dtype.itemsize))
+            for start in range(0, nVoxels, blockRows):
+                stop = min(start + blockRows, nVoxels)
+                progress(0.9 * start / nVoxels, f"Estimating ncsnr — {start:,}/{nVoxels:,} voxels")
+                ncsnr[start:stop] = self.compute(np.asarray(betas.isel(voxel=slice(start, stop)).values), repeatedColumns)
+            progress(0.9, "Saving the ncsnr matrix")
+
+            # the matrix, kept with the MRI data as GLMsingle's are
+            productID = str(uuid4())
+            recorder = getExecutionRecorder()
+            workspace = session._workingFolder("ncsnr")
+            try:
+                existing = set(session.dataMatrices) | set(mri.dataMatrices or {})
+                matrixName, suffix = self.outputName, 2
+                while matrixName in existing: matrixName, suffix = f"{self.outputName}_v{suffix}", suffix + 1
+                data = xr.DataArray(ncsnr, dims=("voxel",), attrs={"description": "Noise-ceiling signal-to-noise ratio of each voxel of the fitted scans' grid (C order), from the single-trial betas; NaN where it cannot be estimated."})
+                output = pglDataMatrix(data, name=matrixName)
+                output.provenance = {"operation": "ncsnr", "productID": productID, "producerActionID": recorder.actionID if recorder is not None else None, "outputRole": "ncsnr",
+                                     "sourceProductID": fit.productID, "model": model}
+                savedPath = pglStorage.saveDataMatrix(output, str(workspace / "matrices"))
+                restored = pglStorage.loadDataMatrix(savedPath)
+                stored = restored.requireData()
+                if restored.uuid != output.uuid or stored.shape != data.shape or stored.dtype != data.dtype: raise ValueError("The ncsnr matrix changed when it was written.")
+            except BaseException:
+                shutil.rmtree(workspace, ignore_errors=True)
+                raise
+            mri.dataMatrices = {**(mri.dataMatrices or {}), matrixName: restored}
+            declaration = {"role": "ncsnr", "matrixName": matrixName, "matrixUUID": restored.uuid, "dimensions": list(stored.dims), "shape": list(stored.shape), "dtype": str(stored.dtype)}
+
+            # running again with the same name replaces the earlier product, whose matrix is released
+            previous = next((record["productID"] for entry in reversed(session.actionHistory) if entry.actionStatus == pglActionStatus.SUCCESS for record in entry.actionProducts
+                             if record.get("name") == self.outputName and record.get("kind") == self.PRODUCT_KIND and record.get("recordStatus") == "committed"), None)
+            finite = ncsnr[np.isfinite(ncsnr)]
+            self.registerOverlay("ncsnr", session=session, scan=scanIndex, transform=fitTransform["matrix"], shape=shape, label="Noise-ceiling signal-to-noise\n(ncsnr, ratio)")
+            self.registerProduct(self.outputName, self.PRODUCT_KIND, session=session, productID=productID, supersedesProductID=previous, inputProductIDs=[fit.productID], label=self.outputLabel, metadata={
+                "schemaVersion": 1, "operation": "ncsnr", "sourceProductID": fit.productID, "sourceProductName": fit.name, "model": model, "matrices": [declaration],
+                "nVoxels": int(nVoxels), "nVoxelsEstimated": int(finite.size), "nTrials": int(nTrials),
+                "nConditionsRepeated": len(repeatedColumns), "medianNcsnr": float(np.median(finite)) if finite.size else None,
+                "description": f"Noise-ceiling signal-to-noise ratio of each voxel, from the Type {model} single-trial betas of GLMsingle fit {fit.name!r}."})
+            if previous is not None:
+                record = next(record for entry in session.actionHistory for record in entry.actionProducts if record.get("productID") == previous)
+                released = [item["matrixName"] for item in (record.get("metadata") or {}).get("matrices", []) if isinstance(item, dict) and item.get("matrixName") in mri.dataMatrices]
+                if released: mri.dataMatrices = {name: matrix for name, matrix in mri.dataMatrices.items() if name not in released}
+            progress(1.0, "ncsnr saved")
+            pglMessages.message(f"Estimated ncsnr of {finite.size:,} of {nVoxels:,} voxels from {len(repeatedColumns)} repeated conditions of {fit.name!r} (Type {model})"
+                                + (f"; median {np.median(finite):.3f}" if finite.size else ""))
+            return session
+
+
+# the overlays of the products these actions made before they registered them (pglDerivedProduct.listOverlays)
+from .pglPipeline import pglDerivedProduct  # noqa: E402
+
+pglDerivedProduct.declareOverlays("GLMsingleAnalysis", pglActionsMRI.GLMsingle.overlays)
+pglDerivedProduct.declareOverlays("rois", pglActionsMRI.mriBensonAtlas.overlays)

@@ -3087,6 +3087,150 @@ class pglDerivedProduct:
         return matrix
 
     ################################################################
+    # Maps a product holds that viewers draw over scans (overlays)
+    ################################################################
+    # the overlays each kind of product holds, for products registered without overlays= (declareOverlays): {kind: declare(record)}
+    _overlayDeclarations = {}
+    # the transforms an overlay can be placed by (from its voxels to a space getTransform knows; AGENTS.md's overlay space)
+    OVERLAY_TRANSFORMS = ("overlay2scan", "overlay2orig", "overlay2canonical")
+    # what an overlay declaration leaves out: name (role), label (name), colormap, range and cutoff
+    OVERLAY_DEFAULTS = {"colormap": "hot", "range": None, "cutoff": None, "shape": None}
+
+    # ================================================================
+    @classmethod
+    def declareOverlays(cls, kind, declare):
+        """Say which overlays products of kind hold, for products registered before their action declared them: declare(record)
+        gives the list (listOverlays' form; registerOverlay's defaults apply) for a product record ({kind, metadata, artifacts}),
+        or [] for one with none. listOverlays uses it when a product's metadata has no overlays. Called by the module of the action
+        that makes the kind, e.g. pglActionsMRI for GLMsingleAnalysis; new products record theirs with registerOverlay."""
+        if not isinstance(kind, str) or not callable(declare): raise TypeError("declareOverlays takes a product kind and a function of a product record.")
+        cls._overlayDeclarations[kind] = declare
+
+    # ================================================================
+    @classmethod
+    def _declaredOverlays(cls, record):
+        """The overlays declareOverlays gives for a product record, [] when its kind declares none."""
+        declare = cls._overlayDeclarations.get(record.get("kind"))
+        return list(declare(record) or []) if declare is not None else []
+
+    # ================================================================
+    @classmethod
+    def _checkOverlays(cls, overlays, *, roles):
+        """Overlay declarations checked, with defaults filled in (listOverlays' form); roles: the product's matrix and file roles.
+        Only role and transform are required. ValueError says what is wrong."""
+        import math
+
+        import numpy as np
+        from matplotlib import colormaps
+
+        if overlays is None: return []
+        if not isinstance(overlays, (list, tuple)): raise TypeError("overlays must be a list of overlay declarations.")
+        checked = []
+        for given in overlays:
+            if not isinstance(given, dict): raise TypeError("Each overlay must be a dictionary.")
+            overlay = {**cls.OVERLAY_DEFAULTS, **{key: value for key, value in given.items() if value is not None}}
+            role = overlay.get("role")
+            if role not in roles: raise ValueError(f"Overlay {role!r} is not one of the product's matrices or files.")
+            overlay["name"] = overlay.get("name") or str(role)
+            overlay["label"] = overlay.get("label") or overlay["name"]
+            for key in ("name", "label"):
+                if not isinstance(overlay[key], str) or not overlay[key].strip(): raise ValueError(f"Overlay {role!r}: {key} must be text.")
+            if overlay["colormap"] not in colormaps: raise ValueError(f"Overlay {role!r} names colormap {overlay['colormap']!r}, which matplotlib does not have.")
+            value = overlay["range"]
+            if value is not None and (not isinstance(value, (list, tuple)) or len(value) != 2 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in value) or value[0] >= value[1]):
+                raise ValueError(f"Overlay {role!r}: range must be None or [low, high] with low below high.")
+            if overlay["cutoff"] is not None and (not isinstance(overlay["cutoff"], (int, float)) or not math.isfinite(overlay["cutoff"])): raise ValueError(f"Overlay {role!r}: cutoff must be None or a number.")
+            if overlay["shape"] is not None and (not isinstance(overlay["shape"], (list, tuple)) or len(overlay["shape"]) != 3 or not all(isinstance(n, int) and n > 0 for n in overlay["shape"])):
+                raise ValueError(f"Overlay {role!r}: shape must be None or three voxel counts.")
+            transform = overlay.get("transform")
+            if not isinstance(transform, dict) or transform.get("name") not in cls.OVERLAY_TRANSFORMS: raise ValueError(f"Overlay {role!r}: transform must name one of {', '.join(cls.OVERLAY_TRANSFORMS)}.")
+            matrix = np.asarray(transform.get("matrix"), dtype=float)
+            if matrix.shape != (4, 4) or not np.isfinite(matrix).all() or abs(np.linalg.det(matrix[:3, :3])) < 1e-9 or not np.allclose(matrix[3], [0, 0, 0, 1]):
+                raise ValueError(f"Overlay {role!r}: its transform's matrix must be an invertible 4×4 affine.")
+            if transform["name"] == "overlay2scan" and not (isinstance(transform.get("scanUUID"), str) and (transform.get("scanIndex") is None or type(transform["scanIndex"]) is int)):
+                raise ValueError(f"Overlay {role!r}: overlay2scan names its scan (scanUUID, and scanIndex as it was when made).")
+            if transform["name"] != "overlay2scan" and not isinstance(transform.get("anatomyProductID"), str): raise ValueError(f"Overlay {role!r}: {transform['name']} names the canonical anatomy (anatomyProductID) it is on.")
+            checked.append(deepcopy({key: overlay.get(key) for key in ("role", "name", "label", "colormap", "range", "cutoff", "transform", "shape")}))
+        if len({overlay["role"] for overlay in checked}) != len(checked): raise ValueError("Each overlay must name a different role.")
+        return checked
+
+    # ================================================================
+    def listOverlays(self):
+        """The maps it holds that viewers draw over scans, without loading them: [{role (the matrix or file holding it), name (for
+        menus, e.g. "Type D R²"), label (for its colorbar: the quantity and its units), colormap (a matplotlib name), range ([low,
+        high] it is colored over, or None for its values'), cutoff (values below it are hidden by default, or None), transform (the
+        one recorded, from its voxels to a space: {name: "overlay2scan", matrix, scanIndex (as it was when made), scanUUID (the scan,
+        found by it)}, or {name: "overlay2orig" or "overlay2canonical", matrix, anatomyProductID}), shape (its voxel grid, or None:
+        the scan's for overlay2scan, else its file's)}]. As its action registered them (registerOverlay), else as its kind declares
+        them (declareOverlays) for products registered before it did. getOverlay reads one and places it."""
+        declared = self._record["metadata"].get("overlays")
+        return deepcopy(declared) if declared is not None else self._checkOverlays(self._declaredOverlays(self._record), roles={item["role"] for item in self._declaredOverlays(self._record)})
+
+    # ================================================================
+    def getOverlay(self, role):
+        """One of its overlays (listOverlays) by role, read and placed: {role, name, label, colormap, range, cutoff, transform,
+        shape, data (float32, x by y by z, with frames last when it has several, e.g. one per run), frameNames (a name for each frame,
+        or None), scanIndex (the scan overlay2scan names, as it is now; None for the others), spaces ({space: overlay2space}, its
+        recorded transform composed with the session's (pglMRI.getTransform): scanner and canonical through overlay2scan's scan,
+        canonical through orig2canonical for overlay2orig, canonical itself for overlay2canonical)}. None, with a warning saying
+        why, when it cannot be read."""
+        try:
+            return self._getOverlay(role)
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
+            pglMessages.warning(f"Overlay {role!r} of {self.name!r} could not be read: {pglMessages.formatError(error)}")
+            return None
+
+    # ================================================================
+    def _getOverlay(self, role):
+        import numpy as np
+
+        overlay = next((item for item in self.listOverlays() if item["role"] == role), None)
+        if overlay is None: raise ValueError(f"It has no overlay {role!r}: listOverlays() gives those it has.")
+        owner = self._requireOwner()
+        mri = getattr(owner, "mri", None)
+        if mri is None: raise ValueError(f"Session {getattr(owner, 'sessionID', None)} has no MRI data to place it in.")
+        frameNames = None
+        if role in self.listMatrices():
+            values = self._getMatrix(role).requireData()
+            if values.dims[0] != "voxel" or len(values.dims) > 2: raise ValueError(f"Matrix {role!r} has dimensions {values.dims}, not voxels (and frames).")
+            if len(values.dims) == 2 and values.dims[1] in values.coords: frameNames = [str(value) for value in np.asarray(values.coords[values.dims[1]].values)]
+            data = np.asarray(values.values)
+        elif role in self.listArtifacts():
+            import nibabel
+
+            # only its values: where it is comes from the session's transforms, not the file's header
+            data = np.asarray(nibabel.load(str(self._getFile(role))).dataobj)
+        else:
+            raise ValueError(f"It has no matrix or file {role!r}.")
+        transform = overlay["transform"]
+        overlay2space = np.asarray(transform["matrix"], dtype=float)
+        scanIndex = None
+        if transform["name"] == "overlay2scan":
+            scanIndex = next((index for index, scan in enumerate(mri.scans) if scan.uuid == transform["scanUUID"]), None)
+            if scanIndex is None: raise ValueError(f"Scan {transform.get('scanIndex')}, whose voxels it is placed by, is no longer in the session.")
+            shape = overlay["shape"]
+            if shape is None:
+                dims = mri.scans[scanIndex].getScanSummary(readHeaders=False).get("scanDims")
+                if dims is None: raise ValueError(f"Scan {scanIndex}'s voxel grid is not known.")
+                shape = dims[:3]
+            shape = tuple(int(size) for size in shape)
+            if data.ndim >= 3 and tuple(data.shape[:3]) == shape: data = data.reshape((-1,) + data.shape[3:], order="C")
+            if data.shape[0] != int(np.prod(shape)): raise ValueError(f"It has {data.shape[0]:,} voxels, not the {int(np.prod(shape)):,} of its grid {shape}.")
+            data = data.reshape(shape + data.shape[1:], order="C")
+            scan2scanner, scan2canonical = mri.getTransform("scan2scanner", scanIndex), mri.getTransform("scan2canonical", scanIndex)
+            spaces = {"scanner": None if scan2scanner is None else scan2scanner @ overlay2space, "canonical": None if scan2canonical is None else scan2canonical @ overlay2space}
+        else:
+            if mri._canonicalProductIDs().get("anatomy") != transform["anatomyProductID"]: raise ValueError(f"It is on another canonical anatomy than the one session {getattr(owner, 'sessionID', None)} is in.")
+            if data.ndim not in (3, 4): raise ValueError(f"It has {data.ndim} dimensions, not 3 (or 4 with frames).")
+            if overlay["shape"] is not None and tuple(data.shape[:3]) != tuple(overlay["shape"]): raise ValueError(f"It has shape {data.shape[:3]}, not the {tuple(overlay['shape'])} recorded.")
+            orig2canonical = mri.getTransform("orig2canonical") if transform["name"] == "overlay2orig" else np.eye(4)
+            spaces = {"canonical": None if orig2canonical is None else orig2canonical @ overlay2space}
+        spaces = {space: np.asarray(matrix, dtype=float) for space, matrix in spaces.items() if matrix is not None}
+        if not spaces: raise ValueError("Its voxels cannot be placed: the scan has no qform and is not placed in the canonical anatomy.")
+        if data.ndim == 4 and data.shape[3] == 1: data, frameNames = data[..., 0], None
+        return {**overlay, "data": np.asarray(data, dtype=np.float32), "frameNames": frameNames, "scanIndex": scanIndex, "spaces": spaces}
+
+    ################################################################
     # Explicitly reload and verify the owning checkpoint
     ################################################################
     def reloadSession(self, sessionID=None, **loadOptions):
@@ -4074,7 +4218,53 @@ class pglAction(pglActionable):
     ################################################################
     # Register this execution's named scientific product
     ################################################################
-    def registerProduct(self, name, kind, *, session, files=None, inputProductIDs=None, metadata=None, invocationIDs=None, supersedesProductID=None, productID=None, label=None):
+    def registerOverlay(self, role, *, session, scan=None, space=None, transform=None, shape=None, anatomyProductID=None, name=None, label=None, colormap=None, range=None, cutoff=None):
+        """Declare a map of the product about to be registered that viewers can draw over scans (an overlay): registerProduct
+        keeps it with the product whose matrices or files include role. Call it in _run, before that registerProduct.
+
+        role: the matrix (metadata's matrices) or file holding the map: one value per voxel (C order) of a grid of shape, with
+        frames (e.g. one per run) along a second dimension; or a NIfTI/MGH file of the grid.
+        scan: the zero-based scan whose voxels it is placed by, for a map on a scan's voxels (e.g. a fit's grid); or
+        space: "orig" (the voxels of the canonical anatomy's orig.mgz, e.g. FreeSurfer's or the Benson atlas's volumes) or
+        "canonical" (mm in the canonical anatomy). Give one.
+        transform: from the map's voxels to that space (overlay2scan, overlay2orig or overlay2canonical); None: the identity
+        (the map is on the scan's or orig.mgz's own voxels).
+        shape: the map's voxel grid (x, y, z); None: the scan's own for overlay2scan (as when transform is the identity), else
+        the file's.
+        anatomyProductID: for orig and canonical, the canonical anatomy it is on; None: the one the session is in.
+        name (for menus; default role), label (for its colorbar: the quantity and its units, e.g. "Variance explained\n(R², %)";
+        default name), colormap (a matplotlib name; default "hot"), range ([low, high] colored; default None: its values' 0.5th
+        to 99.5th percentiles), cutoff (values below it hidden by default; default None).
+
+        Returns the declaration (listOverlays' form). Where the map is shown follows the session's transforms when it is read
+        (pglMRI.getTransform), so a scan's later setSform reaches it; only the transform from the map to that scan is recorded.
+
+        Example:
+            self.registerOverlay("ncsnr", session=session, scan=fitScan, label="Noise-ceiling signal-to-noise\n(ncsnr, ratio)")
+            self.registerProduct("ncsnr", "ncsnr", session=session, metadata={..., "matrices": [declaration]})
+        """
+        import numpy as np
+
+        mri = getattr(session, "mri", None)
+        if mri is None: raise ValueError("Overlays are placed in a session's MRI data, and this session has none.")
+        if (scan is None) == (space is None): raise ValueError("Give registerOverlay either scan (a scan index) or space (orig or canonical).")
+        matrix = np.eye(4) if transform is None else np.asarray(transform, dtype=float)
+        if scan is not None:
+            if type(scan) is not int or not 0 <= scan < len(mri.scans): raise ValueError(f"scan must be a scan of the session (0 through {len(mri.scans) - 1}).")
+            if shape is None and not np.allclose(matrix, np.eye(4)): raise ValueError("Give the map's shape when it is not on the scan's own voxels.")
+            placement = {"name": "overlay2scan", "matrix": matrix.tolist(), "scanIndex": scan, "scanUUID": mri.scans[scan].uuid}
+        else:
+            if space not in ("orig", "canonical"): raise ValueError("space must be orig or canonical (or give scan).")
+            anatomy = anatomyProductID or mri._canonicalProductIDs().get("anatomy")
+            if anatomy is None: raise ValueError(f"The session is in no canonical anatomy, so a map in {space} space cannot be placed: give anatomyProductID.")
+            placement = {"name": f"overlay2{space}", "matrix": matrix.tolist(), "anatomyProductID": anatomy}
+        declaration = {"role": role, "name": name, "label": label, "colormap": colormap, "range": None if range is None else [float(value) for value in range],
+                       "cutoff": None if cutoff is None else float(cutoff), "transform": placement, "shape": None if shape is None else [int(size) for size in shape]}
+        declaration = pglDerivedProduct._checkOverlays([declaration], roles={role})[0]
+        self._pendingOverlays = [overlay for overlay in getattr(self, "_pendingOverlays", []) if overlay["role"] != role] + [declaration]
+        return deepcopy(declaration)
+
+    def registerProduct(self, name, kind, *, session, files=None, inputProductIDs=None, metadata=None, invocationIDs=None, supersedesProductID=None, productID=None, label=None, overlays=None):
         """Register an output using already attached session payloads.
 
         Called inside scientific execution after output validation/attachment.
@@ -4101,6 +4291,16 @@ class pglAction(pglActionable):
             database viewer's history. None: the action's outputLabel trait,
             if it has one (settable, like outputName, which stays the name
             session.getProduct() selects it by).
+
+        overlays:
+            The maps it holds that viewers can draw over scans
+            (pglDerivedProduct.listOverlays has their form), usually made
+            with registerOverlay before this call: each names one of its
+            matrices (metadata's matrices) or files by role, and the
+            transform from its voxels to a scan's, orig.mgz's or canonical
+            space. None: those registerOverlay made for its roles, else
+            those declared for its kind (pglDerivedProduct.declareOverlays).
+            Kept in its metadata's overlays.
 
         Named product supersession is distinct from an MRI image replacement.
         Image replacement associations are declared explicitly in metadata.
@@ -4231,6 +4431,17 @@ class pglAction(pglActionable):
                 "sha256": attachment["sha256"],
                 "size_bytes": attachment["size_bytes"],
             }
+
+        # the maps it holds that viewers draw over scans: as given, else as its kind declares them
+        if "overlays" in metadata: raise ValueError("Give overlays with overlays=, not in metadata.")
+        roles = set(artifacts) | {item.get("role") for item in metadata.get("matrices", []) if isinstance(item, dict)}
+        if overlays is None:
+            pending = getattr(self, "_pendingOverlays", [])
+            overlays = [overlay for overlay in pending if overlay["role"] in roles]
+            self._pendingOverlays = [overlay for overlay in pending if overlay["role"] not in roles]
+            if not overlays: overlays = pglDerivedProduct._declaredOverlays({"kind": kind, "metadata": metadata, "artifacts": artifacts})
+        overlays = pglDerivedProduct._checkOverlays(overlays, roles=roles)
+        if overlays: metadata["overlays"] = overlays
 
         # Record the exact predecessor as consumed, preserving dependency
         # provenance even if later scientific execution fails.
