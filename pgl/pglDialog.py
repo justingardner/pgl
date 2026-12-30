@@ -4732,6 +4732,16 @@ class _pglTraitsDialog(QDialog):
         }
         QScrollBar::handle:vertical:hover { background: #4a4d53; }
         QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+        /* disabled: grayed, checked or not, so a check that does nothing does not look on */
+        QCheckBox:disabled { color: #6b7078; }
+        QCheckBox::indicator:disabled {
+            background-color: #232427;
+            border: 1px solid #34373c;
+        }
+        QCheckBox::indicator:checked:disabled {
+            background-color: #4a4d53;
+            border: 1px solid #4a4d53;
+        }
 
         /* Buttons */
         QPushButton {
