@@ -916,7 +916,10 @@ class _pglTraitsDialog(QDialog):
     text in gray while the field is empty and not being edited (e.g. "Password saved
     (Dec 29, 2026)"), asked again when a trait in placeholderOn changes. displayFormat
     (e.g. "Task: {}") is how a dropdown shows its choice (the list of choices is
-    plain) and how a valueTrait button shows its value. section="Title" on a trait
+    plain) and how a valueTrait button shows its value. A List dropdown with
+    checkingFormat (e.g. "{} (checking status…)") shows its choice so while a
+    button colored by its state for that choice (stateOn) is being checked. A choicesFunction dropdown
+    with choicesOn=["trait", ...] is listed again when one of those traits changes. section="Title" on a trait
     starts a section: a header with the title and a thin line above it (an empty
     title adds only space). group="Title" on a trait starts a group: it and the
     traits after it, up to the next with group metadata (group="" ends one),
@@ -2776,7 +2779,8 @@ class _pglTraitsDialog(QDialog):
         """
         Add a full width button labelled with the trait's traitDisplayName (or name),
         for a Bool trait with isButton=True (buttonStyle="run" for a double height
-        green one). Clicking sets the trait True and closes
+        green one, buttonStyle="field" for one the size and look of the other
+        controls' buttons). Clicking sets the trait True and closes
         the dialog as if OK were pressed, so the caller (in its own process) can see
         which button was pressed and act on it, e.g. open another dialog and then
         reopen this one (see pglLauncher). With runFunction="method" it instead runs
@@ -2831,6 +2835,8 @@ class _pglTraitsDialog(QDialog):
         button.clicked.connect(onClick)
         # fieldWidth: in the field column, as wide as the other controls, with nothing to its left; else across the row
         fieldWidth = bool(trait.metadata.get("fieldWidth", False))
+        # buttonStyle "field": the size and look of the other controls' buttons (e.g. Store in keychain), with fieldWidth beside them
+        if trait.metadata.get("buttonStyle") == "field": button.setObjectName("fieldButton")
         self._register(traitName, trait, button, lambda value: None, layout, settingsKey, fullWidth=not fieldWidth)
         if not fieldWidth: button.setMinimumHeight(2 * self.fullWidthHeight if isRun else self.fullWidthHeight)
 
@@ -2935,6 +2941,8 @@ class _pglTraitsDialog(QDialog):
             return
         # a button's color (stateFunction): state, or (state, details) with details added to its tooltip
         if "stateButton" in entry:
+            entry["pending"] = False
+            self._refreshCheckingCombos()
             state, details = (tuple(result) + ("",))[:2] if isinstance(result, (tuple, list)) else (result, "")
             _pglSetStyleProperty(entry["stateButton"], "buttonState", state if state in ("good", "partial", "none") else "")
             entry["stateButton"].setToolTip(f"{entry['help']}\n\n{details}" if details else entry["help"])
@@ -3072,6 +3080,17 @@ class _pglTraitsDialog(QDialog):
             self._runStatusBox(entry)
 
     # ================================================================
+    def _refreshCheckingCombos(self):
+        """Dropdowns with checkingFormat show it while a button colored by its state for their choice (stateOn naming it) is being checked."""
+        for field in getattr(self, "_checkingCombos", []):
+            busy = any(entry.get("pending") and entry["owner"] is field["owner"] and field["traitName"] in entry["statusOn"] for entry in self._statusBoxes)
+            try:
+                field["combo"].busyFormat = field["format"] if busy else None
+                field["combo"].update()
+            except RuntimeError:
+                pass
+
+    # ================================================================
     def _refreshStatusBoxes(self):
         """Fill every status box, and color every stateFunction button, again (after a run or click button)."""
         for entry in self._statusBoxes: self._runStatusBox(entry)
@@ -3103,6 +3122,9 @@ class _pglTraitsDialog(QDialog):
                 box.setPlainText(f"{entry['statusFunction']} is not a method of {type(entry['owner']).__name__}.")
                 return
         signal = self._checkSignal
+        if "stateButton" in entry:
+            entry["pending"] = True
+            self._refreshCheckingCombos()
 
         def check():
             try: result = method()
@@ -3574,11 +3596,13 @@ class _pglTraitsDialog(QDialog):
         """A text trait chosen from a dropdown: the choices of the settings' choicesFunction method (values, or (value, label)
         pairs). A value not among them (e.g. a profile since removed) is added, marked not found."""
         functionName = trait.metadata["choicesFunction"]
-        try:
-            choices = [tuple(choice) if isinstance(choice, (tuple, list)) else (choice, str(choice)) for choice in getattr(settingsObject, functionName)()]
-        except Exception as error:
-            pglMessages.warning(f"Could not list the choices for {trait.metadata.get('traitDisplayName', traitName)} ({type(error).__name__}: {error}).", level=1)
-            choices = []
+        def listChoices():
+            try:
+                return [tuple(choice) if isinstance(choice, (tuple, list)) else (choice, str(choice)) for choice in getattr(settingsObject, functionName)()]
+            except Exception as error:
+                pglMessages.warning(f"Could not list the choices for {trait.metadata.get('traitDisplayName', traitName)} ({type(error).__name__}: {error}).", level=1)
+                return []
+        choices = listChoices()
         values = [value for value, _ in choices]
         combo = CenteredComboBox()
         combo.displayFormat = trait.metadata.get("displayFormat", "{}")
@@ -3603,6 +3627,28 @@ class _pglTraitsDialog(QDialog):
             if value not in values: addValue(value, f"{value} (not found)" if value else "(none)")
             combo.setCurrentIndex(values.index(value))
             combo.blockSignals(False)
+
+        # choicesOn=["trait", ...]: listed again when one of those changes (e.g. the databases another computer can reach), or the
+        # settings shown do (another profile of a settings list)
+        if trait.metadata.get("choicesOn"):
+            def refill():
+                owner = settingsObject
+                if isinstance(owner, _RetargetableProxy): owner = object.__getattribute__(owner, "_target")
+                key = (id(owner),) + tuple(str(getattr(owner, name, "")) for name in trait.metadata["choicesOn"])
+                if key == field["key"]: return
+                field["key"] = key
+                fresh = listChoices()
+                combo.blockSignals(True)
+                combo.clear()
+                values[:] = []
+                for value, label in fresh: addValue(value, label)
+                value = getattr(settingsObject, trait.metadata.get("property", traitName), "")
+                if value not in values: addValue(value, f"{value} (not found)" if value else "(none)")
+                combo.setCurrentIndex(values.index(value))
+                combo.blockSignals(False)
+            field = {"refill": refill, "key": None}
+            refill()
+            self._choiceFields = getattr(self, "_choiceFields", []) + [field]
 
         self._register(traitName, trait, combo, setter, layout, settingsKey)
 
@@ -3667,6 +3713,9 @@ class _pglTraitsDialog(QDialog):
     def _addList(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
         combo = CenteredComboBox()
         combo.displayFormat = trait.metadata.get("displayFormat", "{}")
+        # checkingFormat: shown while a button colored by its state for this choice (stateOn) is being checked (see _refreshCheckingCombos)
+        if trait.metadata.get("checkingFormat"):
+            self._checkingCombos = getattr(self, "_checkingCombos", []) + [{"combo": combo, "owner": settingsObject, "traitName": traitName, "format": trait.metadata["checkingFormat"]}]
 
         options = list(current) if current else []
         comboValues = options.copy()   # preserve original types
@@ -5014,6 +5063,8 @@ class _pglTraitsDialog(QDialog):
         # buttons that say why they are disabled
         for entry in getattr(self, "_disabledLabelButtons", []):
             entry["button"].setText(entry["label"] if entry["button"].isEnabled() else entry["disabledLabel"])
+        # dropdowns whose choices depend on what changed (choicesOn)
+        for field in getattr(self, "_choiceFields", []): field["refill"]()
         # gray hints that depend on what changed
         self._refreshPlaceholders()
         # rows shown or hidden (e.g. another Runs on): fit the dialog's height to them, once the layout has them
@@ -5505,8 +5556,10 @@ class _pglPaneHandle(QSplitterHandle):
 
     # =====================================================================
     def tabAt(self, point):
-        """The splitter's arrow (its tab, or the one that fills the window with the pane) at point, if one is shown there."""
-        return next((tab for tab in self.splitter().tabs() if tab.isVisible() and tab.geometry().contains(point)), None)
+        """This divider's arrow (its tab, or the one that fills the window with the pane) at point, if one is shown there. Only this
+        divider's: each arrow's geometry is in its own divider, and the arrows of a splitter's two dividers sit at the same place in
+        each, so another divider's would match a click on this one's (opening the other pane)."""
+        return next((tab for tab in self.splitter().tabs() if tab.parentWidget() is self and tab.isVisible() and tab.geometry().contains(point)), None)
 
     # =====================================================================
     def mouseMoveEvent(self, event):
@@ -5904,6 +5957,8 @@ class _RetargetableProxy:
 class CenteredComboBox(QComboBox):
     # format of the choice shown when closed (e.g. "Task: {}"); the list of choices shows them plainly
     displayFormat = "{}"
+    # while something the choice is for is being checked: the format shown instead (e.g. "{} (checking status…)", see checkingFormat)
+    busyFormat = None
 
     def paintEvent(self, event):
         painter = QStylePainter(self)
@@ -5920,8 +5975,9 @@ class CenteredComboBox(QComboBox):
         metrics = QFontMetrics(self.font())
         iconSize = self.iconSize()
         iconRoom = iconSize.width() + 6 if not icon.isNull() else 0
-        room = self.width() - 12 - iconRoom - metrics.horizontalAdvance(self.displayFormat.format(""))
-        text = self.displayFormat.format(metrics.elidedText(self.currentText(), Qt.ElideRight, max(room, 0)))
+        shown = self.busyFormat or self.displayFormat
+        room = self.width() - 12 - iconRoom - metrics.horizontalAdvance(shown.format(""))
+        text = shown.format(metrics.elidedText(self.currentText(), Qt.ElideRight, max(room, 0)))
         if icon.isNull():
             painter.drawText(self.rect(), Qt.AlignCenter, text)
             return

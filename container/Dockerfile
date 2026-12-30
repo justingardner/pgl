@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # The containers runs on Sherlock run in (pglActionRunnerSherlock), as Apptainer images:
-#   pgl             PGL's environment for runs (as install.py --prefix --no-editable makes it), with AFNI, at /opt/pgl.
+#   pgl             PGL's environment for runs (as install.py --prefix --no-editable makes it) at /opt/pgl, with AFNI (its own
+#                   binaries for Rocky Linux 8) at /opt/afni.
 #                   It has PGL's dependencies but not PGL itself: a run uses a checkout of its commit (PYTHONPATH).
 #   pgl-freesurfer  the same, with FreeSurfer (the version PGL uses, pglFreeSurfer.version, with its published patches)
 #                   at /opt/freesurfer. Its license is not in the image: runs read ~/.pgl/freesurfer/license.txt on Sherlock.
@@ -34,17 +35,33 @@ RUN curl -fsSL -o /tmp/miniforge.sh "https://github.com/conda-forge/miniforge/re
  && bash /tmp/miniforge.sh -b -p /opt/conda \
  && rm -f /tmp/miniforge.sh
 
-# the environment, from PGL's environment definition (as pglActionRunnerSSH.setup() makes it elsewhere), and AFNI from conda-forge
+# the environment, from PGL's environment definition (as pglActionRunnerSSH.setup() makes it elsewhere)
 COPY install.py /tmp/pglsrc/install.py
 COPY scripts/makeEnvironments.py /tmp/pglsrc/scripts/makeEnvironments.py
 RUN cd /tmp/pglsrc \
  && CONDA_EXE=/opt/conda/bin/conda /opt/conda/bin/python install.py --prefix /opt/pgl --no-editable \
- && /opt/conda/bin/conda install -y -p /opt/pgl -c conda-forge afni \
  && /opt/conda/bin/conda clean -afy \
  && rm -rf /tmp/pglsrc /root/.cache
 
-# the environment's programs first; Python ignores packages in the home folder (Sherlock's ~/.local), and plots need no display
-ENV PATH=/opt/pgl/bin:$PATH \
+# AFNI's own binaries for Rocky Linux 8, at /opt/afni, with the system libraries the programs PGL runs link to (afni's own libmri
+# and libf2c come with it; Motif and X11 for afni itself, which PGL runs for its version). Not conda-forge's afni package: it has only
+# about 70 of AFNI's programs, without 3dAllineate or 3dAttribute, which PGL's AFNI actions run (pglAFNI.requiredPrograms). AFNI
+# publishes only its current build, so it is not pinned: its version is in the build log. The build stops, saying why, if a program
+# PGL runs is missing or cannot find a library it needs.
+RUN dnf install -y --setopt=install_weak_deps=False tcsh motif libXt libXft libXpm libXext libXmu libSM libICE libX11 libpng zlib expat libgomp \
+ && dnf clean all && rm -rf /var/cache/dnf \
+ && curl -fsSL --retry 3 -o /tmp/afni.tgz https://afni.nimh.nih.gov/pub/dist/tgz/linux_rocky_8.tgz \
+ && mkdir -p /opt/afni && tar -xzf /tmp/afni.tgz -C /opt/afni --strip-components=1 && rm -f /tmp/afni.tgz \
+ && missing="$(for program in afni 3dvolreg 3dAllineate 3dAttribute; do \
+                 if [ ! -x "/opt/afni/$program" ]; then echo "$program: not in AFNI's package"; continue; fi; \
+                 ldd "/opt/afni/$program" 2>&1 | grep 'not found' | sed "s|^|$program needs|" || true; done)" \
+ && if [ -n "$missing" ]; then echo "AFNI cannot run here:"; echo "$missing"; exit 1; fi \
+ && /opt/afni/afni -ver \
+ && /opt/afni/3dAttribute -help > /dev/null && /opt/afni/3dAllineate -help > /dev/null && /opt/afni/3dvolreg -help > /dev/null
+
+# AFNI's programs, then the environment's, first (PGL finds AFNI as the afni on PATH); Python ignores packages in the home folder
+# (Sherlock's ~/.local), and plots need no display
+ENV PATH=/opt/afni:/opt/pgl/bin:$PATH \
     PYTHONNOUSERSITE=1 \
     MPLBACKEND=Agg
 

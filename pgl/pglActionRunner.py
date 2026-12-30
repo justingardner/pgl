@@ -25,7 +25,7 @@ from pathlib import Path
 
 from types import SimpleNamespace
 
-from traitlets import Bool, Enum, HasTraits, Instance, Int, List, Unicode, Union, observe
+from traitlets import Bool, Enum, HasTraits, Instance, Int, List, Unicode, Union, default, observe
 
 from .pglMessages import pglMessages
 from .pglSettings import pglTraitSettings
@@ -2671,21 +2671,26 @@ class pglActionRunnerSettings(pglTraitSettings):
     timeLimit = Unicode("12:00:00", traitDisplayName="Time limit", pattern=r"([0-9]+-)?[0-9]{1,3}(:[0-9]{2}){0,2}", patternHint="a time like 2:00:00, or 1-00:00:00 for a day", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Longest a run's batch job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
     cpus = Int(4, min=1, traitDisplayName="CPUs", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="CPUs for a run's batch job (Slurm --cpus-per-task)")
     memory = Unicode("32G", traitDisplayName="Memory", pattern=r"[0-9]+[KMGT]?", patternHint="an amount like 32G", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Memory for a run's batch job (Slurm --mem, e.g. 16G)")
-    databaseSettings = Unicode("", section="Verify and Setup", choicesFunction="databaseSettingsChoices", traitDisplayName="Database", help="Verify and Setup check that runs started from this database can run there: that the computer can reach its server and files (and, for Sherlock, that a run can log in to it). Default: your default database settings. Runs themselves always use the database they are started from")
-    verifyButton = Bool(False, isButton=True, runFunction="verify", resultLabels=["Ready for runs", "Not ready for runs: press Setup to fix what it can"], traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
-    setupButton = Bool(False, isButton=True, runFunction="setup", resultLabels=["Ready for runs", "Still not ready for runs: see the red lines above"], traitDisplayName="Setup", help="Make or install what runs need there (asking before each change), then Verify, in a window that shows what it does")
+    # the database Verify and Setup check with (and, for SSH with no computer given, whose server runs run on); runs use the database they are started from
+    databaseSettings = Unicode("", section="Verify and Setup", choicesFunction="databaseSettingsChoices", choicesOn=["runsOn"], traitDisplayName="Database", help="The database Verify and Setup check runs can reach from there: its server and files (and, for Sherlock, that a run can log in to it). For another computer or Sherlock, only a database reached over SSH (databasePath ssh://...) can be reached, so only those are listed. For SSH with no Computer given, runs run on this database's server. Runs themselves always use the database they are started from")
+    verifyButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="verify", resultLabels=["Ready for runs", "Not ready for runs: press Setup to fix what it can"], traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
+    setupButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="setup", resultLabels=["Ready for runs", "Still not ready for runs: see the red lines above"], traitDisplayName="Setup", help="Make or install what runs need there (asking before each change), then Verify, in a window that shows what it does")
 
     # =====================================================================
     @classmethod
     def starters(cls):
-        """The settings there are before any are saved: this computer (the default), and the database's server over SSH."""
-        return [cls(name="This computer", runsOn=cls.LOCAL, isDefault=True), cls(name="Database server", runsOn=cls.SSH)]
+        """The settings there are before any are saved: this computer (the default), and the server of each database reached over SSH,
+        named after the database (e.g. lagavulin)."""
+        return [cls(name="This computer", runsOn=cls.LOCAL, isDefault=True)] + [cls(name=name, runsOn=cls.SSH, databaseSettings=name) for name in cls._databaseNames(sshOnly=True)]
 
     # =====================================================================
     @observe("runsOn")
     def _fillDefaults(self, change):
         """Choosing Sherlock fills in what is empty: its login computer, and your user name on this computer as your SUNet ID (to
         change if yours differs). Leaving Sherlock clears its login computer, which another place would not use."""
+        # a database runs there can reach (another computer or Sherlock: only one reached over SSH)
+        names = self.databaseSettingsChoices()
+        if names and self.databaseSettings not in names: self.databaseSettings = names[0]
         if change["new"] == self.SHERLOCK:
             if not self.host.strip(): self.host = pglActionRunnerSherlock.HOST
             if not self.username.strip(): self.username = getpass.getuser()
@@ -2693,19 +2698,33 @@ class pglActionRunnerSettings(pglTraitSettings):
             self.host = ""
 
     # =====================================================================
-    def databaseSettingsChoices(self):
-        """The database settings Verify and Setup can check with, for the dialog's dropdown: ("", the default's name) first, then each by name."""
-        from .pglDatabase import pglDatabase
+    @staticmethod
+    def _databaseNames(sshOnly=False):
+        """The names of the saved database settings, the default first; sshOnly: only those reached over SSH (databasePath ssh:// or
+        sftp://), the only ones another computer or Sherlock can reach. Read from the settings alone, without connecting."""
+        from .pglDatabase import pglDatabase, pglDatabaseSettings
         try:
             # none saved: getSettings would make and save a default, which a dialog listing them should not
-            if not any(Path(pglDatabase.getSettingsDir()).glob("*.json")): return [("", "Default")]
-            with pglMessages.collectWarnings():
+            if not any(Path(pglDatabase.getSettingsDir()).glob("*.json")): return []
+            with pglMessages.collectWarnings(quiet=True):
                 profiles = pglDatabase.getSettings(returnSettingsList=True) or []
         except Exception:
             profiles = []
-        names = [profile.name for profile in profiles if getattr(profile, "name", "")]
-        default = next((profile.name for profile in profiles if getattr(profile, "isDefault", False)), names[0] if names else None)
-        return [("", f"Default ({default})" if default else "Default")] + [(name, name) for name in names]
+        profiles = [profile for profile in profiles if getattr(profile, "name", "")]
+        if sshOnly: profiles = [profile for profile in profiles if pglDatabaseSettings._sshLocation(profile.databasePath) is not None]
+        return [profile.name for profile in sorted(profiles, key=lambda profile: not getattr(profile, "isDefault", False))]
+
+    # =====================================================================
+    def databaseSettingsChoices(self):
+        """The databases Verify and Setup can check with, for the dialog's dropdown: for another computer or Sherlock, those reached over
+        SSH; for this computer, all of them (the default first)."""
+        return self._databaseNames(sshOnly=self.runsOn != self.LOCAL)
+
+    # =====================================================================
+    @default("databaseSettings")
+    def _defaultDatabaseSettings(self):
+        names = self.databaseSettingsChoices()
+        return names[0] if names else ""
 
     # =====================================================================
     def runnerClass(self):
@@ -2719,7 +2738,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         if self.runsOn == self.LOCAL: return None
         host, user = self.host.strip(), self.username.strip()
         if not host and self.runsOn == self.SHERLOCK: host = pglActionRunnerSherlock.HOST
-        if not host and user: host = pglActionRunnerSSH._resolveHost(None, settingsName, warn=warn)
+        if not host: host = pglActionRunnerSSH._resolveHost(None, settingsName, warn=warn)
         if host and user and "@" not in host: host = f"{user}@{host}"
         return host or None
 
@@ -2728,7 +2747,8 @@ class pglActionRunnerSettings(pglTraitSettings):
         """A runner (not started) for runs where these settings say, with traits (pipeline, sessionID, settingsName, ...), e.g.
         runner(pipeline="GLM Pipeline", sessionID=31).start()."""
         options = {}
-        if self.runsOn != self.LOCAL: options["host"] = self.runnerHost(traits.get("settingsName"))
+        # (SSH with no computer given: the server of this runner's database)
+        if self.runsOn != self.LOCAL: options["host"] = self.runnerHost(self._checkWith())
         if self.runsOn == self.SHERLOCK: options.update(partition=self.partition, timeLimit=self.timeLimit, cpus=self.cpus, memory=self.memory, container=self.container)
         return self.runnerClass()(**{**options, **traits})
 
@@ -3120,7 +3140,7 @@ def _externalToolsListClass():
     from .pglExternalTools import pglExternalTool
     namespace = {"__module__": __name__, "__qualname__": "pglExternalToolsList", "okButtonLabel": "Done", "dialogTitle": "External tools",
                  "__doc__": "PGL's external tools on an action runner, a button for each, colored by its state there: it opens the tool's dialog (status, Install, Configure, Verify). pgl.externalTools() shows it.",
-                 "runner": List(Unicode(), default_value=[], fullWidth=True, displayFormat="Action runner: {}", traitDisplayName="Action runner", help="Where the tools are installed, configured and verified: one of the action runners (this computer, another computer over SSH, or Sherlock; Action runners in the database viewer edits them)")}
+                 "runner": List(Unicode(), default_value=[], fullWidth=True, checkingFormat="{} (checking status…)", traitDisplayName="Action runner", help="Where the tools are installed, configured and verified: one of the action runners (this computer, another computer over SSH, or Sherlock; Action runners in the database viewer edits them)")}
     for name, tool in pglExternalTool.registeredTools().items():
         label = tool.toolLabel or name
         namespace[f"{name}Button"] = Bool(False, isButton=True, clickFunction=f"open_{name}", stateFunction=f"state_{name}", stateOn=["runner"], traitDisplayName=label,

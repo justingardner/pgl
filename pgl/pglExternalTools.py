@@ -3013,6 +3013,9 @@ class pglAFNI(pglExternalTool):
     toolLabel = "AFNI"
     multipleInstallations = False
     installationURL = "https://afni.nimh.nih.gov/pub/dist/doc/htmldoc/background_install/main_toc.html"
+    # programs PGL's AFNI actions run (mriEstimateMotionAFNI and the alignments): an installation without them is a partial AFNI (e.g.
+    # conda-forge's afni package, about 70 of AFNI's programs), which checkAvailable reports as not available
+    requiredPrograms = ("3dvolreg", "3dAllineate", "3dAttribute")
     resolvedLocationField = "directory"
     
 
@@ -3252,6 +3255,12 @@ class pglAFNI(pglExternalTool):
                 raise RuntimeError("AFNI exited successfully but returned no version information.")
 
             self.lastAvailability["reportedVersion"] = versionText
+
+            # the whole of AFNI, not a part of it: the programs PGL's actions run, beside afni
+            missing = [name for name in self.requiredPrograms if not os.access(invocationDirectory / name, os.X_OK)]
+            if missing:
+                raise RuntimeError(f"The AFNI in {invocationDirectory} is incomplete: it lacks {', '.join(missing)}, which PGL's AFNI actions run "
+                                   "(a partial AFNI, e.g. conda-forge's afni package, has only some of AFNI's programs). Install AFNI's own binaries.")
 
             # Do not identify one AFNI installation and then quietly check a
             # command from a different installation farther down PATH.
