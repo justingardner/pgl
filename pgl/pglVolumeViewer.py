@@ -963,6 +963,25 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         self.update()
 
     # =====================================================================
+    def setSurface(self, key, surface):
+        """Add or replace one surface (as setSurfaces takes them). One already on the graphics card with the same triangles (e.g. the
+        mid-cortical surface at another depth) has its vertices rewritten in place; another is sent when next drawn."""
+        previous = self.surfaces.get(key)
+        self.surfaces[key] = surface
+        found = self._surfaceBuffers.get(key)
+        if found is not None and self._programs:
+            self.makeCurrent()
+            array, vertexBuffer, indexBuffer, count = found
+            if previous is not None and previous["faces"] is surface["faces"]:
+                interleaved = self.vertexData(surface)
+                vertexBuffer.bind(); vertexBuffer.write(0, interleaved.tobytes(), interleaved.nbytes); vertexBuffer.release()
+            else:
+                array.destroy(); vertexBuffer.destroy(); indexBuffer.destroy()
+                del self._surfaceBuffers[key]
+            self.doneCurrent()
+        self.update()
+
+    # =====================================================================
     def showSurfaces(self, keys, canonical2box):
         """Draw the surfaces keys (of setSurfaces) placed in the box by canonical2box (4x4: canonical mm to box mm), or none (keys empty or canonical2box None)."""
         self.surfacesShown = [key for key in keys if key in self.surfaces] if canonical2box is not None else []
@@ -1035,12 +1054,9 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         return QMatrix4x4(*[float(value) for value in np.asarray(array, dtype=float).ravel()])
 
     # =====================================================================
-    def surfaceBuffers(self, key):
-        """A surface's buffers on the graphics card (made the first time it is drawn): its vertex array, and how many indices it draws."""
-        from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLVertexArrayObject
-        found = self._surfaceBuffers.get(key)
-        if found is not None: return found
-        surface = self.surfaces[key]
+    @staticmethod
+    def vertexData(surface):
+        """A surface's vertices as the surface shader reads them: (n, 7) float32 rows of position, normal and shade."""
         vertices = np.asarray(surface["vertices"], dtype=np.float64)
         faces = np.asarray(surface["faces"], dtype=np.int64)
         # each vertex's normal: the sum of its triangles' (area-weighted) normals
@@ -1050,8 +1066,17 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         # sulci (positive curvature) darker, as FreeSurfer's binary curvature
         curvature = surface.get("curvature")
         shade = np.where(np.asarray(curvature) > 0, 0.62, 1.0) if curvature is not None else np.ones(len(vertices))
-        interleaved = np.ascontiguousarray(np.hstack([vertices, normals, shade[:, None]]).astype(np.float32))
-        indices = np.ascontiguousarray(faces.astype(np.uint32))
+        return np.ascontiguousarray(np.hstack([vertices, normals, shade[:, None]]).astype(np.float32))
+
+    # =====================================================================
+    def surfaceBuffers(self, key):
+        """A surface's buffers on the graphics card (made the first time it is drawn): its vertex array, and how many indices it draws."""
+        from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLVertexArrayObject
+        found = self._surfaceBuffers.get(key)
+        if found is not None: return found
+        surface = self.surfaces[key]
+        interleaved = self.vertexData(surface)
+        indices = np.ascontiguousarray(np.asarray(surface["faces"]).astype(np.uint32))
         array = QOpenGLVertexArrayObject(self); array.create(); array.bind()
         vertexBuffer = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer); vertexBuffer.create(); vertexBuffer.bind()
         vertexBuffer.allocate(interleaved.tobytes(), interleaved.nbytes)
@@ -1151,6 +1176,97 @@ class _pgl3DGLView(_pgl3DCamera, QOpenGLWidget):
         self.paintTitle(painter)
         if self.planes or self.surfacesShown: self.paintBox(painter)
         painter.end()
+
+
+class _pglSurfaceRow(QWidget):
+    """A row of the controls choosing the canonical anatomy's surfaces drawn, as outlines on the slice views or as solid surfaces in the
+    3D view: the hemispheres (None, Left, Right or Both), and for them the white matter surface (the check left of the slider), the
+    pial surface (right of it) and a mid-cortical surface at the depth the slider and the number beside it give, from 0 at the white
+    matter surface to 1 at the pial surface. Laid out as _pglSliderRow, so its slider and number line up with the rows above.
+    changed is emitted on any change."""
+    changed = Signal()
+    HEMISPHERES = (("None", "none"), ("Left", "left"), ("Right", "right"), ("Both", "both"))
+
+    # =====================================================================
+    def __init__(self, label, what):
+        """label: the row's title; what: what is drawn, for the tooltips (e.g. "outlines on the slices")."""
+        super().__init__()
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.label = QLabel(label); self.label.setFixedWidth(_pglSliderRow.LABEL_WIDTH)
+        self.hemisphereSelector = CenteredComboBox(); self.hemisphereSelector.setObjectName("barSelector")
+        for text, data in self.HEMISPHERES: self.hemisphereSelector.addItem(text, data)
+        self.hemisphereSelector.setToolTip(f"The hemispheres whose surfaces are drawn as {what} (None draws none); the checks and the depth apply to them")
+        # white with its label before its box, so the two checks frame the slider
+        self.whiteCheck, self.pialCheck, self.midCheck = QCheckBox("white"), QCheckBox("pial"), QCheckBox("mid-cortical")
+        self.whiteCheck.setLayoutDirection(Qt.RightToLeft)
+        self.whiteCheck.setToolTip(f"Draw the white matter surface (the boundary between white and gray matter) as {what}")
+        self.pialCheck.setToolTip(f"Draw the pial surface (the outer boundary of the gray matter) as {what}")
+        depthTip = f"Draw a surface through the cortex as {what}, at the depth set beside it: 0 is the white matter surface, 1 the pial surface, 0.5 halfway"
+        self.midCheck.setToolTip(depthTip)
+        # the style draws a check box's label a little wider than it measures it: room so its last letter shows
+        for check in (self.whiteCheck, self.pialCheck, self.midCheck): check.setMinimumWidth(check.sizeHint().width() + 8)
+        self.depthSlider = QSlider(Qt.Horizontal); self.depthSlider.setRange(0, 100)
+        self.depthSlider.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.depthSpin = QDoubleSpinBox(); self.depthSpin.setRange(0.0, 1.0); self.depthSpin.setSingleStep(0.05); self.depthSpin.setDecimals(2)
+        self.depthSpin.setFixedWidth(84); self.depthSpin.setAlignment(Qt.AlignRight | Qt.AlignVCenter); self.depthSpin.setKeyboardTracking(False)
+        _steadyNumbers(self.depthSpin)
+        for widget in (self.depthSlider, self.depthSpin): widget.setToolTip("The mid-cortical surface's depth: 0 is the white matter surface, 1 the pial surface, 0.5 halfway")
+        # the mid-cortical check where the other rows have their "of …" label, and room for their extra control
+        midSlot = QWidget(); midSlot.setFixedWidth(_pglSliderRow.OF_WIDTH)
+        midLayout = QHBoxLayout(midSlot); midLayout.setContentsMargins(0, 0, 0, 0); midLayout.addWidget(self.midCheck); midLayout.addStretch(1)
+        extraSlot = QWidget(); extraSlot.setFixedWidth(_pglSliderRow.EXTRA_WIDTH)
+        for widget in (self.label, self.hemisphereSelector, self.whiteCheck): layout.addWidget(widget)
+        layout.addWidget(self.depthSlider, stretch=1)
+        for widget in (self.pialCheck, self.depthSpin, midSlot, extraSlot): layout.addWidget(widget)
+        self.setDepth(0.5)
+        self.hemisphereSelector.currentIndexChanged.connect(self.hemisphereChosen)
+        for check in (self.whiteCheck, self.midCheck, self.pialCheck): check.toggled.connect(lambda checked: self.changed.emit())
+        self.depthSlider.valueChanged.connect(lambda value: self.depthChosen(value / 100))
+        self.depthSpin.valueChanged.connect(self.depthChosen)
+        self.hemisphereChosen(emit=False)
+
+    # =====================================================================
+    def setDepth(self, depth):
+        """Show depth on the slider and the number, without emitting changed."""
+        depth = min(max(float(depth), 0.0), 1.0)
+        with QSignalBlocker(self.depthSlider), QSignalBlocker(self.depthSpin):
+            self.depthSlider.setValue(int(round(depth * 100))); self.depthSpin.setValue(depth)
+
+    # =====================================================================
+    def depthChosen(self, depth):
+        self.setDepth(depth)
+        self.changed.emit()
+
+    # =====================================================================
+    def hemisphereChosen(self, *args, emit=True):
+        """With None chosen, the checks and the depth are greyed out (they choose nothing)."""
+        for widget in (self.whiteCheck, self.pialCheck, self.midCheck, self.depthSlider, self.depthSpin):
+            widget.setEnabled(self.hemisphereSelector.currentData() != "none")
+        if emit: self.changed.emit()
+
+    # =====================================================================
+    def state(self):
+        """{hemisphere ("none", "left", "right" or "both"), white, mid, pial (whether each is drawn), depth (0 to 1, the mid-cortical surface's)}."""
+        return {"hemisphere": self.hemisphereSelector.currentData(), "white": self.whiteCheck.isChecked(), "mid": self.midCheck.isChecked(),
+                "pial": self.pialCheck.isChecked(), "depth": self.depthSpin.value()}
+
+    # =====================================================================
+    def setState(self, state):
+        """Set the controls from state (as state() gives it; keys missing or unreadable are left), without emitting changed."""
+        def flag(value): return value in (True, "true", "1", 1)
+        with QSignalBlocker(self.hemisphereSelector):
+            index = self.hemisphereSelector.findData(state.get("hemisphere"))
+            if index >= 0: self.hemisphereSelector.setCurrentIndex(index)
+        for key, check in (("white", self.whiteCheck), ("mid", self.midCheck), ("pial", self.pialCheck)):
+            if state.get(key) is not None:
+                with QSignalBlocker(check): check.setChecked(flag(state[key]))
+        try:
+            self.setDepth(state["depth"])
+        except (KeyError, TypeError, ValueError):
+            pass
+        self.hemisphereChosen(emit=False)
 
 
 class _pglColorbar(QWidget):
@@ -2448,13 +2564,16 @@ class pglVolumeViewer(QDialog):
         self.pairHemispheres = True
         self._roiDefaultColors, self.roiCustomColors = {}, {}
         self.roiDialog = None
-        # the canonical anatomy's surfaces (pglMRI._viewerSurfaces), each with a pglMRISurface (mesh) in its space; those shown (by index), and whether
-        # as outlines on the slices and in the 3D view; and whether the 3D view shows the planes through the cursor
+        # the canonical anatomy's surfaces (pglMRI._viewerSurfaces), each with a pglMRISurface (mesh) in its space
         self.surfaces = self.asSurfaces(surfaces)
-        self.surfaceShown = set(range(len(self.surfaces)))
-        self.outlinesShown, self.surfaces3D, self.slices3D, self.outlines3D = True, True, True, True
-        # the surfaces whose outlines the 3D view draws on its planes (by index), chosen apart from the Surfaces menu, so a surface can be lines there and solid
-        self.outlineSurfaces3D = set(range(len(self.surfaces)))
+        # the surfaces drawn as outlines on the slice views and as solid surfaces in the 3D view, each chosen by a row of the controls
+        # (_pglSurfaceRow.state: the hemispheres, which surfaces, and the depth of the mid-cortical one); the mid-cortical surfaces
+        # made (pglMRISurface.atDepth), the last few by (hemisphere, depth), and the depth of each the 3D view has, {key: depth}
+        self.outlines2D = {"hemisphere": "both", "white": True, "mid": False, "pial": True, "depth": 0.5}
+        self.surfaces3D = dict(self.outlines2D)
+        self._midSurfaces, self._midDepths3D = OrderedDict(), {}
+        # whether the 3D view shows the planes through the cursor (with the outlines the slice outlines row chooses on them)
+        self.slices3D = True
         if not isinstance(volumes, (list, tuple)): volumes = [volumes]
         names = list(names or [])
         self.volumes = [self.asVolume(volume, names[index] if index < len(names) else None) for index, volume in enumerate(volumes)]
@@ -2789,14 +2908,9 @@ class pglVolumeViewer(QDialog):
         self.roiButton.setToolTip("Choose the ROIs drawn over the scan as colored voxels, and their colors")
         self.roiButton.setVisible(bool(self.rois))
         self.roiButton.clicked.connect(self.openROIDialog)
-        # surfaces: a menu of the surfaces given, each checked to draw it, and whether to draw them as outlines on the slices
-        self.surfaceButton = QToolButton(); self.surfaceButton.setPopupMode(QToolButton.InstantPopup)
-        self.surfaceButton.setToolTip("Draw the canonical anatomy's white matter (yellow) and pial (red) surfaces as outlines on the slices and in the 3D view")
-        self.surfaceButton.setVisible(bool(self.surfaces))
-        self.buildSurfaceMenu()
         self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
         self.headerButton = toggle("Header", "Show the scan's header, qform and sform, and alignment tools", False)
-        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlaySelector) + self.overlayControls + (self.surfaceButton, self.roiButton): bar.addWidget(widget)
+        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlaySelector) + self.overlayControls + (self.roiButton,): bar.addWidget(widget)
         # the overlay's colormap and opacity are greyed out until an overlay is chosen (always there, so the bar keeps its width)
         for widget in self.overlayControls: widget.setEnabled(False)
         bar.addStretch(1)
@@ -2890,6 +3004,14 @@ class pglVolumeViewer(QDialog):
         self.scanRow.playToggled.connect(self.playScans)
         controlLayout.addWidget(self.scanRow)
 
+        # the surfaces: as outlines on the slice views, and as solid surfaces in the 3D view (which needs OpenGL for them)
+        self.outlineRow = _pglSurfaceRow("Slice outlines", "outlines on the slices (and on the 3D view's planes)")
+        self.surfaceRow = _pglSurfaceRow("3D surfaces", "solid surfaces in the 3D view")
+        for row, state in ((self.outlineRow, self.outlines2D), (self.surfaceRow, self.surfaces3D)):
+            row.setState(state)
+            row.changed.connect(self.surfaceRowChanged)
+            controlLayout.addWidget(row)
+
         # 3D view: rotation and tilt, which planes to draw, reset
         self.row3D = QWidget()
         layout3D = QHBoxLayout(self.row3D)
@@ -2914,27 +3036,9 @@ class pglVolumeViewer(QDialog):
             check.toggled.connect(lambda checked: self.render())
             self.planeChecks[view] = check
             layout3D.addWidget(check)
-        # the shown surfaces' outlines on the planes (as the slice views draw them)
-        self.outlines3DCheck = QCheckBox("with outlines"); self.outlines3DCheck.setChecked(True)
-        self.outlines3DCheck.setToolTip("Draw where the surfaces chosen beside it cross the planes" if self.view3D.drawsSurfaces else "The 3D view needs OpenGL to show surfaces")
-        self.outlines3DCheck.setVisible(bool(self.surfaces))
-        self.outlines3DCheck.toggled.connect(self.outlines3DToggled)
-        layout3D.addWidget(self.outlines3DCheck)
-        # which surfaces' outlines, for the 3D view only (the Surfaces menu chooses those on the slice views and the solid surfaces)
-        self.outlineButton3D = QToolButton(); self.outlineButton3D.setPopupMode(QToolButton.InstantPopup)
-        self.outlineButton3D.setToolTip("The surfaces whose outlines the 3D view draws on its planes, apart from the Surfaces menu, which chooses the outlines on the slice views and the solid surfaces")
-        self.outlineButton3D.setVisible(bool(self.surfaces))
-        self.buildOutlineMenu3D()
-        layout3D.addWidget(self.outlineButton3D)
         layout3D.addSpacing(12)
-        self.surfaces3DCheck = QCheckBox("Surfaces"); self.surfaces3DCheck.setChecked(True)
-        self.surfaces3DCheck.setToolTip("Show the surfaces checked in the Surfaces menu" if self.view3D.drawsSurfaces else "The 3D view needs OpenGL to show surfaces")
-        self.surfaces3DCheck.setEnabled(self.view3D.drawsSurfaces)
-        self.surfaces3DCheck.setVisible(bool(self.surfaces))
-        self.surfaces3DCheck.toggled.connect(self.surfaces3DToggled)
-        layout3D.addWidget(self.surfaces3DCheck)
         # the style draws a check box's label a little wider than it measures it: room so its last letter shows
-        for check in [self.slicesCheck, self.outlines3DCheck, self.surfaces3DCheck] + list(self.planeChecks.values()): check.setMinimumWidth(check.sizeHint().width() + 8)
+        for check in [self.slicesCheck] + list(self.planeChecks.values()): check.setMinimumWidth(check.sizeHint().width() + 8)
         reset3D = QToolButton(); reset3D.setText("Reset view")
         reset3D.setToolTip("Back to the first angle, zoom and position (or double click the view). Drag to turn it, right drag (or shift drag) to move it, scroll to zoom")
         reset3D.clicked.connect(self.view3D.resetView)
@@ -3060,18 +3164,13 @@ class pglVolumeViewer(QDialog):
             with QSignalBlocker(self.crosshairButton): self.crosshairButton.setChecked(value in (True, "true", "1", 1))
         self.crosshair = self.crosshairButton.isChecked()
         # how surfaces are shown, and whether the 3D view shows the planes
-        for name, key in (("outlinesShown", "surfaces/outlines"), ("surfaces3D", "surfaces/in3D"), ("slices3D", "view3D/slices"), ("outlines3D", "view3D/outlines")):
-            value = self.preferences.value(key)
-            if value is not None: setattr(self, name, value in (True, "true", "1", 1))
-        with QSignalBlocker(self.outlineAction): self.outlineAction.setChecked(self.outlinesShown)
-        with QSignalBlocker(self.surfaces3DCheck): self.surfaces3DCheck.setChecked(self.surfaces3D)
+        value = self.preferences.value("view3D/slices")
+        if value is not None: self.slices3D = value in (True, "true", "1", 1)
+        # the surfaces' rows, as they were left
+        for row, prefix in ((self.outlineRow, "slices/outlines"), (self.surfaceRow, "view3D/surfaces")):
+            row.setState({key: self.preferences.value(f"{prefix}/{key}") for key in row.state()})
+        self.outlines2D, self.surfaces3D = self.outlineRow.state(), self.surfaceRow.state()
         with QSignalBlocker(self.slicesCheck): self.slicesCheck.setChecked(self.slices3D)
-        with QSignalBlocker(self.outlines3DCheck): self.outlines3DCheck.setChecked(self.outlines3D)
-        # the 3D view's outlined surfaces, by name (the same names whatever session is shown)
-        names = self.preferences.value("view3D/outlineSurfaces")
-        if names is not None:
-            names = [names] if isinstance(names, str) else list(names)
-            self.setOutlineSurfaces3D({index for index, surface in enumerate(self.surfaces) if surface["name"] in names}, render=False)
         self.updateSliceChecks()
         with QSignalBlocker(self.viewSelector): self.viewSelector.setCurrentIndex(self.viewSelector.findData(self.mode))
         with QSignalBlocker(self.colormapSelector): self.colormapSelector.setCurrentIndex(self.colormapSelector.findData(self.colormap))
@@ -3095,11 +3194,10 @@ class pglVolumeViewer(QDialog):
         self.preferences.setValue("colormap", self.colormap)
         self.preferences.setValue("montageOrientation", self.montageOrientation)
         self.preferences.setValue("crosshair", self.crosshair)
-        self.preferences.setValue("surfaces/outlines", self.outlinesShown)
-        self.preferences.setValue("surfaces/in3D", self.surfaces3D)
+        if self.surfaces:
+            for state, prefix in ((self.outlines2D, "slices/outlines"), (self.surfaces3D, "view3D/surfaces")):
+                for key, value in state.items(): self.preferences.setValue(f"{prefix}/{key}", value)
         self.preferences.setValue("view3D/slices", self.slices3D)
-        self.preferences.setValue("view3D/outlines", self.outlines3D)
-        if self.surfaces: self.preferences.setValue("view3D/outlineSurfaces", [self.surfaces[index]["name"] for index in sorted(self.outlineSurfaces3D)])
         self.preferences.setValue("controls/shown", self.controlsDivider.paneShown())
         self.preferences.setValue("overlay/colormap", self.overlayColormap)
         self.preferences.setValue("overlay/opacity", self.overlayAlpha)
@@ -3565,6 +3663,15 @@ class pglVolumeViewer(QDialog):
         self.frameRow.setState(self.frameIndex(), vol.nFrames, of=f"of {vol.nFrames}{timing}")
         self.scanRow.setVisible(len(self.volumes) > 1)
         self.scanRow.setState(self.scanIndex, len(self.volumes), of=vol.name)
+        # the surfaces' rows: the outlines' with slice views and with the 3D view, which draws them on its planes (with OpenGL); the solid
+        # surfaces' with the 3D view (greyed out where they cannot be drawn)
+        self.outlineRow.setVisible(bool(self.surfaces) and (self.mode in self.SINGLE_VIEWS + ("three", "multi") or (self.mode == "3d" and self.view3D.drawsSurfaces)))
+        self.surfaceRow.setVisible(bool(self.surfaces) and self.mode in ("multi", "3d"))
+        aligned = self.canonical2scan() is not None
+        unaligned = "" if aligned else "This scan is not aligned to the canonical anatomy the surfaces are in"
+        self.outlineRow.setEnabled(aligned); self.outlineRow.setToolTip(unaligned)
+        self.surfaceRow.setEnabled(aligned and self.view3D.drawsSurfaces)
+        self.surfaceRow.setToolTip(unaligned or ("" if self.view3D.drawsSurfaces else "The 3D view needs OpenGL to show surfaces"))
         self.row3D.setVisible(self.mode in ("multi", "3d"))
         self.montageRow.setVisible(self.mode in ("slices", "frames"))
         lo, hi = vol.displayWindow()
@@ -3663,7 +3770,7 @@ class pglVolumeViewer(QDialog):
         self.view3D.showCrosshair = self.crosshair
         if self.view3D.drawsSurfaces:
             canonical2box = self.canonical2box()
-            self.view3D.showSurfaces(sorted(self.surfaceShown) if self.surfaces3D else [], canonical2box)
+            self.view3D.showSurfaces(self.surfaceKeys3D() if canonical2box is not None else [], canonical2box)
             self.view3D.setOutlines(self.planeOutlines(planes))
         self.view3D.setContent(planes, extent, (cx, cy, cz), "3D")
 
@@ -3760,54 +3867,55 @@ class pglVolumeViewer(QDialog):
 
     # ++++++++++++++++++++++++++++++ surfaces +++++++++++++++++++++++++++++++
     # =====================================================================
-    def buildSurfaceMenu(self):
-        """The Surfaces menu: Show all and Hide all, each surface (a color swatch beside it), checked when shown, and Outlines on slices."""
-        from PySide6.QtGui import QAction, QIcon, QPixmap
-        from PySide6.QtWidgets import QMenu
-        menu = QMenu(self.surfaceButton)
-        menu.addAction("Show all", lambda: self.setSurfacesShown(range(len(self.surfaces))))
-        menu.addAction("Hide all", lambda: self.setSurfacesShown(()))
-        menu.addSeparator()
-        self.surfaceActions = {}
-        for index, surface in enumerate(self.surfaces):
-            swatch = QPixmap(12, 12)
-            swatch.fill(QColor(surface["color"]))
-            action = QAction(QIcon(swatch), surface["name"], menu)
-            action.setCheckable(True); action.setChecked(index in self.surfaceShown)
-            action.toggled.connect(lambda checked, index=index: self.setSurfacesShown(self.surfaceShown | {index} if checked else self.surfaceShown - {index}))
-            menu.addAction(action)
-            self.surfaceActions[index] = action
-        menu.addSeparator()
-        self.outlineAction = QAction("Outlines on slices", menu)
-        self.outlineAction.setCheckable(True); self.outlineAction.setChecked(self.outlinesShown)
-        self.outlineAction.setToolTip("Draw where the surfaces cross each slice")
-        self.outlineAction.toggled.connect(self.surfaceOutlinesToggled)
-        menu.addAction(self.outlineAction)
-        self.surfaceButton.setMenu(menu)
-        self.updateSurfaceButton()
-
-    # =====================================================================
-    def updateSurfaceButton(self):
-        self.surfaceButton.setText(f"Surfaces ({len(self.surfaceShown)})  ▾" if self.surfaceShown else "Surfaces  ▾")
-
-    # =====================================================================
-    def setSurfacesShown(self, indices):
-        """Show the surfaces at indices (of self.surfaces), and only those."""
-        self.surfaceShown = set(indices)
-        for index, action in self.surfaceActions.items():
-            with QSignalBlocker(action): action.setChecked(index in self.surfaceShown)
-        self.updateSurfaceButton()
+    def surfaceRowChanged(self):
+        """A surfaces row changed (the slice views' outlines or the 3D view's surfaces): draw what they choose."""
+        self.outlines2D, self.surfaces3D = self.outlineRow.state(), self.surfaceRow.state()
         self.render()
 
     # =====================================================================
-    def surfaceOutlinesToggled(self, checked):
-        self.outlinesShown = bool(checked)
-        self.render()
+    def chosenSurfaces(self, state):
+        """The surfaces a surfaces row chooses (state, as _pglSurfaceRow.state gives it): [(key, surface)], the white and pial
+        surfaces keyed by their index in self.surfaces and each hemisphere's mid-cortical surface (midSurface) as "lh.mid" or "rh.mid";
+        each surface {name, color, mesh (pglMRISurface)}."""
+        sides = {"none": (), "left": ("lh",), "right": ("rh",)}.get(state["hemisphere"], ("lh", "rh"))
+        chosen = [(index, surface) for index, surface in enumerate(self.surfaces)
+                  if surface["name"].split(".")[0] in sides and surface.get("surface") in ("white", "pial") and state[surface["surface"]]]
+        if state["mid"]: chosen += [(f"{side}.mid", surface) for side, surface in ((side, self.midSurface(side, state["depth"])) for side in sides) if surface is not None]
+        return chosen
 
     # =====================================================================
-    def surfaces3DToggled(self, checked):
-        self.surfaces3D = bool(checked)
-        self.render()
+    def midSurface(self, side, depth):
+        """A hemisphere's mid-cortical surface at depth (0 the white matter surface, 1 the pial; pglMRISurface.atDepth), {name, color
+        (between the white surface's and the pial's), mesh}, with the white surface's triangles; the last few made are kept. None
+        without both of the hemisphere's surfaces."""
+        from .pglMRI import pglMRISurface
+        key = (side, round(float(depth), 4))
+        if key in self._midSurfaces:
+            self._midSurfaces.move_to_end(key)
+            return self._midSurfaces[key]
+        meshes = {surface["name"]: surface for surface in self.surfaces}
+        white, pial = meshes.get(f"{side}.white"), meshes.get(f"{side}.pial")
+        if white is None or pial is None: return None
+        low, high = QColor(white["color"]), QColor(pial["color"])
+        color = QColor.fromRgbF(*(a + depth * (b - a) for a, b in ((low.redF(), high.redF()), (low.greenF(), high.greenF()), (low.blueF(), high.blueF()))))
+        mesh = pglMRISurface(pglMRISurface.atDepth(white["mesh"].vertices, pial["mesh"].vertices, depth), white["mesh"].faces,
+                             name=f"{side}.mid", curvature=white["mesh"].curvature)
+        surface = self._midSurfaces[key] = {"name": f"{side}.mid", "surface": "mid", "color": color.name(), "mesh": mesh}
+        while len(self._midSurfaces) > 4: self._midSurfaces.popitem(last=False)
+        return surface
+
+    # =====================================================================
+    def surfaceKeys3D(self):
+        """The 3D view's solid surfaces as its row chooses them (surfaces3D): keys of the view's surfaces (chosenSurfaces), giving the
+        view each mid-cortical surface when its depth changes."""
+        keys = []
+        for key, surface in self.chosenSurfaces(self.surfaces3D):
+            if isinstance(key, str) and self._midDepths3D.get(key) != self.surfaces3D["depth"]:
+                self.view3D.setSurface(key, {"vertices": surface["mesh"].vertices, "faces": surface["mesh"].faces, "curvature": surface["mesh"].curvature,
+                                             "color": surface["color"]})
+                self._midDepths3D[key] = self.surfaces3D["depth"]
+            keys.append(key)
+        return keys
 
     # =====================================================================
     def slices3DToggled(self, checked):
@@ -3817,59 +3925,9 @@ class pglVolumeViewer(QDialog):
         self.render()
 
     # =====================================================================
-    def outlines3DToggled(self, checked):
-        self.outlines3D = bool(checked)
-        self.updateSliceChecks()
-        self.render()
-
-    # =====================================================================
-    def buildOutlineMenu3D(self):
-        """The 3D view's outline menu: Show all and Hide all, then each surface (a color swatch beside it), checked when its outline is drawn."""
-        from PySide6.QtGui import QAction, QIcon, QPixmap
-        from PySide6.QtWidgets import QMenu
-        menu = QMenu(self.outlineButton3D)
-        menu.addAction("Show all", lambda: self.setOutlineSurfaces3D(range(len(self.surfaces))))
-        menu.addAction("Hide all", lambda: self.setOutlineSurfaces3D(()))
-        menu.addSeparator()
-        self.outlineActions3D = {}
-        for index, surface in enumerate(self.surfaces):
-            swatch = QPixmap(12, 12)
-            swatch.fill(QColor(surface["color"]))
-            action = QAction(QIcon(swatch), surface["name"], menu)
-            action.setCheckable(True); action.setChecked(index in self.outlineSurfaces3D)
-            action.toggled.connect(lambda checked, index=index: self.setOutlineSurfaces3D(self.outlineSurfaces3D | {index} if checked else self.outlineSurfaces3D - {index}))
-            menu.addAction(action)
-            self.outlineActions3D[index] = action
-        self.outlineButton3D.setMenu(menu)
-        self.updateOutlineButton3D()
-
-    # =====================================================================
-    def setOutlineSurfaces3D(self, indices, render=True):
-        """Draw the outlines of the surfaces at indices (of self.surfaces), and only those, on the 3D view's planes."""
-        self.outlineSurfaces3D = set(indices)
-        for index, action in self.outlineActions3D.items():
-            with QSignalBlocker(action): action.setChecked(index in self.outlineSurfaces3D)
-        self.updateOutlineButton3D()
-        if render: self.render()
-
-    # =====================================================================
-    def updateOutlineButton3D(self):
-        """The outline menu's label: the surfaces chosen, a kind (e.g. "white") standing for both hemispheres when both are chosen."""
-        kinds = {}
-        for index, surface in enumerate(self.surfaces): kinds.setdefault(surface.get("surface") or surface["name"], []).append(index)
-        names = []
-        for kind, indices in kinds.items():
-            chosen = [index for index in indices if index in self.outlineSurfaces3D]
-            if chosen and len(chosen) == len(indices): names.append(kind)
-            else: names += [self.surfaces[index]["name"] for index in chosen]
-        self.outlineButton3D.setText(f"{', '.join(names) or 'none'}  ▾")
-
-    # =====================================================================
     def updateSliceChecks(self):
-        """The plane checks, and with outlines (and its menu), apply only while Slices is checked (with outlines also needs OpenGL)."""
+        """The plane checks apply only while Slices is checked."""
         for check in self.planeChecks.values(): check.setEnabled(self.slices3D)
-        self.outlines3DCheck.setEnabled(self.slices3D and self.view3D.drawsSurfaces)
-        self.outlineButton3D.setEnabled(self.slices3D and self.outlines3D and self.view3D.drawsSurfaces)
 
     # =====================================================================
     def canonical2scan(self, volume=None):
@@ -3900,40 +3958,43 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     def planeOutlines(self, views):
-        """For the 3D view: the outlines of the surfaces chosen for it (outlineSurfaces3D) on the planes drawn (views), in its box: [(color, (n, 2, 3)
-        segments in box mm)], cut as the slice views cut them (pglMRISurface.sliceSegments through canonical2scan) and placed by scan2box; empty
-        when with outlines is off."""
-        if not (self.surfaces and self.outlineSurfaces3D and self.outlines3D and self.slices3D and views): return []
+        """For the 3D view: the outlines the slice outlines row chooses (outlines2D, chosenSurfaces), as the slice views draw them, on its
+        planes (views), in its box: [(color, (n, 2, 3) segments in box mm)], cut as the slice views cut them (pglMRISurface.sliceSegments
+        through canonical2scan) and placed by scan2box."""
+        chosen = self.chosenSurfaces(self.outlines2D) if self.surfaces and self.slices3D and views else []
+        if not chosen: return []
         canonical2scan = self.canonical2scan()
         if canonical2scan is None: return []
         scan2box = self.scan2box()
         outlines = []
-        for index in sorted(self.outlineSurfaces3D):
+        for key, surface in chosen:
             pieces = []
             for view in views:
                 geometry = self.vol.sliceGeometry(view)
-                segments = self.surfaces[index]["mesh"].sliceSegments(canonical2scan, geometry["kS"], float(self.cursor[geometry["kS"]]))
+                segments = surface["mesh"].sliceSegments(canonical2scan, geometry["kS"], float(self.cursor[geometry["kS"]]))
                 if len(segments): pieces.append(segments @ scan2box[:3, :3].T + scan2box[:3, 3])
-            if pieces: outlines.append((self.surfaces[index]["color"], np.concatenate(pieces)))
+            if pieces: outlines.append((surface["color"], np.concatenate(pieces)))
         return outlines
 
     # =====================================================================
     def surfaceOutlines(self, geometry, sliceIndex=None):
-        """The shown surfaces' outlines on a slice of the shown scan (the cursor's, or sliceIndex): [(color, QPainterPath in image pixels)],
-        cut by pglMRISurface.sliceSegments through canonical2scan; empty when outlines are off or the scan is not aligned to the canonical anatomy."""
-        if not (self.surfaces and self.surfaceShown and self.outlinesShown): return []
+        """The outlines the slice outlines row chooses (outlines2D, chosenSurfaces) on a slice of the shown scan (the cursor's, or sliceIndex):
+        [(color, QPainterPath in image pixels)], cut by pglMRISurface.sliceSegments through canonical2scan; empty when none are chosen or the
+        scan is not aligned to the canonical anatomy."""
+        chosen = self.chosenSurfaces(self.outlines2D) if self.surfaces else []
+        if not chosen: return []
         canonical2scan = self.canonical2scan()
         if canonical2scan is None: return []
         if sliceIndex is None: sliceIndex = self.cursor[geometry["kS"]]
         outlines = []
-        for index in sorted(self.surfaceShown):
-            segments = self.surfaces[index]["mesh"].sliceSegments(canonical2scan, geometry["kS"], float(sliceIndex))
+        for key, surface in chosen:
+            segments = surface["mesh"].sliceSegments(canonical2scan, geometry["kS"], float(sliceIndex))
             if not len(segments): continue
             # voxel coordinates to image pixels (a voxel's center is half a pixel in)
             across, up = segments[..., geometry["kH"]], segments[..., geometry["kV"]]
             column = (geometry["nH"] - 1 - across if geometry["flipH"] else across) + 0.5
             row = (geometry["nV"] - 1 - up if geometry["flipV"] else up) + 0.5
-            outlines.append((QColor(self.surfaces[index]["color"]), _segmentPath(np.stack([column[:, 0], row[:, 0], column[:, 1], row[:, 1]], axis=1))))
+            outlines.append((QColor(surface["color"]), _segmentPath(np.stack([column[:, 0], row[:, 0], column[:, 1], row[:, 1]], axis=1))))
         return outlines
 
     # ++++++++++++++++++++++++++++++++ ROIs +++++++++++++++++++++++++++++++++

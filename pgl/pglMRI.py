@@ -8837,6 +8837,17 @@ class pglMRISurface:
         self._grids = OrderedDict()
 
     # ========================================================================
+    @staticmethod
+    def atDepth(white, pial, depth):
+        """Vertex positions at depth through the cortex: 0 the white matter surface, 1 the pial surface, 0.5 halfway (a mid-cortical
+        surface). white and pial are the matching (n, 3) vertices of one hemisphere's white and pial surfaces (FreeSurfer numbers their
+        vertices alike, so a vertex moves straight from one to the other); returns (n, 3). The one way PGL places points through the cortex."""
+        import numpy as np
+
+        white, pial = np.asarray(white, dtype=float), np.asarray(pial, dtype=float)
+        return white + float(depth) * (pial - white)
+
+    # ========================================================================
     @classmethod
     def load(cls, surfaceFile, tkr2scanner, *, name=None, curvatureFile=None):
         """Read a FreeSurfer surface file and place its vertices in scanner RAS with the tkr2scanner matrix (pglMRI.getTransform("tkr2canonical") for the canonical anatomy's).
@@ -9112,7 +9123,7 @@ class pglMRIROI:
         low, high = self.depthRange(depth)
         if low != high: raise ValueError("getSurfacePoints takes one depth (a number from 0 to 1).")
         surfaces = self._surfaces()
-        points = {side: surfaces[side]["white"][indices] + low * (surfaces[side]["pial"][indices] - surfaces[side]["white"][indices]) for side, indices in vertices.items()}
+        points = {side: pglMRISurface.atDepth(surfaces[side]["white"][indices], surfaces[side]["pial"][indices], low) for side, indices in vertices.items()}
         return points if hemisphere is None else points.get(hemisphere, np.zeros((0, 3)))
 
     # ========================================================================
@@ -9458,9 +9469,8 @@ class pglMRIROI:
             return patterns[level]
         def sampleSurface(side, fraction):
             """One hemisphere's cortex at one depth: its (voxel, vertex) keys and how much of each vertex's cortex is in each voxel."""
-            white, pial = np.asarray(surfaces[side]["white"], dtype=float), np.asarray(surfaces[side]["pial"], dtype=float)
             faces = np.asarray(surfaces[side]["faces"], dtype=np.int64)
-            vertices = white + fraction * (pial - white)
+            vertices = pglMRISurface.atDepth(surfaces[side]["white"], surfaces[side]["pial"], fraction)
             voxels = vertices @ matrix[:3, :3].T + matrix[:3, 3]
             # triangles with a corner in (or next to) the scan's grid
             near = np.all((voxels >= -1) & (voxels <= shape), axis=1)
