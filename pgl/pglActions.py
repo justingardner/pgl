@@ -32,7 +32,9 @@ from .pglPipeline import pglActionCollection
 # Collection of predefined actions
 #################################
 class pglActions(pglActionCollection):
-    
+    # the color the viewers draw its actions in (blue: loading and other actions on any session; pglActionCollection.color)
+    color = "#4a6fa5"
+
     #+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+
     # loadSession
     #+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+#+

@@ -23,6 +23,8 @@ from .pglSession import pglSession
 import numpy as np
 
 class pglActionsFixes(pglActionCollection):
+    # the color the viewers draw its actions in (magenta; pglActionCollection.color)
+    color = "#a85a9c"
 
     class migrateTaskDirectories(pglAction):
         """Migrate all runs in a session to taskNN_taskName directories."""

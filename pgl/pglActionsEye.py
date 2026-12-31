@@ -14,6 +14,9 @@ from .pglSession import pglSession
 class pglActionsEye(pglActionCollection):
     """Actions on the eye tracking of a session's runs (session.eye)."""
 
+    # the color the viewers draw its actions in (orange; pglActionCollection.color)
+    color = "#c4743a"
+
     # for printing
     _actionHeader_events = "Eye-movement events"
 

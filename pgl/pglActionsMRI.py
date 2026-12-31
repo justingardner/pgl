@@ -501,6 +501,9 @@ class pglActionsMRI(pglActionCollection):
     publish products, or append action history.
     """
 
+    # the color the viewers draw its actions in (teal; pglActionCollection.color)
+    color = "#3a9e8f"
+
     ################################################################
     # Run a staged mrTools script through the configured MATLAB installation
     ################################################################

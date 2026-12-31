@@ -22,7 +22,9 @@ from tqdm.auto import tqdm
 from typing import Callable
 
 class pglActionsMNE(pglActionCollection):
-    
+    # the color the viewers draw its actions in (green; pglActionCollection.color)
+    color = "#6f9c3f"
+
     # for printing 
     _actionHeader_loading = "Load recordings"
     

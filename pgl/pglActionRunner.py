@@ -576,6 +576,16 @@ class pglActionRunner(HasTraits):
                         if not removed and sessionID not in leftover: leftover.append(sessionID)
                         elif sessionID in leftover: leftover.remove(sessionID)
 
+                def expand(pipeline, start):
+                    """Steps from start that run a saved pipeline (pglPipelineReference): replaced by its steps as saved now, so each
+                    runs, is counted and is recorded in history as an action of its own."""
+                    if not pipeline._hasReferences(): return
+                    reporter.stage(f"Loading the pipelines {pipeline.name!r} runs")
+                    try:
+                        reporter.persist(f"loading the pipelines {pipeline.name!r} runs", lambda: pipeline._expandQueuedReferences(start, settings=profile))
+                    except ValueError as problem:
+                        raise _pglRunFailed(said(str(problem)))
+
                 def latest():
                     """The checkpoint holding what is done so far: the one saved last, else (resumed) the input."""
                     return saved[-1] if saved else inputSessionID
@@ -610,6 +620,7 @@ class pglActionRunner(HasTraits):
                     pending = session._pendingActions()
                     if pending is None: raise _pglRunFailed(said(f"The steps waiting to run on checkpoint {inputSessionID} could not be restored."))
                     pipeline, first = pending
+                    expand(pipeline, first)
                     checkpointName = record["checkpointName"] or checkpoint["checkpointName"] or pipeline.name
                     reporter.begin(pipeline, done=first)
                 else:
@@ -625,6 +636,7 @@ class pglActionRunner(HasTraits):
                         if pipeline is None: raise _pglRunFailed(said(f"Pipeline {record['pipelineName']!r} could not be loaded (it may have been deleted)."))
                         if pipeline._catalogReference["recipeHash"] != record["recipeHash"]:
                             raise _pglRunFailed(f"Pipeline {record['pipelineName']!r} was changed after this run was started. Start it again to run the pipeline as it is now.")
+                    expand(pipeline, 0)
                     checkpointName = record["checkpointName"] or pipeline.name
                     reporter.begin(pipeline)
                     reporter.stage(f"Loading checkpoint {inputSessionID}")

@@ -1139,6 +1139,13 @@ class pglActionable(pglTraitSettings):
 
         working = getattr(pipeline, "_configuredWorking", self)
         start = 0 if rerun else getattr(pipeline, "_configuredCompleted", 0)
+        # steps that run a saved pipeline (pglPipelineReference): replaced by its steps as saved now (from the default database),
+        # each run and recorded as an action of its own
+        try:
+            pipeline._expandQueuedReferences(start)
+        except ValueError as error:
+            pglMessages.warning(f"The configured actions did not run. {error}")
+            return None
         if start == len(pipeline.actions):
             pglMessages.message("All configured actions have already run. Configure another action or use run(rerun=True).")
             return working
@@ -4792,7 +4799,40 @@ class pglDeferredAction(pglAction):
         raise NotImplementedError(f"{type(self).__name__} must implement _apply().")
                     
 class pglActionCollection:
-    """Container for nested action classes, with discoverable help."""
+    """Container for nested action classes, with discoverable help.
+
+    color is the color the viewers draw its actions' boxes (pucks) in: the
+    border, filled with a dark tint of it. A collection sets its own (e.g.
+    color = "#3a9e8f"); else it is this default purple.
+    """
+    color = "#7d6bb0"
+
+    # ==============================================================
+    @staticmethod
+    def _colorOf(module, qualname):
+        """The color of an action's boxes, from its class's module and qualified name (as history records them:
+        pglActionHistory.actionCode): its collection's color; pipelines' (pglPipeline.color) for a pipeline, or a step running
+        a saved one (pglPipelineReference); else the default (pglActionCollection.color). Of modules not imported yet, only PGL's
+        own action modules (pglActions*) are imported, as recipes do (pglPipeline._resolveActionClass)."""
+        import sys
+        from importlib import import_module
+        if isinstance(module, str) and module not in sys.modules and module.rpartition(".")[0] == __package__ and module.rpartition(".")[2].startswith("pglActions"):
+            try:
+                import_module(module)
+            except Exception:
+                pass  # drawn in the default color
+        owner = sys.modules.get(module) if isinstance(module, str) else None
+        for part in (qualname or "").split("."):
+            owner = vars(owner).get(part) if owner is not None and hasattr(owner, "__dict__") else None
+            if not isinstance(owner, type): continue
+            if issubclass(owner, pglActionCollection): return owner.color
+            if issubclass(owner, (pglPipeline, pglPipelineReference)): return pglPipeline.color
+        # recorded when it was not in a collection (e.g. "setSubjectID", since moved into pglActionsFixes): the module's collection that has it now
+        module = sys.modules.get(module) if isinstance(module, str) else None
+        name = (qualname or "").rpartition(".")[2]
+        for value in vars(module).values() if module is not None else ():
+            if isinstance(value, type) and issubclass(value, pglActionCollection) and isinstance(vars(value).get(name), type) and issubclass(vars(value)[name], pglAction): return value.color
+        return pglActionCollection.color
     # ==============================================================
     @classmethod
     def _actionGroups(cls):
@@ -4984,7 +5024,9 @@ class pglPipeline(pglAction):
     pipelineID = Int(default_value=None, allow_none=True, help="Stable ID in the database pipeline catalog").tag(serialize=False)
     stepSources = Dict(default_value={}, help="Original execution identity and source snapshot keyed by recipe step key")
     replayInput = Dict(default_value={}, help="Recorded checkpoint input and its history boundary")
-    
+    # the color the viewers draw pipelines' boxes in, and steps that run a saved pipeline (pglPipelineReference)
+    color = "#cdaa3c"
+
     def __init__(self, actions=None, *, name=None, description=None):
         """Construct a recipe, copying supplied actions without execution."""
         super().__init__()
@@ -5460,6 +5502,19 @@ class pglPipeline(pglAction):
         if getattr(self, "_executionInProgress", False) or getattr(self, "_pipelineExecutionPrepared", False):
             raise RuntimeError("This pipeline is already preparing or executing a run.")
 
+        # steps that run a saved pipeline (pglPipelineReference): replaced by its steps as saved now, so each of them runs (and is
+        # recorded in history) as one of this pipeline's; start and end select from the steps as they are before that
+        if self._hasReferences():
+            first, last = self._resolveRunRange(start, end)
+            database = dict(settings=settings, settingsName=settingsName, sslRootCert=sslRootCert)
+            try:
+                expanded = self._expandReferences(first, last, **database)
+            except ValueError as error:
+                pglMessages.warning(f"Pipeline {self.name!r} did not start. {error}")
+                return None
+            return expanded.run(session=session, sessionID=sessionID, compatibility=compatibility, allowCodeMismatch=allowCodeMismatch, storageOptionsByBackend=storageOptionsByBackend,
+                                cacheDirectory=cacheDirectory, directLocalPolicy=directLocalPolicy, **database)
+
         if session is not None and sessionID is not None:
             raise ValueError("Supply session or sessionID, not both.")
 
@@ -5552,6 +5607,64 @@ class pglPipeline(pglAction):
             self.__dict__.pop("_pipelineExecutionSnapshot", None)
             self.__dict__.pop("_pipelineExecutionInput", None)
             self._pipelineExecutionPrepared = False
+
+    # ==============================================================
+    def _hasReferences(self):
+        """Whether a step (or a step of a pipeline within it) runs a saved pipeline (pglPipelineReference)."""
+        return any(isinstance(action, pglPipelineReference) or (isinstance(action, pglPipeline) and action._hasReferences()) for action in self.actions)
+
+    # ==============================================================
+    def _expandReferences(self, first=0, last=None, *, settings=None, settingsName=None, sslRootCert=None):
+        """A copy of this pipeline's steps first through last (inclusive; None: the last) in which each step that runs a saved
+        pipeline (pglPipelineReference) is replaced by that pipeline's steps as saved now, loaded from the database (settings,
+        settingsName, sslRootCert), and theirs likewise; pipelines within it keep their place, with theirs replaced. The copy keeps
+        this pipeline's name, catalog identity and compatibility. Raises ValueError for a saved pipeline that cannot be loaded, is
+        in another database than this one, or runs itself (directly or through others)."""
+        last = len(self.actions) - 1 if last is None else last
+        copy = pglPipeline.fromJSON(self.toJSON(strict=True), strict=True, compatibility=getattr(self, "_compatibility", "loose"))
+        if copy is None: raise ValueError(f"Pipeline {self.name!r} could not be copied to run.")
+        copy.actions, copy.stepKeys = copy.actions[first:last + 1], copy.stepKeys[first:last + 1]
+        copy.stepSources = {key: value for key, value in copy.stepSources.items() if key in copy.stepKeys}
+        copy.pipelineID = self.pipelineID
+        catalog = getattr(self, "_catalogReference", None)
+        if catalog is not None: copy._catalogReference = dict(catalog)
+        copy._expandQueuedReferences(0, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert)
+        return copy
+
+    # ==============================================================
+    def _expandQueuedReferences(self, start=0, *, settings=None, settingsName=None, sslRootCert=None, _chain=None):
+        """In place: each step from start that runs a saved pipeline (pglPipelineReference) replaced by that pipeline's steps as
+        saved now (each a new step), theirs likewise; pipelines within it keep their place, with theirs replaced. For a queue of
+        configured actions (session.run(), pglActionRunner) or a copy made to run (_expandReferences). Raises ValueError as
+        _expandReferences does."""
+        from .pglDatabase import pglDatabase
+        if not self._hasReferences(): return self
+        catalog = getattr(self, "_catalogReference", None) or {}
+        chain = list(_chain) if _chain is not None else ([self.pipelineID] if self.pipelineID is not None else [])
+        actions, keys = list(self.actions[:start]), list(self.stepKeys[:start])
+        sources = {key: value for key, value in self.stepSources.items() if key in keys}
+        for action, key in zip(self.actions[start:], self.stepKeys[start:]):
+            if isinstance(action, pglPipelineReference):
+                pipelineID = action.pipelineID
+                if pipelineID in chain:
+                    raise ValueError(f"Pipeline {self.name!r} runs saved pipeline {pipelineID}, which runs it in turn: a pipeline cannot run itself.")
+                saved = pglDatabase.loadPipeline(pipelineID, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, compatibility=getattr(self, "_compatibility", "loose"))
+                if saved is None: raise ValueError(f"Saved pipeline {pipelineID}, which pipeline {self.name!r} runs, could not be loaded (it may have been deleted).")
+                databaseID = catalog.get("databaseID")
+                if databaseID is not None and saved._catalogReference.get("databaseID") != databaseID:
+                    raise ValueError(f"Pipeline {self.name!r} runs saved pipeline {pipelineID} of its own database, but that was loaded from another. Load both from the same database.")
+                saved._expandQueuedReferences(0, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, _chain=chain + [pipelineID])
+                for child, childKey in zip(saved.actions, saved.stepKeys):
+                    newKey = str(uuid4())
+                    actions.append(child); keys.append(newKey)
+                    if childKey in saved.stepSources: sources[newKey] = deepcopy(saved.stepSources[childKey])
+                continue
+            if isinstance(action, pglPipeline):
+                action._expandQueuedReferences(0, settings=settings, settingsName=settingsName, sslRootCert=sslRootCert, _chain=chain)
+            actions.append(action); keys.append(key)
+            if key in self.stepSources: sources[key] = self.stepSources[key]
+        self.actions, self.stepKeys, self.stepSources = actions, keys, sources
+        return self
 
     # ==============================================================
     def _canStartWithoutSession(self):
@@ -6666,3 +6779,42 @@ class pglPipeline(pglAction):
             raise RuntimeError("Pipeline execution was not prepared through pipeline.run().")
 
         return deepcopy(snapshot)
+
+
+###########################################################################
+# A pipeline step that runs a saved pipeline
+###########################################################################
+class pglPipelineReference(pglAction):
+    """A pipeline step that runs a saved pipeline (by its pipelineID) as it is
+    saved when the pipeline runs, not as it was when the step was added.
+
+    Running a pipeline (pipeline.run(), session.run(), or a run started
+    from the database viewer) replaces this step with the saved pipeline's
+    steps, loaded then (and any of theirs likewise), so each runs and is
+    recorded in the session's history as an action of its own.
+
+    Example:
+        pipeline.insert(pglPipelineReference(pipelineID=12))
+    """
+    pipelineID = Int(default_value=None, allow_none=True, help="The saved pipeline it runs (its ID in the database's pipelines)")
+
+    # ==============================================================
+    def configure(self, *, session=None, **kwargs) -> None:
+        """Choose the saved pipeline (pipelineID=); the step is named for it (e.g. "pipeline 12")."""
+        if kwargs.get("pipelineID") is not None: self.name = f"pipeline {kwargs['pipelineID']}"
+        super().configure(session=session, **kwargs)
+
+    # ==============================================================
+    def print(self, verbose=False):
+        pglMessages.print(f"pglPipelineReference: runs saved pipeline {self.pipelineID} as it is saved when the pipeline runs")
+
+    # ==============================================================
+    def _run(self, session):
+        """Run on its own (not as a step of a pipeline being run, which runs the saved pipeline's steps in its place): the saved
+        pipeline, loaded from the default database, as a pipeline within this action."""
+        if self.pipelineID is None: raise ValueError("Choose the saved pipeline to run (pipelineID).")
+        saved = pglPipeline.loadPipeline(self.pipelineID)
+        if saved is None: raise ValueError(f"Saved pipeline {self.pipelineID} could not be loaded.")
+        result = saved.run(session=session)
+        if result is None: raise RuntimeError(f"Saved pipeline {self.pipelineID} ({saved.name!r}) did not complete: {saved.error}")
+        return result
