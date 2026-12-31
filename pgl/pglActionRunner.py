@@ -789,8 +789,10 @@ class pglActionRunner(HasTraits):
         try:
             resultSessionID = cls._execute(arguments.runID, settingsName=arguments.settingsName, settings=settings, logPath=arguments.log)
         finally:
-            if mark is not None:
-                try: mark.unlink()
+            # its marks: the checkout and environment it uses, and (Sherlock) the container image, made as it was submitted
+            for used in (mark, Path(os.environ["PGL_RUNNER_IMAGE_MARK"]) if os.environ.get("PGL_RUNNER_IMAGE_MARK") else None):
+                if used is None: continue
+                try: used.unlink()
                 except OSError: pass
             # the run's own login ends with it
             if pglPostgres._suppliedLogin and settings is not None:
@@ -2169,9 +2171,11 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     PLACE_NAME = "Sherlock"
     KEY_NOTE = ("Log in to Sherlock itself, not into the container: the container runs run in uses your home folder on Sherlock, so the "
                 "key and SSH settings made there are the ones runs use.")
-    # the Slurm job that downloads an image (Setup): its limits; images kept besides the newest KEEP_IMAGES of each: those used in KEEP_DAYS
+    # the Slurm job that downloads an image (Setup): its limits. Images no container uses now are removed by Setup unless a run is
+    # using them (_removeUnusedImages): each run marks its image in use from when it is submitted until its job ends (a file in
+    # <images>/.using), and a mark older than USING_DAYS (a job killed before it could remove it) no longer counts
     PULL_TIME, PULL_CPUS, PULL_MEMORY = "2:00:00", 4, "16G"
-    KEEP_IMAGES = 2
+    USING_DAYS = 10
     partition = Unicode("normal", help="Slurm partition the job runs in (e.g. normal, or your group's)")
     timeLimit = Unicode("12:00:00", help="Longest the job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
     cpus = Int(4, min=1, help="CPUs for the job (Slurm --cpus-per-task)")
@@ -2245,16 +2249,20 @@ cat > "$runner/sherlockRun.sh.$$" <<'PGL_RUN_END'
 # a pipeline run on Sherlock (pglActionRunnerSherlock), as a batch job in its container: runner commit runID log settingsName image connectionFile
 runner="$1"; image="$6"
 cd "$1/code/$2" || exit 3
-# marks the image used (old ones not used are removed when another is downloaded); not in scratch, where that would hold off Sherlock's purge
+# marks the image used; not in scratch, where that would hold off Sherlock's purge
 case "$image" in "${SCRATCH:-/nonexistent}"/*) ;; *) touch "$image" 2>/dev/null;; esac
-export PGL_RUNNER_INUSE="$1/inuse" PGL_RUNNER_COMMIT="$2" PGL_RUNNER_ENVIRONMENT="$(basename "$6" .sif)"
+# the mark that the image is in use, made as the run was submitted, which the run removes as it ends (see _removeUnusedImages)
+export PGL_RUNNER_INUSE="$1/inuse" PGL_RUNNER_COMMIT="$2" PGL_RUNNER_ENVIRONMENT="$(basename "$6" .sif)" PGL_RUNNER_IMAGE_MARK="$8"
 ''' + self._containerShell + r'''
 pgl_exec_python -m pgl.pglActionRunner run "$3" --log "$4" ${5:+--settingsName "$5"} ${7:+--connection "$7"}
 PGL_RUN_END
 chmod +x "$runner/sherlockRun.sh.$$" && mv -f "$runner/sherlockRun.sh.$$" "$runner/sherlockRun.sh"
 log="$runner/logs/run$runID-$3.log"
+# the image is in use from now until the job ends (waiting in the queue too), so Setup does not remove it (_removeUnusedImages)
+using="$images/.using/$imageName--$job"
+(umask 002 && mkdir -p "$images/.using" && touch "$using") || using=""
 sbatch --parsable --job-name="$job" --partition="$4" --time="$5" --cpus-per-task="$6" --mem="$7" --output="$log" --open-mode=append --chdir="$HOME" \
-    "$runner/sherlockRun.sh" "$runner" "$commit" "$runID" "$log" "$8" "$image" "$login" || { rm -f "$login"; exit 5; }
+    "$runner/sherlockRun.sh" "$runner" "$commit" "$runID" "$log" "$8" "$image" "$login" "$using" || { rm -f "$login" ${using:+"$using"}; exit 5; }
 '''
         result = self._remote(self.host, script, [self._commit, str(runID), self._jobToken, self.partition, self.timeLimit, str(self.cpus), self.memory, self.settingsName or ""], timeout=120)
         if result.returncode != 0:
@@ -2333,7 +2341,7 @@ pgl_container() {
         [ -n "$dir" ] && [ -d "$dir" ] && APPTAINER_BIND="$APPTAINER_BIND${APPTAINER_BIND:+,}$dir"
     done
     export APPTAINER_BIND APPTAINERENV_PYTHONPATH="$PWD" APPTAINERENV_PYTHONUNBUFFERED=1 APPTAINERENV_PGL_RUNNER_CACHE_DIR="${SCRATCH:-$HOME}/pgl/cache"
-    for name in SCRATCH GROUP_HOME OAK L_SCRATCH_JOB SLURM_JOB_ID SLURM_CPUS_PER_TASK SLURM_MEM_PER_NODE PGL_RUNNER_INUSE PGL_RUNNER_COMMIT PGL_RUNNER_ENVIRONMENT; do
+    for name in SCRATCH GROUP_HOME OAK L_SCRATCH_JOB SLURM_JOB_ID SLURM_CPUS_PER_TASK SLURM_MEM_PER_NODE PGL_RUNNER_INUSE PGL_RUNNER_COMMIT PGL_RUNNER_ENVIRONMENT PGL_RUNNER_IMAGE_MARK; do
         eval "value=\${$name:-}"
         [ -n "$value" ] && export "APPTAINERENV_$name=$value"
     done
@@ -2504,9 +2512,9 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
     def _pullScript(cls, commit, container=None):
         """The Slurm job that downloads the container's image for commit ($1: where it is published) into the images folder, holding a lock
         on it (someone downloading it meanwhile is waited for, and their image used), with Apptainer's working files in the job's local
-        scratch and its cache in scratch (removed after); old images of the same kind are removed (see KEEP_IMAGES)."""
+        scratch and its cache in scratch (removed after). Images no container uses now are removed by setup() (_removeUnusedImages)."""
         return cls._codePrelude(commit, container=container) + r'''
-reference="$1"; keep="$2"; days="$3"
+reference="$1"
 umask 002
 mkdir -p "$images" || exit 2
 pgl_lock "$images/.lock-$imageName" "downloading the container $imageName ($(date '+%Y-%m-%d %H:%M'))"
@@ -2524,11 +2532,6 @@ rm -rf "$APPTAINER_CACHEDIR"
 if [ "$status" -ne 0 ]; then rm -f "$part"; echo "The download failed (exit status $status)."; exit 3; fi
 mv -f "$part" "$image" && chmod g+r "$image"
 echo "Downloaded: $image ($(du -h "$image" | cut -f1))"
-# older images of this kind: beyond the newest $keep, those not used in $days days
-kind="${imageName%-*}"
-ls -1t "$images" | grep "^$kind-[0-9a-f]\{12\}\.sif$" | tail -n +$((keep + 1)) | while read -r old; do
-    [ -n "$(find "$images/$old" -maxdepth 0 -mtime +"$days")" ] && rm -f "$images/$old" && echo "Removed the old container $old"
-done
 exit 0
 '''
 
@@ -2629,14 +2632,70 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
                 pglMessages.warning(cls._unpublishedAdvice(commit, container))
                 return again()
             pglMessages.print(f"  The {container} container goes in {facts.get('images')} on Sherlock: downloading it takes a few minutes, longer with FreeSurfer.")
-            code = cls._slurmJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container), str(cls.KEEP_IMAGES), str(cls.KEEP_DAYS)],
+            code = cls._slurmJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container)],
                                  f"Downloading the {container} container", partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY)
             if code is None: return False
             if code != 0:
                 pglMessages.warning(f"The {container} container could not be downloaded on {host}: see the output above.")
                 return False
         if "freesurfer" in cls.containerTools(container) and not facts.get("fsLicense"): cls._copyFreeSurferLicense(host)
+        cls._removeUnusedImages(host, commit, facts)
         return again()
+
+    # =====================================================================
+    # Images no container uses now
+    # =====================================================================
+    # the name of an image file setup() downloads: <image>-<tag>.sif (the tag's last part a 12-digit hash), so nothing else is removed
+    IMAGE_FILE = re.compile(r"pgl-runner[a-z0-9-]*-[0-9a-f]{12}\.sif")
+
+    @classmethod
+    def _unusedImages(cls, commit, facts):
+        """The image files in the images folder on Sherlock (facts' imageFiles, from _remoteFacts) that no container uses at commit:
+        older images of the containers in container/containers.json (each is a new image when what it is built from changes) and
+        images of containers no longer listed. [(file name, bytes, when modified: seconds since 1970)], oldest first; [] if it cannot be told."""
+        try:
+            cls._image(commit)
+            current = {f"{name}-{tag}.sif" for name, tag in pglActionRunnerSherlock._imageTags[commit].values()}
+        except ValueError:
+            return []
+        unused = []
+        for entry in facts.get("imageFiles", "").split():
+            name, _, rest = entry.partition(":")
+            size, _, modified = rest.partition(":")
+            if cls.IMAGE_FILE.fullmatch(name) and name not in current and size.isdigit() and modified.isdigit(): unused.append((name, int(size), int(modified)))
+        return sorted(unused, key=lambda item: item[2])
+
+    # =====================================================================
+    @classmethod
+    def _removeUnusedImages(cls, host, commit, facts):
+        """Remove the images no container uses now (_unusedImages) that no run is using, without asking: a run marks its image in use
+        from when it is submitted (waiting in the queue too) until it ends, with a file <image>--<job> in <images>/.using (the run
+        removes it: PGL_RUNNER_IMAGE_MARK); a mark older than USING_DAYS no longer counts (a job killed before it could remove it, or
+        a run of a commit from before runs removed them), and is removed. Not while you have PGL jobs
+        in Slurm without a mark (submitted before runs made them), as one may need an older image. Says what it removed."""
+        unused = cls._unusedImages(commit, facts)
+        if not unused: return
+        marked = {entry.split("--", 1)[1] for entry in facts.get("imageUsing", "").split() if "--" in entry}
+        states, _ = cls._slurmJobs(host)
+        unmarked = sorted(name for name, state in (states or {}).items() if name.startswith("pgl-run") and state.strip() in cls.SLURM_ACTIVE and name not in marked)
+        if states is None or unmarked:
+            pglMessages.print(f"  {len(unused)} container image(s) no container uses now are kept for now: " + (f"your PGL jobs {', '.join(unmarked)} may use one" if unmarked else "Slurm could not be asked whether your runs use one") + ". Setup removes them once they have ended.")
+            return
+        script = cls._codePrelude(commit) + f"days={cls.USING_DAYS}\n" + r'''
+cd "$images" || exit 2
+find .using -type f -mtime +"$days" -delete 2>/dev/null
+for f in "$@"; do
+    if [ -n "$(find .using -type f -name "${f%.sif}--*" 2>/dev/null | head -n 1)" ]; then echo "using $f"
+    elif rm -f -- "$f"; then echo "removed $f"; fi
+done
+'''
+        result = cls._remote(host, script, [name for name, _, _ in unused])
+        sizes = {name: size for name, size, _ in unused}
+        removed = [line.split(" ", 1)[1] for line in result.stdout.splitlines() if line.startswith("removed ")]
+        using = [line.split(" ", 1)[1] for line in result.stdout.splitlines() if line.startswith("using ")]
+        if removed: pglMessages.print(f"  Removed {len(removed)} container image(s) no container uses now ({sum(sizes.get(name, 0) for name in removed) / 1e9:.1f} GB): {', '.join(removed)}.")
+        if using: pglMessages.print(f"  Kept {', '.join(using)}: a run (yours or a groupmate's) is using it.")
+        if len(removed) + len(using) < len(unused): pglMessages.print(f"  Some could not be removed: {(result.stderr or '').strip() or 'no details'}")
 
     # =====================================================================
     @classmethod
@@ -2672,6 +2731,10 @@ echo "apptainer=$apptainer"
 echo "images=$images"
 [ -f "$image" ] && echo image=yes
 [ -f "$license" ] && echo fsLicense=yes
+# the images there (name:bytes:modified), for _unusedImages
+echo "imageFiles=$(cd "$images" 2>/dev/null && for f in *.sif; do [ -f "$f" ] && [ "${f%.download.sif}" = "$f" ] && stat -c '%n:%s:%Y' "$f"; done | tr '\n' ' ')"
+# and the marks of runs using them (<image>--<job>, see _removeUnusedImages)
+echo "imageUsing=$(ls "$images/.using" 2>/dev/null | tr '\n' ' ')"
 exit 0
 '''
         result = cls._remote(host, script)
@@ -2707,6 +2770,9 @@ exit 0
             published = cls._imagePublished(commit, container)
             checks.append((False, "Container", f"{container} ({reference}) is not on Sherlock yet",
                            cls._unpublishedAdvice(commit, container) if published is False else "Setup downloads it (a Slurm job of a few minutes, longer with FreeSurfer)."))
+        unused = cls._unusedImages(commit, facts)
+        if unused:
+            checks.append((None, "Old images", f"{len(unused)} container image(s) no container uses now ({sum(size for _, size, _ in unused) / 1e9:.1f} GB) in {facts.get('images')}", "Setup removes those no run is using."))
         if "freesurfer" in cls.containerTools(container) and not facts.get("fsLicense"):
             checks.append((None, "FreeSurfer license", f"{pglFreeSurfer.defaultLicenseFile} is not on Sherlock", "Setup copies yours there (or set FreeSurfer's license in External tools)."))
         return checks
