@@ -2446,7 +2446,7 @@ class pglSettingsManager:
     def externalTools(cls, toolName=None, runnerName=None):
         """
         Show PGL's external tools (FreeSurfer, AFNI, MATLAB, ...) on an action runner (this computer,
-        another computer over SSH, or Sherlock; chosen at the top), a button for each, colored by its
+        another computer over SSH, Sherlock or another Slurm cluster; chosen at the top), a button for each, colored by its
         state there (green: installed and verified; yellow: installed but not verified; gray: not
         installed), which opens that tool's dialog: its status there, and Install, Configure and
         Verify. The database viewer's External tools button opens it.
@@ -2464,7 +2464,7 @@ class pglSettingsManager:
     def actionRunnerSettings(cls, settingsName=None):
         """
         Edit where pipeline runs run (action runners: this computer, another computer
-        over SSH, or Sherlock), with Verify and Setup for each. Add, copy and remove
+        over SSH, Sherlock or another Slurm cluster), with Verify and Setup for each. Add, copy and remove
         them, and choose the default (the one the database viewer's Run on chooses
         first). Saved in ~/.pgl/actionRunners; Cancel saves nothing (but a password
         stored in the keychain stays stored).

@@ -4291,7 +4291,8 @@ class _pglApplyPipelineDialog(QDialog):
         choices += [choice for choice in saved if not isAutomatic(choice)]
         for choice in choices:
             if choice.runsOn == choice.LOCAL: where = "On this computer, in a process of its own (it goes on if the viewer is closed, not if this computer sleeps)."
-            elif choice.runsOn == choice.SHERLOCK: where = f"On Sherlock ({choice.runnerHost()}), as a Slurm batch job (partition {choice.partition}, up to {choice.timeLimit})."
+            elif choice.runsOn == choice.SHERLOCK: where = f"On Sherlock ({choice.runnerHost()}), as a Slurm batch job (partition {choice.partition or 'normal'}, up to {choice.timeLimit})."
+            elif choice.runsOn == choice.SLURM: where = f"On the Slurm cluster at {choice.runnerHost(warn=False) or choice.host}, as a batch job (partition {choice.partition or 'its default'}, up to {choice.timeLimit})."
             elif not choice.host.strip(): where = f"On {server}, the database's server, over SSH with this database's login: it goes on even if this computer sleeps or is closed."
             else: where = f"On {choice.runnerHost()}, over SSH: it goes on even if this computer sleeps or is closed."
             runOn.addItem(choice.name, choice)
@@ -5634,7 +5635,7 @@ class pglDatabaseViewer(QDialog):
         toolsButton.setToolTip("PGL's external tools (FreeSurfer, AFNI, MATLAB, ...): their status on each action runner, and Install, Configure and Verify there")
         toolsButton.clicked.connect(self.editExternalTools)
         runnersButton = QPushButton("Action runners")
-        runnersButton.setToolTip("Where pipeline runs run (this computer, another computer over SSH, Sherlock): edit them, add new ones, Verify and Setup")
+        runnersButton.setToolTip("Where pipeline runs run (this computer, another computer over SSH, Sherlock or another Slurm cluster): edit them, add new ones, Verify and Setup")
         runnersButton.clicked.connect(self.editActionRunners)
         closeButton = QPushButton("Close")
         closeButton.clicked.connect(self.close)

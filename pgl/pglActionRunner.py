@@ -1082,6 +1082,17 @@ class pglActionRunnerLocal(pglActionRunner):
         return self._startHere(runID, self.settingsName, raiseErrors=True)
 
     # =====================================================================
+    @staticmethod
+    def _runFolderEnvironment():
+        """Where a run here keeps its data cache and temporary files once the Run folder is moved off the home folder (the runner folder,
+        ~/.pgl/runner, a link to it: pglActionRunnerSSH._moveRunFolder): PGL_RUNNER_CACHE_DIR and TMPDIR in it ({} while it is not)."""
+        runner = Path.home() / pglActionRunnerSSH.REMOTE_HOME
+        if not runner.is_symlink(): return {}
+        environment = {"PGL_RUNNER_CACHE_DIR": str(runner / "cache"), "TMPDIR": str(runner / "tmp")}
+        for folder in environment.values(): Path(folder).mkdir(parents=True, exist_ok=True)
+        return environment
+
+    # =====================================================================
     @classmethod
     def _startHere(cls, runID, settingsName, *, raiseErrors=False, connection=None):
         """Start a recorded run in a process of its own on this computer (python -m pgl.pglActionRunner launch, which
@@ -1091,7 +1102,7 @@ class pglActionRunnerLocal(pglActionRunner):
             logPath = cls._logPath(runID)
             logPath.parent.mkdir(parents=True, exist_ok=True)
             command = cls._command(runID, settingsName, logPath) + (["--connection", "-"] if connection else [])
-            cls._startDetached(command, logPath, dict(os.environ, PYTHONUNBUFFERED="1", MPLBACKEND="Agg"), what=f"Run {runID}", stdinText=connection)
+            cls._startDetached(command, logPath, dict(os.environ, PYTHONUNBUFFERED="1", MPLBACKEND="Agg", **cls._runFolderEnvironment()), what=f"Run {runID}", stdinText=connection)
             return True
         except Exception as error:
             if raiseErrors: raise
@@ -1240,7 +1251,9 @@ class pglActionRunnerLocal(pglActionRunner):
             process = subprocess.Popen([sys.executable, "-c", install[1]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment)
             for line in process.stdout: pglMessages.print(f"  {line.rstrip()}")
             code = process.wait()
-            pglMessages.print(f"Installing {tool['label']}: " + ("done." if code == 0 else f"failed (exit status {code}); see the output above."))
+            # a failure as a warning (red in a window), what happened on its own line
+            if code == 0: pglMessages.print(f"Installing {tool['label']}: done.")
+            else: pglMessages.warning(f"Installing {tool['label']} failed (exit status {code}).\n\nIts output above says why.")
         return cls.verify(settingsName)
 
 
@@ -1280,6 +1293,8 @@ class pglActionRunnerSSH(pglActionRunner):
     # logins with a password (saved in the keychain, see _pglSSHLogin): whether this kind of runner always needs one, and has Duo (answered with a push)
     PASSWORD_REQUIRED = False
     DUO = False
+    # logins that answer Duo, besides every login of a kind of runner with DUO (a Slurm cluster's, when its settings tick Duo: noteDuo)
+    _duoLogins = set()
     # whether runs (and checks) are handed how to reach the database as they start (_connectionFor), rather than using a settings
     # profile of the same name there: they start at once, while the program starting them can hand it over
     HANDS_CONNECTION = True
@@ -1366,6 +1381,8 @@ class pglActionRunnerSSH(pglActionRunner):
 cd "$runner/code/$1" || exit 3
 touch "$runner/code/$1" "$env"
 export PGL_RUNNER_INUSE="$runner/inuse" PGL_RUNNER_COMMIT="$1" PGL_RUNNER_ENVIRONMENT="$envName"
+# the runner folder moved off the home folder (Run folder): the data cache goes there too
+[ -L "$runner" ] && export PGL_RUNNER_CACHE_DIR="$runner/cache"
 connection={shlex.quote(self._connectionFor(self.host, self.settingsName, runID=runID))}
 printf '%s\\n' "$connection" | PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -m pgl.pglActionRunner launch "$2" --connection -
 '''
@@ -1374,6 +1391,8 @@ printf '%s\\n' "$connection" | PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin
 cd "$runner/code/$1" || exit 3
 touch "$runner/code/$1" "$env"
 export PGL_RUNNER_INUSE="$runner/inuse" PGL_RUNNER_COMMIT="$1" PGL_RUNNER_ENVIRONMENT="$envName"
+# the runner folder moved off the home folder (Run folder): the data cache goes there too
+[ -L "$runner" ] && export PGL_RUNNER_CACHE_DIR="$runner/cache"
 PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionRunner launch "$2" --settingsName "$3"
 '''
         result = self._remote(self.host, script, [self._commit, str(runID), self.settingsName or ""], timeout=120)
@@ -1453,7 +1472,13 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         checks += cls._foundChecks(host, settingsName, facts, found)
         for check in checks: cls._printCheck(*check)
         ready = all(ok is not False for ok, *_ in checks) and found is not None
-        pglMessages.print(f"{host} is ready for runs." if ready else f"{host} is not ready for runs: see above. Setup (in the runner's settings, or {cls.__name__}.setup({host!r}, settingsName={settingsName!r})) fixes what it can.")
+        if ready: pglMessages.print(f"{host} is ready for runs.")
+        else:
+            # why, in red: the first thing that failed (✗), else why its database and tools were not checked
+            failed = [(what, detail) for ok, what, detail, _ in checks if ok is False]
+            why = f"{failed[0][0]}: {failed[0][1]}" if failed else cls._uncheckedReason(facts)
+            others = ("\n\nAlso: " + "; ".join(f"{what}: {detail}" for what, detail in failed[1:]) + ".") if len(failed) > 1 else ""
+            pglMessages.warning(f"{host} is not ready for runs: {why}.{others}\n\nSetup (in the runner's settings, or {cls.__name__}.setup({host!r}, settingsName={settingsName!r})) fixes what it can.")
         cls._offerFixes(host, found)
         return ready
 
@@ -1536,7 +1561,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         except Exception:
             command = [shutil.which("ssh") or "ssh"] + (["-l", user] if user else [])
             login = (f"Logging in to {place} ({name}) as {user or 'you'}.\n"
-                     f">>> When it asks for a password: {user + chr(39) + 's' if user else 'your'} password on {place}" + (", then approve Duo." if cls.DUO else "."))
+                     f">>> When it asks for a password: {user + chr(39) + 's' if user else 'your'} password on {place}" + (", then approve Duo." if cls._usesDuo(host) else "."))
         delimiter = "PGL_FIX_END"
         if delimiter in title + commands: raise ValueError(f"A fix must not contain {delimiter}.")
         remote = ('rm -f "$0"\nclear\n'
@@ -1561,7 +1586,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         """What to do when host cannot be reached over SSH."""
         login = cls._login(host)
         if cls.PASSWORD_REQUIRED or cls._hasPassword(login):
-            return f"Check the password saved for {login} (the runner's settings: Password, Store in keychain)" + (" and approve the Duo push" if cls.DUO else "") + ", and that " + host.rpartition("@")[2] + " can be reached from here."
+            return f"Check the password saved for {login} (the runner's settings: Password, Store in keychain)" + (" and approve the Duo push" if cls._usesDuo(host) else "") + ", and that " + host.rpartition("@")[2] + " can be reached from here."
         return f"Check that `ssh {host}` works from a terminal without a password prompt (an SSH key), or store its password in the runner's settings (pgl.actionRunnerSettings())."
 
     # =====================================================================
@@ -1588,7 +1613,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
             if cls._remoteJob(host, cls._miniforgeScript(), [], "Installing Miniforge") != 0: return False
             facts = cls._remoteFacts(host, commit)
         if not (facts.get("commit") and facts.get("checkout")):
-            if not cls._confirm(ask, f"Send commit {commit[:7]} to {host} and make its checkout in ~/{cls.REMOTE_HOME}/code?"): return cls.verify(host, settingsName, **options)
+            if not cls._confirm(ask, f"Send commit {commit[:7]} to {host} and make its checkout in {cls._runnerPath(facts, 'code')}?"): return cls.verify(host, settingsName, **options)
             problem = cls._readyCommit(host, commit, facts)
             if problem is not None:
                 pglMessages.warning(problem)
@@ -1596,7 +1621,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
             facts = cls._remoteFacts(host, commit)
         wanted = cls._environmentStamp(commit)
         if not facts.get("env"):
-            question = f"Make the runs' environment on {host} for commit {commit[:7]}'s environment definition (~/{cls.REMOTE_HOME}/envs/{cls._environmentName(commit)}, a few GB; this takes 10-30 minutes)?"
+            question = f"Make the runs' environment on {host} for commit {commit[:7]}'s environment definition ({cls._runnerPath(facts, 'envs/' + cls._environmentName(commit))}, a few GB; this takes 10-30 minutes)?"
             if not cls._confirm(ask, question): return cls.verify(host, settingsName, **options)
             if cls._remoteJob(host, cls._environmentScript(commit), [commit, wanted], "Making the environment") != 0: return False
             # the checkout's native extensions (macOS) are built with the environment's Python
@@ -1663,7 +1688,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         """Why the runs' environment there cannot run commit (with what to do), or None."""
         host = facts["host"]
         if not facts.get("env"):
-            return (f"There is no environment on {host} yet for the environment definition of commit {commit[:7]} (~/{cls.REMOTE_HOME}/envs/{cls._environmentName(commit)}). "
+            return (f"There is no environment on {host} yet for the environment definition of commit {commit[:7]} ({cls._runnerPath(facts, 'envs/' + cls._environmentName(commit))}). "
                     f"Make it from the runner's Setup (from Action Runner settings), or with {cls.__name__}.setup({host!r}).")
         return None
 
@@ -1724,6 +1749,432 @@ pgl_trylock() {
         return (cls._environmentStamp(commit) or "unversioned")[:12]
 
     # =====================================================================
+    # A computer's system, for running in a container (Run in a container, in the runner settings)
+    # =====================================================================
+    # free space (GB) under which the folder containers and run data go in is short (a yellow warning) or too short (red): a container
+    # with FreeSurfer is about 10 GB, and sessions' data come on top
+    DISK_WARNING_GB, DISK_SEVERE_GB = 50, 15
+    # free space (GB) on the system's disk (where /usr is) under which installing Apptainer (about 100 MB, and apt's own room) may fail
+    SYSTEM_DISK_SEVERE_GB = 5
+    # what a computer must be for runs there to run in a container: Linux, on the processors PGL's images are built for
+    CONTAINER_SYSTEMS, CONTAINER_MACHINES = ("Linux",), ("x86_64", "amd64")
+    # the system, as KEY=value lines: the folders asked about ($1, $2, ...) as their nearest existing folder's free space and whether
+    # it can be written; each disk as mount|size|free|a folder there you can write ("" if none)
+    _surveyScript = r"""
+echo "system=$(uname -s)"; echo "machine=$(uname -m)"; echo "home=$HOME"; echo "user=$(id -un)"; echo "groups=$(id -Gn)"
+echo "homeMount=$(df -P -k "$HOME" 2>/dev/null | awk 'NR == 2 {print $6}')"
+if [ -r /etc/os-release ]; then . /etc/os-release; echo "distro=$PRETTY_NAME"; echo "distroID=$ID"; echo "distroLike=$ID_LIKE"; fi
+command -v lscpu >/dev/null 2>&1 && echo "cpu=$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1)"
+if [ "$(uname -s)" = Darwin ]; then
+    echo "distro=macOS $(sw_vers -productVersion 2>/dev/null)"; echo "cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null)"; echo "memory=$(sysctl -n hw.memsize 2>/dev/null)"
+    system_profiler SPDisplaysDataType 2>/dev/null | sed -n 's/^ *Chipset Model: *//p' | sed 's/^/gpu=/'
+fi
+echo "cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+[ -r /proc/meminfo ] && echo "memory=$(awk '/^MemTotal/ {printf "%.0f", $2 * 1024}' /proc/meminfo)"
+command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | sed 's/^/gpu=/'
+for name in apptainer singularity docker podman; do
+    where="$(command -v "$name" 2>/dev/null)" && echo "runtime=$name|$where|$("$name" --version 2>/dev/null | head -n 1)"
+done
+sudo -n true 2>/dev/null && echo "sudoWithoutPassword=1"
+for name in apt-get dnf yum zypper; do command -v "$name" >/dev/null 2>&1 && { echo "packager=$name"; break; }; done
+df -P -k 2>/dev/null | awk 'NR > 1 && $1 ~ /^\// {print $6 "|" $2 * 1024 "|" $4 * 1024}' | while IFS='|' read -r mount size free; do
+    case "$mount" in /boot*|/snap/*|/efi*|/dev|/private/*|/Volumes/Recovery|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/run|/run/*) continue;; /System/Volumes/Data) ;; /System/Volumes/*) continue;; esac
+    writable=""
+    if [ -w "$mount" ]; then writable="$mount"; elif [ -d "$mount/$(id -un)" ] && [ -w "$mount/$(id -un)" ]; then writable="$mount/$(id -un)"; fi
+    echo "disk=$mount|$size|$free|$writable"
+done
+# the home folder and the places a cluster gives (Sherlock and others: the group's home, Oak, scratch), which are network disks df
+# does not list above: name|folder|size|free|writable|mount
+for name in HOME GROUP_HOME OAK SCRATCH; do
+    eval "dir=\${$name:-}"
+    { [ -n "$dir" ] && [ -d "$dir" ]; } || continue
+    w=0; [ -w "$dir" ] && w=1
+    df -P -k "$dir" 2>/dev/null | awk -v n="$name" -v d="$dir" -v w="$w" 'NR == 2 {printf "place=%s|%s|%.0f|%.0f|%s|%s\n", n, d, $2 * 1024, $4 * 1024, w, $6}'
+done
+for folder in "$@"; do
+    case "$folder" in "~"|"~/"*) path="$HOME${folder#\~}";; *) path="$folder";; esac
+    existing="$path"; while [ ! -d "$existing" ]; do existing="$(dirname "$existing")"; done
+    canWrite=0; [ -w "$existing" ] && canWrite=1
+    echo "folder=$folder|$(df -P -k "$existing" | awk 'NR == 2 {print $4 * 1024}')|$canWrite"
+done
+""" + 'runner="$HOME/' + REMOTE_HOME + '"; [ -L "$runner" ] && echo "runFolder=$(readlink -f "$runner")"\n'
+    # what surveys found, by computer (None: this one), for the Run folder dropdown
+    _surveys = {}
+
+    @classmethod
+    def _systemSurvey(cls, host=None, folders=(), *, interactive=True):
+        """What host (user@host; None: this computer) is, for running in a container: {"system", "machine" (uname), "distro",
+        "distroID", "distroLike", "cpu", "cores", "memory" (bytes), "gpus" (names and memory), "runtimes" ({name: (where, version)}:
+        apptainer, singularity, docker, podman), "home", "user", "groups", "canInstall" (in a group that may use sudo, or sudo without
+        a password), "packager" (apt-get, dnf, yum or zypper), "disks" ([{mount, size, free, writable: a folder there you can write}]),
+        "homeMount" (the disk the home folder is on), "folders" ({folder: (free bytes, writable)}: those asked about; ~ is the home folder),
+        "runFolder" (where runs keep their files, _moveRunFolder: the folder ~/.pgl/runner points to, "" while it is in the home folder),
+        "places" ({name: {path, size, free, writable, mount}}: the home folder and those a cluster gives, $GROUP_HOME, $OAK and $SCRATCH,
+        whose disks are in "disks" too, with "place" naming them)}. Over SSH as a run's logins go (interactive: with the saved
+        password if there is one). Raises OSError (or subprocess's) if it cannot be asked, with ssh's own words."""
+        if host is None: result = subprocess.run(["/bin/sh", "-s", "--", *folders], input=cls._surveyScript, capture_output=True, text=True, timeout=60)
+        else: result = cls._remote(host, cls._surveyScript, list(folders), timeout=60, interactive=interactive)
+        if result.returncode != 0 and "system=" not in result.stdout: raise OSError((result.stderr or result.stdout).strip() or f"exit status {result.returncode}")
+        survey = {"gpus": [], "runtimes": {}, "disks": [], "folders": {}, "places": {}}
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition("=")
+            if key == "gpu": survey["gpus"].append(value.strip())
+            elif key == "runtime":
+                name, where, version = (value.split("|") + ["", ""])[:3]
+                survey["runtimes"][name] = (where, version.strip())
+            elif key == "disk":
+                mount, size, free, writable = (value.split("|") + ["", "", ""])[:4]
+                survey["disks"].append({"mount": mount, "size": int(float(size or 0)), "free": int(float(free or 0)), "writable": writable})
+            elif key == "place":
+                name, where, size, free, writable, mount = (value.split("|") + [""] * 5)[:6]
+                survey["places"][name] = {"path": where, "size": int(float(size or 0)), "free": int(float(free or 0)), "writable": writable == "1", "mount": mount}
+            elif key == "folder":
+                folder, free, writable = (value.split("|") + ["", ""])[:3]
+                survey["folders"][folder] = (int(float(free or 0)), writable == "1")
+            elif key in ("cores", "memory"): survey[key] = int(value) if value.strip().isdigit() else None
+            elif key: survey[key] = value.strip()
+        survey.setdefault("runFolder", "")
+        # the places' disks (network disks, not listed above), so the free space of folders on them is known (_diskOf)
+        for name, place in survey["places"].items():
+            if place["mount"] and not any(disk["mount"] == place["mount"] for disk in survey["disks"]):
+                survey["disks"].append({"mount": place["mount"], "size": place["size"], "free": place["free"], "writable": "", "place": name})
+        survey["canInstall"] = bool(survey.get("sudoWithoutPassword")) or bool({"sudo", "admin", "wheel"} & set(survey.get("groups", "").split()))
+        cls._surveys[host] = survey
+        return survey
+
+    # =====================================================================
+    @classmethod
+    def _shell(cls, host, script, arguments=(), *, timeout=None):
+        """Run a shell script (/bin/sh) with arguments on host (user@host, over SSH as _remote does), or on this computer when host is None
+        (for what works the same on both, e.g. moving the Run folder). Returns the subprocess.CompletedProcess (text)."""
+        if host is not None: return cls._remote(host, script, list(arguments), timeout=timeout)
+        return subprocess.run(["/bin/sh", "-s", "--", *arguments], input=script, capture_output=True, text=True, errors="replace", timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
+
+    # =====================================================================
+    # how busy a computer is now, as KEY=value lines: CPU busy (% over a second), load averages, memory, each GPU, the busiest
+    # processes (user|CPU %|memory %|command), who is logged in; Linux or macOS
+    _loadScript = r"""
+if [ "$(uname -s)" = Darwin ]; then
+    echo "load=$(sysctl -n vm.loadavg | awk '{print $2, $3, $4}')"
+    echo "cpuBusy=$(top -l 2 -n 0 -s 1 | awk '/CPU usage/ {u = $3; s = $5} END {gsub("%", "", u); gsub("%", "", s); printf "%.0f", u + s}')"
+    echo "memoryTotal=$(sysctl -n hw.memsize)"
+    vm_stat | awk -v size="$(pagesize)" '{sub(/[.]$/, "", $NF)} /Pages free/ {f = $NF} /Pages inactive/ {i = $NF} /Pages speculative/ {s = $NF} /Pages purgeable/ {p = $NF} END {printf "memoryAvailable=%.0f\n", (f + i + s + p) * size}'
+    ps -Ao user=,pcpu=,pmem=,comm= -r | head -n 5 | awk '{c = $0; for (k = 1; k <= 3; k++) sub(/^ *[^ ]+ +/, "", c); n = split(c, a, "/"); print "process=" $1 "|" $2 "|" $3 "|" a[n]}'
+else
+    echo "load=$(cut -d ' ' -f 1-3 /proc/loadavg)"
+    # (whole numbers printed in full; a bare > in awk's printf would write to a file)
+    a="$(awk '/^cpu / {printf "%.0f %.0f\n", $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9, $5 + $6}' /proc/stat)"; sleep 1
+    b="$(awk '/^cpu / {printf "%.0f %.0f\n", $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9, $5 + $6}' /proc/stat)"
+    echo "$a $b" | awk '{t = $3 - $1; i = $4 - $2; busy = 0; if (t > 0) busy = 100 * (t - i) / t; printf "cpuBusy=%.0f\n", busy}'
+    awk '/^MemTotal/ {t = $2} /^MemAvailable/ {a = $2} END {printf "memoryTotal=%.0f\nmemoryAvailable=%.0f\n", t * 1024, a * 1024}' /proc/meminfo
+    top -b -n 2 -d 0.5 -w 200 2>/dev/null | awk '/^ *PID/ {frame++; next} frame == 2 && NF >= 12 && count < 5 {print "process=" $2 "|" $9 "|" $10 "|" $12; count++}'
+fi
+echo "cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpuLoad=/'
+echo "users=$(who 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')"
+exit 0
+"""
+
+    @classmethod
+    def _systemLoad(cls, host=None):
+        """How busy host (user@host; None: this computer) is now: {"cpuBusy" (% over a second), "load" (1, 5, 15 minute averages),
+        "cores", "memoryTotal", "memoryAvailable" (bytes), "gpus" ([(index, name, busy %, memory used, memory total (MiB))]),
+        "processes" ([(user, CPU %, memory %, command)], busiest first), "users" (logged in)}. Raises OSError if it cannot be asked."""
+        result = cls._shell(host, cls._loadScript, timeout=60)
+        if "cpuBusy=" not in result.stdout: raise OSError((result.stderr or "").strip() or f"exit status {result.returncode}")
+        load = {"gpus": [], "processes": []}
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition("=")
+            if key == "gpuLoad": load["gpus"].append(tuple(part.strip() for part in value.split(",")))
+            elif key == "process": load["processes"].append(tuple(value.split("|", 3)))
+            elif key in ("cpuBusy", "cores", "memoryTotal", "memoryAvailable"): load[key] = float(value) if re.fullmatch(r"[0-9.]+", value.strip()) else None
+            elif key: load[key] = value.strip()
+        return load
+
+    # =====================================================================
+    @classmethod
+    def _loadReport(cls, survey, load, name):
+        """What Check load shows for name (a computer): (summary, details, notices). details: the system (as _surveyText: system,
+        processor, GPUs, memory), a blank line, how busy its CPU, memory and GPUs are, the busiest processes and who is logged in, then
+        the free space where runs keep their files (the Run folder). notices: a busy CPU, little memory or a short disk, yellow or red."""
+        size, notices = cls._bytesText, []
+        system = [line for line in cls._surveyText(survey, name) if line.split(":")[0] in ("Computer", "System", "Processor", "GPUs", "Memory")]
+        busy, cores = load.get("cpuBusy"), load.get("cores")
+        lines = [f"CPU: {busy:.0f}% busy over the last second" + (f" (load {load['load']} over 1, 5 and 15 minutes, on {cores:.0f} cores)" if load.get("load") and cores else "")] if busy is not None else ["CPU: ?"]
+        total, available = load.get("memoryTotal"), load.get("memoryAvailable")
+        used = (total - available) / total * 100 if total and available is not None else None
+        if used is not None: lines.append(f"Memory: {size(total - available)} in use of {size(total)} ({used:.0f}%; {size(available)} available)")
+        for gpu in load["gpus"]:
+            index, gpuName, gpuBusy, memoryUsed, memoryTotal = (tuple(gpu) + ("",) * 5)[:5]
+            try: lines.append(f"GPU {index} ({gpuName}): {float(gpuBusy):.0f}% busy, {float(memoryUsed) / 1024:.1f} GB of {float(memoryTotal) / 1024:.0f} GB memory in use")
+            except ValueError: lines.append(f"GPU {index} ({gpuName}): {gpuBusy}% busy")
+        if load["processes"]:
+            lines.append("Busiest now:")
+            for process in load["processes"]:
+                user, cpu, memory, command = (tuple(process) + ("",) * 4)[:4]
+                if command: lines.append(f"  {command} ({user}): {cpu}% CPU, {memory}% memory")
+        if load.get("users"): lines.append(f"Logged in: {', '.join(load['users'].split())}")
+        folder = survey.get("runFolder") or f"~/{cls.REMOTE_HOME}"
+        disk = cls._diskOf(survey, survey.get("runFolder", ""))
+        space = [f"Run folder ({folder}): {size(disk['free'])} free of {size(disk['size'])} on {disk['mount']}"] if disk else []
+        if busy is not None and busy >= 90: notices.append((f"Its CPU is {busy:.0f}% busy: runs there now will be slow.", "severe"))
+        elif busy is not None and busy >= 60: notices.append((f"Its CPU is {busy:.0f}% busy: runs there now may be slow.", "warning"))
+        if used is not None and used >= 90: notices.append((f"{used:.0f}% of its memory is in use ({size(available)} available): runs there now may fail for lack of memory.", "severe"))
+        elif used is not None and used >= 75: notices.append((f"{used:.0f}% of its memory is in use ({size(available)} available).", "warning"))
+        if disk:
+            notice = cls._diskNotice(disk["free"], f"The Run folder ({folder})")
+            if notice: notices.append(notice)
+            if (notice is None or notice[1] != "severe") and disk["size"] and disk["free"] / disk["size"] < 0.1:
+                notices.append((f"The Run folder's disk ({disk['mount']}) is {100 - disk['free'] / disk['size'] * 100:.0f}% full.", "severe"))
+        summary = f"{name}: CPU {busy:.0f}% busy" if busy is not None else f"{name}"
+        if used is not None: summary += f", memory {used:.0f}% in use"
+        if disk: summary += f", {size(disk['free'])} free in the Run folder"
+        return summary + ".", "\n".join(system + [""] + lines + ([""] + space if space else [])), notices
+
+    # =====================================================================
+    @staticmethod
+    def _bytesText(size):
+        """size (bytes) in words: e.g. 1.4 TB, 62 GB, 512 MB."""
+        for unit, scale in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6)):
+            if size >= scale: return f"{size / scale:.1f} {unit}" if size < 10 * scale else f"{size / scale:.0f} {unit}"
+        return f"{size} bytes"
+
+    # =====================================================================
+    # a cluster's Run folder keeps only PGL's code and logs (about 1 GB; the cache and containers go elsewhere): too little room below these
+    CLUSTER_DISK_WARNING_GB, CLUSTER_DISK_SEVERE_GB = 5, 2
+
+    @classmethod
+    def _diskNotice(cls, free, where, cluster=False):
+        """A notice ((text, level), see pglDialogs.confirm) when free bytes in where are short for containers and run data, else None.
+        cluster: for a cluster's Run folder, which keeps only PGL's code and logs."""
+        gigabytes = free / 1e9
+        if cluster:
+            if gigabytes < cls.CLUSTER_DISK_SEVERE_GB: return f"{where} has only {cls._bytesText(free)} free: too little for PGL's code and runs' logs (about 1 GB). Choose another Run folder, or free space there.", "severe"
+            if gigabytes < cls.CLUSTER_DISK_WARNING_GB: return f"{where} has only {cls._bytesText(free)} free: enough for PGL's code and runs' logs (about 1 GB) for now, but little room to spare. The group's home would be safer.", "warning"
+            return None
+        if gigabytes < cls.DISK_SEVERE_GB: return f"{where} has only {cls._bytesText(free)} free: too little for a container (about 10 GB with FreeSurfer) and sessions' data. Choose another Run folder, or free space there.", "severe"
+        if gigabytes < cls.DISK_WARNING_GB: return f"{where} has {cls._bytesText(free)} free: enough for a container, but sessions' data may fill it. A Run folder on a larger disk would be safer.", "warning"
+        return None
+
+    # =====================================================================
+    @staticmethod
+    def _diskOf(survey, folder):
+        """The disk ({mount, size, free, writable}) folder (a path there, ~ the home folder; "" the home folder) is on, as survey found
+        them, or None."""
+        home = survey.get("home", "")
+        path = home if folder in ("", "~") else home + folder[1:] if folder.startswith("~/") else folder
+        disks = [disk for disk in survey["disks"] if path == disk["mount"] or path.startswith(disk["mount"].rstrip("/") + "/")]
+        best = max(disks, key=lambda disk: len(disk["mount"])) if disks else None
+        # in the home folder: the disk df says it is on (macOS: /System/Volumes/Data, not /), unless one is mounted inside it
+        homeDisk = next((disk for disk in survey["disks"] if disk["mount"] == survey.get("homeMount")), None)
+        if home and homeDisk and (path == home or path.startswith(home.rstrip("/") + "/")) and (best is None or len(best["mount"]) <= len(home)): return homeDisk
+        return best
+
+    # =====================================================================
+    @classmethod
+    def _diskFree(cls, survey, folder):
+        """The free bytes on the disk folder is on (see _diskOf), or None."""
+        disk = cls._diskOf(survey, folder)
+        return disk["free"] if disk else None
+
+    # =====================================================================
+    # the places a cluster gives that runs' files can go in (all its nodes see them, and they are not purged): name, what it is
+    CLUSTER_PLACES = (("GROUP_HOME", "the group's home: shared with your group, never purged"), ("OAK", "Oak: your group's long-term storage"))
+
+    @classmethod
+    def _runFolderOptions(cls, survey, cluster=False):
+        """Where runs there could keep their files, from survey: [(folder, label)], the home folder ("", ~/.pgl/runner) first, then a
+        folder of the account's own (<disk>/<user>/pgl) on each other disk of 10 GB or more it can write in, then the folder in use
+        now if it is none of those, each with its free space. cluster (a Slurm cluster's login node): instead of its disks (which its
+        compute nodes may not see, e.g. /lscratch), <place>/<user>/pgl in each of CLUSTER_PLACES it has; never scratch, whose purge
+        (Sherlock: files unchanged for 90 days) would break PGL's code."""
+        size, user = cls._bytesText, survey.get("user", "")
+        free = cls._diskFree(survey, "")
+        options = [("", f"Home folder (~/{cls.REMOTE_HOME})" + (f": {size(free)} free" if free is not None else ""))]
+        for name, what in (cls.CLUSTER_PLACES if cluster else ()):
+            place = survey.get("places", {}).get(name)
+            if place and place["writable"]:
+                folder = f"{place['path'].rstrip('/')}/{user}/pgl"
+                options.append((folder, f"{folder} ({what}): {size(place['free'])} free of {size(place['size'])}"))
+        for disk in ([] if cluster else survey["disks"]):
+            if disk["mount"] == survey.get("homeMount") or not disk["writable"] or disk["size"] < 10e9: continue
+            # a folder of its own on a disk others share, e.g. /mnt/HDD/gru/pgl
+            base = disk["writable"] if disk["writable"].rstrip("/").endswith("/" + user) else f"{disk['writable'].rstrip('/')}/{user}"
+            options.append((f"{base}/pgl", f"{base}/pgl: {size(disk['free'])} free of {size(disk['size'])}"))
+        current = survey.get("runFolder", "")
+        if current and current not in (folder for folder, _ in options):
+            free = cls._diskFree(survey, current)
+            options.append((current, current + (f": {size(free)} free" if free is not None else "")))
+        return options
+
+    # =====================================================================
+    # moves the runner folder (~/.pgl/runner) to $1 ("" back to the home folder), leaving ~/.pgl/runner a link to it, so every path
+    # runs use (environments, whose own paths are written into them, the checkout, logs) stays the same; refused while a run runs
+    _moveRunFolderScript = 'runner="$HOME/' + REMOTE_HOME + '"; new="$1"; link="$2"\n' + r"""
+case "$new" in "~") new="";; "~/"*) new="$HOME/${new#\~/}";; esac
+case "$link" in "~/"*) link="$HOME/${link#\~/}";; esac
+# without trailing slashes (/mnt/HDD/x/ is /mnt/HDD/x)
+while [ "${new%/}" != "$new" ] && [ "$new" != "/" ]; do new="${new%/}"; done
+if [ -n "$link" ] && [ -e "$link" ] && [ ! -L "$link" ]; then echo "$link is there already (and is not a link): choose another place for the link, or none." >&2; exit 4; fi
+if pgrep -u "$(id -u)" -f "pgl[.]pglActionRunner launch" >/dev/null 2>&1; then echo "A PGL run is running there now: choose the folder again once it ends." >&2; exit 3; fi
+# (a cluster: runs are batch jobs, waiting or running on other nodes, which use these files)
+if command -v squeue >/dev/null 2>&1 && squeue -h -u "$(id -un)" -o %j 2>/dev/null | grep -q '^pgl-'; then echo "You have PGL jobs in Slurm (waiting or running), which use these files: choose the folder again once they end (squeue -u $(id -un) lists them)." >&2; exit 3; fi
+old=""; if [ -L "$runner" ]; then old="$(readlink -f "$runner")"; elif [ -d "$runner" ]; then old="$runner"; fi
+move() { for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do { [ -e "$f" ] || [ -L "$f" ]; } || continue; mv "$f" "$2"/ || return 1; done; }
+# links in the home folder to the folder before (e.g. ~/data/pgl) point to the new one
+relink() { [ -n "$old" ] && find "$HOME" -maxdepth 3 -type l 2>/dev/null | while read -r l; do [ "$l" != "$runner" ] && [ "$(readlink "$l")" = "$old" ] && ln -sfn "$1" "$l" && echo "$l points there now."; done; }
+# inside the folder in use, not that folder itself (choosing it again keeps it, making the link if asked)
+inside() { [ "$1" = "$old" ] && return 1; case "$1/" in "$old"/*) [ -n "$old" ] && { echo "$1 is inside the folder runs use now ($old): choose one outside it." >&2; return 0; };; esac; return 1; }
+if [ -z "$new" ] || [ "$new" = "$runner" ]; then
+    [ -L "$runner" ] || { echo "runFolder="; exit 0; }
+    rm "$runner" && mkdir -p "$runner" || exit 4
+    if [ -d "$old" ]; then echo "Moving what is in $old to $runner"; move "$old" "$runner" || exit 5; rmdir "$old" 2>/dev/null; fi
+    relink "$runner"
+    echo "runFolder="
+    exit 0
+fi
+case "$new" in /*) ;; *) echo "$new is not a full path." >&2; exit 4;; esac
+inside "$new" && exit 4
+mkdir -p "$new" 2>/dev/null || { echo "$new could not be made: $(id -un) may not write in $(dirname "$new")." >&2; exit 4; }
+new="$(cd "$new" && pwd -P)"
+makeLink() { [ -z "$link" ] && return 0; mkdir -p "$(dirname "$link")" && ln -sfn "$new" "$link" && echo "$link points there too."; }
+# already there (e.g. ~/data/pgl, a link to the folder in use)
+[ "$new" = "$old" ] && { makeLink; echo "runFolder=$([ "$new" = "$runner" ] || echo "$new")"; exit 0; }
+inside "$new" && exit 4
+if [ -n "$(ls -A "$new" 2>/dev/null)" ] && [ ! -d "$new/pgl.git" ]; then echo "$new has other files in it: choose an empty folder (or a new one)." >&2; exit 4; fi
+if [ -n "$old" ] && [ -d "$old" ]; then echo "Moving what is in $old to $new"; move "$old" "$new" || exit 5; [ "$old" != "$runner" ] && rmdir "$old" 2>/dev/null; fi
+[ -L "$runner" ] && rm "$runner"; [ -d "$runner" ] && rmdir "$runner"
+mkdir -p "$(dirname "$runner")" && ln -s "$new" "$runner" || exit 6
+echo "Runs keep their files in $new ($runner points there)."
+relink "$new"
+makeLink || exit 7
+echo "runFolder=$new"
+"""
+
+    @classmethod
+    def _moveRunFolder(cls, host, folder, link=""):
+        """Make runs on host (None: this computer) (user@host) keep their files in folder there ("" or ~: the home folder, ~/.pgl/runner itself), moving what is
+        there now: ~/.pgl/runner becomes a link to it. link: also a link to it there for people to use (e.g. ~/data/pgl; "" none).
+        Refused (a nonzero returncode, stderr says why) while a run runs there, for a folder that has other files in it, or a link
+        where something else is. Its output ends with runFolder=<where they are> (its full path, links followed; "" the home folder),
+        as _systemSurvey reads it. Returns the subprocess.CompletedProcess."""
+        return cls._shell(host, cls._moveRunFolderScript, [folder, link], timeout=3600)
+
+    # =====================================================================
+    # what a path is there: a folder, a file or missing, whether it (or, missing, the nearest folder above it) can be written
+    _folderStateScript = r"""p="$1"; case "$p" in "~") p="$HOME";; "~/"*) p="$HOME/${p#\~/}";; esac
+echo "path=$p"; echo "user=$(id -un)"
+if [ -e "$p" ]; then
+    if [ -d "$p" ]; then echo "state=folder"; else echo "state=file"; fi
+    [ -w "$p" ] && echo "writable=1"
+else
+    echo "state=missing"; e="$p"; while [ ! -d "$e" ]; do e="$(dirname "$e")"; done
+    echo "nearest=$e"; [ -w "$e" ] && echo "writable=1"
+fi
+exit 0
+"""
+
+    @classmethod
+    def _folderState(cls, host, path):
+        """What path (~ the home folder) is on host (None: this computer): {"path" (~ expanded), "user", "state" ("folder", "file" or "missing"), "writable"
+        (it, or, missing, "nearest": the nearest folder above it that exists, can be written)}. Raises OSError if it cannot be asked."""
+        result = cls._shell(host, cls._folderStateScript, [path], timeout=30)
+        if result.returncode != 0 or "state=" not in result.stdout: raise OSError((result.stderr or "").strip() or f"{path} could not be looked at")
+        state = {"writable": False}
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition("=")
+            if key: state[key] = value == "1" if key == "writable" else value
+        return state
+
+    # =====================================================================
+    @classmethod
+    def _makeFolder(cls, host, path):
+        """Make the folder path (~ the home folder) on host (None: this computer), and the folders above it as needed. Raises OSError, saying why, if it cannot."""
+        script = 'p="$1"; case "$p" in "~") p="$HOME";; "~/"*) p="$HOME/${p#\\~/}";; esac\nmkdir -p "$p"'
+        result = cls._shell(host, script, [path], timeout=30)
+        if result.returncode != 0: raise OSError((result.stderr or "").strip().replace("mkdir: ", "") or f"{path} could not be made")
+
+    # =====================================================================
+    @classmethod
+    def _listFolders(cls, host, path):
+        """The names of the folders in path (~ the home folder) on host (None: this computer), sorted, hidden ones left out (for finding a folder there)."""
+        script = 'p="$1"; case "$p" in "~") p="$HOME";; "~/"*) p="$HOME/${p#\\~/}";; esac\ncd "$p" || exit 1\nfor d in */; do [ -d "$d" ] && printf "%s\\n" "${d%/}"; done | head -n 2000'
+        result = cls._shell(host, script, [path], timeout=30)
+        if result.returncode != 0: raise OSError((result.stderr or "").strip() or f"{path} could not be read")
+        return sorted((name for name in result.stdout.splitlines() if name and name != "*"), key=str.lower)
+
+    # =====================================================================
+    @classmethod
+    def _surveyText(cls, survey, name):
+        """What survey (_systemSurvey) found on name (a computer), as lines to show."""
+        user, groups = survey.get("user", ""), set(survey.get("groups", "").split())
+
+        def usable(runtime):
+            # Docker works only for root and the docker group (which amounts to root there), so PGL does not use it
+            if runtime == "docker" and user != "root" and "docker" not in groups: return f", which {user} may not use (not in the docker group)"
+            return ", not used: PGL uses Apptainer" if runtime in ("docker", "podman") else ""
+        runtimes = ", ".join(f"{runtime} ({version or where}){usable(runtime)}" for runtime, (where, version) in survey["runtimes"].items()) or "none"
+        lines = [f"Computer: {name}", f"System: {survey.get('distro') or survey.get('system', '?')} ({survey.get('system', '?')}, {survey.get('machine', '?')})",
+                 f"Processor: {survey.get('cpu') or '?'}" + (f", {survey['cores']} cores" if survey.get("cores") else ""),
+                 f"GPUs: {'; '.join(survey['gpus']) or 'none found (no nvidia-smi)'}",
+                 f"Memory: {cls._bytesText(survey['memory']) if survey.get('memory') else '?'}",
+                 f"Container programs: {runtimes}",
+                 f"Can install software: {'yes (' + survey.get('user', '') + ' may use sudo)' if survey['canInstall'] else 'no (' + survey.get('user', '') + ' may not use sudo)'}"]
+        disks = [disk for disk in survey["disks"] if disk["size"] >= 10e9]
+        if disks:
+            lines.append("Disks:")
+            lines += [f"  {disk['mount']}: {cls._bytesText(disk['free'])} free of {cls._bytesText(disk['size'])}"
+                      + (f" (your home folder, {survey.get('home', '~')}, is here)" if disk["mount"] == survey.get("homeMount") else
+                         f" (${disk['place']}, {survey['places'][disk['place']]['path']}, is here)" if disk.get("place") else "" if disk["writable"] else " (you cannot write there)") for disk in disks]
+        return lines
+
+    # =====================================================================
+    @staticmethod
+    def _apptainerCommands(survey):
+        """The commands (each run with sudo) that install Apptainer on a computer of survey's kind, from its own packages, or None
+        when PGL knows none for it (then: apptainer.org's installation guide)."""
+        distro = f"{survey.get('distroID', '')} {survey.get('distroLike', '')}"
+        packager = survey.get("packager")
+        if packager == "apt-get" and "ubuntu" in distro:
+            return ["apt-get update", "apt-get install -y software-properties-common", "add-apt-repository -y ppa:apptainer/ppa", "apt-get update", "apt-get install -y apptainer"]
+        if packager in ("dnf", "yum") and "fedora" in survey.get("distroID", ""): return [f"{packager} install -y apptainer"]
+        if packager in ("dnf", "yum"): return [f"{packager} install -y epel-release", f"{packager} install -y apptainer"]
+        return None
+
+    # =====================================================================
+    # the line the install prints as it begins each command: PGL-STEP <i>/<n>: <command>
+    INSTALL_STEP = re.compile(r"PGL-STEP (\d+)/(\d+): (.*)")
+
+    @classmethod
+    def _installApptainer(cls, host, password, commands, onLine=None):
+        """Run commands (_apptainerCommands) with sudo on host (None: this computer), password given to sudo once (never saved or shown),
+        one after another, each begun with a line PGL-STEP <i>/<n>: <command> (INSTALL_STEP). onLine(line): called with each line printed
+        (theirs and sudo's) as it comes, so a window can show the install as it goes. Returns subprocess.CompletedProcess (stdout: all
+        that was printed; stderr: ""), or, after 30 minutes, one with returncode -9 (stopped)."""
+        steps = "".join(f"echo {shlex.quote(f'PGL-STEP {index}/{len(commands)}: sudo {command}')}; {command} || exit $?\n" for index, command in enumerate(commands, 1))
+        steps = "export DEBIAN_FRONTEND=noninteractive\n" + steps
+        if host is None: command, script = ["sudo", "-S", "-p", "", "/bin/sh", "-c", steps], password + "\n"
+        else:
+            # the password reaches sudo through a here-document, read by the shell itself (so no process's arguments show it)
+            command, name = cls._sshCommand(host)
+            command, script = command + [name, "/bin/sh -s"], f"sudo -S -p '' /bin/sh -c {shlex.quote(steps)} <<'PGL_SUDO_PASSWORD'\n{password}\nPGL_SUDO_PASSWORD\n"
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+        timer = threading.Timer(1800, process.kill)
+        timer.start()
+        lines = []
+        try:
+            process.stdin.write(script)
+            process.stdin.close()
+            script = None
+            for line in process.stdout:
+                lines.append(line)
+                if onLine is not None: onLine(line.rstrip("\n").split("\r")[-1])
+            process.wait()
+        finally:
+            timer.cancel()
+        return cls._windowsChecked(host, subprocess.CompletedProcess(command, process.returncode, "".join(lines), ""))
+
+    # =====================================================================
     @classmethod
     def _resolveHost(cls, host, settingsName, *, warn=True):
         """The computer to run on: host, else the database's SSH server (settings profile settingsName). None if neither (a warning says
@@ -1756,9 +2207,35 @@ pgl_trylock() {
         exactly as written, carriage returns kept (as a log's progress bars write them), not made newlines."""
         command, name = cls._sshCommand(host, interactive=interactive)
         command += [name, "/bin/sh -s -- " + shlex.join(arguments)]
-        if not raw: return subprocess.run(command, input=script, capture_output=True, text=True, errors="replace", timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
+        if not raw: return cls._windowsChecked(host, subprocess.run(command, input=script, capture_output=True, text=True, errors="replace", timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False))
         result = subprocess.run(command, input=script.encode(), capture_output=True, timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
-        return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode("utf-8", errors="replace"), result.stderr.decode("utf-8", errors="replace"))
+        return cls._windowsChecked(host, subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode("utf-8", errors="replace"), result.stderr.decode("utf-8", errors="replace")))
+
+    # =====================================================================
+    # what Windows' SSH server (its shell cmd or PowerShell) says when asked to run /bin/sh, which it does not have
+    WINDOWS_SAYS = re.compile(r"is not recognized as (an internal or external command|the name of a cmdlet)|CommandNotFoundException", re.IGNORECASE)
+
+    @classmethod
+    def _windowsMessage(cls, host):
+        """Why runs cannot run on host, a Windows computer: (headline, details)."""
+        return (f"{host} runs Windows, and runs over SSH need a Linux or macOS computer.",
+                "PGL runs its steps there as shell scripts (/bin/sh), which Windows does not have: its SSH server opens cmd or PowerShell. "
+                "Choose a Linux or macOS computer, or, on that computer, make SSH logins open WSL's Linux shell (its DefaultShell set to "
+                "C:\\Windows\\System32\\bash.exe), so runs there run in Linux.")
+
+    @classmethod
+    def _windowsChecked(cls, host, result):
+        """result (a subprocess.CompletedProcess from host), with its error replaced by _windowsMessage when it failed because host runs
+        Windows, so whatever reports it says so."""
+        if result.returncode == 0 or not cls.WINDOWS_SAYS.search(f"{result.stderr}\n{result.stdout}"): return result
+        headline, details = cls._windowsMessage(host)
+        return subprocess.CompletedProcess(result.args, result.returncode, result.stdout, f"{headline}\n\n{details}")
+
+    @classmethod
+    def _isWindows(cls, host):
+        """Whether host (user@host, logged in to) runs Windows, by asking it to run a shell script that does nothing."""
+        result = cls._remote(host, "exit 0", timeout=30)
+        return result.returncode != 0 and result.stderr.startswith(cls._windowsMessage(host)[0])
 
     # =====================================================================
     @classmethod
@@ -1810,13 +2287,28 @@ pgl_trylock() {
 
     # =====================================================================
     @classmethod
+    def _usesDuo(cls, host):
+        """Whether logging in to host asks for Duo (a push to approve): every login of a kind of runner with DUO (Sherlock), and those
+        noteDuo has been told of (a Slurm cluster whose settings tick Duo). It says to approve it, and waits longer for the login."""
+        return cls.DUO or cls._login(host) in pglActionRunnerSSH._duoLogins
+
+    # =====================================================================
+    @staticmethod
+    def noteDuo(host, duo=True):
+        """Say whether logging in to host (user@host) asks for Duo (_usesDuo), as a Slurm cluster's settings do (Duo)."""
+        login = pglActionRunnerSSH._login(host)
+        if duo: pglActionRunnerSSH._duoLogins.add(login)
+        else: pglActionRunnerSSH._duoLogins.discard(login)
+
+    # =====================================================================
+    @classmethod
     def storePassword(cls, host, password):
         """Log in to host (user@host) with password, and Duo if it asks (a push: approve it on your phone), and once that works save the
         password in the keychain for that login, where logins from runs started here (and the database, if its server is that
         computer) find it. The connection made stays open for 12 hours, shared by every program here. Raises (saving nothing) if
         the login fails. See _pglSSHLogin."""
         from .pglPostgres import _pglSSHLogin
-        _pglSSHLogin.storePassword(cls._login(host), password, duo=cls.DUO)
+        _pglSSHLogin.storePassword(cls._login(host), password, duo=cls._usesDuo(host))
 
     # =====================================================================
     @classmethod
@@ -1825,7 +2317,7 @@ pgl_trylock() {
         and interactive; None if the login does not use a password (no password saved, and this kind of runner needs none). Raises if a
         connection is needed and cannot be made (or, not interactive, is not open). See _pglSSHLogin.connection."""
         from .pglPostgres import _pglSSHLogin
-        return _pglSSHLogin.connection(cls._login(host), required=cls.PASSWORD_REQUIRED, duo=cls.DUO, interactive=interactive, where="the runner's settings (pgl.actionRunnerSettings())")
+        return _pglSSHLogin.connection(cls._login(host), required=cls.PASSWORD_REQUIRED, duo=cls._usesDuo(host), interactive=interactive, where="the runner's settings (pgl.actionRunnerSettings())")
 
     # =====================================================================
     @classmethod
@@ -1842,7 +2334,10 @@ for candidate in "$HOME/miniforge3/bin/conda" "$HOME/miniconda3/bin/conda" "$HOM
 done
 echo "conda=$conda"; echo "git=$(command -v git)"
 if command -v xcrun >/dev/null 2>&1; then xcrun --find clang >/dev/null 2>&1 && echo compiler=yes; elif command -v cc >/dev/null 2>&1; then echo compiler=yes; fi
-echo "freeKB=$(df -k "$HOME" | tail -1 | awk '{print $4}')"
+# the Run folder: where ~/.pgl/runner points, when it was moved (pglActionRunnerSettings' Run folder), and the space there
+[ -L "$runner" ] && echo "runFolder=$(readlink -f "$runner")"
+space="$runner"; [ -d "$space" ] || space="$HOME"
+echo "freeKB=$(df -Pk "$space/." | tail -1 | awk '{print $4}')"
 [ -d "$runner/pgl.git" ] && echo repo=yes
 [ -d "$runner/pgl.git" ] && git --git-dir="$runner/pgl.git" cat-file -e "$commit^{commit}" 2>/dev/null && echo commit=yes
 [ -f "$runner/code/$commit/pgl/__init__.py" ] && echo checkout=yes
@@ -1856,6 +2351,14 @@ exit 0
             key, separator, value = line.partition("=")
             if separator: facts[key.strip()] = value.strip()
         return facts
+
+    # =====================================================================
+    @classmethod
+    def _runnerPath(cls, facts, part=""):
+        """Where runs' files (part: one of them, e.g. "code") are there, as messages name it: the Run folder ~/.pgl/runner points to, when it
+        was moved (facts' runFolder, from _remoteFacts), else ~/.pgl/runner."""
+        folder = facts.get("runFolder") or f"~/{cls.REMOTE_HOME}"
+        return f"{folder}/{part}" if part else folder
 
     # =====================================================================
     @classmethod
@@ -2019,6 +2522,9 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -m pgl.pglActionRunner
             pglMessages.warning(f"{label} could not start on {host}: {(result.stderr or result.stdout).strip()}")
             return None
         pglMessages.print(f"{label} on {host} (its log: ~/{jobs}/{token}.log there) …")
+        # the log's last lines, shown again with a failure so why is right there
+        import collections
+        tail = collections.deque(maxlen=cls.FAILED_LOG_LINES)
         offset, reader = 0, cls._remotePrelude + 'job="$runner/jobs/$1"; cat "$job.status" 2>/dev/null; echo "--pgl--"; tail -c +"$2" "$job.log" 2>/dev/null'
         try:
             while True:
@@ -2033,14 +2539,27 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -m pgl.pglActionRunner
                     offset += len(output.encode("utf-8"))
                     for line in output.splitlines(): pglMessages.print(f"  {host}: {line.rstrip()}")
                     lines = [line.strip() for line in output.splitlines() if line.strip()]
+                    tail.extend(line.split("\r")[-1].rstrip() for line in output.splitlines() if line.strip())
                     if lines and onOutput is not None: onOutput(lines[-1])
                 if status.strip():
                     code = int(status.strip())
-                    pglMessages.print(f"{label} on {host}: " + ("done." if code == 0 else f"failed (exit status {code}); see the output above."))
+                    # a failure as a warning (red in a window), what happened on its own line
+                    if code == 0: pglMessages.print(f"{label} on {host}: done.")
+                    else: pglMessages.warning(f"{label} on {host} failed (exit status {code}).\n\n" + cls._logEnd(tail, f"~/{jobs}/{token}.log", host))
                     return code
         except KeyboardInterrupt:
             pglMessages.print(f"Stopped following it here; it goes on on {host} (log ~/{jobs}/{token}.log). Run setup() again once it has finished.")
             return None
+
+    # =====================================================================
+    # how many of a failed job's last log lines its warning shows again
+    FAILED_LOG_LINES = 15
+
+    @staticmethod
+    def _logEnd(lines, log, host):
+        """What a failed job's warning says after what happened: its log's last lines (lines), then where the whole log is (log, on host)."""
+        lines = [line for line in lines if line.strip()]
+        return ("Its log ends:\n" + "\n".join(f"    {line}" for line in lines) + "\n\n" if lines else "Its log is empty. ") + f"The whole log is {log} on {host}."
 
     # =====================================================================
     @classmethod
@@ -2061,7 +2580,9 @@ done
 base="$("$conda" info --base)" || exit 2
 export CONDA_EXE="$conda"
 cd "$runner/code/$commit" || exit 3
-"$base/bin/python" install.py --prefix "$env" --no-editable || exit $?
+# -S: without the base environment's site-packages (install.py needs only Python's own modules), where a package of the same name
+# as PGL's scripts folder (Anaconda's base has one) would be imported instead of it
+"$base/bin/python" -S install.py --prefix "$env" --no-editable || exit $?
 echo "$stamp" > "$env/.pglEnvironment"
 '''
 
@@ -2174,7 +2695,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
             checks.append((loggedIn, "Desktop login", f"{console} is logged in at the screen (runs start there, where they can read the database password from the keychain)" if loggedIn else
                            f"{facts.get('user')} is not logged in at the screen ({console or 'nobody'} is)", None if loggedIn else f"Log in as {facts.get('user')} at {host}'s screen (runs start in that desktop session)."))
         sent = bool(facts.get("commit") and facts.get("checkout"))
-        checks.append((sent, "Runner checkout", f"commit {commit[:7]} in ~/{cls.REMOTE_HOME}/code" if sent else f"commit {commit[:7]} is not there yet", None if sent else "setup() (or starting a run) sends it."))
+        checks.append((sent, "Runner checkout", f"commit {commit[:7]} in {cls._runnerPath(facts, 'code')}" if sent else f"commit {commit[:7]} is not there yet", None if sent else "setup() (or starting a run) sends it."))
         checks += cls._environmentChecks(host, commit, facts, **options)
         if facts.get("os") == "Darwin" and not facts.get("compiler"):
             checks.append((None, "Compiler", "Apple's command-line tools are not installed (PGL's native extensions will not build; runs rarely need them)", "xcode-select --install there"))
@@ -2185,19 +2706,34 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
     def _environmentChecks(cls, host, commit, facts, **options):
         """verify()'s checks of what runs run with there: conda, the runs' environment, and the space for it and the cache."""
         checks = [(bool(facts.get("conda")), "Conda", facts.get("conda") or "not found", None if facts.get("conda") else "setup() installs Miniforge.")]
-        where = f"~/{cls.REMOTE_HOME}/envs/{cls._environmentName(commit)}"
+        where = cls._runnerPath(facts, "envs/" + cls._environmentName(commit))
         if facts.get("env"): checks.append((True, "Runner environment", f"{where} (for commit {commit[:7]}'s environment definition)", None))
         elif cls.AUTO_ENVIRONMENT: checks.append((None, "Runner environment", f"not made yet ({where}, for commit {commit[:7]}'s environment definition)", "The first run makes it (10-30 minutes, shown in its box), or Setup does now."))
         else: checks.append((False, "Runner environment", f"not made ({where}, for commit {commit[:7]}'s environment definition)", "setup() makes it."))
         free = int(facts.get("freeKB") or 0) / 1e6
-        checks.append((free > 20 or None, "Disk", f"{free:.0f} GB free", None if free > 20 else "Little space for the cache and environment."))
+        checks.append((free > 20 or None, "Disk", f"{free:.0f} GB free in {cls._runnerPath(facts)}", None if free > 20 else "Little space for the cache and environment: choose a Run folder on a larger disk (in the runner's settings)."))
         return checks
 
     # =====================================================================
     @classmethod
+    def _uncheckedReason(cls, facts):
+        """Why verify() could not check the database and tools there (they are checked with what runs run in, from PGL's checkout): what
+        runs run in is not there yet, the checkout is not, the checks above did not pass, or the check did not answer in time."""
+        if not facts.get("checkout"): return "PGL's checkout of this commit is not there yet"
+        if not facts.get("env"): return cls._missingEnvironmentWords(facts)
+        return "fix what is marked ✗ above first, or the check there did not answer in time"
+
+    # =====================================================================
+    @classmethod
+    def _missingEnvironmentWords(cls, facts):
+        """What is missing when what runs run in is not there (pglActionRunnerSlurm: its container)."""
+        return "the runs' environment is not made yet"
+
+    # =====================================================================
+    @classmethod
     def _foundChecks(cls, host, settingsName, facts, found):
-        """verify()'s checks from what the check there found (database, tools)."""
-        if found is None: return [(None, "Database and tools", "not checked (see above)", None)]
+        """verify()'s checks from what the check there found (database, tools); when it found nothing, why (_uncheckedReason)."""
+        if found is None: return [(None, "Database and tools", f"not checked: {cls._uncheckedReason(facts)}", None)]
         checks = []
         database = found.get("database", {})
         where = (" (local: this is the database's server)" if database.get("local") else " (over the network)") if database.get("ok") else ""
@@ -2242,45 +2778,50 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
 
 
 ###########################################################################
-# A run on Stanford's Sherlock cluster, as a Slurm batch job
+# A run on a Slurm cluster, as a batch job in a container
 ###########################################################################
-class pglActionRunnerSherlock(pglActionRunnerSSH):
-    """Run a saved pipeline on a session on Stanford's Sherlock cluster, as a Slurm batch job in a container (see pglActionRunner and pglActionRunnerSSH).
+class pglActionRunnerSlurm(pglActionRunnerSSH):
+    """Run a saved pipeline on a session on a Slurm cluster, as a batch job in a container (see pglActionRunner and pglActionRunnerSSH);
+    pglActionRunnerSherlock is this with Stanford's Sherlock filled in.
 
-    Sherlock is reached over SSH with a SUNet ID and password, and Duo. Store the password in the runner's settings
-    (pgl.actionRunnerSettings(), Runs on: Sherlock, Password: Store in keychain), which logs in once (approve the Duo push on your
-    phone) and saves it in this computer's keychain. Later logins use it, with a Duo push each time; a login's connection stays open
-    for 12 hours (see _pglSSHLogin), shared by every program here, so a day's work needs one push. Checks made in the background (whether a
-    run is alive, its log) never log in: they say nothing until a connection is open.
+    The cluster is reached over SSH at its login node (host), with an SSH key or a password stored in the runner's settings
+    (pgl.actionRunnerSettings(), Runs on: Slurm, Password: Store in keychain), which logs in once and saves it in this computer's
+    keychain; with Duo ticked there (noteDuo), logins say to approve its push. A login's connection stays open for 12 hours (see
+    _pglSSHLogin), shared by every program here. Checks made in the background (whether a run is alive, its log) never log in: they
+    say nothing until a connection is open.
 
-    Runs run in a container (Apptainer), so nothing is installed on Sherlock: PGL's environment for runs (with dcm2niix, GLMsingle and
-    REMoDNaV) and the external tools container/containers.json lists for it: AFNI ("PGL"), AFNI and FreeSurfer ("PGL with FreeSurfer"),
-    or those of a container made with the runner settings' Make container (containers(); container/Dockerfile). MATLAB is in none. A run
-    whose steps run a tool its container does not have (pglAction.EXTERNAL_TOOLS) does not start, saying which container has it.
-    GitHub builds them when what they are built from changes and publishes them (.github/workflows/runnerImages.yml); setup() downloads the one chosen as a Slurm batch
-    job (Sherlock's login nodes are not for heavy work) into your group's home ($GROUP_HOME/pgl/images, shared with your group). As with
-    pglActionRunnerSSH, the run uses this computer's latest commit of PGL, sent to Sherlock and checked out under ~/.pgl/runner, which the
-    container's Python runs. start() submits the run as a batch job (sbatch, with partition, timeLimit, cpus and memory), which runs
-    `python -m pgl.pglActionRunner run <runID>` in the container on a compute node once Slurm starts it; until then the run is starting, for
-    up to START_SECONDS. Cancel cancels a job still waiting, and interrupts one running. Its output goes to ~/.pgl/runner/logs there, and its
-    cache to $SCRATCH/pgl/cache. Slurm is asked about jobs at most once a minute (SLURM_CHECK_SECONDS), as Sherlock asks.
+    Runs run in a container (Apptainer, or Singularity, found on the login node's path or with `module load apptainer`), so nothing is
+    installed on the cluster: PGL's environment for runs (with dcm2niix, GLMsingle and REMoDNaV) and the external tools
+    container/containers.json lists for it: AFNI ("PGL"), AFNI and FreeSurfer ("PGL with FreeSurfer"), or those of a container made with
+    the runner settings' Make container (containers(); container/Dockerfile). MATLAB is in none. A run whose steps run a tool its
+    container does not have (pglAction.EXTERNAL_TOOLS) does not start, saying which container has it. GitHub builds them when what they
+    are built from changes and publishes them (.github/workflows/runnerImages.yml); setup() downloads the one chosen, as a Slurm batch job
+    (login nodes are not for heavy work), or on the login node itself (loginPull, for clusters whose compute nodes cannot reach the
+    internet), into $GROUP_HOME/pgl/images (shared with your group), else $SCRATCH/pgl/images, else ~/pgl/images. As with
+    pglActionRunnerSSH, the run uses this computer's latest commit of PGL, sent to the cluster and checked out under ~/.pgl/runner, which
+    the container's Python runs. start() submits the run as a batch job (sbatch, with partition (empty: the cluster's default),
+    timeLimit, cpus, memory, and account and qos when given), which runs `python -m pgl.pglActionRunner run <runID>` in the container on
+    a compute node once Slurm starts it; until then the run is starting, for up to START_SECONDS. Cancel cancels a job still waiting,
+    and interrupts one running. Its output goes to ~/.pgl/runner/logs there, and its cache to $SCRATCH/pgl/cache (~/pgl/cache without
+    $SCRATCH). Slurm is asked about jobs at most once a minute (SLURM_CHECK_SECONDS).
 
-    The run needs no settings profile or saved password on Sherlock. As it is submitted, it is handed this computer's settings
+    The run needs no settings profile or saved password on the cluster. As it is submitted, it is handed this computer's settings
     settingsName and a login of its own for the run (pglAccounts._createRunLogin: it acts as your database account, so what it saves
     is recorded as yours, and it ends with the run), in a file in ~/.pgl/runner/logins that only you can read, which the job reads
-    and deletes as it starts. The database must accept connections from Sherlock's compute nodes (verify() checks it from a login
-    node). FreeSurfer's license is read from ~/.pgl/freesurfer/license.txt on Sherlock (setup() copies yours there). Sherlock is not
-    approved for high-risk data (PHI): run only on de-identified data.
+    and deletes as it starts. The database must accept connections from the cluster's compute nodes (verify() checks it from a login
+    node). FreeSurfer's license is read from ~/.pgl/freesurfer/license.txt on the cluster (setup() copies yours there).
 
     Example:
-        pglActionRunnerSherlock.verify("jdoe@login.sherlock.stanford.edu", settingsName="lagavulin", partition="normal", container="PGL with FreeSurfer")
-        pglActionRunnerSherlock.setup("jdoe@login.sherlock.stanford.edu", settingsName="lagavulin", container="PGL with FreeSurfer")
-        pglActionRunnerSherlock(pipeline="GLM Pipeline", sessionID=31, host="jdoe@login.sherlock.stanford.edu", settingsName="lagavulin", timeLimit="4:00:00").start()
+        pglActionRunnerSlurm.verify("jdoe@login.cluster.example.edu", settingsName="lagavulin", container="PGL with FreeSurfer")
+        pglActionRunnerSlurm.setup("jdoe@login.cluster.example.edu", settingsName="lagavulin", container="PGL with FreeSurfer", account="mylab")
+        pglActionRunnerSlurm(pipeline="GLM Pipeline", sessionID=31, host="jdoe@login.cluster.example.edu", settingsName="lagavulin", account="mylab").start()
     """
-    RUNNER = "sherlock"
-    HOST = "login.sherlock.stanford.edu"
-    PASSWORD_REQUIRED = True
-    DUO = True
+    RUNNER = "slurm"
+    # the login node runs go through when none is given ("": one must be; Sherlock's is filled in)
+    HOST = ""
+    # the cluster's name in what runs say ("": its login node's host name), and what verify() reminds of about data there (None: nothing)
+    CLUSTER = ""
+    DATA_NOTE = None
     # a batch job starts when Slurm starts it, perhaps days on: it is handed how to reach the database in a file only its owner can read,
     # with a login of its own (pglAccounts._createRunLogin) that ends with the run, never the password of whoever started it
     HANDS_CONNECTION = True
@@ -2291,7 +2832,7 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     START_SECONDS = 3 * 24 * 3600.0
     # Slurm job states (squeue %T) of a job waiting or running
     SLURM_ACTIVE = ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING", "SUSPENDED", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "RESIZING", "SIGNALING", "STAGE_OUT", "STOPPED")
-    # Sherlock asks that Slurm be asked about jobs at most once a minute: runs' states come from one listing of your jobs, kept this long
+    # clusters ask that Slurm be asked about jobs at most once a minute (Sherlock does): runs' states come from one listing of your jobs, kept this long
     SLURM_CHECK_SECONDS = 60.0
     # how Slurm says a job ended (sacct's State), in words, for a lost run's reason (_lostDetails), with as many of its log's last lines
     SLURM_ENDS = {"FAILED": "failed", "CANCELLED": "was cancelled", "TIMEOUT": "reached its time limit", "OUT_OF_MEMORY": "ran out of memory",
@@ -2313,29 +2854,32 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     LEGACY_ENVIRONMENT_TOOLS = ("dcm2niix", "glmsingle")
     DEFAULT_CONTAINER = "PGL"
     # where the images are published (.github/workflows/runnerImages.yml): each as a Docker image (<tag>) and as the Apptainer image
-    # made from it (<tag> + SIF_TAG_SUFFIX, an ORAS artifact), which Setup downloads (Sherlock's mksquashfs crashes making these images).
+    # made from it (<tag> + SIF_TAG_SUFFIX, an ORAS artifact), which Setup downloads (made on a cluster, they need mksquashfs, which crashes on Sherlock).
     # The workflow publishes to the registry of the GitHub account the repository is in, so a fork builds into its own: images are
     # downloaded from the registry of this checkout's GitHub remote, else (and for images it has not built) PGL's own (registries())
     IMAGE_REGISTRY = "ghcr.io/justingardner"
     SIF_TAG_SUFFIX = "-sif"
-    # in a fix's buttons; and where the SSH key runs use belongs (pglActionRunnerSSH._offerKeyFix)
-    PLACE_NAME = "Sherlock"
-    KEY_NOTE = ("Log in to Sherlock itself, not into the container: the container runs run in uses your home folder on Sherlock, so the "
+    # where the SSH key runs use belongs (pglActionRunnerSSH._offerKeyFix)
+    KEY_NOTE = ("Log in to the cluster itself, not into the container: the container runs run in uses your home folder on the cluster, so the "
                 "key and SSH settings made there are the ones runs use.")
     # the Slurm job that downloads an image (Setup): its limits. Images no container uses now are removed by Setup unless a run is
     # using them (_removeUnusedImages): each run marks its image in use from when it is submitted until its job ends (a file in
     # <images>/.using), and a mark older than USING_DAYS (a job killed before it could remove it) no longer counts
     PULL_TIME, PULL_CPUS, PULL_MEMORY = "2:00:00", 4, "16G"
     USING_DAYS = 10
-    partition = Unicode("normal", help="Slurm partition the job runs in (e.g. normal, or your group's)")
+    partition = Unicode("", help="Slurm partition the job runs in (e.g. normal, or your group's); empty: the cluster's default")
+    account = Unicode("", help="Slurm account the job is charged to (sbatch --account); empty: your default")
+    qos = Unicode("", help="Slurm quality of service for the job (sbatch --qos); empty: the partition's default")
     timeLimit = Unicode("12:00:00", help="Longest the job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
     cpus = Int(4, min=1, help="CPUs for the job (Slurm --cpus-per-task)")
     memory = Unicode("32G", help="Memory for the job (Slurm --mem, e.g. 16G)")
     container = Unicode(DEFAULT_CONTAINER, help="The container the run runs in, as containers() names them: PGL (with AFNI), PGL with FreeSurfer, or one made with Make container")
+    duo = Bool(False, help="Whether logging in to the cluster asks for Duo (noteDuo): logins then say to approve its push")
     # names the run's batch job (with its runID), set by start()
     _jobToken = None
     # image tags by commit (see _image); Slurm's listings of your jobs by host, (states by job name or None, when listed), and their lock;
-    # the partitions you can use by host, (them, when listed), asked of Slurm at most every PARTITION_SECONDS
+    # the partitions you can use by host, ({"partitions": their names, "defaultPartition": the cluster's default}, when listed), asked
+    # of Slurm at most every PARTITION_SECONDS
     _imageTags = {}
     _slurmListings = {}
     _slurmLock = threading.Lock()
@@ -2353,8 +2897,20 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     _imageToolsByCommit = {}
 
     # =====================================================================
+    @observe("duo", "host")
+    def _noteDuo(self, change):
+        """A run made with duo says so for its login (noteDuo), so logging in for it says to approve the push."""
+        if self.host: self.noteDuo(self.host, self.duo or self.DUO)
+
+    # =====================================================================
+    @classmethod
+    def _clusterName(cls, host=None):
+        """The cluster's name in what runs say: CLUSTER (Sherlock), else its login node's host name (host's), else "the cluster"."""
+        return cls.CLUSTER or (str(host).rpartition("@")[2] if host else "") or "the cluster"
+
+    # =====================================================================
     def start(self):
-        """Send this computer's latest commit to Sherlock if it does not have it, then submit the run as a batch job. Returns its runID at once,
+        """Send this computer's latest commit to the cluster if it does not have it, then submit the run as a batch job. Returns its runID at once,
         or None if it could not start (a warning says why); it is starting until Slurm runs the job."""
         import uuid
         self._jobToken = uuid.uuid4().hex[:8]
@@ -2363,7 +2919,7 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     # =====================================================================
     def _configuration(self, profile):
         return {**super()._configuration(profile), "job": self._jobToken, "container": self.container,
-                "slurm": {"partition": self.partition, "time": self.timeLimit, "cpus": self.cpus, "memory": self.memory}}
+                "slurm": {"partition": self.partition, "time": self.timeLimit, "cpus": self.cpus, "memory": self.memory, "account": self.account, "qos": self.qos}}
 
     # =====================================================================
     def _runOptions(self):
@@ -2373,7 +2929,7 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     def _toolsThere(self):
         """The tools of the container the run runs in, as its image for the run's commit was built (_imageTools)."""
         tools = self._imageTools(self._commit, self.container) if self._commit else self.containerTools(self.container)
-        return tools, f"The action runner {self.runnerName or self.PLACE_NAME!r} runs pipelines on Sherlock in the container {self.container!r}"
+        return tools, f"The action runner {self.runnerName or self.PLACE_NAME!r} runs pipelines on {self._clusterName(self.host)} in the container {self.container!r}"
 
     # =====================================================================
     def _missingToolsAdvice(self, needed, missing):
@@ -2386,7 +2942,7 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
         impossible = [tool for tool in missing if installable is not None and tool not in installable]
         if impossible:
             licensed = " (MATLAB is licensed)" if "matlab" in impossible else ""
-            return f" {self._joinWords(self._toolLabels(impossible))} cannot be put in a Sherlock container{licensed}. {where}, choose or set up an action runner on another computer, such as this one."
+            return f" {self._joinWords(self._toolLabels(impossible))} cannot be put in a PGL container{licensed}. {where}, choose or set up an action runner on another computer, such as this one."
         wanted = [tool for tool in needed if tool not in self.ENVIRONMENT_TOOLS]
         having = [name for name, entry in self.containers().items() if set(needed) <= set(entry["tools"])]
         named = f" ({self._joinWords(repr(name) for name in having)} {'does' if len(having) == 1 else 'do'})" if having else ""
@@ -2395,8 +2951,11 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     # =====================================================================
     @classmethod
     def _resolveHost(cls, host, settingsName, *, warn=True):
-        """Sherlock's login nodes (as this computer's user name, unless host names a user): HOST unless host says otherwise."""
-        return host or cls._login(cls.HOST)
+        """The cluster's login node: host, else HOST (as this computer's user name). None if neither (a warning says so, unless warn is False)."""
+        if host: return host
+        if cls.HOST: return cls._login(cls.HOST)
+        if warn: pglMessages.warning("Say which computer to run on: the cluster's login node (Computer, in the runner's settings, or host=...).")
+        return None
 
     # =====================================================================
     @staticmethod
@@ -2408,8 +2967,8 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     # =====================================================================
     @classmethod
     def _logLocation(cls, record):
-        """Where the run's log is on Sherlock: the path its process recorded as it started, else, once the run has ended (a job that
-        failed before the run started in it, whose log says why), its batch job's (_jobLog). Not before: Sherlock's login nodes are
+        """Where the run's log is on the cluster: the path its process recorded as it started, else, once the run has ended (a job that
+        failed before the run started in it, whose log says why), its batch job's (_jobLog). Not before: the cluster's login nodes are
         not asked over and over for the log of a job still waiting."""
         if record.get("logPath"): return record["logPath"]
         return cls._jobLog(record) if record.get("state") in cls.ENDED else None
@@ -2417,7 +2976,7 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     # =====================================================================
     @classmethod
     def _jobLog(cls, record):
-        """The run's batch job's output on Sherlock, relative to the home folder (_launch's ~/.pgl/runner/logs/run<runID>-<token>.log),
+        """The run's batch job's output on the cluster, relative to the home folder (_launch's ~/.pgl/runner/logs/run<runID>-<token>.log),
         which Slurm writes from the moment the job starts; None for a run with no job."""
         token = cls._recordConfiguration(record).get("job")
         return f"{cls.REMOTE_HOME}/logs/run{record['runID']}-{token}.log" if token else None
@@ -2425,9 +2984,9 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     # =====================================================================
     @classmethod
     def _lostDetails(cls, record):
-        """How a lost run's batch job ended, asked of Sherlock once, as the run is recorded as failed (_lostReason), over a connection
+        """How a lost run's batch job ended, asked of the cluster once, as the run is recorded as failed (_lostReason), over a connection
         already open (never logging in for it): Slurm's account of the job (sacct, from the last two weeks: its state, exit code and
-        signal, and how long it ran; SLURM_ENDS) and the last LOST_LOG_LINES lines of its log. "" if Sherlock cannot be asked."""
+        signal, and how long it ran; SLURM_ENDS) and the last LOST_LOG_LINES lines of its log. "" if the cluster cannot be asked."""
         host, name = cls._recordConfiguration(record).get("host"), cls._jobName(record)
         log = record.get("logPath") or cls._jobLog(record) or ""
         if not host or not name: return ""
@@ -2461,7 +3020,7 @@ exit 0
     def _endedBeforeStart(cls, record):
         """Why a run is lost whose batch job ended before the run started in it: the job's log says."""
         location = cls._jobLog(record)
-        where = f" Its log on Sherlock says why: {location if location.startswith('/') else '~/' + location} (shown under Log here)." if location else ""
+        where = f" Its log on {cls._clusterName(cls._recordConfiguration(record).get('host'))} says why: {location if location.startswith('/') else '~/' + location} (shown under Log here)." if location else ""
         return f"Its Slurm job ended before the run started in it: the job failed as it started, or was cancelled or stopped by Slurm.{where}"
 
     # =====================================================================
@@ -2473,7 +3032,7 @@ exit 0
         script = self._codePrelude(self._commit, container=self.container) + f"\nconnection={shlex.quote(connection)}\n" + r'''
 commit="$1"; runID="$2"; job="pgl-run$2-$3"
 cd "$runner/code/$commit" || exit 3
-[ -f "$image" ] || { echo "The container $imageName is not on Sherlock ($images): run Setup (in the runner's settings)."; exit 6; }
+[ -f "$image" ] || { echo "The container $imageName is not on this cluster ($images): run Setup (in the runner's settings)."; exit 6; }
 touch "$runner/code/$commit"
 mkdir -p "$runner/logs"
 # the run's login (sent in this script over SSH, never on a command line); files of jobs that never started are deleted after their logins expire
@@ -2482,12 +3041,12 @@ find "$runner/logins" -type f -mtime +15 -delete 2>/dev/null
 login="$runner/logins/run$runID-$3.json"
 (umask 077 && printf '%s\n' "$connection" > "$login") || exit 4
 # the batch script (the same for every run: written whole, then moved into place, as others may submit meanwhile)
-cat > "$runner/sherlockRun.sh.$$" <<'PGL_RUN_END'
+cat > "$runner/slurmRun.sh.$$" <<'PGL_RUN_END'
 #!/bin/sh
-# a pipeline run on Sherlock (pglActionRunnerSherlock), as a batch job in its container: runner commit runID log settingsName image connectionFile
+# a pipeline run on a Slurm cluster (pglActionRunnerSlurm), as a batch job in its container: runner commit runID log settingsName image connectionFile
 runner="$1"; image="$6"
 cd "$1/code/$2" || exit 3
-# marks the image used; not in scratch, where that would hold off Sherlock's purge
+# marks the image used; not in scratch, where that would hold off its purge
 case "$image" in "${SCRATCH:-/nonexistent}"/*) ;; *) touch "$image" 2>/dev/null;; esac
 # the mark that the image is in use, made as the run was submitted, which the run removes as it ends (see _removeUnusedImages)
 export PGL_RUNNER_INUSE="$1/inuse" PGL_RUNNER_COMMIT="$2" PGL_RUNNER_ENVIRONMENT="$(basename "$6" .sif)" PGL_RUNNER_IMAGE_MARK="$8"
@@ -2497,26 +3056,27 @@ export PGL_RUNNER_INUSE="$1/inuse" PGL_RUNNER_COMMIT="$2" PGL_RUNNER_ENVIRONMENT
 ''' + self._containerShell + r'''
 pgl_exec_python -m pgl.pglActionRunner run "$3" --log "$4" ${5:+--settingsName "$5"} ${7:+--connection "$7"}
 PGL_RUN_END
-chmod +x "$runner/sherlockRun.sh.$$" && mv -f "$runner/sherlockRun.sh.$$" "$runner/sherlockRun.sh"
+chmod +x "$runner/slurmRun.sh.$$" && mv -f "$runner/slurmRun.sh.$$" "$runner/slurmRun.sh"
 log="$runner/logs/run$runID-$3.log"
 # the image is in use from now until the job ends (waiting in the queue too), so Setup does not remove it (_removeUnusedImages)
 using="$images/.using/$imageName--$job"
 (umask 002 && mkdir -p "$images/.using" && touch "$using") || using=""
-sbatch --parsable --job-name="$job" --partition="$4" --time="$5" --cpus-per-task="$6" --mem="$7" --output="$log" --open-mode=append --chdir="$HOME" \
-    "$runner/sherlockRun.sh" "$runner" "$commit" "$runID" "$log" "$8" "$image" "$login" "$using" || { rm -f "$login" ${using:+"$using"}; exit 5; }
+# partition, account and QOS only when given (else the cluster's defaults)
+sbatch --parsable --job-name="$job" ${4:+--partition="$4"} ${9:+--account="$9"} ${10:+--qos="${10}"} --time="$5" --cpus-per-task="$6" --mem="$7" --output="$log" --open-mode=append --chdir="$HOME" \
+    "$runner/slurmRun.sh" "$runner" "$commit" "$runID" "$log" "$8" "$image" "$login" "$using" || { rm -f "$login" ${using:+"$using"}; exit 5; }
 '''
-        result = self._remote(self.host, script, [self._commit, str(runID), self._jobToken, self.partition, self.timeLimit, str(self.cpus), self.memory, self.settingsName or ""], timeout=120)
+        result = self._remote(self.host, script, [self._commit, str(runID), self._jobToken, self.partition, self.timeLimit, str(self.cpus), self.memory, self.settingsName or "", self.account, self.qos], timeout=120)
         if result.returncode != 0:
             raise RuntimeError(f"Slurm did not take the job on {self.host}: {(result.stderr or result.stdout).strip() or f'exit status {result.returncode}'}")
         # the next look at the run lists the jobs afresh, with this one
         with self._slurmLock: self._slurmListings.pop(self.host, None)
         jobID = result.stdout.strip().split(";")[0]
-        pglMessages.print(f"Run {runID} is Slurm job {jobID} on Sherlock (partition {self.partition}, container {self.container}); it starts when Slurm runs it.")
+        pglMessages.print(f"Run {runID} is Slurm job {jobID} on {self._clusterName(self.host)} (partition {self.partition or 'the default'}, container {self.container}); it starts when Slurm runs it.")
 
     # =====================================================================
     @classmethod
     def _slurmJobs(cls, host):
-        """Your batch jobs on Sherlock: (their states by job name, or None if Slurm could not be asked over a connection already open;
+        """Your batch jobs on the cluster: (their states by job name, or None if Slurm could not be asked over a connection already open;
         when they were listed, time.monotonic()). One squeue serves every run for SLURM_CHECK_SECONDS, so Slurm is asked at most once a minute."""
         with cls._slurmLock:
             listing = cls._slurmListings.get(host)
@@ -2568,32 +3128,45 @@ esac
     # =====================================================================
     # The containers
     # =====================================================================
-    # Python in the container (image: its file), with the checkout in the current folder as PGL. Sherlock's environment is left out
+    # Python in the container (image: its file), with the checkout in the current folder as PGL. Apptainer is found on the path, else
+    # Singularity, else loaded as an environment module (module load apptainer, or singularity). The cluster's environment is left out
     # (--cleanenv: its modules' variables would reach the container's programs) but for what runs use, given with APPTAINERENV_; the
     # home folder is there (Apptainer binds it), and scratch, the group's home, Oak and the job's local scratch are bound in.
     # pgl_exec_python replaces the shell (a batch job's: Slurm's signals then reach the run).
     _containerShell = r'''
-apptainer="$(command -v apptainer)"
+apptainer="$(command -v apptainer || command -v singularity)"
+if [ -z "$apptainer" ] && command -v module >/dev/null 2>&1; then
+    module load apptainer >/dev/null 2>&1 || module load singularity >/dev/null 2>&1
+    apptainer="$(command -v apptainer || command -v singularity)"
+fi
 pgl_container() {
-    [ -n "$apptainer" ] || { echo "Apptainer was not found (runs on Sherlock run in a container)." >&2; exit 2; }
+    [ -n "$apptainer" ] || { echo "Apptainer was not found (runs on a Slurm cluster run in a container): neither apptainer nor singularity is on the path, nor loaded with module load." >&2; exit 2; }
     [ -f "$image" ] || { echo "The container $image is not there: run Setup (in the runner's settings)." >&2; exit 6; }
     APPTAINER_BIND=""
-    for dir in "$SCRATCH" "$GROUP_HOME" "$OAK" "$L_SCRATCH_JOB"; do
+    # (the Run folder too, where ~/.pgl/runner points when it was moved: the home folder is bound, but not what a link in it points to)
+    runFolder=""; [ -L "${runner:-}" ] && runFolder="$(readlink -f "$runner")"
+    for dir in "$SCRATCH" "$GROUP_HOME" "$OAK" "$L_SCRATCH_JOB" "$runFolder"; do
         [ -n "$dir" ] && [ -d "$dir" ] && APPTAINER_BIND="$APPTAINER_BIND${APPTAINER_BIND:+,}$dir"
     done
-    export APPTAINER_BIND APPTAINERENV_PYTHONPATH="$PWD" APPTAINERENV_PYTHONUNBUFFERED=1 APPTAINERENV_PGL_RUNNER_CACHE_DIR="${SCRATCH:-$HOME}/pgl/cache"
+    export APPTAINER_BIND APPTAINERENV_PYTHONPATH="$PWD" APPTAINERENV_PYTHONUNBUFFERED=1 APPTAINERENV_PGL_RUNNER_CACHE_DIR="${SCRATCH:+$SCRATCH/pgl/cache}"
+    [ -n "$SCRATCH" ] || APPTAINERENV_PGL_RUNNER_CACHE_DIR="$runner/cache"
     for name in SCRATCH GROUP_HOME OAK L_SCRATCH_JOB SLURM_JOB_ID SLURM_CPUS_PER_TASK SLURM_MEM_PER_NODE SLURMD_NODENAME SLURM_JOB_PARTITION SLURM_GPUS_ON_NODE SLURM_JOB_GPUS \
             CUDA_VISIBLE_DEVICES PGL_NODE_FEATURES PGL_GPUS PGL_RUNNER_INUSE PGL_RUNNER_COMMIT PGL_RUNNER_ENVIRONMENT PGL_RUNNER_IMAGE_MARK; do
         eval "value=\${$name:-}"
         [ -n "$value" ] && export "APPTAINERENV_$name=$value"
     done
     [ -n "$L_SCRATCH_JOB" ] && export APPTAINERENV_TMPDIR="$L_SCRATCH_JOB"
-    # Apptainer's underlay, not its overlay: Sherlock's overlay is fuse-overlayfs, which holds a file open for each file the container
+    # Apptainer's underlay, not its overlay: Sherlock's overlay (others' too) is fuse-overlayfs, which holds a file open for each file the container
     # opens, and on the login nodes (256 open files a user's process) importing PGL runs it out ("Too many open files"). Given as a
     # variable (the flag is deprecated): an Apptainer without it ignores the variable
     export APPTAINER_UNDERLAY=1
     # on a login node (no Slurm job), one thread for numerical libraries, which otherwise start one for each of its 128 CPUs
     if [ -z "$SLURM_JOB_ID" ]; then export APPTAINERENV_OPENBLAS_NUM_THREADS=1 APPTAINERENV_OMP_NUM_THREADS=1 APPTAINERENV_MKL_NUM_THREADS=1; fi
+    # Singularity (not Apptainer) reads SINGULARITY_ and SINGULARITYENV_ variables instead: the same, under its names
+    case "$("$apptainer" --version 2>/dev/null)" in
+        apptainer*) ;;
+        *) for name in $(env | sed -n 's/^APPTAINER\([A-Za-z0-9_]*\)=.*/\1/p'); do eval "export SINGULARITY$name=\"\$APPTAINER$name\""; done;;
+    esac
     return 0
 }
 pgl_python() { pgl_container && "$apptainer" exec --cleanenv "$image" /opt/pgl/bin/python "$@"; }
@@ -2603,10 +3176,10 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
     # =====================================================================
     @classmethod
     def _codePrelude(cls, commit, container=None, **options):
-        """pglActionRunnerSSH's, with the container's image: images (the folder images are kept in on Sherlock: the group's home, else
-        scratch), imageName and image (its file), and pgl_python running Python in it (_containerShell)."""
+        """pglActionRunnerSSH's, with the container's image: images (the folder images are kept in on the cluster: the group's home,
+        else scratch, else the Run folder), imageName and image (its file), and pgl_python running Python in it (_containerShell)."""
         name, tag = cls._image(commit, container)
-        return super()._codePrelude(commit) + 'images="${GROUP_HOME:-$SCRATCH}/pgl/images"\n' + f'imageName="{name}-{tag}"\n' + 'image="$images/$imageName.sif"\nenvName="$imageName"\n' + cls._containerShell
+        return super()._codePrelude(commit) + 'images="${GROUP_HOME:+$GROUP_HOME/pgl/images}"; [ -n "$images" ] || images="${SCRATCH:+$SCRATCH/pgl/images}"; [ -n "$images" ] || images="$runner/images"\n' + f'imageName="{name}-{tag}"\n' + 'image="$images/$imageName.sif"\nenvName="$imageName"\n' + cls._containerShell
 
     # =====================================================================
     @classmethod
@@ -2635,7 +3208,7 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
         no REMoDNaV: LEGACY_ENVIRONMENT_TOOLS); containerTools(container) if the image cannot be named."""
         try: cls._image(commit, container)
         except ValueError: return cls.containerTools(container)
-        return pglActionRunnerSherlock._imageToolsByCommit[commit].get(container or cls.DEFAULT_CONTAINER, cls.containerTools(container))
+        return pglActionRunnerSlurm._imageToolsByCommit[commit].get(container or cls.DEFAULT_CONTAINER, cls.containerTools(container))
 
     # =====================================================================
     @classmethod
@@ -2655,13 +3228,13 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
         that builds the images names them (scripts/makeEnvironments.py's runnerImages(), from CONTAINERS_FILE at commit). Raises
         _pglImageNameError (a ValueError) if it cannot be named (e.g. a container added since commit)."""
         container = container or cls.DEFAULT_CONTAINER
-        tags = pglActionRunnerSherlock._imageTags.get(commit)
+        tags = pglActionRunnerSlurm._imageTags.get(commit)
         if tags is None:
             root = Path(__file__).resolve().parents[1]
             try: images = cls._environmentDefinition().runnerImages(commit, root=root)
             except (ValueError, OSError, ImportError, AttributeError, SyntaxError) as error: raise _pglImageNameError(str(error)) from error
-            tags = pglActionRunnerSherlock._imageTags[commit] = {image["container"]: (image["image"], image["tag"]) for image in images}
-            pglActionRunnerSherlock._imageToolsByCommit[commit] = {image["container"]: (cls.LEGACY_ENVIRONMENT_TOOLS if image.get("legacy") else cls.ENVIRONMENT_TOOLS) + tuple(image["tools"]) for image in images}
+            tags = pglActionRunnerSlurm._imageTags[commit] = {image["container"]: (image["image"], image["tag"]) for image in images}
+            pglActionRunnerSlurm._imageToolsByCommit[commit] = {image["container"]: (cls.LEGACY_ENVIRONMENT_TOOLS if image.get("legacy") else cls.ENVIRONMENT_TOOLS) + tuple(image["tools"]) for image in images}
         if container not in tags:
             raise _pglImageNameError(f"Commit {commit[:7]} has no container {container!r} ({cls.CONTAINERS_FILE} there lists {', '.join(map(repr, tags)) or 'none'})"
                              + (": commit and push it (Make container offers to), and GitHub builds it." if container in cls.containers() else "."))
@@ -2674,18 +3247,18 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
         (the one its branch pushes to, else origin; e.g. ghcr.io/alice for github.com/alice/pgl), where the workflow builds them when
         that is a fork, then PGL's own (IMAGE_REGISTRY), whose images a fork can use too (tags name what an image is built from, so the
         same files give the same tag). Just IMAGE_REGISTRY when the remote is not on GitHub."""
-        if pglActionRunnerSherlock._registries is None:
+        if pglActionRunnerSlurm._registries is None:
             repository = cls._githubRepository()
             own = f"ghcr.io/{repository.split('/')[0].lower()}" if repository else None
-            pglActionRunnerSherlock._registries = list(dict.fromkeys([registry for registry in (own, cls.IMAGE_REGISTRY) if registry]))
-        return pglActionRunnerSherlock._registries
+            pglActionRunnerSlurm._registries = list(dict.fromkeys([registry for registry in (own, cls.IMAGE_REGISTRY) if registry]))
+        return pglActionRunnerSlurm._registries
 
     # =====================================================================
     @classmethod
     def _githubRepository(cls):
         """owner/name of the GitHub repository this checkout's remote is (the one its branch pushes to, else origin; e.g. alice/pgl), or
         None when it is not on GitHub. Where the images are built (IMAGE_WORKFLOW) and published (registries())."""
-        if pglActionRunnerSherlock._repository is None:
+        if pglActionRunnerSlurm._repository is None:
             root = Path(__file__).resolve().parents[1]
 
             def git(*arguments):
@@ -2695,8 +3268,8 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
             upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
             remote = upstream.split("/", 1)[0] if "/" in upstream else "origin"
             match = re.search(r"github\.com[:/]+([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$", git("remote", "get-url", remote))
-            pglActionRunnerSherlock._repository = f"{match.group(1)}/{match.group(2)}" if match else ""
-        return pglActionRunnerSherlock._repository or None
+            pglActionRunnerSlurm._repository = f"{match.group(1)}/{match.group(2)}" if match else ""
+        return pglActionRunnerSlurm._repository or None
 
     # =====================================================================
     @classmethod
@@ -2705,11 +3278,11 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
         remembered once found), else the first (where it is built once the commit is pushed)."""
         name, tag = cls._image(commit, container)
         registries = cls.registries()
-        found = pglActionRunnerSherlock._imageRegistries.get((name, tag))
+        found = pglActionRunnerSlurm._imageRegistries.get((name, tag))
         if found is not None: return found
         for registry in registries:
             if cls._publishedAt(f"{registry}/{name}:{tag}{cls.SIF_TAG_SUFFIX}") is True:
-                pglActionRunnerSherlock._imageRegistries[(name, tag)] = registry
+                pglActionRunnerSlurm._imageRegistries[(name, tag)] = registry
                 return registry
         return registries[0]
 
@@ -2842,7 +3415,7 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
     # =====================================================================
     @classmethod
     def _pullScript(cls, commit, container=None):
-        """The Slurm job that downloads the container's image for commit ($1: where it is published) into the images folder, holding a lock
+        """The job that downloads the container's image for commit ($1: where it is published) into the images folder, holding a lock
         on it (someone downloading it meanwhile is waited for, and their image used), with Apptainer's working files in the job's local
         scratch and its cache in scratch (removed after). Images no container uses now are removed by setup() (_removeUnusedImages)."""
         return cls._codePrelude(commit, container=container) + r'''
@@ -2869,30 +3442,39 @@ exit 0
 
     # =====================================================================
     @classmethod
-    def _slurmJob(cls, host, script, arguments, label, *, partition, time, cpus, memory):
-        """Run a long script on Sherlock as a Slurm batch job (Sherlock's login nodes are not for heavy work), showing its output here as
-        it goes, read once a minute (SLURM_CHECK_SECONDS) with the job's state; returns its exit status (None if this stopped following
-        it, e.g. Ctrl-C: it goes on there)."""
+    def _slurmJob(cls, host, script, arguments, label, *, partition, time, cpus, memory, account="", qos="", onLogin=False):
+        """Run a long script on the cluster as a Slurm batch job (login nodes are not for heavy work; partition, account and qos: ""
+        for the cluster's defaults), showing its output here as it goes, read once a minute (SLURM_CHECK_SECONDS) with the job's state;
+        returns its exit status (None if this stopped following it, e.g. Ctrl-C: it goes on there). onLogin: run it on the login node
+        instead, in the background (for a download, on a cluster whose compute nodes cannot reach the internet)."""
         import time as clock
         token = f"setup-{os.getpid()}-{int(clock.time() * 1000)}"
         delimiter = "PGL_JOB_SCRIPT_END"
         if delimiter in script: raise ValueError(f"A job script must not contain {delimiter}.")
         # the job's script, and a batch script running it that records its exit status (a job stopped by Slurm records none)
-        start = cls._remotePrelude + 'mkdir -p "$runner/jobs"; job="$runner/jobs/$1"; shift; partition="$1"; time="$2"; cpus="$3"; memory="$4"; shift 4\n' + \
+        start = cls._remotePrelude + 'mkdir -p "$runner/jobs"; job="$runner/jobs/$1"; shift; partition="$1"; time="$2"; cpus="$3"; memory="$4"; account="$5"; qos="$6"; login="$7"; shift 7\n' + \
             f"cat > \"$job.sh\" <<'{delimiter}'\n{script}\n{delimiter}\n" + r'''
 printf '#!/bin/sh\n/bin/sh "%s.sh" "$@"\necho $? > "%s.status"\n' "$job" "$job" > "$job.batch"
-sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" --time="$time" --cpus-per-task="$cpus" --mem="$memory" \
-    --output="$job.log" --chdir="$HOME" "$job.batch" "$@"
+# on the login node: in the background, its process ID standing for the job's
+if [ -n "$login" ]; then nohup /bin/sh "$job.batch" "$@" > "$job.log" 2>&1 < /dev/null & echo "$!"; exit 0; fi
+sbatch --parsable --job-name="pgl-$(basename "$job")" ${partition:+--partition="$partition"} ${account:+--account="$account"} ${qos:+--qos="$qos"} \
+    --time="$time" --cpus-per-task="$cpus" --mem="$memory" --output="$job.log" --chdir="$HOME" "$job.batch" "$@"
 '''
-        result = cls._remote(host, start, [token, partition, time, str(cpus), memory, *arguments], timeout=120)
+        result = cls._remote(host, start, [token, partition or "", time, str(cpus), memory, account or "", qos or "", "yes" if onLogin else "", *arguments], timeout=120)
         jobID = result.stdout.strip().split(";")[0]
         if result.returncode != 0 or not jobID.isdigit():
-            pglMessages.warning(f"{label} could not be submitted to Slurm on {host}: {(result.stderr or result.stdout).strip() or f'exit status {result.returncode}'}")
+            pglMessages.warning(f"{label} could not be {'started on the login node' if onLogin else 'submitted to Slurm'} on {host}: {(result.stderr or result.stdout).strip() or f'exit status {result.returncode}'}")
             return None
-        log = f"~/{cls.REMOTE_HOME}/jobs/{token}.log"
-        pglMessages.print(f"{label}: Slurm job {jobID} (partition {partition}, at most {time}); its log is {log} on Sherlock. Checking on it once a minute …")
-        reader = cls._remotePrelude + 'job="$runner/jobs/$1"; cat "$job.status" 2>/dev/null; echo "--pgl-state--"; squeue -h -j "$2" -o %T 2>/dev/null; echo "--pgl--"; tail -c +"$3" "$job.log" 2>/dev/null'
+        log, place = f"~/{cls.REMOTE_HOME}/jobs/{token}.log", cls._clusterName(host)
+        what = f"process {jobID} on the login node" if onLogin else f"Slurm job {jobID}"
+        pglMessages.print(f"{label}: " + (f"{what}" if onLogin else f"{what} (partition {partition or 'the default'}, at most {time})") + f"; its log is {log} on {place}. Checking on it once a minute …")
+        # the job's state: Slurm's, or (on the login node) RUNNING while its process is
+        state = 'kill -0 "$2" 2>/dev/null && echo RUNNING' if onLogin else 'squeue -h -j "$2" -o %T 2>/dev/null'
+        reader = cls._remotePrelude + f'job="$runner/jobs/$1"; cat "$job.status" 2>/dev/null; echo "--pgl-state--"; {state}; echo "--pgl--"; tail -c +"$3" "$job.log" 2>/dev/null'
         offset, said = 0, None
+        # the log's last lines, shown again with a failure so why is right there
+        import collections
+        tail = collections.deque(maxlen=cls.FAILED_LOG_LINES)
         try:
             while True:
                 clock.sleep(cls.SLURM_CHECK_SECONDS)
@@ -2909,38 +3491,43 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
                     for line in output.splitlines():
                         line = line.split("\r")[-1].rstrip()
                         if line: pglMessages.print(f"  {line}")
+                        if line: tail.append(line)
                 if state and state != said:
-                    pglMessages.print(f"  (Slurm job {jobID}: {'waiting in the queue' if state == 'PENDING' else state.lower()})")
+                    pglMessages.print(f"  ({what}: {'waiting in the queue' if state == 'PENDING' else state.lower()})")
                     said = state
                 if status:
                     code = int(status) if status.lstrip("-").isdigit() else 1
-                    pglMessages.print(f"{label}: " + ("done." if code == 0 else f"failed (exit status {code}); see the output above."))
+                    # a failure as a warning (red in a window), what happened on its own line
+                    if code == 0: pglMessages.print(f"{label}: done.")
+                    else: pglMessages.warning(f"{label} failed (exit status {code}).\n\n" + cls._logEnd(tail, log, place))
                     return code
                 if not state:
-                    pglMessages.print(f"{label}: Slurm job {jobID} ended without finishing (stopped at its time limit, cancelled, or failed): see {log} on Sherlock.")
+                    pglMessages.print(f"{label}: {what} ended without finishing (" + ("stopped or killed" if onLogin else "stopped at its time limit, cancelled, or failed") + f"): see {log} on {place}.")
                     return 1
         except KeyboardInterrupt:
-            pglMessages.print(f"Stopped following it here; Slurm job {jobID} goes on on Sherlock (log {log}). Run Setup again once it has finished.")
+            pglMessages.print(f"Stopped following it here; {what} goes on on {place} (log {log}). Run Setup again once it has finished.")
             return None
 
     # =====================================================================
-    # Checking and setting up Sherlock
+    # Checking and setting up the cluster
     # =====================================================================
     @classmethod
-    def setup(cls, host=None, settingsName=None, *, ask=True, partition=None, container=None, **options):
-        """Make or update on Sherlock what runs need, without asking (each step is needed for runs, and nothing is installed on Sherlock
-        itself; ask is accepted, as the other runners' setup() takes it, but not used): this computer's latest commit (sent over SSH) with its checkout; the container
-        runs run in (container: a name containers() lists), downloaded as a Slurm batch job in partition (Sherlock's login nodes are not for
-        heavy work) into the group's home, shared with the group; and, for the container with FreeSurfer, your FreeSurfer license, copied
-        from this computer. Nothing is installed on Sherlock itself. Then verify(). Returns whether it is ready."""
+    def setup(cls, host=None, settingsName=None, *, ask=True, partition=None, container=None, account="", qos="", loginPull=False, **options):
+        """Make or update on the cluster what runs need, without asking (each step is needed for runs, and nothing is installed on the
+        cluster itself; ask is accepted, as the other runners' setup() takes it, but not used): this computer's latest commit (sent over
+        SSH) with its checkout; the container runs run in (container: a name containers() lists), downloaded as a Slurm batch job in
+        partition (with account and qos when given; login nodes are not for heavy work), or on the login node with loginPull (for a cluster
+        whose compute nodes cannot reach the internet), into the group's home (shared with the group), else scratch, else the home folder;
+        and, for the container with FreeSurfer, your FreeSurfer license, copied from this computer. Then verify(). Returns whether it is ready."""
         host = cls._resolveHost(host, settingsName)
+        if host is None: return False
         commit = cls._localCommit(warn=True)
         if commit is None: return False
         settingsName = cls._profileName(settingsName)
         container, partition = container or cls.DEFAULT_CONTAINER, partition or cls.partition.default_value
 
         def again():
-            return cls.verify(host, settingsName, partition=partition, container=container, **options)
+            return cls.verify(host, settingsName, partition=partition, container=container, account=account, qos=qos, **options)
 
         try:
             facts = cls._remoteFacts(host, commit, container=container)
@@ -2951,21 +3538,23 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
             pglMessages.warning(f"{host} could not be reached over SSH: {pglMessages.formatError(error)}. {cls._sshAdvice(host)}")
             return False
         if not (facts.get("commit") and facts.get("checkout")):
-            pglMessages.print(f"  Sending PGL (commit {commit[:7]}) to Sherlock, where runs use it (~/{cls.REMOTE_HOME}/code) …")
+            pglMessages.print(f"  Sending PGL (commit {commit[:7]}) to {cls._clusterName(host)}, where runs use it ({cls._runnerPath(facts, 'code')}) …")
             problem = cls._readyCommit(host, commit, facts)
             if problem is not None:
                 pglMessages.warning(problem)
                 return False
         if not facts.get("image"):
             if not facts.get("apptainer"):
-                pglMessages.warning(f"Apptainer was not found on {host}, so the container cannot be downloaded: is this Sherlock?")
+                pglMessages.warning(f"Apptainer was not found on {host}, so the container cannot be downloaded.\n\n"
+                                    "Neither apptainer nor singularity is on the path there, nor loaded with module load apptainer: ask the cluster's administrators how to run Apptainer.")
                 return again()
             if cls._imagePublished(commit, container) is False:
                 pglMessages.warning(cls._unpublishedAdvice(commit, container))
                 return again()
-            pglMessages.print(f"  The {container} container goes in {facts.get('images')} on Sherlock: downloading it takes a few minutes, longer with FreeSurfer.")
-            code = cls._slurmJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container)],
-                                 f"Downloading the {container} container", partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY)
+            pglMessages.print(f"  The {container} container goes in {facts.get('images')} on {cls._clusterName(host)}: downloading it takes a few minutes, longer with FreeSurfer"
+                              + (", on the login node." if loginPull else "."))
+            code = cls._slurmJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container)], f"Downloading the {container} container",
+                                 partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY, account=account, qos=qos, onLogin=loginPull)
             if code is None: return False
             if code != 0:
                 pglMessages.warning(f"The {container} container could not be downloaded on {host}: see the output above.")
@@ -2982,12 +3571,12 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" --partition="$partition" -
 
     @classmethod
     def _unusedImages(cls, commit, facts):
-        """The image files in the images folder on Sherlock (facts' imageFiles, from _remoteFacts) that no container uses at commit:
+        """The image files in the images folder on the cluster (facts' imageFiles, from _remoteFacts) that no container uses at commit:
         older images of the containers in container/containers.json (each is a new image when what it is built from changes) and
         images of containers no longer listed. [(file name, bytes, when modified: seconds since 1970)], oldest first; [] if it cannot be told."""
         try:
             cls._image(commit)
-            current = {f"{name}-{tag}.sif" for name, tag in pglActionRunnerSherlock._imageTags[commit].values()}
+            current = {f"{name}-{tag}.sif" for name, tag in pglActionRunnerSlurm._imageTags[commit].values()}
         except ValueError:
             return []
         unused = []
@@ -3032,23 +3621,77 @@ done
     # =====================================================================
     @classmethod
     def _copyFreeSurferLicense(cls, host):
-        """Copy this computer's FreeSurfer license (pglFreeSurfer's license file) to Sherlock, where runs read it (pglFreeSurfer.defaultLicenseFile there)."""
+        """Copy this computer's FreeSurfer license (pglFreeSurfer's license file) to the cluster, where runs read it (pglFreeSurfer.defaultLicenseFile there)."""
         from .pglExternalTools import pglFreeSurfer
         local = pglFreeSurfer().licenseFile()
         if not local.is_file():
-            pglMessages.print(f"  FreeSurfer needs its license on Sherlock ({pglFreeSurfer.defaultLicenseFile}), and this computer has none to copy ({local}). "
+            pglMessages.print(f"  FreeSurfer needs its license on {cls._clusterName(host)} ({pglFreeSurfer.defaultLicenseFile}), and this computer has none to copy ({local}). "
                               "Register for one (free: surfer.nmr.mgh.harvard.edu/registration.html) and put it there.")
             return
         target = '"$HOME/' + pglFreeSurfer.defaultLicenseFile.removeprefix("~/") + '"'
         script = f"license={shlex.quote(local.read_text(encoding='utf-8', errors='replace'))}\ntarget={target}\n" + 'mkdir -p "$(dirname "$target")" && (umask 077 && printf "%s" "$license" > "$target") && echo copied\n'
         result = cls._remote(host, script)
-        if "copied" in result.stdout: pglMessages.print(f"  Copied your FreeSurfer license to {pglFreeSurfer.defaultLicenseFile} on Sherlock.")
-        else: pglMessages.warning(f"Your FreeSurfer license could not be copied to Sherlock: {(result.stderr or result.stdout).strip()}")
+        if "copied" in result.stdout: pglMessages.print(f"  Copied your FreeSurfer license to {pglFreeSurfer.defaultLicenseFile} on {cls._clusterName(host)}.")
+        else: pglMessages.warning(f"Your FreeSurfer license could not be copied to {cls._clusterName(host)}: {(result.stderr or result.stdout).strip()}")
+
+    # =====================================================================
+    # how busy a partition is (Slurm; "": the cluster's default), your jobs, and the space where the runner keeps things (scratch: the
+    # cache; the group's home or scratch: images; home: the runner folder), and quotas where the cluster says them (Sherlock's sh_quota),
+    # as KEY=value lines
+    _loadScript = r"""p="$1"
+[ -n "$p" ] || p="$(sinfo -h -o %P 2>/dev/null | sed -n 's/[*]$//p' | head -n 1)"
+echo "partition=$p"
+echo "cpus=$(sinfo -p "$p" -h -o %C 2>/dev/null | head -n 1)"
+echo "nodes=$(sinfo -p "$p" -h -o '%D %t' 2>/dev/null | awk '{printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2}')"
+echo "running=$(squeue -p "$p" -h -t R 2>/dev/null | wc -l | tr -d ' ')"; echo "waiting=$(squeue -p "$p" -h -t PD 2>/dev/null | wc -l | tr -d ' ')"
+squeue -u "$(id -un)" -h -o '%i|%T|%M|%P|%j' 2>/dev/null | head -n 10 | sed 's/^/job=/'
+space() { [ -n "$2" ] && df -P -k "$2" 2>/dev/null | awk -v l="$1" -v d="$2" 'NR == 2 {print "space=" l "|" d "|" $2 * 1024 "|" $4 * 1024}'; }
+runFolder="$HOME/.pgl/runner"; [ -L "$runFolder" ] && runFolder="$(readlink -f "$runFolder")"; [ -d "$runFolder" ] || runFolder="$HOME"
+space "scratch: the data cache" "$SCRATCH"; space "the group's home: containers" "$GROUP_HOME"; space "the Run folder: PGL's code and logs" "$runFolder"
+command -v sh_quota >/dev/null 2>&1 && sh_quota 2>/dev/null | sed 's/^/quota=/'
+exit 0
+"""
+
+    @classmethod
+    def _slurmLoad(cls, host, partition=""):
+        """How busy partition ("": the cluster's default) is on the cluster (host, its login node, as a run logs in), with your jobs and the
+        space where the runner keeps things: (summary, details, notices) as pglActionRunnerSSH._loadReport gives them. Raises OSError if
+        it cannot be asked."""
+        result = cls._remote(host, cls._loadScript, [partition or ""], timeout=60)
+        if "partition=" not in result.stdout: raise OSError((result.stderr or "").strip() or f"exit status {result.returncode}")
+        facts, jobs, spaces, quota = {}, [], [], []
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition("=")
+            if key == "job": jobs.append(value.split("|"))
+            elif key == "space": spaces.append(value.split("|"))
+            elif key == "quota": quota.append(value)
+            elif key: facts[key] = value.strip()
+        size, notices, lines = cls._bytesText, [], []
+        partition, place = facts.get("partition") or partition or "?", cls._clusterName(host)
+        allocated, idle, other, total = ([int(part) for part in facts.get("cpus", "").split("/")] + [0, 0, 0, 0])[:4] if re.fullmatch(r"\d+/\d+/\d+/\d+", facts.get("cpus", "")) else (None,) * 4
+        if total: lines.append(f"CPUs: {allocated} of {total} in use ({allocated / total * 100:.0f}%), {idle} idle")
+        if facts.get("nodes"): lines.append(f"Nodes: {facts['nodes']}")
+        lines.append(f"Jobs: {facts.get('running', '?')} running, {facts.get('waiting', '?')} waiting")
+        lines.append("Your jobs: " + ("none" if not jobs else ""))
+        lines += [f"  {job[0]} {job[4] if len(job) > 4 else ''}: {job[1].lower() if len(job) > 1 else ''} for {job[2] if len(job) > 2 else '?'} ({job[3] if len(job) > 3 else ''})" for job in jobs]
+        space = []
+        for entry in spaces:
+            label, where, whole, free = (entry + ["", "", "", ""])[:4]
+            try: space.append(f"{where} ({label}): {size(float(free))} free of {size(float(whole))}")
+            except ValueError: pass
+        # the heading only above lines with something in them (sh_quota can print only blank lines, as it did on Sherlock)
+        quota = [line for line in quota if line.strip()]
+        if quota: space += ["Quotas (sh_quota):"] + [f"  {line}" for line in quota]
+        if total and idle == 0: notices.append((f"Every CPU in {partition} is in use, so a run there now will wait in the queue until some are free.", "warning"))
+        summary = f"{place}, partition {partition}: " + (f"{allocated / total * 100:.0f}% of its CPUs in use, " if total else "") + f"{facts.get('waiting', '?')} jobs waiting" + \
+                  (": a run now would be queued." if total and idle == 0 else ".")
+        details = "\n".join([f"Computer: {host} ({place}: runs go to compute nodes of {partition} through Slurm, not to this login node)", ""] + lines + ([""] + space if space else []))
+        return summary, details, notices
 
     # =====================================================================
     @classmethod
     def _remoteFacts(cls, host, commit, container=None, **options):
-        """pglActionRunnerSSH's facts, and Sherlock's: whether sbatch is there and the partitions this user can use, Apptainer, the images
+        """pglActionRunnerSSH's facts, and the cluster's: whether sbatch is there, the partitions this user can use and the default, Apptainer, the images
         folder, whether the container's image is there (as env: what runs run with), and (for FreeSurfer) whether its license is there."""
         from .pglExternalTools import pglFreeSurfer
         container = container or cls.DEFAULT_CONTAINER
@@ -3058,7 +3701,8 @@ done
         known = known[0] if known is not None and time.monotonic() - known[1] < cls.PARTITION_SECONDS else None
         script = cls._codePrelude(commit, container=container) + f"license={license}\n" + r'''
 command -v sbatch >/dev/null 2>&1 && echo slurm=yes
-''' + ("" if known is not None else 'echo "partitions=$(sinfo -h -o %R 2>/dev/null | sort -u | tr "\\n" " ")"\n') + r'''
+''' + ("" if known is not None else 'echo "partitions=$(sinfo -h -o %R 2>/dev/null | sort -u | tr "\\n" " ")"\n'
+                                       + 'echo "defaultPartition=$(sinfo -h -o %P 2>/dev/null | sed -n "s/[*]$//p" | head -n 1)"\n') + r'''
 echo "apptainer=$apptainer"
 echo "images=$images"
 [ -f "$image" ] && echo image=yes
@@ -3074,8 +3718,8 @@ exit 0
         for line in result.stdout.splitlines():
             key, separator, value = line.partition("=")
             if separator: facts[key.strip()] = value.strip()
-        if known is not None: facts["partitions"] = known
-        elif facts.get("partitions", "").strip(): cls._partitions[host] = (facts["partitions"], time.monotonic())
+        if known is not None: facts.update(known)
+        elif facts.get("partitions", "").strip(): cls._partitions[host] = ({"partitions": facts["partitions"], "defaultPartition": facts.get("defaultPartition", "")}, time.monotonic())
         facts["container"] = container
         facts["containerTools"] = list(cls._imageTools(commit, container))
         if facts.get("image"): facts["env"] = "yes"
@@ -3083,42 +3727,50 @@ exit 0
 
     # =====================================================================
     @classmethod
+    def _missingEnvironmentWords(cls, facts):
+        return f"the {facts.get('container') or cls.DEFAULT_CONTAINER} container is not there yet"
+
+    # =====================================================================
+    @classmethod
     def _environmentProblem(cls, commit, facts):
-        """Why runs of commit cannot run on Sherlock yet (its container's image is not there), with what to do; or None."""
+        """Why runs of commit cannot run on the cluster yet (its container's image is not there), with what to do; or None."""
         if facts.get("env"): return None
         container = facts.get("container")
-        return f"The {container} container for commit {commit[:7]} is not on Sherlock yet ({cls._imageReference(commit, container)}). Download it from Sherlock Setup (from Action Runner settings)."
+        return f"The {container} container for commit {commit[:7]} is not there yet ({cls._imageReference(commit, container)}). Setup downloads it (in the action runner's settings)."
 
     # =====================================================================
     @classmethod
     def _environmentChecks(cls, host, commit, facts, container=None, **options):
-        """verify()'s checks of what runs run in on Sherlock: Apptainer, the container's image, and (with FreeSurfer) its license."""
+        """verify()'s checks of what runs run in on the cluster: Apptainer, the container's image, and (with FreeSurfer) its license."""
         from .pglExternalTools import pglFreeSurfer
         container = container or cls.DEFAULT_CONTAINER
-        checks = [(bool(facts.get("apptainer")), "Apptainer", facts.get("apptainer") or "not found", None if facts.get("apptainer") else "Runs on Sherlock run in a container with Apptainer: is this Sherlock?")]
+        checks = [(bool(facts.get("apptainer")), "Apptainer", facts.get("apptainer") or "not found", None if facts.get("apptainer") else "Runs on a Slurm cluster run in a container with Apptainer (or Singularity): ask the cluster's administrators how to run it.")]
         reference = cls._imageReference(commit, container)
         if facts.get("image"): checks.append((True, "Container", f"{container} ({reference}) in {facts.get('images')}", None))
         else:
             if cls._imagePublished(commit, container) is False: checks.append((False, "Container", *cls._unpublishedReason(commit, container)))
-            else: checks.append((False, "Container", f"{container} ({reference}) is not on Sherlock yet", "Setup downloads it (a Slurm job of a few minutes, longer with FreeSurfer)."))
+            else: checks.append((False, "Container", f"{container} ({reference}) is not on {cls._clusterName(host)} yet", "Setup downloads it (a few minutes, longer with FreeSurfer)."))
         unused = cls._unusedImages(commit, facts)
         if unused:
             checks.append((None, "Old images", f"{len(unused)} container image(s) no container uses now ({sum(size for _, size, _ in unused) / 1e9:.1f} GB) in {facts.get('images')}", "Setup removes those no run is using."))
         if "freesurfer" in cls.containerTools(container) and not facts.get("fsLicense"):
-            checks.append((None, "FreeSurfer license", f"{pglFreeSurfer.defaultLicenseFile} is not on Sherlock", "Setup copies yours there (or set FreeSurfer's license in External tools)."))
+            checks.append((None, "FreeSurfer license", f"{pglFreeSurfer.defaultLicenseFile} is not on {cls._clusterName(host)}", "Setup copies yours there (or set FreeSurfer's license in External tools)."))
         return checks
 
     # =====================================================================
     @classmethod
-    def _shellChecks(cls, host, commit, facts, partition=None, **options):
-        """pglActionRunnerSSH's checks, and Slurm's (the partition, when given), and a reminder that Sherlock is not for high-risk data."""
+    def _shellChecks(cls, host, commit, facts, partition=None, account="", qos="", **options):
+        """pglActionRunnerSSH's checks, and Slurm's (the partition, when given; else the cluster's default), and DATA_NOTE (Sherlock: not
+        for high-risk data)."""
         checks = super()._shellChecks(host, commit, facts, **options)
-        partitions = facts.get("partitions", "").split()
-        if not facts.get("slurm"): checks.append((False, "Slurm", "sbatch was not found", "Runs on Sherlock are Slurm batch jobs: is this Sherlock?"))
+        partitions, default = facts.get("partitions", "").split(), facts.get("defaultPartition", "")
+        extra = "".join(f", {label} {value}" for label, value in (("account", account), ("QOS", qos)) if value)
+        if not facts.get("slurm"): checks.append((False, "Slurm", "sbatch was not found", f"Runs on a Slurm cluster are Slurm batch jobs: is {host.rpartition('@')[2]} one's login node?"))
         elif partition and partition not in partitions:
             checks.append((False, "Slurm", f"there is no partition {partition!r} for you (yours: {', '.join(partitions) or 'none found'})", "Choose one of those (Partition, in the runner's settings)."))
-        else: checks.append((True, "Slurm", f"partition {partition}" if partition else f"partitions {', '.join(partitions)}", None))
-        checks.append((None, "Data", "Sherlock is not approved for high-risk data (PHI)", "Run only on de-identified data."))
+        elif partition: checks.append((True, "Slurm", f"partition {partition}{extra}", None))
+        else: checks.append((True, "Slurm", (f"the default partition, {default}" if default else "the default partition") + extra + (f" (yours: {', '.join(partitions)})" if partitions else ""), None))
+        if cls.DATA_NOTE: checks.append((None, "Data", *cls.DATA_NOTE))
         return checks
 
     # =====================================================================
@@ -3142,7 +3794,7 @@ exit 0
     # =====================================================================
     @staticmethod
     def _toolInstaller(toolName, facts):
-        """Tools are not installed on Sherlock: they come with the container."""
+        """Tools are not installed on the cluster: they come with the container."""
         return None
 
     # =====================================================================
@@ -3150,51 +3802,96 @@ exit 0
     def _toolAdvice(cls, toolName, facts):
         container = facts.get("container") or cls.DEFAULT_CONTAINER
         if toolName in (facts.get("containerTools") or cls.containerTools(container)):
-            return "It is in the container but did not work there: see why above" + (" (FreeSurfer needs its license on Sherlock: Setup copies yours)" if toolName == "freesurfer" else "") + "."
+            return "It is in the container but did not work there: see why above" + (" (FreeSurfer needs its license there: Setup copies yours)" if toolName == "freesurfer" else "") + "."
         if toolName in cls.ENVIRONMENT_TOOLS:
             return (f"This {container} container was built before it was part of PGL's environment. Containers built from a newer commit have it "
                     "(GitHub builds them once that commit is pushed; then Setup).")
         other = next((name for name, entry in cls.containers().items() if toolName in entry["tools"]), None)
         if other: return f"It is in the {other} container: choose it (Container, in the runner's settings), then Setup."
-        if toolName == "matlab": return f"It is not in Sherlock's containers ({', '.join(cls.containers())}): MATLAB is licensed. Runs that need it run elsewhere."
-        return f"It is not in Sherlock's containers ({', '.join(cls.containers())}): make one with it (Make container, in the action runner settings), or run elsewhere."
+        if toolName == "matlab": return f"It is not in PGL's containers ({', '.join(cls.containers())}): MATLAB is licensed. Runs that need it run elsewhere."
+        return f"It is not in PGL's containers ({', '.join(cls.containers())}): make one with it (Make container, in the action runner settings), or run elsewhere."
+
+
+###########################################################################
+# A run on Stanford's Sherlock cluster: the Slurm runner, with Sherlock filled in
+###########################################################################
+class pglActionRunnerSherlock(pglActionRunnerSlurm):
+    """Run a saved pipeline on a session on Stanford's Sherlock cluster: pglActionRunnerSlurm, with Sherlock's login nodes, its Duo, its
+    normal partition and its quotas (sh_quota) filled in, so its settings show only the partition, time limit, CPUs, memory and container.
+
+    Sherlock is reached over SSH with a SUNet ID and password, and Duo. Store the password in the runner's settings
+    (pgl.actionRunnerSettings(), Runs on: Sherlock, Password: Store in keychain), which logs in once (approve the Duo push on your
+    phone) and saves it in this computer's keychain. Later logins use it, with a Duo push each time; a login's connection stays open
+    for 12 hours, so a day's work needs one push. Containers go in your group's home ($GROUP_HOME/pgl/images, shared with your group),
+    the data cache in $SCRATCH/pgl/cache. Sherlock is not approved for high-risk data (PHI): run only on de-identified data.
+
+    Example:
+        pglActionRunnerSherlock.verify("jdoe@login.sherlock.stanford.edu", settingsName="lagavulin", partition="normal", container="PGL with FreeSurfer")
+        pglActionRunnerSherlock.setup("jdoe@login.sherlock.stanford.edu", settingsName="lagavulin", container="PGL with FreeSurfer")
+        pglActionRunnerSherlock(pipeline="GLM Pipeline", sessionID=31, host="jdoe@login.sherlock.stanford.edu", settingsName="lagavulin", timeLimit="4:00:00").start()
+    """
+    RUNNER = "sherlock"
+    HOST = "login.sherlock.stanford.edu"
+    PASSWORD_REQUIRED = True
+    DUO = True
+    CLUSTER = "Sherlock"
+    # in a fix's buttons
+    PLACE_NAME = "Sherlock"
+    KEY_NOTE = ("Log in to Sherlock itself, not into the container: the container runs run in uses your home folder on Sherlock, so the "
+                "key and SSH settings made there are the ones runs use.")
+    DATA_NOTE = ("Sherlock is not approved for high-risk data (PHI)", "Run only on de-identified data.")
+    partition = Unicode("normal", help="Slurm partition the job runs in (e.g. normal, or your group's)")
 
 
 ###########################################################################
 # Where runs run: runner settings (pgl.actionRunnerSettings())
 ###########################################################################
 class pglActionRunnerSettings(pglTraitSettings):
-    """Settings for one place pipeline runs run: this computer, another computer reached over SSH (e.g. the database's server), or
-    Stanford's Sherlock cluster. Edit them with pgl.actionRunnerSettings(), which saves them in ~/.pgl/actionRunners; the database
+    """Settings for one place pipeline runs run: this computer, another computer reached over SSH (e.g. the database's server),
+    Stanford's Sherlock cluster, or another Slurm cluster. Edit them with pgl.actionRunnerSettings(), which saves them in ~/.pgl/actionRunners; the database
     viewer's Run on lists them, the default first. runner() makes the runner they describe:
 
         pgl.getActionRunnerSettings("Sherlock").runner(pipeline="GLM Pipeline", sessionID=31, settingsName="lagavulin").start()
 
     A computer reached without an SSH key (Sherlock always) needs its login password: Store in keychain logs in with it (approving
-    Duo, for Sherlock) and saves it in this computer's keychain, never in these settings. Verify checks the place is ready for
+    Duo, for Sherlock or a Slurm cluster with Duo ticked) and saves it in this computer's keychain, never in these settings. Verify checks the place is ready for
     runs, and Setup makes or installs what is missing there (asking first), each in a window that shows what they find.
     """
     # its dialog comes in front but does not stay there (nor do the logs and prompts opened from it), so other windows can be brought
     # in front of them (_pglTraitsDialog)
     dialogStaysOnTop = False
-    LOCAL, SSH, SHERLOCK = "This computer", "SSH", "Sherlock"
-    REMOTE = [SSH, SHERLOCK]
+    LOCAL, SSH, SHERLOCK, SLURM = "This computer", "SSH", "Sherlock", "Slurm"
+    REMOTE, CLUSTERS = [SSH, SHERLOCK, SLURM], [SHERLOCK, SLURM]
     name = Unicode("This computer", traitDisplayName="Name", help="Name of these runner settings, as the database viewer's Run on lists them")
-    runsOn = Enum([LOCAL, SSH, SHERLOCK], default_value=LOCAL, traitDisplayName="Runs on", help="Where runs run: this computer (a process of its own, which goes on if the program that started it quits), another computer reached over SSH (e.g. the database's server, where runs go on whatever happens to this computer), or Stanford's Sherlock cluster (as Slurm batch jobs)")
-    # each field shows only for the places it applies to (contingentHide): Computer and Password for SSH and Sherlock, Login name for SSH,
-    # SUNet ID (the same login name, under Sherlock's name for it) and the Slurm fields for Sherlock
-    host = Unicode("", traitDisplayName="Computer", contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The computer runs run on, reached over SSH: a host name, or user@host. Empty: for SSH, the database's server (its SSH server); for Sherlock, login.sherlock.stanford.edu (filled in when Sherlock is chosen)")
-    username = Unicode("", traitDisplayName="Login name", contingentOn="runsOn", contingentValues=[SSH], contingentHide=True, help="Who logs in there. Empty: the user in Computer, if it names one, else your user name on this computer")
+    runsOn = Enum([LOCAL, SSH, SHERLOCK, SLURM], default_value=LOCAL, traitDisplayName="Runs on", help="Where runs run: this computer (a process of its own, which goes on if the program that started it quits), another computer reached over SSH (e.g. the database's server, where runs go on whatever happens to this computer), Stanford's Sherlock cluster, or another Slurm cluster (both as Slurm batch jobs in a container)")
+    # each field shows only for the places it applies to (contingentHide): Computer and Password for SSH and the clusters, Login name for
+    # SSH and Slurm, SUNet ID (the same login name, under Sherlock's name for it) for Sherlock, the Slurm fields for both clusters, and
+    # Duo, Account, QOS and where containers are downloaded for Slurm (Sherlock's are filled in: pglActionRunnerSherlock)
+    host = Unicode("", traitDisplayName="Computer", contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The computer runs run on, reached over SSH: a host name, or user@host. Empty: for SSH, the database's server (its SSH server); for Sherlock, login.sherlock.stanford.edu (filled in when Sherlock is chosen). For Slurm, the cluster's login node (required)")
+    username = Unicode("", traitDisplayName="Login name", contingentOn="runsOn", contingentValues=[SSH, SLURM], contingentHide=True, help="Who logs in there. Empty: the user in Computer, if it names one, else your user name on this computer")
     sunetID = Unicode("", property="username", serialize=False, traitDisplayName="SUNet ID", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Your SUNet ID, the name you log in to Sherlock with (the part of your Stanford email before the @). Filled in with your user name on this computer when Sherlock is chosen; change it if your SUNet ID is different")
     # Store in keychain logs in in a window beside the dialog (buttonWindow; Duo comes up as a dialog there, see pglMessages.attention), saying whether the password worked; the empty field says when one was saved (placeholderFunction)
-    password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonNoticeFunction="passwordNotice", buttonResultLabels=["Password verified and saved", "Password not saved"], placeholderFunction="passwordHint", placeholderOn=["runsOn", "host", "username", "databaseSettings"], contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
-    container = Unicode(pglActionRunnerSherlock.DEFAULT_CONTAINER, choicesFunction="containerChoices", traitDisplayName="Container", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="What runs on Sherlock run in, so nothing is installed there: PGL's environment (with dcm2niix, GLMsingle and REMoDNaV) and AFNI (PGL), the same with FreeSurfer (PGL with FreeSurfer, a larger download), or one made with Make container (container/containers.json lists them). MATLAB is in none. Setup downloads the one chosen")
-    partition = Unicode("normal", section="Slurm", traitDisplayName="Partition", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Slurm partition runs' batch jobs run in (e.g. normal, or your group's)")
-    timeLimit = Unicode("12:00:00", traitDisplayName="Time limit", pattern=r"([0-9]+-)?[0-9]{1,3}(:[0-9]{2}){0,2}", patternHint="a time like 2:00:00, or 1-00:00:00 for a day", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Longest a run's batch job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
-    cpus = Int(4, min=1, traitDisplayName="CPUs", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="CPUs for a run's batch job (Slurm --cpus-per-task)")
-    memory = Unicode("32G", traitDisplayName="Memory", pattern=r"[0-9]+[KMGT]?", patternHint="an amount like 32G", contingentOn="runsOn", contingentValues=[SHERLOCK], contingentHide=True, help="Memory for a run's batch job (Slurm --mem, e.g. 16G)")
+    password = Unicode("", traitDisplayName="Password", hasSetButton=True, buttonFunction="storePassword", buttonLabel="Store in keychain", isPassword=True, transientInput=True, buttonWindow=True, buttonNoticeFunction="passwordNotice", buttonResultLabels=["Password verified and saved", "Password not saved"], placeholderFunction="passwordHint", placeholderOn=["runsOn", "host", "username", "databaseSettings"], contingentOn="runsOn", contingentValues=REMOTE, contingentHide=True, help="The login password (Sherlock: your SUNet password), for a computer reached without an SSH key. Store in keychain logs in with it (for Sherlock, or Slurm with Duo ticked, approve the Duo push on your phone) and, once that works, saves it in this computer's keychain; it is never saved in these settings. Unsubmitted input is discarded. Cancel does not undo a successful keychain write.")
+    duo = Bool(False, traitDisplayName="Duo", contingentOn="runsOn", contingentValues=[SLURM], contingentHide=True, help="Tick if logging in to the cluster asks for Duo (a push to approve on your phone): logins then say to approve it, and wait for it")
+    container = Unicode(pglActionRunnerSlurm.DEFAULT_CONTAINER, choicesFunction="containerChoices", traitDisplayName="Container", contingentOn="runsOn", contingentValues=CLUSTERS, contingentHide=True, help="What runs on the cluster run in, so nothing is installed there: PGL's environment (with dcm2niix, GLMsingle and REMoDNaV) and AFNI (PGL), the same with FreeSurfer (PGL with FreeSurfer, a larger download), or one made with Make container (container/containers.json lists them). MATLAB is in none. Setup downloads the one chosen")
+    # Run in a container, for this computer or another over SSH (Sherlock's runs always do): ticking it in the dialog (editFunction, not
+    # as settings are loaded or saved) checks that computer is Linux with Apptainer (checkContainer), saying what to do if not; then the
+    # Container (the same setting as Sherlock's) and where it is kept
+    runInContainer = Bool(False, traitDisplayName="Run in a container", editFunction="checkContainer", contingentOn="runsOn", contingentValues=[LOCAL, SSH], contingentHide=True, help="Run in a container (PGL's environment and the external tools of the Container chosen, as runs on Sherlock do), so nothing but Apptainer is installed there. Linux only: ticking it checks that the computer runs Linux with Apptainer, and says what to do if not")
+    runContainer = Unicode("", property="container", serialize=False, choicesFunction="containerChoices", traitDisplayName="Container", contingentOn=["runsOn", "runInContainer"], contingentValues={"runsOn": [LOCAL, SSH]}, contingentHide=["runsOn", "runInContainer"], help="What runs run in there: PGL's environment and the external tools this container has (container/containers.json lists them; Make container makes more). Setup downloads it")
+    # where runs keep their files there (code, environments or containers, logs, data cache): what ~/.pgl/runner is there, read by asking
+    # (not saved here); choosing another folder moves them (pglActionRunnerSSH._moveRunFolder)
+    runFolder = Unicode("", serialize=False, hasSetButton=True, buttonFunction="chooseRunFolder", buttonLabel="Choose…", textReadOnly=True, placeholderFunction="runFolderHint", placeholderOn=["runsOn", "host", "username"], traitDisplayName="Run folder", contingentOn="runsOn", contingentValues=[LOCAL, SSH, SHERLOCK, SLURM], contingentHide=True, help="Where runs keep their files on the computer they run on: over SSH, PGL's code, the runs' environment or container (about 10 GB with FreeSurfer), logs and the data cache; on this computer, the data cache and temporary files; on a cluster, PGL's code and logs (the data cache goes in scratch, containers in the group's home). On a cluster it offers the group's home and Oak, never scratch, whose purge would break PGL's code. Choose… looks at that computer's disks and asks: the home folder (~/.pgl/runner), a folder on a larger disk, or any folder found with Browse…, with a link to it in the home folder (e.g. ~/data/pgl). What is there now moves, and ~/.pgl/runner then points to it")
+    # Partition's gray text names the cluster's default and the others, once Verify or Check load has asked Slurm (partitionHint)
+    partition = Unicode("", section="Slurm", traitDisplayName="Partition", placeholderFunction="partitionHint", placeholderOn=["runsOn", "host", "username"], contingentOn="runsOn", contingentValues=CLUSTERS, contingentHide=True, help="Slurm partition runs' batch jobs run in (e.g. normal, or your group's). Empty: the cluster's default. Verify lists the partitions you can use")
+    account = Unicode("", traitDisplayName="Account", contingentOn="runsOn", contingentValues=[SLURM], contingentHide=True, help="The Slurm account runs' batch jobs are charged to (sbatch --account), on clusters that ask for one. Empty: your default")
+    qos = Unicode("", traitDisplayName="QOS", contingentOn="runsOn", contingentValues=[SLURM], contingentHide=True, help="The Slurm quality of service for runs' batch jobs (sbatch --qos), on clusters that use them. Empty: the partition's default")
+    timeLimit = Unicode("12:00:00", traitDisplayName="Time limit", pattern=r"([0-9]+-)?[0-9]{1,3}(:[0-9]{2}){0,2}", patternHint="a time like 2:00:00, or 1-00:00:00 for a day", contingentOn="runsOn", contingentValues=CLUSTERS, contingentHide=True, help="Longest a run's batch job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
+    cpus = Int(4, min=1, traitDisplayName="CPUs", contingentOn="runsOn", contingentValues=CLUSTERS, contingentHide=True, help="CPUs for a run's batch job (Slurm --cpus-per-task)")
+    memory = Unicode("32G", traitDisplayName="Memory", pattern=r"[0-9]+[KMGT]?", patternHint="an amount like 32G", contingentOn="runsOn", contingentValues=CLUSTERS, contingentHide=True, help="Memory for a run's batch job (Slurm --mem, e.g. 16G)")
+    loginPull = Bool(False, traitDisplayName="Download containers on the login node", contingentOn="runsOn", contingentValues=[SLURM], contingentHide=True, help="Setup downloads the container on the login node instead of in a batch job: for clusters whose compute nodes cannot reach the internet. Leave it off where they can, as login nodes are not for heavy work")
     # the database Verify and Setup check with (and, for SSH with no computer given, whose server runs run on); runs use the database they are started from
-    databaseSettings = Unicode("", section="Verify and Setup", choicesFunction="databaseSettingsChoices", choicesOn=["runsOn"], traitDisplayName="Database", help="The database Verify and Setup check runs can reach from there: its server and files (and, for Sherlock, that a run can log in to it). For another computer or Sherlock, only a database reached over SSH (databasePath ssh://...) can be reached, so only those are listed. For SSH with no Computer given, runs run on this database's server. Runs themselves always use the database they are started from")
+    databaseSettings = Unicode("", section="Verify and Setup", choicesFunction="databaseSettingsChoices", choicesOn=["runsOn"], traitDisplayName="Database", help="The database Verify and Setup check runs can reach from there: its server and files (and, for Sherlock, that a run can log in to it). For another computer or a cluster, only a database reached over SSH (databasePath ssh://...) can be reached, so only those are listed. For SSH with no Computer given, runs run on this database's server. Runs themselves always use the database they are started from")
     verifyButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="verify", resultLabels=["Ready for runs", "Not ready for runs: press Setup to fix what it can"], traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
     setupButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="setup", resultLabels=["Ready for runs", "Still not ready for runs: see the red lines above"], traitDisplayName="Setup", help="Make or install what runs need there (asking before each change), then Verify, in a window that shows what it does")
 
@@ -3208,22 +3905,314 @@ class pglActionRunnerSettings(pglTraitSettings):
     # =====================================================================
     @observe("runsOn")
     def _fillDefaults(self, change):
-        """Choosing Sherlock fills in what is empty: its login computer, and your user name on this computer as your SUNet ID (to
-        change if yours differs). Leaving Sherlock clears its login computer, which another place would not use."""
-        # a database runs there can reach (another computer or Sherlock: only one reached over SSH)
+        """Choosing Sherlock fills in what is empty: its login computer, your user name on this computer as your SUNet ID (to change if
+        yours differs), and its normal partition. Leaving Sherlock clears its login computer, which another place would not use."""
+        # a database runs there can reach (another computer or a cluster: only one reached over SSH)
         names = self.databaseSettingsChoices()
         if names and self.databaseSettings not in names: self.databaseSettings = names[0]
         if change["new"] == self.SHERLOCK:
             if not self.host.strip(): self.host = pglActionRunnerSherlock.HOST
             if not self.username.strip(): self.username = getpass.getuser()
+            if not self.partition.strip(): self.partition = pglActionRunnerSherlock.partition.default_value
         elif change["old"] == self.SHERLOCK and self.host.strip() == pglActionRunnerSherlock.HOST:
             self.host = ""
+
+    # =====================================================================
+    # Run in a container: checking the computer when it is ticked, and where the container is kept
+    # =====================================================================
+    def checkContainer(self, ticked):
+        """Ticking Run in a container in the dialog (its editFunction) checks the computer can run one (_containerChecked); if not, it
+        says why and is unticked. Only then: settings loaded or saved with it ticked (their traits set one by one, Runs on perhaps
+        after it) are not checked."""
+        if ticked and not self._containerChecked(): self.runInContainer = False
+
+    # =====================================================================
+    def runFolderHint(self):
+        """The Run folder's gray text while PGL has not looked where runs keep their files there (in the home folder, unless moved)."""
+        return f"~/{pglActionRunnerSSH.REMOTE_HOME} (unless moved: Choose… looks)"
+
+    # =====================================================================
+    def chooseRunFolder(self):
+        """Choose where runs there keep their files (Run folder's Choose…): it looks at that computer, asks (_chooseRunFolder), and moves
+        them (_applyRunFolder). Returns the Run folder as it is then ("" the home folder)."""
+        host = self.runnerHost(self._checkWith(), warn=False)
+        if not host and self.runsOn != self.LOCAL:
+            from .pglDialog import pglDialogs
+            pglDialogs.alert("Say which computer runs run on first (Computer), then choose its Run folder.", "Run folder", copyText=None)
+            return self.runFolder
+        survey = self._surveyFor(host, "Run folder")
+        if survey is None: return self.runFolder
+        current = survey.get("runFolder", "")
+        chosen = self._chooseRunFolder(host, survey)
+        if chosen is None: return current
+        folder, link = chosen
+        if folder == current and not link: return current
+        moved = self._applyRunFolder(host, folder, link)
+        return moved if moved is not None else pglActionRunnerSSH._surveys.get(host, survey).get("runFolder", "")
+
+    # =====================================================================
+    def partitionHint(self):
+        """Partition's gray text: the cluster's default partition and the others you can use, once Verify or Check load has asked Slurm
+        (pglActionRunnerSlurm._partitions; never asked here, so the dialog does not log in)."""
+        host = self.runnerHost(self._checkWith(), warn=False) if self.runsOn in self.CLUSTERS else None
+        known = pglActionRunnerSlurm._partitions.get(host) if host else None
+        if not known: return "The cluster's default (Verify lists the partitions)"
+        default, others = known[0].get("defaultPartition", ""), [name for name in known[0].get("partitions", "").split() if name != known[0].get("defaultPartition", "")]
+        return "The cluster's default" + (f", {default}" if default else "") + (f" (also: {', '.join(others)})" if others else "")
+
+    # =====================================================================
+    def checkLoadNotice(self):
+        """What Check load's window says (in bold green) while it asks."""
+        if self.runsOn in self.CLUSTERS:
+            host = self.runnerHost(self._checkWith(), warn=False)
+            duo = ", and approve the Duo push if it asks" if self.runsOn == self.SHERLOCK or self.duo else ""
+            return f"Acquiring state information from {self.runnerClass()._clusterName(host)} ({self.partition or 'its default partition'}): logging in{duo} …"
+        host = None if self.runsOn == self.LOCAL else self.runnerHost(self._checkWith(), warn=False)
+        return f"Acquiring state information from {host or 'this computer'} …"
+
+    # =====================================================================
+    def checkLoad(self):
+        """Print how busy the computer runs run on is, each part as soon as it is known: what it is (system, processor, GPUs, memory),
+        then how busy its CPU, memory and GPUs are now, the busiest processes and who is logged in, then the free space in the Run
+        folder; a busy CPU, little memory or a short disk as a warning (red, or orange when it may just be slow). For a Slurm cluster: how busy
+        the partition chosen is (its CPUs and jobs, as Slurm says), your jobs, and the space where the runner keeps things. Check load
+        (in pgl.actionRunnerSettings()) runs it in a window beside the dialog. Returns the one-line summary (e.g. "luxardo: CPU 3% busy,
+        memory 7% in use, 1.5 TB free in the Run folder."), or None if it could not be asked."""
+        found = self._checkLoad()
+        return found[0] if found else None
+
+    # =====================================================================
+    def _checkLoad(self, summaryPrinted=True):
+        """checkLoad's work: (summary, level: "critical" when the CPU, memory or disk is short enough for a red warning, "warning" for a
+        yellow one, else "ok"), or None if it could not be
+        asked. summaryPrinted False: the summary is not printed at the end (Check load's window shows it in its top line instead)."""
+        ssh = pglActionRunnerSSH
+        if self.runsOn in self.CLUSTERS:
+            host, runnerClass = self.runnerHost(self._checkWith(), warn=False), self.runnerClass()
+            if not host:
+                pglMessages.warning("Say which computer runs run on first (Computer: the cluster's login node), then check its load.")
+                return None
+            place, partition = runnerClass._clusterName(host), self.partition or "its default partition"
+            pglMessages.print(f"Asking {place} ({host}) how busy {partition} is …")
+            try: summary, details, notices = runnerClass._slurmLoad(host, self.partition)
+            except Exception as error:
+                pglMessages.warning(f"PGL could not ask {place} how busy {partition} is.\n\n{pglMessages.formatError(error)}\n\nStore your password first (Password: Store in keychain), then try again.")
+                return None
+            pglMessages.print(f"\n{details}" + (f"\n\n{summary}" if summaryPrinted else ""))
+            self._printNotices(notices)
+            return summary, self._noticesLevel(notices)
+        host = None if self.runsOn == self.LOCAL else self.runnerHost(self._checkWith(), warn=False)
+        name = host or "this computer"
+        if self.runsOn == self.SSH and not host:
+            pglMessages.warning("Say which computer runs run on first (Computer), then check its load.")
+            return None
+        try: survey = ssh._systemSurvey(host)
+        except Exception as error:
+            headline, details = self._lookProblem(host, error)
+            pglMessages.warning(f"{headline}\n\n{details}")
+            return None
+        system = [line for line in ssh._surveyText(survey, name) if line.split(":")[0] in ("Computer", "System", "Processor", "GPUs", "Memory")]
+        pglMessages.print("\n".join(system) + "\n\nAsking how busy it is now …")
+        try: load = ssh._systemLoad(host)
+        except Exception as error:
+            pglMessages.warning(f"PGL could not ask {name} how busy it is.\n\n{pglMessages.formatError(error)}")
+            return None
+        summary, details, notices = ssh._loadReport(survey, load, name)
+        pglMessages.print(details.split("\n\n", 1)[1] + (f"\n\n{summary}" if summaryPrinted else ""))
+        self._printNotices(notices)
+        return summary, self._noticesLevel(notices)
+
+    # =====================================================================
+    @staticmethod
+    def _noticesLevel(notices):
+        """How serious notices ((text, level)) are together: "critical" (any severe), "warning" (any warning) or "ok"."""
+        levels = {level for _, level in notices}
+        return "critical" if "severe" in levels else "warning" if "warning" in levels else "ok"
+
+    # =====================================================================
+    @staticmethod
+    def _printNotices(notices):
+        """Print notices ((text, level), as pglDialogs.confirm takes them) as warnings: severe red, the others orange (minor)."""
+        for text, level in notices: pglMessages.warning(text, level=2 if level == "severe" else 1)
+
+    # =====================================================================
+    @staticmethod
+    def _lookProblem(host, error):
+        """Why PGL could not look at host (None: this computer), from the error: (headline, details): it runs Windows, PGL could not log
+        in (store the password first), or the computer could not be reached."""
+        said = pglMessages.formatError(error)
+        if host is None: return "PGL could not look at this computer.", said
+        headline, details = pglActionRunnerSSH._windowsMessage(host)
+        if headline in said: return headline, details
+        if re.search(r"Permission denied|password|keychain|Authentication", said, re.IGNORECASE):
+            return f"PGL has to log in to {host} to look at it, and it could not.", f"{said}\n\nStore its password first (Password: Store in keychain), or set up an SSH key for it, then try again."
+        return f"{host} could not be reached, so PGL cannot look at it.", f"{said}\n\nCheck the computer's name and that it is on and reachable, then try again."
+
+    # =====================================================================
+    def _surveyFor(self, host, title):
+        """What host is (pglActionRunnerSSH._systemSurvey, asked now), or None after a dialog saying why it could not be asked
+        (_lookProblem: it runs Windows, PGL could not log in, or the computer could not be reached)."""
+        from .pglDialog import pglDialogs
+        try: return pglActionRunnerSSH._systemSurvey(host)
+        except Exception as error:
+            headline, details = self._lookProblem(host, error)
+            pglDialogs.alert(headline, title, details=details, copyText=None)
+            return None
+
+    # =====================================================================
+    def _chooseRunFolder(self, host, survey):
+        """Ask where runs on host should keep their files (pglDialogs.chooseFolder): the home folder or a folder on each larger disk, with
+        its free space (_runFolderOptions), or any folder found on host (Browse…), and a link to it in the home folder (~/data/pgl to
+        start). Returns (folder, link) ("" the home folder; "" no link), or None if cancelled."""
+        from .pglDialog import pglDialogs
+        ssh, name, cluster = pglActionRunnerSSH, host or "this computer", self.runsOn in self.CLUSTERS
+        current = survey.get("runFolder", "")
+        free = ssh._diskFree(survey, current)
+        notices = [notice for notice in [ssh._diskNotice(free, f"The folder runs use now ({current or '~/' + ssh.REMOTE_HOME})", cluster=cluster) if free is not None else None] if notice]
+        kept = ("their data cache and temporary files (and, in a container, the container: about 10 GB with FreeSurfer)" if host is None else
+                "PGL's code (about 1 GB) and logs (the data cache goes in scratch, and containers in the group's home, where the cluster has them)" if cluster else
+                "PGL's code, their environment or container (about 10 GB with FreeSurfer), logs and the data cache")
+        details = (f"Runs keep {kept} in this folder. Choosing another moves what is there now (if anything), and ~/{ssh.REMOTE_HOME} then points to it. "
+                   + ("Only folders every node sees are offered: the home folder, the group's home and Oak. Not scratch: files unchanged there for "
+                      "a while (Sherlock: 90 days) are deleted, which would break PGL's code. " if cluster else
+                      "(Apptainer itself, when installed, is in the system's own folders.)" if survey.get("system") in ssh.CONTAINER_SYSTEMS else "")
+                   + "\n\n" + "\n".join(ssh._surveyText(survey, name)))
+        return pglDialogs.chooseFolder("Run folder", f"Where should runs on {name} keep their files?", options=ssh._runFolderOptions(survey, cluster=cluster), current=current,
+                                       details=details, notices=notices, listFolders=lambda path: ssh._listFolders(host, path), home=survey.get("home", ""),
+                                       folderState=lambda path: ssh._folderState(host, path), makeFolder=lambda path: ssh._makeFolder(host, path), where=name)
+
+    # =====================================================================
+    def _applyRunFolder(self, host, folder, link=""):
+        """Move runs' files on host to folder (pglActionRunnerSSH._moveRunFolder), in a window that shows it; then look again, to check
+        they are where the move says. Returns where they are now (its full path, ~ and links followed; "" the home folder), or None if
+        they were not moved."""
+        from .pglDialog import pglDialogs
+        ssh, shown, name = pglActionRunnerSSH, folder or f"~/{pglActionRunnerSSH.REMOTE_HOME}", host or "this computer"
+        moved = {}
+
+        def work(progress, stopRequested):
+            progress(0.0, 0.9, f"Moving runs' files on {name} to {shown}")
+            done = ssh._moveRunFolder(host, folder, link)
+            said = [line for line in done.stdout.splitlines() if not line.startswith("runFolder=")]
+            if said: print("\n".join(said))
+            ended = [line.partition("=")[2] for line in done.stdout.splitlines() if line.startswith("runFolder=")]
+            if done.returncode != 0 or not ended:
+                return [f"Runs' files on {name} were not moved to {shown}: {(done.stderr or done.stdout).strip() or f'exit status {done.returncode}'}"], "failed"
+            progress(0.9, 1.0, f"Checking {name} again")
+            again = ssh._systemSurvey(host).get("runFolder", "")
+            if again != ended[-1]: return [f"Runs on {name} keep their files in {again or '~/' + ssh.REMOTE_HOME}, not {ended[-1] or '~/' + ssh.REMOTE_HOME}, after the move."], "failed"
+            moved["folder"] = again
+            return [f"Runs on {name} now keep their files in {again or '~/' + ssh.REMOTE_HOME}" + (f" ({shown} points there)" if folder and again != folder else "") + "."], "done"
+        lines, outcome = pglDialogs.progress("Run folder", f"Moving runs' files on {name}", work, geometryKey="pglRunFolderWindow")
+        return moved.get("folder") if outcome == "done" else None
+
+    # =====================================================================
+    def _containerChecked(self):
+        """Whether runs where these settings say can run in a container: the computer is Linux on x86-64 with Apptainer (asked over SSH, as
+        runs log in). If not, a dialog says why and what to do: store the password first (when PGL cannot log in), or install Apptainer,
+        with all that was found (the system, processor, GPUs, memory, disks) and, where the account may use sudo, Install Apptainer.
+        Then it asks where runs there keep their files (Run folder), the disks' free space shown, a short one in yellow or red."""
+        from .pglDialog import pglDialogs
+        import platform
+        ssh, title = pglActionRunnerSSH, "Run in a container"
+        if self.runsOn == self.LOCAL:
+            system = platform.system()
+            if system not in ssh.CONTAINER_SYSTEMS:
+                pglDialogs.alert(f"Runs on this computer cannot run in a container: containers run only on Linux, and this computer runs {'macOS' if system == 'Darwin' else system}.", title,
+                                 details="Containers (Apptainer) run Linux programs on a Linux computer. Runs on this computer use its own environment instead; a Linux computer reached over SSH can run them in a container.", copyText=None)
+                return False
+            host, name = None, "this computer"
+            try: survey = ssh._systemSurvey(None)
+            except Exception as error:
+                pglDialogs.alert("PGL could not look at this computer to check it can run containers.", title, details=pglMessages.formatError(error), copyText=None)
+                return False
+        else:
+            host = self.runnerHost(self._checkWith(), warn=False)
+            if not host:
+                pglDialogs.alert("Say which computer runs run on first (Computer), then tick Run in a container again.", title, copyText=None)
+                return False
+            name = host
+            survey = self._surveyFor(host, title)
+            if survey is None: return False
+        found = "\n".join(ssh._surveyText(survey, name))
+        if survey.get("system") not in ssh.CONTAINER_SYSTEMS:
+            pglDialogs.alert(f"{name} runs {survey.get('distro') or survey.get('system')}, not Linux, so runs there cannot run in a container.", title, details=found, copyText=None)
+            return False
+        if survey.get("machine") not in ssh.CONTAINER_MACHINES:
+            pglDialogs.alert(f"{name} has {survey.get('machine')} processors, and PGL's containers are built for x86-64 (Intel and AMD) only, so runs there cannot run in a container.", title, details=found, copyText=None)
+            return False
+        if "apptainer" not in survey["runtimes"]:
+            if not self._offerApptainer(host, name, survey): return False
+            survey = ssh._surveys.get(host, survey)
+        # where runs there keep the container and their files
+        chosen = self._chooseRunFolder(host, survey)
+        if chosen is None: return False
+        folder, link = chosen
+        if folder != survey.get("runFolder", "") or link:
+            folder = self._applyRunFolder(host, folder, link)
+            if folder is None: return False
+        self.runFolder = folder
+        return True
+
+    # =====================================================================
+    def _offerApptainer(self, host, name, survey):
+        """Say that host (name) has no Apptainer, with what was found and the commands that install it, and, when its account may use sudo,
+        Install Apptainer (asking for the sudo password, given to sudo once and never saved), in a window that shows it working, then
+        check again. Returns whether Apptainer is there now."""
+        from .pglDialog import pglDialogs
+        ssh, title = pglActionRunnerSSH, "Run in a container"
+        commands = ssh._apptainerCommands(survey)
+        found = "\n".join(ssh._surveyText(survey, name))
+        user = survey.get("user", "the account")
+        if commands: how = "To install it, an administrator there runs:\n" + "\n".join(f"    sudo {command}" for command in commands)
+        else: how = "To install it, follow apptainer.org's guide for this system: https://apptainer.org/docs/admin/main/installation.html"
+        if commands and survey["canInstall"]: how += f"\n\nInstall Apptainer does that now: type {user}'s sudo password on {name}. It is given to sudo once and never saved."
+        elif commands: how += f"\n\n{user} may not use sudo there, so ask an administrator."
+        happened = f"{name} runs Linux but has no Apptainer, which runs containers, so runs there cannot run in a container yet."
+        details = f"{found}\n\n{how}"
+        system = ssh._diskOf(survey, "/usr")
+        if system is None: notices = [("Apptainer itself goes in the system's own folders (about 100 MB).", "info")]
+        elif system["free"] < ssh.SYSTEM_DISK_SEVERE_GB * 1e9:
+            notices = [(f"Apptainer itself goes in the system's own folders (about 100 MB), on {system['mount']}, which has only {ssh._bytesText(system['free'])} free: "
+                        "too little to install it safely. Free space there first.", "severe")]
+        else: notices = [(f"Apptainer itself goes in the system's own folders (about 100 MB), on {system['mount']}: {ssh._bytesText(system['free'])} free.", "info")]
+        notices.append(("\nThe container itself (about 10 GB with FreeSurfer) and runs' files go in the Run folder, set in the action runner's settings (asked next).", "note"))
+        if not (commands and survey["canInstall"]):
+            pglDialogs.alert(happened, title, details=details, notices=notices, copyText="Copy")
+            return False
+        result = pglDialogs.confirm(happened, title, details=details, notices=notices, confirmButtonText=None,
+                                    additionalButtons=[pglDialogs.textButton("Install Apptainer, with sudo password:", "", password=True, validator=lambda text: None if text else "Enter the password.")])
+        if not isinstance(result, tuple): return False
+        password = result[1]
+
+        def work(progress, stopRequested):
+            progress(0.0, 0.05, f"Running the install on {name} with sudo ({len(commands)} commands, a minute or two) …")
+            print(f"Installing Apptainer on {name}, with sudo:\n" + "\n".join(f"    sudo {command}" for command in commands) + "\n")
+
+            # each command a step of the bar, with what it prints in the log (and its latest line under the bar) as it comes
+            def onLine(line):
+                step = ssh.INSTALL_STEP.fullmatch(line.strip())
+                if step:
+                    index, count = int(step.group(1)), int(step.group(2))
+                    progress(0.05 + 0.85 * (index - 1) / count, 0.05 + 0.85 * index / count, f"Installing Apptainer on {name}: step {index} of {count}, {step.group(3)}")
+                elif line.strip(): print(line)
+            done = ssh._installApptainer(host, password, commands, onLine=onLine)
+            if done.returncode != 0:
+                said = done.stdout + done.stderr
+                wrong = "incorrect password" in said or "Sorry, try again" in said or "no password was provided" in said
+                return [f"Apptainer was not installed on {name}: {'the sudo password was not accepted' if wrong else 'the install failed (Show details says why)'}."], "failed"
+            progress(0.9, 1.0, f"Checking {name} again")
+            again = ssh._systemSurvey(host)
+            if "apptainer" not in again["runtimes"]: return [f"The install finished, but {name} still has no Apptainer (Show details says what it did)."], "failed"
+            return [f"Apptainer is installed on {name} ({again['runtimes']['apptainer'][1]}): runs there can run in a container."], "done"
+        lines, outcome = pglDialogs.progress(title, f"Installing Apptainer on {name}", work, geometryKey="pglInstallApptainerWindow")
+        return outcome == "done"
 
     # =====================================================================
     @staticmethod
     def _databaseNames(sshOnly=False):
         """The names of the saved database settings, the default first; sshOnly: only those reached over SSH (databasePath ssh:// or
-        sftp://), the only ones another computer or Sherlock can reach. Read from the settings alone, without connecting."""
+        sftp://), the only ones another computer or a cluster can reach. Read from the settings alone, without connecting."""
         from .pglDatabase import pglDatabase, pglDatabaseSettings
         try:
             # none saved: getSettings would make and save a default, which a dialog listing them should not
@@ -3238,12 +4227,12 @@ class pglActionRunnerSettings(pglTraitSettings):
 
     # =====================================================================
     def containerChoices(self):
-        """The containers runs on Sherlock can run in (pglActionRunnerSherlock.containers()), for the dialog's dropdown."""
-        return list(pglActionRunnerSherlock.containers())
+        """The containers runs can run in (pglActionRunnerSlurm.containers()), for the dialog's dropdown."""
+        return list(pglActionRunnerSlurm.containers())
 
     # =====================================================================
     def databaseSettingsChoices(self):
-        """The databases Verify and Setup can check with, for the dialog's dropdown: for another computer or Sherlock, those reached over
+        """The databases Verify and Setup can check with, for the dialog's dropdown: for another computer or a cluster, those reached over
         SSH; for this computer, all of them (the default first)."""
         return self._databaseNames(sshOnly=self.runsOn != self.LOCAL)
 
@@ -3256,17 +4245,22 @@ class pglActionRunnerSettings(pglTraitSettings):
     # =====================================================================
     def runnerClass(self):
         """The kind of runner these settings describe."""
-        return {self.LOCAL: pglActionRunnerLocal, self.SSH: pglActionRunnerSSH, self.SHERLOCK: pglActionRunnerSherlock}[self.runsOn]
+        return {self.LOCAL: pglActionRunnerLocal, self.SSH: pglActionRunnerSSH, self.SHERLOCK: pglActionRunnerSherlock, self.SLURM: pglActionRunnerSlurm}[self.runsOn]
 
     # =====================================================================
     def runnerHost(self, settingsName=None, *, warn=True):
         """The computer runs run on (user@host, as given), or None: this computer, or (SSH, no computer given) the database's server,
-        which the runner finds from its database settings (settingsName). warn False: no warning when that server is not known."""
+        which the runner finds from its database settings (settingsName); for Slurm, None until Computer names its login node. warn
+        False: no warning when that server is not known. For Slurm, it also says whether logging in there asks for Duo (noteDuo), so
+        every login made from these settings (Store in keychain, Verify, Check load, runs) says to approve it."""
         if self.runsOn == self.LOCAL: return None
         host, user = self.host.strip(), self.username.strip()
         if not host and self.runsOn == self.SHERLOCK: host = pglActionRunnerSherlock.HOST
-        if not host: host = pglActionRunnerSSH._resolveHost(None, settingsName, warn=warn)
+        if not host and self.runsOn == self.SSH: host = pglActionRunnerSSH._resolveHost(None, settingsName, warn=warn)
         if host and user and "@" not in host: host = f"{user}@{host}"
+        if host and self.runsOn == self.SLURM: pglActionRunnerSSH.noteDuo(host, self.duo)
+        # (Sherlock always asks for Duo: said for its login too, for what logs in as pglActionRunnerSSH, e.g. Run folder's look there)
+        if host and self.runsOn == self.SHERLOCK: pglActionRunnerSSH.noteDuo(host, True)
         return host or None
 
     # =====================================================================
@@ -3276,18 +4270,21 @@ class pglActionRunnerSettings(pglTraitSettings):
         options = {"runnerName": self.name}
         # (SSH with no computer given: the server of this runner's database)
         if self.runsOn != self.LOCAL: options["host"] = self.runnerHost(self._checkWith())
-        if self.runsOn == self.SHERLOCK: options.update(partition=self.partition, timeLimit=self.timeLimit, cpus=self.cpus, memory=self.memory, container=self.container)
+        if self.runsOn in self.CLUSTERS: options.update(partition=self.partition, timeLimit=self.timeLimit, cpus=self.cpus, memory=self.memory, container=self.container)
+        if self.runsOn == self.SLURM: options.update(account=self.account, qos=self.qos, duo=self.duo)
         return self.runnerClass()(**{**options, **traits})
 
     # =====================================================================
     def _checkOptions(self):
-        """What the runner's verify() and setup() also take (and its tool calls, the container): for Sherlock, the partition and container."""
+        """What the runner's verify() and setup() also take (and its tool calls, the container): for a cluster, the partition and
+        container; for Slurm, also the account, QOS and whether containers are downloaded on the login node."""
+        if self.runsOn == self.SLURM: return {"partition": self.partition, "container": self.container, "account": self.account, "qos": self.qos, "loginPull": self.loginPull}
         return {"partition": self.partition, "container": self.container} if self.runsOn == self.SHERLOCK else {}
 
     # =====================================================================
     def _toolOptions(self):
-        """What the runner's tool calls also take: for Sherlock, the container (whose tools they are)."""
-        return {"container": self.container} if self.runsOn == self.SHERLOCK else {}
+        """What the runner's tool calls also take: for a cluster, the container (whose tools they are)."""
+        return {"container": self.container} if self.runsOn in self.CLUSTERS else {}
 
     # =====================================================================
     def _checkWith(self):
@@ -3498,6 +4495,14 @@ class pglActionRunnerSettings(pglTraitSettings):
             runnerClass.storePassword(host, password)
         finally:
             password = None
+        # logged in: a Windows computer cannot run runs, so say so now
+        try: windows = runnerClass._isWindows(host)
+        except Exception: windows = False
+        if windows:
+            from .pglDialog import pglDialogs
+            headline, details = runnerClass._windowsMessage(host)
+            pglMessages.warning(f"{headline}\n\n{details}")
+            pglDialogs.alert(f"The password works, but {headline[0].lower() + headline[1:]}", "Runs over SSH", details=details, copyText=None)
         return ""
 
     # =====================================================================
@@ -3509,7 +4514,7 @@ class pglActionRunnerSettings(pglTraitSettings):
             login = runnerClass._login(host) if host else None
         except Exception:
             login = None
-        duo = " (approve the Duo push on your phone)" if self.runsOn == self.SHERLOCK else ""
+        duo = " (approve the Duo push on your phone)" if self.runsOn == self.SHERLOCK or (self.runsOn == self.SLURM and self.duo) else ""
         return f"Verifying the password: logging in to {login} with it{duo} …" if login else "Verifying the password …"
 
     # =====================================================================
@@ -3548,8 +4553,11 @@ class pglActionRunnerSettingsList(pglTraitSettings):
     dialogStaysOnTop = False
     settingsList = List(Instance(pglActionRunnerSettings), buttons=True, setDefault=True, settingsListKey="name", traitDisplayName="Choose action runner", help="Where pipeline runs run: add, copy, remove and edit them. The default is the one Run on chooses first.")
 
-    # Make container: a container for runs on Sherlock with the external tools chosen (makeContainer)
-    buttons = [("Make container", "makeContainer")]
+    # Check load: how busy the computer the chosen runner runs on is (checkLoad, in a window beside the dialog); Make container: a
+    # container for runs on Sherlock or Slurm with the external tools chosen (makeContainer)
+    buttons = [("Check load", "checkLoad", None, {"window": True, "notice": "checkLoadNotice", "resultLabels": ("Done", "Could not check the load")}), ("Make container", "makeContainer")]
+    # Check load at the left, Make container midway between it and Cancel
+    buttonsSpread = True
 
     # =====================================================================
     def __init__(self, settingsList=None):
@@ -3557,10 +4565,24 @@ class pglActionRunnerSettingsList(pglTraitSettings):
         self.settingsList = list(settingsList) if settingsList else pglActionRunnerSettings.starters()
 
     # =====================================================================
+    def checkLoad(self):
+        """How busy the computer the chosen action runner (the one shown) runs on is (pglActionRunnerSettings.checkLoad), printed: Check
+        load runs it in a window beside the dialog, whose top line then says it in one line: green, yellow for a warning (e.g. a run
+        would wait in the cluster's queue), red if the CPU, memory or disk is critical. Returns {"headline", "level"} for that window, or
+        False if it could not be asked."""
+        found = self.settingsList[0]._checkLoad(summaryPrinted=False) if self.settingsList else None
+        return {"headline": found[0], "level": found[1]} if found else False
+
+    # =====================================================================
+    def checkLoadNotice(self):
+        """What Check load's window says while it asks (pglActionRunnerSettings.checkLoadNotice)."""
+        return self.settingsList[0].checkLoadNotice() if self.settingsList else None
+
+    # =====================================================================
     # Make container
     # =====================================================================
     def makeContainer(self):
-        """Make a container runs on Sherlock can run in, or rebuild or change an existing one, as chosen in a dialog (pglContainerSettings:
+        """Make a container runs on Sherlock or Slurm can run in, or rebuild or change an existing one, as chosen in a dialog (pglContainerSettings:
         a new container with its name, or an existing one, with the external tools in it; a problem with the choices is said, and the
         dialog opens again as chosen). First, this checkout must be able to push to its GitHub repository (_pushRefused says what to do
         when it cannot). A new container, or an existing one with other tools: a plan lists the steps, those done here and those left
@@ -3568,7 +4590,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
         container/containers.json in this checkout of PGL, that file alone is committed and pushed to GitHub, which builds the container
         (.github/workflows/runnerImages.yml, about an hour; longer with FreeSurfer), and the window waits for the build (closing it
         stops only the waiting). An existing container with the same tools is rebuilt (_rebuildContainer). Then, in Action runners, set
-        up an action runner for Sherlock with it as its Container and press Setup, which downloads it. Returns True when the containers
+        up an action runner for Sherlock or Slurm with it as its Container and press Setup, which downloads it. Returns True when the containers
         changed (so the dialog lists the new one), else None."""
         from .pglDialog import pglDialogs
         sherlock = pglActionRunnerSherlock
@@ -3721,7 +4743,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
         except ValueError as error: return "unnamed", f"The container {name!r} cannot be named for commit {commit[:7]}.", str(error), None
         if published is True:
             return ("published", f"The container {name!r} is built, with those tools: there is nothing to rebuild.",
-                    f"{listed} In Action runners, choose it as a Sherlock action runner's Container and press Setup, which downloads it.", None)
+                    f"{listed} In Action runners, choose it as a Sherlock or Slurm action runner's Container and press Setup, which downloads it.", None)
         build = sherlock._imageBuild(commit, name)
         happened, details = sherlock._unpublishedReason(commit, name, build=build)
         return (build["state"] if build else "unbuilt"), happened, f"{listed} {details}", build
@@ -3753,7 +4775,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
         else: lines.append("Your choices:")
         lines += [f"1. Make your own copy of PGL on GitHub (a fork: Fork, on github.com/{repository}), point this checkout at it "
                   f"(git -C {root} remote set-url {remote} https://github.com/<your account>/pgl.git), and turn on Actions in it (its Actions tab). "
-                  "Make container then makes containers there, and Sherlock downloads them from your fork.",
+                  "Make container then makes containers there, and clusters download them from your fork.",
                   f"2. Ask the owner of {repository} ({owner} on GitHub) to give you permission to push to it, or to make the container for you."]
         return happened, "\n".join(lines)
 
@@ -3788,11 +4810,11 @@ class pglActionRunnerSettingsList(pglTraitSettings):
                 if fetched.returncode != 0: notes.append(f"GitHub could not be reached to compare ({(fetched.stderr or '').strip()}): pushing may fail.")
         long = ", longer with FreeSurfer" if "freesurfer" in tools else ""
         build = f"GitHub builds it (the Runner images workflow{': ' + plan['url'] if plan['url'] else ''}): about an hour{long}."
-        yours = [f"In Action runners, set up an action runner for Sherlock (or edit one) with Container {name!r}.",
-                 "Press Setup on it, which downloads the container to Sherlock (Setup says if the build is not done yet)."]
+        yours = [f"In Action runners, set up an action runner for Sherlock or Slurm (or edit one) with Container {name!r}.",
+                 "Press Setup on it, which downloads the container to the cluster (Setup says if the build is not done yet)."]
         if replacing:
             current = pglActionRunner._joinWords(pglActionRunner._toolLabels([tool for tool in sherlock.containers()[replacing]["tools"] if tool not in sherlock.ENVIRONMENT_TOOLS])) or "no other external tools"
-            yours = [f"Press Setup on each action runner for Sherlock with Container {name!r}, which downloads the new one (runs with them cannot start until then)."]
+            yours = [f"Press Setup on each Sherlock or Slurm action runner with Container {name!r}, which downloads the new one (runs with them cannot start until then)."]
         add = f"Replace it in {relative} in this checkout of PGL ({root}); it has {current} now." if replacing else f"Add it to {relative} in this checkout of PGL ({root})."
         if plan["push"]:
             here = [add,
@@ -3808,10 +4830,10 @@ class pglActionRunnerSettingsList(pglTraitSettings):
                         f"Done here, in a window that shows each step:\n{numbered(here, 1)}\n\nThen, yourself:\n{numbered(yours, len(here) + 1)}"
                         + ("\n\n" + "\n".join(notes) if notes else ""))
         plan["button"] = ("Replace container" if replacing else "Make container") if plan["push"] else ("Replace in the file" if replacing else "Add container")
-        plan["after"] = ([f"In Action runners (in the database viewer, or pgl.actionRunnerSettings()), press Setup on each action runner for Sherlock with Container {name!r}, which downloads the new one."]
+        plan["after"] = ([f"In Action runners (in the database viewer, or pgl.actionRunnerSettings()), press Setup on each Sherlock or Slurm action runner with Container {name!r}, which downloads the new one."]
                          if replacing else
-                         [f"In Action runners (in the database viewer, or pgl.actionRunnerSettings()), set up an action runner for Sherlock (or edit one) with Container {name!r}.",
-                          "Then press Setup on it, which downloads the container to Sherlock."])
+                         [f"In Action runners (in the database viewer, or pgl.actionRunnerSettings()), set up an action runner for Sherlock or Slurm (or edit one) with Container {name!r}.",
+                          "Then press Setup on it, which downloads the container to the cluster."])
         return plan
 
     # =====================================================================
@@ -4018,7 +5040,7 @@ def _externalToolsListClass():
     from .pglExternalTools import pglExternalTool
     namespace = {"__module__": __name__, "__qualname__": "pglExternalToolsList", "okButtonLabel": "Done", "dialogTitle": "External tools",
                  "__doc__": "PGL's external tools on an action runner, a button for each, colored by its state there: it opens the tool's dialog (status, Install, Configure, Verify). pgl.externalTools() shows it.",
-                 "runner": List(Unicode(), default_value=[], fullWidth=True, checkingFormat="{} (checking status…)", traitDisplayName="Action runner", help="Where the tools are installed, configured and verified: one of the action runners (this computer, another computer over SSH, or Sherlock; Action runners in the database viewer edits them)")}
+                 "runner": List(Unicode(), default_value=[], fullWidth=True, checkingFormat="{} (checking status…)", traitDisplayName="Action runner", help="Where the tools are installed, configured and verified: one of the action runners (this computer, another computer over SSH, or a Slurm cluster such as Sherlock; Action runners in the database viewer edits them)")}
     for name, tool in pglExternalTool.registeredTools().items():
         label = tool.toolLabel or name
         namespace[f"{name}Button"] = Bool(False, isButton=True, clickFunction=f"open_{name}", stateFunction=f"state_{name}", stateOn=["runner"], traitDisplayName=label,
@@ -4042,7 +5064,7 @@ def _containerSettingsClass():
     sherlock = pglActionRunnerSherlock
     # why a tool cannot be chosen (the rest container/Dockerfile cannot install)
     unavailable = {"matlab": "MATLAB is licensed, so it is in no container", "fastsurfer": "PGL runs FastSurfer only on Apple-silicon Macs (FreeSurfer runs everywhere)"}
-    notes = {"freesurfer": " A larger container (about 10 GB more). Runs read its license on Sherlock (Setup copies yours).",
+    notes = {"freesurfer": " A larger container (about 10 GB more). Runs read its license on the cluster (Setup copies yours).",
              "neuropythy": " It needs FreeSurfer (its fsaverage): choose FreeSurfer too.", "afni": " AFNI's own build for Rocky Linux 8."}
     # (none, where PGL is not a checkout of its repository: there is no Dockerfile to build from)
     try: installable = tuple(sherlock._environmentDefinition().RUNNER_TOOLS)
@@ -4072,7 +5094,7 @@ def _containerSettingsClass():
                  "__doc__": "Make container's choices: a new container with its name, or an existing one, and the external tools in it (see pglActionRunnerSettingsList.makeContainer).",
                  "NEW": NEW, "EXISTING": EXISTING, "firstTraits": ("make",),
                  "make": Enum([NEW, EXISTING], default_value=NEW, traitDisplayName="Make", help="A new container, with a name you give it; or an existing one, to rebuild it (with the same tools) or change its tools"),
-                 "name": Unicode("", traitDisplayName="Name", contingentOn="make", contingentValues=[NEW], contingentHide=True, help="The new container's name, as an action runner's Container lists it (for Sherlock), e.g. PGL with eye tracking"),
+                 "name": Unicode("", traitDisplayName="Name", contingentOn="make", contingentValues=[NEW], contingentHide=True, help="The new container's name, as an action runner's Container lists it (for Sherlock and Slurm), e.g. PGL with eye tracking"),
                  "existing": Unicode("", choicesFunction="existingChoices", traitDisplayName="Container", contingentOn="make", contingentValues=[EXISTING], contingentHide=True,
                                      help="The container to rebuild (keep its tools) or change (check other tools)"),
                  "existingChoices": existingChoices, "_showTools": observe("make", "existing")(showTools),

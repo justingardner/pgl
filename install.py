@@ -42,11 +42,17 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-
-from scripts.makeEnvironments import FEATURES, renderEnvironment
+import importlib.util
 
 
 ROOT = Path(__file__).resolve().parent
+
+# scripts/makeEnvironments.py, loaded from its file: "import scripts.makeEnvironments" can find another package named scripts
+# instead (e.g. Anaconda's base environment has one in site-packages, which wins over this folder, as it has no __init__.py)
+_spec = importlib.util.spec_from_file_location("_pglMakeEnvironments", ROOT / "scripts" / "makeEnvironments.py")
+_makeEnvironments = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_makeEnvironments)
+FEATURES, renderEnvironment = _makeEnvironments.FEATURES, _makeEnvironments.renderEnvironment
 
 # ========================================================================
 def findConda():

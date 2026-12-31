@@ -149,6 +149,16 @@
   sets a font size in px through `_pglTextSizes(...)`, and every size given
   to `setPixelSize`/`setPointSize` through `_pglTextSize(...)`. A program PGL
   runs on its own (e.g. the confirm dialog's) gets the minimum passed to it.
+- Make every text in PGL's windows readable by contrast: whitish text on a
+  blackish background, or blackish on whitish, never dark text on mid gray
+  (or light on light). Set both the text and the background color of
+  whatever you style (labels, choices, tick boxes, fields, lists and trees,
+  buttons, their disabled state), rather than leaving one to the parent's
+  style or the system's appearance, which can pair them badly (e.g. black
+  labels in a dialog whose parent paints it dark gray). PGL's dialogs are
+  dark: use `_pglTraitsDialog._darkPalette()` and colors such as #eaecef
+  text on #1e1f22/#2b2d31, and keep grayed-out text light enough to read
+  (#9aa0a6, not darker).
 - Public API functions do not crash out. When one cannot do what it was
   asked (bad arguments, missing data, unreadable files, an unexpected
   error), it prints a `level=2` warning saying why (and the fix, when

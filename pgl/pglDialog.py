@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox,
     QSlider, QPushButton, QWidget, QScrollArea, QDialogButtonBox, QAbstractSpinBox,
     QStylePainter, QStyleOptionComboBox, QStyle, QMessageBox, QSizePolicy, QListView,
-    QGraphicsDropShadowEffect, QToolTip, QButtonGroup, QFrame, QSplitter, QSplitterHandle, QToolButton, QPlainTextEdit
+    QGraphicsDropShadowEffect, QToolTip, QButtonGroup, QFrame, QSplitter, QSplitterHandle, QToolButton, QPlainTextEdit,
+    QTreeWidget, QTreeWidgetItem, QRadioButton
 )
 from PySide6.QtCore import Qt, QCoreApplication, QTimer, Signal, QObject, QEvent, QSettings
 import html
@@ -522,21 +523,29 @@ class _pglRunOutputDialog(QDialog):
     dialog slides back to the middle when the last such window closes.
 
     notice: shown above the output in bold green while it runs (e.g. "Check Duo on your phone").
+    A function that returns {"headline": text, "level": "ok", "warning" or "critical"} has its headline (e.g. a one-line summary of what
+    it found) shown in the notice's place once done, bold green, yellow for a warning, or red when critical.
     resultLabels (ok, failed): the line at the bottom says ok in bold green when function returns
     anything but False, failed in bold red when it returns False or raises an error marked
     rejected (error.rejected, e.g. a password refused), and that it did not finish (in red) for
     other errors, which are shown as their message rather than a traceback. onFinished(ok) is
     called (in the GUI) when it is done.
 
+    closeCancels: closing the window while it runs cancels it, without asking (e.g. Check load): onFinished(None) is called at
+    once (so the button that opened it can be pressed again), and what the function prints or returns from then on is ignored (it
+    cannot be stopped mid-call, so it ends on its own, e.g. when its SSH command times out).
+
     What the function prints is as wide as the output (pglMessages.setThreadWidth), so lines and
     the rules around warnings do not wrap, and is colored: problems (✗ lines, warnings) red, minor
-    warnings orange, what is fine (✓ lines) green; the rules themselves and the callers' names are
+    warnings yellow, what is fine (✓ lines) green; the rules themselves and the callers' names are
     left out. Something someone must do now (pglMessages.attention, e.g. approve a Duo push) comes
     up as a dialog in front, which closes by itself when it is done (or can be dismissed).
     """
     # the output's and status line's font size (points), and the colors of a result and of the output's lines
     FONT_SIZE = 14
-    OK_COLOR, FAILED_COLOR, MINOR_COLOR, QUIET_COLOR, TEXT_COLOR = "#3fb950", "#f85149", "#d29922", "#8b9099", "#d6d9de"
+    # (minor warnings, and a headline's warning, in yellow readable on the dark gray)
+    OK_COLOR, FAILED_COLOR, MINOR_COLOR, QUIET_COLOR, TEXT_COLOR = "#3fb950", "#f85149", "#e3b341", "#8b9099", "#d6d9de"
+    WARNING_COLOR = MINOR_COLOR
     # rows of one symbol pglMessages prints around a warning or emphasized message (pglMessages.rule), and the color of what is inside
     RULES = (("❌", FAILED_COLOR), ("⚠️", MINOR_COLOR), ("✅", OK_COLOR), ("+=", None), ("=", None))
     printed = Signal(str)
@@ -545,7 +554,7 @@ class _pglRunOutputDialog(QDialog):
     finished = Signal(object, str)
 
     # ================================================================
-    def __init__(self, parent, title, function, notice=None, resultLabels=None, onFinished=None):
+    def __init__(self, parent, title, function, notice=None, resultLabels=None, onFinished=None, closeCancels=False):
         super().__init__(parent)
         from PySide6.QtWidgets import QPlainTextEdit
         from PySide6.QtGui import QFontDatabase
@@ -584,6 +593,7 @@ class _pglRunOutputDialog(QDialog):
         layout.addLayout(row)
         self.title, self.running, self.placed, self.ownerAnimation = title, True, False, None
         self.resultLabels, self.onFinished, self.rejected = resultLabels, onFinished, False
+        self.closeCancels, self.cancelled = closeCancels, False
         # the output's width in its font's columns, and an emoji's (for pglMessages), and the output not yet colored (a line not ended)
         self.columns, self.pending, self.block, self.started, self.function = (100, 2.0), "", None, False, function
         # a settings dialog stays on top of other windows, so this window must too, or it opens hidden behind it
@@ -616,7 +626,9 @@ class _pglRunOutputDialog(QDialog):
 
         def work():
             _pglThreadOutput.route(self._emitPrinted)
-            pglMessages.setThreadWidth(lambda: self.columns)
+            # warnings without the caller's name, which this window leaves out, and not broken into lines (the output wraps them to its
+            # own width, so a sentence is never cut short when the window is resized or the output copied)
+            pglMessages.setThreadWidth(lambda: self.columns, callerNames=False, wrap=False)
             pglMessages.setAttentionHandler(self.attention.handler)
             pglMessages.setFixHandler(self._fixFromThread)
             try:
@@ -705,7 +717,8 @@ class _pglRunOutputDialog(QDialog):
 
     # ================================================================
     def _append(self, text):
-        """Add what the thread printed, a line at a time once each line ends (see _appendLine)."""
+        """Add what the thread printed, a line at a time once each line ends (see _appendLine); nothing once cancelled (closeCancels)."""
+        if self.cancelled: return
         lines = (self.pending + text).split("\n")
         self.pending = lines.pop()
         for line in lines: self._appendLine(line)
@@ -845,14 +858,24 @@ class _pglRunOutputDialog(QDialog):
     # ================================================================
     def _done(self, result, problem):
         self.running = False
+        # cancelled by closing the window (closeCancels): its button was given back then, and what it found is not wanted
+        if self.cancelled: return
         if self.pending: self._append("\n")
         if self.resultLabels:
-            ok = not problem and result is not False
+            # a result {"headline": text, "level": "ok", "warning" or "critical", "ok": bool} puts its headline in the line at the top once
+            # done: green, yellow for a warning, red if critical
+            headline = result.get("headline") if isinstance(result, dict) else None
+            ok = not problem and (result.get("ok", True) if isinstance(result, dict) else result is not False)
             if problem: self._appendLine("\n" + problem, color=self.FAILED_COLOR, bold=True)
             text = self.resultLabels[0] if ok else self.resultLabels[1] if (self.rejected or not problem) else f"{self.title} did not finish: see above."
             self.status.setText(text)
             self.status.setStyleSheet(f"font-size: {self.FONT_SIZE + 4}pt; font-weight: bold; color: {self.OK_COLOR if ok else self.FAILED_COLOR};")
-            self.notice.setVisible(False)
+            if headline and not problem:
+                self.notice.setText(str(headline))
+                color = {"critical": self.FAILED_COLOR, "warning": self.WARNING_COLOR}.get(result.get("level"), self.OK_COLOR)
+                self.notice.setStyleSheet(f"font-size: {self.FONT_SIZE + 4}pt; font-weight: bold; color: {color};")
+                self.notice.setVisible(True)
+            else: self.notice.setVisible(False)
             self.closeButton.setDefault(True)
             if self.onFinished is not None:
                 try: self.onFinished(ok)
@@ -869,7 +892,13 @@ class _pglRunOutputDialog(QDialog):
 
     # ================================================================
     def closeEvent(self, event):
-        if self.running:
+        if self.running and self.closeCancels and not self.cancelled:
+            # cancelled: the button that opened it can be pressed again now; the function's result, when it comes, is ignored (_done)
+            self.cancelled = True
+            if self.onFinished is not None:
+                try: self.onFinished(None)
+                except Exception as error: pglMessages.warning(f"Could not update the settings after cancelling {self.title} ({type(error).__name__}: {error}).", level=1)
+        elif self.running and not self.cancelled:
             if not self._question(f"{self.title} is still running. Close the window anyway? It goes on, but its output is no longer shown."):
                 event.ignore()
                 return
@@ -971,7 +1000,9 @@ class _pglTraitsDialog(QDialog):
     contingentHide a list of the names whose condition hides the control (the
     others gray it), e.g. contingentOn=["stanfordSignIn", "sharedLogin"],
     contingentValues={"stanfordSignIn": [False], "sharedLogin": [False]},
-    contingentHide=["stanfordSignIn"]. A text
+    contingentHide=["stanfordSignIn"]. A trait with editFunction="method" calls
+    method(value) after it is edited in the dialog, and only then (not as settings are
+    loaded or saved), e.g. a check that may put a tick box back. A text
     trait with choicesFunction="method" is a dropdown of method()'s choices (a list
     of values, or of (value, label) pairs), e.g. the names of settings profiles; a
     value not among them is shown too, marked not found. A trait with
@@ -1336,7 +1367,7 @@ class _pglTraitsDialog(QDialog):
         buttonBox.rejected.connect(self._onCancel)
 
         # Left-side custom actions: settings.buttons, a list of (label, callback name) or
-        # (label, callback name, check name); None between entries starts a new group of
+        # (label, callback name, check name), or (label, callback name, check name, options: e.g. {"window": True}, below); None between entries starts a new group of
         # buttons, set off by a gap one button wide. A check is a method of the settings
         # returning whether the button is enabled, or (enabled, tooltip): it is run again
         # after every change in the dialog (_refreshCustomButtons), so e.g. a button for an
@@ -1346,10 +1377,25 @@ class _pglTraitsDialog(QDialog):
             if entry is None:
                 if buttonGroups[-1].buttons(): buttonGroups.append(QDialogButtonBox())
                 continue
-            label, callbackName, checkName = (tuple(entry) + (None,))[:3]
+            label, callbackName, checkName, options = (tuple(entry) + (None, None))[:4]
             button = QPushButton(label)
             if checkName: self._customButtonChecks.append({"button": button, "checkName": checkName})
             callback = getattr(self.settings, callbackName)
+            # options {"window": True}: it runs in a window beside the dialog, as Verify does (_pglRunOutputDialog: what it prints shows
+            # as it goes, and the dialog stays usable), with the text of options["notice"] (a method's name) in bold green while it
+            # runs and options["resultLabels"] (ok, failed) when it ends; closing the window while it runs cancels it, giving the
+            # button back at once (closeCancels)
+            if (options or {}).get("window"):
+                def runInWindow(checked=False, callback=callback, button=button, options=options, label=label):
+                    try: notice = getattr(self.settings, options["notice"])() if options.get("notice") else None
+                    except Exception: notice = None
+                    button.setEnabled(False)
+                    window = _pglRunOutputDialog(self, label, lambda ask: callback(), notice=notice, resultLabels=tuple(options.get("resultLabels") or ("Done", "Did not succeed")),
+                                                 onFinished=lambda ok, button=button: button.setEnabled(True), closeCancels=True)
+                    window.show()
+                button.clicked.connect(runInWindow)
+                buttonGroups[-1].addButton(button, QDialogButtonBox.ActionRole)
+                continue
             def makeWrappedCallback(callback):
                 def wrapped():
                     # a callback returns True when it changed the settings (e.g. reloaded their
@@ -1376,6 +1422,18 @@ class _pglTraitsDialog(QDialog):
                     groupsLayout.addSpacerItem(gap)
                     buttonGaps.append((gap, buttonGroups[number - 1].buttons(), groupsLayout))
                 groupsLayout.addWidget(group)
+        # buttonsSpread (a settings class attribute): the custom buttons spread out evenly, the first at the left, each followed by the
+        # same stretch, so e.g. a second one sits midway between the first and Cancel
+        spread = bool(getattr(self.settings, "buttonsSpread", False))
+        if spread:
+            customButtonBox = QWidget()
+            spreadLayout = QHBoxLayout(customButtonBox)
+            spreadLayout.setContentsMargins(0, 0, 0, 0)
+            for group in buttonGroups:
+                for button in group.buttons():
+                    spreadLayout.addWidget(button)
+                    spreadLayout.addStretch(1)
+            buttonGaps = []
         self._refreshCustomButtons()
             
         mainLayout = QVBoxLayout(self)
@@ -1394,11 +1452,11 @@ class _pglTraitsDialog(QDialog):
         bl = QHBoxLayout(buttonBar)
         bl.setContentsMargins(24, 8, 24, 8)
 
-        # Left side
-        bl.addWidget(customButtonBox)
+        # Left side (spread out up to OK/Cancel, with buttonsSpread)
+        bl.addWidget(customButtonBox, 1 if spread else 0)
 
         # Push OK/Cancel to the right
-        bl.addStretch(1)
+        if not spread: bl.addStretch(1)
 
         # Right side
         bl.addWidget(buttonBox)
@@ -3081,6 +3139,11 @@ class _pglTraitsDialog(QDialog):
         # a trait that allows None is None when the field is cleared (shown as a "None" placeholder)
         allowNone = bool(getattr(trait, "allow_none", False))
         if allowNone and not trait.metadata.get("patternHint"): edit.setPlaceholderText(str(trait.metadata.get("noneText", "None")))
+        # placeholderFunction: gray text in the empty field (e.g. a cluster's partitions), gone while it has the focus
+        if trait.metadata.get("placeholderFunction"):
+            edit.installEventFilter(_pglFocusHint(edit))
+            self._placeholderFields.append({"edit": edit, "owner": settingsObject, "function": trait.metadata["placeholderFunction"],
+                                            "on": list(trait.metadata.get("placeholderOn") or []), "key": None})
 
         def onChange(text):
             if not self._updatingWidget:
@@ -4025,6 +4088,8 @@ class _pglTraitsDialog(QDialog):
 
         if isPassword:
             edit.setEchoMode(QLineEdit.EchoMode.Password)
+        # textReadOnly: the value is shown, and changed only by the button (e.g. a folder a dialog chooses)
+        if trait.metadata.get("textReadOnly", False): edit.setReadOnly(True)
 
         # placeholderFunction: gray text in the empty field (e.g. "Password saved (Dec 29, 2026)"), gone while it has the focus
         if trait.metadata.get("placeholderFunction"):
@@ -4580,6 +4645,10 @@ class _pglTraitsDialog(QDialog):
             except Exception: pass
         try:
             setattr(settingsObject, nameOf(traitName, traits.get(traitName)), value)
+            # editFunction="method": called with the value after an edit made here, and only then (not as settings are loaded, copied
+            # or saved, which set traits too), e.g. a check that a tick box's choice can work, which may put it back
+            editFunction = traits[traitName].metadata.get("editFunction") if traitName in traits else None
+            if editFunction: getattr(settingsObject, editFunction)(value)
 
         except Exception as error:
             # Keep the dialog alive on a bad value.
@@ -4598,6 +4667,27 @@ class _pglTraitsDialog(QDialog):
                 try: entry["setter"](after)
                 except Exception: pass
                 finally: self._updatingWidget = previousUpdating
+            # the edited trait itself, when an observer changed it (e.g. a check that unticks the box it was ticked in, or puts a choice
+            # back): shown once the widget's own signal is done, as a widget changed inside its own signal (a click's) can lose track of
+            # its state (a QCheckBox then thinks it is still ticked, and the next click does not report a change)
+            for entries in self.traitWidgets.values():
+                for entry in entries.values():
+                    if entry.get("owner") is not settingsObject or entry["traitName"] != traitName or not callable(entry.get("setter")): continue
+                    try:
+                        if bool(getattr(settingsObject, nameOf(traitName, entry.get("trait"))) == value): continue
+                    except Exception:
+                        continue
+
+                    def showOwn(entry=entry):
+                        # its value then (it may have changed again since)
+                        try: after = getattr(settingsObject, nameOf(traitName, entry.get("trait")))
+                        except Exception: return
+                        previousUpdating = self._updatingWidget
+                        self._updatingWidget = True
+                        try: entry["setter"](after)
+                        except Exception: pass
+                        finally: self._updatingWidget = previousUpdating
+                    QTimer.singleShot(0, self, showOwn)
             # Checkbox changes immediately update dependent fields.
             self._refreshContingencies()
 
@@ -4776,7 +4866,7 @@ class _pglTraitsDialog(QDialog):
             border: 1px solid #4a8cff;
         }
         /* disabled: grayed, checked or not, so a check that does nothing does not look on */
-        QCheckBox:disabled { color: #6b7078; }
+        QCheckBox:disabled { color: #9aa0a6; }
         QCheckBox::indicator:disabled {
             background-color: #232427;
             border: 1px solid #34373c;
@@ -4898,7 +4988,7 @@ class _pglTraitsDialog(QDialog):
         }
         QPushButton:disabled {
             background-color: #2a2c30;
-            color: #6b6e73;
+            color: #9aa0a6;
             border: 1px solid #2f3136;
         }
         
@@ -7621,7 +7711,7 @@ class _pglProgressWindow(QWidget):
             QPlainTextEdit { background-color: #26282c; color: #d6d9de; border: 1px solid #3a3d42; font-family: Menlo, Monaco, monospace; font-size: 11px; }
             QPushButton { background-color: #34373c; color: #eaecef; border: 1px solid #6b7078; border-radius: 6px; padding: 5px 14px; font-size: 13px; }
             QPushButton:hover { background-color: #43464c; }
-            QPushButton:disabled { color: #6b7078; border-color: #44474d; }
+            QPushButton:disabled { color: #9aa0a6; border-color: #44474d; }
             QPushButton#progressLink { background: transparent; border: none; color: #79c0ff; padding: 0; }
         """))
         layout = QVBoxLayout(self)
@@ -7908,7 +7998,7 @@ class _pglAccessibilityDialog(QDialog):
             QFrame#accessRule { background-color: #3a3d42; border: none; }
             QPushButton { background-color: #34373c; color: #eaecef; border: 1px solid #6b7078; border-radius: 6px; padding: 5px 14px; font-size: 13px; }
             QPushButton:hover { background-color: #43464c; }
-            QPushButton:disabled { color: #6b7078; border-color: #44474d; }
+            QPushButton:disabled { color: #9aa0a6; border-color: #44474d; }
             QPushButton#accessPrimary { background-color: #2f6fec; border-color: #2f6fec; color: #ffffff; }
             QPushButton#accessPrimary:hover { background-color: #4a8cff; }
             QPushButton#accessPrimary:disabled { background-color: #2b3a55; border-color: #2b3a55; color: #8a93a3; }
@@ -8038,6 +8128,265 @@ class _pglAccessibilityDialog(QDialog):
             # bring this window back in front of the settings
             self.raise_()
             self.activateWindow()
+
+
+# ============================================================================
+# Choosing a folder (pglDialogs.chooseFolder), perhaps on another computer
+# ============================================================================
+# how notices (pglDialogs.confirm's notices=) look, by level, on the dialogs' dark gray: red severe, yellow a warning, blue information,
+# a note plain (the confirm program, a separate process, has its own copy)
+_PGL_NOTICE_STYLES = {"severe": "color: #ff7b72; font-weight: bold;", "warning": "color: #e3b341; font-weight: bold;",
+                      "info": "color: #79c0ff; font-weight: bold;", "note": "color: #eaecef;"}
+
+
+def _pglFolderProblem(folder, folderState, where):
+    """(problem, missing) for a folder chosen (see pglDialogs.chooseFolder's folderState): problem says why it cannot be used (None if it
+    can), missing whether it has to be made first (which can be)."""
+    try: state = folderState(folder)
+    except Exception as error: return f"{folder} could not be looked at on {where}: {pglMessages.formatError(error)}", False
+    user = state.get("user") or "you"
+    if state.get("state") == "file": return f"{folder} is a file on {where}, not a folder: choose another.", False
+    if state.get("state") == "folder": return (None if state.get("writable") else f"{user} may not write in {folder} on {where}: choose another."), False
+    if not state.get("writable"): return f"{folder} does not exist on {where}, and {user} may not make it there (in {state.get('nearest') or 'the folder above it'}): choose another.", False
+    return None, True
+
+
+def _pglFolderStyle(dialog):
+    """Light text on dark gray for the folder dialogs, whatever their parent's style or the system's appearance (as the settings
+    dialog): every kind of text they show colored, grayed-out text still light enough to read."""
+    dialog.setPalette(_pglTraitsDialog._darkPalette())
+    dialog.setStyleSheet(_pglTextSizes("""
+        QDialog { background-color: #1e1f22; }
+        QLabel, QRadioButton, QCheckBox { color: #eaecef; font-size: 14px; background: transparent; }
+        QRadioButton:disabled, QCheckBox:disabled, QLabel:disabled { color: #9aa0a6; }
+        QCheckBox::indicator, QRadioButton::indicator { width: 16px; height: 16px; border: 1px solid #8a8f98; background-color: #2b2d31; }
+        QCheckBox::indicator { border-radius: 4px; }
+        QRadioButton::indicator { border-radius: 9px; }
+        QCheckBox::indicator:checked { background-color: #4a8cff; border-color: #4a8cff; }
+        QRadioButton::indicator:checked { background-color: qradialgradient(cx: 0.5, cy: 0.5, radius: 0.5, fx: 0.5, fy: 0.5, stop: 0 #ffffff, stop: 0.35 #ffffff, stop: 0.45 #4a8cff, stop: 1 #4a8cff); border-color: #4a8cff; }
+        QCheckBox::indicator:disabled, QRadioButton::indicator:disabled { background-color: #232427; border-color: #4a4d53; }
+        QCheckBox::indicator:checked:disabled { background-color: #4a4d53; border-color: #4a4d53; }
+        QLineEdit { background-color: #2b2d31; color: #eaecef; border: 1px solid #3a3d42; border-radius: 6px; padding: 3px 8px; font-size: 14px; }
+        QLineEdit:disabled { background-color: #26282c; color: #9aa0a6; }
+        QPlainTextEdit, QTreeWidget { background-color: #2b2d31; color: #eaecef; border: 1px solid #3a3d42; border-radius: 6px; font-size: 14px; }
+        QTreeWidget::item:selected { background-color: #3d6fd1; color: #ffffff; }
+        QPushButton { background-color: #34373c; color: #eaecef; border: 1px solid #6b7078; border-radius: 6px; padding: 5px 16px; font-size: 14px; }
+        QPushButton:hover { background-color: #43464c; }
+        QPushButton:default { background-color: #2f6fec; border-color: #2f6fec; color: #ffffff; }
+        QPushButton:disabled { color: #9aa0a6; border-color: #44474d; }
+        QMessageBox QLabel { color: #eaecef; font-size: 15px; }
+    """))
+
+
+class _pglFolderBrowser(QDialog):
+    """Find a folder by opening folders, perhaps on another computer: listFolders(path) gives the names of the folders in path, asked as
+    each is opened. roots are the folders shown first (e.g. the home folder and /); the first is opened. path is the one chosen."""
+
+    def __init__(self, title, listFolders, roots, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        _pglFolderStyle(self)
+        self.listFolders, self.path = listFolders, ""
+        layout = QVBoxLayout(self)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        layout.addWidget(self.tree, 1)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Folder:"))
+        self.edit = QLineEdit()
+        row.addWidget(self.edit, 1)
+        layout.addLayout(row)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel, choose = QPushButton("Cancel"), QPushButton("Choose")
+        choose.setDefault(True)
+        cancel.clicked.connect(self.reject)
+        choose.clicked.connect(self._choose)
+        buttons.addWidget(cancel)
+        buttons.addWidget(choose)
+        layout.addLayout(buttons)
+        self.tree.itemExpanded.connect(self._open)
+        self.tree.currentItemChanged.connect(lambda item, previous: item is not None and item.data(0, Qt.UserRole) and self.edit.setText(item.data(0, Qt.UserRole)))
+        for index, root in enumerate(roots):
+            item = self._item(root, root, None)
+            if index == 0:
+                item.setExpanded(True)
+                self.tree.setCurrentItem(item)
+        self.resize(560, 520)
+
+    # ========================================================================
+    def _item(self, label, path, parent):
+        """A folder's row (path in its data), with a stand-in child so it can be opened before its folders are asked for."""
+        item = QTreeWidgetItem([label])
+        item.setData(0, Qt.UserRole, path)
+        item.addChild(QTreeWidgetItem(["…"]))
+        if parent is None: self.tree.addTopLevelItem(item)
+        else: parent.addChild(item)
+        return item
+
+    # ========================================================================
+    def _open(self, item):
+        """Opening a folder asks for the folders in it (once)."""
+        if item.data(0, Qt.UserRole + 1): return
+        item.setData(0, Qt.UserRole + 1, True)
+        item.takeChildren()
+        path = item.data(0, Qt.UserRole)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try: names = self.listFolders(path)
+        except Exception as error: names, problem = [], f"(could not look in it: {pglMessages.formatError(error)})"
+        else: problem = None if names else "(no folders in it)"
+        finally: QApplication.restoreOverrideCursor()
+        for folderName in names: self._item(folderName, path.rstrip("/") + "/" + folderName, item)
+        if problem:
+            note = QTreeWidgetItem([problem])
+            note.setFlags(Qt.ItemFlag.NoItemFlags)
+            item.addChild(note)
+
+    # ========================================================================
+    def _choose(self):
+        self.path = self.edit.text().strip().rstrip("/") or "/"
+        self.accept()
+
+
+class _pglFolderChooser(QDialog):
+    """pglDialogs.chooseFolder's dialog: a choice of folders, another typed or found (Browse…), and a link to it in the home folder."""
+
+    def __init__(self, title, summary, options, current, details, notices, listFolders, home, linkAt, insideHome, pathProblem, folderState=None, makeFolder=None, where="this computer", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        _pglFolderStyle(self)
+        self.insideHome, self.pathProblem, self.listFolders, self.home, self.chosen = insideHome, pathProblem, listFolders, home, None
+        self.folderState, self.makeFolder, self.where = folderState, makeFolder, where
+        layout = QVBoxLayout(self)
+        heading = QLabel(summary)
+        heading.setWordWrap(True)
+        heading.setTextFormat(Qt.TextFormat.PlainText)
+        heading.setStyleSheet(_pglTextSizes("color: #ffffff; font-size: 15px; font-weight: 600;"))
+        layout.addWidget(heading)
+        for text, level in notices or []:
+            notice = QLabel(text)
+            notice.setWordWrap(True)
+            notice.setTextFormat(Qt.TextFormat.PlainText)
+            notice.setStyleSheet(_pglTextSizes(_PGL_NOTICE_STYLES.get(level, _PGL_NOTICE_STYLES["warning"]) + " font-size: 15px;"))
+            layout.addWidget(notice)
+        self.group, self.radios = QButtonGroup(self), []
+        for folder, label in options:
+            radio = QRadioButton(label + ("  (now)" if folder == current else ""))
+            radio.setChecked(folder == current)
+            self.group.addButton(radio)
+            self.radios.append((radio, folder))
+            layout.addWidget(radio)
+        other = QHBoxLayout()
+        self.otherRadio = QRadioButton("Another folder:")
+        self.group.addButton(self.otherRadio)
+        self.otherEdit = QLineEdit()
+        self.otherEdit.setPlaceholderText("a full path, e.g. /data/pgl")
+        other.addWidget(self.otherRadio)
+        other.addWidget(self.otherEdit, 1)
+        if listFolders is not None:
+            browse = QPushButton("Browse…")
+            browse.setAutoDefault(False)
+            browse.clicked.connect(self._browse)
+            other.addWidget(browse)
+        layout.addLayout(other)
+        if not any(radio.isChecked() for radio, _ in self.radios):
+            self.otherRadio.setChecked(True)
+            self.otherEdit.setText(current)
+        linkRow = QHBoxLayout()
+        self.linkCheck = QCheckBox("Make a link to it in the home folder:")
+        self.linkCheck.setChecked(bool(linkAt))
+        self.linkEdit = QLineEdit(linkAt or "~/data/pgl")
+        linkRow.addWidget(self.linkCheck)
+        linkRow.addWidget(self.linkEdit, 1)
+        layout.addLayout(linkRow)
+        self.problem = QLabel("")
+        self.problem.setStyleSheet(_pglTextSizes("color: #ff7b72; font-size: 14px; font-weight: 600;"))
+        self.problem.setWordWrap(True)
+        layout.addWidget(self.problem)
+        if details:
+            text = QPlainTextEdit(details)
+            text.setReadOnly(True)
+            text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+            text.setMinimumHeight(160)
+            layout.addWidget(text, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel, use = QPushButton("Cancel"), QPushButton("Use this folder")
+        use.setDefault(True)
+        cancel.clicked.connect(self.reject)
+        use.clicked.connect(self._use)
+        buttons.addWidget(cancel)
+        buttons.addWidget(use)
+        layout.addLayout(buttons)
+        self.group.buttonToggled.connect(lambda *args: self._refresh())
+        self.otherEdit.textEdited.connect(lambda text: (self.otherRadio.setChecked(True), self._refresh()))
+        self.linkCheck.toggled.connect(lambda *args: self._refresh())
+        self._refresh()
+        self.resize(720, 560)
+
+    # ========================================================================
+    def _folder(self):
+        """The folder chosen now ("" the home folder's own choice)."""
+        if self.otherRadio.isChecked(): return self.otherEdit.text().strip().rstrip("/")
+        return next((folder for radio, folder in self.radios if radio.isChecked()), None)
+
+    # ========================================================================
+    def _refresh(self):
+        """A link is offered only for a folder outside the home folder."""
+        folder = self._folder()
+        outside = folder is not None and folder != "" and not self.insideHome(folder)
+        self.linkCheck.setText("Make a link to it in the home folder:" if outside or not folder else "No link needed: it is in the home folder")
+        self.linkCheck.setEnabled(outside)
+        self.linkEdit.setEnabled(outside and self.linkCheck.isChecked())
+        self.problem.setText("")
+
+    # ========================================================================
+    def _browse(self):
+        browser = _pglFolderBrowser(self.windowTitle() + ": find a folder", self.listFolders, [root for root in (self.home, "/") if root], parent=self)
+        if browser.exec() == QDialog.DialogCode.Accepted and browser.path:
+            self.otherEdit.setText(browser.path)
+            self.otherRadio.setChecked(True)
+            self._refresh()
+
+    # ========================================================================
+    def _use(self):
+        folder = self._folder()
+        if folder is None: return self.problem.setText("Choose a folder.")
+        if self.otherRadio.isChecked() and self.pathProblem(folder): return self.problem.setText(self.pathProblem(folder))
+        if self.otherRadio.isChecked() and self.folderState is not None and not self._folderReady(folder): return
+        linkAt = self.linkEdit.text().strip().rstrip("/") if self.linkCheck.isEnabled() and self.linkCheck.isChecked() else ""
+        if linkAt and self.pathProblem(linkAt): return self.problem.setText("The link: " + self.pathProblem(linkAt))
+        self.chosen = (folder, linkAt)
+        self.accept()
+
+    # ========================================================================
+    def _folderReady(self, folder):
+        """Whether the folder typed or found can be used: a folder that can be written, or a missing one, made once asked (Make it).
+        If not, it says why under the choices."""
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try: problem, missing = _pglFolderProblem(folder, self.folderState, self.where)
+        finally: QApplication.restoreOverrideCursor()
+        if problem:
+            self.problem.setText(problem)
+            return False
+        if not missing: return True
+        ask = QMessageBox(self)
+        _pglFolderStyle(ask)
+        ask.setWindowTitle(self.windowTitle())
+        ask.setTextFormat(Qt.TextFormat.PlainText)
+        ask.setText(f"{folder} does not exist on {self.where}. Make it?")
+        make = ask.addButton("Make it", QMessageBox.ButtonRole.AcceptRole)
+        ask.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        ask.setDefaultButton(make)
+        ask.exec()
+        if ask.clickedButton() is not make: return False
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try: self.makeFolder(folder)
+        except Exception as error:
+            self.problem.setText(f"{folder} could not be made on {self.where}: {pglMessages.formatError(error)}")
+            return False
+        finally: QApplication.restoreOverrideCursor()
+        return True
 
 
 class pglDialogs:
@@ -8418,8 +8767,55 @@ class pglDialogs:
 
     # ========================================================================
     @staticmethod
-    def textButton(label, text="", *, validator=None):
+    def chooseFolder(title, summary, *, options, current="", details=None, notices=None, listFolders=None, home="", linkAt="~/data/pgl", folderState=None, makeFolder=None, where="this computer"):
+        """Ask for a folder, perhaps on another computer, and whether to make a link to it in the home folder. Returns (folder,
+        linkPath: "" for none), or None if cancelled.
+
+        options lists folders to choose from as (folder, label) (label e.g. with its free space); the one equal to current is marked
+        "(now)" and chosen to start. Another folder: any typed (a full path, ~ the home folder), or found with Browse…, shown when
+        listFolders(path) gives the names of the folders in path (raising if it cannot), starting from home and /. A folder outside
+        home (home: its full path) offers a link to it in the home folder, at linkAt (editable; a tick, on to start, makes it).
+        notices: (text, level) lines in color under summary (see confirm), details: text below (e.g. what the computer has).
+        A folder typed or found is checked when chosen, with folderState(path) ({"path", "state": "folder", "file" or "missing",
+        "writable", "nearest", "user"}, as pglActionRunnerSSH._folderState): a file, or a folder that cannot be written, is refused,
+        saying why; a missing one asks whether to make it, which makeFolder(path) does (raising, saying why, if it cannot). where
+        names the computer in those messages.
+        Without a Qt application (plain Python), it asks with confirm() instead: a button per option, or any folder typed, the link
+        made at linkAt for a folder outside home.
+
+        Example:
+            chosen = pglDialogs.chooseFolder("Run folder", "Where should runs keep their files?", options=[("", "Home folder"), ("/mnt/HDD/gru/pgl", "/mnt/HDD/gru/pgl: 1.5 TB free")],
+                                             listFolders=lambda path: [...], home="/home/gru")
+        """
+        def insideHome(folder):
+            return folder in ("", "~") or folder.startswith("~/") or bool(home) and (folder == home or folder.startswith(home.rstrip("/") + "/"))
+
+        def pathProblem(text):
+            return None if text.strip().startswith(("/", "~")) else "Give a full path, starting with / (or ~ for the home folder)."
+        app = QApplication.instance()
+        if app is None:
+            labels = {(label + "  (now)" if folder == current else label): folder for folder, label in options}
+            result = pglDialogs.confirm(summary, title, details=details, notices=notices, confirmButtonText=None,
+                                        additionalButtons=list(labels) + [pglDialogs.textButton("Another folder:", "", validator=pathProblem)])
+            folder = result[1].strip().rstrip("/") if isinstance(result, tuple) else labels.get(result) if isinstance(result, str) else None
+            if isinstance(result, tuple) and folderState is not None:
+                problem, missing = _pglFolderProblem(folder, folderState, where)
+                if problem: pglDialogs.alert(problem, title, copyText=None); return None
+                if missing:
+                    if not pglDialogs.confirm(f"{folder} does not exist on {where}. Make it?", title, confirmButtonText="Make it"): return None
+                    try: makeFolder(folder)
+                    except Exception as error: pglDialogs.alert(f"{folder} could not be made on {where}: {pglMessages.formatError(error)}", title, copyText=None); return None
+            return None if folder is None else (folder, "" if insideHome(folder) or not linkAt else linkAt)
+        dialog = _pglFolderChooser(title, summary, options, current, details, notices, listFolders, home, linkAt, insideHome, pathProblem, folderState, makeFolder, where,
+                                   parent=app.activeModalWidget() or app.activeWindow())
+        return dialog.chosen if dialog.exec() == QDialog.DialogCode.Accepted else None
+
+    # ========================================================================
+    @staticmethod
+    def textButton(label, text="", *, validator=None, password=False):
         """Describe a confirm() button with an editable text field beside it.
+
+        password=True hides what is typed (e.g. a sudo password, used once and never saved by the caller).
 
         Pass the result in confirm(additionalButtons=[...]). The field starts
         with text. Clicking the button, or pressing Return in the field,
@@ -8447,7 +8843,7 @@ class pglDialogs:
         if not isinstance(label, str) or not label.strip() or "\x00" in label: raise ValueError("label must be a nonblank string without NUL.")
         if not isinstance(text, str) or "\x00" in text: raise ValueError("text must be a string without NUL.")
         if validator is not None and not callable(validator): raise TypeError("validator must be callable or None.")
-        return {"label": label, "text": text, "validator": validator}
+        return {"label": label, "text": text, "validator": validator, "password": bool(password)}
 
     # ========================================================================
     @staticmethod
@@ -8497,7 +8893,7 @@ class pglDialogs:
 
     # ========================================================================
     @staticmethod
-    def alert(summary, title="Warning", *, details=None, copyText="Copy"):
+    def alert(summary, title="Warning", *, details=None, copyText="Copy", notices=None):
         """Show a message in a dialog with only an OK button, e.g. why an operation failed.
 
         summary: the message (a nonblank string)
@@ -8513,11 +8909,11 @@ class pglDialogs:
         Example:
             pglDialogs.alert("Raw session was not saved", details=warningText)
         """
-        pglDialogs.confirm(summary, title, details=details, confirmButtonText="Ok", copyText=copyText, _alert=True)
+        pglDialogs.confirm(summary, title, details=details, confirmButtonText="Ok", copyText=copyText, notices=notices, _alert=True)
 
     # ========================================================================
     @staticmethod
-    def confirm(summary, title="Confirm", *, details=None, confirmButtonText="Ok", copyText=None, additionalButtons=None, _alert=False):
+    def confirm(summary, title="Confirm", *, details=None, confirmButtonText="Ok", copyText=None, additionalButtons=None, notices=None, _alert=False):
         """Request confirmation in PySide6 or on the VS Code Remote SSH desktop.
 
         summary is required nonblank string.
@@ -8526,6 +8922,10 @@ class pglDialogs:
         confirmButtonText defaults to "Ok". None omits the confirm button,
         for dialogs whose actions are all additionalButtons (for example a
         single textButton beside Cancel); it requires additionalButtons.
+
+        notices: lines shown under summary in color, as (text, level): level "severe" (red), "warning" (yellow), "info" (blue, e.g. how
+        much room there is) or "note" (plain text, not bold; start its text with a newline for a blank line before it), e.g. that a disk is
+        nearly full.
 
         copyText optionally enables a copy button with the supplied label.
         It copies details when supplied, otherwise summary.
@@ -8605,8 +9005,8 @@ class pglDialogs:
                 raise TypeError("additionalButtons must be a nonempty list of button labels or textButton() entries, or None.")
             textSpecs = [entry if isinstance(entry, dict) else None for entry in additionalButtons]
             for spec in textSpecs:
-                if spec is not None and set(spec) != {"label", "text", "validator"}: raise ValueError("Create text buttons with pglDialogs.textButton().")
-                if spec is not None: pglDialogs.textButton(spec["label"], spec["text"], validator=spec["validator"])
+                if spec is not None and set(spec) != {"label", "text", "validator", "password"}: raise ValueError("Create text buttons with pglDialogs.textButton().")
+                if spec is not None: pglDialogs.textButton(spec["label"], spec["text"], validator=spec["validator"], password=spec["password"])
             additionalButtons = [entry["label"] if isinstance(entry, dict) else entry for entry in additionalButtons]
             for label in additionalButtons:
                 if not isinstance(label, str) or not label.strip() or "\x00" in label:
@@ -8627,13 +9027,14 @@ class pglDialogs:
         }
         # Only present when used, so existing requests are unchanged.
         if additionalButtons is not None: request["additionalButtons"] = additionalButtons
+        if notices: request["notices"] = [{"text": str(text), "level": level if level in _PGL_NOTICE_STYLES else "warning"} for text, level in notices]
         # The VS Code desktop dialog always shows Cancel, so it gets no alert key.
         if _alert and not (not pglDialogs._insideMirroredWindow() and pglRemoteDialog._isRemote()): request["alert"] = True
         # Text fields parallel additionalButtons; the dialog checks filenames
         # live only when the default validator applies.
         if textSpecs is not None:
             request["textFields"] = [
-                None if spec is None else {"text": spec["text"], "liveFilenameCheck": spec["validator"] is None, "error": None}
+                None if spec is None else {"text": spec["text"], "liveFilenameCheck": spec["validator"] is None and not spec["password"], "error": None, "password": spec["password"]}
                 for spec in textSpecs
             ]
 
@@ -8778,7 +9179,7 @@ dialog.setStyleSheet(textSizes("""
     QPushButton:hover { background-color: #3f4247; }
     QPushButton:focus { border: 1px solid #4a8cff; }
     QPushButton:default { border: 2px solid #4a8cff; }
-    QPushButton:disabled { color: #6f737a; }
+    QPushButton:disabled { color: #9aa0a6; }
     QLineEdit {
         background-color: #2b2d31;
         color: #eaecef;
@@ -8805,6 +9206,16 @@ summaryLabel.setTextInteractionFlags(
     | Qt.TextInteractionFlag.TextSelectableByKeyboard
 )
 layout.addWidget(summaryLabel)
+
+# notices: lines under the summary, red severe, yellow a warning, blue information, a note plain (as _PGL_NOTICE_STYLES)
+noticeStyles = {"severe": "color: #ff7b72; font-weight: bold;", "warning": "color: #e3b341; font-weight: bold;",
+                "info": "color: #79c0ff; font-weight: bold;", "note": "color: #eaecef;"}
+for notice in request.get("notices") or []:
+    noticeLabel = QLabel(notice["text"])
+    noticeLabel.setTextFormat(Qt.TextFormat.PlainText)
+    noticeLabel.setWordWrap(True)
+    noticeLabel.setStyleSheet(textSizes(noticeStyles.get(notice["level"], noticeStyles["warning"]) + " font-size: 15px;"))
+    layout.addWidget(noticeLabel)
 
 # Detailed content is optional; ordinary confirmations remain compact.
 hasDetails = request["details"] is not None
@@ -8885,6 +9296,7 @@ def addTextRow(label, field, code):
     button.setDefault(False)
     edit = QLineEdit(field["text"])
     edit.setMinimumWidth(260)
+    if field.get("password"): edit.setEchoMode(QLineEdit.EchoMode.Password)
     errorLabel = QLabel()
     errorLabel.setObjectName("fieldError")
     errorLabel.setTextFormat(Qt.TextFormat.PlainText)
@@ -8898,7 +9310,7 @@ def addTextRow(label, field, code):
         # Live checks: filename rules for the default validator, otherwise
         # just nonblank; a caller's own validator runs after the click.
         if field["liveFilenameCheck"]: problem = _pglFilenameProblem(text)
-        else: problem = None if text.strip() else "Enter a name."
+        else: problem = None if text.strip() else ("Enter the password." if field.get("password") else "Enter a name.")
         message = problem or initialError
         button.setEnabled(problem is None)
         edit.setProperty("invalid", message is not None)
@@ -9369,7 +9781,7 @@ dialog.setStyleSheet("""
         padding: 7px 16px;
     }
     QPushButton:hover { background-color: #3f4247; }
-    QPushButton:disabled { color: #777777; }
+    QPushButton:disabled { color: #9aa0a6; }
 """)
 
 layout = QVBoxLayout(dialog)

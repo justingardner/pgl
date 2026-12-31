@@ -109,13 +109,18 @@ class pglMessages:
 
     # ================================================================
     @classmethod
-    def setThreadWidth(cls, width):
+    def setThreadWidth(cls, width, callerNames=True, wrap=True):
         """
         What this thread prints is as wide as width() says, instead of lineLength and wideColumns: a function
         returning (lineLength, wideColumns), asked each time (so a window showing the thread's output can follow
         its resizing), or None to go back to lineLength and wideColumns. Other threads are not affected.
+        callerNames False: its warnings do not start with the caller's name (a window that does not show it), so
+        they are wrapped to the width without it. wrap False: its warnings are not broken into lines at the width
+        (a window that wraps text to its own width, so a line break never cuts a sentence there); rules still fit it.
         """
         cls._threadWidth.function = width
+        cls._threadWidth.callerNames = callerNames or width is None
+        cls._threadWidth.wrap = wrap or width is None
 
     # ================================================================
     # a thread's handler of attention() (setAttentionHandler), e.g. a window showing what that thread prints
@@ -376,7 +381,9 @@ class pglMessages:
         # (add one for the _formatMessage frame itself)
         callerName = cls.getCallerName(callerNameDepth+1)
         prefix = f"({callerName}) ⚠️ " if level == 0 else f"({callerName}) "
-        if wrapText: msg = cls.wrapText(msg, firstLineIndent=cls.columns(prefix))
+        # a thread whose window leaves out the caller's name (setThreadWidth(callerNames=False)): wrapped without it
+        if not getattr(cls._threadWidth, "callerNames", True): prefix = "⚠️ " if level == 0 else ""
+        if wrapText and getattr(cls._threadWidth, "wrap", True): msg = cls.wrapText(msg, firstLineIndent=cls.columns(prefix))
         if level == 0:
             msg = f"{prefix}{msg} ⚠️"
         elif level == 1:
