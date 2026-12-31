@@ -11643,12 +11643,12 @@ class pglDatabaseViewer(QDialog):
                                 if not deleted else "Undelete the session first")
         editNotebook.setEnabled(not deleted)
         menu.addSeparator()
-        savePipeline = menu.addAction("Save pipeline…")
-        savePipeline.setToolTip("Save the actions in the session's history as a pipeline, to run on other sessions" if not deleted else "Undelete the session first")
-        savePipeline.setEnabled(not deleted)
         applyPipeline = menu.addAction("Apply pipeline…")
         applyPipeline.setToolTip("Run a saved pipeline on the session, saving the result as a new checkpoint" if not deleted else "Undelete the session first")
         applyPipeline.setEnabled(not deleted and self.connectedPostgres is not None)
+        savePipeline = menu.addAction("Save pipeline…")
+        savePipeline.setToolTip("Save the actions in the session's history as a pipeline, to run on other sessions" if not deleted else "Undelete the session first")
+        savePipeline.setEnabled(not deleted)
         # a checkpoint with actions waiting to run, which no run is at work on (red): run them
         continueRun = None
         if record.get("pending"):
@@ -11873,13 +11873,15 @@ class pglDatabaseViewer(QDialog):
                     pglMessages.warning(pglMessages.formatError(error))
                 finally:
                     pglMessages.setAttentionHandler(None)
-            # said without the "(pglActionRunner:start)" each warning begins with
+            # said without the "(pglActionRunner:start)" each warning begins with; the warning that code changed here is not committed
+            # (pglActionRunnerSSH.UNCOMMITTED_WARNING) is never why a run did not start, so it is left out then, and put in the details of one that did
+            from .pglActionRunner import pglActionRunnerSSH
             said = [re.sub(r"^\(.*?\)\s*", "", warning) for warning in warnings]
+            uncommitted = [warning for warning in said if pglActionRunnerSSH.UNCOMMITTED_WARNING in warning]
             if runID is None:
-                problem, note = "\n\n".join(said) or "The run could not be started.", ""
+                problem, note = "\n\n".join(warning for warning in said if warning not in uncommitted) or "The run could not be started.", ""
             else:
-                # started, but without code changed here and not committed: said in its details
-                problem, note = "", "\n\n".join(warning for warning in said if "not committed" in warning)
+                problem, note = "", "\n\n".join(uncommitted)
             try:
                 self.actionRunStartDone.emit(generation, token, runID, problem, note)
             except RuntimeError:

@@ -470,7 +470,7 @@ class pglActionRunner(HasTraits):
                 checkpointName = self.checkpointName or pipelineName
             else:
                 with pglMessages.collectWarnings() as warnings:
-                    pipeline = pglDatabase.loadPipeline(self.pipeline, settings=profile)
+                    pipeline, first = pglDatabase.loadPipeline(self.pipeline, settings=profile), 0
                 if pipeline is None:
                     pglMessages.warning(f"The run did not start: pipeline {self.pipeline!r} could not be loaded. " + (warnings[-1] if warnings else ""))
                     return None
@@ -528,13 +528,14 @@ class pglActionRunner(HasTraits):
         missing = [tool for tool in needed if tool not in tools]
         if not missing: return None
         labels = self._toolLabels(missing)
-        parts = [f"{label} (which {self._joinWords(needed[tool])} {'runs' if len(needed[tool]) == 1 else 'run'})" for tool, label in zip(missing, labels)]
-        return f"{self._joinWords(parts)} {'is' if len(parts) == 1 else 'are'} not in {place}.{self._missingToolsAdvice(list(needed), missing)}"
+        parts = [f"{label} (run by {self._joinWords(needed[tool])})" for tool, label in zip(missing, labels)]
+        return f"{place}, which does not have {self._joinWords(parts, 'or')}.{self._missingToolsAdvice(list(needed), missing)}"
 
     # =====================================================================
     def _toolsThere(self):
-        """The external tools where runs run, if known before a run starts: (tool names, where, in words), else None (here: runners
-        that install tools, which each step checks as it runs). pglActionRunnerSherlock: its container's."""
+        """The external tools where runs run, if known before a run starts: (tool names, a sentence's start naming the action runner
+        and where it runs them, e.g. "The action runner 'Sherlock' runs pipelines on Sherlock in the container 'PGL'"), else None
+        (here: runners that install tools, which each step checks as it runs). pglActionRunnerSherlock: its container's."""
         return None
 
     # =====================================================================
@@ -556,10 +557,10 @@ class pglActionRunner(HasTraits):
 
     # =====================================================================
     @staticmethod
-    def _joinWords(words):
-        """Words joined as a list in a sentence: "a", "a and b", "a, b and c"."""
+    def _joinWords(words, conjunction="and"):
+        """Words joined as a list in a sentence: "a", "a and b", "a, b and c" (or another conjunction, e.g. "or")."""
         words = list(words)
-        return " and ".join(words) if len(words) < 3 else ", ".join(words[:-1]) + " and " + words[-1]
+        return f" {conjunction} ".join(words) if len(words) < 3 else ", ".join(words[:-1]) + f" {conjunction} " + words[-1]
 
     # =====================================================================
     @staticmethod
@@ -1597,8 +1598,10 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
     # =====================================================================
     # This computer's commit
     # =====================================================================
-    # when the uncommitted files were last warned about, by (commit, files)
+    # when the uncommitted files were last warned about, by (commit, files); and the words that warning is told apart by (the database
+    # viewer keeps it out of why a run did not start, which it never is, and puts it in the details of one that did)
     _uncommittedWarned = {}
+    UNCOMMITTED_WARNING = "has PGL files that are not yet committed to the repository"
 
     @classmethod
     def _localCommit(cls, *, warn=False):
@@ -1617,7 +1620,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
             if changed and time.monotonic() - pglActionRunnerSSH._uncommittedWarned.get((commit, listed), -1e9) > 300:
                 pglActionRunnerSSH._uncommittedWarned[(commit, listed)] = time.monotonic()
                 # the files, comma separated, set apart by a blank line before and after
-                pglMessages.warning(f"The computer you are working on ({socket.gethostname()}) has PGL files that are not yet committed to the repository:\n\n{listed}\n\n"
+                pglMessages.warning(f"The computer you are working on ({socket.gethostname()}) {cls.UNCOMMITTED_WARNING}:\n\n{listed}\n\n"
                                     f"Runs on other computers use the last commit ({commit[:7]}), so they do not have these changes. "
                                     "If these are required to run the actions in this pipeline, you will need to commit and push the changes to the PGL GitHub repository.", level=1)
         return commit
@@ -2346,25 +2349,24 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     def _toolsThere(self):
         """The tools of the container the run runs in, as its image for the run's commit was built (_imageTools)."""
         tools = self._imageTools(self._commit, self.container) if self._commit else self.containerTools(self.container)
-        return tools, f"the container this runner's runs run in on Sherlock ({self.container!r})"
+        return tools, f"The action runner {self.runnerName or self.PLACE_NAME!r} runs pipelines on Sherlock in the container {self.container!r}"
 
     # =====================================================================
     def _missingToolsAdvice(self, needed, missing):
-        """The containers that have all the tools the run needs, to choose instead (then Setup, which downloads it); else Make
-        container, or, for a tool no container can have (one container/Dockerfile cannot install: MATLAB, which is licensed), another
-        kind of runner (as _toolAdvice says for each tool)."""
+        """Where to go: Action runners, to set up an action runner whose container has the tools the run needs that not every container
+        has (naming those that do), or, for a tool no container can have (one container/Dockerfile cannot install: MATLAB, which is
+        licensed), one that runs on another computer."""
+        where = "In Action runners (in the database viewer, or pgl.actionRunnerSettings())"
         try: installable = set(self._environmentDefinition().RUNNER_TOOLS) | set(self.ENVIRONMENT_TOOLS)
         except Exception: installable = None
         impossible = [tool for tool in missing if installable is not None and tool not in installable]
         if impossible:
-            labels = self._joinWords(self._toolLabels(impossible))
-            return f" {labels} cannot be put in Sherlock's containers{' (MATLAB is licensed)' if 'matlab' in impossible else ''}: run this pipeline with another runner, e.g. on this computer."
-        having = [name for name, entry in self.containers().items() if name != self.container and set(needed) <= set(entry["tools"])]
-        them = "it" if len(missing) == 1 else "them"
-        others = " and the pipeline's other tools" if len(needed) > len(missing) else ""
-        if having:
-            return f" {self._joinWords(repr(name) for name in having)} {'has' if len(having) == 1 else 'have'} {them}{others}: choose it (Container, in the runner's settings), then Setup."
-        return f" No container has {them}{others}: make one (Make container, in the runner's settings), choose it as the runner's Container, then Setup."
+            licensed = " (MATLAB is licensed)" if "matlab" in impossible else ""
+            return f" {self._joinWords(self._toolLabels(impossible))} cannot be put in a Sherlock container{licensed}. {where}, choose or set up an action runner on another computer, such as this one."
+        wanted = [tool for tool in needed if tool not in self.ENVIRONMENT_TOOLS]
+        having = [name for name, entry in self.containers().items() if set(needed) <= set(entry["tools"])]
+        named = f" ({self._joinWords(repr(name) for name in having)} {'does' if len(having) == 1 else 'do'})" if having else ""
+        return f" {where}, set up an action runner whose container has {self._joinWords(self._toolLabels(wanted))}{named}."
 
     # =====================================================================
     @classmethod
