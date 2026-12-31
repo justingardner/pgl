@@ -3259,13 +3259,16 @@ class pglMRI(pglActionable, pglHelp):
         return stems if len(set(stems)) == len(stems) else list(roles)
 
     # =====================================================================
-    def _displayScan(self):
-        """The scan to show an ROI or an overlay placed in the canonical anatomy on when none is given (pglMRIROI.display,
-        pglMRIOverlay.display): the alignment scan (getAlignmentScan), else the first scan placed in the canonical anatomy, else 0."""
+    def _displayScan(self, fallback=None):
+        """The scan to show an ROI or an overlay on when none is given (pglMRIROI.display, pglMRIOverlay.display), the alignment anatomy:
+        the alignment scan (getAlignmentScan), else the first scan placed in the canonical anatomy, else fallback (e.g. the scan an
+        overlay was made on), else 0. (With surfaces, the viewer shows the surface view, pglVolumeViewer.choose.)"""
         index = self.getAlignmentScan()
         if index is not None: return index
         anatomy = self._canonicalAnatomyID()
-        return next((index for index, scan in enumerate(self.scans) if (scan.getCanonical() or {}).get("anatomyProductID") == anatomy and anatomy is not None), 0)
+        placed = next((index for index, scan in enumerate(self.scans) if (scan.getCanonical() or {}).get("anatomyProductID") == anatomy and anatomy is not None), None)
+        if placed is not None: return placed
+        return 0 if fallback is None else fallback
 
     # =====================================================================
     def getOverlays(self):
@@ -9702,9 +9705,9 @@ class pglMRIROI:
 
     # ========================================================================
     def display(self, scanNum=None):
-        """View: Show it on a scan in the PGL volume viewer, alone (no other ROIs or overlays offered) and drawn as it opens; the viewer
-        does not save its settings when closed, so viewer() opens as it did. scanNum: one of the session's scans, else the alignment scan
-        or the first scan placed in the canonical anatomy."""
+        """View: Show it in the PGL volume viewer, alone (no other ROIs or overlays offered), fully opaque: on the surfaces (the surface
+        view, both hemispheres) when the session has them, else on the alignment anatomy's slices. The viewer does not save its settings
+        when closed, so viewer() opens as it did. scanNum: the scan to open, else the alignment anatomy (pglMRI._displayScan)."""
         mri = self._askedMRI
         try:
             return mri._openVolumeViewer(mri._displayScan() if scanNum is None else scanNum, rois=mri._viewerROIs(only=[(self.group, self.name)]), overlays=[],
@@ -10095,7 +10098,7 @@ class pglMRIROI:
                 ("roi.getScanOverlap(scanNum)", "How much of each voxel the ROI accounts for (cortexShare, volumeShare)"),
                 (f"roi.getTransform(\"{'tkr' if self.roiType == 'vertices' else 'roi'}2scan\", scanNum)", "A transform from the ROI's space to the scan's voxels")]
         uses += [("session.mri.getDataMatrix(scanNum).data.isel(voxel=roi.getMask(scanNum).reshape(-1))", "The scan's data in the ROI's voxels (voxel × volume)"),
-                 ("roi.display()", "Show it in the volume viewer (display(scanNum) on another scan)")]
+                 ("roi.display()", "Show it in the volume viewer: on the surfaces, else on the alignment anatomy")]
         uses += [("roi.getVertices()", "Its surface vertices, by hemisphere"), ("roi.getSurfacePoints()", "Its vertices at mid-cortical depth (canonical mm)")] if self.roiType == "vertices" else [("roi.coords", "Its voxels on its own grid")]
         pglHelp.printCommands(uses, more="roi.getScanCoords")
 
@@ -10237,11 +10240,11 @@ class pglMRIOverlay:
 
     # ========================================================================
     def display(self, scanNum=None):
-        """View: Show it over a scan in the PGL volume viewer, alone (no ROIs or other overlays offered) and drawn as it opens; the
-        viewer does not save its settings when closed, so viewer() opens as it did. scanNum: one of the session's scans, else the scan it
-        was made on (overlay2scan), else the alignment scan or the first scan placed in the canonical anatomy."""
-        if scanNum is None and self.checkpoint is None: scanNum = self._madeOn()
-        if scanNum is None: scanNum = self._mri._displayScan()
+        """View: Show it in the PGL volume viewer, alone (no ROIs or other overlays offered), fully opaque: on the surfaces (the surface
+        view, both hemispheres) when the session has them, else over the alignment anatomy's slices. The viewer does not save its
+        settings when closed, so viewer() opens as it did. scanNum: the scan to open, else the alignment anatomy (pglMRI._displayScan;
+        the scan it was made on when there is none)."""
+        if scanNum is None: scanNum = self._mri._displayScan(fallback=self._madeOn() if self.checkpoint is None else None)
         key = f"{self.productID}/{self.role}"
         try:
             return self._mri._openVolumeViewer(scanNum, rois=[], overlays=self._mri._viewerOverlays(only=[key]), chooseOverlay=key, remember=False)
@@ -10270,7 +10273,7 @@ class pglMRIOverlay:
                                ("overlay.getScanData(scanNum)[roi.getMask(scanNum)]", "Its values in an ROI's voxels"),
                                ("overlay.getScanData(scanNum).reshape(-1)", "One value per voxel of session.mri.getDataMatrix(scanNum)"),
                                ("overlay.getData()", "Its values on its own grid"),
-                               ("overlay.display()", "Show it over a scan in the volume viewer (display(scanNum) for another scan)"),
+                               ("overlay.display()", "Show it in the volume viewer: on the surfaces, else over the alignment anatomy"),
                                ("overlay.product", "The product holding it (its print() lists what else it holds)")], more="overlay.getScanData")
 
 

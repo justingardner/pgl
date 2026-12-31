@@ -6090,25 +6090,33 @@ class pglVolumeViewer(QDialog):
     # =====================================================================
     def choose(self, *, overlay=None, rois=None):
         """Draw a product's overlay (overlay: its key, product ID/role, as pglMRI._viewerOverlays gives it) and only the ROIs named in
-        rois (group.name, ignoring case), turning on their drawing in the slice views: what pglMRI.viewer's overlay= and rois= open
-        it with (pglMRIOverlay.display, pglMRIROI.display). Returns what it does not have, e.g. ["ROI benson.V9"]."""
-        missing = []
+        rois (group.name, ignoring case), fully opaque, turning on their drawing in the slice views; and, when there are surfaces, show
+        the surface view, both hemispheres colored by them alone, fully opaque (else the scan's slices): what pglMRIOverlay.display
+        and pglMRIROI.display open it with. Returns what it does not have, e.g. ["ROI benson.V9"]."""
+        missing, drawnROIs, drawnOverlay = [], False, False
         if rois is not None:
             wanted = [str(key) for key in rois]
             indices = [index for index in range(len(self.rois)) if self.roiKey(index).lower() in {key.lower() for key in wanted}]
             found = {self.roiKey(index).lower() for index in indices}
             missing += [f"ROI {key}" for key in wanted if key.lower() not in found]
             if indices:
-                self.sliceShown["rois"] = True
+                self.sliceShown["rois"], drawnROIs = True, True
                 self.setROIsShown(indices)
+                self.setROIOpacity(1.0)
                 self.roiPanel.choose(min(indices))
         if overlay is not None:
             index = next((index for index, entry in enumerate(self.productOverlays) if entry.get("key") == overlay), None)
             if index is None: missing.append(f"overlay {overlay}")
             else:
-                self.sliceShown["overlay"] = True
+                self.sliceShown["overlay"], drawnOverlay = True, True
                 self.setOverlayChoice(("product", index))
+                self.setOverlayAlpha(1.0)
         self.syncSliceColoring()
+        # the surface view, when there are surfaces: both hemispheres, colored by what was chosen alone, fully opaque
+        if (drawnROIs or drawnOverlay) and self.modeAvailable("surface"):
+            self.surfaceViewControls.setState({"hemisphere": "both", "rois": drawnROIs, "overlay": drawnOverlay, "roiAlpha": 1.0, "overlayAlpha": 1.0})
+            self.setMode("surface", chosen=False)
+            self.surfaceViewChanged()
         return missing
 
     # =====================================================================
