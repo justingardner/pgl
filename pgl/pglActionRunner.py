@@ -896,8 +896,10 @@ class pglActionRunner(HasTraits):
         checkCommand.add_argument("--connection", default=None, help=connectionHelp)
         checkCommand.add_argument("--out", required=True, help="where to write what was found (JSON)")
         checkCommand.add_argument("--detach", action="store_true", help="check in a process of its own (on macOS, in the desktop session, where the keychain is)")
+        setupCommand = commands.add_parser("setup", help="set up where runs run, as pglActionRunnerSettings.setup() does, in this process (it starts this)")
+        setupCommand.add_argument("stem", help="the Setup's files, without their endings (see pglActionRunnerSettings._setupFiles)")
         arguments = parser.parse_args(argv)
-        connection = sys.stdin.readline() if arguments.connection == "-" else cls._takeConnectionFile(arguments.connection) if arguments.connection else None
+        connection = sys.stdin.readline() if getattr(arguments, "connection", None) == "-" else cls._takeConnectionFile(arguments.connection) if getattr(arguments, "connection", None) else None
         if arguments.command == "launch":
             return 0 if pglActionRunnerLocal._startHere(arguments.runID, arguments.settingsName, connection=connection) else 1
         if arguments.command == "check" and arguments.detach:
@@ -914,6 +916,7 @@ class pglActionRunner(HasTraits):
             matplotlib.use("Agg")
         except Exception:
             pass
+        if arguments.command == "setup": return pglActionRunnerSettings._runSetupProcess(arguments.stem)
         settings = cls._receiveConnection(connection) if connection else None
         if arguments.command == "check":
             found = cls._checkHere(arguments.settingsName, settings=settings)
@@ -1622,7 +1625,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         wanted = cls._environmentStamp(commit)
         if not facts.get("env"):
             pglMessages.print(f"Making the runs' environment on {host} in {cls._runnerPath(facts, 'envs/' + cls._environmentName(commit))} (a few GB; this takes 10-30 minutes).")
-            if cls._remoteJob(host, cls._environmentScript(commit), [commit, wanted], "Making the environment") != 0: return False
+            if cls._remoteJob(host, cls._environmentScript(commit), [commit, wanted], "Making the environment", resume={"rebuild": commit}) != 0: return False
             # the checkout's native extensions (macOS) are built with the environment's Python
             cls._readyCommit(host, commit, cls._remoteFacts(host, commit), rebuild=True)
         pglMessages.print(f"Checking the database and tools on {host} …")
@@ -2504,36 +2507,50 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -m pgl.pglActionRunner
 
     # =====================================================================
     @classmethod
-    def _remoteJob(cls, host, script, arguments, label, *, onOutput=None, onPoll=None):
+    def _remoteJob(cls, host, script, arguments, label, *, onOutput=None, onPoll=None, resume=None):
         """Run a long script on the other computer in a process of its own (it goes on if this connection drops), showing its output
         here as it goes (and giving each line to onOutput; onPoll is called each time it is asked after, and may raise to stop following
-        it); returns its exit status (None if this stopped following it, e.g. Ctrl-C: it goes on there)."""
+        it); returns its exit status (None if this stopped following it, e.g. Ctrl-C: it goes on there). In a Setup, the job is noted
+        (_noteSetupJob, with resume: what to do once it ends), so the next Setup follows it if this one is killed while it goes on."""
         token = f"{os.getpid()}-{int(time.time() * 1000)}"
-        jobs = f"{cls.REMOTE_HOME}/jobs"
         delimiter = "PGL_JOB_SCRIPT_END"
         if delimiter in script: raise ValueError(f"A job script must not contain {delimiter}.")
         # the job's script is written there (a here-document), then run by a process of its own that records its exit status
         start = cls._remotePrelude + 'mkdir -p "$runner/jobs"; job="$runner/jobs/$1"; shift\n' + \
                 f"cat > \"$job.sh\" <<'{delimiter}'\n{script}\n{delimiter}\n" + \
-                'nohup /bin/sh -c \'/bin/sh "$0.sh" "$@" > "$0.log" 2>&1; echo $? > "$0.status"\' "$job" "$@" < /dev/null > /dev/null 2>&1 &\necho started\n'
+                'nohup /bin/sh -c \'/bin/sh "$0.sh" "$@" > "$0.log" 2>&1; echo $? > "$0.status"\' "$job" "$@" < /dev/null > /dev/null 2>&1 &\necho "started $!"\n'
         result = cls._remote(host, start, [token, *arguments], timeout=120)
         if "started" not in result.stdout:
             pglMessages.warning(f"{label} could not start on {host}: {(result.stderr or result.stdout).strip()}")
             return None
-        pglMessages.print(f"{label} on {host} (its log: ~/{jobs}/{token}.log there) …")
+        pid = result.stdout.split("started", 1)[1].split()[0] if result.stdout.split("started", 1)[1].split() else ""
+        cls._noteSetupJob({"kind": "ssh", "host": host, "token": token, "pid": pid, "label": label, **(resume or {})})
+        pglMessages.print(f"{label} on {host} (its log: ~/{cls.REMOTE_HOME}/jobs/{token}.log there) …")
+        return cls._followRemoteJob(host, token, pid, label, onOutput=onOutput, onPoll=onPoll)
+
+    # =====================================================================
+    @classmethod
+    def _followRemoteJob(cls, host, token, pid, label, *, onOutput=None, onPoll=None):
+        """Follow a job _remoteJob started (its log from the start, its process pid there), until it ends: see _remoteJob."""
+        jobs = f"{cls.REMOTE_HOME}/jobs"
         # the log's last lines, shown again with a failure so why is right there
         import collections
         tail = collections.deque(maxlen=cls.FAILED_LOG_LINES)
-        offset, reader = 0, cls._remotePrelude + 'job="$runner/jobs/$1"; cat "$job.status" 2>/dev/null; echo "--pgl--"; tail -c +"$2" "$job.log" 2>/dev/null'
+        # whether its process is still there is asked before its exit status, which it records before it ends (so one that ended is
+        # never taken for one that stopped without finishing)
+        offset = 0
+        reader = cls._remotePrelude + 'job="$runner/jobs/$1"; [ -n "$3" ] && kill -0 "$3" 2>/dev/null && echo RUNNING; echo "--pgl-state--"; cat "$job.status" 2>/dev/null; echo "--pgl--"; tail -c +"$2" "$job.log" 2>/dev/null; true'
         try:
             while True:
                 time.sleep(5)
                 if onPoll is not None: onPoll()
                 try:
-                    answer = cls._remote(host, reader, [token, str(offset + 1)], timeout=60)
+                    answer = cls._remote(host, reader, [token, str(offset + 1), pid or ""], timeout=60)
                 except Exception:
                     continue  # the connection dropped: the job goes on there; ask again
-                status, _, output = answer.stdout.partition("--pgl--\n")
+                if answer.returncode != 0 or "--pgl--" not in answer.stdout: continue  # not answered: ask again
+                head, _, output = answer.stdout.partition("--pgl--\n")
+                state, _, status = head.partition("--pgl-state--\n")
                 if output:
                     offset += len(output.encode("utf-8"))
                     for line in output.splitlines(): pglMessages.print(f"  {host}: {line.rstrip()}")
@@ -2541,14 +2558,46 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -m pgl.pglActionRunner
                     tail.extend(line.split("\r")[-1].rstrip() for line in output.splitlines() if line.strip())
                     if lines and onOutput is not None: onOutput(lines[-1])
                 if status.strip():
-                    code = int(status.strip())
+                    code = int(status.strip()) if status.strip().lstrip("-").isdigit() else 1
+                    cls._noteSetupJob(None)
                     # a failure as a warning (red in a window), what happened on its own line
                     if code == 0: pglMessages.print(f"{label} on {host}: done.")
                     else: pglMessages.warning(f"{label} on {host} failed (exit status {code}).\n\n" + cls._logEnd(tail, f"~/{jobs}/{token}.log", host))
                     return code
+                if pid and "RUNNING" not in state:
+                    cls._noteSetupJob(None)
+                    pglMessages.warning(f"{label} on {host} stopped without finishing (it was killed, or {host} restarted).\n\n" + cls._logEnd(tail, f"~/{jobs}/{token}.log", host))
+                    return 1
         except KeyboardInterrupt:
             pglMessages.print(f"Stopped following it here; it goes on on {host} (log ~/{jobs}/{token}.log). Run setup() again once it has finished.")
             return None
+
+    # =====================================================================
+    # Setup's status file, in the process Setup runs in (pglActionRunnerSettings._runSetupProcess); None elsewhere
+    _setupStatusPath = None
+
+    @classmethod
+    def _noteSetupJob(cls, note):
+        """In a Setup's process, record the job on the other computer it now waits for (note: what _followNotedJob needs to follow it),
+        or that it waits for none (None), in its status file, so the next Setup follows that job if this one dies while it goes on."""
+        path = pglActionRunnerSSH._setupStatusPath
+        if path is None: return
+        status = pglActionRunnerSettings._readSetupStatus(path)
+        status["remoteJob"] = note
+        pglActionRunnerSettings._writeSetupStatus(path, status)
+
+    # =====================================================================
+    @classmethod
+    def _followNotedJob(cls, note):
+        """Follow a job the last Setup noted (_noteSetupJob) and was killed while it went on, until it ends, then do what was to follow it
+        (note's rebuild: the checkout's native extensions, once the environment is made). Returns its exit status."""
+        host, label = note.get("host"), note.get("label") or "A job"
+        pglMessages.print(f"The last Setup stopped while {label[0].lower() + label[1:]} was going on on {host}: following it until it ends …")
+        code = cls._followRemoteJob(host, note.get("token"), note.get("pid") or "", label)
+        if code == 0 and note.get("rebuild"):
+            commit = note["rebuild"]
+            cls._readyCommit(host, commit, cls._remoteFacts(host, commit), rebuild=True)
+        return code
 
     # =====================================================================
     # how many of a failed job's last log lines its warning shows again
@@ -3466,10 +3515,21 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" ${partition:+--partition="
             return None
         log, place = f"~/{cls.REMOTE_HOME}/jobs/{token}.log", cls._clusterName(host)
         what = f"process {jobID} on the login node" if onLogin else f"Slurm job {jobID}"
+        cls._noteSetupJob({"kind": "slurm", "host": host, "token": token, "jobID": jobID, "onLogin": bool(onLogin), "label": label})
         pglMessages.print(f"{label}: " + (f"{what}" if onLogin else f"{what} (partition {partition or 'the default'}, at most {time})") + f"; its log is {log} on {place}. Checking on it once a minute …")
+        return cls._followSlurmJob(host, token, jobID, label, onLogin=onLogin)
+
+    # =====================================================================
+    @classmethod
+    def _followSlurmJob(cls, host, token, jobID, label, *, onLogin=False):
+        """Follow a job _slurmJob started (its log from the start), until it ends: see _slurmJob."""
+        import time as clock
+        log, place = f"~/{cls.REMOTE_HOME}/jobs/{token}.log", cls._clusterName(host)
+        what = f"process {jobID} on the login node" if onLogin else f"Slurm job {jobID}"
         # the job's state: Slurm's, or (on the login node) RUNNING while its process is
         state = 'kill -0 "$2" 2>/dev/null && echo RUNNING' if onLogin else 'squeue -h -j "$2" -o %T 2>/dev/null'
-        reader = cls._remotePrelude + f'job="$runner/jobs/$1"; cat "$job.status" 2>/dev/null; echo "--pgl-state--"; {state}; echo "--pgl--"; tail -c +"$3" "$job.log" 2>/dev/null'
+        # (its state asked before its exit status, which is recorded before it ends, so one that ended is never taken for one that stopped)
+        reader = cls._remotePrelude + f'job="$runner/jobs/$1"; {state}; echo "--pgl-state--"; cat "$job.status" 2>/dev/null; echo "--pgl--"; tail -c +"$3" "$job.log" 2>/dev/null; true'
         offset, said = 0, None
         # the log's last lines, shown again with a failure so why is right there
         import collections
@@ -3481,8 +3541,9 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" ${partition:+--partition="
                     answer = cls._remote(host, reader, [token, jobID, str(offset + 1)], timeout=60)
                 except Exception:
                     continue  # the connection dropped: the job goes on there; ask again
+                if answer.returncode != 0 or "--pgl--" not in answer.stdout: continue  # not answered: ask again
                 head, _, output = answer.stdout.partition("--pgl--\n")
-                status, _, state = head.partition("--pgl-state--\n")
+                state, _, status = head.partition("--pgl-state--\n")
                 status, state = status.strip(), state.strip()
                 if output:
                     offset += len(output.encode("utf-8"))
@@ -3496,16 +3557,28 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" ${partition:+--partition="
                     said = state
                 if status:
                     code = int(status) if status.lstrip("-").isdigit() else 1
+                    cls._noteSetupJob(None)
                     # a failure as a warning (red in a window), what happened on its own line
                     if code == 0: pglMessages.print(f"{label}: done.")
                     else: pglMessages.warning(f"{label} failed (exit status {code}).\n\n" + cls._logEnd(tail, log, place))
                     return code
                 if not state:
+                    cls._noteSetupJob(None)
                     pglMessages.print(f"{label}: {what} ended without finishing (" + ("stopped or killed" if onLogin else "stopped at its time limit, cancelled, or failed") + f"): see {log} on {place}.")
                     return 1
         except KeyboardInterrupt:
             pglMessages.print(f"Stopped following it here; {what} goes on on {place} (log {log}). Run Setup again once it has finished.")
             return None
+
+    # =====================================================================
+    @classmethod
+    def _followNotedJob(cls, note):
+        """Follow a job the last Setup noted (_noteSetupJob) and was killed while it went on (a Slurm job, or a download on the login
+        node), until it ends. Returns its exit status."""
+        if note.get("kind") != "slurm": return super()._followNotedJob(note)
+        host, label = note.get("host"), note.get("label") or "A job"
+        pglMessages.print(f"The last Setup stopped while {label[0].lower() + label[1:]} was going on on {cls._clusterName(host)}: following it until it ends …")
+        return cls._followSlurmJob(host, note.get("token"), note.get("jobID"), label, onLogin=bool(note.get("onLogin")))
 
     # =====================================================================
     # Checking and setting up the cluster
@@ -3854,7 +3927,7 @@ class pglActionRunnerSettings(pglTraitSettings):
 
     A computer reached without an SSH key (Sherlock always) needs its login password: Store in keychain logs in with it (approving
     Duo, for Sherlock or a Slurm cluster with Duo ticked) and saves it in this computer's keychain, never in these settings. Verify checks the place is ready for
-    runs, and Setup makes or installs what is missing there (asking first), each in a window that shows what they find.
+    runs, and Setup makes or installs what is missing there (in a process of its own, which pressing Setup again shows), each in a window that shows what they find.
     """
     # its dialog comes in front but does not stay there (nor do the logs and prompts opened from it), so other windows can be brought
     # in front of them (_pglTraitsDialog)
@@ -3892,7 +3965,7 @@ class pglActionRunnerSettings(pglTraitSettings):
     # the database Verify and Setup check with (and, for SSH with no computer given, whose server runs run on); runs use the database they are started from
     databaseSettings = Unicode("", section="Verify and Setup", choicesFunction="databaseSettingsChoices", choicesOn=["runsOn"], traitDisplayName="Database", help="The database Verify and Setup check runs can reach from there: its server and files (and, for Sherlock, that a run can log in to it). For another computer or a cluster, only a database reached over SSH (databasePath ssh://...) can be reached, so only those are listed. For SSH with no Computer given, runs run on this database's server. Runs themselves always use the database they are started from")
     verifyButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="verify", resultLabels=["Ready for runs", "Not ready for runs: press Setup to fix what it can"], traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
-    setupButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="setup", resultLabels=["Ready for runs", "Still not ready for runs: see the red lines above"], traitDisplayName="Setup", help="Make or install what runs need there (asking before each change), then Verify, in a window that shows what it does")
+    setupButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="setup", resultLabels=["Ready for runs", "Still not ready for runs: see the red lines above"], labelFunction="setupButtonLabel", closeAsks=False, traitDisplayName="Setup", help="Make or install what runs need there, then Verify, in a window that shows what it does. It runs in a process of its own, so closing the window or the database viewer does not stop it; while it runs, this button says Show setup and shows it again")
 
     # =====================================================================
     @classmethod
@@ -4297,13 +4370,270 @@ class pglActionRunnerSettings(pglTraitSettings):
         if self.runsOn == self.LOCAL: return pglActionRunnerLocal.verify(settingsName)
         return self.runnerClass().verify(self.runnerHost(settingsName), settingsName, **self._checkOptions())
 
+    ################################################################
+    # Setup, in a process of its own: it goes on when the window showing it, the database viewer or the notebook that started it
+    # closes, and pressing Setup (or setup()) again shows it rather than starting another. Its files, in ~/.pgl/setup, are named for
+    # where it sets up (_setupFiles): its output (.log), its status (.json: state, when it started, whether it ended ready, and the job
+    # on the other computer it waits for, if any), the settings it was started with (.settings.json), and a lock (.lock) the process
+    # holds while it lives, which the system lets go of however it ends (killed, crashed, the computer restarted), so a Setup that
+    # died is never taken for one still running.
+    ################################################################
+    # how long a Setup just started may take to hold its lock before it is taken to have failed to start, and how often its output is read
+    SETUP_START_SECONDS, SETUP_READ_SECONDS = 60, 1.0
+    # lines its output marks something someone must do now with (pglMessages.attention, e.g. approve a Duo push), and its end
+    SETUP_ATTENTION, SETUP_ATTENTION_END = "PGL-ATTENTION: ", "PGL-ATTENTION-END"
+    # starting Setups one at a time in this program, so two presses do not both start one
+    _setupStarting = threading.Lock()
+
     # =====================================================================
     def setup(self, ask=True):
-        """Make or install what runs need where they run, without asking (ask is accepted, as before, but not used), then verify (see
-        the runner's setup()). Returns whether it is ready."""
+        """Make or install what runs need where they run, without asking (pressing Setup is asking; ask is accepted, as before, but not
+        used), then verify (see the runner's setup()), in a process of its own, printing its output as it goes. A Setup already running
+        for the same place is shown (its output from its start), not started again. It goes on if this stops following it (Ctrl-C, or
+        closing the window showing it, or the database viewer). Returns whether it is ready (None if this stopped following it)."""
+        try:
+            files = self._startSetup()
+            if files is None:
+                # (no computer to set up: the runner's setup() says why)
+                settingsName = self._checkWith()
+                return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, **self._checkOptions())
+            return self._followSetup(files)
+        except KeyboardInterrupt:
+            pglMessages.print("\nStopped following Setup here; it goes on. setup() (or Setup in the runner's settings) shows it again.")
+            return None
+        except Exception as error:
+            pglMessages.warning(f"Setup could not be started or followed: {pglMessages.formatError(error)}")
+            return False
+
+    # =====================================================================
+    def setupRunning(self):
+        """Whether a Setup (setup()) is running for the place these settings run on, e.g. one started earlier from the database viewer."""
+        try:
+            # (its files worked out again only when what names them changes: the Setup button asks every few seconds)
+            key = (self.runsOn, self.host, self.username, self.databaseSettings)
+            cached = self.__dict__.get("_setupFilesCache")
+            if cached is None or cached[0] != key:
+                cached = (key, self._setupFiles(warn=False))
+                self.__dict__["_setupFilesCache"] = cached
+            files = cached[1]
+            return files is not None and self._setupState(files)[0] in ("running", "starting")
+        except Exception:
+            return False
+
+    # =====================================================================
+    def setupButtonLabel(self):
+        """The Setup button's label (its labelFunction): Show setup while a Setup is running for this place, which pressing it shows."""
+        return "Show setup" if self.setupRunning() else "Setup"
+
+    # =====================================================================
+    def _setupFiles(self, *, warn=True):
+        """The files of the Setup for the place these settings run on (see above), named for the kind of runner and its computer (this
+        computer's name for runs here): {"stem", "output", "status", "settings", "lock", "where"}. None when it has no computer (SSH with
+        no database server known, Slurm with no login node given)."""
+        host = self.runnerHost(self._checkWith(), warn=warn) if self.runsOn != self.LOCAL else None
+        if self.runsOn != self.LOCAL and not host: return None
+        where = host or "this computer"
+        stem = pglActionRunnerSettings._setupFolder() / re.sub(r"[^A-Za-z0-9@._-]+", "-", f"{self.runsOn}-{host or socket.gethostname()}")
+        return dict(pglActionRunnerSettings._setupPaths(stem), where=where)
+
+    # =====================================================================
+    @staticmethod
+    def _setupFolder():
+        return Path.home() / ".pgl" / "setup"
+
+    # =====================================================================
+    @staticmethod
+    def _setupPaths(stem):
+        """A Setup's files from their common stem (see _setupFiles)."""
+        stem = Path(stem)
+        return {"stem": stem, "output": stem.with_name(stem.name + ".log"), "status": stem.with_name(stem.name + ".json"),
+                "settings": stem.with_name(stem.name + ".settings.json"), "lock": stem.with_name(stem.name + ".lock")}
+
+    # =====================================================================
+    @staticmethod
+    def _readSetupStatus(path):
+        """A Setup's status (a dict; {} if there is none, or it cannot be read)."""
+        try:
+            status = json.loads(Path(path).read_text(encoding="utf-8"))
+            return status if isinstance(status, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    # =====================================================================
+    @staticmethod
+    def _writeSetupStatus(path, status):
+        """Write a Setup's status whole (a file beside it, then renamed over it), so it is never read half written."""
+        path = Path(path)
+        temporary = path.with_name(path.name + f".{os.getpid()}.partial")
+        temporary.write_text(json.dumps(status, default=str), encoding="utf-8")
+        temporary.replace(path)
+
+    # =====================================================================
+    @staticmethod
+    def _setupLockHeld(files, status):
+        """Whether a Setup's process is alive: it holds its lock (or, where there are no such locks, its process is there)."""
+        try:
+            import fcntl
+        except ImportError:
+            try:
+                import psutil
+                return bool(status.get("pid")) and psutil.pid_exists(int(status["pid"]))
+            except Exception:
+                return False
+        try:
+            with open(files["lock"], "a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return True
+                fcntl.flock(handle, fcntl.LOCK_UN)
+                return False
+        except OSError:
+            return False
+
+    # =====================================================================
+    @classmethod
+    def _setupState(cls, files):
+        """(state, status) of a Setup: "running" (its process holds its lock), "starting" (just started, its process not yet there),
+        "finished" (it ended, its status saying how), "died" (it stopped without ending: killed, crashed, the computer restarted, or its
+        process never started), or None (there has been none)."""
+        status = cls._readSetupStatus(files["status"])
+        if not status: return None, status
+        if cls._setupLockHeld(files, status): return "running", status
+        if status.get("state") == "finished": return "finished", status
+        if status.get("state") == "starting" and time.time() - float(status.get("startedAt") or 0) < cls.SETUP_START_SECONDS: return "starting", status
+        return "died", status
+
+    # =====================================================================
+    def _startSetup(self):
+        """Start a Setup in a process of its own (python -m pgl.pglActionRunner setup, see _runSetupProcess), with these settings as they
+        are now (saved or not), unless one is running for the same place. Returns its files (_setupFiles), or None if it has no computer."""
+        with pglActionRunnerSettings._setupStarting:
+            files = self._setupFiles()
+            if files is None: return None
+            state, status = self._setupState(files)
+            if state in ("running", "starting"):
+                started = time.strftime("%H:%M", time.localtime(float(status.get("startedAt") or time.time())))
+                pglMessages.print(f"Setup is already running for {files['where']} (since {started}): what it has done so far, then as it goes.\n")
+                return files
+            files["stem"].parent.mkdir(parents=True, exist_ok=True)
+            files["settings"].write_text(self.toJSON(), encoding="utf-8")
+            files["output"].write_text("", encoding="utf-8")
+            # a job on the other computer the last Setup waited for when it died: this one follows it first
+            job = status.get("remoteJob") if state == "died" else None
+            self._writeSetupStatus(files["status"], {"state": "starting", "startedAt": time.time(), "runner": self.name, "runsOn": self.runsOn, "where": files["where"], "remoteJob": job})
+            command = [sys.executable, "-m", "pgl.pglActionRunner", "setup", str(files["stem"])]
+            pglActionRunnerLocal._startDetached(command, files["output"], dict(os.environ, PYTHONUNBUFFERED="1", MPLBACKEND="Agg"), what="Setup")
+            pglMessages.print("Setup runs in a process of its own, so it goes on if what shows it closes (this window, the database viewer, a notebook); pressing Setup (or setup()) again shows it.\n")
+            return files
+
+    # =====================================================================
+    def _followSetup(self, files):
+        """Print a Setup's output, from its start, as it goes, until it ends: its marks of something someone must do now (Duo) become
+        pglMessages.attention (shown in front, in a window), unless that already ended. Returns whether it ended ready (False if it died)."""
+        offset, pending, attention = 0, "", None
+
+        def show(text):
+            nonlocal pending, attention
+            lines = (pending + text).split("\n")
+            pending = lines.pop()
+            for index, line in enumerate(lines):
+                if line.startswith(self.SETUP_ATTENTION):
+                    message = line[len(self.SETUP_ATTENTION):]
+                    # one already ended (its end read with it, e.g. its output read again from the start): just said
+                    if self.SETUP_ATTENTION_END in lines[index + 1:]: print(message, flush=True)
+                    elif attention is None:
+                        attention = pglMessages.attention(message)
+                        attention.__enter__()
+                elif line == self.SETUP_ATTENTION_END:
+                    if attention is not None: attention.__exit__(None, None, None)
+                    attention = None
+                else: print(line, flush=True)
+
+        def read():
+            nonlocal offset
+            try:
+                with open(files["output"], "rb") as handle:
+                    handle.seek(offset)
+                    data = handle.read()
+            except OSError:
+                return
+            offset += len(data)
+            if data: show(data.decode("utf-8", errors="replace"))
+
+        try:
+            while True:
+                # how it is, then what it printed (so nothing printed before it ended is missed)
+                state, status = self._setupState(files)
+                read()
+                if state == "finished":
+                    if pending: show("\n")
+                    return bool(status.get("ready"))
+                if state in ("died", None):
+                    if pending: show("\n")
+                    started = status.get("state") == "running"
+                    if started: pglMessages.warning("Setup stopped without finishing (it was killed or crashed).\n\nPress Setup to start it again: it picks up where it stopped"
+                                                    + (", following what it was waiting for there first." if status.get("remoteJob") else "."))
+                    else: pglMessages.warning("Setup did not start.\n\nWhat it printed above says why, if anything. Press Setup to try again.")
+                    return False
+                time.sleep(self.SETUP_READ_SECONDS)
+        finally:
+            if attention is not None: attention.__exit__(None, None, None)
+
+    # =====================================================================
+    @classmethod
+    def _runSetupProcess(cls, stem):
+        """What the process a Setup runs in does (python -m pgl.pglActionRunner setup <stem>): hold its lock (or end at once, if another
+        Setup holds it), follow the job on the other computer the last Setup died waiting for (if any), then set up with the settings it
+        was started with (_setupHere), recording in its status how it ended. Returns the exit status."""
+        files = cls._setupPaths(stem)
+        handle = open(files["lock"], "a")
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            # (a moment, while a program checking whether a Setup runs holds it to find out)
+            for attempt in range(50):
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                return 0
+        status = cls._readSetupStatus(files["status"])
+        status.update(state="running", pid=os.getpid())
+        cls._writeSetupStatus(files["status"], status)
+        pglActionRunnerSSH._setupStatusPath = files["status"]
+        # warnings without the caller's name and not broken into lines (the window showing it wraps them); something to do now (Duo) marked
+        pglMessages.setThreadWidth(lambda: (100, 2.0), callerNames=False, wrap=False)
+
+        def attention(text):
+            sys.stdout.write(f"{cls.SETUP_ATTENTION}{' '.join(str(text).split())}\n")
+            sys.stdout.flush()
+            return lambda: (sys.stdout.write(f"{cls.SETUP_ATTENTION_END}\n"), sys.stdout.flush())
+        pglMessages.setAttentionHandler(attention)
+        ready = False
+        try:
+            settings = cls.fromJSON(files["settings"].read_text(encoding="utf-8"))
+            if status.get("remoteJob"): settings.runnerClass()._followNotedJob(status["remoteJob"])
+            ready = bool(settings._setupHere())
+        except Exception:
+            pglMessages.warning(f"Setup failed with an error.\n\n{traceback.format_exc()}")
+        finally:
+            status = cls._readSetupStatus(files["status"])
+            status.update(state="finished", finishedAt=time.time(), ready=ready)
+            cls._writeSetupStatus(files["status"], status)
+            sys.stdout.flush()
+        return 0 if ready else 1
+
+    # =====================================================================
+    def _setupHere(self):
+        """Set up, in this process (what Setup's process does; see setup()): the runner's setup(), then its verify(). Returns whether it is ready."""
         settingsName = self._checkWith()
-        if self.runsOn == self.LOCAL: return pglActionRunnerLocal.setup(settingsName, ask=ask)
-        return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, ask=ask, **self._checkOptions())
+        if self.runsOn == self.LOCAL: return pglActionRunnerLocal.setup(settingsName)
+        return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, **self._checkOptions())
 
     ################################################################
     # External tools where runs run: their status, verify, install and configure (pgl.externalTools() and the database viewer's

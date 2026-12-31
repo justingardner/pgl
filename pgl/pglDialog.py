@@ -531,6 +531,9 @@ class _pglRunOutputDialog(QDialog):
     other errors, which are shown as their message rather than a traceback. onFinished(ok) is
     called (in the GUI) when it is done.
 
+    closeAsks False: closing the window while it runs just stops showing it, without asking (e.g. Setup, which runs in a process of
+    its own and which pressing Setup again shows).
+
     closeCancels: closing the window while it runs cancels it, without asking (e.g. Check load): onFinished(None) is called at
     once (so the button that opened it can be pressed again), and what the function prints or returns from then on is ignored (it
     cannot be stopped mid-call, so it ends on its own, e.g. when its SSH command times out).
@@ -554,7 +557,7 @@ class _pglRunOutputDialog(QDialog):
     finished = Signal(object, str)
 
     # ================================================================
-    def __init__(self, parent, title, function, notice=None, resultLabels=None, onFinished=None, closeCancels=False):
+    def __init__(self, parent, title, function, notice=None, resultLabels=None, onFinished=None, closeCancels=False, closeAsks=True):
         super().__init__(parent)
         from PySide6.QtWidgets import QPlainTextEdit
         from PySide6.QtGui import QFontDatabase
@@ -593,7 +596,7 @@ class _pglRunOutputDialog(QDialog):
         layout.addLayout(row)
         self.title, self.running, self.placed, self.ownerAnimation = title, True, False, None
         self.resultLabels, self.onFinished, self.rejected = resultLabels, onFinished, False
-        self.closeCancels, self.cancelled = closeCancels, False
+        self.closeCancels, self.cancelled, self.closeAsks = closeCancels, False, closeAsks
         # the output's width in its font's columns, and an emoji's (for pglMessages), and the output not yet colored (a line not ended)
         self.columns, self.pending, self.block, self.started, self.function = (100, 2.0), "", None, False, function
         # a settings dialog stays on top of other windows, so this window must too, or it opens hidden behind it
@@ -898,7 +901,7 @@ class _pglRunOutputDialog(QDialog):
             if self.onFinished is not None:
                 try: self.onFinished(None)
                 except Exception as error: pglMessages.warning(f"Could not update the settings after cancelling {self.title} ({type(error).__name__}: {error}).", level=1)
-        elif self.running and not self.cancelled:
+        elif self.running and not self.cancelled and self.closeAsks:
             if not self._question(f"{self.title} is still running. Close the window anyway? It goes on, but its output is no longer shown."):
                 event.ignore()
                 return
@@ -1046,7 +1049,11 @@ class _pglTraitsDialog(QDialog):
     contingentOn), to say why, e.g. "Run (subjectID not set)". An action button
     with runFunction="method" runs that method of the settings as method(ask=...)
     in a window showing what it prints, leaving the dialog open; ask(question) asks
-    yes or no there, and a False result is shown as not ready. An action button
+    yes or no there, and a False result is shown as not ready (closeAsks=False:
+    closing that window while it runs does not ask first, e.g. for something that
+    goes on anyway). labelFunction="method" labels an action button as that method
+    of the settings says, asked every few seconds (e.g. Setup says Show setup while
+    one runs). An action button
     with clickFunction="method" calls that method of the settings (with no
     arguments) and leaves the dialog open, e.g. to open another dialog from it
     (if it returns True, it changed the settings, which are then shown again).
@@ -1115,6 +1122,8 @@ class _pglTraitsDialog(QDialog):
             self._checkButtons = []
             # buttons with disabledLabel metadata, shown while they are disabled (see _refreshContingencies)
             self._disabledLabelButtons = []
+            # buttons whose label a method of the settings gives (labelFunction metadata, see _refreshButtonLabels)
+            self._labelButtons = []
             # buttons at the bottom left (settings.buttons) enabled by a check of the settings (see _refreshCustomButtons)
             self._customButtonChecks = []
             self._checkSignal = _pglButtonCheckSignal()
@@ -2958,11 +2967,14 @@ class _pglTraitsDialog(QDialog):
                     return
                 # resultLabels (ok, failed): what the line at the bottom says, in green or red, when it is done
                 labels = trait.metadata.get("resultLabels")
-                window = _pglRunOutputDialog(self, button.text(), method, resultLabels=tuple(labels) if labels else None)
+                # (titled with the button's own name, whatever its label says now, e.g. Show setup; closeAsks False: closing it just stops showing it)
+                window = _pglRunOutputDialog(self, trait.metadata.get("traitDisplayName", traitName), method, resultLabels=tuple(labels) if labels else None,
+                                             closeAsks=bool(trait.metadata.get("closeAsks", True)))
                 window.setAttribute(Qt.WA_DeleteOnClose)
-                # what it did (e.g. installing something) can change what a status box shows
-                window.finished.connect(lambda *values: self._refreshStatusBoxes())
+                # what it did (e.g. installing something) can change what a status box shows, and a button's label
+                window.finished.connect(lambda *values: (self._refreshStatusBoxes(), self._refreshButtonLabels()))
                 window.show()
+                if self._labelButtons: QTimer.singleShot(2000, self, self._refreshButtonLabels)
                 return
             self._commit(settingsObject, traitName, True)
             self._onOk()
@@ -2982,6 +2994,15 @@ class _pglTraitsDialog(QDialog):
             self._valueButtons.append({"button": button, "owner": settingsObject, "valueTrait": valueTrait, "label": button.text(), "displayFormat": trait.metadata.get("displayFormat", "{}")})
             self._refreshValueButtons()
 
+        # labelFunction: a method of the settings giving its label (e.g. Show setup while a Setup runs), asked every few seconds
+        if trait.metadata.get("labelFunction"):
+            self._labelButtons.append({"button": button, "owner": settingsObject, "labelFunction": trait.metadata["labelFunction"]})
+            if getattr(self, "_labelTimer", None) is None:
+                self._labelTimer = QTimer(self)
+                self._labelTimer.timeout.connect(self._refreshButtonLabels)
+                self._labelTimer.start(self.LABEL_SECONDS * 1000)
+            QTimer.singleShot(0, self, self._refreshButtonLabels)
+
         # disabledLabel: shown while the button is disabled (e.g. by contingentOn), to say why
         if trait.metadata.get("disabledLabel"):
             self._disabledLabelButtons.append({"button": button, "label": button.text(), "disabledLabel": trait.metadata["disabledLabel"]})
@@ -2998,6 +3019,23 @@ class _pglTraitsDialog(QDialog):
         stateFunction = trait.metadata.get("stateFunction")
         if stateFunction:
             self._statusBoxes.append({"stateButton": button, "owner": settingsObject, "statusFunction": stateFunction, "statusOn": list(trait.metadata.get("stateOn", [])), "help": helpText, "generation": 0})
+
+    # ================================================================
+    # how often buttons with labelFunction metadata ask for their label (s)
+    LABEL_SECONDS = 3
+
+    def _refreshButtonLabels(self):
+        """Label each button with labelFunction metadata as that method of its settings (the profile shown, in a settings list) says."""
+        for entry in getattr(self, "_labelButtons", []):
+            owner = entry["owner"]
+            owner = object.__getattribute__(owner, "_target") if isinstance(owner, _RetargetableProxy) else owner
+            method = getattr(owner, entry["labelFunction"], None)
+            if not callable(method): continue
+            try:
+                label = method()
+            except Exception:
+                continue
+            if isinstance(label, str) and label and entry["button"].text() != label: entry["button"].setText(label)
 
     # ================================================================
     def _startButtonChecks(self):
@@ -5272,6 +5310,8 @@ class _pglTraitsDialog(QDialog):
         # buttons that say why they are disabled
         for entry in getattr(self, "_disabledLabelButtons", []):
             entry["button"].setText(entry["label"] if entry["button"].isEnabled() else entry["disabledLabel"])
+        # and buttons whose label their settings give (e.g. another profile shown, or another computer)
+        self._refreshButtonLabels()
         # dropdowns whose choices depend on what changed (choicesOn)
         for field in getattr(self, "_choiceFields", []): field["refill"]()
         # gray hints that depend on what changed
