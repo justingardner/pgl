@@ -7382,7 +7382,7 @@ class pglDatabaseViewer(QDialog):
                 if number not in self.volumeRequests: return
                 if len(scanIndices) > 1: self.volumeScanStarted.emit(number, position, name)
                 try:
-                    # the same as session.mri.display() opens (its file, name and transforms: pglMRI._viewerItem)
+                    # the same as session.mri.display() opens (its current data, its other stages for the Data dropdown, name and transforms: pglMRI._viewerItem)
                     items.append(mri._viewerItem(scanIndex))
                 except Exception as error:
                     self.volumesFetched.emit(number, None, f"Could not open MRI scan {scanIndex}: {pglMessages.formatError(error)}")

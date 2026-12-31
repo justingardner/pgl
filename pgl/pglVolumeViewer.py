@@ -37,6 +37,7 @@ Example:
 
 from collections import OrderedDict
 from functools import partial
+import html
 import math
 from pathlib import Path
 from threading import Thread
@@ -66,6 +67,34 @@ VIEW_AXES = {"sagittal": (0, 1, 2), "coronal": (1, 0, 2), "axial": (2, 0, 1)}
 VIEW_NAMES = ("sagittal", "coronal", "axial")
 # NIfTI transform codes
 XFORM_CODES = ((0, "0: unknown"), (1, "1: scanner"), (2, "2: aligned"), (3, "3: Talairach"), (4, "4: MNI"))
+
+
+class _pglFrameSelection:
+    """Some frames of an array-like (x, y, z, frame), e.g. a scan's acquisition with the volumes mriRemoveSteadyStateVolumes removed
+    left out (pglMRI._viewerItem's frames), indexed as _pglViewerVolume indexes its data: frames are read from the source only as
+    asked for (a NIfTI image's dataobj reads them from the file)."""
+
+    # =====================================================================
+    def __init__(self, data, frames):
+        self.source = data
+        self.frames = np.asarray(frames, dtype=np.int64)
+        self.shape = tuple(int(size) for size in data.shape[:3]) + (len(self.frames),)
+        self.dtype = getattr(data, "dtype", np.dtype(np.float32))
+
+    # =====================================================================
+    def __getitem__(self, key):
+        key = key if isinstance(key, tuple) else (key,)
+        if any(part is Ellipsis for part in key):
+            at = next(index for index, part in enumerate(key) if part is Ellipsis)
+            key = key[:at] + (slice(None),) * (4 - (len(key) - 1)) + key[at + 1:]
+        key = key + (slice(None),) * (4 - len(key))
+        spatial, chosen = key[:3], self.frames[key[3]]
+        if np.ndim(chosen) == 0: return np.asarray(self.source[spatial + (int(chosen),)])
+        if chosen.size == 0: return np.asarray(self.source[spatial + (slice(0, 0),)])
+        # the span of frames holding those chosen, read at once, then those chosen taken from it
+        first = int(chosen.min())
+        block = np.asarray(self.source[spatial + (slice(first, int(chosen.max()) + 1),)])
+        return block[..., chosen - first]
 
 
 class _pglViewerVolume:
@@ -113,6 +142,11 @@ class _pglViewerVolume:
         self._computedMaps = {}
         # transforms from this volume's voxels to named spaces, e.g. {"canonical": scan2canonical} (pglMRI._viewerItem), for showing ROIs
         self.spaces = {}
+        # a session scan's (fromItem): each frame's acquisition volume number (None: its index), the version of its data shown and
+        # those it has (pglMRI.getDataStages, the Data dropdown's), the volumes mriRemoveSteadyStateVolumes removed and whether they
+        # are shown, and a callable(stageID, includeDiscarded, progress) giving the item of another (None: it cannot switch)
+        self.volumeIndices, self.stageID, self.stages = None, None, []
+        self.discarded, self.includeDiscarded, self.loadStage = [], False, None
 
     # =====================================================================
     @classmethod
@@ -155,6 +189,58 @@ class _pglViewerVolume:
         details = {"dataType": str(header.get_data_dtype())}
         return cls(image.dataobj, name=name, qform=qform, sform=sform, qformCode=int(qformCode or 0), sformCode=int(sformCode or 0),
                    zooms=zooms[:3], trSeconds=trSeconds, path=path, details=details)
+
+    # =====================================================================
+    @classmethod
+    def fromItem(cls, item):
+        """A session scan's volume from its viewer item (pglMRI._viewerItem, or as a viewer in another process reads it: _readItems):
+        its raw acquisition's file (only its frames shown, when some are left out) or a replacement's lazy array (x, y, z, volume), with
+        the stages it can switch among."""
+        if item.get("view") is not None:
+            volume = cls.fromFile(item["view"], name=item["name"], sourcePath=item.get("source"), transforms=item.get("transforms"), spaces=item.get("spaces"))
+            if item.get("frames") is not None: volume.setData(_pglFrameSelection(volume.data, item["frames"]))
+        else:
+            transforms, data = item.get("transforms") or {}, item["data"]
+            qform, sform = transforms.get("qform"), transforms.get("sform")
+            qformCode, sformCode = (transforms.get("qformCode") or 0) if qform is not None else 0, (transforms.get("sformCode") or 0) if sform is not None else 0
+            # its voxel sizes, from the transform that places it
+            placing = sform if sform is not None and sformCode else qform if qform is not None else sform
+            zooms = tuple(np.sqrt((np.asarray(placing, dtype=float)[:3, :3] ** 2).sum(axis=0))) if placing is not None else None
+            volume = cls(data, name=item["name"], qform=qform, sform=sform, qformCode=qformCode, sformCode=sformCode, zooms=zooms,
+                         trSeconds=item.get("trSeconds"), path=item.get("bundle"), details={"dataType": str(getattr(data, "dtype", "float32"))})
+            volume.spaces = {space: np.asarray(matrix, dtype=float) for space, matrix in (item.get("spaces") or {}).items() if matrix is not None}
+        volume.volumeIndices = [int(index) for index in item["volumeIndices"]] if item.get("volumeIndices") is not None else None
+        volume.stageID, volume.stages = item.get("stageID"), [dict(stage) for stage in item.get("stages") or []]
+        volume.discarded, volume.includeDiscarded, volume.loadStage = list(item.get("discarded") or []), bool(item.get("includeDiscarded")), item.get("load")
+        return volume
+
+    # =====================================================================
+    def setData(self, data):
+        """Read the volume from data instead (an array-like of the same voxel grid), forgetting what was read from the old."""
+        shape = tuple(int(size) for size in data.shape)
+        self.data = data
+        self.shape = shape + (1,) * max(0, 3 - len(shape))
+        self.shape3, self.frameShape = self.shape[:3], self.shape[3:]
+        self.nFrames = int(np.prod(self.frameShape)) if self.frameShape else 1
+        self._frames.clear()
+        self._statistics, self._computedMaps = None, {}
+
+    # =====================================================================
+    def stageLabel(self):
+        """The readable name of the version of the data shown (pglMRI.getDataStages), or None for a volume not from a session."""
+        return next((stage["label"] for stage in self.stages if stage["stageID"] == self.stageID), None)
+
+    # =====================================================================
+    def volumeNumber(self, frameIndex):
+        """A frame's acquisition volume number (removed volumes are left out of the frames), else its index."""
+        if self.volumeIndices is not None and 0 <= frameIndex < len(self.volumeIndices): return int(self.volumeIndices[frameIndex])
+        return int(frameIndex)
+
+    # =====================================================================
+    def frameOfVolume(self, number):
+        """The frame showing an acquisition volume number (volumeNumber), else the nearest."""
+        if self.volumeIndices is None: return int(min(max(number, 0), self.nFrames - 1))
+        return int(np.argmin(np.abs(np.asarray(self.volumeIndices) - number)))
 
     # =====================================================================
     @classmethod
@@ -2913,7 +2999,8 @@ ARROW_STEP_MAX = 100
 
 
 class _pglViewerSettings(QDialog):
-    """The viewer's settings (the Settings button in the top bar), kept between sessions: the colors surfaces are drawn in by default
+    """The viewer's settings (the Settings button in the top bar): how the scan is drawn (the viewer's own colormap, contrast and
+    gamma controls, which the Display section holds; the contrast is the shown scan's), and, kept between sessions, the colors surfaces are drawn in by default
     (the white matter surface's and the pial surface's), for the slice outlines and for the 3D surfaces, each row with Apply giving
     the viewer's surfaces of that row those colors; and what the arrow keys do (ARROW_ACTIONS), each pair with its step and Wrap."""
 
@@ -2926,6 +3013,17 @@ class _pglViewerSettings(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
+        # how the scan is drawn: the viewer's controls, moved here (they stay the viewer's, which keeps them up to date)
+        title = QLabel("Display"); title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+        display = QGridLayout(); display.setHorizontalSpacing(8); display.setVerticalSpacing(8)
+        display.addWidget(QLabel("Colormap"), 0, 0); display.addWidget(viewer.colormapSelector, 0, 1, 1, 4, Qt.AlignLeft)
+        display.addWidget(QLabel("Contrast"), 1, 0)
+        display.addWidget(viewer.windowLow, 1, 1); display.addWidget(QLabel("to"), 1, 2); display.addWidget(viewer.windowHigh, 1, 3); display.addWidget(viewer.autoButton, 1, 4)
+        display.addWidget(QLabel("Gamma (γ)"), 2, 0); display.addWidget(viewer.gammaSpin, 2, 1)
+        display.setColumnStretch(5, 1)
+        layout.addLayout(display)
+        for widget in (viewer.colormapSelector, viewer.windowLow, viewer.windowHigh, viewer.autoButton, viewer.gammaSpin): widget.show()
         title = QLabel("Surface colors"); title.setStyleSheet("font-weight: bold;")
         layout.addWidget(title)
         grid = QGridLayout(); grid.setHorizontalSpacing(14); grid.setVerticalSpacing(8)
@@ -3586,8 +3684,9 @@ class pglVolumeViewer(QDialog):
             to step its slice. Arrow keys step the slice (up/down) and the
             frame (left/right); space plays frames.
         Frames and scans: sliders with play buttons to animate.
-        Contrast: lowest and highest values shown, Auto, gamma; right drag
-            in a view changes width (horizontal) and level (vertical).
+        Contrast: right drag in a view changes width (horizontal) and level
+            (vertical); Settings has the colormap, the lowest and highest
+            values shown, Auto and gamma.
         Overlay: drawn over the scan in its colormap and opacity, with a
             colorbar beside the views (at full opacity only the overlay
             shows): tSNR (each voxel's mean over frames divided by its
@@ -3636,6 +3735,8 @@ class pglVolumeViewer(QDialog):
     """
     seriesRead = Signal(object, object, object)
     statisticsRead = Signal(int, object)
+    # another version of a scan's data was read (the Data dropdown): (scan index, its volume, why it could not be)
+    stageLoaded = Signal(int, object, object)
     overlayLoaded = Signal(int, object, object)
     # how far along something being done on a thread is (its activity's key, fraction done), for the status box
     activityProgress = Signal(object, float)
@@ -3748,6 +3849,8 @@ class pglVolumeViewer(QDialog):
         self.seriesShown, self.seriesWanted, self.seriesReading = None, None, False
         # scans whose statistics (for the time series' Full range axis and computed overlays) are being read
         self.statisticsReading = set()
+        # scans another version of whose data (the Data dropdown) is being read
+        self._stageLoading = set()
         # what the viewer is doing in the background, said in the top bar's status box (setActivity): {key: (text, when it started)},
         # and a note shown for a while; the box counts the seconds each has taken, once a second
         self.activities, self.statusNote = {}, ""
@@ -3759,6 +3862,7 @@ class pglVolumeViewer(QDialog):
         for button in self.findChildren(QPushButton): button.setAutoDefault(False); button.setDefault(False)
         self.restorePreferences()
         self.syncOverlayChoices()
+        self.syncDataChoices()
         self.alignSliderRows()
         if self.remember: self.finished.connect(self.savePreferences)
         self.updateModeChoices()
@@ -3897,6 +4001,98 @@ class pglVolumeViewer(QDialog):
         packageRoot = str(Path(__file__).resolve().parent.parent)
         environment["PYTHONPATH"] = os.pathsep.join(filter(None, (packageRoot, environment.get("PYTHONPATH"))))
         return subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL)
+
+    # =====================================================================
+    @classmethod
+    def openItems(cls, items, *, title=None, rois=None, surfaces=None, overlays=None, chooseOverlay=None, chooseROIs=None, remember=True):
+        """Show a viewer of a session's scans (pglMRI._viewerItem: for session.mri.display() and the database viewer alike) without
+        blocking the caller, as openFiles does: here, when this process has a Qt application, each scan's Data dropdown switching
+        among its stages (its item's load); otherwise in a process of its own, given each scan's data as opened (a raw acquisition's
+        file, a replacement's Zarr bundle in the cache, or a temporary copy of a replacement kept nowhere on this computer), where the
+        dropdown shows the stages but cannot switch. rois, surfaces, overlays, chooseOverlay, chooseROIs, remember: as openFiles.
+        """
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        if QApplication.instance() is not None:
+            volumes = [_pglViewerVolume.fromItem(item) for item in items]
+            return cls.open(volumes, title=title, rois=rois, surfaces=surfaces, overlays=overlays, chooseOverlay=chooseOverlay, chooseROIs=chooseROIs, remember=remember)
+        # a child process: the scans described in a file of their own (read and removed by the viewer's process: _readItems)
+        handle, itemFile = tempfile.mkstemp(prefix="pgl-scans-", suffix=".json")
+        os.close(handle)
+        cls._writeItems(itemFile, items)
+        command = [sys.executable, "-m", "pgl.pglVolumeViewer", "--items", itemFile] + (["--title", title] if title else [])
+        for flag, values, writer in (("--rois", rois, cls._writeROIs), ("--surfaces", surfaces, cls._writeSurfaces), ("--overlays", overlays, cls._writeOverlays)):
+            if not values: continue
+            handle, path = tempfile.mkstemp(prefix=f"pgl-{flag[2:]}-", suffix=".npz")
+            os.close(handle)
+            writer(path, values)
+            command += [flag, path]
+        if chooseOverlay is not None: command += ["--choose-overlay", chooseOverlay]
+        if chooseROIs is not None: command += ["--choose-rois", json.dumps(list(chooseROIs))]
+        if not remember: command += ["--no-remember"]
+        environment = os.environ.copy()
+        packageRoot = str(Path(__file__).resolve().parent.parent)
+        environment["PYTHONPATH"] = os.pathsep.join(filter(None, (packageRoot, environment.get("PYTHONPATH"))))
+        return subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL)
+
+    # =====================================================================
+    @staticmethod
+    def _writeItems(path, items):
+        """Save scans' viewer items (pglMRI._viewerItem) to a JSON file for a viewer in another process (_readItems). A replacement
+        is given by its Zarr bundle and the positions in it of the volumes shown; one with no bundle on this computer (not yet saved,
+        or read from storage) is copied, a volume at a time, into a temporary .npy file, which the viewer removes once it has it open."""
+        import json
+        import os
+        import tempfile
+        from numpy.lib.format import open_memmap
+        described = []
+        for item in items:
+            entry = {key: item.get(key) for key in ("name", "stageID", "stages", "discarded", "includeDiscarded", "trSeconds", "frames", "volumeIndices", "bundle")}
+            entry["view"] = str(item["view"]) if item.get("view") is not None else None
+            entry["source"] = str(item.get("source") or "")
+            entry["transforms"] = None if item.get("transforms") is None else {key: (np.asarray(value).tolist() if key in ("qform", "sform") and value is not None else value)
+                                                                              for key, value in item["transforms"].items() if key in ("qform", "qformCode", "sform", "sformCode")}
+            entry["spaces"] = {key: np.asarray(value).tolist() for key, value in (item.get("spaces") or {}).items() if value is not None}
+            if item.get("data") is not None:
+                data = item["data"]
+                entry["volumeCount"] = int(data.shape[3])
+                if item.get("bundle") is None:
+                    handle, copy = tempfile.mkstemp(prefix="pgl-stage-", suffix=".npy")
+                    os.close(handle)
+                    target = open_memmap(copy, mode="w+", dtype=np.float32, shape=tuple(int(size) for size in data.shape))
+                    for volume in range(target.shape[3]): target[..., volume] = np.asarray(data[..., volume], dtype=np.float32)
+                    target.flush()
+                    del target
+                    entry["copy"] = copy
+            described.append(entry)
+        Path(path).write_text(json.dumps(described))
+
+    # =====================================================================
+    @staticmethod
+    def _readItems(path):
+        """The scans' items saved by _writeItems, as _pglViewerVolume.fromItem takes them: a replacement's data read from its Zarr bundle
+        (pglStorage.loadDataMatrix), lazily, or from its temporary copy (memory mapped, then removed)."""
+        import json
+        items = []
+        for entry in json.loads(Path(path).read_text()):
+            item = dict(entry)
+            if entry.get("copy"):
+                item["data"] = np.load(entry["copy"], mmap_mode="r")
+                Path(entry["copy"]).unlink(missing_ok=True)
+            elif entry.get("view") is None:
+                from .pglData import pglDataMatrix  # noqa: F401 (restoring a matrix needs its class imported)
+                from .pglStorage import pglStorage
+                stored = pglStorage.loadDataMatrix(entry["bundle"]).requireData()
+                # the volumes shown (removed ones left out), by their acquisition numbers
+                storedIndices = list(stored.attrs["pglMRI"]["volumeIndices"])
+                shown = entry["volumeIndices"] if entry.get("volumeIndices") is not None else list(range(entry["volumeCount"]))
+                positions = [storedIndices.index(number) for number in shown]
+                item["data"] = stored.data if positions == list(range(len(storedIndices))) else stored.data[..., positions]
+            items.append(item)
+        return items
 
     # =====================================================================
     @staticmethod
@@ -4071,16 +4267,23 @@ class pglVolumeViewer(QDialog):
                 else: combo.addItem(*item)
             return combo
 
-        def barLabel(text):
-            label = QLabel(text); label.setObjectName("barLabel")
-            return label
-
         self.scanSelector = selector("Scan", [(volume.name, index) for index, volume in enumerate(self.volumes)], "The scan shown")
         self.scanSelector.setVisible(len(self.volumes) > 1)
         # long scan names would widen the window: cap the selector, showing the whole name in its list
         self.scanSelector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.scanSelector.setMinimumContentsLength(10); self.scanSelector.setMaximumWidth(320)
         self.scanSelector.view().setMinimumWidth(self.scanSelector.view().sizeHintForColumn(0) + 24)
+        # the version of the shown scan's data (pglMRI.getDataStages: raw, or a replacement such as motion-corrected images), and
+        # whether the volumes mriRemoveSteadyStateVolumes removed are shown; for a session's scans
+        self.dataSelector = selector("Data", [], "The version of the scan's data shown: its raw acquisition, or what an action replaced it with\n"
+                                                 "(e.g. motion-corrected images). session.mri.display(stageID=...) and getDataMatrix(stageID=...) choose the same")
+        self.dataSelector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.dataSelector.setMinimumContentsLength(10); self.dataSelector.setMaximumWidth(320)
+        self.dataSelector.setVisible(False)
+        self.discardedButton = QToolButton(); self.discardedButton.setText("Removed volumes"); self.discardedButton.setCheckable(True)
+        self.discardedButton.setToolTip("Also show the volumes mriRemoveSteadyStateVolumes removed, which are left out as getDataMatrix() leaves them out\n"
+                                        "(session.mri.display(includeDiscarded=True) shows them too)")
+        self.discardedButton.setVisible(False)
         self.viewSelector = selector("View", self.VIEW_MODES, "How the volume is shown")
         self.orientationSelector = selector("Plane", [(name.capitalize(), name) for name in VIEW_NAMES], "The plane the montage shows")
         self.colormapSelector = selector("Colormap", [(name, name) for name in COLORMAPS], "Colormap")
@@ -4097,6 +4300,8 @@ class pglVolumeViewer(QDialog):
         self.autoButton.setToolTip("Set the contrast from the data (0.5th to 99.5th percentile)")
         self.gammaSpin = QDoubleSpinBox(); self.gammaSpin.setRange(0.1, 5.0); self.gammaSpin.setSingleStep(0.1); self.gammaSpin.setValue(1.0)
         self.gammaSpin.setFixedWidth(64); self.gammaSpin.setToolTip("Gamma: below 1 brightens dark values, above 1 darkens them")
+        # seldom changed, so in the settings dialog (its Display section takes them), not the top bar; hidden in the viewer until then
+        for widget in (self.colormapSelector, self.windowLow, self.windowHigh, self.autoButton, self.gammaSpin): widget.setParent(self); widget.hide()
 
         def toggle(text, tip, checked):
             button = QToolButton(); button.setText(text); button.setCheckable(True); button.setChecked(checked); button.setToolTip(tip)
@@ -4109,17 +4314,16 @@ class pglVolumeViewer(QDialog):
         self.crosshairButton = toggle("Crosshairs", "Show crosshairs at the cursor", True)
         # the viewer's settings, kept between sessions (the header pane opens by its arrow at the right)
         self.settingsButton = QToolButton(); self.settingsButton.setText("Settings…")
-        self.settingsButton.setToolTip("The viewer's settings, kept for the next time: the colors the slice outlines and 3D surfaces are drawn in by default")
+        self.settingsButton.setToolTip("The viewer's settings: the colormap, contrast and gamma, and (kept for the next time) the colors the slice outlines\n"
+                                       "and 3D surfaces are drawn in by default, and what the arrow keys do")
         self.settingsButton.clicked.connect(self.openSettings)
-        for widget in (self.scanSelector, self.viewSelector, self.orientationSelector, self.overlayDialogButton, self.roiButton): bar.addWidget(widget)
-        # what the viewer is doing (reading an overlay, computing a map, placing ROIs: setActivity), across to the colormap
+        for widget in (self.scanSelector, self.dataSelector, self.discardedButton, self.viewSelector, self.orientationSelector, self.overlayDialogButton, self.roiButton): bar.addWidget(widget)
+        # what the viewer is doing (reading an overlay, computing a map, placing ROIs: setActivity), across to the crosshairs button
         self.statusBox = _pglStatusBox()
         self.statusBox.setMinimumWidth(0); self.statusBox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.statusBox.setToolTip("What the viewer is doing: reading an overlay, computing a map, placing the ROIs")
         bar.addWidget(self.statusBox, stretch=1)
-        for widget in (self.colormapSelector, barLabel("Contrast"), self.windowLow, barLabel("to"), self.windowHigh, self.autoButton,
-                       barLabel("γ"), self.gammaSpin, self.crosshairButton, self.settingsButton):
-            bar.addWidget(widget)
+        for widget in (self.crosshairButton, self.settingsButton): bar.addWidget(widget)
         root.addWidget(topBar)
 
         # the views, with the header panel to their right
@@ -4343,6 +4547,9 @@ class pglVolumeViewer(QDialog):
 
         # signals
         self.scanSelector.currentIndexChanged.connect(lambda index: self.setScan(self.scanSelector.itemData(index)))
+        self.dataSelector.currentIndexChanged.connect(lambda index: self.requestStage(self.scanIndex, self.dataSelector.itemData(index), self.vol.includeDiscarded))
+        self.discardedButton.toggled.connect(lambda checked: self.requestStage(self.scanIndex, self.vol.stageID, checked))
+        self.stageLoaded.connect(self.receiveStage)
         self.viewSelector.currentIndexChanged.connect(lambda index: self.setMode(self.viewSelector.itemData(index)))
         self.orientationSelector.currentIndexChanged.connect(self.orientationChanged)
         self.colormapSelector.currentIndexChanged.connect(self.colormapChanged)
@@ -4695,6 +4902,7 @@ class pglVolumeViewer(QDialog):
             if isinstance(self.overlayChoice, str) or any(isinstance(self.cutoffChoices[key], str) for key in self.cutoffPinned): self.requestStatistics(self.scanIndex)
             self.syncOverlayChoices()
         with QSignalBlocker(self.scanSelector): self.scanSelector.setCurrentIndex(self.scanIndex)
+        self.syncDataChoices()
         self.updateControls()
         self.render()
         self.updateTimeSeries()
@@ -5113,6 +5321,88 @@ class pglVolumeViewer(QDialog):
             self.render()
             self.scheduleROIPanel()
 
+    ################################################################
+    # The version of a scan's data shown (the Data dropdown)
+    ################################################################
+    # =====================================================================
+    def syncDataChoices(self):
+        """The Data dropdown and Removed volumes button for the shown scan: its stages (pglMRI.getDataStages), the one shown chosen;
+        those it cannot switch to (released, or in a viewer with no way to read them) grayed out, and both while one is being read."""
+        vol, loading = self.vol, self.scanIndex in self._stageLoading
+        with QSignalBlocker(self.dataSelector):
+            self.dataSelector.clear()
+            for stage in vol.stages:
+                self.dataSelector.addItem(stage["label"] + ("" if stage["available"] else "  (released)"), stage["stageID"])
+                index = self.dataSelector.count() - 1
+                if stage["stageID"] == vol.stageID: why = ""
+                elif not stage["available"]: why = "Its data was released (session.mri.keepImageStage), so it can no longer be read"
+                elif vol.loadStage is None: why = ("This viewer runs in a process of its own, so it cannot read another version.\n"
+                                                   f"Open it with session.mri.display(stageID='{stage['stageID']}'), or from a running Qt application (%gui qt)")
+                else: why = f"{'The current version: getDataMatrix() gives it by default' if stage['current'] else 'An earlier version'}\nstageID {stage['stageID']}"
+                self.dataSelector.model().item(index).setEnabled(stage["stageID"] == vol.stageID or (stage["available"] and vol.loadStage is not None))
+                self.dataSelector.setItemData(index, why, Qt.ToolTipRole)
+            self.dataSelector.setCurrentIndex(max(0, self.dataSelector.findData(vol.stageID)))
+        self.dataSelector.setVisible(len(vol.stages) > 1)
+        self.dataSelector.setEnabled(not loading)
+        with QSignalBlocker(self.discardedButton): self.discardedButton.setChecked(vol.includeDiscarded)
+        self.discardedButton.setVisible(bool(vol.discarded))
+        self.discardedButton.setEnabled(vol.loadStage is not None and not loading)
+
+    # =====================================================================
+    def requestStage(self, index, stageID, includeDiscarded):
+        """Show another version of a scan's data (a stage, and whether removed volumes are shown): read it on a thread (its loader,
+        pglMRI._viewerItem, downloading it into the cache the first time), then show it (receiveStage)."""
+        volume = self.volumes[index]
+        if stageID is None or volume.loadStage is None or index in self._stageLoading: return
+        if stageID == volume.stageID and bool(includeDiscarded) == volume.includeDiscarded: return
+        self._stageLoading.add(index)
+        label = next((stage["label"] for stage in volume.stages if stage["stageID"] == stageID), stageID)
+        self.setActivity(("stage", index), f"Loading {label}")
+        self.syncDataChoices()
+        Thread(target=self.loadStageJob, args=(index, volume, stageID, bool(includeDiscarded), self.progressReporter(("stage", index))), name="pglVolumeStage", daemon=True).start()
+
+    # =====================================================================
+    def loadStageJob(self, index, volume, stageID, includeDiscarded, progress=None):
+        """Thread: a scan's volume showing another version of its data (its item from volume.loadStage)."""
+        try:
+            result, problem = _pglViewerVolume.fromItem(volume.loadStage(stageID, includeDiscarded, progress=progress)), None
+        except Exception as error:
+            result, problem = None, pglMessages.formatError(error)
+        try:
+            self.stageLoaded.emit(index, result, problem)
+        except RuntimeError:
+            pass  # The viewer closed while it was being read.
+
+    # =====================================================================
+    def receiveStage(self, index, volume, problem):
+        """Another version of a scan's data is read: show it in place of the old, keeping the viewer's header edits and the acquisition
+        volume shown; its contrast is set from its own data (its values may be on another scale)."""
+        self._stageLoading.discard(index)
+        self.setActivity(("stage", index))
+        if problem is not None:
+            pglMessages.warning(f"Could not show that version of {self.volumes[index].name}: {problem}", level=1)
+            self.setStatusNote(f"Could not load it: {problem}")
+            if index == self.scanIndex: self.syncDataChoices()
+            return
+        old = self.volumes[index]
+        volume.name, volume.useTransform = old.name, old.useTransform
+        volume.qform, volume.sform, volume.qformCode, volume.sformCode, volume.original = old.qform, old.sform, old.qformCode, old.sformCode, old.original
+        self.volumes[index] = volume
+        self._computedRanges = {key: value for key, value in self._computedRanges.items() if key[0] != index}
+        if index == self.scanIndex:
+            self.frame = volume.frameOfVolume(old.volumeNumber(self.frameIndex(old)))
+            self._frameSeries = {}
+            if self.seriesShown is not None and self.seriesShown[0] == index: self.seriesShown = None
+            if isinstance(self.overlayChoice, str): self.requestStatistics(index)
+            self.refreshHeader()
+            self.syncDataChoices()
+            self.syncOverlayChoices()
+            self.updateControls()
+            self.render()
+            self.updateTimeSeries()
+            self.scheduleROIPanel()
+        else: self.render()
+
     # =====================================================================
     def windowEdited(self, value):
         lo, hi = self.windowLow.value(), self.windowHigh.value()
@@ -5425,8 +5715,11 @@ class pglVolumeViewer(QDialog):
             for spin, value in zip(self.worldSpins, self.worldToCoordinates(self.world)): spin.setValue(round(float(value), 1) or 0.0)
         self.worldNote.setText(space["note"])
         self.frameRow.setVisible((vol.nFrames > 1 or self.mode == "frames") and self.mode != "surface")
-        timing = f"  ·  {self.frameIndex() * vol.trSeconds:.1f} s" if vol.trSeconds else ""
-        self.frameRow.setState(self.frameIndex(), vol.nFrames, of=f"of {vol.nFrames}{timing}")
+        # with removed volumes left out, the frame's acquisition volume number, and its time from the acquisition's start
+        number = vol.volumeNumber(self.frameIndex())
+        volumeNote = f"  ·  volume {number}" if vol.volumeIndices is not None else ""
+        timing = f"  ·  {number * vol.trSeconds:.1f} s" if vol.trSeconds else ""
+        self.frameRow.setState(self.frameIndex(), vol.nFrames, of=f"of {vol.nFrames}{volumeNote}{timing}")
         self.scanRow.setVisible(len(self.volumes) > 1 and self.mode != "surface")
         self.scanRow.setState(self.scanIndex, len(self.volumes), of=vol.name)
         # the surfaces' rows: the outlines' with slice views and with the 3D view, which draws them on its planes (with OpenGL); the solid
@@ -6660,6 +6953,9 @@ class pglVolumeViewer(QDialog):
         vol = self.vol
         voxelAxis, direction, obliquity = vol.orientation()
         lines = [f"<b>{vol.name}</b>"]
+        if vol.stageLabel():
+            removed = len(vol.discarded) if vol.discarded and not vol.includeDiscarded else 0
+            lines.append(f"Data        {html.escape(vol.stageLabel())}" + (f" ({removed} removed volume{'s' if removed != 1 else ''} left out)" if removed else ""))
         if vol.path:
             parts = [("\u200b".join(part[i:i + 24] for i in range(0, len(part), 24))) for part in str(vol.path).split("/")]
             lines.append("<span style='color:#9aa0a6'>" + "/\u200b".join(parts) + "</span>")
@@ -6805,6 +7101,7 @@ class pglVolumeViewer(QDialog):
         """Print the shown scan's header (as mlrVol's Display header)."""
         vol = self.vol
         pglMessages.printHeader(f"{vol.name}")
+        if vol.stageLabel(): print(f"  Data        : {vol.stageLabel()}")
         if vol.path: print(f"  File        : {vol.path}")
         print(f"  Size        : {' x '.join(str(n) for n in vol.shape3)}" + (f" x {vol.nFrames} frames" if vol.nFrames > 1 else ""))
         print(f"  Voxel size  : {' x '.join(f'{z:.4g}' for z in vol.zooms)} mm")
@@ -6833,9 +7130,10 @@ if __name__ == "__main__":
     parser.add_argument("--choose-overlay", help="The key (product ID/role) of the overlay to draw as it opens")
     parser.add_argument("--choose-rois", help="JSON list of the ROIs (group.name) to draw as it opens")
     parser.add_argument("--no-remember", action="store_true", help="Do not save the viewer's settings when it is closed")
+    parser.add_argument("--items", help="A session's scans to view, saved by pglVolumeViewer._writeItems (the file is removed once read)")
     arguments = parser.parse_args()
     files = arguments.paths + arguments.file
-    if not files: parser.error("no files to view")
+    if not files and not arguments.items: parser.error("no files to view")
     names = [_stripNifti(Path(file).name) for file in arguments.paths] + (arguments.name or [_stripNifti(Path(file).name) for file in arguments.file])
     sources = list(arguments.paths) + (arguments.source or list(arguments.file))
     if not (len(names) == len(sources) == len(files)): parser.error("give a --name and --source for every --file, or none")
@@ -6847,6 +7145,9 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     try:
         volumes = [_pglViewerVolume.fromFile(file, name=name, sourcePath=source, transforms=transform, spaces=space) for file, name, source, transform, space in zip(files, names, sources, transforms, spaces)]
+        if arguments.items:
+            volumes += [_pglViewerVolume.fromItem(item) for item in pglVolumeViewer._readItems(arguments.items)]
+            Path(arguments.items).unlink(missing_ok=True)
         rois = None
         if arguments.rois:
             rois = pglVolumeViewer._readROIs(arguments.rois)

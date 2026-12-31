@@ -1691,9 +1691,10 @@ class pglMRIScan(pglTraitSettings):
         if settings: super().print()
 
     # ========================================================================
-    def display(self, *, backend="pgl", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
+    def display(self, *, source=None, stageID=None, includeDiscarded=False, backend="pgl", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
         """View: Show the scan as session.mri.display(scanNum) does (in PGL's volume viewer, with the session's ROIs and overlays, or in
-        AFNI or MATLAB mlrVol: backend); the other options are those session.mri.display takes. Returns what it returns, or None with
+        AFNI or MATLAB mlrVol: backend), by default its current data (source="raw" its original acquisition, or stageID one of
+        session.mri.getDataStages(scanNum)); the other options are those session.mri.display takes. Returns what it returns, or None with
         a warning for a scan in no session's MRI scans.
 
         Example:
@@ -1703,7 +1704,7 @@ class pglMRIScan(pglTraitSettings):
         if index is None:
             pglMessages.warning(f"Scan {self.name} is not among a session's MRI scans, so it cannot be shown as they are: show a scan with session.mri.display(scanNum).")
             return None
-        return self._mriReference().display(index, backend=backend, afniDirectory=afniDirectory, matlabExecutable=matlabExecutable, mlrDirectory=mlrDirectory, cacheDirectory=cacheDirectory)
+        return self._mriReference().display(index, source=source, stageID=stageID, includeDiscarded=includeDiscarded, backend=backend, afniDirectory=afniDirectory, matlabExecutable=matlabExecutable, mlrDirectory=mlrDirectory, cacheDirectory=cacheDirectory)
 
     # ========================================================================
     # the sidecar's fields (BIDS names, as dcm2niix writes them), by what they are about, with the units of those that have one;
@@ -3483,8 +3484,9 @@ class pglMRI(pglActionable, pglHelp):
     ################################################################
     # Display an acquisition in an external viewer
     ################################################################
-    def display(self, scanNum=None, *, backend="pgl", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
-        """View #1: Show selected original acquisitions in PGL's volume viewer, AFNI or MATLAB mlrVol.
+    def display(self, scanNum=None, *, source=None, stageID=None, includeDiscarded=False, backend="pgl", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
+        """View #1: Show scans in PGL's volume viewer, AFNI or MATLAB mlrVol: by default their current data (the latest replacement,
+        e.g. motion-corrected images, as getDataMatrix() gives), else their raw acquisition or another stage.
 
         scanNum:
             Zero-based index in this MRI collection's scans; by default the
@@ -3493,6 +3495,17 @@ class pglMRI(pglActionable, pglHelp):
             overlay.display() open. The PGL viewer also takes a list of
             indices, to step, animate or compare across those scans in one
             window.
+
+        source, stageID:
+            Which version of the data, as getDataMatrix() takes them: None or
+            "current" (default) for the current one, "raw" for the original
+            acquisition, or stageID for one of getDataStages() (one scan
+            only). The PGL viewer's Data dropdown switches among them.
+
+        includeDiscarded:
+            False (default) leaves out the volumes mriRemoveSteadyStateVolumes
+            removed (getDiscardedVolumes()), as getDataMatrix() does; True
+            shows them. The PGL viewer has a checkbox for it.
 
         backend:
             "pgl" (default), "mlrVol" or "afni", case-insensitive.
@@ -3513,8 +3526,10 @@ class pglMRI(pglActionable, pglHelp):
         The PGL viewer (pglVolumeViewer) shows three orthogonal views, a 3D
         view, single planes, or montages of all slices, frames or scans, and
         displays and adjusts the qform and sform. Its header edits stay in the
-        viewer. A .nii.gz is unpacked once into the cache's volumeViewer
-        folder, so frames read quickly. With a running Qt application (e.g.
+        viewer. A raw .nii.gz is unpacked once into the cache, so frames read
+        quickly; a replacement is downloaded into the cache once and read a
+        volume at a time. AFNI and mlrVol are given a temporary NIfTI of a
+        replacement, or of a scan with removed volumes left out. With a running Qt application (e.g.
         %gui qt) the viewer opens in this process and is returned; otherwise
         it opens in a process of its own, which is returned, so the caller is
         not blocked.
@@ -3522,13 +3537,13 @@ class pglMRI(pglActionable, pglHelp):
         MATLAB returns a viewer record containing its tool and retained paths.
         AFNI retains its existing return behavior. Failures warn and return None.
 
-        Does not access scan.data or implicitly select corrected-image products.
-        mlrVol receives an independent copy because it supports editing/saving.
+        Does not access scan.data. mlrVol receives an independent copy because it supports editing/saving.
         MATLAB calls reuse a retained Engine session without the desktop.
 
         Example:
             session.mri.display()                    # the alignment anatomy, in the PGL volume viewer
             session.mri.display(4)
+            session.mri.display(4, source="raw")     # its original acquisition
             session.mri.display([4, 5, 6])           # several scans in one viewer
             session.mri.display(4, backend="mlrVol")
             session.mri.display(4, backend="afni")
@@ -3543,15 +3558,22 @@ class pglMRI(pglActionable, pglHelp):
             backendName = backend.lower()
             backendLabel = {"pgl": "the PGL volume viewer", "afni": "AFNI", "mlrvol": "mlrVol"}[backendName]
 
+            if type(includeDiscarded) is not bool: raise TypeError("includeDiscarded must be True or False.")
+            if isinstance(scanNum, (list, tuple)) and stageID is not None:
+                raise ValueError("stageID names one scan's stage: give scanNum as one index, or use source='raw' or 'current' for several.")
+
             if backendName == "pgl":
-                return self._openVolumeViewer(scanNum, cacheDirectory=cacheDirectory)
+                return self._openVolumeViewer(scanNum, source=source, stageID=stageID, includeDiscarded=includeDiscarded, cacheDirectory=cacheDirectory)
 
             if isinstance(scanNum, (list, tuple)):
                 raise ValueError(f"{backendLabel} opens one scan at a time: give scanNum as one index, or use backend='pgl' for several.")
-            source = self._acquisitionFile(scanNum, cacheDirectory=cacheDirectory)
+            # (downloaded whole into the cache: the NIfTI written holds all of it)
+            item = self._viewerItem(scanNum, stageID=self._displayStage(scanNum, source, stageID), includeDiscarded=includeDiscarded, stream=False, cacheDirectory=cacheDirectory)
+            stageLabel = next(stage["label"] for stage in item["stages"] if stage["stageID"] == item["stageID"])
+            source = self._viewerNifti(item, scanNum)
 
             # Identify the scan with the same summary line that print() shows
-            pglMessages.message(f"Opening MRI scan {scanNum} in {backendLabel}:")
+            pglMessages.message(f"Opening MRI scan {scanNum} ({stageLabel}) in {backendLabel}:")
             self.print(scanNum=scanNum)
 
             if backendName == "afni":
@@ -3572,20 +3594,26 @@ class pglMRI(pglActionable, pglHelp):
             return None
 
     # =====================================================================
-    def _openVolumeViewer(self, scanNums, *, cacheDirectory=None, rois=None, overlays=None, chooseOverlay=None, chooseROIs=None, remember=True):
-        """display() with the PGL backend: retrieve and unpack each scan's acquisition, then open pglVolumeViewer on them, with the session's
+    def _openVolumeViewer(self, scanNums, *, source=None, stageID=None, includeDiscarded=False, cacheDirectory=None, rois=None, overlays=None, chooseOverlay=None, chooseROIs=None, remember=True):
+        """display() with the PGL backend: retrieve each scan's data (source, stageID and includeDiscarded as display() takes them; by
+        default its current data), then open pglVolumeViewer on them, with the session's
         ROIs and overlays (_viewerROIs, _viewerOverlays) unless rois or overlays are given (pglMRIROI.display and pglMRIOverlay.display
         give just theirs, with what to draw, chooseOverlay and chooseROIs, and remember=False: the viewer does not save its settings)."""
         from .pglMessages import pglMessages
         from .pglVolumeViewer import pglVolumeViewer
 
+        from PySide6.QtWidgets import QApplication
         scanNums = list(scanNums) if isinstance(scanNums, (list, tuple)) else [scanNums]
         if not scanNums: raise ValueError("scanNum must name at least one scan.")
+        # a viewer in this process reads a replacement from storage as it shows it; one in another process is given it in the cache
+        stream = QApplication.instance() is not None
         items = []
         for scanNum in scanNums:
-            pglMessages.message(f"Opening MRI scan {scanNum} in the PGL volume viewer:")
+            item = self._viewerItem(scanNum, stageID=self._displayStage(scanNum, source, stageID), includeDiscarded=includeDiscarded, stream=stream, cacheDirectory=cacheDirectory)
+            stageLabel = next(stage["label"] for stage in item["stages"] if stage["stageID"] == item["stageID"])
+            pglMessages.message(f"Opening MRI scan {scanNum} ({stageLabel}) in the PGL volume viewer:")
             self.print(scanNum=scanNum)
-            items.append(self._viewerItem(scanNum, cacheDirectory=cacheDirectory))
+            items.append(item)
         return self._openViewerItems(items, self._viewerROIs() if rois is None else rois, surfaces=self._viewerSurfaces(), overlays=self._viewerOverlays() if overlays is None else overlays,
                                      title="MRI " + ", ".join(item["name"] for item in items), chooseOverlay=chooseOverlay, chooseROIs=chooseROIs, remember=remember)
 
@@ -3598,9 +3626,7 @@ class pglMRI(pglActionable, pglHelp):
         its settings when closed."""
         from .pglVolumeViewer import pglVolumeViewer
 
-        return pglVolumeViewer.openFiles([item["view"] for item in items], names=[item["name"] for item in items], sourcePaths=[item["source"] for item in items],
-                                         transforms=[item["transforms"] for item in items], spaces=[item["spaces"] for item in items], rois=rois, surfaces=surfaces,
-                                         overlays=overlays, title=title, chooseOverlay=chooseOverlay, chooseROIs=chooseROIs, remember=remember)
+        return pglVolumeViewer.openItems(items, rois=rois, surfaces=surfaces, overlays=overlays, title=title, chooseOverlay=chooseOverlay, chooseROIs=chooseROIs, remember=remember)
 
     # =====================================================================
     def listOverlays(self):
@@ -3905,19 +3931,109 @@ class pglMRI(pglActionable, pglHelp):
             return []
 
     # =====================================================================
-    def _viewerItem(self, scanNum, *, cacheDirectory=None):
-        """What the PGL volume viewer opens for a scan, for display() and the database viewer alike: {view (the local file read),
-        source (the file shown in its header), name, transforms (pglMRIScan.getTransforms, so it shows where the session puts
-        the scan, e.g. its sform after mriAlignToCanonical), spaces (getTransform's scan2canonical, where ROIs and surfaces are drawn, for a scan placed in the session's canonical anatomy, and
-        scan2talairach when its reconstruction kept a talairach.xfm)}. Retrieves the
-        scan's acquisition to the cache when needed."""
-        view, source = self._viewerFile(scanNum, cacheDirectory=cacheDirectory)
+    def _viewerItem(self, scanNum, *, stageID=None, includeDiscarded=False, stream=True, cacheDirectory=None, progress=None):
+        """What the PGL volume viewer opens for a scan, for display() and the database viewer alike.
+
+        stageID: the version of its data (getDataStages()); None, the current one, as getDataMatrix() gives by default (when that
+        one's data was released, the latest that is not, with a warning). includeDiscarded: also the volumes mriRemoveSteadyStateVolumes
+        removed, which (as in getDataMatrix) are otherwise left out. stream: a replacement not in the cache is read from storage a
+        volume at a time as the viewer shows it (pglDatabase._streamingMatrices), so it opens at once; False downloads it whole into the
+        cache first (for a viewer in another process, AFNI or mlrVol, which need it all). progress: callable(fraction, description),
+        told how far that download has come.
+
+        Returns a dict:
+            view: the local NIfTI read (an uncompressed copy of the raw acquisition, memory mapped), or None for a replacement
+            data: a replacement's lazy array (x, y, z, volume), read a volume at a time (getDataMatrix's), or None for raw
+            frames: the frames of view shown (acquisition volume indices) when removed volumes are left out of it, else None
+            volumeIndices: each frame's acquisition volume number, or None when they are 0, 1, 2, ...
+            source: shown in the viewer's header (the acquisition file, or the replacement's label)
+            name, trSeconds, transforms (pglMRIScan.getTransforms, so it shows where the session puts the scan, e.g. its sform
+            after mriAlignToCanonical), spaces (_scanSpaces: scan2canonical, where ROIs and surfaces are drawn, for a scan placed
+            in the session's canonical anatomy; scan2talairach; scan2scanner)
+            stageID, stages (getDataStages), discarded (the removed volumes' indices), includeDiscarded
+            bundle: a replacement's local Zarr bundle, read by a viewer in another process, or None
+            load: callable(stageID, includeDiscarded, progress=None) giving this scan's item for another stage, for the viewer's
+            Data dropdown
+        Retrieves the scan's acquisition or replacement to the cache when needed.
+        """
+        from .pglDatabase import pglDatabase
         scan = self.scans[scanNum]
+        stages = self._getDataStages(scanNum)
+        acquisitionID = stages[0]["stageID"]
+        if stageID is None:
+            stageID = next(stage["stageID"] for stage in stages if stage["current"])
+            current = next(stage for stage in stages if stage["stageID"] == stageID)
+            if not current["available"]:
+                fallback = [stage for stage in stages if stage["available"]][-1]
+                pglMessages.warning(f"Scan {scanNum}'s current data ({current['label']}) was released, so the viewer shows {fallback['label']}.", level=1)
+                stageID = fallback["stageID"]
+        elif stageID not in {stage["stageID"] for stage in stages}:
+            raise ValueError(f"Scan {scanNum} has no data stage {stageID!r}. Its stages: {', '.join(stage['stageID'] for stage in stages)} (session.mri.printDataStages({scanNum})).")
+        stage = next(stage for stage in stages if stage["stageID"] == stageID)
+        discarded = list((self._getCommittedVolumeDiscards().get(scan.uuid) or {}).get("volumeIndices", []))
         # the acquisition label (e.g. the series description), else the file name
         label, fileName = scan._getScanLabel()
         if label == "(unlabeled)": label = re.sub(r"\.nii(\.gz)?$", "", fileName or "")
         name = " ".join(str(label or fileName or scan.name or "").split())
-        return {"view": view, "source": source, "name": f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}", "transforms": scan.getTransforms(), "spaces": self._scanSpaces(scanNum)}
+        item = {"name": f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}", "transforms": scan.getTransforms(), "spaces": self._scanSpaces(scanNum),
+                "stageID": stageID, "stages": stages, "discarded": discarded, "includeDiscarded": bool(includeDiscarded), "trSeconds": None,
+                "view": None, "data": None, "frames": None, "volumeIndices": None, "bundle": None,
+                "load": lambda stageID, includeDiscarded, progress=None: self._viewerItem(scanNum, stageID=stageID, includeDiscarded=includeDiscarded, stream=stream, cacheDirectory=cacheDirectory, progress=progress)}
+        if stageID == acquisitionID:
+            # the raw acquisition: its uncompressed copy, memory mapped, with the removed volumes left out unless asked for
+            import nibabel
+            view, source = self._viewerFile(scanNum, cacheDirectory=cacheDirectory)
+            item.update(view=view, source=source)
+            shape = nibabel.load(str(view)).shape
+            if discarded and not includeDiscarded and len(shape) > 3:
+                kept = [index for index in range(int(shape[3])) if index not in set(discarded)]
+                if not kept: raise ValueError(f"Every volume of scan {scanNum} was removed by mriRemoveSteadyStateVolumes; show it with includeDiscarded=True.")
+                item.update(frames=kept, volumeIndices=kept)
+            return item
+        # a replacement: getDataMatrix's lazy view of it, as (x, y, z, volume), read from storage as it is shown (stream), or its
+        # download into the cache reported to progress
+        from contextlib import nullcontext
+        with pglDatabase._streamingMatrices() if stream else nullcontext(), pglDatabase._reportingMatrixDownloads(progress):
+            matrix = self._getDataMatrix(scanNum, source=None, stageID=stageID, includeDiscarded=includeDiscarded, lazy=True, cacheDirectory=cacheDirectory)
+        view = matrix.data
+        metadata = view.attrs["pglMRI"]
+        volumeIndices = [int(index) for index in view.coords["originalVolumeIndex"].values]
+        item.update(data=view.data.reshape(tuple(metadata["spatialShape"]) + (view.shape[1],)), source=stage["label"], trSeconds=metadata.get("trSeconds"),
+                    volumeIndices=None if volumeIndices == list(range(len(volumeIndices))) else volumeIndices,
+                    bundle=pglDatabase._localMatrixBundle(self.dataMatrices[matrix.provenance["matrixName"]]))
+        return item
+
+    # =====================================================================
+    def _displayStage(self, scanNum, source, stageID):
+        """The stageID display() shows for a scan, from its source ("current"/None or "raw") or stageID, as getDataMatrix takes them; None
+        for the current one."""
+        if source is not None and source not in ("current", "raw"): raise ValueError("source must be None, 'current' or 'raw'.")
+        if source is not None and stageID is not None: raise ValueError("Supply source or stageID, not both.")
+        if source == "raw": return f"acquisition:{self.scans[scanNum].uuid}"
+        return stageID
+
+    # =====================================================================
+    def _viewerNifti(self, item, scanNum):
+        """A NIfTI file of what a viewer item shows, for AFNI and mlrVol: the acquisition file itself when that is all of it, else a
+        temporary file of the frames shown (a replacement, or the acquisition with removed volumes left out) on the scan's voxel grid,
+        with its transforms (pglMRIScan.writeTransforms)."""
+        import tempfile
+
+        import nibabel
+        if item["data"] is None and item["frames"] is None: return Path(item["source"])
+        if item["data"] is not None: values = np.asarray(item["data"], dtype=np.float32)
+        else: values = np.asarray(np.asanyarray(nibabel.load(str(item["view"])).dataobj)[..., item["frames"]], dtype=np.float32)
+        image = nibabel.Nifti1Image(values, None)
+        self.scans[scanNum].writeTransforms(image)
+        trSeconds = item["trSeconds"] or self.scans[scanNum].getScanSummary(readHeaders=False).get("trSeconds")
+        if trSeconds and values.ndim == 4:
+            image.header.set_zooms(tuple(image.header.get_zooms()[:3]) + (float(trSeconds),))
+            image.header.set_xyzt_units("mm", "sec")
+        folder = Path(tempfile.mkdtemp(prefix="pgl-display-"))
+        stage = next(stage for stage in item["stages"] if stage["stageID"] == item["stageID"])
+        path = folder / (re.sub(r"[^A-Za-z0-9._-]+", "_", f"scan{scanNum}_{stage['label']}").strip("_") + ".nii")
+        nibabel.save(image, str(path))
+        return path
 
     # =====================================================================
     def _scanSpaces(self, scanNum, *, talairach=True):
@@ -4566,6 +4682,89 @@ class pglMRI(pglActionable, pglHelp):
         except Exception as error:
             pglMessages.warning(f"The data matrix of MRI scan {scanNum} could not be made: {pglMessages.formatError(error)}")
             return None
+
+    # =====================================================================
+    def getDataStages(self, scanNum=0):
+        """Data #2: The versions of a scan's data that getDataMatrix() and display() can show, oldest first: its raw acquisition, then
+        each committed replacement (e.g. motion-corrected images), each replacing the one before. The volume viewer's Data dropdown offers
+        these.
+
+        Each is a dict:
+            stageID: what getDataMatrix(stageID=...) and display(stageID=...) take (acquisition:<scanUUID> for the raw acquisition).
+            label: readable, e.g. "Raw acquisition" or "Motion-corrected images (#12 mriMotionCorrect)".
+            productID, actionIndex, actionName: the product holding it, and the action in session history that made it (None for raw).
+            current: True for the one getDataMatrix() and display() show by default (the latest).
+            available: False when its data was released (keepImageStage(..., keep=False)), so it can no longer be read.
+
+        Returns an empty list, after a warning, for an invalid scanNum or inconsistent replacement history.
+
+        Example:
+            stages = session.mri.getDataStages(4)
+            session.mri.display(4, stageID=stages[0]["stageID"])   # the raw acquisition
+        """
+        try:
+            return self._getDataStages(scanNum)
+        except Exception as error:
+            pglMessages.warning(f"The data stages of MRI scan {scanNum} could not be listed: {pglMessages.formatError(error)}")
+            return []
+
+    # =====================================================================
+    def printDataStages(self, scanNum=0):
+        """Information: Print the versions of a scan's data (getDataStages()), oldest first, marking the current one (shown by default)
+        and any whose data was released.
+
+        Example:
+            session.mri.printDataStages(4)
+        """
+        stages = self.getDataStages(scanNum)
+        if not stages: return
+        lines = [f"MRI scan {scanNum} data stages (oldest first; * current, shown by default):"]
+        for stage in stages:
+            note = "" if stage["available"] else "  (released)"
+            lines.append(f"  {'*' if stage['current'] else ' '} {stage['label']}{note}\n      stageID={stage['stageID']}")
+        pglMessages.message("\n".join(lines))
+
+    # =====================================================================
+    def _getDataStages(self, scanNum):
+        """getDataStages's work: raises where getDataStages warns."""
+        from numbers import Integral
+
+        from .pglPipeline import pglDerivedProduct
+
+        scans = list(self.scans)
+        if isinstance(scanNum, (bool, np.bool_)) or not isinstance(scanNum, Integral) or not 0 <= int(scanNum) < len(scans):
+            validRange = f"0 through {len(scans) - 1}" if scans else "(no scans)"
+            raise ValueError(f"scanNum {scanNum!r} is not a valid scan index. Valid indices: {validRange}.")
+        scanUUID = scans[int(scanNum)].uuid
+        acquisitionID = f"acquisition:{scanUUID}"
+
+        # the committed replacement chain (validated as getDataMatrix validates it), then walked from the acquisition
+        records, bindings = self._getCommittedImageStages()
+        currentRecord = pglMRIData._resolveImageStage(scanUUID, records)
+        currentID = acquisitionID if currentRecord is None else currentRecord["stageID"]
+        successors = {record["replacesStageID"]: record for record in records if record["scanUUID"] == scanUUID}
+
+        # each product's readable title and the action that made it, by product ID
+        session = self._getSession(required=False)
+        replacementIDs = {binding["productID"] for binding in bindings.values()}
+        products = {}
+        for actionIndex, entry in enumerate(session.actionHistory if session is not None else []):
+            for product in entry.actionProducts:
+                if product.get("productID") in replacementIDs:
+                    products[product["productID"]] = (pglDerivedProduct.describeRecord(product)["label"], actionIndex, entry.actionName)
+
+        stages = [{"stageID": acquisitionID, "label": "Raw acquisition", "productID": None, "actionIndex": None, "actionName": None,
+                   "current": currentID == acquisitionID, "available": True}]
+        stageID = acquisitionID
+        while stageID in successors:
+            record = successors[stageID]
+            stageID = record["stageID"]
+            productID = bindings[stageID]["productID"]
+            label, actionIndex, actionName = products.get(productID, (record["matrixName"], None, None))
+            stages.append({"stageID": stageID, "label": f"{label} (#{actionIndex} {actionName})" if actionIndex is not None else label,
+                           "productID": productID, "actionIndex": actionIndex, "actionName": actionName,
+                           "current": stageID == currentID, "available": record["matrixName"] in self.dataMatrices})
+        return stages
 
     # =====================================================================
     def _getDataMatrix(self, scanNum, *, source, stageID, includeDiscarded, lazy, cacheDirectory):

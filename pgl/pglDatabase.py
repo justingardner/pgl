@@ -400,6 +400,9 @@ class pglDatabase(pglAccounts):
     # told how much of a matrix being downloaded into the cache has arrived (_reportingMatrixDownloads): None, or
     # callable(fraction, description)
     _matrixDownloadProgress = ContextVar("pglMatrixDownloadProgress", default=None)
+    # while set (on this thread: _streamingMatrices), a matrix not yet in the cache is read from storage as it is used, rather than
+    # downloaded whole into the cache first (_openRegisteredMatrix), e.g. for the volume viewer, which shows a volume at a time
+    _matrixStreaming = ContextVar("pglMatrixStreaming", default=False)
 
     # Checkpoint contracts that session export transfers byte for byte: the
     # contracts current saves write for behavioral, MNE, and MRI sessions.
@@ -16999,6 +17002,17 @@ class pglDatabase(pglAccounts):
         try: yield
         finally: cls._matrixDownloadProgress.reset(token)
 
+    # ++++++++++++++++++++++++++ _streamingMatrices +++++++++++++++++++++++++++
+    @classmethod
+    @contextmanager
+    def _streamingMatrices(cls):
+        """While active, on this thread: a matrix opened (its lazy data first read) that is not kept in the cache is read from storage
+        as its values are used (e.g. a volume at a time by the volume viewer), not downloaded whole into the cache first
+        (_downloadMatrixBundle). One kept in the cache is still read from there."""
+        token = cls._matrixStreaming.set(True)
+        try: yield
+        finally: cls._matrixStreaming.reset(token)
+
     # +++++++++++++++++++++++++ _downloadMatrixBundle +++++++++++++++++++++++++
     @classmethod
     def _downloadMatrixBundle(cls, matrixCache, filesystem, bundlePath, revisionID, descriptor):
@@ -17240,7 +17254,8 @@ class pglDatabase(pglAccounts):
         matrixCache: (_pglCache, a session's area). A copy kept there (when the
         matrix was saved from this computer, or read before: _cachedMatrixBundle)
         is read instead of storage, with no backend access. One not kept there
-        is downloaded into it first (_downloadMatrixBundle).
+        is downloaded into it first (_downloadMatrixBundle), unless opened while
+        _streamingMatrices is active: then it is read from storage as it is used.
         """
         from contextlib import ExitStack
         from uuid import UUID
@@ -17285,8 +17300,8 @@ class pglDatabase(pglAccounts):
             if cls.encodeRawManifest(storedDescriptor) != cls.encodeRawManifest(descriptor):
                 raise ValueError("Published matrix descriptor differs from its registered metadata.")
 
-            # kept in the cache on its first read, then read from there (with no backend access)
-            if matrixCache is not None:
+            # kept in the cache on its first read, then read from there (with no backend access); not while streaming
+            if matrixCache is not None and not cls._matrixStreaming.get():
                 downloaded = cls._downloadMatrixBundle(matrixCache, filesystem, bundlePath, revisionID, descriptor)
                 if downloaded is not None:
                     resources.close()
