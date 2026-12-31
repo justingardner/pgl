@@ -7374,12 +7374,12 @@ class pglDatabaseViewer(QDialog):
                 if number not in self.volumeRequests: return
                 if len(scanIndices) > 1: self.volumeScanStarted.emit(number, position, name)
                 try:
-                    # the same as session.mri.viewer() opens (its file, name and transforms: pglMRI._viewerItem)
+                    # the same as session.mri.display() opens (its file, name and transforms: pglMRI._viewerItem)
                     items.append(mri._viewerItem(scanIndex))
                 except Exception as error:
                     self.volumesFetched.emit(number, None, f"Could not open MRI scan {scanIndex}: {pglMessages.formatError(error)}")
                     return
-            # and the session's ROIs, as session.mri.viewer() offers them (pglMRI._viewerROIs)
+            # and the session's ROIs, as session.mri.display() offers them (pglMRI._viewerROIs)
             with pglMessages.collectWarnings(): rois = mri._viewerROIs()
             # and the canonical anatomy's surfaces (pglMRI._viewerSurfaces)
             with pglMessages.collectWarnings(): surfaces = mri._viewerSurfaces()
@@ -7411,7 +7411,7 @@ class pglDatabaseViewer(QDialog):
         if not problem:
             from .pglMRI import pglMRI
             try:
-                # opened as session.mri.viewer() opens them (here, with Qt running, in this process)
+                # opened as session.mri.display() opens them (here, with Qt running, in this process)
                 pglMRI._openViewerItems(items["items"], items["rois"], surfaces=items["surfaces"], overlays=items["overlays"], title=f"Session {sessionID}: " + ", ".join(item["name"] for item in items["items"]))
                 return
             except Exception as error:
@@ -11637,6 +11637,12 @@ class pglDatabaseViewer(QDialog):
         deleted = bool(record.get("deleted"))
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
+        # first, Edit in <code editor>…, set apart: a new notebook that loads the session, opened in the code editor (newNotebook)
+        editNotebook = menu.addAction(f"Edit in {pglDialogs.codeEditorName()}…")
+        editNotebook.setToolTip("Start a notebook that loads the session, with the imports and help you choose, and open it in the code editor chosen in the Viewer settings"
+                                if not deleted else "Undelete the session first")
+        editNotebook.setEnabled(not deleted)
+        menu.addSeparator()
         savePipeline = menu.addAction("Save pipeline…")
         savePipeline.setToolTip("Save the actions in the session's history as a pipeline, to run on other sessions" if not deleted else "Undelete the session first")
         savePipeline.setEnabled(not deleted)
@@ -11661,12 +11667,6 @@ class pglDatabaseViewer(QDialog):
             showRun.setToolTip(f"Bring back run {endedRun['runID']}'s box, with its error and log, for everyone (it was dismissed)" if restore
                                else f"How run {endedRun['runID']} ended, with its error and log")
             showRun.setEnabled(not restore or self.connectedPostgres is not None)
-        # Edit in <code editor>…, set apart: a new notebook that loads the session, opened in the code editor (newNotebook)
-        menu.addSeparator()
-        editNotebook = menu.addAction(f"Edit in {pglDialogs.codeEditorName()}…")
-        editNotebook.setToolTip("Start a notebook that loads the session, with the imports and help you choose, and open it in the code editor chosen in the Viewer settings"
-                                if not deleted else "Undelete the session first")
-        editNotebook.setEnabled(not deleted)
         # its MRI scans in the volume viewer, set apart: those linked to runs, all of them, the alignment scan (each when there is one)
         scanChoices = self.sessionScanChoices(record)
         scanActions = {}

@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 from uuid import uuid4
 import numpy as np
-from traitlets import Any, Dict, Instance, List, Unicode, validate
+from traitlets import Any, Dict, Instance, List, Unicode, observe, validate
 
 from .pglPipeline import pglActionable
 from .pglSettings import pglTraitSettings
@@ -781,6 +781,114 @@ class pglMRINiftiMetadata:
             return cls.read(headerPath, maxHeaderBytes=maxHeaderBytes)
 
 ################################################################
+# A transform between two spaces, as getTransform gives it
+################################################################
+class pglTransform(np.ndarray):
+    """A 4×4 transform between two spaces, as session.mri.getTransform (and scan.getTransform, roi.getTransform) give it.
+
+    It is a numpy array, so it is used as one (xform @ [x, y, z, 1],
+    np.linalg.inv(xform), xform[:3, :3]), and it knows what it is: name
+    ("from2to", or "qform" or "sform", a scan's header's), source and
+    target (the spaces it goes from and to), scanNum (the session's scan
+    whose voxels it starts or ends in, or None) and code (a qform's or
+    sform's NIfTI code, else None). print() shows it and what to do with
+    it; apply(points) moves points through it. What arithmetic on it makes
+    (an inverse, a product, a slice) is a plain array: no longer this
+    named transform.
+    """
+    # the spaces, in words (AGENTS.md lists them)
+    SPACES = {"scan": "voxel indices of scan {scanNum}", "roi": "the ROI's voxel indices (the grid it was made on)", "scanner": "this session's scanner RAS (mm)",
+              "canonical": "the canonical anatomy's scanner RAS (mm)", "orig": "voxel indices of FreeSurfer's orig.mgz", "tkr": "FreeSurfer's tkregister RAS (mm), the surfaces' space",
+              "talairach": "FreeSurfer's Talairach space (MNI305 RAS, mm)"}
+    # spaces of voxel indices (a transform from one to a space in mm has a voxel size)
+    VOXEL_SPACES = ("scan", "roi", "orig")
+    # NIfTI qform and sform codes
+    CODES = {0: "unknown", 1: "scanner-based anatomical coordinates", 2: "aligned anatomical coordinates", 3: "Talairach coordinates", 4: "MNI 152 coordinates", 5: "template coordinates"}
+
+    # ========================================================================
+    def __new__(cls, matrix, name, *, scanNum=None, code=None):
+        transform = np.array(matrix, dtype=float).view(cls)
+        transform.name, transform.scanNum, transform.code = name, scanNum, code
+        return transform
+
+    # ========================================================================
+    def __array_finalize__(self, obj):
+        self.name, self.scanNum, self.code = getattr(obj, "name", None), getattr(obj, "scanNum", None), getattr(obj, "code", None)
+
+    # ========================================================================
+    def __array_wrap__(self, array, context=None, return_scalar=False):
+        # what arithmetic on it makes (xform @ point, np.linalg.inv(xform)) is a plain array: no longer this transform
+        result = np.asarray(array)
+        return result[()] if return_scalar else result
+
+    # ========================================================================
+    def __getitem__(self, key): return np.asarray(self)[key]
+
+    # ========================================================================
+    def __reduce__(self):
+        from functools import partial
+        return (partial(pglTransform, scanNum=self.scanNum, code=self.code), (np.asarray(self), self.name))
+
+    # ========================================================================
+    @property
+    def source(self):
+        """The space it goes from (a qform or sform: scan)."""
+        return "scan" if self.name in ("qform", "sform") else str(self.name).split("2")[0]
+
+    # ========================================================================
+    @property
+    def target(self):
+        """The space it goes to (a qform or sform: None, the RAS its code names)."""
+        return None if self.name in ("qform", "sform") else str(self.name).split("2")[-1]
+
+    # ========================================================================
+    def _spaceText(self, space):
+        """A space in words (SPACES); None: the RAS a qform's or sform's code names."""
+        if space is None: return f"RAS in mm, {self.CODES.get(self.code, 'unknown')} (code {self.code})"
+        if space == "scan" and self.scanNum is None: return "the scan's voxel indices"
+        return self.SPACES.get(space, space).format(scanNum=self.scanNum)
+
+    # ========================================================================
+    def _lines(self, indent=2):
+        """What print() and pglMRI.printTransforms show of it: from, to, its rows, and its voxel size where it goes from voxels to mm."""
+        pad, matrix = " " * indent, np.asarray(self)
+        lines = [f"{pad}From : {self._spaceText(self.source)}", f"{pad}To   : {self._spaceText(self.target)}"]
+        lines += [f"{pad}  [" + "  ".join(f"{value:10.4f}" for value in row) + " ]" for row in matrix]
+        if self.source in self.VOXEL_SPACES and self.target not in self.VOXEL_SPACES:
+            lines.append(f"{pad}Voxel size: " + " × ".join(f"{size:.4g}" for size in np.linalg.norm(matrix[:3, :3], axis=0)) + " mm")
+        return lines
+
+    # ========================================================================
+    def apply(self, points):
+        """Data: Points moved through the transform: points (n × 3, or one point of 3 numbers) in its source space give the same
+        shape in its target space (matrix · [x, y, z, 1] for each); None with a warning for points of another shape.
+
+        Example:
+            xform = session.mri.getTransform(10, "scan2canonical")
+            xform.apply([[0, 0, 0], [10, 20, 30]])
+        """
+        points = np.asarray(points, dtype=float)
+        if points.ndim not in (1, 2) or points.shape[-1] != 3:
+            pglMessages.warning(f"points are n × 3 (or one point of 3 numbers), not of shape {points.shape}.")
+            return None
+        matrix = np.asarray(self)
+        return points @ matrix[:3, :3].T + matrix[:3, 3]
+
+    # ========================================================================
+    def print(self):
+        """Information: Print the transform (where it goes from and to, its matrix, and its voxel size), then what you can do with it."""
+        pglMessages.print(f"pglTransform {self.name}" + (f" (scan {self.scanNum})" if self.scanNum is not None else ""))
+        for line in self._lines(): pglMessages.print(line)
+        scanArgument = "" if self.scanNum is None else f"{self.scanNum}, "
+        uses = [("xform.apply(points)", "Points (n × 3) moved from its source space to its target space"),
+                ("xform @ [x, y, z, 1]", "One point, in homogeneous coordinates"),
+                ("np.linalg.inv(xform)", "Its inverse")]
+        if self.target is not None: uses.append((f"session.mri.getTransform({scanArgument}\"{self.target}2{self.source}\")", "Its inverse, by name (and printed as this one is)"))
+        if self.scanNum is not None: uses.append((f"session.mri.printTransforms({self.scanNum})", "All of the scan's transforms"))
+        pglHelp.printCommands(uses, more="session.mri.getTransform")
+
+
+################################################################
 # MRI scan
 ################################################################
 class pglMRIScan(pglTraitSettings):
@@ -836,6 +944,15 @@ class pglMRIScan(pglTraitSettings):
     # Runtime source access and cache configuration are not portable metadata.
     _backing = Any(default_value=None, allow_none=True, serialize=False)
     _cacheDirectory = Unicode("").tag(serialize=False)
+    # the pglMRI holding it (a weak reference, set by pglMRI._scansChanged), so display() can show it as session.mri.display does
+    _mriReference = Any(default_value=None, allow_none=True, serialize=False)
+
+    # ========================================================================
+    def __getstate__(self):
+        """Pickled without the weak reference to its pglMRI (which cannot be pickled); a pglMRI unpickled with it sets it again."""
+        state = super().__getstate__()
+        state["_trait_values"].pop("_mriReference", None)
+        return state
 
     @validate("sidecar")
     def _validateSidecar(self, proposal):
@@ -1565,12 +1682,94 @@ class pglMRIScan(pglTraitSettings):
         pglHelp.printCommands([
             ("session.mri.getDataMatrix(scanNum)", "Its data (voxel × volume), as processed so far"),
             ("scan.getScanSummary()", "Its size, voxel size, TR and header codes"),
-            ("scan.getTransforms()", "Its qform and sform (mm)"),
-            ('scan.getTransform("scan2canonical")', "A transform from its voxels to a space (scanner, canonical, …)"),
+            ('scan.getTransform("qform")', "Its qform (or \"sform\", or a from2to such as \"scan2canonical\"), which prints itself"),
+            ("session.mri.printTransforms(scanNum)", "All of its transforms"),
+            ("scan.printSidecar()", "Its acquisition parameters (its sidecar)"),
             ("scan.getCanonical()", "The canonical anatomy it is placed in"),
             ("session.mri.print(scanNum=scanNum, verbose=True)", "Everything about it: acquisition, transforms, files"),
-            ("session.mri.viewer(scanNum)", "Look at it")], more="scan.getTransform")
+            ("scan.display()", "Look at it, with the session's ROIs and overlays")], more="scan.getTransform")
         if settings: super().print()
+
+    # ========================================================================
+    def display(self, *, backend="pgl", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
+        """View: Show the scan as session.mri.display(scanNum) does (in PGL's volume viewer, with the session's ROIs and overlays, or in
+        AFNI or MATLAB mlrVol: backend); the other options are those session.mri.display takes. Returns what it returns, or None with
+        a warning for a scan in no session's MRI scans.
+
+        Example:
+            session.mri.scans[10].display()
+        """
+        index = self._index()
+        if index is None:
+            pglMessages.warning(f"Scan {self.name} is not among a session's MRI scans, so it cannot be shown as they are: show a scan with session.mri.display(scanNum).")
+            return None
+        return self._mriReference().display(index, backend=backend, afniDirectory=afniDirectory, matlabExecutable=matlabExecutable, mlrDirectory=mlrDirectory, cacheDirectory=cacheDirectory)
+
+    # ========================================================================
+    # the sidecar's fields (BIDS names, as dcm2niix writes them), by what they are about, with the units of those that have one;
+    # fields not listed come last, under Other
+    SIDECAR_GROUPS = (
+        ("Scanner", ("Manufacturer", "ManufacturersModelName", "MagneticFieldStrength", "ImagingFrequency", "StationName", "InstitutionName", "DeviceSerialNumber",
+                     "SoftwareVersions", "ReceiveCoilName", "ReceiveCoilActiveElements", "CoilString", "Modality", "BodyPartExamined")),
+        ("Sequence", ("SeriesDescription", "ProtocolName", "SeriesNumber", "AcquisitionNumber", "AcquisitionTime", "AcquisitionDateTime", "ImageType", "ScanningSequence",
+                      "SequenceVariant", "ScanOptions", "SequenceName", "PulseSequenceName", "PulseSequenceDetails", "MRAcquisitionType", "NonlinearGradientCorrection")),
+        ("Timing and contrast", ("RepetitionTime", "EchoTime", "EchoTime1", "EchoTime2", "EchoNumber", "InversionTime", "FlipAngle", "AcquisitionDuration", "SliceTiming",
+                                 "NumberOfVolumesDiscardedByScanner", "NumberOfVolumesDiscardedByUser", "DelayTime", "SAR", "B1rms")),
+        ("Encoding and geometry", ("PhaseEncodingDirection", "InPlanePhaseEncodingDirectionDICOM", "PhaseEncodingSteps", "AcquisitionMatrixPE", "ReconMatrixPE",
+                                   "PercentPhaseFOV", "PercentSampling", "PixelBandwidth", "EffectiveEchoSpacing", "DerivedVendorReportedEchoSpacing", "TotalReadoutTime",
+                                   "ParallelReductionFactorInPlane", "ParallelAcquisitionTechnique", "MultibandAccelerationFactor", "SliceThickness",
+                                   "SpacingBetweenSlices", "PartialFourier", "ImageOrientationPatientDICOM", "PatientPosition")))
+    SIDECAR_UNITS = {"MagneticFieldStrength": "T", "ImagingFrequency": "MHz", "RepetitionTime": "s", "EchoTime": "s", "EchoTime1": "s", "EchoTime2": "s",
+                     "InversionTime": "s", "FlipAngle": "°", "AcquisitionDuration": "s", "SliceTiming": "s", "DelayTime": "s", "PixelBandwidth": "Hz/pixel",
+                     "EffectiveEchoSpacing": "s", "DerivedVendorReportedEchoSpacing": "s", "TotalReadoutTime": "s", "SliceThickness": "mm", "SpacingBetweenSlices": "mm"}
+
+    # ========================================================================
+    def printSidecar(self):
+        """Information: Print the scan's sidecar (its acquisition parameters, BIDS fields as dcm2niix writes them), grouped by what they
+        are about (scanner, sequence, timing and contrast, encoding and geometry, other), with units. Fields that describe or name
+        people are never printed; their names are listed at the end. A scan with no sidecar says so, and where else its acquisition
+        is recorded (session.mri.printDicom, for one imported from DICOM). session.mri.getSidecar(scanNum) gives the fields.
+
+        Example:
+            session.mri.scans[10].printSidecar()
+        """
+        import json
+
+        index = self._index()
+        name = self._getScanLabel()[0] or self.name
+        label = f"Scan {index}: {name}" if index is not None else f"Scan {name}"
+        sidecar = self.sidecar if isinstance(self.sidecar, dict) else {}
+        withheld = sorted(name for name in sidecar if pglMRI._isPersonalField(name))
+        fields = pglMRI._withoutPersonalFields(sidecar)
+        if not fields:
+            where = f"session.mri.printDicom({index}) prints the DICOM header recorded for it, " if self.getDicomHeader() else ""
+            pglMessages.print(f"{label} has no sidecar recorded. {where}session.mri.print(scanNum={index if index is not None else 'scanNum'}, verbose=True) what is known of its acquisition.")
+            return
+
+        def formatValue(name, value):
+            """One field's value on one line: numbers without trailing zeros, long lists shortened, with its unit."""
+            unit = self.SIDECAR_UNITS.get(name, "")
+            if isinstance(value, float): text = f"{value:.6g}"
+            elif isinstance(value, list):
+                items = [f"{item:.6g}" if isinstance(item, float) else str(item) for item in value]
+                text = ", ".join(items[:8]) + (f", … ({len(items)} values)" if len(items) > 8 else "") if items else "(empty)"
+            elif isinstance(value, dict):
+                text = json.dumps(value, default=str)
+                if len(text) > 100: text = text[:97] + "…"
+            else: text = " ".join(str(value).split()) or "(empty)"
+            return f"{text} {unit}" if unit and text != "(empty)" else text
+
+        listed = {name for _, names in self.SIDECAR_GROUPS for name in names}
+        groups = [(title, [name for name in names if name in fields]) for title, names in self.SIDECAR_GROUPS]
+        groups.append(("Other", sorted(name for name in fields if name not in listed)))
+        width = max(len(name) for name in fields)
+        pglMessages.printHeader(f"{label} · sidecar")
+        for title, names in groups:
+            if not names: continue
+            pglMessages.print(title)
+            for name in names: pglMessages.print(f"  {name.ljust(width)} : {formatValue(name, fields[name])}")
+        if withheld: pglMessages.print(f"\nNot shown (patient or personal information): {', '.join(withheld)}")
+        pglMessages.printHeader()
 
     # ========================================================================
     def getFieldStrength(self):
@@ -1869,24 +2068,36 @@ class pglMRIScan(pglTraitSettings):
 
     # ========================================================================
     def getTransform(self, name):
-        """Information: The 4×4 transform name ("from2to") between the scan's voxels and the spaces it is placed in, or None.
+        """Information: One of the scan's transforms (a pglTransform, which prints itself), or None: "qform" or "sform" (its header's,
+        voxel indices to RAS in mm, from getTransforms()), or name "from2to" between the scan's voxels and the spaces it is placed in.
 
         Spaces: scan (its voxel indices), scanner (its session's scanner RAS,
         through the qform) and canonical (the canonical anatomy's scanner
         RAS, through the transform getCanonical() names). Inverses and
         compositions (canonical2scan, scanner2canonical) are made when asked
-        for, from getTransforms().
+        for, from getTransforms(). session.mri.getTransform(scanNum, name)
+        reaches the other spaces too (orig, tkr, talairach).
 
         Example:
+            scan.getTransform("qform")
             scan.getTransform("canonical2scan")
         """
+        if name in ("qform", "sform"):
+            transforms = self.getTransforms()
+            return None if transforms[name] is None else pglTransform(transforms[name], name, scanNum=self._index(), code=transforms[f"{name}Code"])
         source, target = pglMRI._splitTransformName(name, ("scan", "scanner", "canonical"))
-        if source == target: return np.eye(4)
+        if source == target: return pglTransform(np.eye(4), name, scanNum=self._index())
         transforms, canonical = self.getTransforms(), self.getCanonical()
         # each space reached from the scan's voxels: scan2space
         toSpace = {"scan": np.eye(4), "scanner": transforms["qform"], "canonical": transforms[canonical["form"]] if canonical else None}
         if toSpace[source] is None or toSpace[target] is None: return None
-        return np.asarray(toSpace[target], dtype=float) @ np.linalg.inv(np.asarray(toSpace[source], dtype=float))
+        return pglTransform(np.asarray(toSpace[target], dtype=float) @ np.linalg.inv(np.asarray(toSpace[source], dtype=float)), name, scanNum=self._index())
+
+    # ========================================================================
+    def _index(self):
+        """Its index in its session's scans (the pglMRI holding it, pglMRI._scansChanged), or None."""
+        mri = self._mriReference() if callable(self._mriReference) else None
+        return None if mri is None else next((number for number, scan in enumerate(mri.scans) if scan is self), None)
 
     # ========================================================================
     def writeTransforms(self, target):
@@ -2032,9 +2243,23 @@ class pglMRI(pglActionable, pglHelp):
     mlrDirectory = Unicode(default_value=None, allow_none=True, help="Last verified local mrTools session folder. Saved with derived MRI checkpoints.")
     alignmentScan = Unicode(default_value=None, allow_none=True, help="UUID of the scan used for alignments (set by pglActionsMRI.mriSetAlignmentScan; read it with getAlignmentScan()). Saved with derived MRI checkpoints.")
     canonicalSession = Dict(default_value=None, allow_none=True, help="Set when this is the canonical session, the one whose FreeSurfer/FastSurfer reconstruction other sessions align to: the reconstruction's tool, input scan and product IDs, and the action that set it (pglActionsMRI.mriFreeSurfer or mriFastSurfer, or pglActionsFixes.setCanonicalSession). Read it with getCanonicalSession() and change it with setCanonicalSession(). Saved with derived MRI checkpoints.")
-    anatomyAlignment = Dict(default_value=None, allow_none=True, help="This session's alignment to a canonical anatomy: the rigid scanner2canonical transform from its scanner space to the anatomy's, and the anatomy it names (set by pglActionsMRI.mriAlignToCanonical, which also sets each scan's sform; read it with getAnatomyAlignment(), and each scan's transforms with getTransforms()). Saved with derived MRI checkpoints.")
+    anatomyAlignment = Dict(default_value=None, allow_none=True, help="This session's alignment to a canonical anatomy: the rigid scanner2canonical transform from its scanner space to the anatomy's, and the anatomy it names (set by pglActionsMRI.mriAlignToCanonical, which also sets each scan's sform; read it with getAnatomyAlignment(), and each scan's sform with getTransform(scanNum, \"sform\")). Saved with derived MRI checkpoints.")
     roiRecords = Dict(default_value={}, help="The session's ROIs by group and name, {group: {name: {\"productID\", \"key\"}}}: each ROI is in an ROI product (kind \"rois\", e.g. made by pglActionsMRI.mriBensonAtlas). Only the session's own: getROI(group, name), rois.group.name and listROIs() read them, with those of the checkpoint holding the canonical anatomy; change them with setROIs() or removeROIs(). Saved with derived MRI checkpoints.")
     _sessionReference = Any(default_value=None, allow_none=True, help="Runtime weak reference to the owning session", serialize=False)
+
+    # ========================================================================
+    @observe("scans")
+    def _scansChanged(self, change):
+        """Each scan knows the collection holding it (pglMRIScan.display), by a weak reference; scans are always set as a new list."""
+        import weakref
+        for scan in change["new"] or []: scan._mriReference = weakref.ref(self)
+
+    # ========================================================================
+    def __setstate__(self, state):
+        """Unpickled: its scans know it again (pickled without that, pglMRIScan.__getstate__)."""
+        import weakref
+        super().__setstate__(state)
+        for scan in self.scans: scan._mriReference = weakref.ref(self)
 
     def add(self, filename, *, name=None, sourceMetadata=None, sidecar=None):
         """Data: Attach a local NIfTI without opening its header or voxel array.
@@ -2317,24 +2542,12 @@ class pglMRI(pglActionable, pglHelp):
         identity).
         The alignment set each scan's sform (scan2canonical) to
         scanner2canonical·qform (scan2scanner) with setSform; read them with
-        getTransforms(scanIndex) or getTransform("scan2canonical", scanIndex).
+        getTransform(scanNum, "sform") or getTransform(scanNum, "scan2canonical").
         This record is the alignment's history.
         """
         from copy import deepcopy
 
         return deepcopy(self.anatomyAlignment)
-
-    # ========================================================================
-    def getTransforms(self, scanIndex):
-        """Information: A scan's qform and sform in millimeters: session.mri.scans[scanIndex].getTransforms().
-
-        The one way to read where a scan is. After pglActionsMRI.mriAlignToCanonical
-        the sform maps voxels to the canonical anatomy's scanner coordinates
-        (sform = R·qform, R from getAnatomyAlignment()). See pglMRIScan.getTransforms.
-        """
-        if type(scanIndex) is not int or not 0 <= scanIndex < len(self.scans):
-            raise ValueError(f"scanIndex must be a scan in the session (0 through {len(self.scans) - 1}).")
-        return self.scans[scanIndex].getTransforms()
 
     # ========================================================================
     @staticmethod
@@ -2369,9 +2582,114 @@ class pglMRI(pglActionable, pglHelp):
         return tuple(parts)
 
     # ========================================================================
-    def getTransform(self, name, scanIndex=None):
-        """Information: The 4×4 transform name ("from2to") between two of a session's spaces, computed from the recorded ones.
+    def getTransform(self, scanNum, name=None):
+        """Information: One transform, by name: a pglTransform (a 4×4 numpy array that prints itself, xform.print()), or None with a warning.
 
+        name: "qform" or "sform", scan scanNum's header's (voxel indices to
+        RAS in mm, as pglMRIScan.getTransforms reads them: after
+        pglActionsMRI.mriAlignToCanonical the sform maps to the canonical
+        anatomy's scanner RAS), or "from2to" between two of the session's
+        spaces (see _getTransform for each): scan (scanNum's voxel indices),
+        scanner, canonical, orig, tkr and talairach, e.g. scan2canonical or
+        canonical2scan. A transform between spaces that are not a scan's
+        needs no scan: getTransform("tkr2canonical"). printTransforms(scanNum)
+        prints all of a scan's.
+
+        Example:
+            xform = session.mri.getTransform(10, "qform")
+            xform.print()
+            session.mri.getTransform(10, "scan2canonical").apply([[0, 0, 0]])
+            session.mri.getTransform("tkr2canonical")
+        """
+        if isinstance(scanNum, str) and name is None: scanNum, name = None, scanNum
+        # the order before December 31, 2026: getTransform(name, scanNum)
+        if isinstance(scanNum, str) and not isinstance(name, str):
+            pglMessages.warning(f"getTransform takes the scan first, then the transform's name: getTransform({name!r}, {scanNum!r}).")
+            return None
+        which = f"{name!r}" + (f" of scan {scanNum}" if scanNum is not None else "")
+        try:
+            transform = self._getTransform(name, scanNum)
+        except Exception as error:
+            pglMessages.warning(f"No transform {which}: {pglMessages.formatError(error)}")
+            return None
+        if transform is None:
+            spaces = {"scan"} if name in ("qform", "sform") else set(str(name).split("2"))
+            reasons = []
+            if name in ("qform", "sform"): reasons.append(f"scan {scanNum}'s header leaves its {name} uncoded (code 0), or its spatial units are unknown")
+            elif "scan" in spaces and spaces & {"canonical", "orig", "tkr", "talairach"} and self.scans[scanNum].getCanonical() is None:
+                reasons.append(f"scan {scanNum} is not placed in a canonical anatomy (pglActionsMRI.mriAlignToCanonical places it)")
+            elif "scanner" in spaces and spaces & {"canonical", "orig", "tkr", "talairach"} and self._scanner2canonical() is None:
+                reasons.append("the session is not aligned to a canonical anatomy (pglActionsMRI.mriAlignToCanonical)")
+            if "talairach" in spaces: reasons.append("the canonical anatomy kept no talairach.xfm")
+            pglMessages.warning(f"There is no transform {which}" + (f": {'; or '.join(reasons)}." if reasons else "."))
+        return transform
+
+    # ========================================================================
+    def printTransforms(self, scanNum=None):
+        """Information: Print a scan's transforms, each with where it goes from and to, its matrix and voxel size: its header's qform and
+        sform (with their codes), and those from its voxels to each space it can be placed in (scan2scanner, scan2canonical, scan2orig,
+        scan2tkr, scan2talairach; those it has none to say so). Then how to get one (getTransform). scanNum: by default the alignment
+        anatomy, as display() opens.
+
+        Example:
+            session.mri.printTransforms(10)
+        """
+        if scanNum is None: scanNum = self._displayScan()
+        if type(scanNum) is not int or not 0 <= scanNum < len(self.scans):
+            pglMessages.warning(f"scanNum is a scan of the session (0 through {len(self.scans) - 1}), not {scanNum!r}.")
+            return
+        pglMessages.printHeader(f"Scan {scanNum}: {self.scans[scanNum]._getScanLabel()[0] or self.scans[scanNum].name} · transforms")
+        for name in ("qform", "sform", "scan2scanner", "scan2canonical", "scan2orig", "scan2tkr", "scan2talairach"):
+            try:
+                transform = self._getTransform(name, scanNum)
+            except Exception:
+                transform = None
+            if transform is None:
+                pglMessages.print(f"{name}: none")
+                continue
+            pglMessages.print(name)
+            for line in transform._lines(): pglMessages.print(line)
+        pglMessages.printHeader()
+        pglHelp.printCommands([(f"xform = session.mri.getTransform({scanNum}, \"qform\")", "One of them, by name (a 4×4 numpy array)"),
+                               ("xform.print()", "What it is, and what you can do with it"),
+                               (f"xform = session.mri.getTransform({scanNum}, \"canonical2scan\")", "Any from2to between spaces: scan, scanner, canonical, orig, tkr, talairach"),
+                               ("xform.apply(points)", "Points (n × 3) moved through it")], more="session.mri.getTransform")
+
+    # ========================================================================
+    def getSidecar(self, scanNum):
+        """Information: A scan's sidecar (its acquisition parameters, BIDS fields as dcm2niix writes them) as a dict, without the fields
+        that describe or name people; {} when it has none; None with a warning for a scan not in the session. printSidecar(scanNum)
+        prints it, grouped.
+
+        Example:
+            session.mri.getSidecar(16)["RepetitionTime"]
+        """
+        if type(scanNum) is not int or not 0 <= scanNum < len(self.scans):
+            pglMessages.warning(f"scanNum is a scan of the session (0 through {len(self.scans) - 1}), not {scanNum!r}.")
+            return None
+        sidecar = self.scans[scanNum].sidecar
+        return self._withoutPersonalFields(dict(sidecar)) if isinstance(sidecar, dict) else {}
+
+    # ========================================================================
+    def printSidecar(self, scanNum=None):
+        """Information: Print a scan's sidecar, grouped (pglMRIScan.printSidecar). scanNum: by default the alignment anatomy.
+
+        Example:
+            session.mri.printSidecar(16)
+        """
+        if scanNum is None: scanNum = self._displayScan()
+        if type(scanNum) is not int or not 0 <= scanNum < len(self.scans):
+            pglMessages.warning(f"scanNum is a scan of the session (0 through {len(self.scans) - 1}), not {scanNum!r}.")
+            return
+        self.scans[scanNum].printSidecar()
+
+    # ========================================================================
+    def _getTransform(self, name, scanIndex=None):
+        """The 4×4 transform name between two of a session's spaces (a pglTransform), computed from the recorded ones; None when the
+        session has none; raises for a name or scan that is not one. getTransform's work, and what PGL's own code uses (getTransform
+        warns).
+
+        name "qform" or "sform": scanIndex's header's (pglMRIScan.getTransforms).
         Spaces: scan (scanIndex's voxel indices), scanner (this session's
         scanner RAS in mm, the space of its qforms), canonical (the
         canonical anatomy's scanner RAS, which ROIs are in), orig (the voxel
@@ -2392,15 +2710,15 @@ class pglMRI(pglActionable, pglHelp):
         such transform: scan2canonical of a scan not placed in a canonical
         anatomy, a scan with no qform in known units, or talairach when the
         reconstruction kept no talairach.xfm.
-
-        Example:
-            session.mri.getTransform("canonical2scan", 10)
-            session.mri.getTransform("scan2talairach", 10)
         """
+        if name in ("qform", "sform"):
+            if type(scanIndex) is not int or not 0 <= scanIndex < len(self.scans): raise ValueError(f"{name} needs scanNum, a scan in the session (0 through {len(self.scans) - 1}).")
+            return self.scans[scanIndex].getTransform(name)
         source, target = self._splitTransformName(name, self.transformSpaces)
         if "scan" in (source, target) and (type(scanIndex) is not int or not 0 <= scanIndex < len(self.scans)):
-            raise ValueError(f"{name} needs scanIndex, a scan in the session (0 through {len(self.scans) - 1}).")
-        if source == target: return np.eye(4)
+            raise ValueError(f"{name} needs scanNum, a scan in the session (0 through {len(self.scans) - 1}).")
+        scanNum = scanIndex if "scan" in (source, target) else None
+        if source == target: return pglTransform(np.eye(4), name, scanNum=scanNum)
         # a scan's own spaces: from the scan (its qform, and the transform its canonical record names)
         if "scan" in (source, target) and {source, target} <= {"scan", "scanner", "canonical"}: return self.scans[scanIndex].getTransform(name)
         # anything else meets in canonical space
@@ -2414,7 +2732,7 @@ class pglMRI(pglActionable, pglHelp):
             return self._anatomyTransforms(found[1]["anatomy"])[space]
         sourceToCanonical, targetToCanonical = toCanonical(source), toCanonical(target)
         if sourceToCanonical is None or targetToCanonical is None: return None
-        return np.linalg.inv(np.asarray(targetToCanonical, dtype=float)) @ np.asarray(sourceToCanonical, dtype=float)
+        return pglTransform(np.linalg.inv(np.asarray(targetToCanonical, dtype=float)) @ np.asarray(sourceToCanonical, dtype=float), name, scanNum=scanNum)
 
     # ========================================================================
     @staticmethod
@@ -2666,16 +2984,16 @@ class pglMRI(pglActionable, pglHelp):
                     raise ValueError(f"ROI {group}.{name} must name its product (productID) and its key in that product.")
 
     # ========================================================================
-    def print(self, *, show="matched", match=None, scanNum=None, verbose=False, displayXform=False, readHeaders=True):
+    def print(self, show="matched", *, match=None, scanNum=None, verbose=False, displayXform=False, readHeaders=True):
         """Information: Print aligned geometry summaries for all or matching scans.
 
-        show picks the scans, as the database viewer's scans column does
-        (SCAN_SETS): "matched" (the default), the scans matched to the
+        show (the first argument, named or not) picks the scans, as the
+        database viewer's scans column does (SCAN_SETS): "matched" (the default), the scans matched to the
         session's runs (all of them, with a note, when none are matched);
         "all", every scan; "alignmentScan", the session's alignment scan
         (getAlignmentScan). scanNum instead selects scans by number, one or
         a list: zero-based session.mri.scans indices, the same ones that
-        viewer(), getDataMatrix(), and scanIndices= take. match optionally
+        display(), getDataMatrix(), and scanIndices= take. match optionally
         selects, of those, scans whose acquisition label contains the
         supplied string, ignoring case. Filtering occurs before header reads.
         Scans retain their original numbers and collection order.
@@ -2703,8 +3021,8 @@ class pglMRI(pglActionable, pglHelp):
 
         Example:
             session.mri.print()
-            session.mri.print(show="all")
-            session.mri.print(show="alignmentScan", verbose=True)
+            session.mri.print("all")
+            session.mri.print("alignmentScan", verbose=True)
             session.mri.print(scanNum=0, verbose=True)
             session.mri.print(match="nsdmini")
         """
@@ -2724,7 +3042,8 @@ class pglMRI(pglActionable, pglHelp):
         scanNumbers = None
         modes = dict(self.SCAN_SETS)
         if scanNum is None and show not in modes:
-            pglMessages.warning(f"show is one of {', '.join(repr(mode) for mode in modes)}, not {show!r}.")
+            hint = f" (scanNum={show!r} picks scans by number)" if not isinstance(show, str) else ""
+            pglMessages.warning(f"show is one of {', '.join(repr(mode) for mode in modes)}, not {show!r}{hint}.")
             return
         if scanNum is None and show == "alignmentScan":
             index = self.getAlignmentScan()
@@ -3151,13 +3470,16 @@ class pglMRI(pglActionable, pglHelp):
     ################################################################
     # Display an acquisition in an external viewer
     ################################################################
-    def viewer(self, scanNum=0, *, backend="pgl", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
-        """View #1: Open selected original acquisitions in PGL's volume viewer, AFNI or MATLAB mlrVol.
+    def display(self, scanNum=None, *, backend="pgl", afniDirectory=None, matlabExecutable=None, mlrDirectory=None, cacheDirectory=None):
+        """View #1: Show selected original acquisitions in PGL's volume viewer, AFNI or MATLAB mlrVol.
 
         scanNum:
-            Zero-based index in this MRI collection's scans. The PGL viewer
-            also takes a list of indices, to step, animate or compare across
-            those scans in one window.
+            Zero-based index in this MRI collection's scans; by default the
+            alignment anatomy (the alignment scan, else the first scan placed
+            in the canonical anatomy, else scan 0), as roi.display() and
+            overlay.display() open. The PGL viewer also takes a list of
+            indices, to step, animate or compare across those scans in one
+            window.
 
         backend:
             "pgl" (default), "mlrVol" or "afni", case-insensitive.
@@ -3192,14 +3514,16 @@ class pglMRI(pglActionable, pglHelp):
         MATLAB calls reuse a retained Engine session without the desktop.
 
         Example:
-            session.mri.viewer(4)                   # PGL volume viewer
-            session.mri.viewer([4, 5, 6])           # several scans in one viewer
-            session.mri.viewer(4, backend="mlrVol")
-            session.mri.viewer(4, backend="afni")
+            session.mri.display()                    # the alignment anatomy, in the PGL volume viewer
+            session.mri.display(4)
+            session.mri.display([4, 5, 6])           # several scans in one viewer
+            session.mri.display(4, backend="mlrVol")
+            session.mri.display(4, backend="afni")
         """
         from .pglExternalTools import pglAFNI, pglMATLAB
         from .pglMessages import pglMessages
 
+        if scanNum is None: scanNum = self._displayScan()
         try:
             if not isinstance(backend, str) or backend.lower() not in ("pgl", "afni", "mlrvol"):
                 raise ValueError("backend must be 'pgl', 'mlrVol' or 'afni'.")
@@ -3236,7 +3560,7 @@ class pglMRI(pglActionable, pglHelp):
 
     # =====================================================================
     def _openVolumeViewer(self, scanNums, *, cacheDirectory=None, rois=None, overlays=None, chooseOverlay=None, chooseROIs=None, remember=True):
-        """viewer() with the PGL backend: retrieve and unpack each scan's acquisition, then open pglVolumeViewer on them, with the session's
+        """display() with the PGL backend: retrieve and unpack each scan's acquisition, then open pglVolumeViewer on them, with the session's
         ROIs and overlays (_viewerROIs, _viewerOverlays) unless rois or overlays are given (pglMRIROI.display and pglMRIOverlay.display
         give just theirs, with what to draw, chooseOverlay and chooseROIs, and remember=False: the viewer does not save its settings)."""
         from .pglMessages import pglMessages
@@ -3256,7 +3580,7 @@ class pglMRI(pglActionable, pglHelp):
     @staticmethod
     def _openViewerItems(items, rois, *, title, surfaces=None, overlays=None, chooseOverlay=None, chooseROIs=None, remember=True):
         """Open pglVolumeViewer on scans (_viewerItem) with ROIs (_viewerROIs), surfaces (_viewerSurfaces) and the products' overlays
-        (_viewerOverlays): for viewer() and the database viewer alike. chooseOverlay (an overlay's key) and chooseROIs (group.name
+        (_viewerOverlays): for display() and the database viewer alike. chooseOverlay (an overlay's key) and chooseROIs (group.name
         of each): what it draws when it opens (pglVolumeViewer.choose), else what it drew last time. remember=False: it does not save
         its settings when closed."""
         from .pglVolumeViewer import pglVolumeViewer
@@ -3364,7 +3688,7 @@ class pglMRI(pglActionable, pglHelp):
 
     # =====================================================================
     def _displayScan(self, fallback=None):
-        """The scan to show an ROI or an overlay on when none is given (pglMRIROI.display, pglMRIOverlay.display), the alignment anatomy:
+        """The scan to show when none is given (display, pglMRIROI.display, pglMRIOverlay.display), the alignment anatomy:
         the alignment scan (getAlignmentScan), else the first scan placed in the canonical anatomy, else fallback (e.g. the scan an
         overlay was made on), else 0. (With surfaces, the viewer shows the surface view, pglVolumeViewer.choose.)"""
         index = self.getAlignmentScan()
@@ -3569,7 +3893,7 @@ class pglMRI(pglActionable, pglHelp):
 
     # =====================================================================
     def _viewerItem(self, scanNum, *, cacheDirectory=None):
-        """What the PGL volume viewer opens for a scan, for viewer() and the database viewer alike: {view (the local file read),
+        """What the PGL volume viewer opens for a scan, for display() and the database viewer alike: {view (the local file read),
         source (the file shown in its header), name, transforms (pglMRIScan.getTransforms, so it shows where the session puts
         the scan, e.g. its sform after mriAlignToCanonical), spaces (getTransform's scan2canonical, where ROIs and surfaces are drawn, for a scan placed in the session's canonical anatomy, and
         scan2talairach when its reconstruction kept a talairach.xfm)}. Retrieves the
@@ -3591,18 +3915,18 @@ class pglMRI(pglActionable, pglHelp):
         # where ROIs and surfaces are drawn on it: the transform from its voxels to canonical space, when it is placed in the canonical
         # anatomy this session is in (pglMRIScan.getCanonical), the one whose ROIs and surfaces the viewer is given
         placed = scan.getCanonical()
-        scan2canonical = self.getTransform("scan2canonical", scanNum) if placed is not None and placed["anatomyProductID"] == self._canonicalAnatomyID() else None
+        scan2canonical = self._getTransform("scan2canonical", scanNum) if placed is not None and placed["anatomyProductID"] == self._canonicalAnatomyID() else None
         spaces = {"canonical": scan2canonical} if scan2canonical is not None else {}
         # and to FreeSurfer's Talairach space (MNI305), for coordinates there, when the canonical anatomy has its talairach.xfm
         if scan2canonical is not None and talairach:
             try:
-                scan2talairach = self.getTransform("scan2talairach", scanNum)
+                scan2talairach = self._getTransform("scan2talairach", scanNum)
             except Exception as error:
                 pglMessages.warning(f"Talairach coordinates are not offered for scan {scanNum}: {pglMessages.formatError(error)}", level=1)
                 scan2talairach = None
             if scan2talairach is not None: spaces["talairach"] = scan2talairach
         # and its scanner space (through its qform), where the products' maps on this session's scans are placed when it has no canonical one
-        scan2scanner = self.getTransform("scan2scanner", scanNum)
+        scan2scanner = self._getTransform("scan2scanner", scanNum)
         if scan2scanner is not None: spaces["scanner"] = scan2scanner
         return spaces
 
@@ -3801,9 +4125,10 @@ class pglMRI(pglActionable, pglHelp):
             None uses the scan's existing cache configuration.
 
         Returns:
-            pglDataMatrix containing dimensions (x, y, z, volume).
-            Invalid scan selection or missing source configuration warns and
-            returns None. Storage, format, and integrity failures propagate.
+            pglDataMatrix containing dimensions (x, y, z, volume); a
+            three-dimensional scan (an anatomy, say) has one volume. It never
+            raises: an invalid scan, a missing source, or a storage, format or
+            integrity failure warns (level 2), saying why, and returns None.
 
         Always reads the original acquisition source with every volume,
         including volumes removed by mriRemoveSteadyStateVolumes; use
@@ -3823,6 +4148,15 @@ class pglMRI(pglActionable, pglHelp):
         Example:
             matrix = session.mri.getAcquisitionDataMatrix(4)
         """
+        try:
+            return self._getAcquisitionDataMatrix(scanNum, cacheDirectory=cacheDirectory)
+        except Exception as error:
+            pglMessages.warning(f"The acquisition of MRI scan {scanNum} could not be read: {pglMessages.formatError(error)}")
+            return None
+
+    # =====================================================================
+    def _getAcquisitionDataMatrix(self, scanNum, *, cacheDirectory):
+        """getAcquisitionDataMatrix's work: raises where getAcquisitionDataMatrix warns."""
         from numbers import Integral
         from pathlib import Path
 
@@ -3831,13 +4165,13 @@ class pglMRI(pglActionable, pglHelp):
         scans = list(self.scans)
 
         if isinstance(scanNum, (bool, np.bool_)) or not isinstance(scanNum, Integral):
-            pglMessages.warning("scanNum must be a zero-based integer.", level=1)
+            pglMessages.warning("scanNum must be a zero-based integer.", callerNameDepth=2)
             return None
 
         scanNum = int(scanNum)
         if not 0 <= scanNum < len(scans):
             validRange = f"0 through {len(scans) - 1}" if scans else "(no scans)"
-            pglMessages.warning(f"scanNum {scanNum} is out of bounds. Valid indices: {validRange}.", level=1)
+            pglMessages.warning(f"scanNum {scanNum} is out of bounds. Valid indices: {validRange}.", callerNameDepth=2)
             return None
 
         scan = scans[scanNum]
@@ -3854,7 +4188,7 @@ class pglMRI(pglActionable, pglHelp):
 
             cache = scan._cacheDirectory if cacheDirectory is None else cacheDirectory
             if cache is None or not str(cache).strip():
-                pglMessages.warning("A local cacheDirectory is required for this acquisition.", level=1)
+                pglMessages.warning("A local cacheDirectory is required for this acquisition.", callerNameDepth=2)
                 return None
 
             # The backing verifies its recorded identity during materialization.
@@ -3866,7 +4200,7 @@ class pglMRI(pglActionable, pglHelp):
             path = Path(scan.localPath).expanduser().absolute()
 
         else:
-            pglMessages.warning(f"MRI scan {scanNum} has no acquisition source.", level=1)
+            pglMessages.warning(f"MRI scan {scanNum} has no acquisition source.", callerNameDepth=2)
             return None
 
         # Verify preserved header provenance before constructing deferred reads.
@@ -4156,7 +4490,7 @@ class pglMRI(pglActionable, pglHelp):
         scans = list(self.scans)
         if isinstance(scanNum, (bool, np.bool_)) or not isinstance(scanNum, Integral) or not 0 <= int(scanNum) < len(scans):
             validRange = f"0 through {len(scans) - 1}" if scans else "(no scans)"
-            pglMessages.warning(f"scanNum {scanNum!r} is not a valid scan index. Valid indices: {validRange}.", level=1)
+            pglMessages.warning(f"scanNum {scanNum!r} is not a valid scan index. Valid indices: {validRange}.")
             return None
         record = self._getCommittedVolumeDiscards().get(scans[int(scanNum)].uuid)
         return list(record["volumeIndices"]) if record else []
@@ -4194,10 +4528,12 @@ class pglMRI(pglActionable, pglHelp):
         The result is an analysis view, not a newly attached scientific product.
         It is not automatically added to dataMatrices or checkpointed.
 
-        Selection failures for invalid scan indices warn and return None.
-        Invalid arguments, inconsistent history, missing replacement payloads,
-        and identity mismatches raise. Never silently falls back to raw when a
-        declared replacement is unavailable.
+        It never raises: when the matrix cannot be made (an invalid scan or
+        argument, inconsistent history, a missing replacement payload, an
+        identity mismatch, an unreadable file), it warns (level 2), saying
+        why, and returns None. Never silently falls back to raw when a
+        declared replacement is unavailable. A three-dimensional scan (an
+        anatomy, say) gives one volume.
 
         Inside an action, derived selection records consumption of the exact
         committed product through pglProductSelector.
@@ -4212,6 +4548,15 @@ class pglMRI(pglActionable, pglHelp):
             matrix = session.mri.getDataMatrix(4)                # current stage
             original = session.mri.getDataMatrix(4, source="raw")
         """
+        try:
+            return self._getDataMatrix(scanNum, source=source, stageID=stageID, includeDiscarded=includeDiscarded, lazy=lazy, cacheDirectory=cacheDirectory)
+        except Exception as error:
+            pglMessages.warning(f"The data matrix of MRI scan {scanNum} could not be made: {pglMessages.formatError(error)}")
+            return None
+
+    # =====================================================================
+    def _getDataMatrix(self, scanNum, *, source, stageID, includeDiscarded, lazy, cacheDirectory):
+        """getDataMatrix's work: raises where getDataMatrix warns."""
         from copy import deepcopy
         from numbers import Integral
 
@@ -4232,13 +4577,13 @@ class pglMRI(pglActionable, pglHelp):
 
         scans = list(self.scans)
         if isinstance(scanNum, (bool, np.bool_)) or not isinstance(scanNum, Integral):
-            pglMessages.warning("scanNum must be a zero-based integer.", level=1)
+            pglMessages.warning("scanNum must be a zero-based integer.", callerNameDepth=2)
             return None
 
         scanNum = int(scanNum)
         if not 0 <= scanNum < len(scans):
             validRange = f"0 through {len(scans) - 1}" if scans else "(no scans)"
-            pglMessages.warning(f"scanNum {scanNum} is out of bounds. Valid indices: {validRange}.", level=1)
+            pglMessages.warning(f"scanNum {scanNum} is out of bounds. Valid indices: {validRange}.", callerNameDepth=2)
             return None
 
         scan = scans[scanNum]
@@ -8734,7 +9079,8 @@ class pglMRIData:
             None is permitted only for an acquisition stage.
 
         Reads image/header metadata, not voxel arrays. Deferred reads apply
-        NIfTI scaling and convert values to float32.
+        NIfTI scaling and convert values to float32. A three-dimensional
+        image (an anatomy, say) is one volume.
 
         The source file must remain unchanged and available while readers
         depend on it. Source-byte verification belongs to the resolver.
@@ -8763,12 +9109,16 @@ class pglMRIData:
         image = nib.load(str(path), mmap=True)
         if not isinstance(image, (nib.Nifti1Image, nib.Nifti2Image)):
             raise TypeError("MRI import requires a single-file NIfTI image.")
-        if len(image.shape) != 4 or any(size <= 0 for size in image.shape):
-            raise ValueError("MRI time-series import requires a nonempty four-dimensional image.")
+        # a three-dimensional image (e.g. an anatomy) is one volume
+        shape = tuple(int(size) for size in image.shape)
+        single = len(shape) == 3
+        if single: shape += (1,)
+        if len(shape) != 4 or any(size <= 0 for size in shape):
+            raise ValueError(f"MRI import requires a nonempty three- or four-dimensional image, not one of shape {tuple(image.shape)}.")
         if np.dtype(image.get_data_dtype()).kind not in "iuf":
-            raise TypeError("MRI time-series import supports real integer and floating-point values.")
+            raise TypeError("MRI import supports real integer and floating-point values.")
 
-        count = int(image.shape[3])
+        count = shape[3]
 
         if volumeIndices is None:
             if sourceStageID != f"acquisition:{scanUUID}":
@@ -8799,13 +9149,14 @@ class pglMRIData:
         # asarray=True applies NiBabel proxy scaling before float32 conversion.
         values = da.from_array(
             image.dataobj,
-            chunks=(*image.shape[:3], 1),
+            chunks=shape[:3] if single else (*shape[:3], 1),
             name=False,
             lock=True,
             asarray=True,
             fancy=False,
-            meta=np.empty((0, 0, 0, 0), dtype=image.get_data_dtype()),
+            meta=np.empty((0,) * len(image.shape), dtype=image.get_data_dtype()),
         ).astype(np.float32)
+        if single: values = values[..., np.newaxis]
 
         metadata = {
             "contract": cls.contract,
@@ -9703,7 +10054,7 @@ class pglMRIROI:
 
     # ========================================================================
     def getTransform(self, name, scan=None):
-        """Information: The 4×4 transform name ("from2to") between the ROI's spaces and a scan's, or None when there is none.
+        """Information: The 4×4 transform name ("from2to") between the ROI's spaces and a scan's (a pglTransform, which prints itself), or None when there is none.
 
         Spaces: roi (a voxel ROI's voxel indices), orig and tkr (the voxel
         indices of its canonical anatomy's orig.mgz, and FreeSurfer's
@@ -9723,8 +10074,9 @@ class pglMRIROI:
         """
         spaces = ("roi",) + pglMRI.transformSpaces
         source, target = pglMRI._splitTransformName(name, spaces)
-        if source == target: return np.eye(4)
         scanObject = self._scanArgument(scan) if scan is not None else None
+        scanNum = scanObject._index() if scanObject is not None and "scan" in (source, target) else None
+        if source == target: return pglTransform(np.eye(4), name, scanNum=scanNum)
         if "scan" in (source, target) and scanObject is None: raise ValueError(f"{name} needs scan, a pglMRIScan (or the index of one of the session's scans).")
 
         def toCanonical(space):
@@ -9740,7 +10092,7 @@ class pglMRIROI:
             return self._askedMRI._scanner2canonical()
         sourceToCanonical, targetToCanonical = toCanonical(source), toCanonical(target)
         if sourceToCanonical is None or targetToCanonical is None: return None
-        return np.linalg.inv(np.asarray(targetToCanonical, dtype=float)) @ np.asarray(sourceToCanonical, dtype=float)
+        return pglTransform(np.linalg.inv(np.asarray(targetToCanonical, dtype=float)) @ np.asarray(sourceToCanonical, dtype=float), name, scanNum=scanNum)
 
     # ========================================================================
     def getScanOverlap(self, scan, depth=0.5):
@@ -9830,7 +10182,7 @@ class pglMRIROI:
     def display(self, scanNum=None):
         """View: Show it in the PGL volume viewer, alone (no other ROIs or overlays offered), fully opaque: on the surfaces (the surface
         view, both hemispheres) when the session has them, else on the alignment anatomy's slices. The viewer does not save its settings
-        when closed, so viewer() opens as it did. scanNum: the scan to open, else the alignment anatomy (pglMRI._displayScan)."""
+        when closed, so session.mri.display() opens as it did. scanNum: the scan to open, else the alignment anatomy (pglMRI._displayScan)."""
         mri = self._askedMRI
         try:
             return mri._openVolumeViewer(mri._displayScan() if scanNum is None else scanNum, rois=mri._viewerROIs(only=[(self.group, self.name)]), overlays=[],
@@ -10374,7 +10726,7 @@ class pglMRIOverlay:
     def display(self, scanNum=None):
         """View: Show it in the PGL volume viewer, alone (no ROIs or other overlays offered), fully opaque: on the surfaces (the surface
         view, both hemispheres) when the session has them, else over the alignment anatomy's slices. The viewer does not save its
-        settings when closed, so viewer() opens as it did. scanNum: the scan to open, else the alignment anatomy (pglMRI._displayScan;
+        settings when closed, so session.mri.display() opens as it did. scanNum: the scan to open, else the alignment anatomy (pglMRI._displayScan;
         the scan it was made on when there is none)."""
         if scanNum is None: scanNum = self._mri._displayScan(fallback=self._madeOn() if self.checkpoint is None else None)
         key = f"{self.productID}/{self.role}"

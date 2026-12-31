@@ -4692,7 +4692,7 @@ end
         (scan2canonical) is set to scanner2canonical·qform_i (scan2scanner;
         pglMRIScan.setSform, sform_code 2), always from its own qform, in
         its current header, saved with the session. Everything that reads a
-        scan's position does so through session.mri.getTransforms(i), so the
+        scan's position does so through session.mri.getTransform(i, "sform"), so the
         new sforms reach the viewers, masks and exports. The acquisition files
         are not changed.
 
@@ -4710,7 +4710,7 @@ end
             session.configure(pglActionsMRI.mriSetAlignmentScan)
             session.configure(pglActionsMRI.mriAlignToCanonical, canonicalSessionID=76)
             session = session.run()
-            session.mri.getTransforms(10)["sform"]
+            session.mri.getTransform(10, "sform")
             session.getProduct("anatomyAlignment").display()
         """
 
@@ -4967,7 +4967,7 @@ end
 
         # ==============================================================
         def _afterSuccess(self, session):
-            pglMessages.message("The session is aligned to the canonical anatomy: each scan's sform now maps it to the anatomy (session.mri.getTransforms(scan)). Save it with session.saveSession().")
+            pglMessages.message("The session is aligned to the canonical anatomy: each scan's sform now maps it to the anatomy (session.mri.getTransform(scanNum, 'sform')). Save it with session.saveSession().")
             if not self.showAlignment or self._productID is None: return
             product = session.getProduct(productID=self._productID)
             if product is not None: product.display()

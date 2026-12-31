@@ -3248,13 +3248,13 @@ class pglDerivedProduct:
             if data.ndim >= 3 and tuple(data.shape[:3]) == shape: data = data.reshape((-1,) + data.shape[3:], order="C")
             if data.shape[0] != int(np.prod(shape)): raise ValueError(f"It has {data.shape[0]:,} voxels, not the {int(np.prod(shape)):,} of its grid {shape}.")
             data = data.reshape(shape + data.shape[1:], order="C")
-            scan2scanner, scan2canonical = mri.getTransform("scan2scanner", scanIndex), mri.getTransform("scan2canonical", scanIndex)
+            scan2scanner, scan2canonical = mri._getTransform("scan2scanner", scanIndex), mri._getTransform("scan2canonical", scanIndex)
             spaces = {"scanner": None if scan2scanner is None else scan2scanner @ overlay2space, "canonical": None if scan2canonical is None else scan2canonical @ overlay2space}
         else:
             if mri._canonicalProductIDs().get("anatomy") != transform["anatomyProductID"]: raise ValueError(f"It is on another canonical anatomy than the one session {getattr(owner, 'sessionID', None)} is in.")
             if data.ndim not in (3, 4): raise ValueError(f"It has {data.ndim} dimensions, not 3 (or 4 with frames).")
             if overlay["shape"] is not None and tuple(data.shape[:3]) != tuple(overlay["shape"]): raise ValueError(f"It has shape {data.shape[:3]}, not the {tuple(overlay['shape'])} recorded.")
-            orig2canonical = mri.getTransform("orig2canonical") if transform["name"] == "overlay2orig" else np.eye(4)
+            orig2canonical = mri._getTransform("orig2canonical") if transform["name"] == "overlay2orig" else np.eye(4)
             spaces = {"canonical": None if orig2canonical is None else orig2canonical @ overlay2space}
         spaces = {space: np.asarray(matrix, dtype=float) for space, matrix in spaces.items() if matrix is not None}
         if not spaces: raise ValueError("Its voxels cannot be placed: the scan has no qform and is not placed in the canonical anatomy.")

@@ -4291,13 +4291,19 @@ class pglSession(pglActionable, pglHelp):
             # the commands, in sections (title, [(command, what it does)])
             "help": [
                 ("Scans", [
-                    ("session.mri.print()", "List the scans"),
-                    ("session.mri.getDataMatrix(scanNum)", "A scan's BOLD data (voxel × volume), as processed so far"),
-                    ('session.mri.getDataMatrix(scanNum, source="raw")', "The BOLD data as acquired"),
-                    ("session.mri.getDiscardedVolumes(scanNum)", "Volumes removed from the start of a scan"),
-                    ("session.mri.getTransforms(scanNum)", "Where a scan is (its qform and sform)"),
+                    ("session.mri.print()", "List the scans matched to runs (print(\"all\"): every scan; print(\"alignmentScan\"): the alignment scan)"),
+                    ("session.mri.display()", "Look at the alignment anatomy in the volume viewer, with the ROIs and overlays"),
                     ("session.mri.scans[scanNum].print()", "What a scan is, and what you can do with it"),
-                    ("session.mri.viewer(scanNum)", "Look at a scan")]),
+                    ("session.mri.scans[scanNum].display()", "Look at a scan in the volume viewer"),
+                    ("session.mri.printSidecar(scanNum)", "A scan's acquisition parameters (its sidecar)")]),
+                ("Scan voxel data", [
+                    ("data = session.mri.getDataMatrix(scanNum)", "A scan's data (voxel × volume; an anatomy is one volume), as processed so far"),
+                    ('data = session.mri.getDataMatrix(scanNum, source="raw")', "The data as acquired"),
+                    ("discarded = session.mri.getDiscardedVolumes(scanNum)", "Volumes removed from the start of a scan")]),
+                ("Scan transforms", [
+                    ("session.mri.printTransforms(scanNum)", "All of a scan's transforms: its qform and sform, and to each space"),
+                    ('xform = session.mri.getTransform(scanNum, "qform")', "One of them, by name: qform, sform, or a from2to such as scan2canonical"),
+                    ("xform.print()", "What the transform is, and what you can do with it")]),
                 ("Behavior", [
                     ("session.getScanRunMatches()", "Which behavior run each scan is"),
                     ("session.getBehaviorTable()", "The trials of the behavior runs")]),
@@ -4306,7 +4312,7 @@ class pglSession(pglActionable, pglHelp):
                     ('roi = session.mri.getROI("benson", "V1")', "An ROI, by group and name (from printROIs)"),
                     ("roi.print()", "What the ROI is, and what you can do with it"),
                     ("mask = roi.getMask(scanNum)", "Boolean volume the size of the scan, True in the ROI's voxels"),
-                    ("session.mri.getDataMatrix(scanNum).data.isel(voxel=mask.reshape(-1))", "The BOLD data of the ROI's voxels"),
+                    ("session.mri.getDataMatrix(scanNum).data.isel(voxel=mask.reshape(-1))", "The scan's data in the ROI's voxels"),
                     ("roi.display()", "Show the ROI in the volume viewer")]),
                 ("Overlays", [
                     ("session.mri.printOverlays()", "The overlays (R², ncsnr, polar angle, …), by the product holding them"),
@@ -4315,10 +4321,17 @@ class pglSession(pglActionable, pglHelp):
                     ("overlay.getScanData(scanNum)", "Its value at each voxel of a scan"),
                     ("overlay.getScanData(scanNum)[mask]", "Its values in the ROI's voxels (mask from roi.getMask)"),
                     ("overlay.display()", "Show the overlay in the volume viewer")]),
-                ("Products and actions", [
-                    ('session.getProduct("GLMsingle").print()', "What GLMsingle made: its matrices and files"),
-                    ('session.getProduct("GLMsingle").getMatrix("typed.betasmd")', "One of its matrices (pglDataMatrix)"),
-                    ("pglActionsMRI.print()", "Actions that change BOLD images (motion correction, …)")]),
+                ("History and products", [
+                    ("session.history()", "The actions that made this checkpoint, numbered"),
+                    ("session.history(actionNum, showProducts=True)", "One action in detail, with its products' numbered files and matrices"),
+                    ("session.printProducts(actionNum)", "The products one action made (printProducts(): every action's)"),
+                    ('product = session.getProduct("GLMsingle")', "A product, by name (getProduct(actionNum): one an action made)"),
+                    ("product.print()", "What it holds (its matrices and files), and what you can do with it"),
+                    ('product.getMatrix("typed.betasmd")', "One of its matrices (pglDataMatrix), by name or number"),
+                    ("product.getFile(0)", "One of its files, retrieved: its local path"),
+                    ("product.display()", "Show it, as the action that made it draws it")]),
+                ("Actions", [
+                    ("pglActionsMRI.print()", "Actions that process MRI images (motion correction, GLMsingle, …)")]),
             ],
             "more": "help(session.mri.getDataMatrix)",
         },

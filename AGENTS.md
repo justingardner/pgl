@@ -31,9 +31,9 @@
   `getMatrix()` and `getFile()` methods.
 - Give every value one way to read it and one way to change it, and use
   only those everywhere. A scan's position, for example, is read only with
-  `pglMRIScan.getTransforms()` (or `session.mri.getTransforms(i)`), changed
-  only with `setSform()`, and written into NIfTIs only with
-  `writeTransforms()`/`writeTransformsToFile()`. Summaries, viewers, masks,
+  `pglMRIScan.getTransforms()` (which `session.mri.getTransform(i, "qform")`
+  and `"sform"` read), changed only with `setSform()`, and written into
+  NIfTIs only with `writeTransforms()`/`writeTransformsToFile()`. Summaries, viewers, masks,
   exports and alignments all go through these, so a changed sform reaches
   all of them. Never read the same value from a second place (a file's own
   header, a cached copy, a matrix attribute, a saved summary); reading a
@@ -66,7 +66,7 @@
   transform that can be computed from saved ones.
 - Anything the database viewer or another interface does must follow,
   within reason, the same code path as the public API: call the same
-  functions a notebook would (e.g. both `session.mri.viewer()` and the
+  functions a notebook would (e.g. both `session.mri.display()` and the
   database viewer open scans through `pglMRI._viewerItem`). No one-off
   reimplementations in the interface. If the interface needs something the
   API lacks, add it to the API and call it from both.
@@ -127,6 +127,16 @@
   an operation must stop, explain what went wrong, include a fix when known,
   and return cleanly. Reserve `level=1` for very minor issues that callers can
   safely ignore and where processing can continue.
+- Public API functions do not crash out. When one cannot do what it was
+  asked (bad arguments, missing data, unreadable files, an unexpected
+  error), it prints a `level=2` warning saying why (and the fix, when
+  known) and returns a reasonable null value: None where it returns an
+  object, an empty list or dict where it returns a collection. Catch
+  unexpected errors at the public function (keep the work in a private
+  helper that may raise, and wrap it). Prefer making the function work
+  for more inputs over refusing them: e.g. `session.mri.getDataMatrix(10)`
+  on an anatomy (a single 3D volume) returns its image as one volume,
+  rather than failing because it is not a time series.
 - Do not sandbox mglMetal. A sandboxed build can read only ~/Movies,
   ~/Pictures and ~/Downloads, so stimuli kept elsewhere (e.g. /Users/Shared,
   the Desktop) fail to load with "No permission for file". The mgl project
