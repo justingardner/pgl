@@ -7575,7 +7575,9 @@ class _pglProgressWindow(QWidget):
     whole log (Show details), and Cancel. work(progress, stopRequested) does the
     work: progress(start, end, status) begins a step spanning start to end of the
     bar (0 to 1) and shows status; percentages it prints (pglProgress, tqdm) move
-    the bar within the step. stopRequested() is True once Cancel is pressed, and
+    the bar within the step. progress(start, end, status, dismiss=True) begins a step
+    whose stopping stops nothing that matters (e.g. waiting for GitHub, whose build
+    goes on): Cancel says Dismiss and closes the window. stopRequested() is True once Cancel is pressed, and
     work stops at its next safe point. work returns (lines, outcome): lines are
     the summary shown when it ends, outcome "done", "stopped" or "failed".
     Everything printed while it runs is kept in the log (shown at once if it
@@ -7591,7 +7593,7 @@ class _pglProgressWindow(QWidget):
     """
     output = Signal(str, str)
     ended = Signal(object)
-    progressed = Signal(float, float, str)
+    progressed = Signal(float, float, str, bool)
     # a progress bar printed by pglProgress ("  45% [####   ]") or tqdm (" 45%|####   |")
     PERCENT = re.compile(r"(\d{1,3})%\s*[\[|]")
     ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -7728,7 +7730,7 @@ class _pglProgressWindow(QWidget):
         def run():
             pglMessages.setThreadWidth(lambda: self.columns)
             try:
-                result = self.work(lambda start, end, status: self.progressed.emit(float(start), float(end), str(status)), lambda: self.stopping)
+                result = self.work(lambda start, end, status, dismiss=False: self.progressed.emit(float(start), float(end), str(status), bool(dismiss)), lambda: self.stopping)
             except Exception as error:
                 self.output.emit("err", "".join(traceback.format_exception(type(error), error, error.__traceback__)))
                 result = ([f"Stopped by an error: {type(error).__name__}: {error}"], "failed")
@@ -7736,8 +7738,12 @@ class _pglProgressWindow(QWidget):
         threading.Thread(target=run, name="pglProgressWindow", daemon=True).start()
 
     # =====================================================================
-    def setStep(self, start, end, status):
+    def setStep(self, start, end, status, dismiss=False):
+        """A step begins: the bar at start, status under it. dismiss: stopping it stops nothing that matters (e.g. waiting for GitHub
+        to build something, which goes on): Cancel says Dismiss, and pressing it closes the window (the work stops at its next check)."""
         self.step, self.stepStatus = (start, end), status
+        self.dismiss = dismiss
+        if not self.stopping: self.cancelButton.setText("Dismiss" if dismiss else "Cancel")
         self.bar.setValue(int(round(1000 * start)))
         self.status.setText(status + (" (stopping after this step)" if self.stopping else ""))
         self.fitHeight()
@@ -7775,10 +7781,14 @@ class _pglProgressWindow(QWidget):
 
     # =====================================================================
     def finish(self, result):
-        """The work has ended: show its outcome and summary; Cancel becomes Dismiss."""
+        """The work has ended: show its outcome and summary; Cancel becomes Dismiss (dismissed: the window closes)."""
         lines, outcome = result
         self.running = False
         sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+        if getattr(self, "dismissed", False):
+            for line in lines: pglMessages.print(line)
+            self.close()
+            return
         if self.pending.strip(): self.log.appendPlainText(self.pending.split("\r")[-1])
         self.pending = ""
         if outcome == "done": self.bar.setValue(1000)
@@ -7816,6 +7826,11 @@ class _pglProgressWindow(QWidget):
     def cancelOrClose(self):
         if not self.running: return self.close()
         self.stopping = True
+        # a step that may be dismissed: the window goes now, and closes once the work has stopped (finish)
+        if getattr(self, "dismiss", False):
+            self.dismissed = True
+            self.hide()
+            return
         self.cancelButton.setText("Stopping…")
         self.cancelButton.setEnabled(False)
         self.status.setText(self.status.text() + " (stopping after this step)")
@@ -8441,7 +8456,8 @@ class pglDialogs:
 
         work(progress, stopRequested) does the work, as _pglProgressWindow runs it:
         progress(start, end, status) begins a step spanning start to end of the
-        bar (0 to 1) and shows status; what it prints goes in the window's log
+        bar (0 to 1) and shows status (dismiss=True: a step, such as waiting for
+        GitHub, that Dismiss leaves running and just closes the window); what it prints goes in the window's log
         (Show details); stopRequested() is True once Cancel is pressed, and work
         stops at its next safe point. work returns (lines, outcome): lines are
         the summary shown when it ends (e.g. what to do next), outcome "done",
@@ -8455,7 +8471,7 @@ class pglDialogs:
         """
         app = QApplication.instance()
         if app is None:
-            def printed(start, end, status): pglMessages.print(status)
+            def printed(start, end, status, dismiss=False): pglMessages.print(status)
             try:
                 lines, outcome = work(printed, lambda: False)
             except Exception as error:

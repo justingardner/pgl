@@ -3797,7 +3797,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
         if plan["push"]:
             here = [add,
                     f"Commit only that file on {branch} and push it to GitHub ({upstream}).",
-                    f"Wait while {build} Cancel there stops only the waiting: the build goes on."]
+                    f"Wait while {build} Dismiss there closes that window: the build goes on."]
         else:
             here = [add]
             yours = [f"{first} (git -C {root} commit --only {relative} && git -C {root} push). It is not done here: {plan['reason']}.",
@@ -3824,7 +3824,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
     def _makeContainerWork(self, root, name, tools, plan, progress, stopRequested, change=True, since=None):
         """Make container's steps, as its window (pglDialogs.progress) runs them: add the container to CONTAINERS_FILE (change; False to
         rebuild it as listed); then, if the plan says so, commit that file alone and push it (each only if not done yet), and wait for
-        GitHub to build it (asking the registry every BUILD_CHECK_SECONDS, at most BUILD_WAIT_HOURS; Cancel stops only the waiting),
+        GitHub to build it (asking the registry every BUILD_CHECK_SECONDS, at most BUILD_WAIT_HOURS; Dismiss closes the window, the build going on),
         stopping if GitHub's build of it started after since (a time.time(); None: the push, if pushed now, else any) fails. Returns
         (lines: what happened and what to do next, outcome)."""
         sherlock = pglActionRunnerSherlock
@@ -3873,7 +3873,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
             pglMessages.print(f"Pushed commit {commit[:7]} to {plan['upstream']}: GitHub is building the container{url}.")
         since = since if since is not None else pushedAt
         expected = 120.0 if "freesurfer" in tools else 60.0
-        waiting = f"Waiting for GitHub to build it (about {'two hours' if expected > 60 else 'an hour'}; Cancel stops only the waiting, the build goes on)"
+        waiting = f"Waiting for GitHub to build it (about {'two hours' if expected > 60 else 'an hour'}; Dismiss closes this window, the build goes on)"
         started, asked = time.monotonic(), None
         while True:
             # GitHub's build of it (the run started by this push, or run again): a failed or cancelled one ends the waiting, saying so
@@ -3890,7 +3890,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
             minutes = (time.monotonic() - started) / 60.0
             if published is True: break
             fraction = 0.15 + 0.8 * min(minutes / expected, 1.0)
-            progress(fraction, fraction, f"{waiting}: {int(minutes)} min so far")
+            progress(fraction, fraction, f"{waiting}: {int(minutes)} min so far", dismiss=True)
             pglMessages.print(f"{int(minutes)} min: not built yet" + (f" ({why})" if published is None else ""))
             if minutes > 60.0 * self.BUILD_WAIT_HOURS:
                 return [f"GitHub has not finished building {name!r} after {self.BUILD_WAIT_HOURS} hours: the Runner images workflow{url} says why.", "Once it is built:", *after], "failed"
