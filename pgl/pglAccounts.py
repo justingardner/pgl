@@ -1,6 +1,6 @@
 ################################################################
 #   filename: pglAccounts.py
-#    purpose: Database accounts, groups, permissions and QA flags
+#    purpose: Database accounts, groups, permissions, notes (QA flags among them) and session metadata edits
 #         by: JLG
 #       date: December 26, 2026
 ################################################################
@@ -8,6 +8,7 @@
 ###########
 # Imports #
 ###########
+import json
 import secrets
 from contextlib import contextmanager
 
@@ -39,7 +40,10 @@ class _pglAccountRoles:
         ("pgl_create_group", "text, text[], text"), ("pgl_set_group_permissions", "text, text[]"),
         ("pgl_delete_group", "text"), ("pgl_set_default_group", "text"),
         ("pgl_create_run_login", "bigint, text, integer"), ("pgl_end_run_login", ""),
-        ("pgl_set_qa", "bigint, text, text, text"),
+        # notes, QA flags among them, and metadata edits (0035_session_metadata_and_notes.sql)
+        ("pgl_add_session_note", "bigint, text, text, text"), ("pgl_edit_session_metadata", "bigint, jsonb, text"),
+        # deleting notes (0037_session_note_deletions.sql)
+        ("pgl_delete_session_note", "bigint, text"),
         # signing in with Stanford (0032_stanford_sign_in.sql)
         ("pgl_end_sign_in", ""), ("pgl_set_stanford_sign_in", "boolean, boolean, text[]"),
     )
@@ -55,7 +59,9 @@ class _pglAccountRoles:
         ("accounts", "SELECT, INSERT, UPDATE, DELETE"), ("account_groups", "SELECT, INSERT, UPDATE, DELETE"),
         ("account_group_members", "SELECT, INSERT, UPDATE, DELETE"), ("account_settings", "SELECT, UPDATE"),
         ("run_logins", "SELECT, INSERT, UPDATE, DELETE"), ("users", "SELECT, INSERT"), ("action_runs", "SELECT"),
-        ("session", "SELECT"), ("session_qa", "SELECT, INSERT"), ("sign_in_logins", "SELECT, INSERT, UPDATE, DELETE"),
+        ("session", "SELECT, UPDATE (checkpoint_name)"), ("session_notes", "SELECT, INSERT"), ("session_metadata_edits", "SELECT, INSERT"),
+        ("session_note_deletions", "SELECT, INSERT"),
+        ("sign_in_logins", "SELECT, INSERT, UPDATE, DELETE"),
     )
 
     # =====================================================================
@@ -164,7 +170,11 @@ class _pglAccountRoles:
 class pglAccounts:
 
     PERMISSIONS = _pglAccountRoles.PERMISSIONS
-    QA_STATES = ("done", "issue", "passed", "cleared")
+    # QA flags (notes with a QA state): firstPass (the first look), issue (a problem, said in its text), complete (the final sign-off)
+    # and cleared (earlier flags no longer apply); their names in the database viewer, and the permission each needs
+    QA_STATES = ("firstPass", "issue", "complete", "cleared")
+    QA_LABELS = {"firstPass": "QA first pass", "issue": "QA issue", "complete": "QA complete", "cleared": "QA clear"}
+    QA_PERMISSIONS = {"firstPass": "qa", "issue": "qa", "complete": "qaManage", "cleared": "qaManage"}
     # what each permission lets an account do, for lists and the Accounts page
     PERMISSION_DESCRIPTIONS = {
         "view": "Read sessions, datasets, pipelines, plans and runs",
@@ -797,7 +807,15 @@ class pglAccounts:
         return True
 
     # =====================================================================
-    # QA flags on sessions (session.setQA, session.getQA)
+    # Notes on checkpoints, QA flags among them (pglDatabase.addSessionNote; session.addNote, session.setQA), and edits of a
+    # session's metadata (pglDatabase.setSessionMetadata; session.setMetadata): migration 0035_session_metadata_and_notes.sql
+    # =====================================================================
+    # the metadata a person can edit (setSessionMetadata), in the order the database viewer's dialog shows them, with their names there
+    METADATA_FIELDS = ("checkpointName", "experimentName", "subjectID")
+    METADATA_LABELS = {"checkpointName": "Checkpoint name", "experimentName": "Experiment name", "subjectID": "Subject ID"}
+    # a run without an experiment name or subject ID, as lists show it and as setSessionMetadata takes it
+    UNKNOWN_LABEL = "Unknown"
+
     # =====================================================================
     @classmethod
     def _sessionPostgres(cls, session, what):
@@ -817,96 +835,478 @@ class pglAccounts:
         return postgres, reference
 
     # =====================================================================
-    @classmethod
-    def _setQA(cls, session, state, comment=""):
-        """session.setQA: flag the session's QA. True if it was flagged."""
+    @staticmethod
+    def _actingUsername(postgres):
+        """Who the shared login acts as (notes and edits record it; an account's own login records the account): the creator name of
+        the settings postgres was made from, else of the default settings."""
         from .pglDatabase import pglDatabase
-        if state not in cls.QA_STATES:
-            pglMessages.warning(f"QA states are {', '.join(cls.QA_STATES)}, not {state!r}, e.g. session.setQA('done').")
-            return False
-        if comment is not None and not isinstance(comment, str):
-            pglMessages.warning("comment must be a string, e.g. session.setQA('issue', 'Run 3 has no eye data').")
-            return False
-        postgres, reference = cls._sessionPostgres(session, "set the session's QA")
-        if postgres is None: return False
-        settings = pglDatabase.getSettings(settingsName=reference["databaseName"])
-        return cls._setQAFor(postgres, reference["sessionID"], state, comment, settings.creatorName() if settings is not None else "")
+        with pglMessages.collectWarnings():
+            settings = pglDatabase.getSettings(settingsName=getattr(postgres, "_settingsName", None))
+        return settings.creatorName() if settings is not None else ""
+
+    # =====================================================================
+    @staticmethod
+    def _checkSessionID(sessionID):
+        if type(sessionID) is not int or not 0 <= sessionID <= 9223372036854775807: raise ValueError(f"sessionID is a checkpoint's number (a nonnegative integer), not {sessionID!r}.")
 
     # =====================================================================
     @classmethod
-    def _setQAFor(cls, postgres, sessionID, state, comment, username, *, sslRootCert=None):
-        """Flag the QA of the session of checkpoint sessionID (username: who, for the shared login). True if it was flagged; a warning if not."""
+    def _sessionHistoryProblem(cls, what, error):
+        """The warning for a failed note or metadata edit: what happened first, then why."""
+        if isinstance(error, (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedFunction)):
+            return f"{what}: this database has no notes or metadata edits yet.\n\nApply its pending migrations (Update schema in the database viewer, or pglDatabase.applyMigrations()) and try again."
+        if isinstance(error, psycopg.errors.SerializationFailure):
+            return f"{what}: it changed since it was read.\n\n{cls._problem(error)}"
+        if isinstance(error, psycopg.Error): return f"{what}.\n\n{cls._problem(error)}"
+        # a ValueError says why in words (a bad argument, a missing checkpoint); anything else is unexpected, so name the error
+        return f"{what}.\n\n{error}" if isinstance(error, ValueError) else f"{what}.\n\n{pglMessages.formatError(error)}"
+
+    # =====================================================================
+    @staticmethod
+    def _qaRecord(record):
+        """A QA state as the catalog gives it (state, comment, setBy, and setAt as text), with setAt a datetime; None for none."""
+        if not isinstance(record, dict) or not record.get("state"): return None
+        from datetime import datetime
+        setAt = record.get("setAt")
+        if isinstance(setAt, str):
+            try: setAt = datetime.fromisoformat(setAt)
+            except ValueError: setAt = None
+        return dict(state=record["state"], comment=record.get("comment") or "", setBy=record.get("setBy"), setAt=setAt)
+
+    # =====================================================================
+    @staticmethod
+    def _noteRecord(record):
+        """A note as the catalog gives it (text, qa, writtenBy, and writtenAt as text), with writtenAt a datetime; None for none."""
+        if not isinstance(record, dict) or not record.get("text"): return None
+        from datetime import datetime
+        writtenAt = record.get("writtenAt")
+        if isinstance(writtenAt, str):
+            try: writtenAt = datetime.fromisoformat(writtenAt)
+            except ValueError: writtenAt = None
+        return dict(text=record["text"], qa=record.get("qa"), writtenBy=record.get("writtenBy"), writtenAt=writtenAt)
+
+    # =====================================================================
+    # Notes
+    # =====================================================================
+    @classmethod
+    def addSessionNote(cls, sessionID, text="", *, qa=None, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Add a note to checkpoint sessionID, recorded with who wrote it and
+        when. A note belongs to that checkpoint and is kept as written (notes
+        are never changed). Anyone who can view the database can add one.
+
+        qa makes it a QA flag on that checkpoint: "firstPass" (the first
+        look) or "issue" (which needs text saying what it is), which need the
+        qa permission, or "complete" (the final sign-off) or "cleared"
+        (earlier flags no longer apply), which need qaManage (QA_STATES,
+        QA_PERMISSIONS). A checkpoint's QA state is its latest QA flag.
+
+        Returns True if it was added (False, with a warning, if not).
+
+        Example:
+            pglDatabase.addSessionNote(92, "Run 3 has no eye data")
+            pglDatabase.addSessionNote(92, "Looks good", qa="complete")
+        """
+        what = f"The note was not added to checkpoint {sessionID}"
         try:
+            cls._checkSessionID(sessionID)
+            if text is None: text = ""
+            if not isinstance(text, str): raise ValueError("text is the note, a string.")
+            if qa is not None and qa not in cls.QA_STATES: raise ValueError(f"qa is one of {', '.join(cls.QA_STATES)} (or None for a plain note), not {qa!r}.")
+            if not text.strip() and qa in (None, "issue"): raise ValueError("An issue needs text saying what it is." if qa else "A note needs its text.")
+            postgres = cls._printPostgres(postgres=postgres, settings=settings, settingsName=settingsName)
+            if postgres is None: return False
             with cls._accountConnection(postgres, sslRootCert=sslRootCert) as connection:
                 if connection is None: return False
-                connection.execute(sql.SQL("SELECT {}(%s, %s, %s, %s)").format(cls._function(postgres, "pgl_set_qa")), (sessionID, state, comment or "", username))
-        except psycopg.errors.UndefinedFunction:
-            pglMessages.warning("Could not set the session's QA: this database has no QA flags yet. Apply its pending migrations (Update schema in the database viewer, or pglDatabase.applyMigrations()) and try again.")
-            return False
-        except psycopg.Error as error:
-            pglMessages.warning(f"Could not set the session's QA. {cls._problem(error)}")
+                connection.execute(sql.SQL("SELECT {}(%s, %s, %s, %s)").format(cls._function(postgres, "pgl_add_session_note")), (sessionID, text, qa, cls._actingUsername(postgres)))
+        except Exception as error:
+            pglMessages.warning(cls._sessionHistoryProblem(what, error))
             return False
         return True
 
     # =====================================================================
     @classmethod
+    def getSessionNotes(cls, sessionID, *, allNotes=False, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        The notes on checkpoint sessionID, QA flags among them, oldest first
+        (deleted ones left out: deleteSessionNote).
+
+        allNotes: also those on every other checkpoint of its session (its
+        raw session and the checkpoints derived from it).
+
+        Returns:
+            list of dict: noteID, sessionID (the checkpoint it is on), text,
+            qa (a QA flag's state, else None), writtenBy and writtenAt. An
+            empty list, with a warning, if they could not be read.
+
+        Example:
+            for note in pglDatabase.getSessionNotes(92): print(note["writtenBy"], note["text"])
+        """
+        try:
+            return cls._readSessionNotes(sessionID, allNotes=allNotes, settings=settings, settingsName=settingsName, postgres=postgres, sslRootCert=sslRootCert)
+        except Exception as error:
+            pglMessages.warning(cls._sessionHistoryProblem(f"The notes on checkpoint {sessionID} could not be read", error))
+            return []
+
+    # =====================================================================
+    @classmethod
+    def _readSessionNotes(cls, sessionID, *, allNotes=False, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """getSessionNotes; raises when they cannot be read."""
+        cls._checkSessionID(sessionID)
+        postgres = cls._printPostgres(postgres=postgres, settings=settings, settingsName=settingsName)
+        if postgres is None: raise ValueError("The database settings could not be read.")
+        schema = postgres.databaseSchema
+        with cls._accountConnection(postgres, sslRootCert=sslRootCert) as connection:
+            if connection is None: raise ValueError("The connection was cancelled.")
+            rows = connection.execute(sql.SQL(
+                "SELECT note.note_id, note.session_id, note.body, note.qa_state, author.username, note.created_at FROM {notes} AS note "
+                "JOIN {users} AS author ON author.user_id = note.created_by "
+                "WHERE CASE WHEN %(all)s THEN {lineage}(note.session_id) = {lineage}(%(id)s) ELSE note.session_id = %(id)s END ORDER BY note.note_id").format(
+                notes=sql.Identifier(schema, "session_notes_current"), users=sql.Identifier(schema, "users"), lineage=cls._function(postgres, "pgl_lineage_root")),
+                {"id": sessionID, "all": bool(allNotes)}).fetchall()
+        return [dict(noteID=noteID, sessionID=checkpoint, text=body or "", qa=qa, writtenBy=author, writtenAt=written) for noteID, checkpoint, body, qa, author, written in rows]
+
+    # =====================================================================
+    @classmethod
+    def deleteSessionNote(cls, noteID, *, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Delete note noteID (a QA flag among them; getSessionNotes gives each
+        note's noteID). Its author may delete it; anyone else needs the
+        qaManage permission. A deleted note leaves every list, count and the
+        database viewer's marks (a deleted QA flag gives its checkpoint the
+        QA state of the flag before it), but is kept in the database with
+        who deleted it and when.
+
+        Returns True if it was deleted (False, with a warning, if not).
+
+        Example:
+            note = pglDatabase.getSessionNotes(92)[-1]
+            pglDatabase.deleteSessionNote(note["noteID"])
+        """
+        what = f"Note {noteID} was not deleted"
+        try:
+            if type(noteID) is not int or noteID < 0: raise ValueError(f"noteID is a note's number (getSessionNotes gives each note's noteID), not {noteID!r}.")
+            postgres = cls._printPostgres(postgres=postgres, settings=settings, settingsName=settingsName)
+            if postgres is None: return False
+            with cls._accountConnection(postgres, sslRootCert=sslRootCert) as connection:
+                if connection is None: return False
+                connection.execute(sql.SQL("SELECT {}(%s, %s)").format(cls._function(postgres, "pgl_delete_session_note")), (noteID, cls._actingUsername(postgres)))
+        except Exception as error:
+            pglMessages.warning(cls._sessionHistoryProblem(what, error))
+            return False
+        return True
+
+    # =====================================================================
+    @staticmethod
+    def _noteTime(moment):
+        """When a note was written or an edit made, in this computer's time zone, e.g. Dec 31, 2026 13:41."""
+        if moment is None: return "?"
+        moment = moment.astimezone()
+        return f"{moment:%b} {moment.day}, {moment.year} {moment:%H:%M}"
+
+    # =====================================================================
+    @classmethod
+    def printSessionNotes(cls, sessionID, *, allNotes=False, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Print the notes on checkpoint sessionID (getSessionNotes), oldest
+        first, each with who wrote it and when; allNotes: also those on the
+        other checkpoints of its session.
+
+        Example:
+            pglDatabase.printSessionNotes(92)
+        """
+        notes = cls.getSessionNotes(sessionID, allNotes=allNotes, settings=settings, settingsName=settingsName, postgres=postgres, sslRootCert=sslRootCert)
+        where = f"checkpoint {sessionID}" + ("'s session" if allNotes else "")
+        if not notes:
+            pglMessages.print(f"No notes on {where}.")
+            return
+        pglMessages.print(f"Notes on {where} ({len(notes)}):")
+        for number, note in enumerate(notes, 1):
+            parts = [f"Note {number}"] + ([cls.QA_LABELS.get(note["qa"], note["qa"])] if note["qa"] else []) + [note["writtenBy"] or "?", cls._noteTime(note["writtenAt"])]
+            if note["sessionID"] != sessionID: parts.append(f"on checkpoint {note['sessionID']}")
+            pglMessages.print("  " + " · ".join(parts))
+            for line in (note["text"] or "(no text)").splitlines(): pglMessages.print(f"      {line}")
+
+    # =====================================================================
+    @classmethod
+    def _printNotesSummary(cls, postgres, sessionID):
+        """The database viewer's session summary: the checkpoint's QA state (its latest QA flag) and how many notes it has; nothing
+        without notes."""
+        with pglMessages.collectWarnings():
+            notes = cls.getSessionNotes(sessionID, postgres=postgres)
+        if not notes: return
+        pglMessages.print()
+        flags = [note for note in notes if note["qa"]]
+        if flags:
+            latest = flags[-1]
+            pglMessages.print(f"  QA    : {cls.QA_LABELS.get(latest['qa'], latest['qa'])}" + (f" — {latest['text']}" if latest["text"] else "") + f"  ({latest['writtenBy']}, {cls._noteTime(latest['writtenAt'])})")
+        pglMessages.print(f"  Notes : {len(notes)} (click the folded corner of the checkpoint's box to see them)")
+
+    # =====================================================================
+    # QA flags: notes with a QA state (session.setQA, session.getQA)
+    # =====================================================================
+    @classmethod
+    def _setQA(cls, session, state, comment=""):
+        """session.setQA: flag the QA of the checkpoint the session was loaded from or saved to. True if it was flagged."""
+        if state not in cls.QA_STATES:
+            pglMessages.warning(f"QA states are {', '.join(cls.QA_STATES)}, not {state!r}, e.g. session.setQA('firstPass').")
+            return False
+        postgres, reference = cls._sessionPostgres(session, "set the session's QA")
+        if postgres is None: return False
+        return cls.addSessionNote(reference["sessionID"], comment or "", qa=state, postgres=postgres)
+
+    # =====================================================================
+    @classmethod
     def _getQA(cls, session):
-        """session.getQA: the session's QA state and its flags."""
+        """session.getQA: the QA state of the checkpoint the session was loaded from or saved to, and its flags."""
         postgres, reference = cls._sessionPostgres(session, "read the session's QA")
         if postgres is None: return None
-        history = cls._readQAHistory(postgres, reference["sessionID"])
-        if history is None: return None
+        try:
+            notes = cls._readSessionNotes(reference["sessionID"], postgres=postgres)
+        except Exception as error:
+            pglMessages.warning(cls._sessionHistoryProblem(f"The QA of checkpoint {reference['sessionID']} could not be read", error))
+            return None
+        history = [dict(state=note["qa"], comment=note["text"], setBy=note["writtenBy"], setAt=note["writtenAt"], sessionID=note["sessionID"]) for note in notes if note["qa"]]
         latest = history[-1] if history else {}
         return dict(state=latest.get("state"), comment=latest.get("comment", ""), setBy=latest.get("setBy"), setAt=latest.get("setAt"), history=history)
 
     # =====================================================================
+    # Metadata edits
+    # =====================================================================
     @classmethod
-    def _readQAHistory(cls, postgres, sessionID, *, sslRootCert=None):
-        """Every QA flag of the session of checkpoint sessionID, oldest first (dicts: state, comment, setBy, setAt, sessionID); None with a warning."""
-        schema = postgres.databaseSchema
+    def getSessionMetadata(cls, sessionID, *, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        The metadata of checkpoint sessionID that setSessionMetadata edits,
+        and how it was edited.
+
+        Returns:
+            dict:
+                checkpointName: its name (None if it has none)
+                experimentName, subjectID: its session's experiment names and
+                    subject IDs, each a list in the order its runs first have
+                    them ("Unknown" for runs without one), with its edits
+                labels: each run's runIndex, experimentName and subjectID
+                    (one entry, runIndex None, for a session without runs)
+                original: checkpointName, experimentName and subjectID as
+                    they were before any edit
+                edited: whether any of them differs from the original
+                edits: every edit of them, oldest first: dict of editID,
+                    field, before and after (as the lists above show them),
+                    reverted (an edit putting back the original), editedBy,
+                    editedAt and sessionID (the checkpoint edited from)
+            None, with a warning, if it could not be read.
+
+        Example:
+            print(pglDatabase.getSessionMetadata(92)["subjectID"])
+        """
         try:
+            return cls._readSessionMetadata(sessionID, settings=settings, settingsName=settingsName, postgres=postgres, sslRootCert=sslRootCert)[0]
+        except Exception as error:
+            pglMessages.warning(cls._sessionHistoryProblem(f"The metadata of checkpoint {sessionID} could not be read", error))
+            return None
+
+    # =====================================================================
+    @classmethod
+    def _labelList(cls, labels, field):
+        """The distinct values of field (experimentName or subjectID) in labels, in the order the runs first have them, "Unknown" for none."""
+        return list(dict.fromkeys(label.get(field) or cls.UNKNOWN_LABEL for label in labels)) if labels else [cls.UNKNOWN_LABEL]
+
+    # =====================================================================
+    @staticmethod
+    def _runKey(label):
+        """How an edit names a run: its index as text, or "session" for a session without runs."""
+        return "session" if label.get("runIndex") is None else str(label["runIndex"])
+
+    # =====================================================================
+    @classmethod
+    def _readSessionMetadata(cls, sessionID, *, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """getSessionMetadata, and the postgres it read it from; raises when it cannot be read."""
+        cls._checkSessionID(sessionID)
+        postgres = cls._printPostgres(postgres=postgres, settings=settings, settingsName=settingsName)
+        if postgres is None: raise ValueError("The database settings could not be read.")
+        schema = postgres.databaseSchema
+        with cls._accountConnection(postgres, sslRootCert=sslRootCert) as connection:
+            if connection is None: raise ValueError("The connection was cancelled.")
+            row = connection.execute(sql.SQL("SELECT checkpoint_name, {labels}(session_id, true), {lineage}(session_id) FROM {sessions} WHERE session_id = %s AND removed_at IS NULL").format(
+                labels=cls._function(postgres, "pgl_session_labels"), lineage=cls._function(postgres, "pgl_lineage_root"), sessions=sql.Identifier(schema, "session")), (sessionID,)).fetchone()
+            if row is None: raise ValueError(f"There is no checkpoint {sessionID}.")
+            checkpointName, labels, lineage = row
+            edits = connection.execute(sql.SQL(
+                "SELECT edit.edit_id, edit.field, edit.old_value, edit.new_value, edit.reverted, author.username, edit.created_at, edit.session_id FROM {edits} AS edit "
+                "JOIN {users} AS author ON author.user_id = edit.created_by WHERE edit.root_session_id = %s AND (edit.field <> 'checkpointName' OR edit.session_id = %s) "
+                "ORDER BY edit.edit_id").format(edits=sql.Identifier(schema, "session_metadata_edits"), users=sql.Identifier(schema, "users")), (lineage, sessionID)).fetchall()
+        labels = [label for label in (labels or []) if isinstance(label, dict)]
+        # the original: each value as the first edit of it found it
+        original = {"checkpointName": checkpointName}
+        originalLabels = {cls._runKey(label): dict(label) for label in labels}
+        seen = set()
+        for _, field, oldValue, _, _, _, _, _ in edits:
+            if field == "checkpointName":
+                if field not in seen: original["checkpointName"] = oldValue
+                seen.add(field)
+                continue
+            for runKey, value in (oldValue or {}).items():
+                if (field, runKey) not in seen and runKey in originalLabels: originalLabels[runKey][field] = value
+                seen.add((field, runKey))
+        def shown(field, value):
+            """An edit's before or after as the lists show it."""
+            if field == "checkpointName": return value
+            return ", ".join(dict.fromkeys((item or cls.UNKNOWN_LABEL) for item in (value or {}).values()))
+        metadata = {
+            "checkpointName": checkpointName, "labels": labels,
+            "experimentName": cls._labelList(labels, "experimentName"), "subjectID": cls._labelList(labels, "subjectID"),
+            "original": {"checkpointName": original["checkpointName"], "experimentName": cls._labelList(list(originalLabels.values()), "experimentName"),
+                         "subjectID": cls._labelList(list(originalLabels.values()), "subjectID")},
+            "edits": [dict(editID=editID, field=field, before=shown(field, oldValue), after=shown(field, newValue), reverted=reverted, editedBy=author, editedAt=editedAt, sessionID=checkpoint)
+                      for editID, field, oldValue, newValue, reverted, author, editedAt, checkpoint in edits],
+        }
+        metadata["edited"] = original["checkpointName"] != checkpointName or any(originalLabels[cls._runKey(label)].get(field) != label.get(field) for label in labels for field in ("experimentName", "subjectID"))
+        metadata["_originalLabels"] = originalLabels
+        return metadata, postgres
+
+    # =====================================================================
+    @classmethod
+    def _metadataLabel(cls, field):
+        """A metadata field's name within a sentence, e.g. "subject ID"."""
+        label = cls.METADATA_LABELS[field]
+        return label[0].lower() + label[1:]
+
+    # =====================================================================
+    @classmethod
+    def _metadataValues(cls, value, field):
+        """setSessionMetadata's experimentName or subjectID as a list of values (None for "Unknown"): a list, or text separated by commas."""
+        items = value.split(",") if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else None
+        if items is None or not all(isinstance(item, str) for item in items): raise ValueError(f"{field} is text (several separated by commas) or a list of text, not {value!r}.")
+        items = [item.strip() for item in items]
+        if not items or any(not item for item in items): raise ValueError(f"Each {cls._metadataLabel(field)} needs text: {value!r} has an empty one (use {cls.UNKNOWN_LABEL} for none).")
+        if any(character in item for item in items for character in ("\x00", "\n", "\r")): raise ValueError(f"A {cls._metadataLabel(field)} cannot hold a newline.")
+        return [None if item == cls.UNKNOWN_LABEL else item for item in items]
+
+    # =====================================================================
+    @classmethod
+    def _planMetadataEdits(cls, metadata, checkpointName=None, experimentName=None, subjectID=None, *, revert=None):
+        """The edits that make metadata (getSessionMetadata's) take these values (None: unchanged), or with revert (the fields to put
+        back) the originals: (changes as pgl_edit_session_metadata takes them, what each changes as setSessionMetadata returns it).
+        Raises ValueError for values it cannot take."""
+        changes, described = [], []
+        labels = metadata["labels"]
+        wanted = {"checkpointName": checkpointName, "experimentName": experimentName, "subjectID": subjectID}
+        for field in cls.METADATA_FIELDS:
+            if revert is not None:
+                if field not in revert: continue
+            elif wanted[field] is None: continue
+            if field == "checkpointName":
+                if revert is not None: after = metadata["original"]["checkpointName"]
+                else:
+                    if not isinstance(checkpointName, str) or any(character in checkpointName for character in ("\x00", "\n", "\r")): raise ValueError("checkpointName is one line of text.")
+                    after = checkpointName.strip() or None
+                if after == metadata["checkpointName"]: continue
+                changes.append({"field": field, "oldValue": metadata["checkpointName"], "newValue": after, "reverted": revert is not None})
+                described.append(dict(field=field, label=cls.METADATA_LABELS[field], before=metadata["checkpointName"], after=after, runs=None))
+                continue
+            if revert is not None:
+                newByRun = {cls._runKey(label): metadata["_originalLabels"][cls._runKey(label)].get(field) for label in labels}
+            else:
+                values, current = cls._metadataValues(wanted[field], field), [None if item == cls.UNKNOWN_LABEL else item for item in cls._labelList(labels, field)]
+                if len(values) == 1: mapping = {item: values[0] for item in current}
+                elif len(values) == len(current): mapping = dict(zip(current, values))
+                else: raise ValueError(f"Give one {cls._metadataLabel(field)}, which all runs get, or {len(current)} ({', '.join(cls._labelList(labels, field))}), which replace those one for one; not {len(values)}.")
+                newByRun = {cls._runKey(label): mapping[label.get(field)] for label in labels}
+            oldByRun = {cls._runKey(label): label.get(field) for label in labels}
+            runKeys = [runKey for runKey in oldByRun if newByRun.get(runKey) != oldByRun[runKey]]
+            if not runKeys: continue
+            changes.append({"field": field, "oldValue": {runKey: oldByRun[runKey] for runKey in runKeys}, "newValue": {runKey: newByRun[runKey] for runKey in runKeys}, "reverted": revert is not None})
+            after = [dict(label, **{field: newByRun[cls._runKey(label)]}) for label in labels]
+            described.append(dict(field=field, label=cls.METADATA_LABELS[field], before=", ".join(cls._labelList(labels, field)), after=", ".join(cls._labelList(after, field)),
+                                  runs=None if runKeys == ["session"] else [int(runKey) for runKey in runKeys]))
+        return changes, described
+
+    # =====================================================================
+    @classmethod
+    def setSessionMetadata(cls, sessionID, *, checkpointName=None, experimentName=None, subjectID=None, preview=False, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Edit the metadata of checkpoint sessionID: its name (checkpointName),
+        and its session's experiment name and subject ID, which every
+        checkpoint of the session (its raw session and those derived from
+        it) then shows, in the database viewer and when loaded. Saved files
+        are not changed: each edit is kept with who made it and when
+        (getSessionMetadata), and revertSessionMetadata puts the originals
+        back. Needs the edit permission. None leaves a value as it is.
+
+        experimentName and subjectID each take one value, which every run
+        gets, or as many as the session has now (getSessionMetadata's list,
+        in its order), which replace those one for one: the runs with the
+        first get the first, and so on. Give several as a list or as text
+        separated by commas. "Unknown" stands for none. checkpointName ""
+        clears the name.
+
+        preview: return the changes without making them.
+
+        Returns:
+            list of dict, one per value changed: field, label (its name),
+            before and after (as getSessionMetadata's lists show them) and
+            runs (the run indices changed; None for the name, or a session
+            without runs). An empty list if nothing changes; None, with a
+            warning, if the edit could not be made.
+
+        Example:
+            pglDatabase.setSessionMetadata(92, subjectID="s0005")
+            pglDatabase.setSessionMetadata(92, subjectID="s0005, s0006", checkpointName="Motion corrected")
+        """
+        return cls._changeSessionMetadata(sessionID, dict(checkpointName=checkpointName, experimentName=experimentName, subjectID=subjectID), None, preview=preview,
+                                          settings=settings, settingsName=settingsName, postgres=postgres, sslRootCert=sslRootCert)
+
+    # =====================================================================
+    @classmethod
+    def revertSessionMetadata(cls, sessionID, *, fields=None, preview=False, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """
+        Put back the original metadata of checkpoint sessionID (as it was
+        before any setSessionMetadata edit): its name, and its session's
+        experiment name and subject ID. The revert is kept as another edit,
+        so the history shows what happened. Needs the edit permission.
+
+        fields: only these ("checkpointName", "experimentName", "subjectID");
+        None for all. preview: return the changes without making them.
+
+        Returns the changes as setSessionMetadata does ([] if nothing was
+        edited; None, with a warning, if they could not be made).
+
+        Example:
+            pglDatabase.revertSessionMetadata(92)
+        """
+        if fields is None: fields = cls.METADATA_FIELDS
+        elif isinstance(fields, str): fields = [fields]
+        return cls._changeSessionMetadata(sessionID, None, list(fields), preview=preview, settings=settings, settingsName=settingsName, postgres=postgres, sslRootCert=sslRootCert)
+
+    # =====================================================================
+    @classmethod
+    def _changeSessionMetadata(cls, sessionID, values, revert, *, preview=False, settings=None, settingsName=None, postgres=None, sslRootCert=None):
+        """setSessionMetadata (values) and revertSessionMetadata (revert: the fields to put back)."""
+        what = f"The metadata of checkpoint {sessionID} was not {'reverted' if revert is not None else 'edited'}"
+        try:
+            if revert is not None and not set(revert) <= set(cls.METADATA_FIELDS): raise ValueError(f"fields are among {', '.join(cls.METADATA_FIELDS)}, not {revert!r}.")
+            metadata, postgres = cls._readSessionMetadata(sessionID, settings=settings, settingsName=settingsName, postgres=postgres, sslRootCert=sslRootCert)
+            changes, described = cls._planMetadataEdits(metadata, **(values or {}), revert=revert)
+            if preview or not changes: return described
             with cls._accountConnection(postgres, sslRootCert=sslRootCert) as connection:
                 if connection is None: return None
-                rows = connection.execute(sql.SQL(
-                    "SELECT flag.state, flag.comment, author.username, flag.created_at, flag.session_id FROM {} AS flag "
-                    "JOIN {} AS author ON author.user_id = flag.created_by WHERE flag.root_session_id = {}(%s) ORDER BY flag.qa_id").format(
-                    sql.Identifier(schema, "session_qa"), sql.Identifier(schema, "users"), cls._function(postgres, "pgl_qa_root")), (sessionID,)).fetchall()
-        except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedFunction):
-            return []
-        except psycopg.Error as error:
-            pglMessages.warning(f"Could not read the session's QA. {cls._problem(error)}")
+                connection.execute(sql.SQL("SELECT {}(%s, %s::jsonb, %s)").format(cls._function(postgres, "pgl_edit_session_metadata")), (sessionID, json.dumps(changes), cls._actingUsername(postgres)))
+        except Exception as error:
+            pglMessages.warning(cls._sessionHistoryProblem(what, error))
             return None
-        return [dict(state=state, comment=comment or "", setBy=author, setAt=created, sessionID=checkpoint) for state, comment, author, created, checkpoint in rows]
+        for change in described: pglMessages.message(f"{change['label']} of checkpoint {sessionID}{'' if change['field'] == 'checkpointName' else chr(39) + 's session'}: {change['before'] or '(none)'} → {change['after'] or '(none)'}", wrapText=False)
+        return described
 
     # =====================================================================
     @classmethod
-    def _readQAStates(cls, postgres, connection=None):
-        """Each checkpoint's QA state, for the viewer: {sessionID: dict(state, comment, setBy, setAt)} for every checkpoint whose session
-        has flags; {} on a database without them. Uses connection, else a connection of its own."""
-        if connection is None:
-            with cls._accountConnection(postgres) as connection:
-                return cls._readQAStates(postgres, connection) if connection is not None else {}
-        schema = postgres.databaseSchema
-        try:
-            with connection.transaction():
-                # pgl_qa_root is worked out only when there are flags
-                rows = connection.execute(sql.SQL(
-                    "SELECT checkpoint.session_id, latest.state, latest.comment, latest.created_by_username, latest.created_at "
-                    "FROM {} AS checkpoint JOIN {} AS latest ON latest.root_session_id = {}(checkpoint.session_id) "
-                    "WHERE checkpoint.removed_at IS NULL AND EXISTS (SELECT 1 FROM {})").format(
-                    sql.Identifier(schema, "session"), sql.Identifier(schema, "session_qa_current"), cls._function(postgres, "pgl_qa_root"),
-                    sql.Identifier(schema, "session_qa"))).fetchall()
-        except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedFunction, psycopg.errors.InsufficientPrivilege):
-            return {}
-        return {sessionID: dict(state=state, comment=comment or "", setBy=author, setAt=created) for sessionID, state, comment, author, created in rows}
-
-    # =====================================================================
-    @classmethod
-    def _printQA(cls, postgres, sessionID):
-        """Print the QA flags of the session of checkpoint sessionID, latest first (the viewer's session summary); nothing if it has none."""
-        history = cls._readQAHistory(postgres, sessionID) or []
-        for index, flag in enumerate(reversed(history)):
-            when = f"{flag['setAt']:%b} {flag['setAt'].day}, {flag['setAt'].year}  {flag['setAt']:%H:%M}" if flag["setAt"] is not None else "?"
-            if index == 0: pglMessages.print()
-            pglMessages.print(f"  {'QA' if index == 0 else '  '} : {flag['state']}" + (f" — {flag['comment']}" if flag["comment"] else "") + f"  ({flag['setBy']}, {when}" +
-                              (f", on checkpoint {flag['sessionID']}" if flag["sessionID"] != sessionID else "") + ")")
+    def _sessionMetadataEdited(cls, session, described):
+        """After setMetadata or revertMetadata on a loaded session: give it the edited name and labels, as loading it again would."""
+        if not described: return
+        postgres, reference = cls._sessionPostgres(session, "read the session's metadata")
+        if postgres is None: return
+        with pglMessages.collectWarnings():
+            metadata = cls.getSessionMetadata(reference["sessionID"], postgres=postgres)
+        if metadata is None: return
+        session.checkpointName = metadata["checkpointName"]
+        try: session._applyLabelEdits(metadata["labels"], session.getSessionLabels())
+        except Exception as error: pglMessages.warning(f"The session as loaded still has its old experiment name or subject ID: its labels could not be read.\n\nLoad it again to see the edit. ({error})", level=1)

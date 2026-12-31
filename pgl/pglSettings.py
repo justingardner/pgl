@@ -3164,9 +3164,21 @@ class pglDatabaseViewerSettings(pglTraitSettings):
     # where the code editor is (an application, or elsewhere a command line tool): pglDialogs.codeEditor() reads it, and everything
     # that opens code or a notebook in an editor opens it there (pglDialogs._openInEditor), saying its name (pglDialogs.codeEditorName)
     codeEditor = Unicode("", section="Code editor", choicesFunction="codeEditorChoices", choiceBrowse={"title": "Choose a code editor", "directory": "/Applications", "filter": "Applications (*.app)", "tooltip": "Choose another application"}, traitDisplayName="Code editor", help="The application code and notebooks open in (the viewer's Open in … buttons, session.runNotebook(), a task's openSource()): one found in your Applications, or another chosen with …. VS Code unless you choose another")
-    qaDoneColor = Unicode("#d29922", isColor=True, section="QA marks", traitDisplayName="QA done", help="The color of the mark at the left of a session's box whose latest QA flag says its QA is done")
-    qaIssueColor = Unicode("#f85149", isColor=True, traitDisplayName="Issue", help="The color of the mark at the left of a session's box whose latest QA flag reports an issue")
-    qaPassedColor = Unicode("#3fb950", isColor=True, traitDisplayName="Passed", help="The color of the mark at the left of a session's box whose latest QA flag says it passed QA (cleared flags show no mark)")
+    qaFirstPassColor = Unicode("#d29922", isColor=True, section="QA marks", traitDisplayName="QA first pass", help="The color of the mark at the left of a session's box whose latest QA flag is a first pass")
+    qaIssueColor = Unicode("#f85149", isColor=True, traitDisplayName="QA issue", help="The color of the mark at the left of a session's box whose latest QA flag reports an issue")
+    qaCompleteColor = Unicode("#3fb950", isColor=True, traitDisplayName="QA complete", help="The color of the mark at the left of a session's box whose latest QA flag says its QA is complete (cleared flags show no mark)")
+
+    # ================================================================
+    def updateTraitsFromDict(self, data, filename=None, typeConverter=None):
+        """Restore the settings, reading the QA colors saved under their names from before the QA states were renamed (done is now
+        firstPass, passed complete)."""
+        if isinstance(data, dict):
+            data = dict(data)
+            for old, new in (("qaDoneColor", "qaFirstPassColor"), ("qaPassedColor", "qaCompleteColor")):
+                if old in data:
+                    value = data.pop(old)
+                    data.setdefault(new, value)
+        return super().updateTraitsFromDict(data, filename=filename, typeConverter=typeConverter)
 
     # ================================================================
     @default("codeEditor")
@@ -3185,10 +3197,10 @@ class pglDatabaseViewerSettings(pglTraitSettings):
 
     # ================================================================
     def qaColors(self):
-        """The QA marks' colors by flag: {"done", "issue", "passed"} (a color that is not "#rrggbb" is its default)."""
+        """The QA marks' colors by flag: {"firstPass", "issue", "complete"} (a color that is not "#rrggbb" is its default)."""
         import re
-        chosen = {"done": self.qaDoneColor, "issue": self.qaIssueColor, "passed": self.qaPassedColor}
-        defaults = {"done": type(self).qaDoneColor.default_value, "issue": type(self).qaIssueColor.default_value, "passed": type(self).qaPassedColor.default_value}
+        chosen = {"firstPass": self.qaFirstPassColor, "issue": self.qaIssueColor, "complete": self.qaCompleteColor}
+        defaults = {"firstPass": type(self).qaFirstPassColor.default_value, "issue": type(self).qaIssueColor.default_value, "complete": type(self).qaCompleteColor.default_value}
         return {state: color if re.fullmatch(r"#[0-9a-fA-F]{6}", str(color or "")) else defaults[state] for state, color in chosen.items()}
 
     # ================================================================

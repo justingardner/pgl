@@ -4845,7 +4845,7 @@ class pglActionCollection:
             if not isinstance(owner, type): continue
             if issubclass(owner, pglActionCollection): return owner.color
             if issubclass(owner, (pglPipeline, pglPipelineReference)): return pglPipeline.color
-        # recorded when it was not in a collection (e.g. "setSubjectID", since moved into pglActionsFixes): the module's collection that has it now
+        # recorded when it was not in a collection (an action since moved into one): the module's collection that has it now
         module = sys.modules.get(module) if isinstance(module, str) else None
         name = (qualname or "").rpartition(".")[2]
         for value in vars(module).values() if module is not None else ():

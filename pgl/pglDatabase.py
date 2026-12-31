@@ -1099,7 +1099,10 @@ class pglDatabase(pglAccounts):
                     databaseID = cls._requireStableDatabaseIdentity(connection, postgres)
 
                     table = sql.Identifier(postgres.databaseSchema, "session")
-                    statement = sql.SQL("SELECT origin, contract_version, description, checkpoint_name, meta FROM {} WHERE session_id = %s AND (%s OR deleted_at IS NULL) AND removed_at IS NULL").format(table)
+                    # its meta and labels with its session's metadata edits (0035), and its labels as recorded
+                    statement = sql.SQL("SELECT origin, contract_version, description, checkpoint_name, {correctedMeta}(session_id, meta), {labels}(session_id, true), {labels}(session_id, false) "
+                                        "FROM {table} WHERE session_id = %s AND (%s OR deleted_at IS NULL) AND removed_at IS NULL").format(
+                        table=table, correctedMeta=sql.Identifier(postgres.databaseSchema, "pgl_corrected_meta"), labels=sql.Identifier(postgres.databaseSchema, "pgl_session_labels"))
                     checkpoint = connection.execute(statement, (sessionID, includeDeleted)).fetchone()
 
                     # Removed checkpoints keep a record but no payloads.
@@ -1123,7 +1126,7 @@ class pglDatabase(pglAccounts):
                         removedAt = row[0] if row is not None else None
 
                     if checkpoint is not None:
-                        origin, contractVersion, description, checkpointName, checkpointMeta = checkpoint
+                        origin, contractVersion, description, checkpointName, checkpointMeta, correctedLabels, recordedLabels = checkpoint
                         loadOptions = {
                             "storageOptionsByBackend": storageOptionsByBackend,
                             "includeDeleted": includeDeleted,
@@ -1199,6 +1202,8 @@ class pglDatabase(pglAccounts):
             session.sessionID = sessionID
             session.description = checkpoint[2]
             session.checkpointName = checkpoint[3]
+            # the experiment and subject as its session's metadata edits make them (pglDatabase.setSessionMetadata)
+            session._applyLabelEdits(checkpoint[5], checkpoint[6])
 
             for name, value in publicationInfo.items():
                 setattr(session, name, value)
@@ -3440,15 +3445,16 @@ class pglDatabase(pglAccounts):
                                checkpoint.checkpoint_name,
                                checkpoint.created_at,
                                COALESCE(checkpoint.acquired_at, root.acquired_at),
-                               checkpoint.meta,
-                               root.meta,
+                               -- with the session's metadata edits (0035)
+                               {correctedMeta}(checkpoint.session_id, checkpoint.meta),
+                               {correctedMeta}(root.session_id, root.meta),
                                checkpoint.root_session_id
                         FROM {sessions} AS checkpoint
                         LEFT JOIN {sessions} AS root
                           ON root.session_id = checkpoint.root_session_id
                         WHERE checkpoint.session_id = ANY(%s::bigint[])
                         ORDER BY checkpoint.session_id
-                    """).format(sessions=sessions)
+                    """).format(sessions=sessions, correctedMeta=sql.Identifier(postgres.databaseSchema, "pgl_corrected_meta"))
 
                     cursor.execute(statement, (requested,))
                     rows = cursor.fetchall()
@@ -4982,7 +4988,8 @@ class pglDatabase(pglAccounts):
                                checkpoint.origin,
                                checkpoint.status,
                                checkpoint.deleted_at,
-                               checkpoint.meta,
+                               -- its labels with the session's metadata edits (0035)
+                               {correctedMeta}(checkpoint.session_id, checkpoint.meta),
                                checkpoint.checkpoint_name,
                                checkpoint.created_at,
                                root.acquired_at,
@@ -4994,7 +5001,7 @@ class pglDatabase(pglAccounts):
                         WHERE (%s OR checkpoint.deleted_at IS NULL)
                           AND (%s OR (to_jsonb(checkpoint) ->> 'removed_at') IS NULL)
                         ORDER BY checkpoint.session_id
-                    """).format(sessions=sessionsTable)
+                    """).format(sessions=sessionsTable, correctedMeta=sql.Identifier(postgres.databaseSchema, "pgl_corrected_meta"))
                     cursor.execute(statement, (includeDeleted or includeRemoved, includeRemoved))
 
                     for sessionID, parentID, rootID, origin, status, deletedAt, meta, checkpointName, createdAt, acquiredAt, removedAt, replacesID in cursor.fetchall():
@@ -5299,7 +5306,8 @@ class pglDatabase(pglAccounts):
                              AND later.status = 'complete' AND later.deleted_at IS NULL
                        ) AS replaced,
                        checkpoint.deleted_at IS NOT NULL AS deleted,
-                       checkpoint.meta -> 'pgl_session_labels' -> 'labels' AS labels
+                       -- with the session's metadata edits (0035)
+                       {correctedMeta}(checkpoint.session_id, checkpoint.meta) -> 'pgl_session_labels' -> 'labels' AS labels
                 FROM {sessions} AS checkpoint
                 WHERE checkpoint.origin = 'raw' AND checkpoint.status = 'complete'
                   AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
@@ -5334,7 +5342,7 @@ class pglDatabase(pglAccounts):
                    coalesce((SELECT sum(checkpoints) FROM derived WHERE root_session_id = ANY(groups.roots)), 0),
                    coalesce((SELECT sum(deleted_checkpoints) FROM derived WHERE root_session_id = ANY(groups.roots)), 0)
             FROM groups
-        """).format(sessions=sql.Identifier(postgres.databaseSchema, "session"))
+        """).format(sessions=sql.Identifier(postgres.databaseSchema, "session"), correctedMeta=sql.Identifier(postgres.databaseSchema, "pgl_corrected_meta"))
 
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None: return None
@@ -5443,12 +5451,14 @@ class pglDatabase(pglAccounts):
         sessions = sql.Identifier(postgres.databaseSchema, "session")
         statement = sql.SQL("""
             SELECT checkpoint.status, (to_jsonb(checkpoint) ->> 'removed_at') IS NOT NULL,
-                   CASE WHEN jsonb_typeof(root.meta -> 'pgl_session_labels' -> 'labels') = 'array'
-                        THEN root.meta -> 'pgl_session_labels' -> 'labels' ELSE '[]'::jsonb END
+                   -- with the session's metadata edits (0035)
+                   {correctedLabels}(root.session_id,
+                                     CASE WHEN jsonb_typeof(root.meta -> 'pgl_session_labels' -> 'labels') = 'array'
+                                          THEN root.meta -> 'pgl_session_labels' -> 'labels' ELSE '[]'::jsonb END)
             FROM {sessions} AS checkpoint
             JOIN {sessions} AS root ON root.session_id = checkpoint.root_session_id
             WHERE checkpoint.session_id = %(sessionID)s
-        """).format(sessions=sessions)
+        """).format(sessions=sessions, correctedLabels=sql.Identifier(postgres.databaseSchema, "pgl_corrected_labels"))
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None: return None
             with connection.cursor(row_factory=tuple_row) as cursor:
@@ -5488,9 +5498,17 @@ class pglDatabase(pglAccounts):
             origin ("raw" or "derived"), acquiredAt (when the raw session was
             acquired, in the acquiring machine's time zone, or None),
             createdAt, checkpointName, modalities, runs (number of behavioral
-            runs), subjects (the raw session's subjectIDs) and pending (for a
-            checkpoint saved with actions waiting to run, their summary: count,
-            next, stepCount, pipelineName; else None). With
+            runs), subjects (the raw session's subjectIDs, with its metadata
+            edits), pending (for a checkpoint saved with actions waiting to
+            run, their summary: count, next, stepCount, pipelineName; else
+            None), notes (how many notes it has, QA notes among them),
+            notesWithText (how many of those have text), latestNote (the latest
+            of those: text, qa, writtenBy, writtenAt; None without one),
+            lineageNotes (how many notes its raw session and every checkpoint
+            of it have), qa (its
+            QA state: its latest QA note's state, comment, setBy and setAt;
+            None without one) and metadataEdited (whether its session's
+            experiment or subject, or its own name, was edited). With
             includeDeleted, also deleted, deletedAt, deletedBy (the username,
             None if unknown), deletionTop (the session whose undeleteSession
             restores it: its deletion group's top-level session, else itself;
@@ -5504,8 +5522,10 @@ class pglDatabase(pglAccounts):
         statement = sql.SQL("""
             WITH visible AS (
                 SELECT checkpoint.*,
-                       CASE WHEN jsonb_typeof(checkpoint.meta -> 'pgl_session_labels' -> 'labels') = 'array'
-                            THEN checkpoint.meta -> 'pgl_session_labels' -> 'labels' ELSE '[]'::jsonb END AS labels
+                       -- with the session's metadata edits (0035)
+                       {correctedLabels}(checkpoint.session_id,
+                                         CASE WHEN jsonb_typeof(checkpoint.meta -> 'pgl_session_labels' -> 'labels') = 'array'
+                                              THEN checkpoint.meta -> 'pgl_session_labels' -> 'labels' ELSE '[]'::jsonb END) AS labels
                 FROM {sessions} AS checkpoint
                 WHERE checkpoint.status = 'complete' AND (%(includeDeleted)s OR checkpoint.deleted_at IS NULL)
                   AND (to_jsonb(checkpoint) ->> 'removed_at') IS NULL
@@ -5516,6 +5536,14 @@ class pglDatabase(pglAccounts):
                   AND (EXISTS (SELECT 1 FROM jsonb_array_elements(labels) AS label
                                WHERE coalesce(label ->> 'experimentName', 'Unknown') = %(experiment)s)
                        OR (%(experiment)s = 'Unknown' AND jsonb_array_length(labels) = 0))
+            ),
+            -- notes not deleted (0035, 0037), each counted once: on each checkpoint (all, and those with text), and on each lineage (its raw session's
+            -- versions and every checkpoint derived from them)
+            checkpointNotes AS (
+                SELECT session_id, count(*) AS notes, count(body) AS withText FROM {notes} GROUP BY session_id
+            ),
+            lineageNotes AS (
+                SELECT {lineage}(session_id) AS root_session_id, count(*) AS notes FROM {notes} GROUP BY 1
             )
             SELECT checkpoint.session_id, checkpoint.parent_session_id, checkpoint.root_session_id,
                    checkpoint.origin, root.acquired_at, root.meta -> 'pgl_acquisition' ->> 'acquisitionDateTime',
@@ -5538,15 +5566,32 @@ class pglDatabase(pglAccounts):
                               WHERE member.session_id = checkpoint.session_id AND member.restored_at IS NULL AND deletion.restored_at IS NULL
                               LIMIT 1) END,
                    -- actions saved waiting to run (only their summary, not their recipe)
-                   checkpoint.meta -> 'pgl_pending' -> 'summary'
+                   checkpoint.meta -> 'pgl_pending' -> 'summary',
+                   -- its notes (0035): how many, how many with text, how many in its lineage; its QA state (its latest QA note); and
+                   -- whether its metadata was edited
+                   coalesce(checkpointNotes.notes, 0), coalesce(checkpointNotes.withText, 0), coalesce(lineageNotes.notes, 0),
+                   -- its latest note with text (for the tooltip of its box's notes mark)
+                   CASE WHEN checkpointNotes.withText > 0 THEN
+                       (SELECT jsonb_build_object('text', note.body, 'qa', note.qa_state, 'writtenBy', author.username, 'writtenAt', note.created_at)
+                        FROM {notes} AS note JOIN {users} AS author ON author.user_id = note.created_by
+                        WHERE note.session_id = checkpoint.session_id AND note.body IS NOT NULL ORDER BY note.note_id DESC LIMIT 1) END,
+                   (SELECT jsonb_build_object('state', qa.state, 'comment', qa.comment, 'setBy', qa.created_by_username, 'setAt', qa.created_at)
+                    FROM {qa} AS qa WHERE qa.session_id = checkpoint.session_id),
+                   EXISTS (SELECT 1 FROM {edits} AS edit WHERE edit.root_session_id = {lineage}(checkpoint.session_id)
+                                                          AND (edit.field <> 'checkpointName' OR edit.session_id = checkpoint.session_id))
             FROM visible AS checkpoint
             JOIN roots ON roots.session_id = checkpoint.root_session_id
             JOIN {sessions} AS root ON root.session_id = checkpoint.root_session_id
+            LEFT JOIN checkpointNotes ON checkpointNotes.session_id = checkpoint.session_id
+            LEFT JOIN lineageNotes ON lineageNotes.root_session_id = {lineage}(checkpoint.session_id)
             ORDER BY coalesce(root.acquired_at, (root.meta -> 'pgl_acquisition' ->> 'acquisitionDateTime')::timestamptz) NULLS LAST,
                      checkpoint.root_session_id, checkpoint.session_id
         """).format(sessions=sessions, users=sql.Identifier(postgres.databaseSchema, "users"),
                     members=sql.Identifier(postgres.databaseSchema, "session_deletion_group_members"),
-                    groups=sql.Identifier(postgres.databaseSchema, "session_deletion_groups"))
+                    groups=sql.Identifier(postgres.databaseSchema, "session_deletion_groups"),
+                    correctedLabels=sql.Identifier(postgres.databaseSchema, "pgl_corrected_labels"),
+                    notes=sql.Identifier(postgres.databaseSchema, "session_notes_current"), qa=sql.Identifier(postgres.databaseSchema, "session_qa_current"),
+                    edits=sql.Identifier(postgres.databaseSchema, "session_metadata_edits"), lineage=sql.Identifier(postgres.databaseSchema, "pgl_lineage_root"))
 
         with postgres.connect(sslRootCert=sslRootCert) as connection:
             if connection is None: return None
@@ -5557,7 +5602,7 @@ class pglDatabase(pglAccounts):
         records = []
         from datetime import datetime
         for (sessionID, parentID, rootID, origin, acquiredAt, acquisitionText, createdAt, checkpointName, modalities, labels, rootLabels,
-             replaced, hasChildren, hasActiveChildren, deletedAt, deletedBy, deletionTop, pending) in rows:
+             replaced, hasChildren, hasActiveChildren, deletedAt, deletedBy, deletionTop, pending, noteCount, textNoteCount, lineageNoteCount, latestNote, qa, edited) in rows:
             # an earlier raw version is shown only if something derives from it
             if origin == "raw" and replaced and not hasChildren: continue
             # behavioral sessions record when they were acquired, with the rig's UTC offset
@@ -5571,6 +5616,11 @@ class pglDatabase(pglAccounts):
                 "runs": sum(1 for label in labels if label.get("runIndex") is not None),
                 "subjects": sorted({label.get("subjectID") or "Unknown" for label in rootLabels} or {"Unknown"}),
                 "pending": pending if isinstance(pending, dict) else None,
+                # its notes (QA notes among them), those with text, and those on its whole lineage; its QA state (its latest QA note:
+                # state, comment, setBy, setAt; None without one); and whether its metadata was edited (pglDatabase.getSessionMetadata)
+                "notes": int(noteCount or 0), "notesWithText": int(textNoteCount or 0), "lineageNotes": int(lineageNoteCount or 0),
+                "latestNote": pglDatabase._noteRecord(latestNote),
+                "qa": pglDatabase._qaRecord(qa), "metadataEdited": bool(edited),
             })
             if includeDeleted:
                 records[-1].update({"deleted": deletedAt is not None, "deletedAt": deletedAt, "deletedBy": deletedBy,
@@ -5651,11 +5701,12 @@ class pglDatabase(pglAccounts):
         """
         sessions = sql.Identifier(postgres.databaseSchema, "session")
         statement = sql.SQL("""
-            SELECT checkpoint.checkpoint_name, checkpoint.description, checkpoint.meta, checkpoint.modalities, root.meta, root.acquired_at
+            SELECT checkpoint.checkpoint_name, checkpoint.description, {correctedMeta}(checkpoint.session_id, checkpoint.meta), checkpoint.modalities,
+                   {correctedMeta}(root.session_id, root.meta), root.acquired_at
             FROM {sessions} AS checkpoint
             JOIN {sessions} AS root ON root.session_id = checkpoint.root_session_id
             WHERE checkpoint.session_id = %s AND checkpoint.status = 'complete'
-        """).format(sessions=sessions)
+        """).format(sessions=sessions, correctedMeta=sql.Identifier(postgres.databaseSchema, "pgl_corrected_meta"))
         summaryTable = sql.Identifier(postgres.databaseSchema, "session_run_summary")
         summaryStatement = sql.SQL("SELECT run_index, main_task, n_trials, task_names, start_date_time, duration_seconds FROM {} WHERE session_id = %s AND summary_version = 1").format(summaryTable)
 
@@ -21476,12 +21527,16 @@ class pglDatabase(pglAccounts):
             "raw_sessions",
             "session_subjects_including_deleted",
             "raw_sessions_including_deleted",
-            # accounts and QA flags (migrations 0029, 0030): changed only through their functions
+            # accounts (migration 0029), notes (QA flags among them) and metadata edits (0035), and deleted notes (0037): changed only
+            # through their functions
             "account_list",
             "account_group_list",
             "account_group_members",
-            "session_qa",
+            "session_notes",
+            "session_notes_current",
+            "session_note_deletions",
             "session_qa_current",
+            "session_metadata_edits",
             # orphaned saves cleaned up (migration 0031): changed only through pgl_abandon_save and pgl_record_save_cleanup
             "publication_cleanups",
             # how people sign in (migration 0032): changed only through pgl_set_stanford_sign_in

@@ -1078,10 +1078,15 @@ class _pglCheckpointBox(_pglBox):
     """
     RAWCOLORS = ("#27354a", "#4a6fa5")
     STOPPEDCOLORS = ("#3d2626", "#d0605a")
-    # the mark at the left of the box for its session's latest QA flag (record["qa"]; cleared flags show none): each person's own colors
+    # the mark at the left of the box for its latest QA flag (record["qa"]; cleared flags show none): each person's own colors
     # (Viewer settings: pglDatabaseViewerSettings), set as the viewer opens
     QA_COLORS = {}
     QA_WIDTH = 6
+    # a folded corner at the bottom right of a checkpoint with notes that have text (record["notesWithText"]; a QA flag without a
+    # comment has none): its size and color
+    NOTE_CORNER, NOTE_COLOR = 12, "#c9ced6"
+    # the QA mark and notes corner of a box without a QA flag or notes, drawn faintly, to show they can be clicked (a white tint)
+    EMPTY_MARK_COLOR = (255, 255, 255, 50)
 
     # =====================================================================
     def __init__(self, record, stopped=False, ending=None, endedRun=None):
@@ -1102,23 +1107,92 @@ class _pglCheckpointBox(_pglBox):
         qa = record.get("qa")
         if qa and qa["state"] != "cleared":
             when = self.formatTime(qa["setAt"].astimezone()) if qa.get("setAt") is not None else "?"
-            tooltip += f"\nQA: {qa['state']}" + (f" — {qa['comment']}" if qa.get("comment") else "") + f" ({qa.get('setBy')}, {when})"
+            tooltip += "\n" + pglDatabase.QA_LABELS.get(qa["state"], f"QA {qa['state']}") + (f" — {qa['comment']}" if qa.get("comment") else "") + f" ({qa.get('setBy')}, {when})"
+        notes = int(record.get("notesWithText") or 0)
+        if notes: tooltip += f"\n{notes} note{'s' if notes != 1 else ''}: click the folded corner to see them"
+        if record.get("metadataEdited"): tooltip += "\nIts metadata was edited: right-click it and choose Show metadata edits"
         super().__init__(self.sessionID, title, detail, str(self.sessionID), tooltip)
+        # the tooltip over the box as a whole; over its QA mark and its notes corner, theirs (hoverMoveEvent)
+        self.boxTooltip, self.region = tooltip, None
+
+    # =====================================================================
+    def qaColor(self):
+        """The color of its QA mark, or None when it has none (no QA flag, or a state without a color, such as cleared)."""
+        qa = self.record.get("qa")
+        return self.QA_COLORS.get(qa["state"]) if qa else None
+
+    # =====================================================================
+    def regionAt(self, position):
+        """What is under position (in the box's coordinates): "qa" over its left edge, where its QA mark is drawn, "notes" over its bottom
+        right corner, where its notes corner is drawn (each a little larger than drawn, to be easy to point at, and there whether or
+        not the box has a QA flag or notes), else None."""
+        if position.x() <= self.QA_WIDTH + 4: return "qa"
+        reach = self.NOTE_CORNER + 6
+        if position.x() >= self.WIDTH - reach and position.y() >= self.HEIGHT - reach: return "notes"
+        return None
+
+    # =====================================================================
+    def regionTooltip(self, region):
+        """The tooltip over region: its QA flag, its latest note, or the box's own."""
+        if region == "qa" and self.qaColor() is None:
+            qa = self.record.get("qa")
+            return ("No QA flags yet" if not qa else "Its QA flags were cleared") + "\nClick to see its QA, and to set a QA first pass, issue, complete or clear"
+        if region == "qa":
+            qa = self.record["qa"]
+            when = self.formatTime(qa["setAt"].astimezone()) if qa.get("setAt") is not None else "?"
+            return (pglDatabase.QA_LABELS.get(qa["state"], f"QA {qa['state']}") + (f": {qa['comment']}" if qa.get("comment") else "") + f"\nSet by {qa.get('setBy') or '?'}, {when}"
+                    + "\nClick to see its QA flags or change them; they are among its notes too")
+        if region == "notes" and not self.record.get("notesWithText"):
+            lineage = int(self.record.get("lineageNotes") or 0)
+            if lineage: return f"No notes on it; {lineage} in its lineage\nClick to see them (All notes)"
+            return "Undelete the session to add a note" if self.record.get("deleted") else "No notes on it\nClick to add one"
+        if region == "notes":
+            note, count = self.record.get("latestNote"), int(self.record.get("notesWithText") or 0)
+            if note is None: return f"{count} note{'s' if count != 1 else ''}\nClick to see them"
+            when = self.formatTime(note["writtenAt"].astimezone()) if note.get("writtenAt") is not None else "?"
+            text = note["text"] if len(note["text"]) <= 600 else note["text"][:600].rstrip() + "…"
+            heading = ("Latest note" if count == 1 else f"Latest of {count} notes") + (f" ({pglDatabase.QA_LABELS.get(note['qa'], note['qa'])})" if note.get("qa") else "")
+            return f"{heading}, by {note.get('writtenBy') or '?'}, {when}:\n{text}\n\nClick to see all its notes"
+        return self.boxTooltip
+
+    # =====================================================================
+    def hoverMoveEvent(self, event):
+        """Moving over the box: its QA mark and notes corner have tooltips of their own, shown at once when moving between them."""
+        region = self.regionAt(event.pos())
+        if region != self.region:
+            self.region = region
+            self.setToolTip(self.regionTooltip(region))
+            from PySide6.QtWidgets import QToolTip
+            if QToolTip.isVisible(): QToolTip.showText(event.screenPos(), self.toolTip())
+        super().hoverMoveEvent(event)
+
+    # =====================================================================
+    def hoverLeaveEvent(self, event):
+        if self.region is not None:
+            self.region = None
+            self.setToolTip(self.boxTooltip)
+        super().hoverLeaveEvent(event)
 
     # =====================================================================
     def paint(self, painter, option, widget=None):
-        """The box, with a mark at its left in the color of its session's latest QA flag."""
+        """The box, with a mark at its left in the color of its latest QA flag, and a folded corner at its bottom right if it has notes
+        with text; without them, each drawn faintly (they can be clicked to set its QA, or to see its lineage's notes or add one; a deleted
+        session's corner only when its lineage has notes)."""
         super().paint(painter, option, widget)
-        qa = self.record.get("qa")
-        color = self.QA_COLORS.get(qa["state"]) if qa else None
-        if color is None: return
+        color = self.qaColor()
+        notes = bool(self.record.get("notesWithText"))
+        faint = QColor(*self.EMPTY_MARK_COLOR)
         outline = QPainterPath()
         outline.addRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
         painter.save()
         painter.setClipPath(outline)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor(color)))
+        painter.setBrush(QBrush(QColor(color) if color is not None else faint))
         painter.drawRect(QRectF(0, 0, self.QA_WIDTH, self.HEIGHT))
+        if notes or not self.faded or self.record.get("lineageNotes"):
+            corner = self.NOTE_CORNER
+            painter.setBrush(QBrush(QColor(self.NOTE_COLOR) if notes else faint))
+            painter.drawPolygon(QPolygonF([QPointF(self.WIDTH - corner, self.HEIGHT), QPointF(self.WIDTH, self.HEIGHT - corner), QPointF(self.WIDTH, self.HEIGHT)]))
         painter.restore()
 
     # =====================================================================
@@ -1140,7 +1214,8 @@ class _pglCheckpointBox(_pglBox):
         else: contents = ", ".join(name.upper() if name in ("mri", "meg", "eeg") else name for name in record["modalities"]) or "no runs"
         if record["origin"] == "raw":
             subjects = ", ".join(record["subjects"]) or "Unknown subject"
-            return cls.formatTime(record["acquiredAt"]), f"{subjects} · {contents}"
+            # its name, when one was given it (raw sessions are saved without one: Edit metadata names them), else when it was acquired
+            return record["checkpointName"] or cls.formatTime(record["acquiredAt"]), f"{subjects} · {contents}"
         created = record["createdAt"].astimezone() if record["createdAt"] is not None else None
         pending = record.get("pending")
         if pending:
@@ -1162,7 +1237,7 @@ class _pglCheckpointBox(_pglBox):
     def tooltip(cls, record):
         kind = "Raw session" if record["origin"] == "raw" else f"Checkpoint derived from {record['parentID']}"
         lines = [f"{kind} {record['sessionID']}", "Subject: " + ", ".join(record["subjects"])]
-        if record["origin"] == "derived" and record["checkpointName"]: lines.append(f"Name: {record['checkpointName']}")
+        if record["checkpointName"]: lines.append(f"Name: {record['checkpointName']}")
         lines.append(f"Acquired: {cls.formatTime(record['acquiredAt'])}")
         if record["origin"] == "derived" and record["createdAt"] is not None: lines.append(f"Saved: {cls.formatTime(record['createdAt'].astimezone())}")
         pending = record.get("pending")
@@ -1683,6 +1758,9 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     sessionActivated = Signal(object)
     # a session's box right-clicked (or Control-clicked, or two-finger clicked): its record, and where to put its menu
     sessionMenuRequested = Signal(object, QPoint)
+    # a click on a session box's notes corner (its notes, or a new one), or its QA mark (its QA): its record
+    sessionNotesRequested = Signal(object)
+    sessionQARequested = Signal(object)
     # a pipeline run's box (pglActionRunner) double-clicked, or right-clicked: its record (and where to put its menu)
     actionRunActivated = Signal(object)
     actionRunMenuRequested = Signal(object, QPoint)
@@ -1771,6 +1849,12 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         if event.button() == Qt.LeftButton and isinstance(item, _pglMenuBox):
             self.chooseScanMode(item)
             return
+        # a session box's notes corner or QA mark: its notes or QA (leaving the selection as it is), once the click is over
+        region = self.boxRegion(item, event)
+        if event.button() == Qt.LeftButton and region is not None:
+            record, signal = item.record, self.sessionNotesRequested if region == "notes" else self.sessionQARequested
+            QTimer.singleShot(0, self, lambda: signal.emit(record))
+            return
         # not on the second press of a double-click, by which time the first click has left one scan selected
         if event.timestamp() - self.lastPress > QApplication.doubleClickInterval(): self.scansAtPress = self.selectedScanIndices()
         self.lastPress = event.timestamp()
@@ -1805,8 +1889,15 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         super().contextMenuEvent(event)
 
     # =====================================================================
+    def boxRegion(self, item, event):
+        """What of item a mouse event is on: "notes" (a session box's notes corner), "qa" (its QA mark), else None."""
+        return item.regionAt(item.mapFromScene(self.mapToScene(event.position().toPoint()))) if isinstance(item, _pglCheckpointBox) else None
+
+    # =====================================================================
     def mouseDoubleClickEvent(self, event):
         box = self.itemAt(event.position().toPoint())
+        # a double-click on the notes corner or QA mark shows them once (its first click did), and does not open the session
+        if self.boxRegion(box, event) is not None: return
         if isinstance(box, _pglCheckpointBox): self.sessionActivated.emit(box.sessionID)
         elif isinstance(box, _pglActionRunBox): self.actionRunActivated.emit(box.record)
         elif isinstance(box, _pglOrphanBox): self.orphanClicked.emit(box.record)
@@ -4191,6 +4282,372 @@ class _pglAccountsPage(QWidget):
 
 
 ###########################################################################
+# the look of the session metadata, notes and QA dialogs (over PGL's dark dialog style): light text on the dark dialog, grayed text
+# still readable, and a QA state's button colored when it is the current one, even when it cannot be pressed
+_SESSION_HISTORY_STYLE = """
+    QLabel { color: #eaecef; background-color: #1e1f22; }
+    QLabel#historyHint { color: #9aa0a6; background-color: #1e1f22; font-size: 12px; }
+    QLabel#historyHeading { color: #ffffff; background-color: #1e1f22; font-weight: bold; }
+    QPlainTextEdit { color: #eaecef; background-color: #2b2d31; border: 1px solid #3a3d42; border-radius: 6px; font-size: 13px; }
+    QCheckBox { color: #eaecef; background-color: #1e1f22; }
+    QPushButton:disabled { color: #9aa0a6; }
+    QPushButton[buttonState="good"]:disabled { background-color: #2b4433; border: 1px solid #3d6447; color: #a9c9b1; }
+"""
+
+
+###########################################################################
+class _pglSessionMetadataDialog(QDialog):
+    """
+    Edit metadata… (a session's menu): a checkpoint's name and its session's experiment name and subject ID, as text fields
+    (several experiment names or subject IDs separated by commas), filled from pglDatabase.getSessionMetadata.
+
+    submit(checkpointName, experimentName, subjectID) is called with what was entered when OK is pressed (confirming and making the
+    edit: pglDatabaseViewer.submitSessionMetadata), and the dialog closes only if it returns True.
+    """
+
+    # =====================================================================
+    def __init__(self, parent, sessionID, metadata, submit):
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout
+        super().__init__(parent)
+        self.submit = submit
+        self.setWindowTitle(f"Edit metadata of checkpoint {sessionID}")
+        self.setMinimumWidth(520)
+        self.setPalette(_pglTraitsDialog._darkPalette())
+        self.setStyleSheet(_pglTraitsDialog._darkStyle() + _pglTextSizes(_SESSION_HISTORY_STYLE))
+        layout = QVBoxLayout(self)
+        note = QLabel("The checkpoint name is this checkpoint's alone. The experiment name and subject ID belong to its session: an edit "
+                      "changes them for its raw session and every checkpoint derived from it. Saved files keep their values; each edit "
+                      "is kept with who made it and when, and can be reverted.", self)
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        form = QFormLayout()
+        unknown = pglDatabase.UNKNOWN_LABEL
+        self.fields = {}
+        for field in pglDatabase.METADATA_FIELDS:
+            value = metadata[field] if field == "checkpointName" else ", ".join(metadata[field])
+            line = QLineEdit(value or "", self)
+            if field == "checkpointName": line.setPlaceholderText("No name")
+            self.fields[field] = line
+            form.addRow(pglDatabase.METADATA_LABELS[field], line)
+            if field == "checkpointName": continue
+            # how several values are taken: one for all runs, or as many as now, one for one
+            current = metadata[field]
+            name = pglDatabase._metadataLabel(field)
+            hint = (f"One {name}, which every run gets, or {len(current)} separated by commas, which replace {', '.join(current)} one for one. "
+                    if len(current) > 1 else f"Every run gets this {name}. ") + f"{unknown} for none."
+            hintLabel = QLabel(hint, self)
+            hintLabel.setObjectName("historyHint")
+            hintLabel.setWordWrap(True)
+            form.addRow("", hintLabel)
+        layout.addLayout(form)
+        if metadata.get("edits"):
+            edited = QLabel("Edited before: Show metadata edits (in the checkpoint's menu) has every edit, and puts back the originals.", self)
+            edited.setObjectName("historyHint")
+            edited.setWordWrap(True)
+            layout.addWidget(edited)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        buttons.button(QDialogButtonBox.Ok).setToolTip("Show the changes and ask before making them")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    # =====================================================================
+    def accept(self):
+        """OK: confirm and make the edit (submit), closing only once it is made or nothing changed."""
+        if self.submit(*(self.fields[field].text() for field in pglDatabase.METADATA_FIELDS)): super().accept()
+
+
+###########################################################################
+class _pglMetadataEditsDialog(QDialog):
+    """
+    Show metadata edits… (a session's menu): a checkpoint's name, experiment name and subject ID now and originally, and every edit of
+    them (pglDatabase.getSessionMetadata), with Revert to original… (revert: confirms and reverts, True if it did).
+
+    read() reads the metadata again (after a revert), returning getSessionMetadata's dict or None.
+    """
+
+    # =====================================================================
+    def __init__(self, parent, sessionID, metadata, read, revert, *, canRevert=True, revertTip=""):
+        from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit
+        super().__init__(parent)
+        self.read, self.revert, self.canRevert, self.revertTip = read, revert, canRevert, revertTip
+        self.setWindowTitle(f"Metadata edits of checkpoint {sessionID}")
+        self.resize(640, 420)
+        self.setPalette(_pglTraitsDialog._darkPalette())
+        self.setStyleSheet(_pglTraitsDialog._darkStyle() + _pglTextSizes(_SESSION_HISTORY_STYLE))
+        layout = QVBoxLayout(self)
+        # now, and originally (where it differs)
+        self.values = QGridLayout()
+        self.values.setColumnStretch(1, 1)
+        self.valueLabels = {}
+        for row, field in enumerate(pglDatabase.METADATA_FIELDS):
+            name = QLabel(pglDatabase.METADATA_LABELS[field], self)
+            name.setObjectName("historyHeading")
+            value = QLabel(self)
+            value.setWordWrap(True)
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            self.values.addWidget(name, row, 0)
+            self.values.addWidget(value, row, 1)
+            self.valueLabels[field] = value
+        layout.addLayout(self.values)
+        layout.addSpacing(8)
+        heading = QLabel("Edits, oldest first", self)
+        heading.setObjectName("historyHeading")
+        layout.addWidget(heading)
+        self.history = QPlainTextEdit(self)
+        self.history.setReadOnly(True)
+        layout.addWidget(self.history, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
+        self.revertButton = buttons.addButton("Revert to original…", QDialogButtonBox.ActionRole)
+        self.revertButton.clicked.connect(self.revertClicked)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.fill(metadata)
+
+    # =====================================================================
+    def fill(self, metadata):
+        """Show metadata (getSessionMetadata's dict)."""
+        original = metadata["original"]
+        for field, label in self.valueLabels.items():
+            now = metadata[field] if field == "checkpointName" else ", ".join(metadata[field])
+            was = original[field] if field == "checkpointName" else ", ".join(original[field])
+            label.setText((now or "(none)") + ("" if now == was else f"   (originally {was or '(none)'})"))
+        lines = []
+        for edit in metadata["edits"]:
+            what = f"{pglDatabase.METADATA_LABELS[edit['field']]}: {edit['before'] or '(none)'} → {edit['after'] or '(none)'}"
+            lines.append(" · ".join([pglDatabase._noteTime(edit["editedAt"]), edit["editedBy"] or "?", what + (" (put back the original)" if edit["reverted"] else ""), f"from checkpoint {edit['sessionID']}"]))
+        self.history.setPlainText("\n".join(lines) if lines else "No edits.")
+        self.revertButton.setEnabled(self.canRevert and metadata["edited"])
+        self.revertButton.setToolTip(self.revertTip if not self.canRevert else "Put back the original name, experiment name and subject ID, after asking (kept as another edit)"
+                                     if metadata["edited"] else "Nothing differs from the original")
+
+    # =====================================================================
+    def revertClicked(self):
+        """Revert to original…: confirm and revert (revert), then show the metadata as it is now."""
+        if not self.revert(): return
+        metadata = self.read()
+        if metadata is not None: self.fill(metadata)
+
+
+###########################################################################
+class _pglSessionNotesDialog(QDialog):
+    """
+    See notes (a click on a session box's notes corner): a checkpoint's notes, QA flags among them, one at a time with arrows and "Note k of N", each with who
+    wrote it and when, opening at the newest. All notes also shows those on the other checkpoints of its session, each naming the
+    checkpoint it is on; allNotes: open with it ticked (notes then holds them all).
+
+    read(allNotes) reads them (pglDatabase.getSessionNotes), returning a list or None if they could not be read. New note… calls
+    add() (asking for the note and adding it: pglDatabaseViewer.addSessionNote), and when it returns True the notes are read again,
+    showing the newest; without add (None) it is disabled, with addTip saying why. Delete note… calls delete(note) for the note shown
+    (asking first and deleting it: pglDatabaseViewer.deleteSessionNote), and when it returns True the notes are read again;
+    canDelete(note) gives (whether this login may delete it, the button's tooltip).
+    """
+
+    # =====================================================================
+    def __init__(self, parent, sessionID, notes, read, *, allNotes=False, add=None, addTip="", delete=None, canDelete=None):
+        from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit
+        super().__init__(parent)
+        self.sessionID, self.read, self.add, self.notes, self.index = sessionID, read, add, list(notes), len(notes) - 1
+        self.delete, self.canDelete = delete, canDelete
+        self.setWindowTitle(f"Notes on checkpoint {sessionID}")
+        self.resize(560, 360)
+        self.setPalette(_pglTraitsDialog._darkPalette())
+        self.setStyleSheet(_pglTraitsDialog._darkStyle() + _pglTextSizes(_SESSION_HISTORY_STYLE))
+        layout = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.previousButton = QPushButton("◀", self)
+        self.previousButton.setToolTip("The note before")
+        self.previousButton.clicked.connect(lambda: self.step(-1))
+        self.position = QLabel(self)
+        self.position.setObjectName("historyHeading")
+        self.nextButton = QPushButton("▶", self)
+        self.nextButton.setToolTip("The note after")
+        self.nextButton.clicked.connect(lambda: self.step(1))
+        for button in (self.previousButton, self.nextButton): button.setFixedWidth(_pglTextSize(44))
+        self.allNotes = QCheckBox("All notes", self)
+        self.allNotes.setToolTip("Also the notes on the other checkpoints of its lineage: its raw session and the checkpoints derived from it")
+        with QSignalBlocker(self.allNotes): self.allNotes.setChecked(bool(allNotes))
+        self.allNotes.toggled.connect(self.allNotesToggled)
+        top.addWidget(self.previousButton)
+        top.addWidget(self.position)
+        top.addWidget(self.nextButton)
+        top.addStretch(1)
+        top.addWidget(self.allNotes)
+        layout.addLayout(top)
+        self.byline = QLabel(self)
+        self.byline.setObjectName("historyHint")
+        self.byline.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.byline)
+        self.body = QPlainTextEdit(self)
+        self.body.setReadOnly(True)
+        layout.addWidget(self.body, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
+        newNote = buttons.addButton("New note…", QDialogButtonBox.ActionRole)
+        newNote.setEnabled(add is not None)
+        newNote.setToolTip(f"Write a note on checkpoint {sessionID}, kept with your name and the time" if add is not None else addTip)
+        newNote.clicked.connect(self.newNote)
+        self.deleteButton = buttons.addButton("Delete note…", QDialogButtonBox.ActionRole)
+        self.deleteButton.clicked.connect(self.deleteNote)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.showNote()
+
+    # =====================================================================
+    def newNote(self):
+        """New note…: the note asked for and added (add), then the notes read again, showing the newest."""
+        if not self.add(): return
+        notes = self.read(self.allNotes.isChecked())
+        if notes is None: return
+        self.notes, self.index = list(notes), len(notes) - 1
+        self.showNote()
+
+    # =====================================================================
+    def deleteNote(self):
+        """Delete note…: the note shown deleted after asking (delete), then the notes read again, showing the one now in its place."""
+        if not self.notes or self.delete is None or not self.delete(self.notes[self.index]): return
+        notes = self.read(self.allNotes.isChecked())
+        if notes is None: return
+        self.notes, self.index = list(notes), min(self.index, len(notes) - 1)
+        self.showNote()
+
+    # =====================================================================
+    def step(self, by):
+        """The arrows: the note before (by -1) or after (by 1)."""
+        self.index = max(0, min(len(self.notes) - 1, self.index + by))
+        self.showNote()
+
+    # =====================================================================
+    def allNotesToggled(self, checked):
+        """All notes: read the notes again, this checkpoint's or its whole session's, and show the newest."""
+        notes = self.read(checked)
+        if notes is None:
+            with QSignalBlocker(self.allNotes): self.allNotes.setChecked(not checked)
+            return
+        self.notes, self.index = list(notes), len(notes) - 1
+        self.showNote()
+
+    # =====================================================================
+    def showNote(self):
+        """The note at self.index: its number, who wrote it and when (and its QA flag, and its checkpoint if another), and its text."""
+        count = len(self.notes)
+        self.previousButton.setEnabled(self.index > 0)
+        self.nextButton.setEnabled(self.index < count - 1)
+        # Delete note…: for the note shown, when this login may delete it
+        allowed, tip = (self.canDelete(self.notes[self.index]) if self.canDelete is not None else (True, "")) if count and self.delete is not None else (False, "No note to delete")
+        self.deleteButton.setEnabled(allowed)
+        self.deleteButton.setToolTip(tip)
+        if not count:
+            self.position.setText("No notes")
+            self.byline.setText("")
+            self.body.setPlainText("")
+            return
+        note = self.notes[self.index]
+        self.position.setText(f"Note {self.index + 1} of {count}")
+        parts = [f"Written by {note['writtenBy'] or '?'}", pglDatabase._noteTime(note["writtenAt"])]
+        if note["qa"]: parts.insert(0, pglDatabase.QA_LABELS.get(note["qa"], f"QA {note['qa']}"))
+        # with all notes, each names the checkpoint it is on
+        if self.allNotes.isChecked() or note["sessionID"] != self.sessionID: parts.append(f"on checkpoint {note['sessionID']}")
+        self.byline.setText(" · ".join(parts))
+        self.body.setPlainText(note["text"] or "(no text)")
+
+
+###########################################################################
+class _pglSessionQADialog(QDialog):
+    """
+    QA (a click on a session box's QA mark, at its left edge): a checkpoint's QA flags at the top, one at a time with arrows and "QA flag
+    k of N" (who set each, when, and its comment), opening at the latest; below, a full width button for each QA state
+    (pglDatabase.QA_STATES, named by QA_LABELS), the state of the flag shown colored (its QA state then: the current one at the
+    latest), each enabled when this login has the permission it needs (QA_PERMISSIONS).
+
+    choose(state) is called when a button is pressed (asking for the flag's note, then adding it: pglDatabaseViewer.setSessionQA), and
+    the dialog closes when it returns True.
+    """
+
+    # =====================================================================
+    def __init__(self, parent, sessionID, flags, choose, *, permissions=None, deleted=False):
+        from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit
+        super().__init__(parent)
+        self.flags, self.index, self.choose = list(flags), len(flags) - 1, choose
+        self.setWindowTitle(f"QA of checkpoint {sessionID}")
+        self.resize(520, 440)
+        self.setPalette(_pglTraitsDialog._darkPalette())
+        self.setStyleSheet(_pglTraitsDialog._darkStyle() + _pglTextSizes(_SESSION_HISTORY_STYLE))
+        layout = QVBoxLayout(self)
+        # its QA flags, one at a time
+        top = QHBoxLayout()
+        self.previousButton = QPushButton("◀", self)
+        self.previousButton.setToolTip("The QA flag before")
+        self.previousButton.clicked.connect(lambda: self.step(-1))
+        self.position = QLabel(self)
+        self.position.setObjectName("historyHeading")
+        self.nextButton = QPushButton("▶", self)
+        self.nextButton.setToolTip("The QA flag after")
+        self.nextButton.clicked.connect(lambda: self.step(1))
+        top.addWidget(self.previousButton)
+        top.addWidget(self.position)
+        top.addWidget(self.nextButton)
+        top.addStretch(1)
+        layout.addLayout(top)
+        self.byline = QLabel(self)
+        self.byline.setObjectName("historyHint")
+        self.byline.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.byline)
+        self.body = QPlainTextEdit(self)
+        self.body.setReadOnly(True)
+        layout.addWidget(self.body, 1)
+        # a button for each QA state; the state of the flag shown is colored as the external tools' installed ones are (showFlag)
+        self.stateButtons = {}
+        for state in pglDatabase.QA_STATES:
+            permission = pglDatabase.QA_PERMISSIONS[state]
+            allowed = permissions is not None and permission in permissions
+            button = QPushButton(pglDatabase.QA_LABELS[state], self)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.setEnabled(allowed and not deleted)
+            button.setToolTip("Undelete the session first" if deleted else f"Needs the {permission} permission (Accounts)" if not allowed else
+                              f"Flag the checkpoint {pglDatabase.QA_LABELS[state]}, with a note")
+            button.clicked.connect(lambda _=False, state=state: self.chosen(state))
+            layout.addWidget(button)
+            self.stateButtons[state] = button
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.showFlag()
+
+    # =====================================================================
+    def step(self, by):
+        """The arrows: the QA flag before (by -1) or after (by 1)."""
+        self.index = max(0, min(len(self.flags) - 1, self.index + by))
+        self.showFlag()
+
+    # =====================================================================
+    def chosen(self, state):
+        """A QA state's button: its note asked for and the flag added (choose), closing once it is."""
+        if self.choose(state): self.accept()
+
+    # =====================================================================
+    def showFlag(self):
+        """The QA flag at self.index: its number, state, who set it and when, and its comment."""
+        from .pglDialog import _pglSetStyleProperty
+        count = len(self.flags)
+        self.previousButton.setEnabled(self.index > 0)
+        self.nextButton.setEnabled(self.index < count - 1)
+        # the QA state when the flag shown was set (its own): "(now)" at the latest flag, "(then)" at an earlier one
+        shown = self.flags[self.index]["qa"] if count else None
+        for state, button in self.stateButtons.items():
+            _pglSetStyleProperty(button, "buttonState", "good" if state == shown else "")
+            button.setText(pglDatabase.QA_LABELS[state] + ("" if state != shown else "  (now)" if self.index == count - 1 else "  (then)"))
+        if not count:
+            self.position.setText("No QA flags yet")
+            self.byline.setText("")
+            self.body.setPlainText("")
+            return
+        flag = self.flags[self.index]
+        self.position.setText(f"QA flag {self.index + 1} of {count}")
+        self.byline.setText(" · ".join([pglDatabase.QA_LABELS.get(flag["qa"], flag["qa"]), f"Set by {flag['writtenBy'] or '?'}", pglDatabase._noteTime(flag["writtenAt"])]))
+        self.body.setPlainText(flag["text"] or "(no comment)")
+
+
+###########################################################################
 class _pglImportPlansDialog(QDialog):
     """
     Choose plans of another experiment plan to copy into one: the experiment
@@ -5500,6 +5957,8 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph.sessionClicked.connect(self.showSession)
         self.sessionGraph.actionRunClicked.connect(self.showActionRunSession)
         self.sessionGraph.sessionMenuRequested.connect(self.sessionMenu)
+        self.sessionGraph.sessionNotesRequested.connect(self.sessionNotesCornerClicked)
+        self.sessionGraph.sessionQARequested.connect(self.showSessionQA)
         self.sessionGraph.actionRunActivated.connect(self.showActionRunSession)
         self.sessionGraph.actionRunMenuRequested.connect(self.actionRunMenu)
         self.sessionGraph.orphanClicked.connect(self.showOrphan)
@@ -6392,12 +6851,8 @@ class pglDatabaseViewer(QDialog):
             with pglMessages.collectWarnings() as warnings:
                 try:
                     records, error = pglDatabase._readExperimentSessions(postgres, experiment, includeDeleted=True), ""
+                    # each record carries its checkpoint's QA state (its latest QA flag), for its box's mark, and its count of notes
                     if records is None: error = warnings[-1] if warnings else "The connection was cancelled."
-                    else:
-                        # each session's latest QA flag, for its box's mark
-                        try: states = pglDatabase._readQAStates(postgres)
-                        except Exception: states = {}
-                        for record in records: record["qa"] = states.get(record["sessionID"])
                 except Exception as exception:
                     records, error = None, f"Could not read the sessions: {pglMessages.formatError(exception)}"
                     pglMessages.warning(error)
@@ -9308,7 +9763,7 @@ class pglDatabaseViewer(QDialog):
                     if not printed and not warnings: problem = f"Scan {runIndex[1]} of session {sessionID} has no summary yet."
                 else:
                     printed = postgres is not None and (pglDatabase._printSessionOverview(postgres, sessionID) if runIndex is None else pglDatabase._printRunOverview(postgres, sessionID, runIndex))
-                    if printed and runIndex is None: pglDatabase._printQA(postgres, sessionID)
+                    if printed and runIndex is None: pglDatabase._printNotesSummary(postgres, sessionID)
                 if not printed and not problem: problem = warnings[-1] if warnings else f"Could not read session {sessionID} from the database."
         except Exception as error:
             problem = f"Could not read session {sessionID}: {pglMessages.formatError(error)}"
@@ -10263,7 +10718,7 @@ class pglDatabaseViewer(QDialog):
             try:
                 saved = json.loads(earlier)
                 if not settings.saveDir().is_file():
-                    for state, name in (("done", "qaDoneColor"), ("issue", "qaIssueColor"), ("passed", "qaPassedColor")):
+                    for state, name in (("done", "qaFirstPassColor"), ("issue", "qaIssueColor"), ("passed", "qaCompleteColor")):
                         if isinstance(saved.get(state), str): setattr(settings, name, saved[state])
                     settings.save()
             except (TypeError, ValueError, AttributeError, OSError):
@@ -10286,25 +10741,262 @@ class pglDatabaseViewer(QDialog):
         self.sessionGraph.viewport().update()
 
     # =====================================================================
-    def setSessionQA(self, record, state):
-        """A QA choice in a session's menu: its comment (needed for an issue), then the flag set (on the GUI thread), and the sessions read again."""
-        postgres = self.connectedPostgres
+    def showSessionQA(self, record):
+        """QA (a click on its box's QA mark): its QA flags, and a button for each QA state (_pglSessionQADialog)."""
+        postgres, sessionID = self.connectedPostgres, record["sessionID"]
         if postgres is None: return
-        titles = {"done": "Mark QA done", "issue": "Report an issue", "passed": "Pass QA", "cleared": "Clear QA flags"}
-        prompts = {"done": "A comment (optional):", "issue": "What is the issue?", "passed": "A comment (optional):", "cleared": "Why (optional):"}
-        while True:
-            comment, accepted = QInputDialog.getMultiLineText(self, titles[state], f"Session {record['sessionID']}. {prompts[state]}")
-            if not accepted: return
-            if state != "issue" or comment.strip(): break
-            QMessageBox.information(self, titles[state], "Say what the issue is.")
-        settings = pglDatabase.getSettings(settingsName=self.databaseName())
         with pglMessages.collectWarnings() as warnings, self.busy():
-            flagged = pglDatabase._setQAFor(postgres, record["sessionID"], state, comment.strip(), settings.creatorName() if settings is not None else "")
-        if not flagged:
-            QMessageBox.warning(self, titles[state], "\n\n".join(re.sub(r"^\(.*?\)\s*", "", warning) for warning in warnings) or "The QA flag was not set.")
+            notes = pglDatabase.getSessionNotes(sessionID, postgres=postgres)
+        if warnings:
+            QMessageBox.warning(self, "QA", self.warningText(warnings, f"The QA flags of checkpoint {sessionID} could not be read."))
             return
+        permissions = self.myAccount["permissions"] if self.myAccount is not None else None
+        self.runDialog(_pglSessionQADialog(self, sessionID, [note for note in notes if note["qa"]], lambda state: self.setSessionQA(record, state),
+                                           permissions=permissions, deleted=bool(record.get("deleted"))))
+
+    # =====================================================================
+    def setSessionQA(self, record, state):
+        """A QA state's button (showSessionQA): its note, in a dialog with OK and Cancel (needed for an issue), then the flag (a note
+        with a QA state, on this checkpoint only: pglDatabase.addSessionNote) added on the GUI thread, and the sessions read again.
+        True if it was added."""
+        postgres = self.connectedPostgres
+        if postgres is None: return False
+        title = pglDatabase.QA_LABELS[state]
+        prompts = {"issue": "What is the issue?", "cleared": "Why the earlier flags no longer apply (optional):"}
+        while True:
+            comment, accepted = QInputDialog.getMultiLineText(self, title, f"{title} for checkpoint {record['sessionID']}. {prompts.get(state, 'A note (optional):')}")
+            if not accepted: return False
+            if state != "issue" or comment.strip(): break
+            QMessageBox.information(self, title, "Say what the issue is.")
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            flagged = pglDatabase.addSessionNote(record["sessionID"], comment.strip(), qa=state, postgres=postgres)
+        if not flagged:
+            QMessageBox.warning(self, title, self.warningText(warnings, "The QA flag was not set."))
+            return False
         self.reloadSessions()
         if self.shownRun is not None and self.shownRun[0] == record["sessionID"] and self.shownRun[1] is None: self.showView(record["sessionID"], None)
+        return True
+
+    # =====================================================================
+    # A checkpoint's metadata (a session's menu) and notes and QA (its box's notes corner and QA mark): pglDatabase.getSessionMetadata, setSessionMetadata, revertSessionMetadata,
+    # addSessionNote and getSessionNotes, as a notebook calls them
+    # =====================================================================
+    @staticmethod
+    def runDialog(dialog):
+        """Show a dialog (parented to the viewer) until it closes, then delete it, so none is left as the viewer's child for Python's
+        exit to tear down after Qt has (which crashed PGL on quit). Returns its result."""
+        try:
+            return dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    # =====================================================================
+    @staticmethod
+    def warningText(warnings, fallback):
+        """The warnings collected, without the (caller) each starts with, for a message box; fallback if there were none."""
+        return "\n\n".join(re.sub(r"^\(.*?\)\s*", "", warning) for warning in warnings) or fallback
+
+    # =====================================================================
+    def editSessionMetadata(self, record):
+        """Edit metadata…: the checkpoint's name and its session's experiment name and subject ID in a dialog; OK confirms the changes
+        (submitSessionMetadata) and makes them, then the sessions are read again."""
+        postgres, sessionID = self.connectedPostgres, record["sessionID"]
+        if postgres is None: return
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            metadata = pglDatabase.getSessionMetadata(sessionID, postgres=postgres)
+        if metadata is None:
+            QMessageBox.warning(self, "Edit metadata", self.warningText(warnings, f"The metadata of checkpoint {sessionID} could not be read."))
+            return
+        changed = []
+
+        # =================================================================
+        def submit(*values):
+            return self.submitSessionMetadata(postgres, sessionID, values, changed)
+
+        self.runDialog(_pglSessionMetadataDialog(self, sessionID, metadata, submit))
+        if changed: self.sessionMetadataChanged(record, changed)
+
+    # =====================================================================
+    def submitSessionMetadata(self, postgres, sessionID, values, changed):
+        """Edit metadata…'s OK: the changes the values (checkpointName, experimentName, subjectID as entered) make, confirmed, then made
+        (adding them to changed). True when the dialog may close (made, or nothing to change)."""
+        checkpointName, experimentName, subjectID = values
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            planned = pglDatabase.setSessionMetadata(sessionID, checkpointName=checkpointName, experimentName=experimentName, subjectID=subjectID, preview=True, postgres=postgres)
+        if planned is None:
+            QMessageBox.warning(self, "Edit metadata", self.warningText(warnings, f"The metadata of checkpoint {sessionID} was not edited."))
+            return False
+        if not planned: return True
+        if not self.confirmMetadataChanges(sessionID, planned): return False
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            made = pglDatabase.setSessionMetadata(sessionID, checkpointName=checkpointName, experimentName=experimentName, subjectID=subjectID, postgres=postgres)
+        if made is None:
+            QMessageBox.warning(self, "Edit metadata", self.warningText(warnings, f"The metadata of checkpoint {sessionID} was not edited."))
+            return False
+        changed.extend(made)
+        return True
+
+    # =====================================================================
+    def confirmMetadataChanges(self, sessionID, changes, *, revert=False):
+        """Ask before editing (or reverting) a checkpoint's metadata: changes as setSessionMetadata(preview=True) gives them. True for yes."""
+        lines = []
+        for change in changes:
+            runs = change.get("runs")
+            where = "" if not runs else f" (run{'s' if len(runs) != 1 else ''} {', '.join(str(run) for run in runs)})"
+            lines.append(f"{change['label']}: {change['before'] or '(none)'} → {change['after'] or '(none)'}{where}")
+        verb = "Revert" if revert else "Edit"
+        box = QMessageBox(QMessageBox.Question, f"{verb} metadata", f"{verb} the metadata of checkpoint {sessionID}?\n\n" + "\n".join(lines), parent=self)
+        details = []
+        if any(change["field"] != "checkpointName" for change in changes):
+            details.append("The experiment name and subject ID change for every checkpoint of this session: its raw session and the checkpoints derived from it.")
+        moved = [change["after"] for change in changes if change["field"] == "experimentName"]
+        if moved: details.append(f"The session is then listed under {moved[0]}.")
+        details.append("Saved files keep their values. " + ("The revert is kept as another edit, so the history shows what happened." if revert else
+                                                          "The edit is kept with who made it and when, and can be reverted (Show metadata edits)."))
+        box.setInformativeText("\n\n".join(details))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        box.button(QMessageBox.Yes).setText(verb)
+        return box.exec() == QMessageBox.Yes
+
+    # =====================================================================
+    def showSessionMetadataEdits(self, record):
+        """Show metadata edits…: the checkpoint's metadata now and originally and every edit of it, with Revert to original…"""
+        postgres, sessionID = self.connectedPostgres, record["sessionID"]
+        if postgres is None: return
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            metadata = pglDatabase.getSessionMetadata(sessionID, postgres=postgres)
+        if metadata is None:
+            QMessageBox.warning(self, "Metadata edits", self.warningText(warnings, f"The metadata of checkpoint {sessionID} could not be read."))
+            return
+        permissions = self.myAccount["permissions"] if self.myAccount is not None else None
+        canEdit, deleted = permissions is not None and "edit" in permissions, bool(record.get("deleted"))
+        changed = []
+
+        # =================================================================
+        def read():
+            with pglMessages.collectWarnings() as warnings, self.busy():
+                metadata = pglDatabase.getSessionMetadata(sessionID, postgres=postgres)
+            if metadata is None: QMessageBox.warning(self, "Metadata edits", self.warningText(warnings, f"The metadata of checkpoint {sessionID} could not be read."))
+            return metadata
+
+        # =================================================================
+        def revert():
+            with pglMessages.collectWarnings() as warnings, self.busy():
+                planned = pglDatabase.revertSessionMetadata(sessionID, preview=True, postgres=postgres)
+            if not planned:
+                if planned is None: QMessageBox.warning(self, "Revert metadata", self.warningText(warnings, f"The metadata of checkpoint {sessionID} was not reverted."))
+                return False
+            if not self.confirmMetadataChanges(sessionID, planned, revert=True): return False
+            with pglMessages.collectWarnings() as warnings, self.busy():
+                made = pglDatabase.revertSessionMetadata(sessionID, postgres=postgres)
+            if made is None:
+                QMessageBox.warning(self, "Revert metadata", self.warningText(warnings, f"The metadata of checkpoint {sessionID} was not reverted."))
+                return False
+            changed.extend(made)
+            return True
+
+        self.runDialog(_pglMetadataEditsDialog(self, sessionID, metadata, read, revert, canRevert=canEdit and not deleted,
+                                               revertTip="Undelete the session first" if deleted else "Needs the edit permission (Accounts)"))
+        if changed: self.sessionMetadataChanged(record, changed)
+
+    # =====================================================================
+    def sessionMetadataChanged(self, record, changes):
+        """After a checkpoint's metadata was edited or reverted: the experiments and sessions read again (an experiment name or subject
+        ID changes every checkpoint of the session, and may move it to another experiment), or only the sessions after a rename."""
+        if any(change["field"] != "checkpointName" for change in changes): self.reloadExperiments()
+        else: self.reloadSessions()
+        if self.shownRun is not None and self.shownRun[0] == record["sessionID"] and self.shownRun[1] is None: self.showView(record["sessionID"], None)
+
+    # =====================================================================
+    def addSessionNote(self, record):
+        """Add note (a click on its box's notes corner, without notes in its lineage, or New note… in its notes): the note, written in a dialog, added to the checkpoint (with who wrote it and when), then the sessions read again.
+        True if it was added."""
+        postgres, sessionID = self.connectedPostgres, record["sessionID"]
+        if postgres is None: return False
+        while True:
+            text, accepted = QInputDialog.getMultiLineText(self, "Add note", f"A note on checkpoint {sessionID}, kept with your name and the time (notes are not changed later):")
+            if not accepted: return False
+            if text.strip(): break
+            QMessageBox.information(self, "Add note", "Write the note first.")
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            added = pglDatabase.addSessionNote(sessionID, text.strip(), postgres=postgres)
+        if not added:
+            QMessageBox.warning(self, "Add note", self.warningText(warnings, f"The note was not added to checkpoint {sessionID}."))
+            return False
+        self.reloadSessions()
+        if self.shownRun is not None and self.shownRun[0] == sessionID and self.shownRun[1] is None: self.showView(sessionID, None)
+        return True
+
+    # =====================================================================
+    def sessionNotesCornerClicked(self, record):
+        """A click on a session box's notes corner: its notes when it has any with text (the corner is drawn); else, when its lineage has
+        notes, those with All notes ticked; else Add note…"""
+        if record.get("notesWithText"): self.showSessionNotes(record)
+        elif record.get("lineageNotes"): self.showSessionNotes(record, allNotes=True)
+        elif not record.get("deleted"): self.addSessionNote(record)
+
+    # =====================================================================
+    def showSessionNotes(self, record, *, allNotes=None):
+        """See notes (a click on its box's notes corner): the checkpoint's notes, one at a time with arrows (All notes: also those on the rest of its session)."""
+        postgres, sessionID = self.connectedPostgres, record["sessionID"]
+        if postgres is None: return
+
+        # =================================================================
+        def read(allNotes):
+            with pglMessages.collectWarnings() as warnings, self.busy():
+                notes = pglDatabase.getSessionNotes(sessionID, allNotes=allNotes, postgres=postgres)
+            if warnings:
+                QMessageBox.warning(self, "Notes", self.warningText(warnings, f"The notes on checkpoint {sessionID} could not be read."))
+                return None
+            return notes
+
+        # its own notes; without any (or with allNotes), all those on its lineage
+        if allNotes is None: allNotes = not int(record.get("notes") or 0)
+        notes = read(allNotes)
+        deleted = bool(record.get("deleted"))
+        # who may delete a note: its author, or anyone with qaManage (pgl_delete_session_note decides; this only grays the button)
+        permissions = self.myAccount["permissions"] if self.myAccount is not None else None
+        manage, me = permissions is not None and "qaManage" in permissions, self.actingUsername()
+
+        # =================================================================
+        def canDelete(note):
+            if note["writtenBy"] == me or manage: return True, "Delete this note, after asking: it leaves every list, but is kept in the database with who deleted it and when"
+            return False, f"Only its author ({note['writtenBy'] or '?'}) or someone with the qaManage permission (Accounts) can delete it"
+
+        if notes is not None: self.runDialog(_pglSessionNotesDialog(self, sessionID, notes, read, allNotes=allNotes, add=None if deleted else lambda: self.addSessionNote(record),
+                                                                    addTip="Undelete the session first", delete=self.deleteSessionNote, canDelete=canDelete))
+
+    # =====================================================================
+    def actingUsername(self):
+        """Who this login acts as: its account, or for the shared login the username in the database settings (as notes record it)."""
+        account = self.myAccount
+        if account is not None and not account.get("shared") and not account.get("runLogin"): return account.get("name")
+        return pglDatabase._actingUsername(self.connectedPostgres) if self.connectedPostgres is not None else None
+
+    # =====================================================================
+    def deleteSessionNote(self, note):
+        """Delete note…: the note deleted after asking (pglDatabase.deleteSessionNote), then the sessions read again. True if deleted."""
+        postgres = self.connectedPostgres
+        if postgres is None: return False
+        what = pglDatabase.QA_LABELS.get(note["qa"], "QA flag") + " flag" if note["qa"] else "note"
+        preview = (note["text"] or "(no text)").strip().splitlines()[0][:120]
+        box = QMessageBox(QMessageBox.Question, "Delete note", f"Delete this {what} on checkpoint {note['sessionID']}?\n\n{note['writtenBy'] or '?'}, "
+                          f"{pglDatabase._noteTime(note['writtenAt'])}: {preview}", parent=self)
+        box.setInformativeText("It leaves every list, count and mark" + (", and the checkpoint's QA state becomes that of the flag before it" if note["qa"] else "")
+                               + ". It stays in the database, with who deleted it and when.")
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        box.button(QMessageBox.Yes).setText("Delete")
+        if box.exec() != QMessageBox.Yes: return False
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            deleted = pglDatabase.deleteSessionNote(note["noteID"], postgres=postgres)
+        if not deleted:
+            QMessageBox.warning(self, "Delete note", self.warningText(warnings, f"Note {note['noteID']} was not deleted."))
+            return False
+        self.reloadSessions()
+        if self.shownRun is not None and self.shownRun[0] == note["sessionID"] and self.shownRun[1] is None: self.showView(note["sessionID"], None)
+        return True
 
     # =====================================================================
     def loadCatalog(self, selected=None):
@@ -11770,19 +12462,19 @@ class pglDatabaseViewer(QDialog):
                 deleteSession.setToolTip("A run is at work on it" if busy else "Delete the session, after asking: it stops appearing in lists, its files stay until cleared, and it can be undeleted"
                                          + (f" (with the {len(downstream)} session{'s' if len(downstream) != 1 else ''} downstream of it, which go too)" if downstream else ""))
                 deleteSession.setEnabled(not busy and self.connectedPostgres is not None)
-        # QA flags (pglAccounts.py), as this login's permissions allow
+        # its metadata (the checkpoint's name, its session's experiment name and subject ID: pglAccounts.py), set apart; its notes and QA
+        # are reached from its box instead (its notes corner and QA mark)
         menu.addSeparator()
-        qaMenu = menu.addMenu("QA")
-        qaMenu.setToolTipsVisible(True)
-        qaActions = {}
-        for state, label, permission in (("done", "Mark QA done…", "qa"), ("issue", "Report an issue…", "qa"), ("passed", "Pass QA…", "qaManage"), ("cleared", "Clear QA flags…", "qaManage")):
-            action = qaMenu.addAction(label)
-            allowed = permissions is not None and permission in permissions
-            action.setEnabled(allowed and not deleted and self.connectedPostgres is not None)
-            if permissions is None: action.setToolTip("This database has no QA flags yet: update its schema")
-            elif not allowed: action.setToolTip(f"Needs the {permission} permission (Accounts)")
-            elif deleted: action.setToolTip("Undelete the session first")
-            qaActions[action] = state
+        connected = self.connectedPostgres is not None
+        canEdit = permissions is not None and "edit" in permissions
+        editMetadata = menu.addAction("Edit metadata…")
+        editMetadata.setEnabled(connected and canEdit and not deleted)
+        editMetadata.setToolTip("Undelete the session first" if deleted else "Needs the edit permission (Accounts)" if not canEdit else
+                                "Edit the checkpoint's name, or its session's experiment name or subject ID (for every checkpoint of the session), after asking")
+        showEdits = menu.addAction("Show metadata edits…")
+        showEdits.setEnabled(connected and bool(record.get("metadataEdited")))
+        showEdits.setToolTip("Every edit of the checkpoint's name, experiment name and subject ID, with who made it and when; and a revert to the originals"
+                             if record.get("metadataEdited") else "Its metadata was never edited")
         chosen = menu.exec(position)
         if chosen is savePipeline: self.saveSessionPipeline(record)
         elif chosen is applyPipeline: self.applyPipeline(record)
@@ -11793,7 +12485,8 @@ class pglDatabaseViewer(QDialog):
         elif chosen is not None and chosen is showRun: self.showActionRunSession(endedRun)
         elif chosen is not None and chosen is deleteSession: self.deleteSessionFromMenu(record)
         elif chosen is not None and chosen is undeleteSession: self.askUndelete(record)
-        elif chosen in qaActions: self.setSessionQA(record, qaActions[chosen])
+        elif chosen is editMetadata: self.editSessionMetadata(record)
+        elif chosen is showEdits: self.showSessionMetadataEdits(record)
         elif chosen in scanActions: self.openScans(scanActions[chosen], sessionID=record["sessionID"])
 
     # =====================================================================

@@ -1362,6 +1362,8 @@ class pglPostgres(pglTraitSettings):
             postgres._loginUser = cls._suppliedLogin or _pglAccountRoles.accountRole(postgres, account)
             # signing in with Stanford instead (pglStanfordLoginService.py), unless this process was handed a login
             postgres._stanfordSignIn = not cls._suppliedLogin and bool(getattr(resolvedSettings, "stanfordSignIn", False))
+            # the settings it was made from, whose creator name says who the shared login acts as (pglAccounts._actingUsername)
+            postgres._settingsName = getattr(resolvedSettings, "name", None)
             return postgres
         except FileNotFoundError:
             pglMessages.warning(
@@ -3542,6 +3544,7 @@ fi
         copied._configurationLoadedRemotely = getattr(self, "_configurationLoadedRemotely", False)
         copied._loginUser = getattr(self, "_loginUser", "")
         copied._stanfordSignIn = getattr(self, "_stanfordSignIn", False)
+        copied._settingsName = getattr(self, "_settingsName", None)
         copied._lockTimeoutSeconds = float(lockTimeoutSeconds)
         copied._ioTimeoutSeconds = ioTimeoutSeconds
         copied._connectTimeoutSeconds = connectTimeoutSeconds

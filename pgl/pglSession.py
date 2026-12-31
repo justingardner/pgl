@@ -3142,6 +3142,35 @@ class pglSession(pglActionable, pglHelp):
 
         self._subjectID = self._normalizeSessionLabel(value, "subjectID")
 
+    # ==========================================================================
+    def _applyLabelEdits(self, corrected, recorded):
+        """Give a loaded session the experiment and subject its metadata edits make (pglDatabase.setSessionMetadata): each run's
+        experimentSettings (or, without runs, the session's own labels) take the corrected value (corrected: the labels as the
+        database corrects them, pgl_session_labels) where it differs from the one recorded (recorded), so everything that reads
+        them (getSessionLabels, experimentName, subjectID, getBehaviorData, exports, a checkpoint saved from it) sees it. Only runs
+        that differ are touched (their settings are read then). A saved behavioral matrix, which copies the old labels, is dropped,
+        to be rebuilt when next asked for. Returns the run indices changed (None for a session without runs)."""
+        if not isinstance(corrected, list) or not isinstance(recorded, list): return []
+        before = {label.get("runIndex"): label for label in recorded if isinstance(label, dict)}
+        runs = list(self.runs or [])
+        changed = []
+        for label in corrected:
+            if not isinstance(label, dict): continue
+            runIndex, old = label.get("runIndex"), before.get(label.get("runIndex"), {})
+            fields = {field: label.get(field) for field in ("experimentName", "subjectID") if label.get(field) != old.get(field)}
+            if not fields: continue
+            if runIndex is None:
+                if runs: continue
+                for field, value in fields.items(): setattr(self, f"_{field}", self._normalizeSessionLabel(value, field))
+            elif isinstance(runIndex, int) and 0 <= runIndex < len(runs) and runs[runIndex].experimentSettings is not None:
+                for field, value in fields.items(): setattr(runs[runIndex].experimentSettings, field, value)
+            else:
+                continue
+            changed.append(runIndex)
+        if changed and "behavior" in (self.dataMatrices or {}):
+            self.dataMatrices = {name: matrix for name, matrix in self.dataMatrices.items() if name != "behavior"}
+        return changed
+
     @property
     def eye(self):
         """Information: The eye tracking of the session's runs (pglEye: traces and events by run, trial, segment or time, and their
@@ -4124,23 +4153,25 @@ class pglSession(pglActionable, pglHelp):
     def setQA(self, state, comment=""):
         """Flag this session's quality assurance (QA) in its database.
 
-        state is "done" (QA was done) or "issue" (a problem, said in
-        comment), which need the qa permission, or "passed" or "cleared"
-        (earlier flags no longer apply), which need qaManage. Flags are kept
-        as history and belong to the session, so every checkpoint of it
-        shares them; the database viewer colors sessions by their latest.
-        Returns True if it was flagged.
+        state is "firstPass" (the first look) or "issue" (a problem, said in
+        comment), which need the qa permission, or "complete" (the final
+        sign-off) or "cleared" (earlier flags no longer apply), which need
+        qaManage (pglDatabase.QA_STATES). A flag is a
+        note (see addNote) on the checkpoint this session was loaded from or
+        saved to, and only that checkpoint: its QA state is its latest flag,
+        which the database viewer colors it by. Returns True if it was
+        flagged.
 
         Example:
             session.setQA("issue", "Run 3 has no eye data")
-            session.setQA("passed")
+            session.setQA("complete")
         """
         from .pglDatabase import pglDatabase
         return pglDatabase._setQA(self, state, comment)
 
     # +++++++++++++++++++++++++++++++++ getQA +++++++++++++++++++++++++++++++++
     def getQA(self):
-        """This session's QA flags (see setQA).
+        """The QA flags of the checkpoint this session was loaded from or saved to (see setQA).
 
         Returns:
             dict: state (the latest flag's: "done", "issue", "passed",
@@ -4154,6 +4185,122 @@ class pglSession(pglActionable, pglHelp):
         """
         from .pglDatabase import pglDatabase
         return pglDatabase._getQA(self)
+
+    # +++++++++++++++++++++++++++++++++ addNote +++++++++++++++++++++++++++++++
+    def addNote(self, text, *, qa=None):
+        """Add a note to the checkpoint this session was loaded from or saved to, recorded with who wrote it and when.
+
+        Notes are kept as written; anyone who can view the database can add
+        one. qa makes it a QA flag (see setQA). Returns True if it was added.
+
+        Example:
+            session.addNote("Run 3 has no eye data")
+        """
+        from .pglDatabase import pglDatabase
+        postgres, reference = pglDatabase._sessionPostgres(self, "add a note to the session")
+        if postgres is None: return False
+        return pglDatabase.addSessionNote(reference["sessionID"], text, qa=qa, postgres=postgres)
+
+    # +++++++++++++++++++++++++++++++++ getNotes ++++++++++++++++++++++++++++++
+    def getNotes(self, *, allNotes=False):
+        """The notes on the checkpoint this session was loaded from or saved to, QA flags among them, oldest first.
+
+        allNotes: also those on the other checkpoints of this session (its
+        raw session and those derived from it). Returns a list of dicts
+        (noteID, sessionID, text, qa, writtenBy, writtenAt), as
+        pglDatabase.getSessionNotes does; empty if they could not be read.
+
+        Example:
+            for note in session.getNotes(): print(note["writtenBy"], note["text"])
+        """
+        from .pglDatabase import pglDatabase
+        postgres, reference = pglDatabase._sessionPostgres(self, "read the session's notes")
+        if postgres is None: return []
+        return pglDatabase.getSessionNotes(reference["sessionID"], allNotes=allNotes, postgres=postgres)
+
+    # ++++++++++++++++++++++++++++++++ deleteNote +++++++++++++++++++++++++++++
+    def deleteNote(self, noteID):
+        """Delete a note (a QA flag among them) by its noteID (see getNotes), as pglDatabase.deleteSessionNote does.
+
+        Its author may delete it; anyone else needs the qaManage permission.
+        It is kept in the database with who deleted it and when, but leaves
+        every list. Returns True if it was deleted.
+
+        Example:
+            session.deleteNote(session.getNotes()[-1]["noteID"])
+        """
+        from .pglDatabase import pglDatabase
+        postgres, _ = pglDatabase._sessionPostgres(self, "delete the note")
+        if postgres is None: return False
+        return pglDatabase.deleteSessionNote(noteID, postgres=postgres)
+
+    # ++++++++++++++++++++++++++++++++ printNotes +++++++++++++++++++++++++++++
+    def printNotes(self, *, allNotes=False):
+        """Print the notes on the checkpoint this session was loaded from or saved to (see getNotes), each with who wrote it and when.
+
+        Example:
+            session.printNotes(allNotes=True)
+        """
+        from .pglDatabase import pglDatabase
+        postgres, reference = pglDatabase._sessionPostgres(self, "read the session's notes")
+        if postgres is None: return
+        pglDatabase.printSessionNotes(reference["sessionID"], allNotes=allNotes, postgres=postgres)
+
+    # +++++++++++++++++++++++++++++++ getMetadata +++++++++++++++++++++++++++++
+    def getMetadata(self):
+        """The checkpoint name, experiment names and subject IDs of this session as its database has them, and their edits.
+
+        Returns a dict as pglDatabase.getSessionMetadata does (checkpointName,
+        experimentName, subjectID, labels, original, edited, edits), or None
+        if it could not be read.
+
+        Example:
+            print(session.getMetadata()["edits"])
+        """
+        from .pglDatabase import pglDatabase
+        postgres, reference = pglDatabase._sessionPostgres(self, "read the session's metadata")
+        if postgres is None: return None
+        return pglDatabase.getSessionMetadata(reference["sessionID"], postgres=postgres)
+
+    # +++++++++++++++++++++++++++++++ setMetadata +++++++++++++++++++++++++++++
+    def setMetadata(self, *, checkpointName=None, experimentName=None, subjectID=None, preview=False):
+        """Edit the name of the checkpoint this session was loaded from or saved to, or its experiment name or subject ID.
+
+        The experiment name and subject ID change for every checkpoint of
+        this session (its raw session and those derived from it), and in
+        this session as loaded. Edits are kept with who made them and when;
+        saved files are not changed. Needs the edit permission. Takes values
+        as pglDatabase.setSessionMetadata does: one, which every run gets,
+        or as many as there are now, which replace those one for one.
+        Returns the changes made (empty if none; None if they could not be).
+
+        Example:
+            session.setMetadata(subjectID="s0005")
+        """
+        from .pglDatabase import pglDatabase
+        postgres, reference = pglDatabase._sessionPostgres(self, "edit the session's metadata")
+        if postgres is None: return None
+        changes = pglDatabase.setSessionMetadata(reference["sessionID"], checkpointName=checkpointName, experimentName=experimentName, subjectID=subjectID, preview=preview, postgres=postgres)
+        if not preview: pglDatabase._sessionMetadataEdited(self, changes)
+        return changes
+
+    # ++++++++++++++++++++++++++++++ revertMetadata +++++++++++++++++++++++++++
+    def revertMetadata(self, *, fields=None, preview=False):
+        """Put back the original checkpoint name, experiment name and subject ID of this session (see setMetadata).
+
+        The revert is kept as another edit. fields: only these
+        ("checkpointName", "experimentName", "subjectID"); None for all.
+        Returns the changes made (empty if none; None if they could not be).
+
+        Example:
+            session.revertMetadata(fields="subjectID")
+        """
+        from .pglDatabase import pglDatabase
+        postgres, reference = pglDatabase._sessionPostgres(self, "revert the session's metadata")
+        if postgres is None: return None
+        changes = pglDatabase.revertSessionMetadata(reference["sessionID"], fields=fields, preview=preview, postgres=postgres)
+        if not preview: pglDatabase._sessionMetadataEdited(self, changes)
+        return changes
 
     # +++++++++++++++++++++++++++++ exportBIDS +++++++++++++++++++++++++++++++
     def exportBIDS(self, destination, *, subjectLabel=None, sessionLabel=None, anatomy=True, fieldMaps=True, derivatives=False, authors=None, license=None, scanIndices=None, segmentNum=0, cacheDirectory=None):
