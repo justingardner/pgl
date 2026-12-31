@@ -161,7 +161,7 @@ RUNNER_IMAGE_DEFINITION = ["container/Dockerfile", "install.py", "scripts/makeEn
 # the containers, each with its image and the external tools container/Dockerfile installs in it (pglActionRunnerSherlock.containers())
 RUNNER_CONTAINERS = "container/containers.json"
 # the tools container/Dockerfile can install (its TOOLS), and those whose version (read from PGL's code at the commit) is part of the tag
-RUNNER_TOOLS = ("afni", "freesurfer", "edf2asc", "neuropythy")
+RUNNER_TOOLS = ("afni", "freesurfer", "neuropythy")
 VERSIONED_TOOLS = {"freesurfer": ("pglFreeSurfer", "version"), "neuropythy": ("pglNeuropythy", "release")}
 
 

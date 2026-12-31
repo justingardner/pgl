@@ -5,7 +5,6 @@
 #   afni        AFNI's own binaries for Rocky Linux 8, at /opt/afni
 #   freesurfer  FreeSurfer (the version PGL uses, pglFreeSurfer.version, with its published patches) at /opt/freesurfer. Its license
 #               is not in the image: runs read ~/.pgl/freesurfer/license.txt on Sherlock.
-#   edf2asc     EyeLink's edf2asc (SR Research's EyeLink Developers Kit for Linux), at /usr/local/bin/edf2asc
 #   neuropythy  neuropythy (the release PGL uses, pglNeuropythy.release) in its own Python environment at /opt/neuropythy/<release>
 # Images have PGL's dependencies but not PGL itself: a run uses a checkout of its commit (PYTHONPATH). MATLAB (licensed) and
 # FastSurfer (PGL runs it only on Apple-silicon Macs) are in none.
@@ -58,13 +57,10 @@ ENV PATH=/opt/afni:/opt/pgl/bin:$PATH \
 # ===========================================================================
 FROM pgl-environment AS pgl
 ARG TOOLS=-
-# EyeLink's Developers Kit for Linux, as SR Research publishes it (its apt repository: a Debian package, unpacked here)
-ARG EYELINK_VERSION=5.1.607.0
-ARG EYELINK_PACKAGES=https://apt.sr-research.com/dists/release_2026/main/binary-amd64/api64/linuxDisplaySoftwareRelease/deb
 LABEL org.opencontainers.image.description="PGL's environment for action runs on Sherlock (pglActionRunnerSherlock), with ${TOOLS}"
 
 # whether TOOLS names a tool (a function each step below defines), and no tool this file cannot install
-RUN for tool in ${TOOLS//,/ }; do case "$tool" in -|afni|freesurfer|edf2asc|neuropythy) ;; *) echo "No such tool here: $tool (TOOLS=$TOOLS)"; exit 1;; esac; done \
+RUN for tool in ${TOOLS//,/ }; do case "$tool" in -|afni|freesurfer|neuropythy) ;; *) echo "No such tool here: $tool (TOOLS=$TOOLS)"; exit 1;; esac; done \
  && echo "Tools: $TOOLS"
 
 # PGL's code, for the versions of FreeSurfer and neuropythy it uses (and FreeSurfer's patches); removed at the end
@@ -107,19 +103,6 @@ RUN has() { case ",$TOOLS," in *",$1,"*) true;; *) false;; esac; }; if has frees
  && (cd /tmp/pglsrc && python -c 'import sys; from pathlib import Path; from pgl.pglExternalTools import pglFreeSurfer; print("FreeSurfer patches applied:", pglFreeSurfer()._applyPatches(Path(sys.argv[1]), "linux_x86_64") or "none")' "${home}") \
  && ln -s "${home}" /opt/freesurfer; \
     else echo "No FreeSurfer in this image"; fi
-
-# edf2asc: from SR Research's package of it, the version pinned (it needs only the C and C++ libraries: not SR Research's EDF library)
-RUN has() { case ",$TOOLS," in *",$1,"*) true;; *) false;; esac; }; if has edf2asc; then \
-    dnf install -y --setopt=install_weak_deps=False binutils xz libstdc++ zlib \
- && dnf clean all && rm -rf /var/cache/dnf \
- && mkdir -p /tmp/eyelink /opt/eyelink/bin && cd /tmp/eyelink \
- && curl -fsSL --retry 3 -o edf2asc.deb "${EYELINK_PACKAGES}/edf2asc_${EYELINK_VERSION}_amd64.deb" \
- && ar x edf2asc.deb && tar -xJf data.tar.xz ./usr/bin/edf2asc \
- && install -m 755 usr/bin/edf2asc /opt/eyelink/bin/edf2asc && ln -s /opt/eyelink/bin/edf2asc /usr/local/bin/edf2asc \
- && cd / && rm -rf /tmp/eyelink \
- && if ldd /opt/eyelink/bin/edf2asc | grep 'not found'; then echo "edf2asc cannot run here"; exit 1; fi \
- && (/usr/local/bin/edf2asc 2>&1 | head -n 3 || true); \
-    else echo "No edf2asc in this image"; fi
 
 # neuropythy: in a Python environment of its own (made with the environment's Python), as pglNeuropythy.install makes it, where
 # pglNeuropythy looks in a container (/opt/neuropythy/<release>)
