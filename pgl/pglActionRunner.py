@@ -353,11 +353,25 @@ class pglActionRunner(HasTraits):
     # =====================================================================
     @classmethod
     def _lostReason(cls, record):
+        """Why a lost run failed, recorded with it (_readRuns): its process never started, or ended without saying how the run ended,
+        then what its kind of runner can find out about how its process ended (_lostDetails: e.g. Slurm's account and its log's end)."""
         if record["state"] == "starting" and record.get("cancelRequested"): return "It was cancelled before it started."
         runnerClass = cls._runners.get(record["runner"], pglActionRunner)
-        if record["state"] == "starting" and record.get("lostBecause") == "ended": return runnerClass._endedBeforeStart(record)
-        if record["state"] == "starting": return f"Its process did not start within {runnerClass._durationText(runnerClass.START_SECONDS)}."
-        return "Its process ended without saying how the run ended (it may have crashed, or been stopped)."
+        if record["state"] == "starting" and record.get("lostBecause") != "ended": return f"Its process did not start within {runnerClass._durationText(runnerClass.START_SECONDS)}."
+        if record["state"] == "starting": reason = runnerClass._endedBeforeStart(record)
+        else: reason = "Its process ended without saying how the run ended (it may have crashed, or been stopped)."
+        try:
+            details = runnerClass._lostDetails(record)
+        except Exception:
+            details = ""
+        return reason + (f"\n\n{details}" if details else "")
+
+    # =====================================================================
+    @classmethod
+    def _lostDetails(cls, record):
+        """What can be found out about how a lost run's process ended, asked once, as the run is recorded as failed (_lostReason); ""
+        when nothing can be (here: nothing; pglActionRunnerSherlock asks Slurm and reads its log's end)."""
+        return ""
 
     # =====================================================================
     @classmethod
@@ -2192,6 +2206,13 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     SLURM_ACTIVE = ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING", "SUSPENDED", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "RESIZING", "SIGNALING", "STAGE_OUT", "STOPPED")
     # Sherlock asks that Slurm be asked about jobs at most once a minute: runs' states come from one listing of your jobs, kept this long
     SLURM_CHECK_SECONDS = 60.0
+    # how Slurm says a job ended (sacct's State), in words, for a lost run's reason (_lostDetails), with as many of its log's last lines
+    SLURM_ENDS = {"FAILED": "failed", "CANCELLED": "was cancelled", "TIMEOUT": "reached its time limit", "OUT_OF_MEMORY": "ran out of memory",
+                  "NODE_FAIL": "stopped when its compute node failed", "PREEMPTED": "was preempted (stopped for a job with priority)",
+                  "BOOT_FAIL": "could not start on its compute node", "DEADLINE": "reached its deadline", "COMPLETED": "completed"}
+    # and what to do about it, where the runner's settings can
+    SLURM_FIXES = {"TIMEOUT": "Give runs more time with Time limit, in the runner's settings.", "OUT_OF_MEMORY": "Give runs more with Memory, in the runner's settings."}
+    LOST_LOG_LINES = 15
     # a job missing from a listing is gone only if the listing was made this long after its run's record last changed (just before it was
     # submitted), so a job submitted since (e.g. by another program) is not taken for gone
     SUBMIT_SECONDS = 180.0
@@ -2284,6 +2305,40 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
         which Slurm writes from the moment the job starts; None for a run with no job."""
         token = cls._recordConfiguration(record).get("job")
         return f"{cls.REMOTE_HOME}/logs/run{record['runID']}-{token}.log" if token else None
+
+    # =====================================================================
+    @classmethod
+    def _lostDetails(cls, record):
+        """How a lost run's batch job ended, asked of Sherlock once, as the run is recorded as failed (_lostReason), over a connection
+        already open (never logging in for it): Slurm's account of the job (sacct, from the last two weeks: its state, exit code and
+        signal, and how long it ran; SLURM_ENDS) and the last LOST_LOG_LINES lines of its log. "" if Sherlock cannot be asked."""
+        host, name = cls._recordConfiguration(record).get("host"), cls._jobName(record)
+        log = record.get("logPath") or cls._jobLog(record) or ""
+        if not host or not name: return ""
+        script = r'''
+sacct -n -X -P -u "$(id -un)" --name="$1" -S "$(date -d '14 days ago' +%Y-%m-%d)" -o JobID,State,ExitCode,Elapsed 2>/dev/null | tail -n 1
+echo "--pgl--"
+[ -n "$2" ] && tail -c 8000 "$2" 2>/dev/null
+exit 0
+'''
+        try:
+            result = cls._remote(host, script, [name, log], timeout=30, interactive=False)
+        except Exception:
+            return ""
+        account, _, tail = result.stdout.partition("--pgl--\n")
+        parts, fields = [], account.strip().split("|")
+        if len(fields) >= 4 and fields[0]:
+            jobID, state, exitCode, elapsed = fields[:4]
+            # e.g. "CANCELLED by 12345"; ExitCode is code:signal
+            word = (state.split() or [""])[0]
+            code, _, signal = exitCode.partition(":")
+            notes = ([f"exit code {code}"] if code not in ("", "0") else []) + ([f"signal {signal}"] if signal not in ("", "0") else [])
+            parts.append(f"Slurm: job {jobID} {cls.SLURM_ENDS.get(word, word.lower() or 'ended')}" + (f" after {elapsed}" if elapsed else "") + (f" ({', '.join(notes)})" if notes else "") + "."
+                         + (f" {cls.SLURM_FIXES[word]}" if word in cls.SLURM_FIXES else ""))
+        # progress bars rewrite their line (carriage returns): their last state
+        lines = [line for line in (line.split("\r")[-1].rstrip() for line in tail.split("\n")) if line.strip()][-cls.LOST_LOG_LINES:]
+        if lines: parts.append("Its log ends:\n" + "\n".join(lines))
+        return "\n\n".join(parts)
 
     # =====================================================================
     @classmethod

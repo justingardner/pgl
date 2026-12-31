@@ -4646,6 +4646,8 @@ class _pglActionRunView(QWidget):
         # its error, begun with a capital letter (some are said mid-sentence elsewhere)
         error = record["error"] or ""
         self.errorText.setPlainText(error[:1].upper() + error[1:])
+        # taller for a reason with Slurm's account and its log's end (pglActionRunnerSherlock._lostDetails)
+        self.errorText.setFixedHeight(90 if error.count("\n") < 3 else 220)
         self.errorText.setVisible(bool(error))
         self.errorHeading.setText("Why it failed:" if stopped else "Why it stopped:" if condition == "cancelled" else "Problem:")
         self.errorHeading.setVisible(bool(error))
