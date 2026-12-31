@@ -3577,7 +3577,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
         if plan["push"]:
             here = [add,
                     f"Commit only that file on {branch} and push it to GitHub ({upstream}).",
-                    f"Wait while {build} You can close the window meanwhile: the build goes on."]
+                    f"Wait while {build} Cancel there stops only the waiting: the build goes on."]
         else:
             here = [add]
             yours = [f"{first} (git -C {root} commit --only {relative} && git -C {root} push). It is not done here: {plan['reason']}.",
@@ -3638,7 +3638,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
                     f"Push it (git -C {root} push); GitHub then builds it{url}.", *after], "failed"
         pglMessages.print(f"Pushed commit {commit[:7]} to {plan['upstream']}: GitHub is building the container{url}.")
         expected = 120.0 if "freesurfer" in tools else 60.0
-        waiting = f"Waiting for GitHub to build it (about {'two hours' if expected > 60 else 'an hour'}; you can close this window, the build goes on)"
+        waiting = f"Waiting for GitHub to build it (about {'two hours' if expected > 60 else 'an hour'}; Cancel stops only the waiting, the build goes on)"
         started = time.monotonic()
         while True:
             try: published = sherlock._imagePublished(commit, name)

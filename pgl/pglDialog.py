@@ -7535,7 +7535,7 @@ class _pglProgressWindow(QWidget):
     work stops at its next safe point. work returns (lines, outcome): lines are
     the summary shown when it ends, outcome "done", "stopped" or "failed".
     Everything printed while it runs is kept in the log (shown at once if it
-    fails). Cancel becomes Close when the work ends.
+    fails). Cancel becomes Dismiss when the work ends.
 
     geometryKey: where the window was moved and resized to, and whether its
     details were shown, are remembered under this name (QSettings), and it
@@ -7696,6 +7696,19 @@ class _pglProgressWindow(QWidget):
         self.step, self.stepStatus = (start, end), status
         self.bar.setValue(int(round(1000 * start)))
         self.status.setText(status + (" (stopping after this step)" if self.stopping else ""))
+        self.fitHeight()
+
+    # =====================================================================
+    # room left below the text when the window grows to fit it (fitHeight)
+    FIT_MARGIN = 16
+
+    def fitHeight(self):
+        """Grow the window to show all its text as it wraps (a long status, the summary when it ends), never making it shorter."""
+        layout = self.layout()
+        if layout is None: return
+        layout.activate()
+        needed = (layout.totalHeightForWidth(self.width()) if layout.hasHeightForWidth() else layout.totalSizeHint().height()) + self.FIT_MARGIN
+        if needed > self.height(): self.resize(self.width(), needed)
 
     # =====================================================================
     def received(self, kind, text):
@@ -7718,7 +7731,7 @@ class _pglProgressWindow(QWidget):
 
     # =====================================================================
     def finish(self, result):
-        """The work has ended: show its outcome and summary; Cancel becomes Close."""
+        """The work has ended: show its outcome and summary; Cancel becomes Dismiss."""
         lines, outcome = result
         self.running = False
         sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
@@ -7733,7 +7746,8 @@ class _pglProgressWindow(QWidget):
         self.summary.setText("\n".join(lines))
         self.summary.setVisible(bool(lines))
         if outcome == "failed": self.showDetails(True)
-        self.cancelButton.setText("Close")
+        self.fitHeight()
+        self.cancelButton.setText("Dismiss")
         self.cancelButton.setEnabled(True)
         self.cancelButton.setDefault(True)
         # it has stopped: the window says so, so the note that it is waiting goes
