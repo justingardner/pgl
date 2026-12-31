@@ -459,11 +459,12 @@ class pglActionRunner(HasTraits):
                     pglMessages.warning(f"The run did not start: run {busy} is at work on checkpoint {self.sessionID}. Wait for it to end, or cancel it first.")
                     return None
                 summary = checkpoint["pending"].get("summary") or {}
+                pipeline, first = checkpoint["pending"].get("recipe"), checkpoint["pending"].get("start", 0)
                 pipelineID, pipelineName, recipeHash = None, summary.get("pipelineName") or "Configured actions", checkpoint["pendingHash"]
                 checkpointName = self.checkpointName or checkpoint["checkpointName"] or pipelineName
             elif self.recipe is not None:
                 # a pipeline not saved: its recipe is recorded with the run (_configuration), and its hash checked when it runs
-                pipeline = self._recipePipeline(self.recipe)
+                pipeline, first = self._recipePipeline(self.recipe), 0
                 if pipeline is None: return None
                 pipelineID, pipelineName, recipeHash = None, pipeline.name or self._recipeName(pipeline), self._recipeHash(self.recipe)
                 checkpointName = self.checkpointName or pipelineName
@@ -476,6 +477,11 @@ class pglActionRunner(HasTraits):
                 reference = pipeline._catalogReference
                 pipelineID, pipelineName, recipeHash = reference["pipelineID"], pipeline.name, reference["recipeHash"]
                 checkpointName = self.checkpointName or pipeline.name
+            # its steps' external tools, where runs come with theirs (a Sherlock container): refused now, not once Slurm runs it
+            problem = self._toolProblem(pipeline, first, profile)
+            if problem is not None:
+                pglMessages.warning(f"The run did not start: {problem}")
+                return None
             # the run's own settings: what its process needs, and where it runs (lightweight, JSON)
             configuration = json.dumps(self._configuration(profile))
             runID = pglDatabase._createActionRun(postgres, kind="pipeline", runner=self.RUNNER, inputSessionID=self.sessionID, pipelineID=pipelineID,
@@ -496,6 +502,64 @@ class pglActionRunner(HasTraits):
         if self.resume: configuration["resume"] = True
         if self.recipe is not None: configuration["recipe"] = self.recipe
         return configuration
+
+    # =====================================================================
+    # External tools the run needs
+    # =====================================================================
+    def _toolProblem(self, pipeline, first, profile):
+        """Why the run cannot run where it would: steps of pipeline (a pglPipeline, or its recipe) from first run external tools
+        (pglAction.EXTERNAL_TOOLS) that are not there (_toolsThere), with what to do (_missingToolsAdvice). None if they all are, or if this
+        kind of runner does not know before a run starts (one that installs tools: each step checks its own as it runs). Steps that
+        run a saved pipeline are checked by that pipeline's steps as saved now; one that cannot be loaded is the problem then."""
+        there = self._toolsThere()
+        if there is None or pipeline is None: return None
+        tools, place = there
+        from .pglPipeline import pglPipeline
+        try:
+            with pglMessages.collectWarnings():
+                if not isinstance(pipeline, pglPipeline): pipeline = pglPipeline.fromJSON(pipeline)
+                if pipeline is None: return None
+                if pipeline._hasReferences():
+                    try: pipeline, first = pipeline._expandReferences(first, settings=profile), 0
+                    except ValueError as error: return str(error)
+                needed = pipeline._externalTools(first)
+        except Exception:
+            return None   # the run itself says what is wrong with its steps
+        missing = [tool for tool in needed if tool not in tools]
+        if not missing: return None
+        labels = self._toolLabels(missing)
+        parts = [f"{label} (which {self._joinWords(needed[tool])} {'runs' if len(needed[tool]) == 1 else 'run'})" for tool, label in zip(missing, labels)]
+        return f"{self._joinWords(parts)} {'is' if len(parts) == 1 else 'are'} not in {place}.{self._missingToolsAdvice(list(needed), missing)}"
+
+    # =====================================================================
+    def _toolsThere(self):
+        """The external tools where runs run, if known before a run starts: (tool names, where, in words), else None (here: runners
+        that install tools, which each step checks as it runs). pglActionRunnerSherlock: its container's."""
+        return None
+
+    # =====================================================================
+    def _missingToolsAdvice(self, needed, missing):
+        """What to do when tools the run needs (needed: all its steps', tool names) are not where it runs (missing), as a sentence
+        that follows _toolProblem's (with a leading space), or ""."""
+        return ""
+
+    # =====================================================================
+    @staticmethod
+    def _toolLabels(names):
+        """External tools' names as they are shown (pglExternalTool.toolLabel; e.g. "freesurfer": "FreeSurfer"), in their order."""
+        try:
+            from .pglExternalTools import pglExternalTool
+            registry = pglExternalTool.registeredTools()
+        except Exception:
+            registry = {}
+        return [getattr(registry.get(name), "toolLabel", None) or name for name in names]
+
+    # =====================================================================
+    @staticmethod
+    def _joinWords(words):
+        """Words joined as a list in a sentence: "a", "a and b", "a, b and c"."""
+        words = list(words)
+        return " and ".join(words) if len(words) < 3 else ", ".join(words[:-1]) + " and " + words[-1]
 
     # =====================================================================
     @staticmethod
@@ -2169,7 +2233,8 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
 
     Runs run in a container (Apptainer), so nothing is installed on Sherlock: PGL's environment for runs (with dcm2niix, GLMsingle and
     REMoDNaV) and the external tools container/containers.json lists for it: AFNI ("PGL"), AFNI and FreeSurfer ("PGL with FreeSurfer"),
-    or those of a container made with the runner settings' Make container (containers(); container/Dockerfile). MATLAB is in none.
+    or those of a container made with the runner settings' Make container (containers(); container/Dockerfile). MATLAB is in none. A run
+    whose steps run a tool its container does not have (pglAction.EXTERNAL_TOOLS) does not start, saying which container has it.
     GitHub builds them when what they are built from changes and publishes them (.github/workflows/runnerImages.yml); setup() downloads the one chosen as a Slurm batch
     job (Sherlock's login nodes are not for heavy work) into your group's home ($GROUP_HOME/pgl/images, shared with your group). As with
     pglActionRunnerSSH, the run uses this computer's latest commit of PGL, sent to Sherlock and checked out under ~/.pgl/runner, which the
@@ -2218,7 +2283,8 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     SUBMIT_SECONDS = 180.0
     # the containers runs run in (Container, in the runner's settings) are listed in CONTAINERS_FILE (containers()), each with its image
     # (container/Dockerfile, named by scripts/makeEnvironments.py's runnerImages()) and the external tools it has besides those of PGL's
-    # environment, which every container has (ENVIRONMENT_TOOLS); tools a container lacks are not checked as needed
+    # environment, which every container has (ENVIRONMENT_TOOLS); tools a container lacks are not checked as needed. A run whose steps
+    # run a tool its container lacks (pglAction.EXTERNAL_TOOLS) does not start (_toolProblem)
     CONTAINERS_FILE = "container/containers.json"
     ENVIRONMENT_TOOLS = ("dcm2niix", "glmsingle", "remodnav")
     # those of images built before CONTAINERS_FILE (named by scripts/makeEnvironments.py's runnerImages() as they were then)
@@ -2275,6 +2341,30 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     # =====================================================================
     def _runOptions(self):
         return {"container": self.container}
+
+    # =====================================================================
+    def _toolsThere(self):
+        """The tools of the container the run runs in, as its image for the run's commit was built (_imageTools)."""
+        tools = self._imageTools(self._commit, self.container) if self._commit else self.containerTools(self.container)
+        return tools, f"the container this runner's runs run in on Sherlock ({self.container!r})"
+
+    # =====================================================================
+    def _missingToolsAdvice(self, needed, missing):
+        """The containers that have all the tools the run needs, to choose instead (then Setup, which downloads it); else Make
+        container, or, for a tool no container can have (one container/Dockerfile cannot install: MATLAB, which is licensed), another
+        kind of runner (as _toolAdvice says for each tool)."""
+        try: installable = set(self._environmentDefinition().RUNNER_TOOLS) | set(self.ENVIRONMENT_TOOLS)
+        except Exception: installable = None
+        impossible = [tool for tool in missing if installable is not None and tool not in installable]
+        if impossible:
+            labels = self._joinWords(self._toolLabels(impossible))
+            return f" {labels} cannot be put in Sherlock's containers{' (MATLAB is licensed)' if 'matlab' in impossible else ''}: run this pipeline with another runner, e.g. on this computer."
+        having = [name for name, entry in self.containers().items() if name != self.container and set(needed) <= set(entry["tools"])]
+        them = "it" if len(missing) == 1 else "them"
+        others = " and the pipeline's other tools" if len(needed) > len(missing) else ""
+        if having:
+            return f" {self._joinWords(repr(name) for name in having)} {'has' if len(having) == 1 else 'have'} {them}{others}: choose it (Container, in the runner's settings), then Setup."
+        return f" No container has {them}{others}: make one (Make container, in the runner's settings), choose it as the runner's Container, then Setup."
 
     # =====================================================================
     @classmethod

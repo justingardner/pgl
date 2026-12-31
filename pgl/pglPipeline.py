@@ -3695,6 +3695,10 @@ class pglAction(pglActionable):
     # settings older versions of actions recorded that no action keeps any more, dropped when a recorded recipe or history is
     # restored: cacheDirectory (actions use the session's working folder in the cache, pglSession._workingFolder)
     _retiredSettings = ("cacheDirectory",)
+    # the external tools the action runs (pglExternalTool.toolName: "afni", "freesurfer", ...; see pglExternalTool.registeredTools()),
+    # which a run is checked for as it starts where runs come with their tools (a Sherlock container, pglActionRunner._toolProblem);
+    # an action whose tools depend on its settings overrides _externalTools()
+    EXTERNAL_TOOLS = ()
     # settings for the action, required to be a pglTraitSettings. Subclass should override this
     #settings = Instance(pglTraitSettings, allow_none=True, default_value=None, help='Settings for this action')
     version = Unicode("", help='Verion of pglAction')
@@ -3739,6 +3743,11 @@ class pglAction(pglActionable):
             except Exception as error:
                 self.status = pglActionStatus.INITIALIZED
                 pglMessages.warning(f"Could not queue {self.name}: {error}")
+
+    # ==============================================================
+    def _externalTools(self):
+        """The external tools this action runs, as configured (tool names): EXTERNAL_TOOLS unless the action overrides it."""
+        return tuple(type(self).EXTERNAL_TOOLS)
 
     # ==============================================================
     def _configureStandalone(self, **kwargs):
@@ -5612,6 +5621,21 @@ class pglPipeline(pglAction):
     def _hasReferences(self):
         """Whether a step (or a step of a pipeline within it) runs a saved pipeline (pglPipelineReference)."""
         return any(isinstance(action, pglPipelineReference) or (isinstance(action, pglPipeline) and action._hasReferences()) for action in self.actions)
+
+    # ==============================================================
+    def _externalTools(self, first=0):
+        """The external tools this pipeline's steps from first run, as {toolName: [the names of the steps that run it]}, in the order
+        they are first run (pipelines within it by their steps). Steps that run a saved pipeline (pglPipelineReference) are not
+        known until they are expanded (_expandReferences), so expand them first."""
+        tools = {}
+        for action in self.actions[first:]:
+            if isinstance(action, pglPipeline): steps = action._externalTools().items()
+            elif isinstance(action, pglAction): steps = [(tool, [action.name]) for tool in action._externalTools()]
+            else: steps = []
+            for tool, names in steps:
+                listed = tools.setdefault(tool, [])
+                listed.extend(name for name in names if name not in listed)
+        return tools
 
     # ==============================================================
     def _expandReferences(self, first=0, last=None, *, settings=None, settingsName=None, sslRootCert=None):

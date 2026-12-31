@@ -43,6 +43,7 @@ class pglActionsEye(pglActionCollection):
             session = session.run()
             session.eye.getEvents(0, "saccade")
         """
+        EXTERNAL_TOOLS = ("remodnav",)
 
         runIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, patternHint="blank: every run with eye tracking", help="Zero-based runs to mark; None marks every run with eye tracking.")
         eye = Enum(["auto", "left", "right", "average"], default_value="auto", help="The eye whose gaze is classified: auto (the one recorded, or with both, the one less often lost), left, right, or the average of both.")

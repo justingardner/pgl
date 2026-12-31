@@ -2421,6 +2421,11 @@ hr {{border:0; border-top:1px solid var(--line); margin:1rem 0}}
             return f"at least {span} ({scope}{endpoint})"
 
         # ====================================================================
+        def _externalTools(self):
+            """dcm2niix, when it converts DICOM files (dicom); none when it downloads NIfTIs."""
+            return ("dcm2niix",) if self.dicom else ()
+
+        # ====================================================================
         def _convertDicomSources(self, records, client, cachePath, *, workingFolder, progress=None):
             """Convert DICOM sources or download their Flywheel NIfTI fallback, into workingFolder (the session's, pglSession._workingFolder);
             cachePath is the cache's root (for dcm2niix's logs, in its toolLogs)."""

@@ -2559,6 +2559,7 @@ end
 
         The inherited _run() coordinates _estimate() and _apply().
         """
+        EXTERNAL_TOOLS = ("afni",)
         scanIndices = List(Int(), default_value=None, allow_none=True, textList=True, patternHint="blank: every scan linked to a run", help="Zero-based MRI scan indices, e.g. 4, 5, 6; None (blank) uses every scan linked to a run (saved scan/run matches) when it runs, or, configured with a session without matches, opens a selection")
         referenceVolume = Union([Int(min=0), Enum(["mid", "middle", "first", "last"])], default_value="mid", help="Reference within each scan's kept volumes (after steady-state removal): mid (default), middle, first, last, or a zero-based index into the kept volumes.")
         twoPass = Bool(True, help="Use AFNI two-pass motion estimation.")
@@ -3537,6 +3538,7 @@ end
         Automatically displays alignment summaries after successful execution
         unless showAlignment=False.
         """
+        EXTERNAL_TOOLS = ("afni",)
 
         withinRunMotion = Instance(
             pglProductSelector,
@@ -4071,6 +4073,7 @@ end
             session = session.run()
             session.getProduct("brainMask").display()
         """
+        EXTERNAL_TOOLS = ("afni",)
 
         maskScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to compute the mask in: an EPI (current data averaged over time) or an anatomy. None uses the session's alignment scan (set by mriSetAlignmentScan).")
         scanIndices = Union([Int(min=0), List(Int(min=0))], default_value=None, allow_none=True, help="Scan or list of scans to make masks for. None uses all scans matched to runs.")
@@ -4485,6 +4488,7 @@ end
             session = session.run()
             session.getProduct("surfaces")
         """
+        EXTERNAL_TOOLS = ("freesurfer",)
 
         command = Unicode(default_value=None, allow_none=True, help=_pglSurfaceReconstruction._commandHelp("recon-all", "pglFreeSurfer.reconAllCommand")).tag(commandFunction="optionsCommand", commandFrom=_pglSurfaceReconstruction.commandOptions, traitDisplayName="Command")
         inputScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to reconstruct (a T1-weighted anatomy). None uses the session's alignment scan (set by mriSetAlignmentScan), or, when that is an MP2RAGE INV2, its UNI image.")
@@ -4586,6 +4590,7 @@ end
             session = session.run()
             session.getProduct("surfaces")
         """
+        EXTERNAL_TOOLS = ("fastsurfer",)
 
         command = Unicode(default_value=None, allow_none=True, help=_pglSurfaceReconstruction._commandHelp("run_fastsurfer.sh", "pglFastSurfer.fastSurferCommand")).tag(commandFunction="optionsCommand", commandFrom=_pglSurfaceReconstruction.commandOptions + ["device", "freesurferParcellation"], traitDisplayName="Command")
         inputScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to reconstruct (a T1-weighted anatomy). None uses the session's alignment scan (set by mriSetAlignmentScan), or, when that is an MP2RAGE INV2, its UNI image.")
@@ -4713,6 +4718,7 @@ end
             session.mri.getTransform(10, "sform")
             session.getProduct("anatomyAlignment").display()
         """
+        EXTERNAL_TOOLS = ("afni",)
 
         canonicalSessionID = Int(default_value=None, min=0, allow_none=True, help="Checkpoint (session ID) with the canonical anatomy to align to: the one saved after mriFreeSurfer or mriFastSurfer ran. None uses the anatomy this session is already aligned to, else this session's own.")
         alignmentScan = Int(default_value=None, min=0, allow_none=True, help="Zero-based scan to register to the anatomy. None uses the session's alignment scan (set by mriSetAlignmentScan).")
@@ -5048,6 +5054,8 @@ end
             session.mri.rois.benson.lV1.getScanCoords(10)
             session.mri.rois.benson.V1.getVertices()
         """
+        # neuropythy, and FreeSurfer's fsaverage subject, which it maps the atlas from
+        EXTERNAL_TOOLS = ("neuropythy", "freesurfer")
 
         command = Unicode(default_value=None, allow_none=True, help="The neuropythy command line that runs. It follows the options below as they change; check Free edit to edit it as text instead (the options are then not used), and uncheck it to drop the edits. {subject} is the canonical anatomy's subject folder, filled in where it runs. None: the command the options make (pglNeuropythy.atlasCommand).").tag(commandFunction="optionsCommand", commandFrom=["volumeExport"], traitDisplayName="Command")
         canonicalSessionID = Int(default_value=None, min=0, allow_none=True, help="Checkpoint (session ID) with the canonical anatomy: the one saved after mriFreeSurfer or mriFastSurfer ran. None uses the anatomy this session is aligned to, else this session's own.")
@@ -5381,6 +5389,7 @@ end
         GLMsingle's own brain R² threshold; other cutoffs are the tail threshold
         of each map's distribution (GLMsingle's findtailthreshold).
         """
+        EXTERNAL_TOOLS = ("glmsingle",)
 
         scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Ordered matched MRI scan indices; None uses all saved matches.")
         taskName = Unicode(default_value=None, allow_none=True, help="Task selection; None uses the run's main task.")
@@ -7591,6 +7600,7 @@ end
             session.configure(pglActionsMRI.exportToMLR, destination="~/proj/mlr")
             session = session.run()
         """
+        EXTERNAL_TOOLS = ("matlab",)
 
         destination = Unicode("", isPath=True, pathType="directory", help="Local parent directory for the session-named mrTools folder. Missing directories are created.")
         scanIndices = List(Int(min=0), default_value=None, allow_none=True, textList=True, help="Ordered zero-based MRI scan indices. None uses the saved scan/run matches.")
@@ -8879,6 +8889,7 @@ fprintf('PGL_MRTOOLS_EXPORT_VERIFIED\\n');
         dialog offers to replace it or to save under another name (suggested
         as analysisName_2, _3, ...). confirm=False replaces it without asking.
         """
+        EXTERNAL_TOOLS = ("matlab",)
 
         product = Instance(pglProductSelector, default_value=None, allow_none=True, help="GLMsingle product selector. None uses the latest committed fit.")
         sessionDirectory = Unicode(default_value=None, allow_none=True, isPath=True, help="mrTools session folder. None uses the remembered folder, export history, or a folder picker.")

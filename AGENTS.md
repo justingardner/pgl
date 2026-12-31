@@ -109,6 +109,12 @@
   Make each step safe to kill at any point: an interrupted transaction must
   roll back cleanly, and files written outside it must stay unregistered
   until that transaction commits, so cleanup can remove them.
+- Declare the external tools each action runs in `EXTERNAL_TOOLS`, by
+  their `pglExternalTool.toolName` (e.g. `EXTERNAL_TOOLS = ("afni",)`),
+  or override `_externalTools()` when they depend on the action's
+  settings. A run on a runner whose tools come with it (a Sherlock
+  container) is refused as it starts when one of its steps runs a tool
+  that is not there, so an undeclared tool fails only once the job runs.
 - Write each action's `configure()` knowing that earlier actions in the
   queue may not have run yet. A queued action can change the session before
   this one runs; for example, `mriRemoveSteadyStateVolumes` changes each
