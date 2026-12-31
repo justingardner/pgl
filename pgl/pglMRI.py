@@ -10023,6 +10023,8 @@ class pglMRIROI:
     # the canonical anatomy's surfaces (by surfaces product) and the cortex sampled in a scan, kept for the last few
     SURFACE_CACHE, SAMPLING_CACHE = 2, 4
     _surfaceCache, _samplingCache = None, None
+    # FreeSurfer's ?h.thickness of the canonical anatomy (by surfaces product), for the last few
+    _thicknessCache = None
 
     # ========================================================================
     def __init__(self, mri, group, name, productID, key, *, checkpoint=None, askedOf=None):
@@ -10263,6 +10265,81 @@ class pglMRIROI:
         surfaces = self._surfaces()
         points = {side: pglMRISurface.atDepth(surfaces[side]["white"][indices], surfaces[side]["pial"][indices], low) for side, indices in vertices.items()}
         return points if hemisphere is None else points.get(hemisphere, np.zeros((0, 3)))
+
+    # ========================================================================
+    def getThickness(self, hemisphere=None):
+        """Data: The cortical thickness (mm) at a vertex ROI's vertices, as FreeSurfer measured it (its surf/?h.thickness in the canonical
+        anatomy's surfaces product): {"lh": (n,), "rh": (m,)}, in getVertices' order, only the hemispheres it is on; with hemisphere ("lh" or
+        "rh"), that hemisphere's (empty when it has none). FreeSurfer gives vertices it does not measure (e.g. on the medial wall) 0.
+        None, with a warning, for a voxel ROI or when the reconstruction did not keep ?h.thickness.
+
+        Example:
+            thickness = np.concatenate(list(session.mri.rois.benson.V1.getThickness().values()))
+            print(thickness[thickness > 0].mean())
+        """
+        try:
+            if self.roiType != "vertices":
+                pglMessages.warning(f"ROI {self.group}.{self.name} is made of voxels, not surface vertices: cortical thickness is measured at a surface ROI's vertices.", level=1)
+                return None
+            if hemisphere not in (None, "lh", "rh"): raise ValueError("hemisphere is lh or rh.")
+            thickness = self._thickness()
+            return thickness if hemisphere is None else thickness.get(hemisphere, np.zeros(0))
+        except Exception as error:
+            pglMessages.warning(f"ROI {self.group}.{self.name}: its cortical thickness could not be read.\n\n{pglMessages.formatError(error)}")
+            return None
+
+    # ========================================================================
+    def _thickness(self):
+        """getThickness' {hemisphere: thickness at its vertices}; raises when it cannot be read. Each hemisphere's ?h.thickness is read
+        once per surfaces product (the last few kept)."""
+        import nibabel as nib
+        from collections import OrderedDict
+
+        vertices = self.getVertices()
+        canonical = self.canonical
+        if canonical is None or not canonical.get("surfacesProductID"): raise ValueError("its product does not name the canonical anatomy's surfaces, which hold FreeSurfer's thickness.")
+        key = canonical["surfacesProductID"]
+        if pglMRIROI._thicknessCache is None: pglMRIROI._thicknessCache = OrderedDict()
+        perSide = pglMRIROI._thicknessCache.pop(key, {})
+        missing = [side for side in vertices if side not in perSide]
+        if missing:
+            product = self._anatomyProduct("surfaces")
+            present = set(product.listArtifacts())
+            for side in missing:
+                name = f"surf/{side}.thickness"
+                if name not in present: raise ValueError(f"the canonical anatomy's surfaces product ({product.name}) has no {name}: its reconstruction did not keep it.")
+                path = product.getFile(name)
+                if path is None: raise ValueError(f"the canonical anatomy's {name} could not be retrieved.")
+                perSide[side] = np.asarray(nib.freesurfer.read_morph_data(str(path)), dtype=float)
+        pglMRIROI._thicknessCache[key] = perSide
+        while len(pglMRIROI._thicknessCache) > self.SURFACE_CACHE: pglMRIROI._thicknessCache.popitem(last=False)
+        thickness = {}
+        for side, indices in vertices.items():
+            if len(indices) and int(indices.max()) >= len(perSide[side]): raise ValueError(f"its {side} vertices go up to {int(indices.max())}, but {side}.thickness has {len(perSide[side])} values: they are not of the same surface.")
+            thickness[side] = perSide[side][indices].copy()
+        return thickness
+
+    # ========================================================================
+    @staticmethod
+    def thicknessSummary(thickness):
+        """Cortical thickness at an ROI's vertices summed up, as roi.print() and the volume viewer's ROI pane show it: {vertices (how many
+        were measured), unmeasured (how many FreeSurfer gave 0, e.g. on the medial wall, which are left out), mean, median, sd, min, max}
+        in mm, or None when none was measured. thickness: getThickness' {hemisphere: values}, or one array."""
+        values = np.concatenate([np.asarray(part, dtype=float).ravel() for part in thickness.values()]) if isinstance(thickness, dict) else np.asarray(thickness, dtype=float).ravel()
+        measured = values[np.isfinite(values) & (values > 0)]
+        if not measured.size: return None
+        return {"vertices": int(measured.size), "unmeasured": int(values.size - measured.size), "mean": float(measured.mean()), "median": float(np.median(measured)),
+                "sd": float(measured.std()), "min": float(measured.min()), "max": float(measured.max())}
+
+    # ========================================================================
+    @staticmethod
+    def thicknessRows(summary):
+        """thicknessSummary in words, as rows [(label, value)] for roi.print() and the volume viewer's ROI pane."""
+        if summary is None: return [("Thickness", "none of its vertices measured")]
+        left = f", {summary['unmeasured']:,} unmeasured left out" if summary["unmeasured"] else ""
+        return [("Thickness", f"mean {summary['mean']:.2f} ± {summary['sd']:.2f} mm (± sd)"),
+                ("", f"median {summary['median']:.2f} mm, min {summary['min']:.2f} mm, max {summary['max']:.2f} mm"),
+                ("", f"over {summary['vertices']:,} vertices{left}, as FreeSurfer measured it")]
 
     # ========================================================================
     def getTransform(self, name, scan=None):
@@ -10721,8 +10798,9 @@ class pglMRIROI:
     def _viewerRecord(self):
         """What the volume viewer needs to draw it and describe it (pglMRI._viewerROIs): names, hemisphere, color, its kind (roiType) and
         canonical anatomy (anatomyProductID, surfacesProductID), its voxels and stored transform (coords, roi2space: voxel ROIs) or vertices
-        (vertex ROIs), and where it came from: its product (productID, productName, productLabel), the action that made it (made: action,
-        version, date) and details (the simple values of its product's and its own metadata, e.g. the atlas)."""
+        (vertex ROIs) and their cortical thickness (thickness, getThickness's, or thicknessProblem saying why it could not be read), and
+        where it came from: its product (productID, productName, productLabel), the action that made it (made: action, version, date) and
+        details (the simple values of its product's and its own metadata, e.g. the atlas)."""
         product = self.product
         made, details = self._provenance()
         canonical = self.canonical or {}
@@ -10736,6 +10814,11 @@ class pglMRIROI:
         else:
             vertices = self.getVertices()
             record.update({"vertices": vertices, "space": "canonical", "vertexCount": int(sum(len(indices) for indices in vertices.values()))})
+            # its cortical thickness (getThickness), or why it could not be read; the ROI is offered either way
+            try:
+                record["thickness"] = self._thickness()
+            except Exception as error:
+                record["thicknessProblem"] = pglMessages.formatError(error)
         return record
 
     # ========================================================================
@@ -10764,6 +10847,10 @@ class pglMRIROI:
             vertices = self.getVertices()
             sides = ", ".join(f"{'left' if side == 'lh' else 'right'} {len(indices)}" for side, indices in vertices.items())
             rows.append(("Kind", f"surface vertices: {sum(len(indices) for indices in vertices.values())} ({sides or 'none'})"))
+            try:
+                rows += self.thicknessRows(self.thicknessSummary(self._thickness()))
+            except Exception as error:
+                rows.append(("Thickness", f"not read: {pglMessages.formatError(error)}"))
         else:
             rows.append(("Kind", f"voxels: {self.voxelCount} on a {' × '.join(str(size) for size in self.shape)} grid in {self.space} space"))
         if self.combines: rows.append(("Made of", ", ".join(self.combines)))
@@ -10778,7 +10865,8 @@ class pglMRIROI:
         if made: rows.append(("Made by", f"{made['action']} {made.get('version') or ''}".rstrip() + (f" on {str(made['date'])[:16].replace('T', ' ')}" if made.get("date") else "")))
         if details: rows.append(("Details", ", ".join(f"{key}: {value}" for key, value in details.items())))
         pglMessages.print(f"pglMRIROI {self.group}.{self.name}")
-        for heading, value in rows: pglMessages.print(f"  {heading:<11}: {value}")
+        # a row with no heading continues the one above
+        for heading, value in rows: pglMessages.print(f"  {heading:<11}: {value}" if heading else f"  {'':<11}  {value}")
         # what can be done with it (scanNum: an index of session.mri.scans, or a pglMRIScan)
         uses = [("roi.getMask(scanNum)", "Boolean volume the size of the scan, True in the ROI's voxels"),
                 ("roi.getScanCoords(scanNum)", "The ROI's voxels in the scan, (n, 3) voxel indices"),
@@ -10786,7 +10874,8 @@ class pglMRIROI:
                 (f"roi.getTransform(\"{'tkr' if self.roiType == 'vertices' else 'roi'}2scan\", scanNum)", "A transform from the ROI's space to the scan's voxels")]
         uses += [("session.mri.getDataMatrix(scanNum).data.isel(voxel=roi.getMask(scanNum).reshape(-1))", "The scan's data in the ROI's voxels (voxel × volume)"),
                  ("roi.display()", "Show it in the volume viewer: on the surfaces, else on the alignment anatomy")]
-        uses += [("roi.getVertices()", "Its surface vertices, by hemisphere"), ("roi.getSurfacePoints()", "Its vertices at mid-cortical depth (canonical mm)")] if self.roiType == "vertices" else [("roi.coords", "Its voxels on its own grid")]
+        uses += [("roi.getVertices()", "Its surface vertices, by hemisphere"), ("roi.getSurfacePoints()", "Its vertices at mid-cortical depth (canonical mm)"),
+                 ("roi.getThickness()", "The cortical thickness at its vertices, by hemisphere (mm)")] if self.roiType == "vertices" else [("roi.coords", "Its voxels on its own grid")]
         pglHelp.printCommands(uses, more="roi.getScanCoords")
 
 

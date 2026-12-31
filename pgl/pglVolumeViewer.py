@@ -49,7 +49,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPa
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
-    QScrollArea, QSizePolicy, QSlider, QSpacerItem, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSlider, QSpacerItem, QSpinBox, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglSidePanesSplitter, _pglTextSize, _pglTextSizes, _pglTraitsDialog
@@ -3378,9 +3378,9 @@ class _pglROIHelp(QDialog):
 
 ###########################################################################
 class _pglROIPanel(QWidget):
-    """The ROI pane, to the left of the views: an ROI chosen (or the one clicked in, with Follow the cursor) described; how its voxels
-    in the scan are found (depth, or a depth range, and the cortex share and volume share a voxel needs; ? explains them); and a
-    histogram of its voxels' values in the shown scan (those of the overlay: tSNR, or another scan; with no overlay, the scan's own),
+    """The ROI pane, to the left of the views: an ROI chosen (or the one clicked in, with Follow the cursor) described (a surface
+    ROI's with its cortical thickness); how its voxels in the scan are found (depth, or a depth range, and the cortex share and
+    volume share a voxel needs; ? explains them); and, in a pane below whose arrow collapses and reopens it, a histogram of its voxels' values in the shown scan (those of the overlay: tSNR, or another scan; with no overlay, the scan's own),
     with arrows at its mean and median and thin lines one standard deviation either side of the mean."""
     chosen = Signal(int)
     goTo = Signal(int)
@@ -3409,7 +3409,8 @@ class _pglROIPanel(QWidget):
         self.followCheck.setToolTip("Clicking in an ROI drawn over the scan describes that ROI here")
         layout.addWidget(self.followCheck)
         layout.addWidget(self.buildVoxelChoices())
-        # the description above (scrolled when long) and the histogram below, with a divider between them to drag
+        # the description above (scrolled when long) and the histogram in a pane below it: its divider drags, its arrow collapses the
+        # histogram and reopens it, and while it is open, the arrow above that one opens it over the description (_pglPaneSplitter)
         self.info = QLabel(); self.info.setObjectName("roiInfo"); self.info.setWordWrap(True); self.info.setTextFormat(Qt.RichText)
         self.info.setTextInteractionFlags(Qt.TextSelectableByMouse); self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         infoScroll = QScrollArea(); infoScroll.setObjectName("roiScroll"); infoScroll.setWidgetResizable(True)
@@ -3423,11 +3424,10 @@ class _pglROIPanel(QWidget):
         histogramLayout.addWidget(self.histogramNote)
         self.canvasHolder = QVBoxLayout(); self.canvasHolder.setContentsMargins(0, 0, 0, 0)
         histogramLayout.addLayout(self.canvasHolder, stretch=1)
-        self.split = QSplitter(Qt.Vertical); self.split.setChildrenCollapsible(False); self.split.setHandleWidth(6)
-        self.split.addWidget(infoScroll); self.split.addWidget(histogram)
+        self.split = _pglPaneSplitter(Qt.Vertical, histogram, infoScroll, 300, bottom=True, paneName="histogram", workspaceName="the description")
         self.split.setStretchFactor(1, 1)
         layout.addWidget(self.split, stretch=1)
-        # the divider is placed (about 40% down) the first time the panel is tall enough
+        # the divider is placed (about 40% down) the first time the panel is tall enough, unless placed as it was left (restorePane)
         self.splitPlaced = False
         self.canvas, self.axes = None, None
         self.selector.currentIndexChanged.connect(lambda row: self.chosen.emit(self.selector.itemData(row)) if self.selector.itemData(row) is not None else None)
@@ -3564,6 +3564,7 @@ class _pglROIPanel(QWidget):
         height = self.split.height()
         if not self.splitPlaced and height > 300:
             self.split.setSizes([int(height * 0.4), height - int(height * 0.4)])
+            self.split.rememberPaneSize(); self.split.updateTab()
             self.splitPlaced = True
 
     # =====================================================================
@@ -3712,10 +3713,13 @@ class pglVolumeViewer(QDialog):
             dragged; from either end its arrow opens it halfway; pulled
             toward the header pane, it shrinks that one). It describes an
             ROI (chosen, or the one clicked in): what made it and when, its
-            voxels or vertices, its voxels in the shown scan, and a histogram
-            of their values (the overlay's, e.g. tSNR, or with none the
-            scan's own), with its mean and median marked by arrows and lines
-            one standard deviation either side of the mean. Its choices set
+            voxels or vertices, a surface ROI's cortical thickness (mean ±
+            sd, median, min and max, from FreeSurfer's ?h.thickness), its
+            voxels in the shown scan, and, in a pane below (its arrow
+            collapses and reopens it), a histogram of their values (the
+            overlay's, e.g. tSNR, or with none the scan's own), with its
+            mean and median marked by arrows and lines one standard
+            deviation either side of the mean. Its choices set
             how an ROI's voxels in the scan are found: the depth through the
             cortex (one, or a range), the cortex share and the volume share a
             voxel needs (? explains them). Go to moves the cursor into it.
@@ -4099,11 +4103,12 @@ class pglVolumeViewer(QDialog):
     def _writeROIs(path, rois):
         """Save ROIs (as pglMRI._viewerROIs gives them) to an .npz file for a viewer in another process (_readROIs)."""
         import json
-        described = [{key: (np.asarray(value).tolist() if key == "roi2space" else value) for key, value in roi.items() if key not in ("coords", "vertices")} for roi in rois]
+        described = [{key: (np.asarray(value).tolist() if key == "roi2space" else value) for key, value in roi.items() if key not in ("coords", "vertices", "thickness")} for roi in rois]
         arrays = {}
         for index, roi in enumerate(rois):
             if roi.get("coords") is not None: arrays[f"coords{index}"] = np.asarray(roi["coords"])
             for side, indices in (roi.get("vertices") or {}).items(): arrays[f"vertices{index}.{side}"] = np.asarray(indices)
+            for side, values in (roi.get("thickness") or {}).items(): arrays[f"thickness{index}.{side}"] = np.asarray(values, dtype=np.float32)
         np.savez_compressed(path, described=json.dumps(described), **arrays)
 
     # =====================================================================
@@ -4118,6 +4123,8 @@ class pglVolumeViewer(QDialog):
                 if f"coords{index}" in stored: roi = {**roi, "roi2space": np.asarray(roi["roi2space"], dtype=float), "coords": stored[f"coords{index}"]}
                 vertices = {key.split(".", 1)[1]: stored[key] for key in stored.files if key.startswith(f"vertices{index}.")}
                 if vertices: roi = {**roi, "vertices": vertices}
+                thickness = {key.split(".", 1)[1]: stored[key] for key in stored.files if key.startswith(f"thickness{index}.")}
+                if thickness: roi = {**roi, "thickness": thickness}
                 rois.append(roi)
             return rois
 
@@ -4717,6 +4724,8 @@ class pglVolumeViewer(QDialog):
             self.preferences.setValue("rois/shown", json.dumps(sorted({self.roiKey(index) for index in self.roiShown})))
             self.preferences.setValue("rois/follow", self.roiPanel.followCheck.isChecked())
             self.preferences.setValue("rois/voxelChoices", json.dumps(self.roiPanel.choices()))
+            # the histogram's pane in the ROI pane: its height, or collapsed
+            if self.roiPanel.splitPlaced: self.roiPanel.split.savePane(self.preferences)
         self.seriesSplitter.savePane(self.preferences)
         self.preferences.setValue("timeSeries/plot", self.timeSeries.plotMode())
         self.preferences.setValue("timeSeries/seriesRange", self.timeSeries.choices["series"])
@@ -6527,6 +6536,10 @@ class pglVolumeViewer(QDialog):
             if isinstance(choices, dict): self.roiPanel.setChoices(choices)
         except (TypeError, ValueError):
             pass
+        # the histogram's pane as it was left (open at its height, or collapsed); otherwise placed when the ROI pane first shows
+        if self.preferences.value("histogram/sizes") is not None:
+            self.roiPanel.split.restorePane(self.preferences)
+            self.roiPanel.splitPlaced = True
         if isinstance(colors, dict): self.roiCustomColors = {key: [float(part) for part in value] for key, value in colors.items() if isinstance(value, list) and len(value) == 3}
         self.roiShown = {index for index in range(len(self.rois)) if self.roiKey(index) in shown}
         # the first time (none saved), the ROIs of both hemispheres (e.g. the Benson atlas's V1, not lV1 and rV1)
@@ -6580,6 +6593,7 @@ class pglVolumeViewer(QDialog):
         """What the ROI panel says about ROI index: [(label, value)]: its names, where it is saved, what made it and when, its size on
         its own grid and in the shown scan, and its details (e.g. the atlas it came from)."""
         import re
+        from .pglMRI import pglMRIROI
         roi, vol = self.rois[index], self.vol
         def sizeText(sizes): return " × ".join(f"{size:.3g}" for size in sizes)
         def volumeText(cubic): return f"{cubic:,.0f} mm³ ({cubic / 1000:.3g} cm³)"
@@ -6598,6 +6612,9 @@ class pglVolumeViewer(QDialog):
             perSide = ", ".join(f"{len(indices):,} {'left' if side == 'lh' else 'right'}" for side, indices in vertices.items())
             rows.append(("Kind", "Surface vertices: placed in a scan by where its cortex passes through the scan's voxels"))
             rows.append(("Vertices", f"{int(roi.get('vertexCount', 0)):,}" + (f" ({perSide})" if len(vertices) > 1 else "") + " of the canonical anatomy's surfaces"))
+            # its cortical thickness, summed up as roi.print() does (pglMRIROI.getThickness, read with its record)
+            if roi.get("thickness") is not None: rows += pglMRIROI.thicknessRows(pglMRIROI.thicknessSummary(roi["thickness"]))
+            elif roi.get("thicknessProblem"): rows.append(("Thickness", f"Not read: {roi['thicknessProblem']}"))
         else:
             matrix = np.asarray(roi["roi2space"], dtype=float)[:3, :3]
             count = int(roi.get("voxelCount", len(roi["coords"])))
