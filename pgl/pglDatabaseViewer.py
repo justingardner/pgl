@@ -4539,11 +4539,15 @@ class _pglActionRunView(QWidget):
         self.noteLabel.setStyleSheet("color: #e0b050;")
         layout.addWidget(self.noteLabel)
         form = QFormLayout()
-        self.stateLabel, self.whereLabel, self.timeLabel = QLabel(), QLabel(), QLabel()
-        for label in (self.stateLabel, self.whereLabel, self.timeLabel): label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.stateLabel, self.whereLabel, self.machineLabel, self.timeLabel = QLabel(), QLabel(), QLabel(), QLabel()
+        for label in (self.stateLabel, self.whereLabel, self.machineLabel, self.timeLabel): label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.machineLabel.setWordWrap(True)
         form.addRow("State", self.stateLabel)
         form.addRow("Running on", self.whereLabel)
+        # the computer it runs on (processor, CPUs, memory, GPUs; a Slurm job's share of its node), as its process recorded it (pglActionRunner._machineText)
+        form.addRow("Machine", self.machineLabel)
         form.addRow("Time", self.timeLabel)
+        self.form = form
         layout.addLayout(form)
         layout.addWidget(QLabel("Steps:"))
         self.stepsLabel = QLabel()
@@ -4632,6 +4636,10 @@ class _pglActionRunView(QWidget):
         runnerName = _pglActionRunBox.runnerName(record)
         self.whereLabel.setText(f"{runnerName} ({record['host']}, process {record['pid']})" + (f" · pgl {record['pglVersion']}" if record["pglVersion"] else "") if record["host"] else
                                 f"{runnerName}, not started yet")
+        from .pglActionRunner import pglActionRunner
+        machine = pglActionRunner._machineText(record) if record["runID"] >= 0 else ""
+        self.machineLabel.setText(machine)
+        self.form.setRowVisible(self.machineLabel, bool(machine))
         self.noteLabel.setText(record.get("note") or "")
         self.noteLabel.setVisible(bool(record.get("note")))
         lines = []
@@ -4669,7 +4677,7 @@ class _pglActionRunView(QWidget):
         labelText = pglDatabaseViewer.labelText
         parts = [labelText(self.heading)]
         if self.noteLabel.isVisibleTo(self) and self.noteLabel.text(): parts.append(labelText(self.noteLabel))
-        parts.append("\n".join(f"{name}: {labelText(label)}" for name, label in (("State", self.stateLabel), ("Running on", self.whereLabel), ("Time", self.timeLabel))))
+        parts.append("\n".join(f"{name}: {labelText(label)}" for name, label in (("State", self.stateLabel), ("Running on", self.whereLabel), ("Machine", self.machineLabel), ("Time", self.timeLabel)) if label.text()))
         parts.append("Steps:\n" + labelText(self.stepsLabel).replace("\u00a0", " "))
         if self.progressLabel.isVisibleTo(self) and self.progressLabel.text(): parts.append(labelText(self.progressLabel))
         if self.errorText.isVisibleTo(self) and self.errorText.toPlainText(): parts.append(self.errorHeading.text() + "\n" + self.errorText.toPlainText())

@@ -8378,6 +8378,51 @@ class pglDialogs:
 
     # ========================================================================
     @staticmethod
+    def progress(title, heading, work, *, geometryKey=None):
+        """Do work while a window shows its steps and progress, and wait until that window is closed.
+
+        work(progress, stopRequested) does the work, as _pglProgressWindow runs it:
+        progress(start, end, status) begins a step spanning start to end of the
+        bar (0 to 1) and shows status; what it prints goes in the window's log
+        (Show details); stopRequested() is True once Cancel is pressed, and work
+        stops at its next safe point. work returns (lines, outcome): lines are
+        the summary shown when it ends (e.g. what to do next), outcome "done",
+        "stopped" or "failed". The window comes over the dialog in front (a
+        settings dialog's button, e.g. Make container) and takes input until
+        closed. Without a Qt application (plain Python) the work runs here,
+        printing each step and the summary. Returns (lines, outcome).
+
+        Example:
+            lines, outcome = pglDialogs.progress("Make container", "Making the container 'PGL with Benson'", work)
+        """
+        app = QApplication.instance()
+        if app is None:
+            def printed(start, end, status): pglMessages.print(status)
+            try:
+                lines, outcome = work(printed, lambda: False)
+            except Exception as error:
+                lines, outcome = [f"Stopped by an error: {pglMessages.formatError(error)}"], "failed"
+            for line in lines: pglMessages.print(line)
+            return lines, outcome
+        from PySide6.QtCore import QEventLoop
+        # over the dialog in front, as a window of its own that takes input (a dialog in front is modal); parented so quitting is safe
+        parent = app.activeModalWidget() or app.activeWindow()
+        window = _pglProgressWindow(title, heading, work, parent=parent, geometryKey=geometryKey)
+        window.setWindowFlag(Qt.Window, True)
+        window.setWindowModality(Qt.ApplicationModal)
+        window.setAttribute(Qt.WA_DeleteOnClose)
+        result = {"value": ([], "stopped")}
+        window.ended.connect(lambda value: result.__setitem__("value", value))
+        loop = QEventLoop()
+        window.destroyed.connect(loop.quit)
+        window.show()
+        window.raise_()
+        window.start()
+        loop.exec()
+        return result["value"]
+
+    # ========================================================================
+    @staticmethod
     def alert(summary, title="Warning", *, details=None, copyText="Copy"):
         """Show a message in a dialog with only an OK button, e.g. why an operation failed.
 

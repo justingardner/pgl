@@ -436,6 +436,10 @@ class pglActionHistory(pglTraitSettings):
         ranBy, ranOn = environment.get("ranBy") or {}, environment.get("ranOn") or {}
         if ranBy.get("username"): facts.append(("Ran by", str(ranBy["username"])))
         if ranOn.get("hostname"): facts.append(("Ran on", str(ranOn["hostname"]).split(".")[0] + (f" ({ranOn['runner']} runner)" if ranOn.get("runner") else "")))
+        # the computer's processor, CPUs, memory and GPUs (a Slurm job's share of its node; recorded since Dec 2026: pglExternalTools._machine)
+        if ranOn.get("machine"):
+            from .pglExternalTools import _machineText
+            if _machineText(ranOn["machine"], withOS=False): facts.append(("Machine", _machineText(ranOn["machine"], withOS=False)))
         if parts: facts.append(("System", ", ".join(parts)))
         # what it started from and used
         inputs = self.actionInput.get("inputs") if isinstance(self.actionInput, dict) else None
@@ -1333,6 +1337,11 @@ class pglActionable(pglTraitSettings):
         # what the per-action summary rows would show.
         entry = self.actionHistory[actionIndex]
         pglMessages.print(self._historyActionLine(actionIndex, entry))
+        # when it ran, how long it took, who ran it, and the computer it ran on (as the database viewer's History view shows them: describe)
+        try: facts = dict(entry.describe(session=self))
+        except Exception: facts = {}
+        for label in ("Ran", "Took", "Ran by", "Ran on", "Machine", "System"):
+            if facts.get(label): pglMessages.print(f"    {label}: {facts[label]}")
         if verbose:
             pglMessages.print(f"    Execution ID: {entry.actionID}")
             if entry.parentActionID: pglMessages.print(f"    Parent execution: {entry.parentActionID}")

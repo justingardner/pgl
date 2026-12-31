@@ -2379,6 +2379,13 @@ class pglMRI(pglActionable, pglHelp):
         mriFastSurfer and pglActionsFixes.setCanonicalSession call it.
         Raises ValueError for an invalid record.
         """
+        self._setCanonicalSession(record)
+
+    # ========================================================================
+    def _setCanonicalSession(self, record, inputImage=None):
+        """setCanonicalSession, for the action whose reconstruction made the anatomy too (pglActionsMRI._pglSurfaceReconstruction):
+        inputImage is the reconstruction's copy of its input (mri/rawavg.mgz, the file its anatomy product is registered from) to check
+        the session's scanner space against, as its products are not committed yet, so session.getProduct cannot read them."""
         from copy import deepcopy
 
         if record is not None: self._checkCanonicalSession(record)
@@ -2389,14 +2396,14 @@ class pglMRI(pglActionable, pglHelp):
             try:
                 with pglMessages.collectWarnings():
                     session = self._getSession()
-                    anatomy = session.getProduct(productID=record["productIDs"]["anatomy"]) if session is not None else None
-                check = self._canonicalScannerMatch(record, anatomy)
+                    anatomy = session.getProduct(productID=record["productIDs"]["anatomy"]) if session is not None and inputImage is None else None
+                check = self._canonicalScannerMatch(record, anatomy, inputImage=inputImage)
             except Exception as error:
                 check = {"match": False, "scanIndex": None, "differenceMM": None, "reason": f"it could not be checked ({pglMessages.formatError(error)})"}
             record["scannerMatch"] = {key: check[key] for key in ("match", "differenceMM", "reason")}
             if not check["match"]:
-                pglMessages.warning(f"This session's scans are not placed in its canonical anatomy by their qforms: {check['reason']}. "
-                                    "Run pglActionsMRI.mriAlignToCanonical to register them to it with AFNI.", level=1)
+                pglMessages.warning(f"This session's scans are not lined up with its {record['tool']} anatomy by their own positions (qforms), so its ROIs and overlays "
+                                    f"are not shown on them yet: {check['reason']}. Run pglActionsMRI.mriAlignToCanonical to align them to the anatomy.", level=1)
         self.canonicalSession = record
         # with its scanner space the canonical one, each scan's qform places it there (pglMRIScan.getCanonical)
         for scan in self.scans: self._placeInOwnCanonical(scan)
@@ -2417,7 +2424,7 @@ class pglMRI(pglActionable, pglHelp):
     # how far (mm) a scan's qform may be from the reconstruction's record of its input's and still be the same
     SCANNER_MATCH_MM = 1e-3
 
-    def _canonicalScannerMatch(self, canonicalRecord, anatomyProduct):
+    def _canonicalScannerMatch(self, canonicalRecord, anatomyProduct, inputImage=None):
         """Whether this session's scanner space is exactly the canonical anatomy's, so scanner2canonical is the identity and no
         registration is needed: {match, scanIndex, differenceMM, reason}.
 
@@ -2430,7 +2437,9 @@ class pglMRI(pglActionable, pglHelp):
         input, mri/rawavg.mgz in anatomyProduct, on the same grid, within
         SCANNER_MATCH_MM. Its header is read only to check that. Anything
         else (another acquisition, a changed qform, no rawavg.mgz) is no
-        match, and the session is registered with AFNI.
+        match, and the session is registered with AFNI. inputImage: that
+        file itself (the reconstruction's own, before its products are
+        committed; see _setCanonicalSession), instead of anatomyProduct's.
         """
         import nibabel as nib
 
@@ -2442,10 +2451,14 @@ class pglMRI(pglActionable, pglHelp):
         index = found[0]
         qform = self.scans[index].getTransforms()["qform"]
         if qform is None: return result(False, f"scan {index}, the one the canonical anatomy was made from, has no qform", index)
-        if anatomyProduct is None or "mri/rawavg.mgz" not in anatomyProduct.listArtifacts():
-            return result(False, "the canonical anatomy does not keep the reconstruction's copy of its input (mri/rawavg.mgz) to check the scan against", index)
-        path = anatomyProduct.getFile("mri/rawavg.mgz")
-        if path is None: return result(False, "the canonical anatomy's mri/rawavg.mgz could not be retrieved", index)
+        if inputImage is not None:
+            path = inputImage if Path(inputImage).is_file() else None
+            if path is None: return result(False, "the reconstruction did not write its copy of the scan it was given (mri/rawavg.mgz) to check the scan against", index)
+        else:
+            if anatomyProduct is None or "mri/rawavg.mgz" not in anatomyProduct.listArtifacts():
+                return result(False, "the anatomy does not keep the reconstruction's copy of the scan it was given (mri/rawavg.mgz) to check the scan against", index)
+            path = anatomyProduct.getFile("mri/rawavg.mgz")
+            if path is None: return result(False, "the anatomy's mri/rawavg.mgz could not be retrieved", index)
         image = nib.load(str(path))
         dims = self.scans[index].getScanSummary().get("scanDims")
         if dims is not None and tuple(int(value) for value in dims[:3]) != tuple(int(value) for value in image.shape[:3]):

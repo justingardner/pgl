@@ -563,6 +563,20 @@ class pglActionRunner(HasTraits):
         return f" {conjunction} ".join(words) if len(words) < 3 else ", ".join(words[:-1]) + f" {conjunction} " + words[-1]
 
     # =====================================================================
+    @classmethod
+    def _recordMachine(cls, record):
+        """The computer a run runs on, as its process recorded it as it started (pglExternalTools._machine; in its configuration), or {}."""
+        machine = cls._recordConfiguration(record).get("machine")
+        return machine if isinstance(machine, dict) else {}
+
+    # =====================================================================
+    @classmethod
+    def _machineText(cls, record):
+        """The computer a run runs on in a line (pglExternalTools._machineText), or "" if it is not recorded."""
+        from .pglExternalTools import _machineText
+        return _machineText(cls._recordMachine(record))
+
+    # =====================================================================
     @staticmethod
     def _recipeHash(recipe):
         """The hash recorded for a pipeline not saved (action_runs.recipe_hash): of its recipe, as recorded."""
@@ -639,7 +653,8 @@ class pglActionRunner(HasTraits):
         # the run's saves record it (pglDatabase._saveOrigin), so one that never finishes names its run
         os.environ["PGL_ACTION_RUN_ID"] = str(runID)
         try:
-            claim = lambda: reporter.claim(host=socket.gethostname(), pid=os.getpid(), processStartedAt=cls._processStartTime(os.getpid()), pglVersion=cls._pglVersion(), logPath=logPath)
+            from .pglExternalTools import _machine
+            claim = lambda: reporter.claim(host=socket.gethostname(), pid=os.getpid(), processStartedAt=cls._processStartTime(os.getpid()), pglVersion=cls._pglVersion(), logPath=logPath, machine=_machine() or None)
             record = reporter.persist("starting", claim, isFailure=lambda record: False)
         except Exception as error:
             pglMessages.warning(f"Run {runID} could not run: {pglMessages.formatError(error)}")
@@ -655,6 +670,8 @@ class pglActionRunner(HasTraits):
         if profile.creatorName(): os.environ["PGL_RAN_BY"] = profile.creatorName()
         if record.get("runner"): os.environ["PGL_RUNNER"] = str(record["runner"])
         pglMessages.message(f"Run {runID}: pipeline {record['pipelineName']!r} on checkpoint {record['inputSessionID']}, saved as {record['checkpointName']!r}.")
+        machine = cls._machineText(record)
+        if machine: pglMessages.print(f"Running on {socket.gethostname()}: {machine}")
 
         # The pipeline's steps are queued on the input session (session.configure's queue) and run one at a time, each recorded as
         # its own action. A checkpoint is saved at the start, with every step waiting to run in it, and again after each step, with
@@ -673,8 +690,10 @@ class pglActionRunner(HasTraits):
         keepAwake = cls._keepAwake()
         try:
             with pglMessages.collectWarnings() as warnings:
-                def said(prefix):
-                    return prefix + ("\n\n" + "\n\n".join(warnings[-3:]) if warnings else "")
+                def said(prefix, since=0):
+                    """prefix, with the last three warnings said since warnings[since] (a failed step: those said while it ran, not by earlier steps)."""
+                    recent = warnings[since:][-3:]
+                    return prefix + ("\n\n" + "\n\n".join(recent) if recent else "")
 
                 def discard(sessionIDs):
                     """Remove checkpoints this run saved that it no longer needs; those that cannot be removed now are tried again later."""
@@ -761,11 +780,11 @@ class pglActionRunner(HasTraits):
                         action = pipeline.actions[index]
                         attempts = 0
                         while True:
-                            mark = _pglNetworkActivity.failureMark()
+                            mark, begun = _pglNetworkActivity.failureMark(), len(warnings)
                             result = working._runQueue(count=1)
                             if result is not None and getattr(pipeline, "_configuredCompleted", 0) == index + 1: break
                             if not _pglNetworkActivity.failedSince(mark):
-                                raise _pglRunFailed(said(f"Step {index + 1} ({action.name}) did not complete. Checkpoint {latest()} holds the steps before it, with it and those after it waiting to run."))
+                                raise _pglRunFailed(said(f"Step {index + 1} ({action.name}) did not complete. Checkpoint {latest()} holds the steps before it, with it and those after it waiting to run.", since=begun))
                             # failed while the network did: once it is back, run the step again on the checkpoint saved before it
                             # (a step that failed part way may have changed the session)
                             attempts += 1
@@ -2467,6 +2486,9 @@ cd "$1/code/$2" || exit 3
 case "$image" in "${SCRATCH:-/nonexistent}"/*) ;; *) touch "$image" 2>/dev/null;; esac
 # the mark that the image is in use, made as the run was submitted, which the run removes as it ends (see _removeUnusedImages)
 export PGL_RUNNER_INUSE="$1/inuse" PGL_RUNNER_COMMIT="$2" PGL_RUNNER_ENVIRONMENT="$(basename "$6" .sif)" PGL_RUNNER_IMAGE_MARK="$8"
+# the node as Slurm and the GPUs' driver describe it (their programs are not in the container), for the run's record (pglExternalTools._machine)
+[ -n "$SLURMD_NODENAME" ] && export PGL_NODE_FEATURES="$(scontrol show node "$SLURMD_NODENAME" -o 2>/dev/null | tr ' ' '\n' | sed -n 's/^ActiveFeatures=//p')"
+[ -n "$CUDA_VISIBLE_DEVICES" ] && command -v nvidia-smi >/dev/null 2>&1 && export PGL_GPUS="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | paste -sd ';' -)"
 ''' + self._containerShell + r'''
 pgl_exec_python -m pgl.pglActionRunner run "$3" --log "$4" ${5:+--settingsName "$5"} ${7:+--connection "$7"}
 PGL_RUN_END
@@ -2555,7 +2577,8 @@ pgl_container() {
         [ -n "$dir" ] && [ -d "$dir" ] && APPTAINER_BIND="$APPTAINER_BIND${APPTAINER_BIND:+,}$dir"
     done
     export APPTAINER_BIND APPTAINERENV_PYTHONPATH="$PWD" APPTAINERENV_PYTHONUNBUFFERED=1 APPTAINERENV_PGL_RUNNER_CACHE_DIR="${SCRATCH:-$HOME}/pgl/cache"
-    for name in SCRATCH GROUP_HOME OAK L_SCRATCH_JOB SLURM_JOB_ID SLURM_CPUS_PER_TASK SLURM_MEM_PER_NODE PGL_RUNNER_INUSE PGL_RUNNER_COMMIT PGL_RUNNER_ENVIRONMENT PGL_RUNNER_IMAGE_MARK; do
+    for name in SCRATCH GROUP_HOME OAK L_SCRATCH_JOB SLURM_JOB_ID SLURM_CPUS_PER_TASK SLURM_MEM_PER_NODE SLURMD_NODENAME SLURM_JOB_PARTITION SLURM_GPUS_ON_NODE SLURM_JOB_GPUS \
+            CUDA_VISIBLE_DEVICES PGL_NODE_FEATURES PGL_GPUS PGL_RUNNER_INUSE PGL_RUNNER_COMMIT PGL_RUNNER_ENVIRONMENT PGL_RUNNER_IMAGE_MARK; do
         eval "value=\${$name:-}"
         [ -n "$value" ] && export "APPTAINERENV_$name=$value"
     done
@@ -3440,96 +3463,200 @@ class pglActionRunnerSettingsList(pglTraitSettings):
         self.settingsList = list(settingsList) if settingsList else pglActionRunnerSettings.starters()
 
     # =====================================================================
+    # Make container
+    # =====================================================================
     def makeContainer(self):
-        """Make a container runs on Sherlock can run in, with the external tools chosen in a dialog (pglContainerSettings): it is added to
-        container/containers.json in this checkout of PGL, and then (asking first) committed and pushed to GitHub, which builds it
-        (.github/workflows/runnerImages.yml, about an hour; longer with FreeSurfer). Then choose it as an action runner's Container, for
-        Sherlock, and press Setup, which downloads it. Returns True when the containers changed (so the dialog lists the new one)."""
+        """Make a container runs on Sherlock can run in, with the external tools chosen in a dialog (pglContainerSettings; a problem
+        with the choices is said, and the dialog opens again as chosen), or replace one: given an existing container's name, it asks
+        whether to replace that container's tools with those chosen. A plan lists the steps, those done here and those left to
+        you; once confirmed, a window (pglDialogs.progress) shows each being done: the container is added to container/containers.json
+        in this checkout of PGL, that file alone is committed and pushed to GitHub, which builds the container
+        (.github/workflows/runnerImages.yml, about an hour; longer with FreeSurfer), and the window waits for the build (closing it
+        stops only the waiting). Then, in Action runners, set up an action runner for Sherlock with it as its Container and press
+        Setup, which downloads it. Returns True when the containers changed (so the dialog lists the new one), else None."""
         from .pglDialog import pglDialogs
-        sherlock = pglActionRunnerSherlock
-        chosen = pglDialogs.traitsDialog(pglContainerSettings())
-        if chosen is None: return None
-        name = " ".join(chosen.name.split())
-        tools = [toolName for toolName in pglContainerSettings.installableTools() if getattr(chosen, f"{toolName}Tool", False)]
-        containers = sherlock.containers()
-        if not name:
-            pglMessages.warning("The container was not made: give it a name (e.g. PGL with eye tracking). Press Make container again.")
-            return None
-        same = next((other for other in containers if other.casefold() == name.casefold()), None)
-        if same is not None:
-            pglMessages.warning(f"The container was not made: there is a container named {same!r} already. Press Make container again and choose another name.")
-            return None
-        twin = next((other for other, entry in containers.items() if set(entry["tools"]) == set(sherlock.ENVIRONMENT_TOOLS) | set(tools)), None)
-        if twin is not None:
-            pglMessages.warning(f"The container was not made: {twin!r} has those tools already. Choose it as the action runner's Container instead.")
-            return None
-        if "neuropythy" in tools and "freesurfer" not in tools:
-            pglMessages.warning("The container was not made: Neuropythy needs FreeSurfer (it carries atlases from FreeSurfer's fsaverage). Press Make container again and choose FreeSurfer too.")
-            return None
+        chosen = pglContainerSettings()
+        while True:
+            chosen = pglDialogs.traitsDialog(chosen)
+            if chosen is None: return None
+            name = " ".join(chosen.name.split())
+            tools = [toolName for toolName in pglContainerSettings.installableTools() if getattr(chosen, f"{toolName}Tool", False)]
+            containers = pglActionRunnerSherlock.containers()
+            replacing = next((other for other in containers if other.casefold() == name.casefold()), None) if name else None
+            if replacing is not None:
+                def toolText(names): return pglActionRunner._joinWords(pglActionRunner._toolLabels([tool for tool in names if tool not in pglActionRunnerSherlock.ENVIRONMENT_TOOLS])) or "no other external tools"
+                details = (f"There is a container named {replacing!r} already, with {toolText(containers[replacing]['tools'])}. Replace it with one with {toolText(tools)}?\n\n"
+                           "Until GitHub has built the new one and Setup has downloaded it, runs with the action runners that use it cannot start (they say to run Setup). "
+                           "Cancel opens Make container again, to choose another name.")
+                if pglDialogs.confirm(f"Replace the container {replacing!r}?", "Make container", details=details, confirmButtonText="Replace") is not True: continue
+                name = replacing
+            problem = self._containerProblem(name, tools, replacing=replacing)
+            if problem is None: break
+            pglMessages.warning(f"The container was not made: {problem}")
+            pglDialogs.alert("The container was not made", "Make container", details=f"{problem}\n\nMake container opens again with your choices, to change them.", copyText=None)
         root = Path(__file__).resolve().parents[1]
-        path = root / sherlock.CONTAINERS_FILE
-        try:
-            listing = json.loads(path.read_text(encoding="utf-8"))
-            listing["containers"].append({"name": name, "image": "pgl-runner", "label": re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:40] or "custom", "tools": tools})
-            path.write_text(json.dumps(listing, indent=2) + "\n", encoding="utf-8")
-        except (OSError, ValueError, KeyError, AttributeError) as error:
-            pglMessages.warning(f"The container was not made: {path} could not be read and changed ({pglMessages.formatError(error)}). Is this a checkout of PGL's repository?")
+        plan = self._containerPlan(root, name, tools, replacing=replacing)
+        if pglDialogs.confirm(f"{'Replace' if replacing else 'Make'} the container {name!r}?", "Make container", details=plan["text"], confirmButtonText=plan["button"]) is not True:
+            pglMessages.print(f"The container {name!r} was not made.")
             return None
-        toolText = ", ".join(tools) or "no tools besides PGL's environment"
-        pglMessages.print(f"Added the container {name!r} ({toolText}) to {path}.")
-        self._offerContainerPush(root, name, toolText)
-        return True
+        pglDialogs.progress("Make container", f"{'Replacing' if replacing else 'Making'} the container {name!r}", lambda progress, stopRequested: self._makeContainerWork(root, name, tools, plan, progress, stopRequested),
+                            geometryKey="pglMakeContainerWindow")
+        return True if plan["added"] else None
 
     # =====================================================================
     @staticmethod
-    def _offerContainerPush(root, name, toolText):
-        """Offer to commit container/containers.json (only it) in root and push it to GitHub, which builds the container; say what happened."""
-        from .pglDialog import pglDialogs
-        relative = pglActionRunnerSherlock.CONTAINERS_FILE
-        # git never asks for a password here (there is no terminal to type it in): it fails instead, saying why
+    def _containerProblem(name, tools, replacing=None):
+        """Why a container named name with tools (tool names) cannot be made, or None if it can; replacing: the existing container it
+        replaces (the user agreed), else a container of that name already is the problem."""
+        sherlock = pglActionRunnerSherlock
+        containers = sherlock.containers()
+        if not name: return "Give it a name, e.g. PGL with eye tracking."
+        same = next((other for other in containers if other.casefold() == name.casefold()), None)
+        if same is not None and same != replacing: return f"There is a container named {same!r} already: choose another name."
+        twin = next((other for other, entry in containers.items() if other != replacing and set(entry["tools"]) == set(sherlock.ENVIRONMENT_TOOLS) | set(tools)), None)
+        if twin is not None: return f"The container {twin!r} has those tools already: in Action runners, choose it as an action runner's Container instead."
+        if "neuropythy" in tools and "freesurfer" not in tools: return "Neuropythy needs FreeSurfer (it carries atlases from FreeSurfer's fsaverage): choose FreeSurfer too."
+        return None
+
+    # =====================================================================
+    @staticmethod
+    def _git(root, *arguments, timeout=60):
+        """git in root, never asking for a password (there is no terminal to type it in): it fails instead, saying why."""
         environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         environment.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        try: return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=timeout, env=environment)
+        except (OSError, subprocess.TimeoutExpired) as error: return subprocess.CompletedProcess(arguments, 1, "", pglMessages.formatError(error))
 
-        def git(*arguments, timeout=60):
-            try: return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=timeout, env=environment)
-            except (OSError, subprocess.TimeoutExpired) as error: return subprocess.CompletedProcess(arguments, 1, "", pglMessages.formatError(error))
+    # =====================================================================
+    @classmethod
+    def _workflowURL(cls, root):
+        """The page of the workflow that builds the containers (Runner images, in the GitHub repository's Actions), or None if the
+        checkout's remote is not on GitHub."""
+        upstream = cls._git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
+        remote = upstream.split("/", 1)[0] if "/" in upstream else "origin"
+        match = re.search(r"github\.com[:/]+([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$", cls._git(root, "remote", "get-url", remote).stdout.strip())
+        return f"https://github.com/{match.group(1)}/{match.group(2)}/actions/workflows/runnerImages.yml" if match else None
 
-        later = (f"Until it is committed and pushed, Sherlock cannot use it: commit {relative} and push it to GitHub "
-                 f"(git -C {root} commit --only {relative} && git -C {root} push), and GitHub builds it.")
-        branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
+    # =====================================================================
+    @classmethod
+    def _containerPlan(cls, root, name, tools, replacing=None):
+        """The steps of making the container (replacing: the existing one it replaces, of the same name), as Make container's plan shows
+        them: {"text", "button" (its confirm button), "replacing", "push"
+        (whether it is committed and pushed here: this checkout is on a branch that pushes to GitHub and is not behind it),
+        "reason" (why not), "branch", "upstream", "url" (the workflow's page), "added" (set once it is added)}."""
+        sherlock = pglActionRunnerSherlock
+        relative = sherlock.CONTAINERS_FILE
+        labels = pglActionRunner._joinWords(pglActionRunner._toolLabels(tools)) or "no other external tools"
+        environment = pglActionRunner._joinWords(pglActionRunner._toolLabels(sherlock.ENVIRONMENT_TOOLS))
+        branch = cls._git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        upstream = cls._git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
+        plan = {"push": False, "reason": None, "branch": branch, "upstream": upstream, "url": cls._workflowURL(root), "added": False, "replacing": replacing}
+        notes = []
         if not branch or branch == "HEAD" or not upstream:
-            pglMessages.warning(f"The container {name!r} was added to {relative}, but {root} is not on a branch that pushes to GitHub, so it was not committed. {later}")
-            return
-        fetched = git("fetch", "--quiet", timeout=120)
-        behind = git("rev-list", "--count", "HEAD..@{u}").stdout.strip()
-        ahead = git("rev-list", "--count", "@{u}..HEAD").stdout.strip()
-        if fetched.returncode == 0 and behind not in ("", "0"):
-            pglMessages.warning(f"The container {name!r} was added to {relative}, but this checkout is {behind} commit(s) behind {upstream}, so it was not pushed. "
-                                f"Pull first (git -C {root} pull), then commit and push it. {later}")
-            return
-        details = (f"This commits only {relative} (the container {name!r}: {toolText}) on {branch} and pushes it to {upstream}. "
-                   "GitHub then builds the container (the Runner images workflow, in the repository's Actions): about an hour, longer with FreeSurfer. "
-                   "Then choose it as the Container of an action runner for Sherlock and press Setup, which downloads it.")
-        if ahead not in ("", "0"): details += f"\n\nThis checkout has {ahead} other commit(s) not on GitHub yet: pushing sends them too."
-        if fetched.returncode != 0: details += f"\n\nGitHub could not be reached to compare ({(fetched.stderr or '').strip()}): pushing may fail."
-        if pglDialogs.confirm(f"Commit and push the {name} container to GitHub?", "Make container", details=details, confirmButtonText="Commit and push") is not True:
-            pglMessages.print(f"The container {name!r} was not committed. {later}")
-            return
-        committed = git("commit", "--only", "-m", f"Runner containers: {name} ({toolText}), made with Make container", "--", relative)
+            plan["reason"] = f"this checkout ({root}) is not on a branch that pushes to GitHub"
+            first = "Switch this checkout to a branch that pushes to GitHub, then commit that file and push it"
+        else:
+            fetched = cls._git(root, "fetch", "--quiet", timeout=120)
+            behind = cls._git(root, "rev-list", "--count", "HEAD..@{u}").stdout.strip()
+            ahead = cls._git(root, "rev-list", "--count", "@{u}..HEAD").stdout.strip()
+            if fetched.returncode == 0 and behind not in ("", "0"):
+                plan["reason"] = f"this checkout is {behind} commit(s) behind {upstream}"
+                first = f"Pull what is on GitHub first (git -C {root} pull), then commit that file and push it"
+            else:
+                plan["push"] = True
+                if ahead not in ("", "0"): notes.append(f"This checkout has {ahead} other commit(s) not on GitHub yet: pushing sends them too.")
+                if fetched.returncode != 0: notes.append(f"GitHub could not be reached to compare ({(fetched.stderr or '').strip()}): pushing may fail.")
+        long = ", longer with FreeSurfer" if "freesurfer" in tools else ""
+        build = f"GitHub builds it (the Runner images workflow{': ' + plan['url'] if plan['url'] else ''}): about an hour{long}."
+        yours = [f"In Action runners, set up an action runner for Sherlock (or edit one) with Container {name!r}.",
+                 "Press Setup on it, which downloads the container to Sherlock (Setup says if the build is not done yet)."]
+        if replacing:
+            current = pglActionRunner._joinWords(pglActionRunner._toolLabels([tool for tool in sherlock.containers()[replacing]["tools"] if tool not in sherlock.ENVIRONMENT_TOOLS])) or "no other external tools"
+            yours = [f"Press Setup on each action runner for Sherlock with Container {name!r}, which downloads the new one (runs with them cannot start until then)."]
+        add = f"Replace it in {relative} in this checkout of PGL ({root}); it has {current} now." if replacing else f"Add it to {relative} in this checkout of PGL ({root})."
+        if plan["push"]:
+            here = [add,
+                    f"Commit only that file on {branch} and push it to GitHub ({upstream}).",
+                    f"Wait while {build} You can close the window meanwhile: the build goes on."]
+        else:
+            here = [add]
+            yours = [f"{first} (git -C {root} commit --only {relative} && git -C {root} push). It is not done here: {plan['reason']}.",
+                     f"Wait while {build}"] + yours
+
+        def numbered(steps, start): return "\n".join(f"{number}. {step}" for number, step in enumerate(steps, start))
+        plan["text"] = (f"The container {name!r} will have {labels}, besides PGL's environment ({environment}), which every container has.\n\n"
+                        f"Done here, in a window that shows each step:\n{numbered(here, 1)}\n\nThen, yourself:\n{numbered(yours, len(here) + 1)}"
+                        + ("\n\n" + "\n".join(notes) if notes else ""))
+        plan["button"] = ("Replace container" if replacing else "Make container") if plan["push"] else ("Replace in the file" if replacing else "Add container")
+        plan["after"] = ([f"In Action runners (in the database viewer, or pgl.actionRunnerSettings()), press Setup on each action runner for Sherlock with Container {name!r}, which downloads the new one."]
+                         if replacing else
+                         [f"In Action runners (in the database viewer, or pgl.actionRunnerSettings()), set up an action runner for Sherlock (or edit one) with Container {name!r}.",
+                          "Then press Setup on it, which downloads the container to Sherlock."])
+        return plan
+
+    # =====================================================================
+    # how often, and how long at most, Make container's window asks whether GitHub has built the container
+    BUILD_CHECK_SECONDS = 60
+    BUILD_WAIT_HOURS = 4
+
+    def _makeContainerWork(self, root, name, tools, plan, progress, stopRequested):
+        """Make container's steps, as its window (pglDialogs.progress) runs them: add the container to CONTAINERS_FILE; then, if the plan
+        says so, commit that file alone and push it, and wait for GitHub to build it (asking the registry every BUILD_CHECK_SECONDS,
+        at most BUILD_WAIT_HOURS; Cancel stops only the waiting). Returns (lines: what happened and what to do next, outcome)."""
+        sherlock = pglActionRunnerSherlock
+        relative = sherlock.CONTAINERS_FILE
+        path = root / relative
+        after = plan["after"]
+        url = f" ({plan['url']})" if plan["url"] else ""
+        toolText = ", ".join(tools) or "no tools besides PGL's environment"
+        replacing = plan.get("replacing")
+        progress(0.0, 0.05, f"{'Replacing' if replacing else 'Adding'} {name!r} in {relative}")
+        try:
+            listing = json.loads(path.read_text(encoding="utf-8"))
+            existing = next((entry for entry in listing["containers"] if entry.get("name") == replacing), None) if replacing else None
+            # a container replaced keeps its image and label (what its images are named by), with the tools chosen
+            if existing is not None: existing["tools"] = tools
+            else: listing["containers"].append({"name": name, "image": "pgl-runner", "label": re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:40] or "custom", "tools": tools})
+            path.write_text(json.dumps(listing, indent=2) + "\n", encoding="utf-8")
+        except (OSError, ValueError, KeyError, AttributeError) as error:
+            return [f"The container was not made: {path} could not be read and changed ({pglMessages.formatError(error)}). Is this a checkout of PGL's repository?"], "failed"
+        plan["added"] = True
+        pglMessages.print(f"{'Replaced' if replacing else 'Added'} the container {name!r} ({toolText}) in {path}.")
+        manual = f"git -C {root} commit --only {relative} && git -C {root} push"
+        if not plan["push"]:
+            return [f"{'Replaced' if replacing else 'Added'} {name!r} in {relative}, but it was not committed: {plan['reason']}.", f"Next, commit and push it ({manual}); GitHub then builds it{url}.", *after], "done"
+        progress(0.05, 0.1, f"Committing {relative}")
+        committed = self._git(root, "commit", "--only", "-m", f"Runner containers: {name} ({toolText}), {'replaced' if replacing else 'made'} with Make container", "--", relative)
         if committed.returncode != 0:
-            pglMessages.warning(f"{relative} could not be committed: {(committed.stderr or committed.stdout).strip()}. {later}")
-            return
-        commit = git("rev-parse", "--short", "HEAD").stdout.strip()
-        pushed = git("push", timeout=180)
+            return [f"{relative} could not be committed: {(committed.stderr or committed.stdout).strip()}", f"Commit and push it yourself ({manual}); GitHub then builds it{url}.", *after], "failed"
+        commit = self._git(root, "rev-parse", "HEAD").stdout.strip()
+        pglMessages.print(f"Committed {relative} as {commit[:7]}.")
+        progress(0.1, 0.15, f"Pushing commit {commit[:7]} to {plan['upstream']}")
+        pushed = self._git(root, "push", timeout=180)
         if pushed.returncode != 0:
-            pglMessages.warning(f"Commit {commit} (the container {name!r}) was made, but could not be pushed to {upstream}: {(pushed.stderr or pushed.stdout).strip()}. "
-                                f"Push it (git -C {root} push), and GitHub builds the container.")
-            return
-        message = (f"Pushed commit {commit} (the container {name!r}: {toolText}) to {upstream}. GitHub is building it (the Runner images workflow, in the "
-                   "repository's Actions): about an hour, longer with FreeSurfer. Then choose it as the Container of an action runner for Sherlock and press Setup.")
-        pglMessages.print(message)
-        pglDialogs.alert(f"The {name} container is being built", "Make container", details=message, copyText=None)
+            return [f"Commit {commit[:7]} (the container {name!r}) was made, but could not be pushed to {plan['upstream']}: {(pushed.stderr or pushed.stdout).strip()}",
+                    f"Push it (git -C {root} push); GitHub then builds it{url}.", *after], "failed"
+        pglMessages.print(f"Pushed commit {commit[:7]} to {plan['upstream']}: GitHub is building the container{url}.")
+        expected = 120.0 if "freesurfer" in tools else 60.0
+        waiting = f"Waiting for GitHub to build it (about {'two hours' if expected > 60 else 'an hour'}; you can close this window, the build goes on)"
+        started = time.monotonic()
+        while True:
+            try: published = sherlock._imagePublished(commit, name)
+            except Exception as error: published, why = None, pglMessages.formatError(error)
+            else: why = "the registry could not be asked"
+            minutes = (time.monotonic() - started) / 60.0
+            if published is True: break
+            fraction = 0.15 + 0.8 * min(minutes / expected, 1.0)
+            progress(fraction, fraction, f"{waiting}: {int(minutes)} min so far")
+            pglMessages.print(f"{int(minutes)} min: not built yet" + (f" ({why})" if published is None else ""))
+            if minutes > 60.0 * self.BUILD_WAIT_HOURS:
+                return [f"GitHub has not finished building {name!r} after {self.BUILD_WAIT_HOURS} hours: the Runner images workflow{url} says why.", "Once it is built:", *after], "failed"
+            for _ in range(self.BUILD_CHECK_SECONDS):
+                if stopRequested():
+                    return [f"Stopped waiting. GitHub goes on building {name!r} (the Runner images workflow{url}).", "Once it is built:", *after], "stopped"
+                time.sleep(1)
+        pglMessages.print(f"The container {name!r} is built.")
+        return [f"The container {name!r} is built.", "Next:", *after], "done"
 
 
 ###########################################################################

@@ -196,7 +196,9 @@ class _pglSurfaceReconstruction:
         products = self._registerProducts(session, subjectDirectory, workspace, tool=tool, toolVersion=toolVersion, inputRecord=inputRecord, highResolution=plan["highResolution"], settings=settings, invocationIDs=[result.invocationID], subjectID=plan["subject"])
 
         productIDs = {name: record["productID"] for name, record in products.items()}
-        session.mri.setCanonicalSession({"schemaVersion": 1, "tool": tool, "toolVersion": toolVersion, "subjectID": plan["subject"], "scanUUID": plan["scanUUID"], "productIDs": productIDs, "setBy": type(self).__name__})
+        # checked against the reconstruction's own copy of its input: its products, which hold it, are committed only once this action succeeds
+        session.mri._setCanonicalSession({"schemaVersion": 1, "tool": tool, "toolVersion": toolVersion, "subjectID": plan["subject"], "scanUUID": plan["scanUUID"], "productIDs": productIDs, "setBy": type(self).__name__},
+                                         inputImage=subjectDirectory / "mri" / "rawavg.mgz")
         self._executionApplication.update(applicationStatus="applied", productIDs=productIDs, canonical=True)
         self._productIDs = productIDs
         return products

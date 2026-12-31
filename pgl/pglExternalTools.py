@@ -219,7 +219,103 @@ def _ranByAndOn():
         except Exception: username, source = None, None
     try: hostname = socket.gethostname() or None
     except Exception: hostname = None
-    return {"ranBy": {"username": username, "from": source}, "ranOn": {"hostname": hostname, "runner": os.environ.get("PGL_RUNNER") or None}}
+    return {"ranBy": {"username": username, "from": source}, "ranOn": {"hostname": hostname, "runner": os.environ.get("PGL_RUNNER") or None, "machine": _machine()}}
+
+
+# the computer this process runs on (_machine), measured once
+_machineMeasured = None
+
+
+def _machine():
+    """The computer this process runs on, measured once a process, for each execution's history (ranOn, _ranByAndOn) and its run's
+    record (pglActionRunner): {"os": its operating system and version, "cpu": the processor's model, "cpus": the computer's CPUs, "cpusUsable": those this process may use
+    (fewer in a Slurm job), "memoryGB": the computer's memory, "gpus": the NVIDIA GPUs it may use (their names), "slurm": for a Slurm
+    batch job, {"jobID", "node", "partition", "cpus", "memoryGB" (asked of Slurm), "gpus" (their count), "features" (the node's, as
+    Slurm lists them, e.g. CPU_GEN:SKX)}}. What cannot be found is left out. A Sherlock run's container gets Slurm's variables and the
+    node's features and GPUs from its batch job (pglActionRunnerSherlock._containerShell), since Slurm's programs are not in it."""
+    global _machineMeasured
+    if _machineMeasured is None:
+        try: _machineMeasured = _measureMachine()
+        except Exception: _machineMeasured = {}
+    return dict(_machineMeasured)
+
+
+def _measureMachine():
+    """_machine's measurement (may raise)."""
+    import os
+    import platform
+    import shutil
+    import subprocess
+
+    def sysctl(name):
+        try: return subprocess.run(["sysctl", "-n", name], capture_output=True, text=True, timeout=5).stdout.strip() or None
+        except (OSError, subprocess.SubprocessError): return None
+
+    def number(text, kind=int):
+        try: return kind(text)
+        except (TypeError, ValueError): return None
+
+    machine = {}
+    if platform.system() == "Darwin":
+        machine["os"] = f"macOS {platform.mac_ver()[0]}".strip()
+        machine["cpu"] = sysctl("machdep.cpu.brand_string")
+        memory = number(sysctl("hw.memsize"))
+        if memory: machine["memoryGB"] = round(memory / 2**30, 1)
+    else:
+        # the distribution (in a container, the container's) and the kernel (the computer's)
+        try: release = dict(line.split("=", 1) for line in open("/etc/os-release", encoding="utf-8", errors="replace").read().splitlines() if "=" in line)
+        except OSError: release = {}
+        name = release.get("PRETTY_NAME", "").strip().strip('"')
+        machine["os"] = (f"{name} ({platform.system()} {platform.release()})" if name else f"{platform.system()} {platform.release()}").strip() or None
+        try: cpuinfo = open("/proc/cpuinfo", encoding="utf-8", errors="replace").read()
+        except OSError: cpuinfo = ""
+        model = next((line.split(":", 1)[1].strip() for line in cpuinfo.splitlines() if line.split(":", 1)[0].strip() in ("model name", "Model") and ":" in line), None)
+        machine["cpu"] = " ".join(model.split()) if model else None
+        try: meminfo = open("/proc/meminfo", encoding="utf-8", errors="replace").read()
+        except OSError: meminfo = ""
+        total = next((number(line.split()[1]) for line in meminfo.splitlines() if line.startswith("MemTotal:") and len(line.split()) > 1), None)
+        if total: machine["memoryGB"] = round(total / 2**20, 1)
+    machine["cpu"] = machine.get("cpu") or platform.processor() or None
+    machine["cpus"] = os.cpu_count()
+    if hasattr(os, "sched_getaffinity"): machine["cpusUsable"] = len(os.sched_getaffinity(0))
+    # GPUs: as the batch job found them (PGL_GPUS: "name, memory; ..."), else nvidia-smi here
+    listed = os.environ.get("PGL_GPUS")
+    if listed is None and shutil.which("nvidia-smi"):
+        try: listed = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], capture_output=True, text=True, timeout=10).stdout.strip().replace("\n", ";")
+        except (OSError, subprocess.SubprocessError): listed = None
+    gpus = [entry.split(",")[0].strip() for entry in (listed or "").split(";") if entry.strip()]
+    if gpus: machine["gpus"] = gpus
+    if os.environ.get("SLURM_JOB_ID"):
+        memory = number(os.environ.get("SLURM_MEM_PER_NODE"))
+        jobGPUs = os.environ.get("SLURM_GPUS_ON_NODE") or (str(len(os.environ["SLURM_JOB_GPUS"].split(","))) if os.environ.get("SLURM_JOB_GPUS") else None)
+        slurm = {"jobID": os.environ.get("SLURM_JOB_ID"), "node": os.environ.get("SLURMD_NODENAME"), "partition": os.environ.get("SLURM_JOB_PARTITION"),
+                 "cpus": number(os.environ.get("SLURM_CPUS_PER_TASK")), "memoryGB": round(memory / 1024, 1) if memory else None, "gpus": number(jobGPUs),
+                 "features": [feature for feature in (os.environ.get("PGL_NODE_FEATURES") or "").split(",") if feature and feature != "(null)"]}
+        machine["slurm"] = {key: value for key, value in slurm.items() if value not in (None, [], "")}
+    return {key: value for key, value in machine.items() if value not in (None, [], {})}
+
+
+def _machineText(machine, withOS=True):
+    """A computer's measurement (_machine) in a line: e.g. "Rocky Linux 8.10 (Linux 4.18.0); Intel Xeon Gold 5118 CPU @ 2.30GHz; 4 of 24
+    CPUs; 32 GB of 191.9 GB memory; 1 GPU (Tesla V100-PCIE-32GB); Slurm job 123 on sh03-01n12, partition normal". withOS=False leaves the
+    operating system out (an action's history shows it with Python, as System). "" for none."""
+    if not isinstance(machine, dict) or not machine: return ""
+    slurm = machine.get("slurm") or {}
+
+    def size(value): return f"{value:g} GB"
+
+    parts = [machine["os"]] if withOS and machine.get("os") else []
+    if machine.get("cpu"): parts.append(machine["cpu"])
+    used, total = slurm.get("cpus") or machine.get("cpusUsable"), machine.get("cpus")
+    if total: parts.append(f"{used} of {total} CPUs" if used and used != total else f"{total} CPUs")
+    usedMemory, totalMemory = slurm.get("memoryGB"), machine.get("memoryGB")
+    if totalMemory: parts.append(f"{size(usedMemory)} of {size(totalMemory)} memory" if usedMemory and usedMemory != totalMemory else f"{size(totalMemory)} memory")
+    gpus = machine.get("gpus") or []
+    if gpus: parts.append(f"{len(gpus)} GPU{'s' if len(gpus) != 1 else ''} ({', '.join(sorted(set(gpus)))})")
+    elif slurm.get("gpus"): parts.append(f"{slurm['gpus']} GPU{'s' if slurm['gpus'] != 1 else ''}")
+    if slurm.get("jobID"):
+        parts.append(f"Slurm job {slurm['jobID']}" + (f" on {slurm['node']}" if slurm.get("node") else "") + (f", partition {slurm['partition']}" if slurm.get("partition") else ""))
+    return "; ".join(parts)
 
 
 ################################################################

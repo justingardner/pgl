@@ -8908,15 +8908,18 @@ class pglDatabase(pglAccounts):
 
     # ==============================================================
     @classmethod
-    def _claimActionRun(cls, connection, postgres, runID, *, host, pid, processStartedAt, pglVersion, logPath):
-        """The runner's process takes its run ('starting' to 'running', where it runs); returns the run's record, or None if it is not waiting to start."""
+    def _claimActionRun(cls, connection, postgres, runID, *, host, pid, processStartedAt, pglVersion, logPath, machine=None):
+        """The runner's process takes its run ('starting' to 'running', where it runs); returns the run's record, or None if it is not
+        waiting to start. machine: the computer it runs on (pglExternalTools._machine), added to its configuration as "machine"
+        (where it runs, with host; read with pglActionRunner._recordMachine)."""
         table = sql.Identifier(postgres.databaseSchema, "action_runs")
         columns = sql.SQL(", ").join(sql.Identifier(column) for _, column in cls.ACTION_RUN_COLUMNS)
         row = connection.execute(sql.SQL("""
             UPDATE {} SET state='running', host=%s, pid=%s, process_started_at=%s, pgl_version=%s, log_path=%s,
+                configuration_json=CASE WHEN %s::text IS NULL THEN configuration_json ELSE (configuration_json::jsonb || jsonb_build_object('machine', %s::jsonb))::text END,
                 started_at=statement_timestamp(), heartbeat_at=statement_timestamp()
             WHERE run_id=%s AND state='starting' RETURNING {}
-        """).format(table, columns), (host, pid, processStartedAt, pglVersion, logPath, runID)).fetchone()
+        """).format(table, columns), (host, pid, processStartedAt, pglVersion, logPath, *([json.dumps(machine)] * 2 if machine else [None, None]), runID)).fetchone()
         return None if row is None else dict(zip((name for name, _ in cls.ACTION_RUN_COLUMNS), row))
 
     # ==============================================================
