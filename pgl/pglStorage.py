@@ -253,13 +253,14 @@ class pglStorage:
 
     # ++++++++++++++++++++++++ _openMatrixPayload ++++++++++++++++++++++++
     @classmethod
-    def _openMatrixPayload(cls, filesystem, root, descriptor):
-        """Restore a matrix and its lazy reader using a verified descriptor."""
+    def _openMatrixPayload(cls, filesystem, root, descriptor, *, store=None):
+        """Restore a matrix and its lazy reader using a verified descriptor. store: the Zarr store of its data.zarr to read instead of
+        filesystem's (e.g. pglDatabase's _pglMatrixFill, keeping what it reads in the cache)."""
         import xarray as xr
 
         matrix = cls._restoreMatrixMetadata(descriptor)
 
-        mapper = filesystem.get_mapper(posixpath.join(root, "data.zarr"))
+        mapper = store if store is not None else filesystem.get_mapper(posixpath.join(root, "data.zarr"))
         opened = xr.open_zarr(mapper, consolidated=True, chunks={}, mask_and_scale=False, decode_times=False, decode_timedelta=False, create_default_indexes=False)
 
         try:

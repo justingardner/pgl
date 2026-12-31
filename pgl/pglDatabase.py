@@ -15,6 +15,7 @@ import re
 import subprocess
 import tempfile
 import uuid
+from collections.abc import MutableMapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -17008,7 +17009,8 @@ class pglDatabase(pglAccounts):
     def _streamingMatrices(cls):
         """While active, on this thread: a matrix opened (its lazy data first read) that is not kept in the cache is read from storage
         as its values are used (e.g. a volume at a time by the volume viewer), not downloaded whole into the cache first
-        (_downloadMatrixBundle). One kept in the cache is still read from there."""
+        (_downloadMatrixBundle); what is read is kept in the cache, and the rest fetched in the background, so that once all of it is
+        there it is the cache's copy (_pglMatrixFill). One kept in the cache is still read from there."""
         token = cls._matrixStreaming.set(True)
         try: yield
         finally: cls._matrixStreaming.reset(token)
@@ -17255,7 +17257,9 @@ class pglDatabase(pglAccounts):
         matrix was saved from this computer, or read before: _cachedMatrixBundle)
         is read instead of storage, with no backend access. One not kept there
         is downloaded into it first (_downloadMatrixBundle), unless opened while
-        _streamingMatrices is active: then it is read from storage as it is used.
+        _streamingMatrices is active: then it is read from storage as it is used,
+        kept in the cache as it arrives, and the rest fetched in the background
+        (_pglMatrixFill).
         """
         from contextlib import ExitStack
         from uuid import UUID
@@ -17300,14 +17304,23 @@ class pglDatabase(pglAccounts):
             if cls.encodeRawManifest(storedDescriptor) != cls.encodeRawManifest(descriptor):
                 raise ValueError("Published matrix descriptor differs from its registered metadata.")
 
-            # kept in the cache on its first read, then read from there (with no backend access); not while streaming
+            # kept in the cache on its first read, then read from there (with no backend access); while streaming, read from storage
+            # as it is used, kept in the cache as it arrives and the rest fetched in the background (_pglMatrixFill)
+            store = None
             if matrixCache is not None and not cls._matrixStreaming.get():
                 downloaded = cls._downloadMatrixBundle(matrixCache, filesystem, bundlePath, revisionID, descriptor)
                 if downloaded is not None:
                     resources.close()
                     return downloaded
+            elif matrixCache is not None:
+                @contextmanager
+                def openStorage():
+                    with (borrowAccess() if borrowAccess else pglDatabaseAccess(postgres, storageOptionsByBackend)) as fillAccess:
+                        yield fillAccess.resolve(backendID, registeredRoot)[0]
+                fill = _pglMatrixFill.forRevision(matrixCache, filesystem, bundlePath, revisionID, openStorage)
+                if fill is not None: store = fill.store()
 
-            matrix = pglStorage._openMatrixPayload(filesystem, bundlePath, storedDescriptor)
+            matrix = pglStorage._openMatrixPayload(filesystem, bundlePath, storedDescriptor, store=store)
 
             if matrix.matrixRevisionID != revisionID:
                 raise ValueError("Loaded matrix revision differs from its registered identity.")
@@ -30930,6 +30943,199 @@ class pglDatabaseTestHarness:
             json.dump(record, handle, indent=2)
             handle.write("\n")
     
+
+# =========================================================================
+# A MATRIX KEPT IN THE CACHE AS IT IS READ FROM STORAGE
+# =========================================================================
+
+class _pglMatrixFill:
+    """A matrix revision read from storage as it is used (pglDatabase._streamingMatrices, e.g. by the volume viewer, a volume at a
+    time), kept in the cache as it is read, and the rest fetched in the background, so the next read needs no storage.
+
+    Each file of its bundle read (a Zarr chunk: one volume of a scan) is written into a staging copy in an unsaved area of the cache
+    (marked saved, so the cache removes it once this process has ended), and read from there after; one worker per process
+    (fillWorker) fetches those not yet read, a few at a time (on an SSH server in one compressed stream: pglSSHFilesystem.readMany).
+    Every file is checked against the size storage lists for it. Once all are there, the copy is kept as the cache's bundle of that
+    revision (_pglCache.addMatrixBundle, one item for the limits) and read from there; until then the cache does not hold it, so a
+    copy left by a process that was stopped is removed with its area. One per revision and cache in a process (forRevision).
+    """
+    # about how much the worker fetches at once (it shares the connection with the reads a viewer is waiting for)
+    BATCH_BYTES = 16 << 20
+    _fills, _fillsLock = {}, RLock()
+    _queue, _worker = None, None
+
+    # =====================================================================
+    def __init__(self, cache, area, revisionID, filesystem, root, listed, openAccess):
+        self.cache, self.area, self.revisionID = cache, area, revisionID
+        self.filesystem, self.root, self.listed = filesystem, root, listed
+        # opens storage access for the worker: a context manager giving the filesystem of the matrix's backend, held while it fills
+        self.openAccess = openAccess
+        stagingArea, staging = cache.newUnsavedArea("matrix being kept as it is read", name="matrixFill")
+        cache.markSaved(stagingArea)
+        self.staging = staging
+        # where its files are read from: the staging copy, then the cache's bundle once it is complete
+        self.local = staging / f"matrix-{revisionID}"
+        self.local.mkdir(parents=True, exist_ok=True)
+        self.lock = RLock()
+        self.complete, self.problem = False, None
+
+    # =====================================================================
+    @classmethod
+    def forRevision(cls, matrixCache, filesystem, bundlePath, revisionID, openAccess):
+        """The fill of a matrix revision (one per revision and cache in this process), started in the background; None when it is not
+        kept (storage on this computer, a bundle bigger than the cache's limits, or its files could not be listed)."""
+        from fsspec.implementations.local import LocalFileSystem
+        if isinstance(filesystem, LocalFileSystem): return None
+        cache, area = matrixCache
+        key = (str(cache.root), revisionID)
+        with cls._fillsLock:
+            fill = cls._fills.get(key)
+            if fill is not None and fill.problem is None: return fill
+        try:
+            root = filesystem._strip_protocol(bundlePath).rstrip("/")
+            # on an SSH server, one remote command lists it (pglSSHFilesystem.listTree)
+            tree = filesystem.listTree(root) if hasattr(filesystem, "listTree") else None
+            files = tree["files"] if tree is not None else {path: info.get("size") for path, info in filesystem.find(root, detail=True).items() if info.get("type") == "file"}
+            listed = {posixpath.relpath(path, root): int(size or 0) for path, size in files.items()}
+            if "matrix.json" not in listed: raise OSError(f"{bundlePath} has no matrix.json.")
+            limits = cache.limits()
+            limit = min([value for value in (limits.get("sessionLimitBytes"), limits.get("totalLimitBytes")) if value is not None], default=None)
+            if limit is not None and sum(listed.values()) > limit: return None
+            fill = cls(cache, area, revisionID, filesystem, root, listed, openAccess)
+        except Exception as error:
+            pglMessages.warning(f"Matrix {revisionID} is read from storage without keeping it in the cache: {pglMessages.formatError(error)}", level=1)
+            return None
+        with cls._fillsLock:
+            cls._fills[key] = fill
+            cls._startWorker()
+            cls._queue.put(fill)
+        return fill
+
+    # =====================================================================
+    def store(self):
+        """A read-only Zarr store of its data.zarr (for xarray.open_zarr) that reads each file through read()."""
+        return _pglMatrixFillStore(self, "data.zarr")
+
+    # =====================================================================
+    def _keep(self, key, content):
+        """Write one file of the bundle into the staging copy (checked against its listed size), whole or not at all."""
+        if len(content) != self.listed[key]: raise OSError(f"{key} arrived with {len(content)} bytes, not the {self.listed[key]} listed in storage.")
+        with self.lock: local = self.local
+        if self.complete: return
+        target = local / key
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_name(f".partial-{uuid.uuid4().hex}")
+        partial.write_bytes(content)
+        os.replace(partial, target)
+
+    # =====================================================================
+    def _held(self, key):
+        """Its bytes if the local copy has the file whole, else None."""
+        with self.lock: local = self.local
+        try:
+            path = local / key
+            if path.stat().st_size == self.listed[key]: return path.read_bytes()
+        except OSError:
+            pass
+        return None
+
+    # =====================================================================
+    def read(self, key):
+        """One file of the bundle (key: its path in it): from the local copy when it has it, else from storage, kept as it arrives."""
+        if key not in self.listed: raise KeyError(key)
+        content = self._held(key)
+        if content is not None: return content
+        content = self.filesystem.cat_file(f"{self.root}/{key}")
+        try:
+            self._keep(key, content)
+        except OSError as error:
+            if len(content) != self.listed[key]: raise
+            pglMessages.warning(f"Could not keep part of matrix {self.revisionID} in the cache: {pglMessages.formatError(error)}", level=1)
+        return content
+
+    # =====================================================================
+    def _fillRest(self):
+        """Worker: fetch the files not yet kept, a batch at a time, then keep the complete copy as the cache's bundle."""
+        import shutil
+        with self.openAccess() as filesystem:
+            # matrix.json last: a bundle with one holds all its files
+            missing = sorted((key for key in self.listed if self._held(key) is None), key=lambda key: (key == "matrix.json", key))
+            batch, batchBytes = [], 0
+            for index, key in enumerate(missing):
+                batch.append(key)
+                batchBytes += self.listed[key]
+                if batchBytes < self.BATCH_BYTES and index < len(missing) - 1 and missing[index + 1] != "matrix.json": continue
+                # those a reader kept meanwhile are skipped
+                batch = [item for item in batch if self._held(item) is None]
+                if batch:
+                    paths, sizes = [f"{self.root}/{item}" for item in batch], [self.listed[item] for item in batch]
+                    contents = filesystem.readMany(paths, sizes) if hasattr(filesystem, "readMany") else None
+                    if contents is None: contents = [filesystem.cat_file(path) for path in paths]
+                    for item, content in zip(batch, contents): self._keep(item, content)
+                batch, batchBytes = [], 0
+        bundle = self.local
+        if any(self._held(key) is None for key in self.listed): raise OSError("some of its files were not kept")
+        kept = self.cache.addMatrixBundle(bundle, self.area, self.revisionID)
+        with self.lock:
+            self.local, self.complete = kept, True
+        shutil.rmtree(self.staging, ignore_errors=True)
+
+    # =====================================================================
+    @classmethod
+    def _startWorker(cls):
+        """The one worker thread of this process (started when first needed), filling one matrix after another."""
+        import queue
+        from threading import Thread
+        if cls._worker is not None and cls._worker.is_alive(): return
+        if cls._queue is None: cls._queue = queue.Queue()
+        cls._worker = Thread(target=cls.fillWorker, name="pglMatrixFill", daemon=True)
+        cls._worker.start()
+
+    # =====================================================================
+    @classmethod
+    def fillWorker(cls):
+        """Thread: fill the matrices queued, one at a time (a failure is warned about; that matrix is then read from storage)."""
+        while True:
+            fill = cls._queue.get()
+            try:
+                fill._fillRest()
+            except Exception as error:
+                fill.problem = pglMessages.formatError(error)
+                pglMessages.warning(f"Matrix {fill.revisionID} was not kept in the cache ({fill.problem}); it is read from storage instead.", level=1)
+
+
+class _pglMatrixFillStore(MutableMapping):
+    """A read-only Zarr store (a mapping of keys to bytes, which Zarr wraps in its KVStore) of the files under one folder of a matrix bundle (its data.zarr), read
+    through its _pglMatrixFill (from the local copy, else storage, kept as they arrive)."""
+
+    # =====================================================================
+    def __init__(self, fill, folder):
+        self.fill, self.prefix = fill, f"{folder}/"
+
+    # =====================================================================
+    def __getitem__(self, key):
+        return self.fill.read(self.prefix + key)
+
+    # =====================================================================
+    def __contains__(self, key):
+        return self.prefix + key in self.fill.listed
+
+    # =====================================================================
+    def __iter__(self):
+        return iter([key[len(self.prefix):] for key in self.fill.listed if key.startswith(self.prefix)])
+
+    # =====================================================================
+    def __len__(self):
+        return sum(1 for key in self.fill.listed if key.startswith(self.prefix))
+
+    # =====================================================================
+    def __setitem__(self, key, value):
+        raise PermissionError("A stored matrix is read only.")
+
+    # =====================================================================
+    def __delitem__(self, key):
+        raise PermissionError("A stored matrix is read only.")
+
 
 # =========================================================================
 # RUNTIME PAYLOAD ACCESS CONTEXT
