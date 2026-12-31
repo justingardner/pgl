@@ -13,7 +13,9 @@
       "image": "pgl-runner-freesurfer",
       "tools": [
         "afni",
-        "freesurfer"
+        "freesurfer",
+        "edf2asc",
+        "neuropythy"
       ]
     }
   ]
