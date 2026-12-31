@@ -1486,7 +1486,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
             # why, in red: the first thing that failed (✗), else why its database and tools were not checked
             failed = [(what, detail) for ok, what, detail, _ in checks if ok is False]
             why = f"{failed[0][0]}: {failed[0][1]}" if failed else cls._uncheckedReason(facts)
-            others = ("\n\nAlso: " + "; ".join(f"{what}: {detail}" for what, detail in failed[1:]) + ".") if len(failed) > 1 else ""
+            others = ("\n\nAlso not ready (see ✗ above): " + ", ".join(what for what, _ in failed[1:]) + ".") if len(failed) > 1 else ""
             pglMessages.warning(f"{host} is not ready for runs: {why}.{others}\n\nSetup (in the runner's settings, or {cls.__name__}.setup({host!r}, settingsName={settingsName!r})) fixes what it can.")
         cls._offerFixes(host, found)
         return ready
@@ -1539,6 +1539,70 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
                 f"Keep in mind that anyone who can log in to your account on {place} can then log in to {server} as {user}.")
         actions = [(f"Log in to {place} in Terminal", lambda: cls._openTerminal(host, title, commands))] if sys.platform == "darwin" else []
         pglMessages.fix(title, text, commands, actions)
+
+    # =====================================================================
+    @classmethod
+    def _databaseServer(cls, host, settingsName):
+        """Where runs on host read the database's files over SSH, logging in by themselves: (server, user, location: its ssh:// URL), from
+        the settings profile settingsName; None when they do not (its files are not on another computer reached over SSH, or host is
+        that computer, where runs read them directly)."""
+        from urllib.parse import unquote, urlsplit
+        from .pglDatabase import pglDatabase
+        profile = pglDatabase.getSettings(settingsName=settingsName)
+        location = str(getattr(profile, "databasePath", "") or "").strip() if profile is not None else ""
+        url = urlsplit(location)
+        if url.scheme not in ("ssh", "sftp") or not url.hostname: return None
+        if url.hostname.lower() == str(host).rpartition("@")[2].lower(): return None
+        return url.hostname, unquote(url.username) if url.username else cls._serverUser(url.hostname), location
+
+    # =====================================================================
+    @classmethod
+    def _databaseKeyWorks(cls, host, server):
+        """Whether runs on host can log in to server by themselves (ssh there with nothing to type, as runs do); None if host cannot be asked.
+        The server's host key is accepted the first time (runs cannot answer that question either)."""
+        try:
+            result = cls._remote(host, 'ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new "$1" true </dev/null >/dev/null 2>&1 && echo works', [server], timeout=60)
+        except Exception:
+            return None
+        return "works" in result.stdout
+
+    # =====================================================================
+    @classmethod
+    def _readyDatabaseKey(cls, host, settingsName):
+        """Let runs on host log in by themselves to the server the database's files are on (_databaseServer), unless they can: make them
+        a key there without a passphrase (RUNS_KEY), add it to the server's ~/.ssh/authorized_keys through this computer's own login there
+        (so no password is typed), and have host's ssh use it for the server (~/.ssh/config there). If this computer cannot log in there
+        by itself, says how to do it by hand (_offerKeyFix). Returns whether runs can log in there now."""
+        found = cls._databaseServer(host, settingsName)
+        if found is None: return True
+        server, user, location = found
+        place = cls.PLACE_NAME or host.rpartition("@")[2]
+        if cls._databaseKeyWorks(host, server): return True
+        pglMessages.print(f"  Letting runs on {place} log in to {server} (where the database's files are) as {user}, with a key made for them …")
+        key = cls.RUNS_KEY
+        made = cls._remote(host, f'mkdir -p ~/.ssh && chmod 700 ~/.ssh && {{ [ -f {key} ] || ssh-keygen -q -t ed25519 -N "" -C "PGL runs on $(hostname)" -f {key}; }} && cat {key}.pub', timeout=60)
+        publicKey = made.stdout.strip().splitlines()[-1] if made.returncode == 0 and made.stdout.strip() else ""
+        if not publicKey.startswith("ssh-"):
+            pglMessages.warning(f"A key for runs could not be made on {place}: {(made.stderr or made.stdout).strip() or f'exit status {made.returncode}'}")
+            return False
+        try:
+            added = cls._remote(f"{user}@{server}", 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && '
+                                '{ grep -qxF "$1" ~/.ssh/authorized_keys || printf "%s\\n" "$1" >> ~/.ssh/authorized_keys; } && echo added', [publicKey], timeout=60, interactive=False)
+            ok = "added" in added.stdout
+        except Exception:
+            ok = False
+        if not ok:
+            pglMessages.warning(f"Runs on {place} cannot log in to {server} yet: this computer could not add their key there by itself.\n\nThe commands below do it by hand, once.")
+            cls._offerKeyFix(host, location)
+            return False
+        configured = cls._remote(host, f'grep -qx "Host {server}" ~/.ssh/config 2>/dev/null || printf "\\nHost {server}\\n    User {user}\\n    IdentityFile {key}\\n" >> ~/.ssh/config; chmod 600 ~/.ssh/config', timeout=60)
+        if configured.returncode == 0 and cls._databaseKeyWorks(host, server):
+            pglMessages.print(f"  Runs on {place} log in to {server} as {user} now (key {key} there, added to {server}'s ~/.ssh/authorized_keys).")
+            return True
+        pglMessages.warning(f"Runs on {place} still cannot log in to {server}, although their key was added there.\n\n{place}'s ~/.ssh/config may already say how to log in to {server} "
+                            f"(a Host {server} entry): give it User {user} and IdentityFile {key}, or use the commands below.")
+        cls._offerKeyFix(host, location)
+        return False
 
     # =====================================================================
     @staticmethod
@@ -1600,7 +1664,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
 
     # =====================================================================
     @classmethod
-    def setup(cls, host=None, settingsName=None, *, ask=True, condaPrefix=None, **options):
+    def setup(cls, host=None, settingsName=None, *, ask=True, condaPrefix=None, databaseKey=False, **options):
         """Make or update, on the other computer, what runs need, without asking (pressing Setup is asking for each of these), except
         Miniforge, installed (in condaPrefix, else a folder ask(question, folder) chooses: see _askFolder) when it has no conda 23.10 or
         newer (an older one's solver can take hours on the runs' environment); then the
@@ -1634,6 +1698,8 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
                 pglMessages.warning(problem)
                 return False
             facts = cls._remoteFacts(host, commit)
+        # with databaseKey (asked first: see pglActionRunnerSettings._setupQuestions), runs there may log in to the database's server
+        if databaseKey: cls._readyDatabaseKey(host, settingsName)
         wanted = cls._environmentStamp(commit)
         if not facts.get("env"):
             pglMessages.print(f"Making the runs' environment on {host} in {cls._runnerPath(facts, 'envs/' + cls._environmentName(commit))} (a few GB; this takes 10-30 minutes).")
@@ -1643,10 +1709,11 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         pglMessages.print(f"Checking the database and tools on {host} …")
         found = cls._remoteCheck(host, commit, settingsName)
         for tool in (found or {}).get("tools", []):
-            if tool.get("available") or not tool.get("isDefault"): continue
+            if tool.get("available") or not tool.get("isDefault") or tool.get("status") == "Not supported": continue
             install = cls._toolInstaller(tool["toolName"], facts)
             if install is None:
-                pglMessages.print(f"  {tool['label']} is not available on {host}: {tool.get('diagnostic') or tool.get('status')}. {cls._toolAdvice(tool['toolName'], facts)}")
+                why = str(tool.get("diagnostic") or tool.get("status") or "not found").strip().splitlines()[0].rstrip(".:")
+                pglMessages.print(f"  {tool['label']} is not available on {host}: {why}. {cls._toolAdvice(tool['toolName'], facts)}")
                 continue
             description, code = install
             pglMessages.print(f"{tool['label']} is not available on {host}: {description[0].lower() + description[1:]}.")
@@ -2895,9 +2962,15 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
         for tool in found.get("tools", []):
             name = tool["label"] + (f" ({tool['installation']})" if tool.get("installation") not in (None, "default") else "")
             detail = " ".join(str(part) for part in (tool.get("status"), tool.get("version"), f"at {tool['location']}" if tool.get("location") else None) if part) if tool.get("available") else (tool.get("diagnostic") or tool.get("status") or "not available")
-            fix = None if tool.get("available") else ("setup() can install it." if cls._toolInstaller(tool["toolName"], facts) else cls._toolAdvice(tool["toolName"], facts))
+            # one line: a first line ending in ':' (e.g. "Checked:") with what it lists after it
+            lines = [line.strip() for line in str(detail).splitlines() if line.strip()] or ["not available"]
+            detail = f"{lines[0]} {', '.join(lines[1:4])}" if lines[0].endswith(":") and len(lines) > 1 else lines[0]
+            # a tool PGL does not run on this kind of computer (e.g. FastSurfer, Apple-silicon Macs only) is not counted, nor fixed
+            unsupported = not tool.get("available") and tool.get("status") == "Not supported"
+            fix = None if tool.get("available") or unsupported else ("setup() can install it." if cls._toolInstaller(tool["toolName"], facts) else cls._toolAdvice(tool["toolName"], facts))
             # only a tool's default installation counts toward being ready
-            checks.append((bool(tool.get("available")) if tool.get("isDefault") else (True if tool.get("available") else None), name, str(detail).splitlines()[0], fix))
+            ok = None if unsupported else bool(tool.get("available")) if tool.get("isDefault") else (True if tool.get("available") else None)
+            checks.append((ok, name, detail, fix))
         checks.append((True, "PGL there", f"{found.get('pglVersion')}, Python {found.get('python')}", None))
         return checks
 
@@ -2909,9 +2982,663 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
 
 
 ###########################################################################
+# Runs in a container on another computer: what the Slurm runners and the SSH container runner share
+###########################################################################
+class pglActionRunnerContainer(pglActionRunnerSSH):
+    """What the runners whose runs run in a container (Apptainer) on another computer share (pglActionRunnerSlurm and Sherlock: as Slurm
+    batch jobs; pglActionRunnerSSHContainer: started over SSH): the containers (containers(), container/containers.json), their images
+    (built and published by GitHub, .github/workflows/runnerImages.yml; setup() downloads the one chosen, _pullImage), Python in them
+    (_containerShell), the checks of Apptainer, the container and its tools (verify()), tools coming only with the container (nothing is
+    installed there), FreeSurfer's license, and removing images no container uses now. As with pglActionRunnerSSH, runs use this
+    computer's latest commit of PGL, sent there and checked out under ~/.pgl/runner, which the container's Python runs."""
+    # (not a kind of runner of its own: those are its subclasses)
+    RUNNER = ""
+    # the container is downloaded with Setup, not by the first run; tools come with it
+    AUTO_ENVIRONMENT = False
+    INSTALLS_TOOLS = False
+    # the containers runs run in (Container, in the runner's settings) are listed in CONTAINERS_FILE (containers()), each with its image
+    # (container/Dockerfile, named by scripts/makeEnvironments.py's runnerImages()) and the external tools it has besides those of PGL's
+    # environment, which every container has (ENVIRONMENT_TOOLS); tools a container lacks are not checked as needed. A run whose steps
+    # run a tool its container lacks (pglAction.EXTERNAL_TOOLS) does not start (_toolProblem)
+    CONTAINERS_FILE = "container/containers.json"
+    ENVIRONMENT_TOOLS = ("dcm2niix", "glmsingle", "remodnav")
+    # those of images built before CONTAINERS_FILE (named by scripts/makeEnvironments.py's runnerImages() as they were then)
+    LEGACY_ENVIRONMENT_TOOLS = ("dcm2niix", "glmsingle")
+    DEFAULT_CONTAINER = "PGL"
+    # where the images are published (.github/workflows/runnerImages.yml): each as a Docker image (<tag>) and as the Apptainer image
+    # made from it (<tag> + SIF_TAG_SUFFIX, an ORAS artifact), which Setup downloads (made on a cluster, they need mksquashfs, which crashes on Sherlock).
+    # The workflow publishes to the registry of the GitHub account the repository is in, so a fork builds into its own: images are
+    # downloaded from the registry of this checkout's GitHub remote, else (and for images it has not built) PGL's own (registries())
+    IMAGE_REGISTRY = "ghcr.io/justingardner"
+    SIF_TAG_SUFFIX = "-sif"
+    container = Unicode(DEFAULT_CONTAINER, help="The container the run runs in, as containers() names them: PGL (with AFNI), PGL with FreeSurfer, or one made with Make container")
+    # registries(), once worked out; the registry each image was found in, by (name, tag) (see _imageRegistry)
+    _registries = None
+    # the GitHub repository (owner/name) this checkout's remote is, once worked out ("" when it is not on GitHub; see _githubRepository)
+    _repository = None
+    # the workflow that builds the images (in the repository's Actions), and how many of its latest runs _imageBuild looks through
+    IMAGE_WORKFLOW = "runnerImages.yml"
+    BUILD_RUNS = 20
+    _imageRegistries = {}
+    # the tools of each container's image, by commit (see _imageTools)
+    _imageToolsByCommit = {}
+    # images no container uses now are removed by Setup unless a run is using them (_removeUnusedImages): each run marks its image in
+    # use from when it is started (a Slurm job: submitted) until it ends (a file in <images>/.using), and a mark older than USING_DAYS
+    # (a run killed before it could remove it) no longer counts
+    USING_DAYS = 10
+    # the cluster's name in what runs say ("": its login node's host name; for runs started over SSH, the computer's)
+    CLUSTER = ""
+    # what to do when Apptainer is not there
+    APPTAINER_ADVICE = "Ask the computer's administrators to install Apptainer (or Singularity), or tick Run in a container in the runner's settings, which offers to install it."
+    # image tags by commit (see _image)
+    _imageTags = {}
+
+    # =====================================================================
+    @classmethod
+    def _clusterName(cls, host=None):
+        """The cluster's name in what runs say: CLUSTER (Sherlock), else its login node's host name (host's), else "the cluster"."""
+        return cls.CLUSTER or (str(host).rpartition("@")[2] if host else "") or "the cluster"
+
+    # =====================================================================
+    def _runOptions(self):
+        return {"container": self.container}
+
+    # =====================================================================
+    def _toolsThere(self):
+        """The tools of the container the run runs in, as its image for the run's commit was built (_imageTools)."""
+        tools = self._imageTools(self._commit, self.container) if self._commit else self.containerTools(self.container)
+        return tools, f"The action runner {self.runnerName or self.PLACE_NAME!r} runs pipelines on {self._clusterName(self.host)} in the container {self.container!r}"
+
+    # =====================================================================
+    def _missingToolsAdvice(self, needed, missing):
+        """Where to go: Action runners, to set up an action runner whose container has the tools the run needs that not every container
+        has (naming those that do), or, for a tool no container can have (one container/Dockerfile cannot install: MATLAB, which is
+        licensed), one that runs on another computer."""
+        where = "In Action runners (in the database viewer, or pgl.actionRunnerSettings())"
+        try: installable = set(self._environmentDefinition().RUNNER_TOOLS) | set(self.ENVIRONMENT_TOOLS)
+        except Exception: installable = None
+        impossible = [tool for tool in missing if installable is not None and tool not in installable]
+        if impossible:
+            licensed = " (MATLAB is licensed)" if "matlab" in impossible else ""
+            return f" {self._joinWords(self._toolLabels(impossible))} cannot be put in a PGL container{licensed}. {where}, choose or set up an action runner on another computer, such as this one."
+        wanted = [tool for tool in needed if tool not in self.ENVIRONMENT_TOOLS]
+        having = [name for name, entry in self.containers().items() if set(needed) <= set(entry["tools"])]
+        named = f" ({self._joinWords(repr(name) for name in having)} {'does' if len(having) == 1 else 'do'})" if having else ""
+        return f" {where}, set up an action runner whose container has {self._joinWords(self._toolLabels(wanted))}{named}."
+
+    # =====================================================================
+    # The containers
+    # =====================================================================
+    # Python in the container (image: its file), with the checkout in the current folder as PGL. Apptainer is found on the path, else
+    # Singularity, else loaded as an environment module (module load apptainer, or singularity). The cluster's environment is left out
+    # (--cleanenv: its modules' variables would reach the container's programs) but for what runs use, given with APPTAINERENV_; the
+    # home folder is there (Apptainer binds it), and scratch, the group's home, Oak and the job's local scratch are bound in.
+    # pgl_exec_python replaces the shell (a batch job's: Slurm's signals then reach the run).
+    _containerShell = r'''
+apptainer="$(command -v apptainer || command -v singularity)"
+if [ -z "$apptainer" ] && command -v module >/dev/null 2>&1; then
+    module load apptainer >/dev/null 2>&1 || module load singularity >/dev/null 2>&1
+    apptainer="$(command -v apptainer || command -v singularity)"
+fi
+pgl_container() {
+    [ -n "$apptainer" ] || { echo "Apptainer was not found on $(hostname) (runs there run in a container): neither apptainer nor singularity is on the path, nor loaded with module load." >&2; exit 2; }
+    [ -f "$image" ] || { echo "The container $image is not there: run Setup (in the runner's settings)." >&2; exit 6; }
+    APPTAINER_BIND=""
+    # (the Run folder too, where ~/.pgl/runner points when it was moved: the home folder is bound, but not what a link in it points to)
+    runFolder=""; [ -L "${runner:-}" ] && runFolder="$(readlink -f "$runner")"
+    for dir in "$SCRATCH" "$GROUP_HOME" "$OAK" "$L_SCRATCH_JOB" "$runFolder"; do
+        [ -n "$dir" ] && [ -d "$dir" ] && APPTAINER_BIND="$APPTAINER_BIND${APPTAINER_BIND:+,}$dir"
+    done
+    export APPTAINER_BIND APPTAINERENV_PYTHONPATH="$PWD" APPTAINERENV_PYTHONUNBUFFERED=1 APPTAINERENV_PGL_RUNNER_CACHE_DIR="${SCRATCH:+$SCRATCH/pgl/cache}"
+    [ -n "$SCRATCH" ] || APPTAINERENV_PGL_RUNNER_CACHE_DIR="$runner/cache"
+    for name in SCRATCH GROUP_HOME OAK L_SCRATCH_JOB SLURM_JOB_ID SLURM_CPUS_PER_TASK SLURM_MEM_PER_NODE SLURMD_NODENAME SLURM_JOB_PARTITION SLURM_GPUS_ON_NODE SLURM_JOB_GPUS \
+            CUDA_VISIBLE_DEVICES PGL_NODE_FEATURES PGL_GPUS PGL_RUNNER_INUSE PGL_RUNNER_COMMIT PGL_RUNNER_ENVIRONMENT PGL_RUNNER_IMAGE_MARK; do
+        eval "value=\${$name:-}"
+        [ -n "$value" ] && export "APPTAINERENV_$name=$value"
+    done
+    [ -n "$L_SCRATCH_JOB" ] && export APPTAINERENV_TMPDIR="$L_SCRATCH_JOB"
+    # Apptainer's underlay, not its overlay: Sherlock's overlay (others' too) is fuse-overlayfs, which holds a file open for each file the container
+    # opens, and on the login nodes (256 open files a user's process) importing PGL runs it out ("Too many open files"). Given as a
+    # variable (the flag is deprecated): an Apptainer without it ignores the variable
+    export APPTAINER_UNDERLAY=1
+    # on a login node (no Slurm job), one thread for numerical libraries, which otherwise start one for each of its 128 CPUs
+    if [ -z "$SLURM_JOB_ID" ]; then export APPTAINERENV_OPENBLAS_NUM_THREADS=1 APPTAINERENV_OMP_NUM_THREADS=1 APPTAINERENV_MKL_NUM_THREADS=1; fi
+    # Singularity (not Apptainer) reads SINGULARITY_ and SINGULARITYENV_ variables instead: the same, under its names
+    case "$("$apptainer" --version 2>/dev/null)" in
+        apptainer*) ;;
+        *) for name in $(env | sed -n 's/^APPTAINER\([A-Za-z0-9_]*\)=.*/\1/p'); do eval "export SINGULARITY$name=\"\$APPTAINER$name\""; done;;
+    esac
+    return 0
+}
+pgl_python() { pgl_container && "$apptainer" exec --cleanenv "$image" /opt/pgl/bin/python "$@"; }
+pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" /opt/pgl/bin/python "$@"; }
+'''
+
+    # =====================================================================
+    @classmethod
+    def _codePrelude(cls, commit, container=None, **options):
+        """pglActionRunnerSSH's, with the container's image: images (the folder images are kept in on the cluster: the group's home,
+        else scratch, else the Run folder), imageName and image (its file), and pgl_python running Python in it (_containerShell)."""
+        name, tag = cls._image(commit, container)
+        return super()._codePrelude(commit) + 'images="${GROUP_HOME:+$GROUP_HOME/pgl/images}"; [ -n "$images" ] || images="${SCRATCH:+$SCRATCH/pgl/images}"; [ -n "$images" ] || images="$runner/images"\n' + f'imageName="{name}-{tag}"\n' + 'image="$images/$imageName.sif"\nenvName="$imageName"\n' + cls._containerShell
+
+    # =====================================================================
+    @classmethod
+    def containers(cls):
+        """The containers runs can run in, as CONTAINERS_FILE in this checkout lists them, in its order: {name: {"image", "label" (in its
+        images' tags; "" for none), "tools": the external tools it has (ENVIRONMENT_TOOLS, then those it lists)}}. The Make container
+        button in the runner settings (pglActionRunnerSettingsList.makeContainer) adds to it."""
+        try: entries = json.loads((Path(__file__).resolve().parents[1] / cls.CONTAINERS_FILE).read_text(encoding="utf-8"))["containers"]
+        except (OSError, ValueError, KeyError, TypeError): entries = []
+        containers = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("name") or not entry.get("image"): continue
+            containers[entry["name"]] = {"image": entry["image"], "label": entry.get("label", ""), "tools": cls.ENVIRONMENT_TOOLS + tuple(tool for tool in entry.get("tools", []) if tool not in cls.ENVIRONMENT_TOOLS)}
+        return containers or {cls.DEFAULT_CONTAINER: {"image": "pgl-runner", "label": "", "tools": cls.ENVIRONMENT_TOOLS + ("afni",)}}
+
+    # =====================================================================
+    @classmethod
+    def containerTools(cls, container=None):
+        """The external tools container (a name containers() lists; None: DEFAULT_CONTAINER) has; only PGL's environment's if it is not listed."""
+        return cls.containers().get(container or cls.DEFAULT_CONTAINER, {}).get("tools", cls.ENVIRONMENT_TOOLS)
+
+    # =====================================================================
+    @classmethod
+    def _imageTools(cls, commit, container=None):
+        """The external tools the container's image for commit has, as it was built (an image built before container/containers.json has
+        no REMoDNaV: LEGACY_ENVIRONMENT_TOOLS); containerTools(container) if the image cannot be named."""
+        try: cls._image(commit, container)
+        except ValueError: return cls.containerTools(container)
+        return pglActionRunnerContainer._imageToolsByCommit[commit].get(container or cls.DEFAULT_CONTAINER, cls.containerTools(container))
+
+    # =====================================================================
+    @classmethod
+    def _environmentDefinition(cls):
+        """This checkout's ENVIRONMENT_DEFINITION (scripts/makeEnvironments.py), loaded as a module: what names the images
+        (runnerImages()) and the tools container/Dockerfile can install (RUNNER_TOOLS)."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_pglEnvironmentDefinition", Path(__file__).resolve().parents[1] / cls.ENVIRONMENT_DEFINITION)
+        definition = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(definition)
+        return definition
+
+    # =====================================================================
+    @classmethod
+    def _image(cls, commit, container=None):
+        """(name, tag) of the image of container (a name containers() lists; None: DEFAULT_CONTAINER) for commit: named as the workflow
+        that builds the images names them (scripts/makeEnvironments.py's runnerImages(), from CONTAINERS_FILE at commit). Raises
+        _pglImageNameError (a ValueError) if it cannot be named (e.g. a container added since commit)."""
+        container = container or cls.DEFAULT_CONTAINER
+        tags = pglActionRunnerContainer._imageTags.get(commit)
+        if tags is None:
+            root = Path(__file__).resolve().parents[1]
+            try: images = cls._environmentDefinition().runnerImages(commit, root=root)
+            except (ValueError, OSError, ImportError, AttributeError, SyntaxError) as error: raise _pglImageNameError(str(error)) from error
+            tags = pglActionRunnerContainer._imageTags[commit] = {image["container"]: (image["image"], image["tag"]) for image in images}
+            pglActionRunnerContainer._imageToolsByCommit[commit] = {image["container"]: (cls.LEGACY_ENVIRONMENT_TOOLS if image.get("legacy") else cls.ENVIRONMENT_TOOLS) + tuple(image["tools"]) for image in images}
+        if container not in tags:
+            raise _pglImageNameError(f"Commit {commit[:7]} has no container {container!r} ({cls.CONTAINERS_FILE} there lists {', '.join(map(repr, tags)) or 'none'})"
+                             + (": commit and push it (Make container offers to), and GitHub builds it." if container in cls.containers() else "."))
+        return tags[container]
+
+    # =====================================================================
+    @classmethod
+    def registries(cls):
+        """The registries images are downloaded from, in the order they are tried: that of the GitHub account this checkout's remote is in
+        (the one its branch pushes to, else origin; e.g. ghcr.io/alice for github.com/alice/pgl), where the workflow builds them when
+        that is a fork, then PGL's own (IMAGE_REGISTRY), whose images a fork can use too (tags name what an image is built from, so the
+        same files give the same tag). Just IMAGE_REGISTRY when the remote is not on GitHub."""
+        if pglActionRunnerContainer._registries is None:
+            repository = cls._githubRepository()
+            own = f"ghcr.io/{repository.split('/')[0].lower()}" if repository else None
+            pglActionRunnerContainer._registries = list(dict.fromkeys([registry for registry in (own, cls.IMAGE_REGISTRY) if registry]))
+        return pglActionRunnerContainer._registries
+
+    # =====================================================================
+    @classmethod
+    def _githubRepository(cls):
+        """owner/name of the GitHub repository this checkout's remote is (the one its branch pushes to, else origin; e.g. alice/pgl), or
+        None when it is not on GitHub. Where the images are built (IMAGE_WORKFLOW) and published (registries())."""
+        if pglActionRunnerContainer._repository is None:
+            root = Path(__file__).resolve().parents[1]
+
+            def git(*arguments):
+                try: return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=15).stdout.strip()
+                except (OSError, subprocess.TimeoutExpired): return ""
+
+            upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+            remote = upstream.split("/", 1)[0] if "/" in upstream else "origin"
+            match = re.search(r"github\.com[:/]+([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$", git("remote", "get-url", remote))
+            pglActionRunnerContainer._repository = f"{match.group(1)}/{match.group(2)}" if match else ""
+        return pglActionRunnerContainer._repository or None
+
+    # =====================================================================
+    @classmethod
+    def _imageRegistry(cls, commit, container=None):
+        """The registry the container's image for commit is downloaded from: the first of registries() that has it (asked over HTTPS;
+        remembered once found), else the first (where it is built once the commit is pushed)."""
+        name, tag = cls._image(commit, container)
+        registries = cls.registries()
+        found = pglActionRunnerContainer._imageRegistries.get((name, tag))
+        if found is not None: return found
+        for registry in registries:
+            if cls._publishedAt(f"{registry}/{name}:{tag}{cls.SIF_TAG_SUFFIX}") is True:
+                pglActionRunnerContainer._imageRegistries[(name, tag)] = registry
+                return registry
+        return registries[0]
+
+    # =====================================================================
+    @classmethod
+    def _imageReference(cls, commit, container=None):
+        """Where the Apptainer image of the container for commit is published (downloaded with oras://): registry/name:tag-sif, in the
+        registry _imageRegistry() chooses."""
+        name, tag = cls._image(commit, container)
+        return f"{cls._imageRegistry(commit, container)}/{name}:{tag}{cls.SIF_TAG_SUFFIX}"
+
+    # =====================================================================
+    @classmethod
+    def _imagePublished(cls, commit, container=None):
+        """Whether the container's image for commit (_imageReference) can be downloaded without logging in (True), cannot (False: not
+        built yet, or its package is not public), or None if that cannot be told from here (e.g. no network)."""
+        return cls._publishedAt(cls._imageReference(commit, container))
+
+    # =====================================================================
+    @staticmethod
+    def _publishedAt(reference):
+        """Whether the image at reference (registry/name:tag) can be downloaded without logging in (True), cannot (False), or None if
+        that cannot be told from here. Asked of the registry over HTTPS."""
+        import urllib.error
+        import urllib.request
+        repository, _, tag = reference.rpartition(":")
+        registry, _, path = repository.partition("/")
+        accept = ("application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
+                  "application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json")
+        try:
+            with urllib.request.urlopen(f"https://{registry}/token?scope=repository:{path}:pull", timeout=15) as response: token = json.load(response)["token"]
+            request = urllib.request.Request(f"https://{registry}/v2/{path}/manifests/{tag}", method="HEAD", headers={"Authorization": f"Bearer {token}", "Accept": accept})
+            with urllib.request.urlopen(request, timeout=15): return True
+        except urllib.error.HTTPError as error:
+            return False if error.code in (401, 403, 404) else None
+        except (OSError, ValueError, KeyError):
+            return None
+
+    # =====================================================================
+    @staticmethod
+    def _githubJSON(path):
+        """GitHub's API answer to path (e.g. repos/alice/pgl/actions/runs), asked without logging in. Raises OSError or ValueError."""
+        import urllib.request
+        request = urllib.request.Request(f"https://api.github.com/{path}", headers={"Accept": "application/vnd.github+json", "User-Agent": "pgl"})
+        with urllib.request.urlopen(request, timeout=15) as response: return json.load(response)
+
+    # =====================================================================
+    @classmethod
+    def _imageBuild(cls, commit, container=None, since=None):
+        """GitHub's latest build of the container's image for commit: the newest run of the workflow that builds the images
+        (IMAGE_WORKFLOW, in _githubRepository()) at a commit that names that image as commit does (so that run built it, or is building
+        it), started (or last started again) after since (a time.time(); None: any). A dict: "state" ("queued", "building", "failed", "cancelled" or "built"),
+        "url" (the run's page), "minutes" (how long it has run, or ran), "step" (the step that failed, when it failed), "commit" (the
+        run's). None when there is none, or it cannot be told from here (no network, not on GitHub, GitHub's hourly limit on questions
+        asked without logging in). Never raises."""
+        from datetime import datetime, timezone
+        try:
+            repository = cls._githubRepository()
+            if repository is None: return None
+            image = cls._image(commit, container)
+            runs = cls._githubJSON(f"repos/{repository}/actions/workflows/{cls.IMAGE_WORKFLOW}/runs?per_page={cls.BUILD_RUNS}")["workflow_runs"]
+            definition, root = cls._environmentDefinition(), Path(__file__).resolve().parents[1]
+
+            def when(text): return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+
+            for run in runs:
+                if since is not None and when(run.get("run_started_at") or run["created_at"]) < since - 60: continue
+                # the images that run's commit names (skipped: a commit not in this checkout, or one whose images cannot be named now)
+                try: named = {(each["image"], each["tag"]) for each in definition.runnerImages(run["head_sha"], root=root)}
+                except (ValueError, OSError): continue
+                if image not in named: continue
+                started = when(run.get("run_started_at") or run["created_at"])
+                ended = when(run["updated_at"]) if run["status"] == "completed" else time.time()
+                build = {"url": run["html_url"], "minutes": max(0, int((ended - started) / 60)), "step": None, "commit": run["head_sha"]}
+                if run["status"] != "completed": build["state"] = "building" if run["status"] == "in_progress" else "queued"
+                elif run["conclusion"] == "success": build["state"] = "built"
+                elif run["conclusion"] in ("cancelled", "skipped"): build["state"] = "cancelled"
+                else:
+                    build["state"] = "failed"
+                    try: build["step"] = next((step["name"] for job in cls._githubJSON(run["jobs_url"].split("api.github.com/", 1)[1])["jobs"]
+                                               for step in job["steps"] if step.get("conclusion") == "failure"), None)
+                    except (OSError, ValueError, KeyError, IndexError): pass
+                return build
+            return None
+        except Exception:
+            return None
+
+    # =====================================================================
+    @classmethod
+    def _unpublishedReason(cls, commit, container=None, build=False):
+        """Why the container's image for commit cannot be downloaded, as (what happened: one short line, the details and what to do),
+        from GitHub's latest build of it (_imageBuild; build: that, when already asked)."""
+        container = container or cls.DEFAULT_CONTAINER
+        reference = cls._imageReference(commit, container)
+        build = cls._imageBuild(commit, container) if build is False else build
+        state = build and build["state"]
+        page = f" {build['url']}" if build else ""
+        if state == "failed":
+            step = f" at its step {build['step']!r}" if build["step"] else ""
+            return (f"GitHub could not build the {container} container: its build failed{step}.",
+                    f"The build of commit {build['commit'][:7]} stopped after {build['minutes']} min; its log says why:{page}. "
+                    f"Once the fix is pushed, GitHub builds it again; then run Setup again. ({reference})")
+        if state == "building":
+            return (f"GitHub is still building the {container} container ({build['minutes']} min so far).",
+                    f"It takes about an hour, longer with FreeSurfer. Run Setup again once it is done:{page}")
+        if state == "queued":
+            return (f"GitHub's build of the {container} container has not started yet: it is waiting its turn.",
+                    f"It then takes about an hour, longer with FreeSurfer. Run Setup again once it is done:{page}")
+        if state == "cancelled":
+            return (f"GitHub's build of the {container} container was cancelled.",
+                    f"Run it again (Re-run jobs, on its page:{page}), then run Setup again.")
+        if state == "built":
+            return (f"GitHub built the {container} container, but it cannot be downloaded: its package is not public.",
+                    "On GitHub, open the package (the repository's Packages), Package settings, Change visibility: Public. "
+                    f"Once per package. Then run Setup again. ({reference})")
+        registries = cls.registries()
+        where = f" (looked for in {' and '.join(registries)})" if len(registries) > 1 else ""
+        return (f"The {container} container for commit {commit[:7]} has not been built.",
+                f"GitHub builds it (the Runner images workflow, in the repository's Actions) once the commit is pushed to GitHub; with FreeSurfer "
+                f"that takes an hour or more. In a fork of PGL, turn on Actions in it first (its Actions tab), once. After a container's first build, "
+                f"make its package public, once (on GitHub: the package's settings, Change visibility). Then run Setup again. ({reference}{where})")
+
+    # =====================================================================
+    @classmethod
+    def _unpublishedAdvice(cls, commit, container=None):
+        """What to do when the container's image for commit cannot be downloaded: what happened on its own line, then the details."""
+        happened, details = cls._unpublishedReason(commit, container)
+        return f"{happened}\n\n{details}"
+
+    # =====================================================================
+    @classmethod
+    def _pullScript(cls, commit, container=None):
+        """The job that downloads the container's image for commit ($1: where it is published) into the images folder, holding a lock
+        on it (someone downloading it meanwhile is waited for, and their image used), with Apptainer's working files in the job's local
+        scratch and its cache in scratch (removed after). Images no container uses now are removed by setup() (_removeUnusedImages)."""
+        return cls._codePrelude(commit, container=container) + r'''
+reference="$1"
+umask 002
+mkdir -p "$images" || exit 2
+pgl_lock "$images/.lock-$imageName" "downloading the container $imageName ($(date '+%Y-%m-%d %H:%M'))"
+if [ -f "$image" ]; then echo "The container is there: $image (downloaded meanwhile)."; exit 0; fi
+[ -n "$apptainer" ] || { echo "Apptainer was not found."; exit 2; }
+# Apptainer's working files: in scratch, else the Run folder (chosen to have room), not the home folder
+work="${SCRATCH:+$SCRATCH/pgl}"; [ -n "$work" ] || work="$runner"
+export APPTAINER_TMPDIR="${L_SCRATCH_JOB:-$work/apptainer-tmp}" APPTAINER_CACHEDIR="$work/apptainer-cache-${SLURM_JOB_ID:-$$}"
+mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
+echo "Downloading $reference into $image (on $(hostname)) ..."
+part="$images/$imageName.download.sif"
+"$apptainer" pull --force "$part" "oras://$reference"
+status=$?
+# once more, should the download have been cut off
+if [ "$status" -ne 0 ]; then echo "Trying once more (exit status $status) ..."; "$apptainer" pull --force "$part" "oras://$reference"; status=$?; fi
+rm -rf "$APPTAINER_CACHEDIR"
+if [ "$status" -ne 0 ]; then rm -f "$part"; echo "The download failed (exit status $status)."; exit 3; fi
+mv -f "$part" "$image" && chmod g+r "$image"
+echo "Downloaded: $image ($(du -h "$image" | cut -f1))"
+exit 0
+'''
+
+    # =====================================================================
+    # Setting up where runs run
+    # =====================================================================
+    @classmethod
+    def setup(cls, host=None, settingsName=None, *, ask=True, container=None, databaseKey=False, **options):
+        """Make or update there what runs need, without asking (each step is needed for runs, and nothing is installed there: tools come
+        with the container; ask is accepted, as the other runners' setup() takes it, but not used): this computer's latest commit (sent
+        over SSH) with its checkout; with databaseKey, an SSH key there that the database's server accepts (_readyDatabaseKey); the
+        container runs run in (container: a name containers() lists), downloaded (_pullImage) into the images folder; and, for the
+        container with FreeSurfer, your FreeSurfer license, copied from this computer. Then verify(), with options. Returns whether it is ready."""
+        host = cls._resolveHost(host, settingsName)
+        if host is None: return False
+        commit = cls._localCommit(warn=True)
+        if commit is None: return False
+        settingsName = cls._profileName(settingsName)
+        container = container or cls.DEFAULT_CONTAINER
+
+        def again():
+            return cls.verify(host, settingsName, container=container, **options)
+
+        try:
+            facts = cls._remoteFacts(host, commit, container=container)
+        except _pglImageNameError as error:
+            pglMessages.warning(str(error))
+            return False
+        except Exception as error:
+            pglMessages.warning(f"{host} could not be reached over SSH: {pglMessages.formatError(error)}. {cls._sshAdvice(host)}")
+            return False
+        if not (facts.get("commit") and facts.get("checkout")):
+            pglMessages.print(f"  Sending PGL (commit {commit[:7]}) to {cls._clusterName(host)}, where runs use it ({cls._runnerPath(facts, 'code')}) …")
+            problem = cls._readyCommit(host, commit, facts)
+            if problem is not None:
+                pglMessages.warning(problem)
+                return False
+        if databaseKey: cls._readyDatabaseKey(host, settingsName)
+        if not facts.get("image"):
+            if not facts.get("apptainer"):
+                pglMessages.warning(f"Apptainer was not found on {host}, so the container cannot be downloaded.\n\nNeither apptainer nor singularity is on the path there, "
+                                    f"nor loaded with module load apptainer. {cls.APPTAINER_ADVICE}")
+                return again()
+            if cls._imagePublished(commit, container) is False:
+                pglMessages.warning(cls._unpublishedAdvice(commit, container))
+                return again()
+            code = cls._pullImage(host, commit, container, facts, **options)
+            if code is None: return False
+            if code != 0:
+                pglMessages.warning(f"The {container} container could not be downloaded on {host}: see the output above.")
+                return False
+        if "freesurfer" in cls.containerTools(container) and not facts.get("fsLicense"): cls._copyFreeSurferLicense(host)
+        cls._removeUnusedImages(host, commit, facts)
+        return again()
+
+    # =====================================================================
+    @classmethod
+    def _pullImage(cls, host, commit, container, facts, **options):
+        """Download the container's image (_pullScript) there, as a job of its own (_remoteJob). Returns its exit status (None: not followed to its end)."""
+        pglMessages.print(f"  The {container} container goes in {facts.get('images')} on {cls._clusterName(host)}: downloading it takes a few minutes, longer with FreeSurfer.")
+        return cls._remoteJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container)], f"Downloading the {container} container")
+
+    # =====================================================================
+    # Images no container uses now
+    # =====================================================================
+    # the name of an image file setup() downloads: <image>-<tag>.sif (the tag's last part a 12-digit hash), so nothing else is removed
+    IMAGE_FILE = re.compile(r"pgl-runner[a-z0-9-]*-[0-9a-f]{12}\.sif")
+
+    @classmethod
+    def _unusedImages(cls, commit, facts):
+        """The image files in the images folder on the cluster (facts' imageFiles, from _remoteFacts) that no container uses at commit:
+        older images of the containers in container/containers.json (each is a new image when what it is built from changes) and
+        images of containers no longer listed. [(file name, bytes, when modified: seconds since 1970)], oldest first; [] if it cannot be told."""
+        try:
+            cls._image(commit)
+            current = {f"{name}-{tag}.sif" for name, tag in pglActionRunnerContainer._imageTags[commit].values()}
+        except ValueError:
+            return []
+        unused = []
+        for entry in facts.get("imageFiles", "").split():
+            name, _, rest = entry.partition(":")
+            size, _, modified = rest.partition(":")
+            if cls.IMAGE_FILE.fullmatch(name) and name not in current and size.isdigit() and modified.isdigit(): unused.append((name, int(size), int(modified)))
+        return sorted(unused, key=lambda item: item[2])
+
+    # =====================================================================
+    @classmethod
+    def _removeUnusedImages(cls, host, commit, facts):
+        """Remove the images no container uses now (_unusedImages) that no run is using, without asking: a run marks its image in use
+        from when it is submitted (waiting in the queue too) until it ends, with a file <image>--<job> in <images>/.using (the run
+        removes it: PGL_RUNNER_IMAGE_MARK); a mark older than USING_DAYS no longer counts (a job killed before it could remove it, or
+        a run of a commit from before runs removed them), and is removed. Not while you have PGL jobs
+        in Slurm without a mark (submitted before runs made them), as one may need an older image. Says what it removed."""
+        unused = cls._unusedImages(commit, facts)
+        if not unused: return
+        marked = {entry.split("--", 1)[1] for entry in facts.get("imageUsing", "").split() if "--" in entry}
+        known, unmarked = cls._unmarkedRuns(host, marked)
+        if not known or unmarked:
+            pglMessages.print(f"  {len(unused)} container image(s) no container uses now are kept for now: " + (f"your PGL runs {', '.join(unmarked)} may use one" if unmarked else "it could not be asked whether your runs use one") + ". Setup removes them once they have ended.")
+            return
+        script = cls._codePrelude(commit) + f"days={cls.USING_DAYS}\n" + r'''
+cd "$images" || exit 2
+find .using -type f -mtime +"$days" -delete 2>/dev/null
+for f in "$@"; do
+    if [ -n "$(find .using -type f -name "${f%.sif}--*" 2>/dev/null | head -n 1)" ]; then echo "using $f"
+    elif rm -f -- "$f"; then echo "removed $f"; fi
+done
+'''
+        result = cls._remote(host, script, [name for name, _, _ in unused])
+        sizes = {name: size for name, size, _ in unused}
+        removed = [line.split(" ", 1)[1] for line in result.stdout.splitlines() if line.startswith("removed ")]
+        using = [line.split(" ", 1)[1] for line in result.stdout.splitlines() if line.startswith("using ")]
+        if removed: pglMessages.print(f"  Removed {len(removed)} container image(s) no container uses now ({sum(sizes.get(name, 0) for name in removed) / 1e9:.1f} GB): {', '.join(removed)}.")
+        if using: pglMessages.print(f"  Kept {', '.join(using)}: a run (yours or a groupmate's) is using it.")
+        if len(removed) + len(using) < len(unused): pglMessages.print(f"  Some could not be removed: {(result.stderr or '').strip() or 'no details'}")
+
+    # =====================================================================
+    @classmethod
+    def _unmarkedRuns(cls, host, marked):
+        """(whether it could be told, the runs there that may use an image without having marked it (see _removeUnusedImages)): none
+        here, as every run marks its image; pglActionRunnerSlurm: PGL jobs in Slurm submitted before runs made marks."""
+        return True, []
+
+    # =====================================================================
+    @classmethod
+    def _copyFreeSurferLicense(cls, host):
+        """Copy this computer's FreeSurfer license (pglFreeSurfer's license file) to the cluster, where runs read it (pglFreeSurfer.defaultLicenseFile there)."""
+        from .pglExternalTools import pglFreeSurfer
+        local = pglFreeSurfer().licenseFile()
+        if not local.is_file():
+            pglMessages.print(f"  FreeSurfer needs its license on {cls._clusterName(host)} ({pglFreeSurfer.defaultLicenseFile}), and this computer has none to copy ({local}). "
+                              "Register for one (free: surfer.nmr.mgh.harvard.edu/registration.html) and put it there.")
+            return
+        target = '"$HOME/' + pglFreeSurfer.defaultLicenseFile.removeprefix("~/") + '"'
+        script = f"license={shlex.quote(local.read_text(encoding='utf-8', errors='replace'))}\ntarget={target}\n" + 'mkdir -p "$(dirname "$target")" && (umask 077 && printf "%s" "$license" > "$target") && echo copied\n'
+        result = cls._remote(host, script)
+        if "copied" in result.stdout: pglMessages.print(f"  Copied your FreeSurfer license to {pglFreeSurfer.defaultLicenseFile} on {cls._clusterName(host)}.")
+        else: pglMessages.warning(f"Your FreeSurfer license could not be copied to {cls._clusterName(host)}: {(result.stderr or result.stdout).strip()}")
+
+    # =====================================================================
+    @classmethod
+    def _remoteFacts(cls, host, commit, container=None, **options):
+        """pglActionRunnerSSH's facts, and the container's: Apptainer, the images folder, whether the container's image is there (as env:
+        what runs run with), and (for FreeSurfer) whether its license is there; and what a kind of runner adds (_moreFactsScript, _moreFacts:
+        pglActionRunnerSlurm, the partitions)."""
+        from .pglExternalTools import pglFreeSurfer
+        container = container or cls.DEFAULT_CONTAINER
+        facts = super()._remoteFacts(host, commit)
+        license = '"$HOME/' + pglFreeSurfer.defaultLicenseFile.removeprefix("~/") + '"'
+        script = cls._codePrelude(commit, container=container) + f"license={license}\n" + cls._moreFactsScript(host) + r'''
+echo "apptainer=$apptainer"
+echo "images=$images"
+[ -f "$image" ] && echo image=yes
+[ -f "$license" ] && echo fsLicense=yes
+# the images there (name:bytes:modified), for _unusedImages
+echo "imageFiles=$(cd "$images" 2>/dev/null && for f in *.sif; do [ -f "$f" ] && [ "${f%.download.sif}" = "$f" ] && stat -c '%n:%s:%Y' "$f"; done | tr '\n' ' ')"
+# and the marks of runs using them (<image>--<job>, see _removeUnusedImages)
+echo "imageUsing=$(ls "$images/.using" 2>/dev/null | tr '\n' ' ')"
+exit 0
+'''
+        result = cls._remote(host, script)
+        facts.pop("env", None)
+        for line in result.stdout.splitlines():
+            key, separator, value = line.partition("=")
+            if separator: facts[key.strip()] = value.strip()
+        cls._moreFacts(host, facts)
+        facts["container"] = container
+        facts["containerTools"] = list(cls._imageTools(commit, container))
+        if facts.get("image"): facts["env"] = "yes"
+        return facts
+
+    # =====================================================================
+    @classmethod
+    def _moreFactsScript(cls, host):
+        """Shell lines printing KEY=value facts a kind of runner adds to _remoteFacts' (none here)."""
+        return ""
+
+    # =====================================================================
+    @classmethod
+    def _moreFacts(cls, host, facts):
+        """Complete facts with what a kind of runner adds (none here)."""
+
+    # =====================================================================
+    @classmethod
+    def _missingEnvironmentWords(cls, facts):
+        return f"the {facts.get('container') or cls.DEFAULT_CONTAINER} container is not there yet"
+
+    # =====================================================================
+    @classmethod
+    def _environmentProblem(cls, commit, facts):
+        """Why runs of commit cannot run on the cluster yet (its container's image is not there), with what to do; or None."""
+        if facts.get("env"): return None
+        container = facts.get("container")
+        return f"The {container} container for commit {commit[:7]} is not there yet ({cls._imageReference(commit, container)}). Setup downloads it (in the action runner's settings)."
+
+    # =====================================================================
+    @classmethod
+    def _environmentChecks(cls, host, commit, facts, container=None, **options):
+        """verify()'s checks of what runs run in on the cluster: Apptainer, the container's image, and (with FreeSurfer) its license."""
+        from .pglExternalTools import pglFreeSurfer
+        container = container or cls.DEFAULT_CONTAINER
+        checks = [(bool(facts.get("apptainer")), "Apptainer", facts.get("apptainer") or "not found", None if facts.get("apptainer") else cls.APPTAINER_ADVICE)]
+        reference = cls._imageReference(commit, container)
+        if facts.get("image"): checks.append((True, "Container", f"{container} ({reference}) in {facts.get('images')}", None))
+        else:
+            if cls._imagePublished(commit, container) is False: checks.append((False, "Container", *cls._unpublishedReason(commit, container)))
+            else: checks.append((False, "Container", f"{container} ({reference}) is not on {cls._clusterName(host)} yet", "Setup downloads it (a few minutes, longer with FreeSurfer)."))
+        unused = cls._unusedImages(commit, facts)
+        if unused:
+            checks.append((None, "Old images", f"{len(unused)} container image(s) no container uses now ({sum(size for _, size, _ in unused) / 1e9:.1f} GB) in {facts.get('images')}", "Setup removes those no run is using."))
+        if "freesurfer" in cls.containerTools(container) and not facts.get("fsLicense"):
+            checks.append((None, "FreeSurfer license", f"{pglFreeSurfer.defaultLicenseFile} is not on {cls._clusterName(host)}", "Setup copies yours there (or set FreeSurfer's license in External tools)."))
+        return checks
+
+    # =====================================================================
+    @classmethod
+    def _foundChecks(cls, host, settingsName, facts, found):
+        """pglActionRunnerSSH's, with the tools the container does not have (containerTools) not counted as needed."""
+        container = facts.get("container") or cls.DEFAULT_CONTAINER
+        has = facts.get("containerTools") or cls.containerTools(container)
+        labels = {tool["label"]: tool["toolName"] for tool in (found or {}).get("tools", [])}
+        checks = []
+        for ok, what, detail, fix in super()._foundChecks(host, settingsName, facts, found):
+            toolName = next((name for label, name in labels.items() if what == label or what.startswith(f"{label} (")), None)
+            if ok is False and toolName is not None and toolName not in has:
+                other = next((name for name, entry in cls.containers().items() if toolName in entry["tools"] and name != container), None)
+                if toolName in cls.ENVIRONMENT_TOOLS: other = None
+                ok, fix = None, f"Not in the {container} container" + (f": choose {other} (Container, in the runner's settings) for it." if other else
+                                                                         " (built before it was part of PGL's environment: containers built from a newer commit have it)." if toolName in cls.ENVIRONMENT_TOOLS else ".")
+            checks.append((ok, what, detail, fix))
+        return checks
+
+    # =====================================================================
+    @staticmethod
+    def _toolInstaller(toolName, facts):
+        """Tools are not installed on the cluster: they come with the container."""
+        return None
+
+    # =====================================================================
+    @classmethod
+    def _toolAdvice(cls, toolName, facts):
+        container = facts.get("container") or cls.DEFAULT_CONTAINER
+        if toolName in (facts.get("containerTools") or cls.containerTools(container)):
+            return "It is in the container but did not work there: see why above" + (" (FreeSurfer needs its license there: Setup copies yours)" if toolName == "freesurfer" else "") + "."
+        if toolName in cls.ENVIRONMENT_TOOLS:
+            return (f"This {container} container was built before it was part of PGL's environment. Containers built from a newer commit have it "
+                    "(GitHub builds them once that commit is pushed; then Setup).")
+        other = next((name for name, entry in cls.containers().items() if toolName in entry["tools"]), None)
+        if other: return f"It is in the {other} container: choose it (Container, in the runner's settings), then Setup."
+        if toolName == "matlab": return f"It is not in PGL's containers ({', '.join(cls.containers())}): MATLAB is licensed. Runs that need it run elsewhere."
+        return f"It is not in PGL's containers ({', '.join(cls.containers())}): make one with it (Make container, in the action runner settings), or run elsewhere."
+
+
+
+
+###########################################################################
 # A run on a Slurm cluster, as a batch job in a container
 ###########################################################################
-class pglActionRunnerSlurm(pglActionRunnerSSH):
+class pglActionRunnerSlurm(pglActionRunnerContainer):
     """Run a saved pipeline on a session on a Slurm cluster, as a batch job in a container (see pglActionRunner and pglActionRunnerSSH);
     pglActionRunnerSherlock is this with Stanford's Sherlock filled in.
 
@@ -2956,9 +3683,6 @@ class pglActionRunnerSlurm(pglActionRunnerSSH):
     # a batch job starts when Slurm starts it, perhaps days on: it is handed how to reach the database in a file only its owner can read,
     # with a login of its own (pglAccounts._createRunLogin) that ends with the run, never the password of whoever started it
     HANDS_CONNECTION = True
-    # the container is downloaded with Setup, not by the first run; tools come with it
-    AUTO_ENVIRONMENT = False
-    INSTALLS_TOOLS = False
     # a batch job can wait in Slurm's queue for a long time before it starts
     START_SECONDS = 3 * 24 * 3600.0
     # Slurm job states (squeue %T) of a job waiting or running
@@ -2975,69 +3699,32 @@ class pglActionRunnerSlurm(pglActionRunnerSSH):
     # a job missing from a listing is gone only if the listing was made this long after its run's record last changed (just before it was
     # submitted), so a job submitted since (e.g. by another program) is not taken for gone
     SUBMIT_SECONDS = 180.0
-    # the containers runs run in (Container, in the runner's settings) are listed in CONTAINERS_FILE (containers()), each with its image
-    # (container/Dockerfile, named by scripts/makeEnvironments.py's runnerImages()) and the external tools it has besides those of PGL's
-    # environment, which every container has (ENVIRONMENT_TOOLS); tools a container lacks are not checked as needed. A run whose steps
-    # run a tool its container lacks (pglAction.EXTERNAL_TOOLS) does not start (_toolProblem)
-    CONTAINERS_FILE = "container/containers.json"
-    ENVIRONMENT_TOOLS = ("dcm2niix", "glmsingle", "remodnav")
-    # those of images built before CONTAINERS_FILE (named by scripts/makeEnvironments.py's runnerImages() as they were then)
-    LEGACY_ENVIRONMENT_TOOLS = ("dcm2niix", "glmsingle")
-    DEFAULT_CONTAINER = "PGL"
-    # where the images are published (.github/workflows/runnerImages.yml): each as a Docker image (<tag>) and as the Apptainer image
-    # made from it (<tag> + SIF_TAG_SUFFIX, an ORAS artifact), which Setup downloads (made on a cluster, they need mksquashfs, which crashes on Sherlock).
-    # The workflow publishes to the registry of the GitHub account the repository is in, so a fork builds into its own: images are
-    # downloaded from the registry of this checkout's GitHub remote, else (and for images it has not built) PGL's own (registries())
-    IMAGE_REGISTRY = "ghcr.io/justingardner"
-    SIF_TAG_SUFFIX = "-sif"
     # where the SSH key runs use belongs (pglActionRunnerSSH._offerKeyFix)
     KEY_NOTE = ("Log in to the cluster itself, not into the container: the container runs run in uses your home folder on the cluster, so the "
                 "key and SSH settings made there are the ones runs use.")
-    # the Slurm job that downloads an image (Setup): its limits. Images no container uses now are removed by Setup unless a run is
-    # using them (_removeUnusedImages): each run marks its image in use from when it is submitted until its job ends (a file in
-    # <images>/.using), and a mark older than USING_DAYS (a job killed before it could remove it) no longer counts
+    # the Slurm job that downloads an image (Setup): its limits
     PULL_TIME, PULL_CPUS, PULL_MEMORY = "2:00:00", 4, "16G"
-    USING_DAYS = 10
     partition = Unicode("", help="Slurm partition the job runs in (e.g. normal, or your group's); empty: the cluster's default")
     account = Unicode("", help="Slurm account the job is charged to (sbatch --account); empty: your default")
     qos = Unicode("", help="Slurm quality of service for the job (sbatch --qos); empty: the partition's default")
     timeLimit = Unicode("12:00:00", help="Longest the job may run (Slurm --time, e.g. 2:00:00, or 1-00:00:00 for a day); Slurm stops it then")
     cpus = Int(4, min=1, help="CPUs for the job (Slurm --cpus-per-task)")
     memory = Unicode("32G", help="Memory for the job (Slurm --mem, e.g. 16G)")
-    container = Unicode(DEFAULT_CONTAINER, help="The container the run runs in, as containers() names them: PGL (with AFNI), PGL with FreeSurfer, or one made with Make container")
     duo = Bool(False, help="Whether logging in to the cluster asks for Duo (noteDuo): logins then say to approve its push")
     # names the run's batch job (with its runID), set by start()
     _jobToken = None
-    # image tags by commit (see _image); Slurm's listings of your jobs by host, (states by job name or None, when listed), and their lock;
-    # the partitions you can use by host, ({"partitions": their names, "defaultPartition": the cluster's default}, when listed), asked
-    # of Slurm at most every PARTITION_SECONDS
-    _imageTags = {}
+    # Slurm's listings of your jobs by host, (states by job name or None, when listed), and their lock; the partitions you can use by
+    # host, ({"partitions": their names, "defaultPartition": the cluster's default}, when listed), asked of Slurm at most every PARTITION_SECONDS
     _slurmListings = {}
     _slurmLock = threading.Lock()
     _partitions = {}
     PARTITION_SECONDS = 3600.0
-    # registries(), once worked out; the registry each image was found in, by (name, tag) (see _imageRegistry)
-    _registries = None
-    # the GitHub repository (owner/name) this checkout's remote is, once worked out ("" when it is not on GitHub; see _githubRepository)
-    _repository = None
-    # the workflow that builds the images (in the repository's Actions), and how many of its latest runs _imageBuild looks through
-    IMAGE_WORKFLOW = "runnerImages.yml"
-    BUILD_RUNS = 20
-    _imageRegistries = {}
-    # the tools of each container's image, by commit (see _imageTools)
-    _imageToolsByCommit = {}
 
     # =====================================================================
     @observe("duo", "host")
     def _noteDuo(self, change):
         """A run made with duo says so for its login (noteDuo), so logging in for it says to approve the push."""
         if self.host: self.noteDuo(self.host, self.duo or self.DUO)
-
-    # =====================================================================
-    @classmethod
-    def _clusterName(cls, host=None):
-        """The cluster's name in what runs say: CLUSTER (Sherlock), else its login node's host name (host's), else "the cluster"."""
-        return cls.CLUSTER or (str(host).rpartition("@")[2] if host else "") or "the cluster"
 
     # =====================================================================
     def start(self):
@@ -3051,33 +3738,6 @@ class pglActionRunnerSlurm(pglActionRunnerSSH):
     def _configuration(self, profile):
         return {**super()._configuration(profile), "job": self._jobToken, "container": self.container,
                 "slurm": {"partition": self.partition, "time": self.timeLimit, "cpus": self.cpus, "memory": self.memory, "account": self.account, "qos": self.qos}}
-
-    # =====================================================================
-    def _runOptions(self):
-        return {"container": self.container}
-
-    # =====================================================================
-    def _toolsThere(self):
-        """The tools of the container the run runs in, as its image for the run's commit was built (_imageTools)."""
-        tools = self._imageTools(self._commit, self.container) if self._commit else self.containerTools(self.container)
-        return tools, f"The action runner {self.runnerName or self.PLACE_NAME!r} runs pipelines on {self._clusterName(self.host)} in the container {self.container!r}"
-
-    # =====================================================================
-    def _missingToolsAdvice(self, needed, missing):
-        """Where to go: Action runners, to set up an action runner whose container has the tools the run needs that not every container
-        has (naming those that do), or, for a tool no container can have (one container/Dockerfile cannot install: MATLAB, which is
-        licensed), one that runs on another computer."""
-        where = "In Action runners (in the database viewer, or pgl.actionRunnerSettings())"
-        try: installable = set(self._environmentDefinition().RUNNER_TOOLS) | set(self.ENVIRONMENT_TOOLS)
-        except Exception: installable = None
-        impossible = [tool for tool in missing if installable is not None and tool not in installable]
-        if impossible:
-            licensed = " (MATLAB is licensed)" if "matlab" in impossible else ""
-            return f" {self._joinWords(self._toolLabels(impossible))} cannot be put in a PGL container{licensed}. {where}, choose or set up an action runner on another computer, such as this one."
-        wanted = [tool for tool in needed if tool not in self.ENVIRONMENT_TOOLS]
-        having = [name for name, entry in self.containers().items() if set(needed) <= set(entry["tools"])]
-        named = f" ({self._joinWords(repr(name) for name in having)} {'does' if len(having) == 1 else 'do'})" if having else ""
-        return f" {where}, set up an action runner whose container has {self._joinWords(self._toolLabels(wanted))}{named}."
 
     # =====================================================================
     @classmethod
@@ -3257,321 +3917,6 @@ esac
         return "cancelled" in result.stdout or "interrupted" in result.stdout
 
     # =====================================================================
-    # The containers
-    # =====================================================================
-    # Python in the container (image: its file), with the checkout in the current folder as PGL. Apptainer is found on the path, else
-    # Singularity, else loaded as an environment module (module load apptainer, or singularity). The cluster's environment is left out
-    # (--cleanenv: its modules' variables would reach the container's programs) but for what runs use, given with APPTAINERENV_; the
-    # home folder is there (Apptainer binds it), and scratch, the group's home, Oak and the job's local scratch are bound in.
-    # pgl_exec_python replaces the shell (a batch job's: Slurm's signals then reach the run).
-    _containerShell = r'''
-apptainer="$(command -v apptainer || command -v singularity)"
-if [ -z "$apptainer" ] && command -v module >/dev/null 2>&1; then
-    module load apptainer >/dev/null 2>&1 || module load singularity >/dev/null 2>&1
-    apptainer="$(command -v apptainer || command -v singularity)"
-fi
-pgl_container() {
-    [ -n "$apptainer" ] || { echo "Apptainer was not found (runs on a Slurm cluster run in a container): neither apptainer nor singularity is on the path, nor loaded with module load." >&2; exit 2; }
-    [ -f "$image" ] || { echo "The container $image is not there: run Setup (in the runner's settings)." >&2; exit 6; }
-    APPTAINER_BIND=""
-    # (the Run folder too, where ~/.pgl/runner points when it was moved: the home folder is bound, but not what a link in it points to)
-    runFolder=""; [ -L "${runner:-}" ] && runFolder="$(readlink -f "$runner")"
-    for dir in "$SCRATCH" "$GROUP_HOME" "$OAK" "$L_SCRATCH_JOB" "$runFolder"; do
-        [ -n "$dir" ] && [ -d "$dir" ] && APPTAINER_BIND="$APPTAINER_BIND${APPTAINER_BIND:+,}$dir"
-    done
-    export APPTAINER_BIND APPTAINERENV_PYTHONPATH="$PWD" APPTAINERENV_PYTHONUNBUFFERED=1 APPTAINERENV_PGL_RUNNER_CACHE_DIR="${SCRATCH:+$SCRATCH/pgl/cache}"
-    [ -n "$SCRATCH" ] || APPTAINERENV_PGL_RUNNER_CACHE_DIR="$runner/cache"
-    for name in SCRATCH GROUP_HOME OAK L_SCRATCH_JOB SLURM_JOB_ID SLURM_CPUS_PER_TASK SLURM_MEM_PER_NODE SLURMD_NODENAME SLURM_JOB_PARTITION SLURM_GPUS_ON_NODE SLURM_JOB_GPUS \
-            CUDA_VISIBLE_DEVICES PGL_NODE_FEATURES PGL_GPUS PGL_RUNNER_INUSE PGL_RUNNER_COMMIT PGL_RUNNER_ENVIRONMENT PGL_RUNNER_IMAGE_MARK; do
-        eval "value=\${$name:-}"
-        [ -n "$value" ] && export "APPTAINERENV_$name=$value"
-    done
-    [ -n "$L_SCRATCH_JOB" ] && export APPTAINERENV_TMPDIR="$L_SCRATCH_JOB"
-    # Apptainer's underlay, not its overlay: Sherlock's overlay (others' too) is fuse-overlayfs, which holds a file open for each file the container
-    # opens, and on the login nodes (256 open files a user's process) importing PGL runs it out ("Too many open files"). Given as a
-    # variable (the flag is deprecated): an Apptainer without it ignores the variable
-    export APPTAINER_UNDERLAY=1
-    # on a login node (no Slurm job), one thread for numerical libraries, which otherwise start one for each of its 128 CPUs
-    if [ -z "$SLURM_JOB_ID" ]; then export APPTAINERENV_OPENBLAS_NUM_THREADS=1 APPTAINERENV_OMP_NUM_THREADS=1 APPTAINERENV_MKL_NUM_THREADS=1; fi
-    # Singularity (not Apptainer) reads SINGULARITY_ and SINGULARITYENV_ variables instead: the same, under its names
-    case "$("$apptainer" --version 2>/dev/null)" in
-        apptainer*) ;;
-        *) for name in $(env | sed -n 's/^APPTAINER\([A-Za-z0-9_]*\)=.*/\1/p'); do eval "export SINGULARITY$name=\"\$APPTAINER$name\""; done;;
-    esac
-    return 0
-}
-pgl_python() { pgl_container && "$apptainer" exec --cleanenv "$image" /opt/pgl/bin/python "$@"; }
-pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" /opt/pgl/bin/python "$@"; }
-'''
-
-    # =====================================================================
-    @classmethod
-    def _codePrelude(cls, commit, container=None, **options):
-        """pglActionRunnerSSH's, with the container's image: images (the folder images are kept in on the cluster: the group's home,
-        else scratch, else the Run folder), imageName and image (its file), and pgl_python running Python in it (_containerShell)."""
-        name, tag = cls._image(commit, container)
-        return super()._codePrelude(commit) + 'images="${GROUP_HOME:+$GROUP_HOME/pgl/images}"; [ -n "$images" ] || images="${SCRATCH:+$SCRATCH/pgl/images}"; [ -n "$images" ] || images="$runner/images"\n' + f'imageName="{name}-{tag}"\n' + 'image="$images/$imageName.sif"\nenvName="$imageName"\n' + cls._containerShell
-
-    # =====================================================================
-    @classmethod
-    def containers(cls):
-        """The containers runs can run in, as CONTAINERS_FILE in this checkout lists them, in its order: {name: {"image", "label" (in its
-        images' tags; "" for none), "tools": the external tools it has (ENVIRONMENT_TOOLS, then those it lists)}}. The Make container
-        button in the runner settings (pglActionRunnerSettingsList.makeContainer) adds to it."""
-        try: entries = json.loads((Path(__file__).resolve().parents[1] / cls.CONTAINERS_FILE).read_text(encoding="utf-8"))["containers"]
-        except (OSError, ValueError, KeyError, TypeError): entries = []
-        containers = {}
-        for entry in entries:
-            if not isinstance(entry, dict) or not entry.get("name") or not entry.get("image"): continue
-            containers[entry["name"]] = {"image": entry["image"], "label": entry.get("label", ""), "tools": cls.ENVIRONMENT_TOOLS + tuple(tool for tool in entry.get("tools", []) if tool not in cls.ENVIRONMENT_TOOLS)}
-        return containers or {cls.DEFAULT_CONTAINER: {"image": "pgl-runner", "label": "", "tools": cls.ENVIRONMENT_TOOLS + ("afni",)}}
-
-    # =====================================================================
-    @classmethod
-    def containerTools(cls, container=None):
-        """The external tools container (a name containers() lists; None: DEFAULT_CONTAINER) has; only PGL's environment's if it is not listed."""
-        return cls.containers().get(container or cls.DEFAULT_CONTAINER, {}).get("tools", cls.ENVIRONMENT_TOOLS)
-
-    # =====================================================================
-    @classmethod
-    def _imageTools(cls, commit, container=None):
-        """The external tools the container's image for commit has, as it was built (an image built before container/containers.json has
-        no REMoDNaV: LEGACY_ENVIRONMENT_TOOLS); containerTools(container) if the image cannot be named."""
-        try: cls._image(commit, container)
-        except ValueError: return cls.containerTools(container)
-        return pglActionRunnerSlurm._imageToolsByCommit[commit].get(container or cls.DEFAULT_CONTAINER, cls.containerTools(container))
-
-    # =====================================================================
-    @classmethod
-    def _environmentDefinition(cls):
-        """This checkout's ENVIRONMENT_DEFINITION (scripts/makeEnvironments.py), loaded as a module: what names the images
-        (runnerImages()) and the tools container/Dockerfile can install (RUNNER_TOOLS)."""
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("_pglEnvironmentDefinition", Path(__file__).resolve().parents[1] / cls.ENVIRONMENT_DEFINITION)
-        definition = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(definition)
-        return definition
-
-    # =====================================================================
-    @classmethod
-    def _image(cls, commit, container=None):
-        """(name, tag) of the image of container (a name containers() lists; None: DEFAULT_CONTAINER) for commit: named as the workflow
-        that builds the images names them (scripts/makeEnvironments.py's runnerImages(), from CONTAINERS_FILE at commit). Raises
-        _pglImageNameError (a ValueError) if it cannot be named (e.g. a container added since commit)."""
-        container = container or cls.DEFAULT_CONTAINER
-        tags = pglActionRunnerSlurm._imageTags.get(commit)
-        if tags is None:
-            root = Path(__file__).resolve().parents[1]
-            try: images = cls._environmentDefinition().runnerImages(commit, root=root)
-            except (ValueError, OSError, ImportError, AttributeError, SyntaxError) as error: raise _pglImageNameError(str(error)) from error
-            tags = pglActionRunnerSlurm._imageTags[commit] = {image["container"]: (image["image"], image["tag"]) for image in images}
-            pglActionRunnerSlurm._imageToolsByCommit[commit] = {image["container"]: (cls.LEGACY_ENVIRONMENT_TOOLS if image.get("legacy") else cls.ENVIRONMENT_TOOLS) + tuple(image["tools"]) for image in images}
-        if container not in tags:
-            raise _pglImageNameError(f"Commit {commit[:7]} has no container {container!r} ({cls.CONTAINERS_FILE} there lists {', '.join(map(repr, tags)) or 'none'})"
-                             + (": commit and push it (Make container offers to), and GitHub builds it." if container in cls.containers() else "."))
-        return tags[container]
-
-    # =====================================================================
-    @classmethod
-    def registries(cls):
-        """The registries images are downloaded from, in the order they are tried: that of the GitHub account this checkout's remote is in
-        (the one its branch pushes to, else origin; e.g. ghcr.io/alice for github.com/alice/pgl), where the workflow builds them when
-        that is a fork, then PGL's own (IMAGE_REGISTRY), whose images a fork can use too (tags name what an image is built from, so the
-        same files give the same tag). Just IMAGE_REGISTRY when the remote is not on GitHub."""
-        if pglActionRunnerSlurm._registries is None:
-            repository = cls._githubRepository()
-            own = f"ghcr.io/{repository.split('/')[0].lower()}" if repository else None
-            pglActionRunnerSlurm._registries = list(dict.fromkeys([registry for registry in (own, cls.IMAGE_REGISTRY) if registry]))
-        return pglActionRunnerSlurm._registries
-
-    # =====================================================================
-    @classmethod
-    def _githubRepository(cls):
-        """owner/name of the GitHub repository this checkout's remote is (the one its branch pushes to, else origin; e.g. alice/pgl), or
-        None when it is not on GitHub. Where the images are built (IMAGE_WORKFLOW) and published (registries())."""
-        if pglActionRunnerSlurm._repository is None:
-            root = Path(__file__).resolve().parents[1]
-
-            def git(*arguments):
-                try: return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=15).stdout.strip()
-                except (OSError, subprocess.TimeoutExpired): return ""
-
-            upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-            remote = upstream.split("/", 1)[0] if "/" in upstream else "origin"
-            match = re.search(r"github\.com[:/]+([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$", git("remote", "get-url", remote))
-            pglActionRunnerSlurm._repository = f"{match.group(1)}/{match.group(2)}" if match else ""
-        return pglActionRunnerSlurm._repository or None
-
-    # =====================================================================
-    @classmethod
-    def _imageRegistry(cls, commit, container=None):
-        """The registry the container's image for commit is downloaded from: the first of registries() that has it (asked over HTTPS;
-        remembered once found), else the first (where it is built once the commit is pushed)."""
-        name, tag = cls._image(commit, container)
-        registries = cls.registries()
-        found = pglActionRunnerSlurm._imageRegistries.get((name, tag))
-        if found is not None: return found
-        for registry in registries:
-            if cls._publishedAt(f"{registry}/{name}:{tag}{cls.SIF_TAG_SUFFIX}") is True:
-                pglActionRunnerSlurm._imageRegistries[(name, tag)] = registry
-                return registry
-        return registries[0]
-
-    # =====================================================================
-    @classmethod
-    def _imageReference(cls, commit, container=None):
-        """Where the Apptainer image of the container for commit is published (downloaded with oras://): registry/name:tag-sif, in the
-        registry _imageRegistry() chooses."""
-        name, tag = cls._image(commit, container)
-        return f"{cls._imageRegistry(commit, container)}/{name}:{tag}{cls.SIF_TAG_SUFFIX}"
-
-    # =====================================================================
-    @classmethod
-    def _imagePublished(cls, commit, container=None):
-        """Whether the container's image for commit (_imageReference) can be downloaded without logging in (True), cannot (False: not
-        built yet, or its package is not public), or None if that cannot be told from here (e.g. no network)."""
-        return cls._publishedAt(cls._imageReference(commit, container))
-
-    # =====================================================================
-    @staticmethod
-    def _publishedAt(reference):
-        """Whether the image at reference (registry/name:tag) can be downloaded without logging in (True), cannot (False), or None if
-        that cannot be told from here. Asked of the registry over HTTPS."""
-        import urllib.error
-        import urllib.request
-        repository, _, tag = reference.rpartition(":")
-        registry, _, path = repository.partition("/")
-        accept = ("application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
-                  "application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json")
-        try:
-            with urllib.request.urlopen(f"https://{registry}/token?scope=repository:{path}:pull", timeout=15) as response: token = json.load(response)["token"]
-            request = urllib.request.Request(f"https://{registry}/v2/{path}/manifests/{tag}", method="HEAD", headers={"Authorization": f"Bearer {token}", "Accept": accept})
-            with urllib.request.urlopen(request, timeout=15): return True
-        except urllib.error.HTTPError as error:
-            return False if error.code in (401, 403, 404) else None
-        except (OSError, ValueError, KeyError):
-            return None
-
-    # =====================================================================
-    @staticmethod
-    def _githubJSON(path):
-        """GitHub's API answer to path (e.g. repos/alice/pgl/actions/runs), asked without logging in. Raises OSError or ValueError."""
-        import urllib.request
-        request = urllib.request.Request(f"https://api.github.com/{path}", headers={"Accept": "application/vnd.github+json", "User-Agent": "pgl"})
-        with urllib.request.urlopen(request, timeout=15) as response: return json.load(response)
-
-    # =====================================================================
-    @classmethod
-    def _imageBuild(cls, commit, container=None, since=None):
-        """GitHub's latest build of the container's image for commit: the newest run of the workflow that builds the images
-        (IMAGE_WORKFLOW, in _githubRepository()) at a commit that names that image as commit does (so that run built it, or is building
-        it), started (or last started again) after since (a time.time(); None: any). A dict: "state" ("queued", "building", "failed", "cancelled" or "built"),
-        "url" (the run's page), "minutes" (how long it has run, or ran), "step" (the step that failed, when it failed), "commit" (the
-        run's). None when there is none, or it cannot be told from here (no network, not on GitHub, GitHub's hourly limit on questions
-        asked without logging in). Never raises."""
-        from datetime import datetime, timezone
-        try:
-            repository = cls._githubRepository()
-            if repository is None: return None
-            image = cls._image(commit, container)
-            runs = cls._githubJSON(f"repos/{repository}/actions/workflows/{cls.IMAGE_WORKFLOW}/runs?per_page={cls.BUILD_RUNS}")["workflow_runs"]
-            definition, root = cls._environmentDefinition(), Path(__file__).resolve().parents[1]
-
-            def when(text): return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
-
-            for run in runs:
-                if since is not None and when(run.get("run_started_at") or run["created_at"]) < since - 60: continue
-                # the images that run's commit names (skipped: a commit not in this checkout, or one whose images cannot be named now)
-                try: named = {(each["image"], each["tag"]) for each in definition.runnerImages(run["head_sha"], root=root)}
-                except (ValueError, OSError): continue
-                if image not in named: continue
-                started = when(run.get("run_started_at") or run["created_at"])
-                ended = when(run["updated_at"]) if run["status"] == "completed" else time.time()
-                build = {"url": run["html_url"], "minutes": max(0, int((ended - started) / 60)), "step": None, "commit": run["head_sha"]}
-                if run["status"] != "completed": build["state"] = "building" if run["status"] == "in_progress" else "queued"
-                elif run["conclusion"] == "success": build["state"] = "built"
-                elif run["conclusion"] in ("cancelled", "skipped"): build["state"] = "cancelled"
-                else:
-                    build["state"] = "failed"
-                    try: build["step"] = next((step["name"] for job in cls._githubJSON(run["jobs_url"].split("api.github.com/", 1)[1])["jobs"]
-                                               for step in job["steps"] if step.get("conclusion") == "failure"), None)
-                    except (OSError, ValueError, KeyError, IndexError): pass
-                return build
-            return None
-        except Exception:
-            return None
-
-    # =====================================================================
-    @classmethod
-    def _unpublishedReason(cls, commit, container=None, build=False):
-        """Why the container's image for commit cannot be downloaded, as (what happened: one short line, the details and what to do),
-        from GitHub's latest build of it (_imageBuild; build: that, when already asked)."""
-        container = container or cls.DEFAULT_CONTAINER
-        reference = cls._imageReference(commit, container)
-        build = cls._imageBuild(commit, container) if build is False else build
-        state = build and build["state"]
-        page = f" {build['url']}" if build else ""
-        if state == "failed":
-            step = f" at its step {build['step']!r}" if build["step"] else ""
-            return (f"GitHub could not build the {container} container: its build failed{step}.",
-                    f"The build of commit {build['commit'][:7]} stopped after {build['minutes']} min; its log says why:{page}. "
-                    f"Once the fix is pushed, GitHub builds it again; then run Setup again. ({reference})")
-        if state == "building":
-            return (f"GitHub is still building the {container} container ({build['minutes']} min so far).",
-                    f"It takes about an hour, longer with FreeSurfer. Run Setup again once it is done:{page}")
-        if state == "queued":
-            return (f"GitHub's build of the {container} container has not started yet: it is waiting its turn.",
-                    f"It then takes about an hour, longer with FreeSurfer. Run Setup again once it is done:{page}")
-        if state == "cancelled":
-            return (f"GitHub's build of the {container} container was cancelled.",
-                    f"Run it again (Re-run jobs, on its page:{page}), then run Setup again.")
-        if state == "built":
-            return (f"GitHub built the {container} container, but it cannot be downloaded: its package is not public.",
-                    "On GitHub, open the package (the repository's Packages), Package settings, Change visibility: Public. "
-                    f"Once per package. Then run Setup again. ({reference})")
-        registries = cls.registries()
-        where = f" (looked for in {' and '.join(registries)})" if len(registries) > 1 else ""
-        return (f"The {container} container for commit {commit[:7]} has not been built.",
-                f"GitHub builds it (the Runner images workflow, in the repository's Actions) once the commit is pushed to GitHub; with FreeSurfer "
-                f"that takes an hour or more. In a fork of PGL, turn on Actions in it first (its Actions tab), once. After a container's first build, "
-                f"make its package public, once (on GitHub: the package's settings, Change visibility). Then run Setup again. ({reference}{where})")
-
-    # =====================================================================
-    @classmethod
-    def _unpublishedAdvice(cls, commit, container=None):
-        """What to do when the container's image for commit cannot be downloaded: what happened on its own line, then the details."""
-        happened, details = cls._unpublishedReason(commit, container)
-        return f"{happened}\n\n{details}"
-
-    # =====================================================================
-    @classmethod
-    def _pullScript(cls, commit, container=None):
-        """The job that downloads the container's image for commit ($1: where it is published) into the images folder, holding a lock
-        on it (someone downloading it meanwhile is waited for, and their image used), with Apptainer's working files in the job's local
-        scratch and its cache in scratch (removed after). Images no container uses now are removed by setup() (_removeUnusedImages)."""
-        return cls._codePrelude(commit, container=container) + r'''
-reference="$1"
-umask 002
-mkdir -p "$images" || exit 2
-pgl_lock "$images/.lock-$imageName" "downloading the container $imageName ($(date '+%Y-%m-%d %H:%M'))"
-if [ -f "$image" ]; then echo "The container is there: $image (downloaded meanwhile)."; exit 0; fi
-[ -n "$apptainer" ] || { echo "Apptainer was not found."; exit 2; }
-export APPTAINER_TMPDIR="${L_SCRATCH_JOB:-${SCRATCH:-$HOME}/pgl/apptainer-tmp}" APPTAINER_CACHEDIR="${SCRATCH:-$HOME}/pgl/apptainer-cache-${SLURM_JOB_ID:-$$}"
-mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
-echo "Downloading $reference into $image (on $(hostname)) ..."
-part="$images/$imageName.download.sif"
-"$apptainer" pull --force "$part" "oras://$reference"
-status=$?
-# once more, should the download have been cut off
-if [ "$status" -ne 0 ]; then echo "Trying once more (exit status $status) ..."; "$apptainer" pull --force "$part" "oras://$reference"; status=$?; fi
-rm -rf "$APPTAINER_CACHEDIR"
-if [ "$status" -ne 0 ]; then rm -f "$part"; echo "The download failed (exit status $status)."; exit 3; fi
-mv -f "$part" "$image" && chmod g+r "$image"
-echo "Downloaded: $image ($(du -h "$image" | cut -f1))"
-exit 0
-'''
-
-    # =====================================================================
     @classmethod
     def _slurmJob(cls, host, script, arguments, label, *, partition, time, cpus, memory, account="", qos="", onLogin=False):
         """Run a long script on the cluster as a Slurm batch job (login nodes are not for heavy work; partition, account and qos: ""
@@ -3664,130 +4009,51 @@ sbatch --parsable --job-name="pgl-$(basename "$job")" ${partition:+--partition="
         return cls._followSlurmJob(host, note.get("token"), note.get("jobID"), label, onLogin=bool(note.get("onLogin")))
 
     # =====================================================================
-    # Checking and setting up the cluster
+    # Setting up the cluster
     # =====================================================================
     @classmethod
     def setup(cls, host=None, settingsName=None, *, ask=True, partition=None, container=None, account="", qos="", loginPull=False, **options):
-        """Make or update on the cluster what runs need, without asking (each step is needed for runs, and nothing is installed on the
-        cluster itself; ask is accepted, as the other runners' setup() takes it, but not used): this computer's latest commit (sent over
-        SSH) with its checkout; the container runs run in (container: a name containers() lists), downloaded as a Slurm batch job in
-        partition (with account and qos when given; login nodes are not for heavy work), or on the login node with loginPull (for a cluster
-        whose compute nodes cannot reach the internet), into the group's home (shared with the group), else scratch, else the home folder;
-        and, for the container with FreeSurfer, your FreeSurfer license, copied from this computer. Then verify(). Returns whether it is ready."""
-        host = cls._resolveHost(host, settingsName)
-        if host is None: return False
-        commit = cls._localCommit(warn=True)
-        if commit is None: return False
-        settingsName = cls._profileName(settingsName)
-        container, partition = container or cls.DEFAULT_CONTAINER, partition or cls.partition.default_value
-
-        def again():
-            return cls.verify(host, settingsName, partition=partition, container=container, account=account, qos=qos, **options)
-
-        try:
-            facts = cls._remoteFacts(host, commit, container=container)
-        except _pglImageNameError as error:
-            pglMessages.warning(str(error))
-            return False
-        except Exception as error:
-            pglMessages.warning(f"{host} could not be reached over SSH: {pglMessages.formatError(error)}. {cls._sshAdvice(host)}")
-            return False
-        if not (facts.get("commit") and facts.get("checkout")):
-            pglMessages.print(f"  Sending PGL (commit {commit[:7]}) to {cls._clusterName(host)}, where runs use it ({cls._runnerPath(facts, 'code')}) …")
-            problem = cls._readyCommit(host, commit, facts)
-            if problem is not None:
-                pglMessages.warning(problem)
-                return False
-        if not facts.get("image"):
-            if not facts.get("apptainer"):
-                pglMessages.warning(f"Apptainer was not found on {host}, so the container cannot be downloaded.\n\n"
-                                    "Neither apptainer nor singularity is on the path there, nor loaded with module load apptainer: ask the cluster's administrators how to run Apptainer.")
-                return again()
-            if cls._imagePublished(commit, container) is False:
-                pglMessages.warning(cls._unpublishedAdvice(commit, container))
-                return again()
-            pglMessages.print(f"  The {container} container goes in {facts.get('images')} on {cls._clusterName(host)}: downloading it takes a few minutes, longer with FreeSurfer"
-                              + (", on the login node." if loginPull else "."))
-            code = cls._slurmJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container)], f"Downloading the {container} container",
-                                 partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY, account=account, qos=qos, onLogin=loginPull)
-            if code is None: return False
-            if code != 0:
-                pglMessages.warning(f"The {container} container could not be downloaded on {host}: see the output above.")
-                return False
-        if "freesurfer" in cls.containerTools(container) and not facts.get("fsLicense"): cls._copyFreeSurferLicense(host)
-        cls._removeUnusedImages(host, commit, facts)
-        return again()
-
-    # =====================================================================
-    # Images no container uses now
-    # =====================================================================
-    # the name of an image file setup() downloads: <image>-<tag>.sif (the tag's last part a 12-digit hash), so nothing else is removed
-    IMAGE_FILE = re.compile(r"pgl-runner[a-z0-9-]*-[0-9a-f]{12}\.sif")
-
-    @classmethod
-    def _unusedImages(cls, commit, facts):
-        """The image files in the images folder on the cluster (facts' imageFiles, from _remoteFacts) that no container uses at commit:
-        older images of the containers in container/containers.json (each is a new image when what it is built from changes) and
-        images of containers no longer listed. [(file name, bytes, when modified: seconds since 1970)], oldest first; [] if it cannot be told."""
-        try:
-            cls._image(commit)
-            current = {f"{name}-{tag}.sif" for name, tag in pglActionRunnerSlurm._imageTags[commit].values()}
-        except ValueError:
-            return []
-        unused = []
-        for entry in facts.get("imageFiles", "").split():
-            name, _, rest = entry.partition(":")
-            size, _, modified = rest.partition(":")
-            if cls.IMAGE_FILE.fullmatch(name) and name not in current and size.isdigit() and modified.isdigit(): unused.append((name, int(size), int(modified)))
-        return sorted(unused, key=lambda item: item[2])
+        """pglActionRunnerContainer's setup(), the container downloaded as a Slurm batch job in partition (with account and qos when
+        given; login nodes are not for heavy work), or on the login node with loginPull (for a cluster whose compute nodes cannot reach
+        the internet), into the group's home (shared with the group), else scratch, else the Run folder. Returns whether it is ready."""
+        return super().setup(host, settingsName, ask=ask, container=container, partition=partition or cls.partition.default_value, account=account, qos=qos,
+                             loginPull=loginPull, **options)
 
     # =====================================================================
     @classmethod
-    def _removeUnusedImages(cls, host, commit, facts):
-        """Remove the images no container uses now (_unusedImages) that no run is using, without asking: a run marks its image in use
-        from when it is submitted (waiting in the queue too) until it ends, with a file <image>--<job> in <images>/.using (the run
-        removes it: PGL_RUNNER_IMAGE_MARK); a mark older than USING_DAYS no longer counts (a job killed before it could remove it, or
-        a run of a commit from before runs removed them), and is removed. Not while you have PGL jobs
-        in Slurm without a mark (submitted before runs made them), as one may need an older image. Says what it removed."""
-        unused = cls._unusedImages(commit, facts)
-        if not unused: return
-        marked = {entry.split("--", 1)[1] for entry in facts.get("imageUsing", "").split() if "--" in entry}
+    def _pullImage(cls, host, commit, container, facts, *, partition="", account="", qos="", loginPull=False, **options):
+        """Download the container's image (_pullScript) as a Slurm batch job, or on the login node with loginPull. Returns its exit status (None: not followed to its end)."""
+        pglMessages.print(f"  The {container} container goes in {facts.get('images')} on {cls._clusterName(host)}: downloading it takes a few minutes, longer with FreeSurfer"
+                          + (", on the login node." if loginPull else "."))
+        return cls._slurmJob(host, cls._pullScript(commit, container), [cls._imageReference(commit, container)], f"Downloading the {container} container",
+                             partition=partition, time=cls.PULL_TIME, cpus=cls.PULL_CPUS, memory=cls.PULL_MEMORY, account=account, qos=qos, onLogin=loginPull)
+
+    # =====================================================================
+    @classmethod
+    def _unmarkedRuns(cls, host, marked):
+        """PGL jobs waiting or running in Slurm without a mark that their image is in use (submitted before runs made them), as one may
+        need an older image: (whether Slurm could be asked, their names)."""
         states, _ = cls._slurmJobs(host)
-        unmarked = sorted(name for name, state in (states or {}).items() if name.startswith("pgl-run") and state.strip() in cls.SLURM_ACTIVE and name not in marked)
-        if states is None or unmarked:
-            pglMessages.print(f"  {len(unused)} container image(s) no container uses now are kept for now: " + (f"your PGL jobs {', '.join(unmarked)} may use one" if unmarked else "Slurm could not be asked whether your runs use one") + ". Setup removes them once they have ended.")
-            return
-        script = cls._codePrelude(commit) + f"days={cls.USING_DAYS}\n" + r'''
-cd "$images" || exit 2
-find .using -type f -mtime +"$days" -delete 2>/dev/null
-for f in "$@"; do
-    if [ -n "$(find .using -type f -name "${f%.sif}--*" 2>/dev/null | head -n 1)" ]; then echo "using $f"
-    elif rm -f -- "$f"; then echo "removed $f"; fi
-done
-'''
-        result = cls._remote(host, script, [name for name, _, _ in unused])
-        sizes = {name: size for name, size, _ in unused}
-        removed = [line.split(" ", 1)[1] for line in result.stdout.splitlines() if line.startswith("removed ")]
-        using = [line.split(" ", 1)[1] for line in result.stdout.splitlines() if line.startswith("using ")]
-        if removed: pglMessages.print(f"  Removed {len(removed)} container image(s) no container uses now ({sum(sizes.get(name, 0) for name in removed) / 1e9:.1f} GB): {', '.join(removed)}.")
-        if using: pglMessages.print(f"  Kept {', '.join(using)}: a run (yours or a groupmate's) is using it.")
-        if len(removed) + len(using) < len(unused): pglMessages.print(f"  Some could not be removed: {(result.stderr or '').strip() or 'no details'}")
+        if states is None: return False, []
+        return True, sorted(name for name, state in states.items() if name.startswith("pgl-run") and state.strip() in cls.SLURM_ACTIVE and name not in marked)
 
     # =====================================================================
     @classmethod
-    def _copyFreeSurferLicense(cls, host):
-        """Copy this computer's FreeSurfer license (pglFreeSurfer's license file) to the cluster, where runs read it (pglFreeSurfer.defaultLicenseFile there)."""
-        from .pglExternalTools import pglFreeSurfer
-        local = pglFreeSurfer().licenseFile()
-        if not local.is_file():
-            pglMessages.print(f"  FreeSurfer needs its license on {cls._clusterName(host)} ({pglFreeSurfer.defaultLicenseFile}), and this computer has none to copy ({local}). "
-                              "Register for one (free: surfer.nmr.mgh.harvard.edu/registration.html) and put it there.")
-            return
-        target = '"$HOME/' + pglFreeSurfer.defaultLicenseFile.removeprefix("~/") + '"'
-        script = f"license={shlex.quote(local.read_text(encoding='utf-8', errors='replace'))}\ntarget={target}\n" + 'mkdir -p "$(dirname "$target")" && (umask 077 && printf "%s" "$license" > "$target") && echo copied\n'
-        result = cls._remote(host, script)
-        if "copied" in result.stdout: pglMessages.print(f"  Copied your FreeSurfer license to {pglFreeSurfer.defaultLicenseFile} on {cls._clusterName(host)}.")
-        else: pglMessages.warning(f"Your FreeSurfer license could not be copied to {cls._clusterName(host)}: {(result.stderr or result.stdout).strip()}")
+    def _moreFactsScript(cls, host):
+        """Whether sbatch is there, and (at most every PARTITION_SECONDS) the partitions this user can use and the cluster's default."""
+        known = cls._partitions.get(host)
+        script = "command -v sbatch >/dev/null 2>&1 && echo slurm=yes\n"
+        if known is not None and time.monotonic() - known[1] < cls.PARTITION_SECONDS: return script
+        return script + 'echo "partitions=$(sinfo -h -o %R 2>/dev/null | sort -u | tr "\\n" " ")"\n' + 'echo "defaultPartition=$(sinfo -h -o %P 2>/dev/null | sed -n "s/[*]$//p" | head -n 1)"\n'
+
+    # =====================================================================
+    @classmethod
+    def _moreFacts(cls, host, facts):
+        """The partitions: as just listed (kept for PARTITION_SECONDS), else as listed before."""
+        if facts.get("partitions", "").strip(): cls._partitions[host] = ({"partitions": facts["partitions"], "defaultPartition": facts.get("defaultPartition", "")}, time.monotonic())
+        else:
+            known = cls._partitions.get(host)
+            if known is not None: facts.update(known[0])
 
     # =====================================================================
     # how busy a partition is (Slurm; "": the cluster's default), your jobs, and the space where the runner keeps things (scratch: the
@@ -3845,75 +4111,6 @@ exit 0
 
     # =====================================================================
     @classmethod
-    def _remoteFacts(cls, host, commit, container=None, **options):
-        """pglActionRunnerSSH's facts, and the cluster's: whether sbatch is there, the partitions this user can use and the default, Apptainer, the images
-        folder, whether the container's image is there (as env: what runs run with), and (for FreeSurfer) whether its license is there."""
-        from .pglExternalTools import pglFreeSurfer
-        container = container or cls.DEFAULT_CONTAINER
-        facts = super()._remoteFacts(host, commit)
-        license = '"$HOME/' + pglFreeSurfer.defaultLicenseFile.removeprefix("~/") + '"'
-        known = cls._partitions.get(host)
-        known = known[0] if known is not None and time.monotonic() - known[1] < cls.PARTITION_SECONDS else None
-        script = cls._codePrelude(commit, container=container) + f"license={license}\n" + r'''
-command -v sbatch >/dev/null 2>&1 && echo slurm=yes
-''' + ("" if known is not None else 'echo "partitions=$(sinfo -h -o %R 2>/dev/null | sort -u | tr "\\n" " ")"\n'
-                                       + 'echo "defaultPartition=$(sinfo -h -o %P 2>/dev/null | sed -n "s/[*]$//p" | head -n 1)"\n') + r'''
-echo "apptainer=$apptainer"
-echo "images=$images"
-[ -f "$image" ] && echo image=yes
-[ -f "$license" ] && echo fsLicense=yes
-# the images there (name:bytes:modified), for _unusedImages
-echo "imageFiles=$(cd "$images" 2>/dev/null && for f in *.sif; do [ -f "$f" ] && [ "${f%.download.sif}" = "$f" ] && stat -c '%n:%s:%Y' "$f"; done | tr '\n' ' ')"
-# and the marks of runs using them (<image>--<job>, see _removeUnusedImages)
-echo "imageUsing=$(ls "$images/.using" 2>/dev/null | tr '\n' ' ')"
-exit 0
-'''
-        result = cls._remote(host, script)
-        facts.pop("env", None)
-        for line in result.stdout.splitlines():
-            key, separator, value = line.partition("=")
-            if separator: facts[key.strip()] = value.strip()
-        if known is not None: facts.update(known)
-        elif facts.get("partitions", "").strip(): cls._partitions[host] = ({"partitions": facts["partitions"], "defaultPartition": facts.get("defaultPartition", "")}, time.monotonic())
-        facts["container"] = container
-        facts["containerTools"] = list(cls._imageTools(commit, container))
-        if facts.get("image"): facts["env"] = "yes"
-        return facts
-
-    # =====================================================================
-    @classmethod
-    def _missingEnvironmentWords(cls, facts):
-        return f"the {facts.get('container') or cls.DEFAULT_CONTAINER} container is not there yet"
-
-    # =====================================================================
-    @classmethod
-    def _environmentProblem(cls, commit, facts):
-        """Why runs of commit cannot run on the cluster yet (its container's image is not there), with what to do; or None."""
-        if facts.get("env"): return None
-        container = facts.get("container")
-        return f"The {container} container for commit {commit[:7]} is not there yet ({cls._imageReference(commit, container)}). Setup downloads it (in the action runner's settings)."
-
-    # =====================================================================
-    @classmethod
-    def _environmentChecks(cls, host, commit, facts, container=None, **options):
-        """verify()'s checks of what runs run in on the cluster: Apptainer, the container's image, and (with FreeSurfer) its license."""
-        from .pglExternalTools import pglFreeSurfer
-        container = container or cls.DEFAULT_CONTAINER
-        checks = [(bool(facts.get("apptainer")), "Apptainer", facts.get("apptainer") or "not found", None if facts.get("apptainer") else "Runs on a Slurm cluster run in a container with Apptainer (or Singularity): ask the cluster's administrators how to run it.")]
-        reference = cls._imageReference(commit, container)
-        if facts.get("image"): checks.append((True, "Container", f"{container} ({reference}) in {facts.get('images')}", None))
-        else:
-            if cls._imagePublished(commit, container) is False: checks.append((False, "Container", *cls._unpublishedReason(commit, container)))
-            else: checks.append((False, "Container", f"{container} ({reference}) is not on {cls._clusterName(host)} yet", "Setup downloads it (a few minutes, longer with FreeSurfer)."))
-        unused = cls._unusedImages(commit, facts)
-        if unused:
-            checks.append((None, "Old images", f"{len(unused)} container image(s) no container uses now ({sum(size for _, size, _ in unused) / 1e9:.1f} GB) in {facts.get('images')}", "Setup removes those no run is using."))
-        if "freesurfer" in cls.containerTools(container) and not facts.get("fsLicense"):
-            checks.append((None, "FreeSurfer license", f"{pglFreeSurfer.defaultLicenseFile} is not on {cls._clusterName(host)}", "Setup copies yours there (or set FreeSurfer's license in External tools)."))
-        return checks
-
-    # =====================================================================
-    @classmethod
     def _shellChecks(cls, host, commit, facts, partition=None, account="", qos="", **options):
         """pglActionRunnerSSH's checks, and Slurm's (the partition, when given; else the cluster's default), and DATA_NOTE (Sherlock: not
         for high-risk data)."""
@@ -3927,45 +4124,6 @@ exit 0
         else: checks.append((True, "Slurm", (f"the default partition, {default}" if default else "the default partition") + extra + (f" (yours: {', '.join(partitions)})" if partitions else ""), None))
         if cls.DATA_NOTE: checks.append((None, "Data", *cls.DATA_NOTE))
         return checks
-
-    # =====================================================================
-    @classmethod
-    def _foundChecks(cls, host, settingsName, facts, found):
-        """pglActionRunnerSSH's, with the tools the container does not have (containerTools) not counted as needed."""
-        container = facts.get("container") or cls.DEFAULT_CONTAINER
-        has = facts.get("containerTools") or cls.containerTools(container)
-        labels = {tool["label"]: tool["toolName"] for tool in (found or {}).get("tools", [])}
-        checks = []
-        for ok, what, detail, fix in super()._foundChecks(host, settingsName, facts, found):
-            toolName = next((name for label, name in labels.items() if what == label or what.startswith(f"{label} (")), None)
-            if ok is False and toolName is not None and toolName not in has:
-                other = next((name for name, entry in cls.containers().items() if toolName in entry["tools"] and name != container), None)
-                if toolName in cls.ENVIRONMENT_TOOLS: other = None
-                ok, fix = None, f"Not in the {container} container" + (f": choose {other} (Container, in the runner's settings) for it." if other else
-                                                                         " (built before it was part of PGL's environment: containers built from a newer commit have it)." if toolName in cls.ENVIRONMENT_TOOLS else ".")
-            checks.append((ok, what, detail, fix))
-        return checks
-
-    # =====================================================================
-    @staticmethod
-    def _toolInstaller(toolName, facts):
-        """Tools are not installed on the cluster: they come with the container."""
-        return None
-
-    # =====================================================================
-    @classmethod
-    def _toolAdvice(cls, toolName, facts):
-        container = facts.get("container") or cls.DEFAULT_CONTAINER
-        if toolName in (facts.get("containerTools") or cls.containerTools(container)):
-            return "It is in the container but did not work there: see why above" + (" (FreeSurfer needs its license there: Setup copies yours)" if toolName == "freesurfer" else "") + "."
-        if toolName in cls.ENVIRONMENT_TOOLS:
-            return (f"This {container} container was built before it was part of PGL's environment. Containers built from a newer commit have it "
-                    "(GitHub builds them once that commit is pushed; then Setup).")
-        other = next((name for name, entry in cls.containers().items() if toolName in entry["tools"]), None)
-        if other: return f"It is in the {other} container: choose it (Container, in the runner's settings), then Setup."
-        if toolName == "matlab": return f"It is not in PGL's containers ({', '.join(cls.containers())}): MATLAB is licensed. Runs that need it run elsewhere."
-        return f"It is not in PGL's containers ({', '.join(cls.containers())}): make one with it (Make container, in the action runner settings), or run elsewhere."
-
 
 ###########################################################################
 # A run on Stanford's Sherlock cluster: the Slurm runner, with Sherlock filled in
@@ -3996,6 +4154,77 @@ class pglActionRunnerSherlock(pglActionRunnerSlurm):
                 "key and SSH settings made there are the ones runs use.")
     DATA_NOTE = ("Sherlock is not approved for high-risk data (PHI)", "Run only on de-identified data.")
     partition = Unicode("normal", help="Slurm partition the job runs in (e.g. normal, or your group's)")
+
+
+###########################################################################
+# A run on another computer reached over SSH, in a container
+###########################################################################
+class pglActionRunnerSSHContainer(pglActionRunnerContainer):
+    """Run a saved pipeline on a session on another computer reached over SSH (as pglActionRunnerSSH does), in a container (Apptainer;
+    Linux), so nothing but Apptainer is installed there: the runner settings' Run in a container, for SSH. What runs need there is what
+    a Slurm cluster's runs need (pglActionRunnerContainer): this computer's latest commit with its checkout, and the container chosen
+    (containers()), which setup() downloads into the Run folder (~/.pgl/runner/images) as a job of its own there; tools come only with
+    the container. start() starts the run at once, as a process of its own there (nohup, so it goes on when the SSH connection ends):
+    the container, whose Python runs `python -m pgl.pglActionRunner run <runID>` from the commit's checkout, handed how to reach the
+    database (with a login of its own for the run, pglAccounts._createRunLogin) in a file only you can read, which it deletes as it
+    starts. Its output goes to ~/.pgl/runner/logs/run<runID>.log there; whether it is alive and Cancel go by its process, as for
+    pglActionRunnerSSH.
+
+    Example:
+        pglActionRunnerSSHContainer.setup("gru@luxardo.stanford.edu", settingsName="lagavulin", container="PGL with FreeSurfer")
+        pglActionRunnerSSHContainer(pipeline="GLM Pipeline", sessionID=31, host="gru@luxardo.stanford.edu", settingsName="lagavulin", container="PGL").start()
+    """
+    RUNNER = "sshContainer"
+
+    # =====================================================================
+    def _configuration(self, profile):
+        return {**super()._configuration(profile), "container": self.container}
+
+    # =====================================================================
+    def _runOptions(self):
+        return {"container": self.container}
+
+    # =====================================================================
+    def _launch(self, runID):
+        """Start the run there in its container, as a process of its own (nohup): runner/containerRun.sh runs Python in the container
+        (_containerShell) from the commit's checkout, its output to ~/.pgl/runner/logs/run<runID>.log, handed how to reach the database in
+        ~/.pgl/runner/logins/run<runID>.json (only its owner can read it), which the run deletes as it starts. Its image is marked in use
+        until it ends (see _removeUnusedImages)."""
+        connection = self._connectionFor(self.host, self.settingsName, runID=runID, requireRunLogin=True)
+        script = self._codePrelude(self._commit, container=self.container) + f"\nconnection={shlex.quote(connection)}\n" + r"""
+commit="$1"; runID="$2"; settingsName="$3"
+cd "$runner/code/$commit" || exit 3
+[ -n "$apptainer" ] || { echo "Apptainer was not found on $(hostname): run Setup (in the runner's settings)."; exit 2; }
+[ -f "$image" ] || { echo "The container $imageName is not there ($images): run Setup (in the runner's settings)."; exit 6; }
+touch "$runner/code/$commit"
+mkdir -p "$runner/logs"
+# the run's login (sent in this script over SSH, never on a command line); files of runs that never started are deleted after their logins expire
+mkdir -p "$runner/logins" && chmod 700 "$runner/logins"
+find "$runner/logins" -type f -mtime +15 -delete 2>/dev/null
+login="$runner/logins/run$runID.json"
+(umask 077 && printf '%s\n' "$connection" > "$login") || exit 4
+# the image is in use from now until the run ends, so Setup does not remove it (_removeUnusedImages)
+using="$images/.using/$imageName--run$runID"
+(umask 002 && mkdir -p "$images/.using" && touch "$using") || using=""
+export PGL_RUNNER_INUSE="$runner/inuse" PGL_RUNNER_COMMIT="$commit" PGL_RUNNER_ENVIRONMENT="$imageName" PGL_RUNNER_IMAGE_MARK="$using"
+# the script that runs a run in its container (the same for every run: written whole, then moved into place, as others may start runs meanwhile)
+cat > "$runner/containerRun.sh.$$" <<'PGL_RUN_END'
+#!/bin/sh
+# a pipeline run on another computer in its container (pglActionRunnerSSHContainer): runner image, then the run's arguments
+runner="$1"; image="$2"; shift 2
+cd "$runner/code/$PGL_RUNNER_COMMIT" || exit 3
+""" + self._containerShell + r"""
+pgl_exec_python -m pgl.pglActionRunner run "$@"
+PGL_RUN_END
+chmod +x "$runner/containerRun.sh.$$" && mv -f "$runner/containerRun.sh.$$" "$runner/containerRun.sh"
+log="$runner/logs/run$runID.log"
+nohup /bin/sh "$runner/containerRun.sh" "$runner" "$image" "$runID" --log "$log" ${settingsName:+--settingsName "$settingsName"} --connection "$login" > "$log" 2>&1 < /dev/null &
+echo "started $!"
+"""
+        result = self._remote(self.host, script, [self._commit, str(runID), self.settingsName or ""], timeout=120)
+        if result.returncode != 0 or "started" not in result.stdout:
+            raise RuntimeError(f"it did not start on {self.host}: {(result.stderr or result.stdout).strip() or f'exit status {result.returncode}'}")
+        pglMessages.print(f"Run {runID} started on {self.host} in the container {self.container}.")
 
 
 ###########################################################################
@@ -4400,6 +4629,8 @@ class pglActionRunnerSettings(pglTraitSettings):
     # =====================================================================
     def runnerClass(self):
         """The kind of runner these settings describe."""
+        # (SSH with Run in a container: in the container, pglActionRunnerSSHContainer)
+        if self.runsOn == self.SSH and self.runInContainer: return pglActionRunnerSSHContainer
         return {self.LOCAL: pglActionRunnerLocal, self.SSH: pglActionRunnerSSH, self.SHERLOCK: pglActionRunnerSherlock, self.SLURM: pglActionRunnerSlurm}[self.runsOn]
 
     # =====================================================================
@@ -4426,6 +4657,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         # (SSH with no computer given: the server of this runner's database)
         if self.runsOn != self.LOCAL: options["host"] = self.runnerHost(self._checkWith())
         if self.runsOn in self.CLUSTERS: options.update(partition=self.partition, timeLimit=self.timeLimit, cpus=self.cpus, memory=self.memory, container=self.container)
+        if self.runsOn == self.SSH and self.runInContainer: options["container"] = self.container
         if self.runsOn == self.SLURM: options.update(account=self.account, qos=self.qos, duo=self.duo)
         return self.runnerClass()(**{**options, **traits})
 
@@ -4434,12 +4666,13 @@ class pglActionRunnerSettings(pglTraitSettings):
         """What the runner's verify() and setup() also take (and its tool calls, the container): for a cluster, the partition and
         container; for Slurm, also the account, QOS and whether containers are downloaded on the login node."""
         if self.runsOn == self.SLURM: return {"partition": self.partition, "container": self.container, "account": self.account, "qos": self.qos, "loginPull": self.loginPull}
+        if self.runsOn == self.SSH and self.runInContainer: return {"container": self.container}
         return {"partition": self.partition, "container": self.container} if self.runsOn == self.SHERLOCK else {}
 
     # =====================================================================
     def _toolOptions(self):
         """What the runner's tool calls also take: for a cluster, the container (whose tools they are)."""
-        return {"container": self.container} if self.runsOn in self.CLUSTERS else {}
+        return {"container": self.container} if self.runsOn in self.CLUSTERS or (self.runsOn == self.SSH and self.runInContainer) else {}
 
     # =====================================================================
     def _checkWith(self):
@@ -4620,21 +4853,32 @@ class pglActionRunnerSettings(pglTraitSettings):
 
     # =====================================================================
     def _setupQuestions(self, host, ask):
-        """What a Setup over SSH needs permission for, asked (with ask) before its process starts, which cannot ask: Miniforge, when host
-        has no conda new enough to make the runs' environment (and it is not made yet), and where it goes. The options the process is
-        given ({"condaPrefix": folder}, or {}), or None if declined. When host cannot be asked now, {} (the process says why)."""
-        if self.runsOn != self.SSH: return {}
-        runnerClass = self.runnerClass()
+        """What a Setup on another computer needs permission for, asked (with ask) before its process starts, which cannot ask: letting
+        runs there log in by themselves to the server the database's files are on (a key made for them, added there; see
+        pglActionRunnerSSH._readyDatabaseKey), when they cannot yet; and, over SSH without a container, Miniforge, when host has no conda
+        new enough to make the runs' environment (and it is not made yet), and where it goes. The options the process is given
+        ({"databaseKey": True, "condaPrefix": folder}, or fewer), or None if Miniforge was declined. When host cannot be asked now, {} (the process says why)."""
+        if self.runsOn == self.LOCAL: return {}
+        runnerClass, options = self.runnerClass(), {}
         commit = runnerClass._localCommit()
         if commit is None: return {}
         pglMessages.print(f"Checking what {host} has …")
+        server = runnerClass._databaseServer(host, self._checkWith())
+        if server is not None and runnerClass._databaseKeyWorks(host, server[0]) is False:
+            place, (name, user, _) = runnerClass.PLACE_NAME or host.rpartition("@")[2], server
+            question = (f"Let runs on {place} log in to {name} as {user}?\n\nRuns there read the database's files on {name} over SSH, logging in by themselves "
+                        f"(no one is there to type a password), so they need a key: Setup makes one on {place} ({runnerClass.RUNS_KEY}, without a passphrase) and adds it "
+                        f"on {name} through this computer's own login there, so no password is asked for.\n\nAnyone who can log in as {host.rpartition('@')[0] or 'you'} on {place} "
+                        f"can then log in to {name} as {user}.")
+            if pglActionRunnerSSH._confirm(ask, question): options["databaseKey"] = True
+        if self.runsOn != self.SSH or self.runInContainer: return options
         try:
             facts = runnerClass._remoteFacts(host, commit)
         except Exception:
-            return {}
-        if facts.get("condaModern") or facts.get("env"): return {}
+            return options
+        if facts.get("condaModern") or facts.get("env"): return options
         folder = runnerClass._askMiniforge(ask, host, facts)
-        return {"condaPrefix": folder} if folder else None
+        return {**options, "condaPrefix": folder} if folder else None
 
     # =====================================================================
     def _followSetup(self, files):
@@ -4738,13 +4982,14 @@ class pglActionRunnerSettings(pglTraitSettings):
         return 0 if ready else 1
 
     # =====================================================================
-    def _setupHere(self, condaPrefix=None):
+    def _setupHere(self, condaPrefix=None, databaseKey=False):
         """Set up, in this process (what Setup's process does; see setup()): the runner's setup(), then its verify(), with what was asked
-        before it started (condaPrefix: where Miniforge goes, over SSH). Nothing is asked here (no one can answer): what needs permission
-        and was not given it is not done. Returns whether it is ready."""
+        before it started (databaseKey: let runs log in to the database's server; condaPrefix: where Miniforge goes, over SSH without a
+        container). Nothing is asked here (no one can answer): what needs permission and was not given it is not done. Returns whether it is ready."""
         settingsName = self._checkWith()
         if self.runsOn == self.LOCAL: return pglActionRunnerLocal.setup(settingsName)
-        options = {"condaPrefix": condaPrefix} if self.runsOn == self.SSH else {}
+        options = {"databaseKey": bool(databaseKey)}
+        if self.runnerClass() is pglActionRunnerSSH: options["condaPrefix"] = condaPrefix
         return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, ask=lambda *question: None, **options, **self._checkOptions())
 
     ################################################################
