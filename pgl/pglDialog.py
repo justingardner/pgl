@@ -589,7 +589,9 @@ class _pglRunOutputDialog(QDialog):
         self.copyButton.setToolTip("Copy everything shown above to the clipboard, as plain text")
         self.copyButton.clicked.connect(self._copyOutput)
         row.addWidget(self.copyButton)
-        self.closeButton = QPushButton("Close")
+        # Dismiss when closing it only stops showing it (closeAsks False, e.g. Setup, which goes on in a process of its own): it is just a message
+        self.closeButton = QPushButton("Close" if closeAsks else "Dismiss")
+        if not closeAsks: self.closeButton.setToolTip(f"Stop showing this window. {title} goes on in a process of its own; its button shows this window again while it runs")
         self.closeButton.setAutoDefault(False)
         self.closeButton.clicked.connect(self.close)
         row.addWidget(self.closeButton)

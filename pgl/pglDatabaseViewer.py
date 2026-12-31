@@ -1672,7 +1672,9 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     matched to runs, or the alignment scan (scanMode, one of scanModes(),
     the choices session.mri.print(show=...) takes); choosing sends scanModeChanged. Clicking a
     scan sends scanClicked with its index; double-clicking one sends
-    scansActivated with it and any other selected scans.
+    scansActivated with it and any other selected scans. The up and down
+    arrows move the selection to the previous or next scan, run or session,
+    as clicking it would (stepSelection).
     """
     selectionChanged = Signal(list)
     sessionClicked = Signal(object)
@@ -1693,6 +1695,8 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     scansActivated = Signal(list)
     scanModeChanged = Signal(str)
     HGAP, VGAP, ROOTGAP, MARGIN = 44, 10, 12, 18
+    # the boxes the up and down arrows step between, each kind among its own (stepSelection)
+    STEP_KINDS = (_pglScanBox, _pglRunBox, _pglCheckpointBox)
     # how often a running run's outline moves (its times count on with it)
     RUN_ANIMATION_MS = 90
 
@@ -1731,6 +1735,8 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         self.redrawing = False
         # the scans selected when the mouse was last pressed: the first click of a double-click may reduce the selection to one
         self.scansAtPress, self.lastPress = [], 0.0
+        # the key of the box last clicked or stepped to, which the up and down arrows step from (stepSelection)
+        self.stepFrom = None
         # a method rather than a lambda, so Qt drops the connection when the view is deleted
         self.scene().selectionChanged.connect(self.sceneSelectionChanged)
         # the top row of a session's runs (All sessions, and the scans column's menu) stays in view as they scroll
@@ -1771,6 +1777,8 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         super().mousePressEvent(event)
         box = self.itemAt(event.position().toPoint())
         if event.button() != Qt.LeftButton: return
+        # the box the up and down arrows step from (stepSelection)
+        if isinstance(box, self.STEP_KINDS): self.stepFrom = box.key
         if isinstance(box, _pglRunBox): self.runClicked.emit(box.runIndex)
         elif isinstance(box, _pglScanBox): self.scanClicked.emit(box.scanIndex)
         # a plain click selects a session and shows its details; Cmd-click adds to the selection
@@ -1809,6 +1817,57 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
             self.selectScans(scans)
             self.scansActivated.emit(list(scans))
         else: super().mouseDoubleClickEvent(event)
+
+    # =====================================================================
+    def keyPressEvent(self, event):
+        """The up and down arrows move the selection to the previous or next box of its kind (scan, run or session: stepSelection)
+        rather than scrolling; with nothing of those selected, they scroll as before."""
+        step = {Qt.Key_Up: -1, Qt.Key_Down: 1}.get(event.key())
+        if step is not None and not (event.modifiers() & ~Qt.KeypadModifier) and self.stepSelection(step):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    # =====================================================================
+    def stepSelection(self, step):
+        """Select the box of the same kind above (step -1) or below (step 1) the one last clicked (or stepped to), as clicking it
+        would: the previous or next scan or run of a session, or the session in the row above or below (in the nearest column,
+        so a checkpoint steps to the one beside it in that row). Scrolls it into view. False when no scan, run or session is selected."""
+        selected = [box for box in self.scene().selectedItems() if isinstance(box, self.STEP_KINDS)]
+        if not selected: return False
+        current = self.boxes.get(self.stepFrom) if self.stepFrom is not None else None
+        if current is None or current not in selected:
+            # from the selected box furthest in that direction
+            current = (max if step > 0 else min)(selected, key=lambda box: (box.pos().y(), box.pos().x()))
+        kind = next(kind for kind in self.STEP_KINDS if isinstance(current, kind))
+        here = current.pos()
+        # the nearest row in that direction, then the nearest column in it
+        candidates = [box for box in self.boxes.values() if isinstance(box, kind) and (box.pos().y() - here.y()) * step > 1]
+        if not candidates: return True
+        target = min(candidates, key=lambda box: (abs(box.pos().y() - here.y()), abs(box.pos().x() - here.x())))
+        self.redrawing = True
+        try:
+            self.scene().clearSelection()
+            target.setSelected(True)
+        finally:
+            self.redrawing = False
+        self.stepFrom = target.key
+        self.revealBox(target)
+        self.selectionChanged.emit(self.selectedKeys())
+        if isinstance(target, _pglScanBox): self.scanClicked.emit(target.scanIndex)
+        elif isinstance(target, _pglRunBox): self.runClicked.emit(target.runIndex)
+        else: self.sessionClicked.emit(target.sessionID)
+        return True
+
+    # =====================================================================
+    def revealBox(self, box):
+        """Scroll so box shows, below the items pinned to the top (pinTop), with a little room around it."""
+        self.ensureVisible(box, 8, self.VGAP)
+        top = self.mapFromScene(box.sceneBoundingRect().topLeft()).y()
+        covered = self.pinnedBottom * self.transform().m22() + self.VGAP
+        if top < covered:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() - int(covered - top))
 
     # =====================================================================
     def selectScans(self, scanIndices):
