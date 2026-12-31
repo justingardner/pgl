@@ -337,10 +337,16 @@ class pglActionRunner(HasTraits):
         if state in cls.ENDED: return state
         runnerClass = cls._runners.get(record["runner"], pglActionRunner)
         alive = runnerClass._alive(record)
-        if alive is False: return "lost"
+        # why it is lost, for _lostReason: its process ended (or, not started, ended before the run started in it), or it never started
+        if alive is False:
+            record["lostBecause"] = "ended"
+            return "lost"
         silence = record["silenceSeconds"] or 0
         # not started yet: its process alive (e.g. a batch job waiting in its queue), or within its kind's START_SECONDS
-        if state == "starting": return "starting" if alive or silence <= runnerClass.START_SECONDS else "lost"
+        if state == "starting":
+            if alive or silence <= runnerClass.START_SECONDS: return "starting"
+            record["lostBecause"] = "timeout"
+            return "lost"
         if silence > cls.SILENT_SECONDS: return "silent"
         return "cancelling" if record["cancelRequested"] else "running"
 
@@ -348,8 +354,31 @@ class pglActionRunner(HasTraits):
     @classmethod
     def _lostReason(cls, record):
         if record["state"] == "starting" and record.get("cancelRequested"): return "It was cancelled before it started."
-        if record["state"] == "starting": return f"Its process did not start within {cls._runners.get(record['runner'], pglActionRunner).START_SECONDS:.0f} s."
+        runnerClass = cls._runners.get(record["runner"], pglActionRunner)
+        if record["state"] == "starting" and record.get("lostBecause") == "ended": return runnerClass._endedBeforeStart(record)
+        if record["state"] == "starting": return f"Its process did not start within {runnerClass._durationText(runnerClass.START_SECONDS)}."
         return "Its process ended without saying how the run ended (it may have crashed, or been stopped)."
+
+    # =====================================================================
+    @classmethod
+    def _endedBeforeStart(cls, record):
+        """Why a run is lost whose process ended before the run started in it (_lostReason); kinds of runner say more (Sherlock: its log)."""
+        return "Its process ended before the run started in it (it may have failed as it started). Its log may say why."
+
+    # =====================================================================
+    @staticmethod
+    def _durationText(seconds):
+        """A length of time in words, in its largest whole unit that fits (3 days, 4 min, 30 s)."""
+        for unit, size in (("day", 86400), ("hour", 3600), ("min", 60)):
+            if seconds >= size and seconds % size == 0: return f"{seconds / size:.0f} {unit}" + ("s" if unit != "min" and seconds != size else "")
+        return f"{seconds:.0f} s"
+
+    # =====================================================================
+    @classmethod
+    def _logLocation(cls, record):
+        """Where the run's log is, on the computer it runs on: the path its process recorded as it started (logPath), else None
+        (kinds of runner that know it sooner say: pglActionRunnerSherlock)."""
+        return record.get("logPath")
 
     # =====================================================================
     # Where the process runs: subclasses
@@ -1285,10 +1314,11 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
     @classmethod
     def _readLog(cls, record, maxBytes=16000):
         """The end of the run's log, read on its computer over SSH; None if it cannot be."""
-        host = cls._recordConfiguration(record).get("host")
-        if not host or not record.get("logPath"): return None
+        host, location = cls._recordConfiguration(record).get("host"), cls._logLocation(record)
+        if not host or not location: return None
         try:
-            result = cls._remote(host, 'tail -c "$1" "$2"', [str(int(maxBytes)), record["logPath"]], timeout=20, interactive=False, raw=True)
+            # (a relative location is in the home folder there, where the command runs)
+            result = cls._remote(host, 'tail -c "$1" "$2"', [str(int(maxBytes)), location], timeout=20, interactive=False, raw=True)
         except Exception:
             return None
         return result.stdout if result.returncode == 0 else None
@@ -2237,6 +2267,31 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
         """The name of a run's batch job (pgl-run<runID>-<token>), or None if it has none."""
         token = pglActionRunner._recordConfiguration(record).get("job")
         return f"pgl-run{record['runID']}-{token}" if token else None
+
+    # =====================================================================
+    @classmethod
+    def _logLocation(cls, record):
+        """Where the run's log is on Sherlock: the path its process recorded as it started, else, once the run has ended (a job that
+        failed before the run started in it, whose log says why), its batch job's (_jobLog). Not before: Sherlock's login nodes are
+        not asked over and over for the log of a job still waiting."""
+        if record.get("logPath"): return record["logPath"]
+        return cls._jobLog(record) if record.get("state") in cls.ENDED else None
+
+    # =====================================================================
+    @classmethod
+    def _jobLog(cls, record):
+        """The run's batch job's output on Sherlock, relative to the home folder (_launch's ~/.pgl/runner/logs/run<runID>-<token>.log),
+        which Slurm writes from the moment the job starts; None for a run with no job."""
+        token = cls._recordConfiguration(record).get("job")
+        return f"{cls.REMOTE_HOME}/logs/run{record['runID']}-{token}.log" if token else None
+
+    # =====================================================================
+    @classmethod
+    def _endedBeforeStart(cls, record):
+        """Why a run is lost whose batch job ended before the run started in it: the job's log says."""
+        location = cls._jobLog(record)
+        where = f" Its log on Sherlock says why: {location if location.startswith('/') else '~/' + location} (shown under Log here)." if location else ""
+        return f"Its Slurm job ended before the run started in it: the job failed as it started, or was cancelled or stopped by Slurm.{where}"
 
     # =====================================================================
     def _launch(self, runID):

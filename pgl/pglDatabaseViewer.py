@@ -4560,7 +4560,8 @@ class _pglActionRunView(QWidget):
         self.errorText = QPlainTextEdit()
         self.errorText.setReadOnly(True)
         self.errorText.setFixedHeight(90)
-        self.errorText.setStyleSheet(f"QPlainTextEdit {{ border: 1px solid {self.ERRORCOLOR}; border-radius: 4px; color: #eaecef; }}")
+        # its text and background from the palette, as the log's: a fixed light text color could not be read on a light background
+        self.errorText.setStyleSheet(f"QPlainTextEdit {{ border: 1px solid {self.ERRORCOLOR}; border-radius: 4px; }}")
         layout.addWidget(self.errorText)
         self.logHeading = QLabel()
         layout.addWidget(self.logHeading)
@@ -4694,14 +4695,21 @@ class _pglActionRunView(QWidget):
         self.logHeading.setText(f"Log: read {age} ago" + ("" if ended else " (updates expected every 1–2 min)"))
 
     # =====================================================================
+    @staticmethod
+    def logLocation(record):
+        """Where the run's log is (pglActionRunner._logLocation of its kind of runner: e.g. a Sherlock job's, before the run started in it), or None."""
+        from .pglActionRunner import pglActionRunner
+        return pglActionRunner._runners.get(record["runner"], pglActionRunner)._logLocation(record)
+
+    # =====================================================================
     def readLog(self, record):
         """Read the run's log on a thread (showLog), one read at a time, from where it is fullest: the file it is written to, on this
         computer; else the copy stored in the database (pglActionRunner keeps one up to date while the run goes on, and stores the
         whole log as it ends: migration 0034), from any computer; else the file, on the computer it runs on (pglActionRunnerSSH, over
         SSH). Once the run has ended, all of it (a file up to FULLLOGBYTES), read once; while it goes on, the stored copy whenever a
         newer one is stored, or the file's end (RUNNINGLOGBYTES)."""
-        if self.readingLog or not record["logPath"]:
-            if not record["logPath"]: self.showLog(record["runID"], None, reading=False)
+        if self.readingLog or not self.logLocation(record):
+            if not self.logLocation(record): self.showLog(record["runID"], None, reading=False)
             return
         ended = record["condition"] not in _pglActionRunBox.ACTIVE
         if ended and self.fullLog == (record["runID"], record.get("logFileID")): return
@@ -4756,7 +4764,7 @@ class _pglActionRunView(QWidget):
         text, maxBytes, ended, storedAt = read if read is not None else (None, 0, False, None)
         log, whole = self.logLines(text, maxBytes)
         if log is not None and ended and whole: self.fullLog = (runID, self.record.get("logFileID") if storedAt else None)
-        where = os.path.basename(self.record["logPath"] or "") + (f" on {self.record['host']}" if self.record["runner"] != "local" else "")
+        where = os.path.basename(self.logLocation(self.record) or "") + (f" on {self.record['host']}" if self.record["runner"] != "local" else "")
         # the heading says how old what is shown is (showLogHeading, each second): a stored copy's age is from when it was stored
         self.logReadAt = (storedAt.timestamp() if hasattr(storedAt, "timestamp") else time.time(), ended) if log is not None else None
         if storedAt:
@@ -4765,7 +4773,7 @@ class _pglActionRunView(QWidget):
         else:
             detail = f"Its log ({where})" if whole else f"The end of its log ({where}; the last {maxBytes // 1024:,} KB)"
         self.showLogHeading()
-        self.logHeading.setToolTip(f"{detail}, scrolled to its last message.\n{self.record['logPath'] or ''}".rstrip())
+        self.logHeading.setToolTip(f"{detail}, scrolled to its last message.\n{self.logLocation(self.record) or ''}".rstrip())
         self.logHeading.setVisible(log is not None)
         self.logText.setVisible(log is not None)
         self.boxLayout.setStretch(self.boxLayout.count() - 1, 0 if log is not None else 1)
