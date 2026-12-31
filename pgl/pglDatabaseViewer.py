@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from .pglDatabase import pglDatabase
-from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglTraitsDialog
+from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglTextSize, _pglTextSizes, _pglTraitsDialog
 from .pglMessages import pglMessages
 from .pglPostgres import pglPostgres
 from .pglSerialize import pglSerialize
@@ -308,7 +308,7 @@ class _pglMoviePlayer(QWidget):
             self.buttons[name] = button
         # what is shown, in a fixed-width font and with numbers padded to fixed widths (formats), so the lines keep their length as it plays
         fixedFont = QFont(["Menlo", "Monaco", "monospace"])
-        fixedFont.setPixelSize(12)
+        fixedFont.setPixelSize(_pglTextSize(12))
         self.formats = self.fixedFormats()
         self.clock = QLabel()
         self.clock.setObjectName("factLabel")
@@ -528,7 +528,7 @@ class _pglShownMoviePlayer(QWidget):
         self.formats = self.fixedFormats()
 
         fixedFont = QFont(["Menlo", "Monaco", "monospace"])
-        fixedFont.setPixelSize(12)
+        fixedFont.setPixelSize(_pglTextSize(12))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(6)
@@ -756,7 +756,7 @@ class _pglFrameTimeline(QWidget):
         self.taskName = block.get("taskName")
         self.rows = block.get("rows") or self.makeRows()
         self.font = QFont(["Menlo", "Monaco", "monospace"])
-        self.font.setPixelSize(10)
+        self.font.setPixelSize(_pglTextSize(10))
         self.label = max(QFontMetrics(self.font).horizontalAdvance(row["label"]) for row in self.rows) + 12
         self.columns = None
         self.setMouseTracking(True)
@@ -1028,8 +1028,8 @@ class _pglBox(QGraphicsObject):
         painter.drawRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
 
         # title, details, and the label, dim at the right
-        titleFont = QFont(painter.font()); titleFont.setPixelSize(13); titleFont.setBold(True)
-        detailFont = QFont(painter.font()); detailFont.setPixelSize(12); detailFont.setBold(False)
+        titleFont = QFont(painter.font()); titleFont.setPixelSize(_pglTextSize(13)); titleFont.setBold(True)
+        detailFont = QFont(painter.font()); detailFont.setPixelSize(_pglTextSize(12)); detailFont.setBold(False)
         labelWidth = QFontMetrics(detailFont).horizontalAdvance(self.label)
         painter.setFont(titleFont); painter.setPen(QColor("#eaecef"))
         title = QFontMetrics(titleFont).elidedText(self.title, Qt.ElideRight, self.WIDTH - 28 - labelWidth)
@@ -1462,7 +1462,7 @@ class _pglBackBox(_pglBox):
         painter.setPen(Qt.NoPen); painter.setBrush(color)
         painter.drawPolygon(QPolygonF([QPointF(10, middle - 2), QPointF(16, middle - 6.5), QPointF(16, middle + 2.5)]))
 
-        font = QFont(painter.font()); font.setPixelSize(13); font.setBold(True)
+        font = QFont(painter.font()); font.setPixelSize(_pglTextSize(13)); font.setBold(True)
         painter.setFont(font); painter.setPen(color)
         title = QFontMetrics(font).elidedText(self.title, Qt.ElideRight, self.WIDTH - 48)
         painter.drawText(QRectF(36, 0, self.WIDTH - 48, self.HEIGHT), Qt.AlignLeft | Qt.AlignVCenter, title)
@@ -1535,7 +1535,7 @@ class _pglMenuBox(_pglBox):
         painter.setPen(QPen(QColor("#8b9099") if self.hovered else QColor(border), 1.2))
         painter.setBrush(QBrush(QColor(fill).lighter(140 if self.hovered else 100)))
         painter.drawRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
-        font = QFont(painter.font()); font.setPixelSize(13); font.setBold(True)
+        font = QFont(painter.font()); font.setPixelSize(_pglTextSize(13)); font.setBold(True)
         painter.setFont(font); painter.setPen(QColor("#eaecef"))
         painter.drawText(QRectF(14, 0, self.WIDTH - 40, self.HEIGHT), Qt.AlignLeft | Qt.AlignVCenter, self.title)
         # a small down-pointing triangle at the right
@@ -2645,8 +2645,8 @@ class _pglSlotBox(_pglBox):
             painter.setPen(QPen(QColor("#9aa0a6") if self.hovered else QColor("#6b7078"), 1.4, Qt.DashLine))
             painter.setBrush(QBrush(QColor("#1e1f22").lighter(160 if self.hovered else 100)))
             painter.drawRoundedRect(rect, self.RADIUS, self.RADIUS)
-            titleFont = QFont(painter.font()); titleFont.setPixelSize(13); titleFont.setBold(True)
-            detailFont = QFont(painter.font()); detailFont.setPixelSize(12); detailFont.setBold(False)
+            titleFont = QFont(painter.font()); titleFont.setPixelSize(_pglTextSize(13)); titleFont.setBold(True)
+            detailFont = QFont(painter.font()); detailFont.setPixelSize(_pglTextSize(12)); detailFont.setBold(False)
             painter.setFont(titleFont); painter.setPen(QColor("#9aa0a6"))
             painter.drawText(QRectF(12, 8, self.WIDTH - 24, 18), Qt.AlignLeft | Qt.AlignVCenter, self.title)
             painter.setFont(detailFont); painter.setPen(QColor("#7d838c"))
@@ -2680,7 +2680,7 @@ class _pglButtonBox(_pglBox):
         painter.setPen(QPen(QColor(border).lighter(130 if hovered else 100), 1.2))
         painter.setBrush(QBrush(QColor(fill).lighter(120 if hovered else 100)))
         painter.drawRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), 6, 6)
-        font = QFont(painter.font()); font.setPixelSize(13); font.setBold(True)
+        font = QFont(painter.font()); font.setPixelSize(_pglTextSize(13)); font.setBold(True)
         painter.setFont(font); painter.setPen(QColor("#ffffff"))
         painter.drawText(QRectF(0, 0, self.WIDTH, self.HEIGHT), Qt.AlignCenter, self.title)
 
@@ -2710,7 +2710,7 @@ class _pglAddBox(_pglBox):
         painter.setPen(QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap))
         painter.drawLine(QPointF(14, middle), QPointF(24, middle))
         painter.drawLine(QPointF(19, middle - 5), QPointF(19, middle + 5))
-        font = QFont(painter.font()); font.setPixelSize(13); font.setBold(True)
+        font = QFont(painter.font()); font.setPixelSize(_pglTextSize(13)); font.setBold(True)
         painter.setFont(font); painter.setPen(color)
         painter.drawText(QRectF(34, 0, self.WIDTH - 46, self.HEIGHT), Qt.AlignLeft | Qt.AlignVCenter, self.title)
 
@@ -3285,7 +3285,7 @@ class _pglStimulusViewer(QWidget):
         self.caption.setTextFormat(Qt.PlainText)
         self.caption.setTextInteractionFlags(Qt.TextSelectableByMouse)
         font = QFont(["Menlo", "Monaco", "monospace"])
-        font.setPixelSize(12)
+        font.setPixelSize(_pglTextSize(12))
         self.caption.setFont(font)
         shown = [trial for trial in trials if not trial["blank"]]
         self.widths = {"trial": len(str(max((trial["trialNum"] for trial in trials), default=0))),
@@ -3569,8 +3569,8 @@ class _pglNewNotebookDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         self.editButton = QPushButton(f"Edit in {editorName}")
-        self.editButton.setStyleSheet(f"QPushButton {{ background-color: {self.GREEN[0]}; border: 1px solid {self.GREEN[1]}; color: #ffffff; border-radius: 6px; padding: 8px 20px; font-size: 13px; font-weight: bold; }}"
-                                      f"QPushButton:hover {{ background-color: {self.GREEN[1]}; }} QPushButton:disabled {{ background-color: #2c2e32; border-color: #383b40; color: #8d9198; }}")
+        self.editButton.setStyleSheet(_pglTextSizes(f"QPushButton {{ background-color: {self.GREEN[0]}; border: 1px solid {self.GREEN[1]}; color: #ffffff; border-radius: 6px; padding: 8px 20px; font-size: 13px; font-weight: bold; }}"
+                                      f"QPushButton:hover {{ background-color: {self.GREEN[1]}; }} QPushButton:disabled {{ background-color: #2c2e32; border-color: #383b40; color: #8d9198; }}"))
         self.editButton.setDefault(True)
         self.editButton.clicked.connect(self.accept)
         layout.addWidget(self.editButton)
@@ -3784,7 +3784,7 @@ class _pglAccountsPage(QWidget):
         # while the tables are filled, their check boxes changing is not a change made here
         self.filling = False
         self.setObjectName("accountsPage")
-        self.setStyleSheet("""
+        self.setStyleSheet(_pglTextSizes("""
             QWidget#accountsPage { background-color: #1e1f22; }
             QLabel#accountsHeading { color: #ffffff; font-weight: bold; font-size: 14px; }
             QLabel#accountsNote { color: #9aa0a6; }
@@ -3792,7 +3792,7 @@ class _pglAccountsPage(QWidget):
             QTableWidget::item:selected { background-color: #2f4a7a; }
             QHeaderView::section { background-color: #26282c; color: #b4b9c0; border: none; border-right: 1px solid #3a3d42; padding: 4px; }
             QPushButton { min-width: 0px; padding: 5px 12px; }
-        """)
+        """))
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 12, 14, 12)
         self.stack = QStackedWidget()
@@ -4572,7 +4572,7 @@ class _pglActionRunView(QWidget):
         self.logText = QPlainTextEdit()
         self.logText.setReadOnly(True)
         self.logText.setLineWrapMode(QPlainTextEdit.NoWrap)
-        self.logText.setStyleSheet("font-family: Menlo, monospace; font-size: 11px;")
+        self.logText.setStyleSheet(_pglTextSizes("font-family: Menlo, monospace; font-size: 11px;"))
         self.logText.setMinimumHeight(140)
         layout.addWidget(self.logText, 1)
         # without a log, the details stay at the top (see showLog)
@@ -5116,7 +5116,7 @@ class pglDatabaseViewer(QDialog):
         self.resize(960, 640)
         # light text on dark for anything its style leaves to the palette, whatever the system's appearance
         self.setPalette(_pglTraitsDialog._darkPalette())
-        self.setStyleSheet(_pglTraitsDialog._darkStyle() + """
+        self.setStyleSheet(_pglTraitsDialog._darkStyle() + _pglTextSizes("""
             QWidget#databasePane { background-color: #26282c; }
             QWidget#databaseWorkspace { background-color: #1e1f22; }
             QLabel#paneTitle { color: #ffffff; font-size: 14px; font-weight: bold; }
@@ -5183,7 +5183,7 @@ class pglDatabaseViewer(QDialog):
             QToolButton:focus { border-color: #4a8cff; }
             QToolButton#copyBuffer { padding: 1px 8px; font-size: 13px; }
             QToolButton#copyBuffer:hover { background-color: #43464c; }
-        """)
+        """))
 
         self.topPane = QWidget()
         self.topPane.setObjectName("databasePane")
@@ -5209,7 +5209,7 @@ class pglDatabaseViewer(QDialog):
         self.networkLabel.setContentsMargins(10, 0, 0, 0)  # space after the divider's arrow
         self.networkLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         networkFont = QFont(self.networkLabel.font())
-        networkFont.setPixelSize(13)
+        networkFont.setPixelSize(_pglTextSize(13))
         try:
             networkFont.setFeature(QFont.Tag("tnum"), 1)  # same-width digits, so changing numbers stay in place
         except (AttributeError, TypeError):
@@ -7295,7 +7295,7 @@ class pglDatabaseViewer(QDialog):
                 elif code == "39": style.pop("color", None)
                 elif code in backgrounds: style["background-color"] = backgrounds[code]
                 elif code == "49": style.pop("background-color", None)
-        return '<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px; white-space: pre-wrap;">' + "".join(html) + "</pre>"
+        return _pglTextSizes('<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px; white-space: pre-wrap;">') + "".join(html) + "</pre>"
 
     # =====================================================================
     @staticmethod
@@ -7587,7 +7587,7 @@ class pglDatabaseViewer(QDialog):
         """A printout, without colors or header lines, as a tooltip (at most 45 lines)."""
         lines = [line for line in re.sub(r"\x1b\[[0-9;]*m", "", printout).strip("\n").splitlines() if not line.startswith("====")]
         if len(lines) > 45: lines = lines[:45] + ["…"]
-        return "<pre style='font-size: 11px;'>" + escape("\n".join(lines)) + "</pre>"
+        return _pglTextSizes("<pre style='font-size: 11px;'>") + escape("\n".join(lines)) + "</pre>"
 
     # =====================================================================
     @classmethod
@@ -7664,7 +7664,7 @@ class pglDatabaseViewer(QDialog):
                                  "movies": described.get("movies", []) if product is not None else [],
                                  "special": special and product is not None, "displayable": shown, "viewers": viewers,
                                  "madeFrom": described.get("madeFrom", []), "scans": described.get("scans", []), "use": described.get("use", []),
-                                 "tooltip": f"<b>{escape(described['label'])}</b><pre style='font-size: 11px;'>{escape(rows(described['facts']))}</pre>{what}"})
+                                 "tooltip": _pglTextSizes(f"<b>{escape(described['label'])}</b><pre style='font-size: 11px;'>{escape(rows(described['facts']))}</pre>{what}")})
             facts = entry.describe(session=session)
             code = entry.actionCode or {}
             entries.append({"index": index, "name": entry.actionName or "(unnamed action)", "succeeded": status == "SUCCESS", "status": status,
@@ -7672,7 +7672,7 @@ class pglDatabaseViewer(QDialog):
                             "runAt": runAt, "duration": entry.runDuration if status == "SUCCESS" or entry.runDuration else None, "facts": facts,
                             "actionCode": deepcopy(entry.actionCode), "actionSettings": deepcopy(entry.actionSettings),
                             "settingsPrinted": printed(lambda: session._printSettingsSummary(entry.actionSettings, emptyText="(No saved parameters)")),
-                            "tooltip": f"<b>#{index} {escape(entry.actionName or '')}</b><pre style='font-size: 11px;'>{escape(rows(facts))}</pre>Click for its details, parameters and products; double-click to show them with its products' figures",
+                            "tooltip": _pglTextSizes(f"<b>#{index} {escape(entry.actionName or '')}</b><pre style='font-size: 11px;'>{escape(rows(facts))}</pre>Click for its details, parameters and products; double-click to show them with its products' figures"),
                             "logs": logs, "products": products})
 
         # actions waiting to run (a checkpoint saved part way, e.g. a pipeline run that failed or was cancelled), after those that ran
@@ -9722,7 +9722,7 @@ class pglDatabaseViewer(QDialog):
         lines = formatted.rstrip("\n").split("\n")
         width = len(str(len(lines) + firstLine - 1))
         numbered = "\n".join(f'<span style="color: #6e7681;">{number:>{width}}</span>   {line}' for number, line in enumerate(lines, start=firstLine))
-        return f'<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px;">{numbered}</pre>'
+        return _pglTextSizes(f'<pre style="font-family: Menlo, Monaco, monospace; font-size: 12px;">{numbered}</pre>')
 
     # =====================================================================
     def openProductIn(self, button, target):
@@ -9806,7 +9806,7 @@ class pglDatabaseViewer(QDialog):
         layout.addWidget(code)
         # the pane widens to show about 100 columns of code (see displayView)
         font = QFont(["Menlo", "Monaco", "monospace"])
-        font.setPixelSize(12)
+        font.setPixelSize(_pglTextSize(12))
         return QFontMetrics(font).horizontalAdvance("0" * 106) + 16
 
     # =====================================================================

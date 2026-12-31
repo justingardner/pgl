@@ -29,6 +29,7 @@ from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
 from .pglMessages import pglMessages
+from .pglDialog import _pglTextSize, _pglTextSizes
 
 
 ################################################################################################
@@ -509,7 +510,7 @@ class _pglOscilloscopeDialog(QWidget):
 
         self.setWindowTitle(config.get("title") or "Oscilloscope")
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.setStyleSheet(f"""
+        self.setStyleSheet(_pglTextSizes(f"""
             QWidget {{ background: {self.BACKGROUND}; color: {self.TEXT}; font-size: 13px; }}
             QLabel#muted {{ color: {self.MUTED}; }}
             QComboBox, QPushButton {{ padding: 4px 12px; border: 1px solid {self.BORDER}; border-radius: 6px; background: {self.BUTTON}; color: {self.TEXT}; }}
@@ -526,7 +527,7 @@ class _pglOscilloscopeDialog(QWidget):
             QSlider::handle {{ background: {self.TEXT}; border: 1px solid #6b7078; border-radius: 7px; width: 14px; height: 14px; margin: -6px; }}
             QSlider::handle:disabled {{ background: #6b7078; border-color: {self.BORDER}; }}
             QToolTip {{ background: {self.PANEL}; color: {self.TEXT}; border: 1px solid {self.BORDER}; }}
-        """)
+        """))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
@@ -568,7 +569,7 @@ class _pglOscilloscopeDialog(QWidget):
         self.readout.setTextFormat(Qt.RichText)
         self.readout.setTextInteractionFlags(Qt.TextSelectableByMouse)
         fixed = QFontDatabase.systemFont(QFontDatabase.FixedFont)
-        fixed.setPointSizeF(max(10.0, fixed.pointSizeF() - 1))
+        fixed.setPointSizeF(_pglTextSize(max(10.0, fixed.pointSizeF() - 1)))
         self.readout.setFont(fixed)
         layout.addWidget(self.readout)
         self.status = QLabel("Starting the stream…")

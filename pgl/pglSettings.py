@@ -1933,6 +1933,36 @@ class pglSettingsManager:
 
     # ================================================================
     @classmethod
+    def getGeneralSettings(cls):
+        """
+        Get PGL's general settings (pglGeneralSettings: e.g. minimumTextSize, the smallest text its windows show): saved, or the
+        defaults until they are saved.
+        """
+        settings = pglGeneralSettings()
+        path = settings.saveDir()
+        if path.is_file():
+            try:
+                saved = pglGeneralSettings.load(filename=path)
+                if isinstance(saved, pglGeneralSettings): settings = saved
+            except Exception as error:
+                pglMessages.warning(f"Could not read the general settings {path} ({error}). Using the defaults.", level=1)
+        return settings
+
+    # ================================================================
+    @classmethod
+    def generalSettings(cls):
+        """
+        Edit PGL's general settings (the smallest text its windows show, ...) and save them if they changed. Cancel saves
+        nothing. Returns the settings (None if cancelled).
+        """
+        original = cls.getGeneralSettings()
+        modified = pglDialogs.traitsDialog(original)
+        if modified is None: return None
+        if not modified.equals(original) or not modified.saveDir().is_file(): modified.save()
+        return modified
+
+    # ================================================================
+    @classmethod
     def databaseViewerSettings(cls):
         """
         Edit how the database viewer looks for you (the colors of the QA marks on session boxes),
@@ -2511,8 +2541,11 @@ class pglTraitSettings(HasTraits, pglSerialize):
 
         return self.uuid == other.uuid
     
+    # traits shown (and printed) first, before those in class definition order, e.g. ("make",) to put a choice above name
+    firstTraits = ()
+
     def _getOrderedTraits(self):
-        """Return traits in class definition order."""
+        """Return traits in class definition order (base classes first), those named in firstTraits before them."""
         ordered = OrderedDict()
 
         # Walk MRO from base class to subclass
@@ -2521,6 +2554,8 @@ class pglTraitSettings(HasTraits, pglSerialize):
                 if isinstance(obj, TraitType):
                     ordered[name] = obj
 
+        for name in reversed(type(self).firstTraits):
+            if name in ordered: ordered.move_to_end(name, last=False)
         return ordered
 
     def print(self, all=False):
@@ -3164,6 +3199,26 @@ class pglDatabaseViewerSettings(pglTraitSettings):
     # ================================================================
     def save(self, filename=None, filesystem=None, filesystemPrefix=None):
         """Save the settings, in ~/.pgl/databaseViewer.json when filename is omitted."""
+        if filename is None: filename = self.saveDir()
+        return super().save(filename=filename, filesystem=filesystem, filesystemPrefix=filesystemPrefix)
+
+
+class pglGeneralSettings(pglTraitSettings):
+    """
+    PGL's general settings, for everything PGL shows you: the smallest text its windows show (minimumTextSize, pixels). Each
+    person's own, in ~/.pgl/general.json; pgl.generalSettings() edits them, pgl.getGeneralSettings() reads them.
+    """
+    dialogTitle = "General settings"
+    minimumTextSize = Int(14, min=10, max=32, section="Text", traitDisplayName="Minimum text size (pixels)", help="No text in PGL's windows (dialogs, the database viewer, the volume viewer, progress and output windows) is smaller than this; larger text stays as it is. Windows opened after a change use it")
+
+    # ================================================================
+    def saveDir(self):
+        """Return these settings' JSON path (~/.pgl/general.json)."""
+        return pglSettingsManager.getPGLSettingsDir() / "general.json"
+
+    # ================================================================
+    def save(self, filename=None, filesystem=None, filesystemPrefix=None):
+        """Save the settings, in ~/.pgl/general.json when filename is omitted."""
         if filename is None: filename = self.saveDir()
         return super().save(filename=filename, filesystem=filesystem, filesystemPrefix=filesystemPrefix)
 

@@ -52,7 +52,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QSlider, QSpacerItem, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglSidePanesSplitter, _pglTraitsDialog
+from .pglDialog import CenteredComboBox, _pglPaneSplitter, _pglSidePanesSplitter, _pglTextSize, _pglTextSizes, _pglTraitsDialog
 from .pglMessages import pglMessages
 
 
@@ -709,7 +709,7 @@ class _pglSliceView(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#111214"))
         if self.active: painter.setPen(QPen(QColor("#4a8cff"), 1)); painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
-        font = QFont(painter.font()); font.setPixelSize(12)
+        font = QFont(painter.font()); font.setPixelSize(_pglTextSize(12))
         painter.setFont(font)
         painter.setPen(QColor("#eaecef"))
         painter.drawText(QRectF(8, 2, self.width() - 16, self.TITLE), Qt.AlignLeft | Qt.AlignVCenter, self.title)
@@ -858,7 +858,7 @@ class _pgl3DCamera:
 
     # =====================================================================
     def paintTitle(self, painter):
-        font = QFont(painter.font()); font.setPixelSize(12); painter.setFont(font)
+        font = QFont(painter.font()); font.setPixelSize(_pglTextSize(12)); painter.setFont(font)
         painter.setPen(QColor("#eaecef"))
         painter.drawText(QRectF(8, 2, self.width() - 16, 20), Qt.AlignLeft | Qt.AlignVCenter, self.title)
         painter.setPen(QColor("#9aa0a6"))
@@ -881,7 +881,7 @@ class _pgl3DCamera:
             for a, b in (((0, cy, cz), (ex, cy, cz)), ((cx, 0, cz), (cx, ey, cz)), ((cx, cy, 0), (cx, cy, ez))):
                 painter.drawLine(self.project(a)[0], self.project(b)[0])
         if not self.showAxes: return
-        font = QFont(painter.font()); font.setPixelSize(12); font.setBold(True); painter.setFont(font); painter.setPen(QColor("#f0c674"))
+        font = QFont(painter.font()); font.setPixelSize(_pglTextSize(12)); font.setBold(True); painter.setFont(font); painter.setPen(QColor("#f0c674"))
         for letter, point in (("R", (ex * 1.08, ey / 2, ez / 2)), ("A", (ex / 2, ey * 1.08, ez / 2)), ("S", (ex / 2, ey / 2, ez * 1.08))):
             position = self.project(point)[0]
             painter.drawText(QRectF(position.x() - 10, position.y() - 8, 20, 16), Qt.AlignCenter, letter)
@@ -2227,7 +2227,7 @@ class _pglColorbar(QWidget):
             painter.setPen(QPen(QColor("#eaecef"), 2))
             if self.horizontal: painter.drawLine(QPointF(at, rect.top() - 3), QPointF(at, rect.bottom() + 3))
             else: painter.drawLine(QPointF(rect.left() - 3, at), QPointF(rect.right() + 3, at))
-        font = QFont(painter.font()); font.setPixelSize(11); painter.setFont(font)
+        font = QFont(painter.font()); font.setPixelSize(_pglTextSize(11)); painter.setFont(font)
         metrics = QFontMetrics(font)
         widest = 0
         for value in self.ticks():
@@ -2365,12 +2365,12 @@ class _pglMontageView(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#111214"))
-        font = QFont(painter.font()); font.setPixelSize(12); painter.setFont(font)
+        font = QFont(painter.font()); font.setPixelSize(_pglTextSize(12)); painter.setFont(font)
         painter.setPen(QColor("#eaecef"))
         painter.drawText(QRectF(8, 2, self.width() - 16, 20), Qt.AlignLeft | Qt.AlignVCenter, self.title)
         grid = self.layout()
         if grid is None: return
-        font.setPixelSize(10); painter.setFont(font)
+        font.setPixelSize(_pglTextSize(10)); painter.setFont(font)
         for index, image in enumerate(self.tiles):
             rect = self.tileRect(index, grid)
             painter.drawImage(rect, image)
@@ -3370,7 +3370,7 @@ class _pglROIHelp(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         text = QTextBrowser(); text.setObjectName("roiHelp"); text.setOpenExternalLinks(False)
-        text.setStyleSheet("QTextBrowser#roiHelp { background-color: #1e1f22; color: #dfe1e5; border: none; padding: 12px 16px; font-size: 13px; }")
+        text.setStyleSheet(_pglTextSizes("QTextBrowser#roiHelp { background-color: #1e1f22; color: #dfe1e5; border: none; padding: 12px 16px; font-size: 13px; }"))
         text.document().setDefaultStyleSheet("h2 { color: #eaecef; } h3 { color: #eaecef; margin-top: 14px; } code { color: #f0c674; } li { margin-bottom: 4px; }")
         text.setHtml(_ROI_HELP)
         layout.addWidget(text)
@@ -4188,7 +4188,7 @@ class pglVolumeViewer(QDialog):
     def buildInterface(self):
         # light text on dark for anything its style leaves to the palette, whatever the system's appearance
         self.setPalette(_pglTraitsDialog._darkPalette())
-        self.setStyleSheet(_pglTraitsDialog._darkStyle() + """
+        self.setStyleSheet(_pglTraitsDialog._darkStyle() + _pglTextSizes("""
             QDialog { background-color: #1e1f22; }
             QWidget#topBar, QWidget#controls, QWidget#infoBar { background-color: #26282c; }
             QWidget#topBar { border-bottom: 1px solid #3a3d42; }
@@ -4243,7 +4243,7 @@ class pglVolumeViewer(QDialog):
             QToolButton#paneTab { padding: 0; }
             QFrame#paneDivider { background-color: #3a3d42; }
             QFrame#paneDivider:hover { background-color: #4a4d53; }
-        """)
+        """))
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)

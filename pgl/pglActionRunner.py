@@ -2343,6 +2343,11 @@ class pglActionRunnerSherlock(pglActionRunnerSSH):
     PARTITION_SECONDS = 3600.0
     # registries(), once worked out; the registry each image was found in, by (name, tag) (see _imageRegistry)
     _registries = None
+    # the GitHub repository (owner/name) this checkout's remote is, once worked out ("" when it is not on GitHub; see _githubRepository)
+    _repository = None
+    # the workflow that builds the images (in the repository's Actions), and how many of its latest runs _imageBuild looks through
+    IMAGE_WORKFLOW = "runnerImages.yml"
+    BUILD_RUNS = 20
     _imageRegistries = {}
     # the tools of each container's image, by commit (see _imageTools)
     _imageToolsByCommit = {}
@@ -2670,6 +2675,17 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
         that is a fork, then PGL's own (IMAGE_REGISTRY), whose images a fork can use too (tags name what an image is built from, so the
         same files give the same tag). Just IMAGE_REGISTRY when the remote is not on GitHub."""
         if pglActionRunnerSherlock._registries is None:
+            repository = cls._githubRepository()
+            own = f"ghcr.io/{repository.split('/')[0].lower()}" if repository else None
+            pglActionRunnerSherlock._registries = list(dict.fromkeys([registry for registry in (own, cls.IMAGE_REGISTRY) if registry]))
+        return pglActionRunnerSherlock._registries
+
+    # =====================================================================
+    @classmethod
+    def _githubRepository(cls):
+        """owner/name of the GitHub repository this checkout's remote is (the one its branch pushes to, else origin; e.g. alice/pgl), or
+        None when it is not on GitHub. Where the images are built (IMAGE_WORKFLOW) and published (registries())."""
+        if pglActionRunnerSherlock._repository is None:
             root = Path(__file__).resolve().parents[1]
 
             def git(*arguments):
@@ -2678,10 +2694,9 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
 
             upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
             remote = upstream.split("/", 1)[0] if "/" in upstream else "origin"
-            match = re.search(r"github\.com[:/]+([A-Za-z0-9-]+)/", git("remote", "get-url", remote))
-            own = f"ghcr.io/{match.group(1).lower()}" if match else None
-            pglActionRunnerSherlock._registries = list(dict.fromkeys([registry for registry in (own, cls.IMAGE_REGISTRY) if registry]))
-        return pglActionRunnerSherlock._registries
+            match = re.search(r"github\.com[:/]+([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$", git("remote", "get-url", remote))
+            pglActionRunnerSherlock._repository = f"{match.group(1)}/{match.group(2)}" if match else ""
+        return pglActionRunnerSherlock._repository or None
 
     # =====================================================================
     @classmethod
@@ -2734,15 +2749,95 @@ pgl_exec_python() { pgl_container && exec "$apptainer" exec --cleanenv "$image" 
             return None
 
     # =====================================================================
+    @staticmethod
+    def _githubJSON(path):
+        """GitHub's API answer to path (e.g. repos/alice/pgl/actions/runs), asked without logging in. Raises OSError or ValueError."""
+        import urllib.request
+        request = urllib.request.Request(f"https://api.github.com/{path}", headers={"Accept": "application/vnd.github+json", "User-Agent": "pgl"})
+        with urllib.request.urlopen(request, timeout=15) as response: return json.load(response)
+
+    # =====================================================================
     @classmethod
-    def _unpublishedAdvice(cls, commit, container=None):
-        """What to do when the container's image for commit cannot be downloaded."""
+    def _imageBuild(cls, commit, container=None, since=None):
+        """GitHub's latest build of the container's image for commit: the newest run of the workflow that builds the images
+        (IMAGE_WORKFLOW, in _githubRepository()) at a commit that names that image as commit does (so that run built it, or is building
+        it), started (or last started again) after since (a time.time(); None: any). A dict: "state" ("queued", "building", "failed", "cancelled" or "built"),
+        "url" (the run's page), "minutes" (how long it has run, or ran), "step" (the step that failed, when it failed), "commit" (the
+        run's). None when there is none, or it cannot be told from here (no network, not on GitHub, GitHub's hourly limit on questions
+        asked without logging in). Never raises."""
+        from datetime import datetime, timezone
+        try:
+            repository = cls._githubRepository()
+            if repository is None: return None
+            image = cls._image(commit, container)
+            runs = cls._githubJSON(f"repos/{repository}/actions/workflows/{cls.IMAGE_WORKFLOW}/runs?per_page={cls.BUILD_RUNS}")["workflow_runs"]
+            definition, root = cls._environmentDefinition(), Path(__file__).resolve().parents[1]
+
+            def when(text): return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+
+            for run in runs:
+                if since is not None and when(run.get("run_started_at") or run["created_at"]) < since - 60: continue
+                # the images that run's commit names (skipped: a commit not in this checkout, or one whose images cannot be named now)
+                try: named = {(each["image"], each["tag"]) for each in definition.runnerImages(run["head_sha"], root=root)}
+                except (ValueError, OSError): continue
+                if image not in named: continue
+                started = when(run.get("run_started_at") or run["created_at"])
+                ended = when(run["updated_at"]) if run["status"] == "completed" else time.time()
+                build = {"url": run["html_url"], "minutes": max(0, int((ended - started) / 60)), "step": None, "commit": run["head_sha"]}
+                if run["status"] != "completed": build["state"] = "building" if run["status"] == "in_progress" else "queued"
+                elif run["conclusion"] == "success": build["state"] = "built"
+                elif run["conclusion"] in ("cancelled", "skipped"): build["state"] = "cancelled"
+                else:
+                    build["state"] = "failed"
+                    try: build["step"] = next((step["name"] for job in cls._githubJSON(run["jobs_url"].split("api.github.com/", 1)[1])["jobs"]
+                                               for step in job["steps"] if step.get("conclusion") == "failure"), None)
+                    except (OSError, ValueError, KeyError, IndexError): pass
+                return build
+            return None
+        except Exception:
+            return None
+
+    # =====================================================================
+    @classmethod
+    def _unpublishedReason(cls, commit, container=None, build=False):
+        """Why the container's image for commit cannot be downloaded, as (what happened: one short line, the details and what to do),
+        from GitHub's latest build of it (_imageBuild; build: that, when already asked)."""
+        container = container or cls.DEFAULT_CONTAINER
+        reference = cls._imageReference(commit, container)
+        build = cls._imageBuild(commit, container) if build is False else build
+        state = build and build["state"]
+        page = f" {build['url']}" if build else ""
+        if state == "failed":
+            step = f" at its step {build['step']!r}" if build["step"] else ""
+            return (f"GitHub could not build the {container} container: its build failed{step}.",
+                    f"The build of commit {build['commit'][:7]} stopped after {build['minutes']} min; its log says why:{page}. "
+                    f"Once the fix is pushed, GitHub builds it again; then run Setup again. ({reference})")
+        if state == "building":
+            return (f"GitHub is still building the {container} container ({build['minutes']} min so far).",
+                    f"It takes about an hour, longer with FreeSurfer. Run Setup again once it is done:{page}")
+        if state == "queued":
+            return (f"GitHub's build of the {container} container has not started yet: it is waiting its turn.",
+                    f"It then takes about an hour, longer with FreeSurfer. Run Setup again once it is done:{page}")
+        if state == "cancelled":
+            return (f"GitHub's build of the {container} container was cancelled.",
+                    f"Run it again (Re-run jobs, on its page:{page}), then run Setup again.")
+        if state == "built":
+            return (f"GitHub built the {container} container, but it cannot be downloaded: its package is not public.",
+                    "On GitHub, open the package (the repository's Packages), Package settings, Change visibility: Public. "
+                    f"Once per package. Then run Setup again. ({reference})")
         registries = cls.registries()
         where = f" (looked for in {' and '.join(registries)})" if len(registries) > 1 else ""
-        return (f"The {container or cls.DEFAULT_CONTAINER} container for commit {commit[:7]} ({cls._imageReference(commit, container)}) cannot be downloaded yet{where}. "
-                "GitHub builds it (the Runner images workflow, in the repository's Actions) once the commit is pushed to GitHub; with FreeSurfer that takes an hour or more. "
-                "In a fork of PGL, turn on Actions in it first (its Actions tab), once. "
-                "After a container's first build, make its package public, once (on GitHub: the package's settings, Change visibility). Then run Setup again.")
+        return (f"The {container} container for commit {commit[:7]} has not been built.",
+                f"GitHub builds it (the Runner images workflow, in the repository's Actions) once the commit is pushed to GitHub; with FreeSurfer "
+                f"that takes an hour or more. In a fork of PGL, turn on Actions in it first (its Actions tab), once. After a container's first build, "
+                f"make its package public, once (on GitHub: the package's settings, Change visibility). Then run Setup again. ({reference}{where})")
+
+    # =====================================================================
+    @classmethod
+    def _unpublishedAdvice(cls, commit, container=None):
+        """What to do when the container's image for commit cannot be downloaded: what happened on its own line, then the details."""
+        happened, details = cls._unpublishedReason(commit, container)
+        return f"{happened}\n\n{details}"
 
     # =====================================================================
     @classmethod
@@ -3004,9 +3099,8 @@ exit 0
         reference = cls._imageReference(commit, container)
         if facts.get("image"): checks.append((True, "Container", f"{container} ({reference}) in {facts.get('images')}", None))
         else:
-            published = cls._imagePublished(commit, container)
-            checks.append((False, "Container", f"{container} ({reference}) is not on Sherlock yet",
-                           cls._unpublishedAdvice(commit, container) if published is False else "Setup downloads it (a Slurm job of a few minutes, longer with FreeSurfer)."))
+            if cls._imagePublished(commit, container) is False: checks.append((False, "Container", *cls._unpublishedReason(commit, container)))
+            else: checks.append((False, "Container", f"{container} ({reference}) is not on Sherlock yet", "Setup downloads it (a Slurm job of a few minutes, longer with FreeSurfer)."))
         unused = cls._unusedImages(commit, facts)
         if unused:
             checks.append((None, "Old images", f"{len(unused)} container image(s) no container uses now ({sum(size for _, size, _ in unused) / 1e9:.1f} GB) in {facts.get('images')}", "Setup removes those no run is using."))
@@ -3466,42 +3560,104 @@ class pglActionRunnerSettingsList(pglTraitSettings):
     # Make container
     # =====================================================================
     def makeContainer(self):
-        """Make a container runs on Sherlock can run in, with the external tools chosen in a dialog (pglContainerSettings; a problem
-        with the choices is said, and the dialog opens again as chosen), or replace one: given an existing container's name, it asks
-        whether to replace that container's tools with those chosen. A plan lists the steps, those done here and those left to
-        you; once confirmed, a window (pglDialogs.progress) shows each being done: the container is added to container/containers.json
-        in this checkout of PGL, that file alone is committed and pushed to GitHub, which builds the container
+        """Make a container runs on Sherlock can run in, or rebuild or change an existing one, as chosen in a dialog (pglContainerSettings:
+        a new container with its name, or an existing one, with the external tools in it; a problem with the choices is said, and the
+        dialog opens again as chosen). First, this checkout must be able to push to its GitHub repository (_pushRefused says what to do
+        when it cannot). A new container, or an existing one with other tools: a plan lists the steps, those done here and those left
+        to you; once confirmed, a window (pglDialogs.progress) shows each being done: the container is added to (or changed in)
+        container/containers.json in this checkout of PGL, that file alone is committed and pushed to GitHub, which builds the container
         (.github/workflows/runnerImages.yml, about an hour; longer with FreeSurfer), and the window waits for the build (closing it
-        stops only the waiting). Then, in Action runners, set up an action runner for Sherlock with it as its Container and press
-        Setup, which downloads it. Returns True when the containers changed (so the dialog lists the new one), else None."""
+        stops only the waiting). An existing container with the same tools is rebuilt (_rebuildContainer). Then, in Action runners, set
+        up an action runner for Sherlock with it as its Container and press Setup, which downloads it. Returns True when the containers
+        changed (so the dialog lists the new one), else None."""
         from .pglDialog import pglDialogs
+        sherlock = pglActionRunnerSherlock
+        root = Path(__file__).resolve().parents[1]
+        # GitHub builds a container once it is pushed: without permission to push there is nothing Make container can do
+        refused = self._pushRefused(root)
+        if refused is not None:
+            happened, details = refused
+            pglMessages.warning(f"{happened}\n\n{details}")
+            pglDialogs.alert(happened, "Make container", details=details, copyText=None)
+            return None
         chosen = pglContainerSettings()
         while True:
             chosen = pglDialogs.traitsDialog(chosen)
             if chosen is None: return None
-            name = " ".join(chosen.name.split())
             tools = [toolName for toolName in pglContainerSettings.installableTools() if getattr(chosen, f"{toolName}Tool", False)]
-            containers = pglActionRunnerSherlock.containers()
-            replacing = next((other for other in containers if other.casefold() == name.casefold()), None) if name else None
-            if replacing is not None:
-                def toolText(names): return pglActionRunner._joinWords(pglActionRunner._toolLabels([tool for tool in names if tool not in pglActionRunnerSherlock.ENVIRONMENT_TOOLS])) or "no other external tools"
-                details = (f"There is a container named {replacing!r} already, with {toolText(containers[replacing]['tools'])}. Replace it with one with {toolText(tools)}?\n\n"
-                           "Until GitHub has built the new one and Setup has downloaded it, runs with the action runners that use it cannot start (they say to run Setup). "
-                           "Cancel opens Make container again, to choose another name.")
-                if pglDialogs.confirm(f"Replace the container {replacing!r}?", "Make container", details=details, confirmButtonText="Replace") is not True: continue
-                name = replacing
-            problem = self._containerProblem(name, tools, replacing=replacing)
+            containers = sherlock.containers()
+            existing = chosen.make == pglContainerSettings.EXISTING
+            name = chosen.existing if existing else " ".join(chosen.name.split())
+            if existing and name not in containers: problem = "Choose the container to rebuild or change."
+            elif existing and set(containers[name]["tools"]) | set(sherlock.ENVIRONMENT_TOOLS) == set(tools) | set(sherlock.ENVIRONMENT_TOOLS):
+                # the same tools: rebuild it (commit and push it, wait for its build, or run its build again)
+                return self._rebuildContainer(root, name, tools)
+            else: problem = self._containerProblem(name, tools, replacing=name if existing else None)
             if problem is None: break
             pglMessages.warning(f"The container was not made: {problem}")
             pglDialogs.alert("The container was not made", "Make container", details=f"{problem}\n\nMake container opens again with your choices, to change them.", copyText=None)
-        root = Path(__file__).resolve().parents[1]
+        replacing = name if existing else None
         plan = self._containerPlan(root, name, tools, replacing=replacing)
-        if pglDialogs.confirm(f"{'Replace' if replacing else 'Make'} the container {name!r}?", "Make container", details=plan["text"], confirmButtonText=plan["button"]) is not True:
-            pglMessages.print(f"The container {name!r} was not made.")
+        if pglDialogs.confirm(f"{'Change' if replacing else 'Make'} the container {name!r}?", "Make container", details=plan["text"], confirmButtonText=plan["button"]) is not True:
+            pglMessages.print(f"The container {name!r} was not {'changed' if replacing else 'made'}.")
             return None
-        pglDialogs.progress("Make container", f"{'Replacing' if replacing else 'Making'} the container {name!r}", lambda progress, stopRequested: self._makeContainerWork(root, name, tools, plan, progress, stopRequested),
+        pglDialogs.progress("Make container", f"{'Changing' if replacing else 'Making'} the container {name!r}", lambda progress, stopRequested: self._makeContainerWork(root, name, tools, plan, progress, stopRequested),
                             geometryKey="pglMakeContainerWindow")
         return True if plan["added"] else None
+
+    # =====================================================================
+    # what rebuilding a container offers, by where it is (_containerState): the button beside Cancel
+    REBUILD_ACTIONS = {"uncommitted": "Commit and push", "unpushed": "Push", "building": "Wait for the build", "queued": "Wait for the build",
+                       "failed": "Run the build again", "cancelled": "Run the build again"}
+
+    def _rebuildContainer(self, root, name, tools):
+        """Rebuild the existing container name (its tools unchanged), by where it is (_containerState): what happened is said with what
+        can be done next beside Cancel (REBUILD_ACTIONS: commit and push it, push it, wait for GitHub's build, or run a failed or
+        cancelled build again), which a window (pglDialogs.progress) then does, waiting for the build; built, or with nothing to do,
+        it only says so. Returns None (the containers listed do not change)."""
+        from .pglDialog import pglDialogs
+        state, happened, details, build = self._containerState(root, name)
+        pglMessages.print(f"\n{happened}\n\n{details}")
+        button = self.REBUILD_ACTIONS.get(state)
+        if button is None:
+            pglDialogs.alert(happened, "Make container", details=details, copyText=None)
+            return None
+        if pglDialogs.confirm(happened, "Make container", details=details, confirmButtonText=button) is not True:
+            pglMessages.print(f"The container {name!r} was not rebuilt.")
+            return None
+        plan = self._containerPlan(root, name, tools, replacing=name)
+        if state in ("uncommitted", "unpushed") and not plan["push"]:
+            happened = f"The container {name!r} cannot be {'committed and pushed' if state == 'uncommitted' else 'pushed'} from here: {plan['reason']}."
+            pglMessages.warning(happened)
+            pglDialogs.alert(happened, "Make container", copyText=None)
+            return None
+        since = None
+        if state in ("failed", "cancelled"):
+            since = time.time()
+            problem = self._rerunBuild(build)
+            if problem is not None:
+                happened = "GitHub's build could not be started again from here."
+                details = f"{problem}\n\nOpen the build's page and press Re-run jobs there: {build['url']}"
+                pglMessages.warning(f"{happened}\n\n{details}")
+                pglDialogs.alert(happened, "Make container", details=details, copyText=None)
+                return None
+            pglMessages.print(f"GitHub is building the container {name!r} again ({build['url']}).")
+        pglDialogs.progress("Make container", f"Rebuilding the container {name!r}", lambda progress, stopRequested: self._makeContainerWork(root, name, tools, plan, progress, stopRequested, change=False, since=since),
+                            geometryKey="pglMakeContainerWindow")
+        return None
+
+    # =====================================================================
+    @staticmethod
+    def _rerunBuild(build):
+        """Run GitHub's failed or cancelled build (_imageBuild's) again, with GitHub's command-line tool (gh run rerun, which needs its
+        login: gh auth login). Returns None once it is started, else why not."""
+        runID = build["url"].rstrip("/").rsplit("/", 1)[-1]
+        repository = pglActionRunnerSherlock._githubRepository()
+        if shutil.which("gh") is None: return "GitHub's command-line tool (gh) is not installed here."
+        try: result = subprocess.run(["gh", "run", "rerun", runID, "--repo", repository], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error: return f"gh run rerun did not finish: {pglMessages.formatError(error)}"
+        if result.returncode == 0: return None
+        return f"gh run rerun said: {(result.stderr or result.stdout).strip() or f'exit status {result.returncode}'} (gh auth login logs it in)."
 
     # =====================================================================
     @staticmethod
@@ -3512,7 +3668,7 @@ class pglActionRunnerSettingsList(pglTraitSettings):
         containers = sherlock.containers()
         if not name: return "Give it a name, e.g. PGL with eye tracking."
         same = next((other for other in containers if other.casefold() == name.casefold()), None)
-        if same is not None and same != replacing: return f"There is a container named {same!r} already: choose another name."
+        if same is not None and same != replacing: return f"There is a container named {same!r} already: choose another name, or choose An existing container to rebuild or change it."
         twin = next((other for other, entry in containers.items() if other != replacing and set(entry["tools"]) == set(sherlock.ENVIRONMENT_TOOLS) | set(tools)), None)
         if twin is not None: return f"The container {twin!r} has those tools already: in Action runners, choose it as an action runner's Container instead."
         if "neuropythy" in tools and "freesurfer" not in tools: return "Neuropythy needs FreeSurfer (it carries atlases from FreeSurfer's fsaverage): choose FreeSurfer too."
@@ -3532,10 +3688,74 @@ class pglActionRunnerSettingsList(pglTraitSettings):
     def _workflowURL(cls, root):
         """The page of the workflow that builds the containers (Runner images, in the GitHub repository's Actions), or None if the
         checkout's remote is not on GitHub."""
+        repository = pglActionRunnerSherlock._githubRepository()
+        return f"https://github.com/{repository}/actions/workflows/{pglActionRunnerSherlock.IMAGE_WORKFLOW}" if repository else None
+
+    # =====================================================================
+    @classmethod
+    def _containerState(cls, root, name):
+        """Where the container name (listed in CONTAINERS_FILE in this checkout, root) is, as (state, what happened: one short line, the
+        details and what to do, GitHub's build of it or None): state "uncommitted" (changed here, not committed), "unpushed" (committed,
+        not pushed), "published" (built: set up an action runner with it), "unnamed" (its image cannot be named), or that of GitHub's
+        build of it (_imageBuild: "failed", "building", "queued", "cancelled", "built" but not public), or "unbuilt" (no build of it)."""
+        sherlock = pglActionRunnerSherlock
+        relative = sherlock.CONTAINERS_FILE
+        tools = pglActionRunner._joinWords(pglActionRunner._toolLabels([tool for tool in sherlock.containers()[name]["tools"] if tool not in sherlock.ENVIRONMENT_TOOLS])) or "no other external tools"
+        listed = f"{relative} in this checkout ({root}) lists the container {name!r} with {tools}."
+        # its entry in that file here, as last committed, and on GitHub (the branch this checkout pushes to)
+        def entry(revision=None):
+            try: text = (root / relative).read_text(encoding="utf-8") if revision is None else cls._git(root, "show", f"{revision}:{relative}").stdout
+            except OSError: return None
+            try: return next((each for each in json.loads(text)["containers"] if each.get("name") == name), None)
+            except (ValueError, KeyError, TypeError): return None
+
+        here, committed = entry(), entry("HEAD")
+        if here != committed:
+            return ("uncommitted", f"The container {name!r} is changed here but not committed, so GitHub has not built it.",
+                    f"{listed} GitHub builds it once that file is committed and pushed: Commit and push does that, then waits for the build.", None)
+        if committed != entry("@{u}"):
+            return ("unpushed", f"The container {name!r} is committed here but not pushed, so GitHub has not built it.",
+                    f"{listed} GitHub builds it once it is pushed: Push does that, then waits for the build.", None)
+        commit = cls._git(root, "rev-parse", "HEAD").stdout.strip()
+        try: published = sherlock._imagePublished(commit, name)
+        except ValueError as error: return "unnamed", f"The container {name!r} cannot be named for commit {commit[:7]}.", str(error), None
+        if published is True:
+            return ("published", f"The container {name!r} is built, with those tools: there is nothing to rebuild.",
+                    f"{listed} In Action runners, choose it as a Sherlock action runner's Container and press Setup, which downloads it.", None)
+        build = sherlock._imageBuild(commit, name)
+        happened, details = sherlock._unpublishedReason(commit, name, build=build)
+        return (build["state"] if build else "unbuilt"), happened, f"{listed} {details}", build
+
+    # =====================================================================
+    @classmethod
+    def _pushRefused(cls, root):
+        """Why this checkout (root) cannot push to the GitHub repository its branch pushes to, as (what happened: one short line, the
+        details and the choices: a fork of PGL, or asking the repository's owner), or None if it can (or cannot be asked here: no
+        branch that pushes, which Make container's plan says). Asked with git push --dry-run, which uses the login a push would use,
+        is refused without permission to push, and pushes nothing."""
         upstream = cls._git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
-        remote = upstream.split("/", 1)[0] if "/" in upstream else "origin"
-        match = re.search(r"github\.com[:/]+([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?$", cls._git(root, "remote", "get-url", remote).stdout.strip())
-        return f"https://github.com/{match.group(1)}/{match.group(2)}/actions/workflows/runnerImages.yml" if match else None
+        if "/" not in upstream: return None
+        remote, branch = upstream.split("/", 1)
+        tried = cls._git(root, "push", "--dry-run", "--quiet", remote, f"HEAD:refs/heads/{branch}", timeout=60)
+        if tried.returncode == 0: return None
+        said = (tried.stderr or tried.stdout).strip()
+        # behind or diverged: allowed to push, which the plan deals with (pull first)
+        if "rejected" in said and ("non-fast-forward" in said or "fetch first" in said): return None
+        url = cls._git(root, "remote", "get-url", remote).stdout.strip()
+        repository = pglActionRunnerSherlock._githubRepository() or url
+        owner = repository.split("/")[0] if "/" in repository else "its owner"
+        loggedOut = any(text in said for text in ("could not read Username", "terminal prompts disabled", "Authentication failed", "Permission denied (publickey)"))
+        happened = (f"Git is not logged in to GitHub here, so it cannot push to {repository} to make a container."
+                    if loggedOut else f"You do not have permission to push to {repository}, so you cannot make a container there.")
+        lines = [f"GitHub builds a container once it is committed and pushed to PGL's repository, so Make container needs to push to {repository} "
+                 f"(the {remote} remote of this checkout, {root}). Git said: {said.splitlines()[-1] if said else 'nothing'}", ""]
+        if loggedOut: lines += [f"If you can push there, push once from a terminal (git -C {root} push), which logs git in, then press Make container again.", "", "If you cannot:"]
+        else: lines.append("Your choices:")
+        lines += [f"1. Make your own copy of PGL on GitHub (a fork: Fork, on github.com/{repository}), point this checkout at it "
+                  f"(git -C {root} remote set-url {remote} https://github.com/<your account>/pgl.git), and turn on Actions in it (its Actions tab). "
+                  "Make container then makes containers there, and Sherlock downloads them from your fork.",
+                  f"2. Ask the owner of {repository} ({owner} on GitHub) to give you permission to push to it, or to make the container for you."]
+        return happened, "\n".join(lines)
 
     # =====================================================================
     @classmethod
@@ -3598,11 +3818,15 @@ class pglActionRunnerSettingsList(pglTraitSettings):
     # how often, and how long at most, Make container's window asks whether GitHub has built the container
     BUILD_CHECK_SECONDS = 60
     BUILD_WAIT_HOURS = 4
+    # and how often it asks GitHub how the build is going (GitHub answers 60 questions an hour asked without logging in)
+    BUILD_STATE_SECONDS = 300
 
-    def _makeContainerWork(self, root, name, tools, plan, progress, stopRequested):
-        """Make container's steps, as its window (pglDialogs.progress) runs them: add the container to CONTAINERS_FILE; then, if the plan
-        says so, commit that file alone and push it, and wait for GitHub to build it (asking the registry every BUILD_CHECK_SECONDS,
-        at most BUILD_WAIT_HOURS; Cancel stops only the waiting). Returns (lines: what happened and what to do next, outcome)."""
+    def _makeContainerWork(self, root, name, tools, plan, progress, stopRequested, change=True, since=None):
+        """Make container's steps, as its window (pglDialogs.progress) runs them: add the container to CONTAINERS_FILE (change; False to
+        rebuild it as listed); then, if the plan says so, commit that file alone and push it (each only if not done yet), and wait for
+        GitHub to build it (asking the registry every BUILD_CHECK_SECONDS, at most BUILD_WAIT_HOURS; Cancel stops only the waiting),
+        stopping if GitHub's build of it started after since (a time.time(); None: the push, if pushed now, else any) fails. Returns
+        (lines: what happened and what to do next, outcome)."""
         sherlock = pglActionRunnerSherlock
         relative = sherlock.CONTAINERS_FILE
         path = root / relative
@@ -3610,37 +3834,56 @@ class pglActionRunnerSettingsList(pglTraitSettings):
         url = f" ({plan['url']})" if plan["url"] else ""
         toolText = ", ".join(tools) or "no tools besides PGL's environment"
         replacing = plan.get("replacing")
-        progress(0.0, 0.05, f"{'Replacing' if replacing else 'Adding'} {name!r} in {relative}")
-        try:
-            listing = json.loads(path.read_text(encoding="utf-8"))
-            existing = next((entry for entry in listing["containers"] if entry.get("name") == replacing), None) if replacing else None
-            # a container replaced keeps its image and label (what its images are named by), with the tools chosen
-            if existing is not None: existing["tools"] = tools
-            else: listing["containers"].append({"name": name, "image": "pgl-runner", "label": re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:40] or "custom", "tools": tools})
-            path.write_text(json.dumps(listing, indent=2) + "\n", encoding="utf-8")
-        except (OSError, ValueError, KeyError, AttributeError) as error:
-            return [f"The container was not made: {path} could not be read and changed ({pglMessages.formatError(error)}). Is this a checkout of PGL's repository?"], "failed"
-        plan["added"] = True
-        pglMessages.print(f"{'Replaced' if replacing else 'Added'} the container {name!r} ({toolText}) in {path}.")
+        # add it to (or change it in) that file, unless it is rebuilt as listed
+        if change:
+            progress(0.0, 0.05, f"{'Replacing' if replacing else 'Adding'} {name!r} in {relative}")
+            try:
+                listing = json.loads(path.read_text(encoding="utf-8"))
+                existing = next((entry for entry in listing["containers"] if entry.get("name") == replacing), None) if replacing else None
+                # a container replaced keeps its image and label (what its images are named by), with the tools chosen
+                if existing is not None: existing["tools"] = tools
+                else: listing["containers"].append({"name": name, "image": "pgl-runner", "label": re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:40] or "custom", "tools": tools})
+                path.write_text(json.dumps(listing, indent=2) + "\n", encoding="utf-8")
+            except (OSError, ValueError, KeyError, AttributeError) as error:
+                return [f"The container was not made: {path} could not be read and changed ({pglMessages.formatError(error)}). Is this a checkout of PGL's repository?"], "failed"
+            plan["added"] = True
+            pglMessages.print(f"{'Replaced' if replacing else 'Added'} the container {name!r} ({toolText}) in {path}.")
         manual = f"git -C {root} commit --only {relative} && git -C {root} push"
-        if not plan["push"]:
-            return [f"{'Replaced' if replacing else 'Added'} {name!r} in {relative}, but it was not committed: {plan['reason']}.", f"Next, commit and push it ({manual}); GitHub then builds it{url}.", *after], "done"
-        progress(0.05, 0.1, f"Committing {relative}")
-        committed = self._git(root, "commit", "--only", "-m", f"Runner containers: {name} ({toolText}), {'replaced' if replacing else 'made'} with Make container", "--", relative)
-        if committed.returncode != 0:
-            return [f"{relative} could not be committed: {(committed.stderr or committed.stdout).strip()}", f"Commit and push it yourself ({manual}); GitHub then builds it{url}.", *after], "failed"
+        # commit that file, if it is changed here
+        if self._git(root, "status", "--porcelain", "--", relative).stdout.strip():
+            if not plan["push"]:
+                return [f"{name!r} is {'changed' if replacing else 'added'} in {relative}, but it was not committed: {plan['reason']}.", f"Next, commit and push it ({manual}); GitHub then builds it{url}.", *after], "done"
+            progress(0.05, 0.1, f"Committing {relative}")
+            committed = self._git(root, "commit", "--only", "-m", f"Runner containers: {name} ({toolText}), {'replaced' if replacing else 'made'} with Make container", "--", relative)
+            if committed.returncode != 0:
+                return [f"{relative} could not be committed: {(committed.stderr or committed.stdout).strip()}", f"Commit and push it yourself ({manual}); GitHub then builds it{url}.", *after], "failed"
+            pglMessages.print(f"Committed {relative} as {self._git(root, 'rev-parse', '--short', 'HEAD').stdout.strip()}.")
         commit = self._git(root, "rev-parse", "HEAD").stdout.strip()
-        pglMessages.print(f"Committed {relative} as {commit[:7]}.")
-        progress(0.1, 0.15, f"Pushing commit {commit[:7]} to {plan['upstream']}")
-        pushed = self._git(root, "push", timeout=180)
-        if pushed.returncode != 0:
-            return [f"Commit {commit[:7]} (the container {name!r}) was made, but could not be pushed to {plan['upstream']}: {(pushed.stderr or pushed.stdout).strip()}",
-                    f"Push it (git -C {root} push); GitHub then builds it{url}.", *after], "failed"
-        pglMessages.print(f"Pushed commit {commit[:7]} to {plan['upstream']}: GitHub is building the container{url}.")
+        # and push it, if that commit is not on GitHub yet
+        pushedAt = None
+        if self._git(root, "rev-list", "@{u}..HEAD", "--", relative).stdout.strip():
+            if not plan["push"]:
+                return [f"{name!r} is committed, but it was not pushed: {plan['reason']}.", f"Next, push it (git -C {root} push); GitHub then builds it{url}.", *after], "done"
+            progress(0.1, 0.15, f"Pushing commit {commit[:7]} to {plan['upstream']}")
+            pushed = self._git(root, "push", timeout=180)
+            if pushed.returncode != 0:
+                return [f"Commit {commit[:7]} (the container {name!r}) was made, but could not be pushed to {plan['upstream']}: {(pushed.stderr or pushed.stdout).strip()}",
+                        f"Push it (git -C {root} push); GitHub then builds it{url}.", *after], "failed"
+            pushedAt = time.time()
+            pglMessages.print(f"Pushed commit {commit[:7]} to {plan['upstream']}: GitHub is building the container{url}.")
+        since = since if since is not None else pushedAt
         expected = 120.0 if "freesurfer" in tools else 60.0
         waiting = f"Waiting for GitHub to build it (about {'two hours' if expected > 60 else 'an hour'}; Cancel stops only the waiting, the build goes on)"
-        started = time.monotonic()
+        started, asked = time.monotonic(), None
         while True:
+            # GitHub's build of it (the run started by this push, or run again): a failed or cancelled one ends the waiting, saying so
+            if asked is None or time.monotonic() - asked >= self.BUILD_STATE_SECONDS:
+                asked = time.monotonic()
+                build = sherlock._imageBuild(commit, name, since=since)
+                if build is not None and build["state"] in ("failed", "cancelled"):
+                    happened, details = sherlock._unpublishedReason(commit, name, build=build)
+                    pglMessages.warning(f"{happened}\n\n{details}")
+                    return [happened, "", details], "failed"
             try: published = sherlock._imagePublished(commit, name)
             except Exception as error: published, why = None, pglMessages.formatError(error)
             else: why = "the registry could not be asked"
@@ -3790,8 +4033,8 @@ pglExternalToolsList = _externalToolsListClass()
 
 # =========================================================================
 def _containerSettingsClass():
-    """The class of Make container's dialog (pglContainerSettings, see pglActionRunnerSettingsList.makeContainer): the container's name
-    and a check for each external tool registered (pglExternalTool.registeredTools). Those of PGL's environment, which every container
+    """The class of Make container's dialog (pglContainerSettings, see pglActionRunnerSettingsList.makeContainer): a new container with
+    its name, or an existing one (choosing it checks its tools), and a check for each external tool registered (pglExternalTool.registeredTools). Those of PGL's environment, which every container
     has, are checked and cannot be changed; those container/Dockerfile cannot install (MATLAB, which is licensed, and FastSurfer, which
     PGL runs only on Apple-silicon Macs) cannot be chosen. Made once, as this module is imported, so the dialog's own process makes the
     same class."""
@@ -3804,15 +4047,38 @@ def _containerSettingsClass():
     # (none, where PGL is not a checkout of its repository: there is no Dockerfile to build from)
     try: installable = tuple(sherlock._environmentDefinition().RUNNER_TOOLS)
     except (OSError, ImportError, AttributeError, SyntaxError): installable = ()
-    namespace = {"__module__": __name__, "__qualname__": "pglContainerSettings", "okButtonLabel": "Create", "dialogTitle": "Make container",
-                 "__doc__": "Make container's choices: the container's name, and the external tools in it (see pglActionRunnerSettingsList.makeContainer).",
-                 "name": Unicode("", traitDisplayName="Name", help="The container's name, as an action runner's Container lists it (for Sherlock), e.g. PGL with eye tracking"),
-                 "installableTools": classmethod(lambda cls: installable)}
     # the tools, in three sections: those to choose from; those every container has (checked, fixed); those none can have
     tools = pglExternalTool.registeredTools()
     chosen = [name for name in tools if name in installable and name not in sherlock.ENVIRONMENT_TOOLS]
     always = [name for name in tools if name in sherlock.ENVIRONMENT_TOOLS]
     never = [name for name in tools if name not in chosen and name not in always]
+    # a new container, or an existing one (rebuilt with the same tools, or changed)
+    NEW, EXISTING = "A new container", "An existing container"
+
+    def existingChoices(self):
+        """The containers there are (pglActionRunnerSherlock.containers()), for the dialog's dropdown."""
+        return list(sherlock.containers())
+
+    def showTools(self, change):
+        """Choosing an existing container checks the tools it has (to change them, or rebuild it as it is)."""
+        if self.make != EXISTING: return
+        containers = sherlock.containers()
+        if self.existing not in containers:
+            if not containers: return
+            self.existing = next(iter(containers))
+        for toolName in chosen: setattr(self, f"{toolName}Tool", toolName in containers[self.existing]["tools"])
+
+    namespace = {"__module__": __name__, "__qualname__": "pglContainerSettings", "okButtonLabel": "Continue", "dialogTitle": "Make container",
+                 "__doc__": "Make container's choices: a new container with its name, or an existing one, and the external tools in it (see pglActionRunnerSettingsList.makeContainer).",
+                 "NEW": NEW, "EXISTING": EXISTING, "firstTraits": ("make",),
+                 "make": Enum([NEW, EXISTING], default_value=NEW, traitDisplayName="Make", help="A new container, with a name you give it; or an existing one, to rebuild it (with the same tools) or change its tools"),
+                 "name": Unicode("", traitDisplayName="Name", contingentOn="make", contingentValues=[NEW], contingentHide=True, help="The new container's name, as an action runner's Container lists it (for Sherlock), e.g. PGL with eye tracking"),
+                 "existing": Unicode("", choicesFunction="existingChoices", traitDisplayName="Container", contingentOn="make", contingentValues=[EXISTING], contingentHide=True,
+                                     help="The container to rebuild (keep its tools) or change (check other tools)"),
+                 "existingChoices": existingChoices, "_showTools": observe("make", "existing")(showTools),
+                 # the first container, so its dropdown has nothing to show as (none)
+                 "_existingDefault": default("existing")(lambda self: next(iter(sherlock.containers()), "")),
+                 "installableTools": classmethod(lambda cls: installable)}
     for names, section in ((chosen, "External tools"), (always, "In every container (PGL's environment)"), (never, "Not available")):
         for number, toolName in enumerate(names):
             label = tools[toolName].toolLabel or toolName

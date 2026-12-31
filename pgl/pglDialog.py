@@ -44,6 +44,43 @@ import re
 from copy import deepcopy
 
 #####################################################################
+# Text sizes: no text in PGL's windows is smaller than the general settings' Minimum text size
+#####################################################################
+# the minimum (pixels) once read, when, and how often it is read again (its file may change: pgl.generalSettings())
+_pglTextMinimum = {"size": None, "checked": 0.0}
+_PGL_TEXT_MINIMUM_SECONDS = 2.0
+
+
+def _pglMinimumTextSize():
+    """The smallest text PGL's windows show, in pixels: the general settings' minimumTextSize (pgl.generalSettings(), saved in
+    ~/.pgl/general.json; pglGeneralSettings), read again at most every _PGL_TEXT_MINIMUM_SECONDS. Everything that sizes text reads it
+    here, through _pglTextSize and _pglTextSizes."""
+    import time
+    now = time.monotonic()
+    if _pglTextMinimum["size"] is None or now - _pglTextMinimum["checked"] > _PGL_TEXT_MINIMUM_SECONDS:
+        _pglTextMinimum["checked"] = now
+        try:
+            from .pglSettings import pglSettingsManager
+            with pglMessages.collectWarnings(): _pglTextMinimum["size"] = int(pglSettingsManager.getGeneralSettings().minimumTextSize)
+        except Exception:
+            if _pglTextMinimum["size"] is None:
+                from .pglSettings import pglGeneralSettings
+                _pglTextMinimum["size"] = int(pglGeneralSettings.minimumTextSize.default_value)
+    return _pglTextMinimum["size"]
+
+
+def _pglTextSize(size):
+    """A text size (pixels, or points, which PGL's windows draw at the same size) raised to the minimum (_pglMinimumTextSize)."""
+    return max(size, _pglMinimumTextSize())
+
+
+def _pglTextSizes(styleSheet):
+    """A style sheet (or HTML) with each font size given in pixels raised to the minimum (_pglMinimumTextSize)."""
+    minimum = _pglMinimumTextSize()
+    return re.sub(r"(font-size:\s*)(\d+(?:\.\d+)?)px", lambda match: f"{match.group(1)}{max(float(match.group(2)), minimum):g}px", styleSheet)
+
+
+#####################################################################
 # Wrapping layout for compact trait controls
 #####################################################################
 from PySide6.QtWidgets import QLayout, QSpacerItem
@@ -480,7 +517,8 @@ class _pglRunOutputDialog(QDialog):
     its output only (the thread goes on until the program ends).
 
     Like a display's plot (_PlotWindow), it opens beside the dialog it was opened from: the dialog
-    slides to the right edge of the screen and this window fills the screen to its left; the
+    slides to the right edge of the screen and this window fills the screen to its left, as tall
+    as the dialog and level with it; the
     dialog slides back to the middle when the last such window closes.
 
     notice: shown above the output in bold green while it runs (e.g. "Check Duo on your phone").
@@ -523,7 +561,7 @@ class _pglRunOutputDialog(QDialog):
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
-        font.setPointSize(self.FONT_SIZE)
+        font.setPointSize(_pglTextSize(self.FONT_SIZE))
         self.output.setFont(font)
         self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.output.setStyleSheet(f"QPlainTextEdit {{ background-color: #26282c; color: {self.TEXT_COLOR}; border: 1px solid #3a3d42; }}")
@@ -623,8 +661,8 @@ class _pglRunOutputDialog(QDialog):
 
     # ================================================================
     def _placeBeside(self, parent):
-        """Slide parent's window to the right edge of its screen, and fill the screen to its left: its height, and as wide as there is
-        room (not wider than 1.6 times the height, on large screens)."""
+        """Slide parent's window to the right edge of its screen, and fill the screen to its left at that window's top and height (so
+        the two show as one height), as wide as there is room (not wider than 1.6 times the screen's height, on large screens)."""
         if parent is None: return
         owner = parent.window()
         screen = owner.screen() or self.screen()
@@ -635,8 +673,8 @@ class _pglRunOutputDialog(QDialog):
         frameWidth, frameHeight = self.frameGeometry().width() - self.width(), self.frameGeometry().height() - self.height()
         width = min(max(0, ownerLeft - screenRect.left() - gap), int(1.6 * screenRect.height()))
         minimum = self.minimumSizeHint().expandedTo(self.minimumSize())
-        self.resize(max(minimum.width(), 400, width - frameWidth), max(minimum.height(), screenRect.height() - frameHeight))
-        self.move(max(screenRect.left(), ownerLeft - gap - self.frameGeometry().width()), screenRect.top())
+        self.resize(max(minimum.width(), 400, width - frameWidth), max(minimum.height(), ownerRect.height() - frameHeight))
+        self.move(max(screenRect.left(), ownerLeft - gap - self.frameGeometry().width()), ownerRect.top())
 
     # ================================================================
     def _question(self, text):
@@ -730,7 +768,7 @@ class _pglRunOutputDialog(QDialog):
             box = QPlainTextEdit(commands.rstrip())
             box.setReadOnly(True)
             font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
-            font.setPointSize(self.FONT_SIZE - 1)
+            font.setPointSize(_pglTextSize(self.FONT_SIZE - 1))
             box.setFont(font)
             box.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
             box.setStyleSheet(f"QPlainTextEdit {{ background-color: #26282c; color: {self.TEXT_COLOR}; border: 1px solid #3a3d42; }}")
@@ -1412,6 +1450,8 @@ class _pglTraitsDialog(QDialog):
         """Return traits in class definition order (like getOrderedTraits)."""
         if obj is None:
             obj = self.settings
+        # settings order their own traits (pglTraitSettings._getOrderedTraits, with its firstTraits)
+        if callable(getattr(obj, "_getOrderedTraits", None)): return obj._getOrderedTraits()
         from collections import OrderedDict
         ordered = OrderedDict()
         # walk the MRO so subclass traits keep their definition order
@@ -4604,7 +4644,7 @@ class _pglTraitsDialog(QDialog):
     # =====================================================================
     @staticmethod
     def _darkStyle():
-        return """
+        return _pglTextSizes("""
         QDialog {
             background-color: #1e1f22;
         }
@@ -4881,7 +4921,7 @@ class _pglTraitsDialog(QDialog):
         }
         QWidget#multiSelectRow[focused="true"]:hover {
             background-color: #4a6fa0;
-        }        """
+        }        """)
     # ================================================================
     def _noneSpin(self, spin, trait, cast):
         """A number field for a trait that allows None: None is the spin box's lowest value, shown as "None" (or the
@@ -7010,7 +7050,7 @@ class pglLogWindow:
         if self._process is not None: return True
         if pglRemoteDialog._isRemote(): return False
         try:
-            self._process = subprocess.Popen([sys.executable, "-c", self._windowScript(), self.title, self.avoidScreen or "", "1" if self.onCancel else "0"], stdin=subprocess.PIPE,
+            self._process = subprocess.Popen([sys.executable, "-c", self._windowScript(), self.title, self.avoidScreen or "", "1" if self.onCancel else "0", str(_pglMinimumTextSize())], stdin=subprocess.PIPE,
                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as error:
             pglMessages.warning(f"Could not open the log window ({error}). Output is shown only here.", level=1)
@@ -7158,6 +7198,10 @@ import base64
 
 title, avoidScreen = sys.argv[1], sys.argv[2]
 cancellable = len(sys.argv) > 3 and sys.argv[3] == "1"
+# no text smaller than the general settings' minimum (pgl.generalSettings(); this program cannot read them itself)
+minimumTextSize = float(sys.argv[4]) if len(sys.argv) > 4 else 0
+def textSizes(styleSheet):
+    return re.sub(r"(font-size:\s*)(\d+(?:\.\d+)?)px", lambda match: f"{match.group(1)}{max(float(match.group(2)), minimumTextSize):g}px", styleSheet)
 app = QApplication([sys.argv[0]])
 # opened by a desktop app (PGL Launcher, see _pglDesktopApp): no Dock icon of its own on macOS,
 # since keeping that in the Dock would keep Python rather than the app
@@ -7204,7 +7248,7 @@ class LogWindow(QWidget):
 
 window = LogWindow()
 window.setWindowTitle(title)
-window.setStyleSheet(
+window.setStyleSheet(textSizes(
     "QWidget#logWindow { background-color: #1e1f22; }"
     "QTextEdit { background-color: #1e1f22; color: #eaecef; border: none; padding: 6px; }"
     "QWidget#buttonBar { background-color: #26282c; border-top: 1px solid #3a3d42; }"
@@ -7219,7 +7263,7 @@ window.setStyleSheet(
     "QPushButton#cancelButton { background-color: #34373c; border: 1px solid #e5534b; color: #ff7b72; }"
     "QPushButton#cancelButton:hover { background-color: #3f4247; }"
     "QPushButton#cancelButton:disabled { border-color: #3a3d42; color: #9aa0a6; }"
-)
+))
 window.setObjectName("logWindow")
 layout = QVBoxLayout(window)
 layout.setContentsMargins(0, 0, 0, 0)
@@ -7246,7 +7290,7 @@ view.setReadOnly(True)
 view.setAcceptRichText(False)
 view.document().setMaximumBlockCount(200000)
 font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
-font.setPointSize(12)
+font.setPointSize(int(max(12, minimumTextSize)))
 view.setFont(font)
 layout.addWidget(view, 1)
 
@@ -7562,7 +7606,7 @@ class _pglProgressWindow(QWidget):
         self.pending = ""
         self.setWindowTitle(title)
         self.setObjectName("progressWindow")
-        self.setStyleSheet("""
+        self.setStyleSheet(_pglTextSizes("""
             QWidget#progressWindow { background-color: #1e1f22; }
             QLabel { color: #d6d9de; font-size: 13px; }
             QLabel#progressHeading { color: #ffffff; font-size: 16px; font-weight: bold; }
@@ -7577,7 +7621,7 @@ class _pglProgressWindow(QWidget):
             QPushButton:hover { background-color: #43464c; }
             QPushButton:disabled { color: #6b7078; border-color: #44474d; }
             QPushButton#progressLink { background: transparent; border: none; color: #79c0ff; padding: 0; }
-        """)
+        """))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 18, 22, 16)
         layout.setSpacing(8)
@@ -7837,7 +7881,7 @@ class _pglAccessibilityDialog(QDialog):
 
         self.setWindowTitle("Keyboard access")
         self.setModal(True)
-        self.setStyleSheet("""
+        self.setStyleSheet(_pglTextSizes("""
             QDialog { background-color: #1e1f22; }
             QLabel { color: #d6d9de; font-size: 13px; }
             QLabel#accessTitle { color: #ffffff; font-size: 19px; font-weight: bold; }
@@ -7853,7 +7897,7 @@ class _pglAccessibilityDialog(QDialog):
             QPushButton#accessPrimary { background-color: #2f6fec; border-color: #2f6fec; color: #ffffff; }
             QPushButton#accessPrimary:hover { background-color: #4a8cff; }
             QPushButton#accessPrimary:disabled { background-color: #2b3a55; border-color: #2b3a55; color: #8a93a3; }
-        """)
+        """))
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(24, 22, 24, 18)
@@ -8562,6 +8606,8 @@ class pglDialogs:
             "details": details,
             "confirmButtonText": confirmButtonText,
             "copyText": copyText,
+            # the smallest text it shows (a separate program: it cannot read the general settings itself)
+            "minimumTextSize": _pglMinimumTextSize(),
         }
         # Only present when used, so existing requests are unchanged.
         if additionalButtons is not None: request["additionalButtons"] = additionalButtons
@@ -8666,6 +8712,7 @@ class pglDialogs:
         return r'''
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -8687,12 +8734,18 @@ app = QApplication.instance() or QApplication([])
 dialog = QDialog()
 dialog.setWindowTitle(request["title"])
 dialog.setSizeGripEnabled(True)
-dialog.setStyleSheet("""
+# no text smaller than the general settings' minimum (pgl.generalSettings(); sent with the request)
+minimumTextSize = request.get("minimumTextSize") or 0
+def textSizes(styleSheet):
+    return re.sub(r"(font-size:\s*)(\d+(?:\.\d+)?)px", lambda match: f"{match.group(1)}{max(float(match.group(2)), minimumTextSize):g}px", styleSheet)
+
+dialog.setStyleSheet(textSizes("""
     QDialog { background-color: #1e1f22; }
-    QLabel { color: #d6d9de; font-size: 13px; }
+    QLabel { color: #d6d9de; font-size: 15px; }
     QPlainTextEdit {
         background-color: #2b2d31;
         color: #eaecef;
+        font-size: 15px;
         border: 1px solid #3a3d42;
         border-radius: 6px;
         padding: 8px;
@@ -8721,7 +8774,7 @@ dialog.setStyleSheet("""
     QLineEdit:focus { border: 1px solid #4a8cff; }
     QLineEdit[invalid="true"] { border: 1px solid #e06c75; }
     QLabel#fieldError { color: #e06c75; font-size: 12px; }
-""")
+"""))
 
 layout = QVBoxLayout(dialog)
 layout.setContentsMargins(20, 20, 20, 16)
@@ -8744,10 +8797,13 @@ if hasDetails:
     detailsEditor = QPlainTextEdit()
     detailsEditor.setReadOnly(True)
     detailsEditor.setUndoRedoEnabled(False)
-    # alerts hold messages (long lines), so they wrap; other details keep their layout
-    isAlertRequest = request.get("alert", False) is True
-    detailsEditor.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth if isAlertRequest else QPlainTextEdit.LineWrapMode.NoWrap)
-    if not isAlertRequest: detailsEditor.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+    # wrapped to the box's width (its lines and blank lines kept); details laid out in columns (spaces lining them up, e.g. a
+    # table or commands) in a fixed-width font, so the columns still line up
+    detailsEditor.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+    if re.search(r"\S {2,}\S", request["details"] or ""):
+        fixedFont = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        fixedFont.setPixelSize(max(14, minimumTextSize))
+        detailsEditor.setFont(fixedFont)
     detailsEditor.setPlainText(request["details"])
     layout.addWidget(detailsEditor, 1)
 

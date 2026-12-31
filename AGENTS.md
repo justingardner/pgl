@@ -133,6 +133,22 @@
   an operation must stop, explain what went wrong, include a fix when known,
   and return cleanly. Reserve `level=1` for very minor issues that callers can
   safely ignore and where processing can continue.
+- Put what happened first in every warning, error and status message, as
+  one short line on its own, e.g. "GitHub could not build the PGL with
+  FreeSurfer container: its build failed at its step 'Build and publish'."
+  Then a blank line, then the details: why, where to look, and what to do.
+  When other text comes before that line (e.g. earlier output in the same
+  window or log), put a blank line before it too, so it stands apart.
+  Say what actually happened (failed, still running, never started, not
+  allowed) rather than a vague state such as "not ready", and check for it
+  when it can be found out (e.g. ask GitHub how a build went rather than
+  only noticing that its result is missing).
+- No text in PGL's windows is smaller than the general settings' Minimum
+  text size (`pgl.generalSettings()`, default 14 px; read only through
+  `pglDialog._pglMinimumTextSize()`). Pass every style sheet or HTML that
+  sets a font size in px through `_pglTextSizes(...)`, and every size given
+  to `setPixelSize`/`setPointSize` through `_pglTextSize(...)`. A program PGL
+  runs on its own (e.g. the confirm dialog's) gets the minimum passed to it.
 - Public API functions do not crash out. When one cannot do what it was
   asked (bad arguments, missing data, unreadable files, an unexpected
   error), it prints a `level=2` warning saying why (and the fix, when
