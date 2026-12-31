@@ -43,11 +43,11 @@ from threading import Thread
 
 import numpy as np
 
-from PySide6.QtCore import QByteArray, QDataStream, QEvent, QPoint, QPointF, QRect, QRectF, QSettings, Qt, QSignalBlocker, QTimer, Signal
+from PySide6.QtCore import QByteArray, QDataStream, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSettings, Qt, QSignalBlocker, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPolygonF, QShortcut, QTransform, qRgb
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
+    QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QSpacerItem, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -2630,6 +2630,22 @@ class _pglPaneDivider(QFrame):
         if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()): self.setPaneShown(not self.paneShown())
 
 
+class _pglArrowKeysFilter(QObject):
+    """Keeps the arrow keys the viewer's (pglVolumeViewer.arrowPressed) when a number box has the keyboard: its text field would take
+    Left and Right to move its typing cursor, so they did nothing in the viewer once a box (contrast, coordinates, ...) was clicked.
+    Left and Right go to the box only while its number is being typed (its text changed and not yet entered)."""
+
+    # =====================================================================
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.ShortcutOverride and event.key() in (Qt.Key_Left, Qt.Key_Right) and isinstance(watched, QAbstractSpinBox):
+            editor = watched.lineEdit()
+            if editor is None or not editor.isModified():
+                event.ignore()
+                return True
+        return False
+
+
+###########################################################################
 class _pglSliderRow(QWidget):
     """A labeled slider with a spin box beside it, kept in step: a position, frame or scan.
 
@@ -2884,11 +2900,22 @@ SELECTOR_WIDTH = 108
 SURFACE_COLORS = {"outlines": {"white": "#f6f435", "pial": "#ff2a2a"}, "surfaces": {"white": "#b5c3d3", "pial": "#b5c3d3"}}
 SURFACE_ROWS = (("outlines", "Slice outlines"), ("surfaces", "3D surfaces"))
 
+# what the arrow keys do (the settings dialog's Arrow keys), for each pair of them: move the cursor left/right, inferior/superior or
+# anterior/posterior (Right and Up toward R, S and A, the ends the views draw on screen right and up), step the active view's slice,
+# the scan or the frame; by step (voxels, slices, scans or frames), wrapping around at the ends when chosen. Kept between sessions.
+ARROW_ACTIONS = (("leftRight", "Shift left/right"), ("inferiorSuperior", "Shift inferior/superior"), ("anteriorPosterior", "Shift anterior/posterior"),
+                 ("slice", "Slice (the active view's)"), ("scan", "Scan"), ("frame", "Frame"))
+# the view whose slice each shift steps (it slices across that axis)
+ARROW_SHIFT_VIEWS = {"leftRight": "sagittal", "inferiorSuperior": "axial", "anteriorPosterior": "coronal"}
+ARROW_PAIRS = (("horizontal", "Left/right arrows"), ("vertical", "Up/down arrows"))
+ARROW_KEYS = {"horizontal": {"action": "frame", "step": 1, "wrap": False}, "vertical": {"action": "slice", "step": 1, "wrap": False}}
+ARROW_STEP_MAX = 100
+
 
 class _pglViewerSettings(QDialog):
     """The viewer's settings (the Settings button in the top bar), kept between sessions: the colors surfaces are drawn in by default
     (the white matter surface's and the pial surface's), for the slice outlines and for the 3D surfaces, each row with Apply giving
-    the viewer's surfaces of that row those colors."""
+    the viewer's surfaces of that row those colors; and what the arrow keys do (ARROW_ACTIONS), each pair with its step and Wrap."""
 
     # =====================================================================
     def __init__(self, viewer):
@@ -2917,12 +2944,36 @@ class _pglViewerSettings(QDialog):
             grid.addWidget(apply, row, 3)
         grid.setColumnStretch(4, 1)
         layout.addLayout(grid)
+        # what each pair of arrow keys does, by how much, and whether it wraps around at the ends (ARROW_ACTIONS)
+        title = QLabel("Arrow keys"); title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+        arrows = QGridLayout(); arrows.setHorizontalSpacing(14); arrows.setVerticalSpacing(8)
+        arrows.addWidget(QLabel("Step"), 0, 2, Qt.AlignCenter)
+        self.arrowControls = {}
+        for row, (pair, text) in enumerate(ARROW_PAIRS, start=1):
+            setting = viewer.arrowKeys[pair]
+            arrows.addWidget(QLabel(text), row, 0)
+            action = QComboBox()
+            for key, label in ARROW_ACTIONS: action.addItem(label, key)
+            action.setCurrentIndex(max(action.findData(setting["action"]), 0))
+            action.setToolTip(f"What the {text.lower()} do; Right and Up shift toward the right, superior and anterior")
+            action.currentIndexChanged.connect(lambda index, pair=pair, combo=action: viewer.setArrowKey(pair, action=combo.itemData(index)))
+            step = QSpinBox(); step.setRange(1, ARROW_STEP_MAX); step.setValue(setting["step"])
+            step.setToolTip("How far each press moves: voxels of the shown scan for a shift or a slice, or scans, or frames")
+            step.valueChanged.connect(lambda value, pair=pair: viewer.setArrowKey(pair, step=value))
+            wrap = QCheckBox("Wrap"); wrap.setChecked(setting["wrap"])
+            wrap.setToolTip("Past the last slice, scan or frame, go on from the first (and back from the first to the last)")
+            wrap.toggled.connect(lambda checked, pair=pair: viewer.setArrowKey(pair, wrap=checked))
+            arrows.addWidget(action, row, 1); arrows.addWidget(step, row, 2); arrows.addWidget(wrap, row, 3)
+            self.arrowControls[pair] = (action, step, wrap)
+        arrows.setColumnStretch(4, 1)
+        layout.addLayout(arrows)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         closeButton = QPushButton("Close"); closeButton.setAutoDefault(False); closeButton.clicked.connect(self.close)
         buttons.addWidget(closeButton)
         layout.addLayout(buttons)
-        self.resize(420, self.sizeHint().height())
+        self.resize(max(420, self.sizeHint().width()), self.sizeHint().height())
 
 
 ###########################################################################
@@ -3646,6 +3697,8 @@ class pglVolumeViewer(QDialog):
         # made (pglMRISurface.atDepth), the last few by (hemisphere, depth), and the depth of each the 3D view has, {key: depth}
         # the colors each surfaces row draws surfaces in by default (the settings dialog's, kept between sessions), and that dialog
         self.defaultSurfaceColors, self.settingsDialog = {key: dict(colors) for key, colors in SURFACE_COLORS.items()}, None
+        # what each pair of arrow keys does (the settings dialog's, kept between sessions; ARROW_KEYS)
+        self.arrowKeys = {pair: dict(setting) for pair, setting in ARROW_KEYS.items()}
         self.outlines2D = {"hemisphere": "both", "white": True, "mid": False, "pial": True, "depth": 0.5, "whiteColor": SURFACE_COLORS["outlines"]["white"],
                            "pialColor": SURFACE_COLORS["outlines"]["pial"], "alpha": 1.0, "rois": False, "overlay": False, "roiAlpha": 0.5, "overlayAlpha": 0.7}
         self.surfaces3D = {**self.outlines2D, "whiteColor": SURFACE_COLORS["surfaces"]["white"], "pialColor": SURFACE_COLORS["surfaces"]["pial"]}
@@ -4326,9 +4379,13 @@ class pglVolumeViewer(QDialog):
         self.scanTimer.timeout.connect(lambda: self.setScan((self.scanIndex + 1) % len(self.volumes)))
         self.fpsSpin.valueChanged.connect(self.fpsChanged)
 
-        # keys: up/down step the active view's slice, left/right the frame, space plays, page up/down the scan
-        for key, action in ((Qt.Key_Up, lambda: self.stepped(self.activeView, 1)), (Qt.Key_Down, lambda: self.stepped(self.activeView, -1)),
-                            (Qt.Key_Right, lambda: self.setFrame(min(self.frame + 1, self.vol.nFrames - 1))), (Qt.Key_Left, lambda: self.setFrame(max(self.frame - 1, 0))),
+        # the number boxes leave Left and Right to the viewer, but while a number is typed in them (_pglArrowKeysFilter)
+        self.arrowKeysFilter = _pglArrowKeysFilter(self)
+        for box in self.findChildren(QAbstractSpinBox): box.installEventFilter(self.arrowKeysFilter)
+        # keys: the arrows as the settings choose (arrowPressed; by default up/down step the active view's slice, left/right the frame),
+        # space plays, page up/down the scan
+        for key, action in ((Qt.Key_Up, lambda: self.arrowPressed("vertical", 1)), (Qt.Key_Down, lambda: self.arrowPressed("vertical", -1)),
+                            (Qt.Key_Right, lambda: self.arrowPressed("horizontal", 1)), (Qt.Key_Left, lambda: self.arrowPressed("horizontal", -1)),
                             (Qt.Key_Space, lambda: self.frameRow.playButton.toggle()), (Qt.Key_PageDown, lambda: self.setScan(min(self.scanIndex + 1, len(self.volumes) - 1))),
                             (Qt.Key_PageUp, lambda: self.setScan(max(self.scanIndex - 1, 0)))):
             shortcut = QShortcut(QKeySequence(key), self)
@@ -4379,6 +4436,15 @@ class pglVolumeViewer(QDialog):
             for surface in colors:
                 color = self.preferences.value(f"settings/{key}Colors/{surface}")
                 if isinstance(color, str) and QColor(color).isValid(): colors[surface] = QColor(color).name()
+        # what the arrow keys do
+        actions = {key for key, _ in ARROW_ACTIONS}
+        for pair, setting in self.arrowKeys.items():
+            action = self.preferences.value(f"settings/arrowKeys/{pair}/action")
+            if action in actions: setting["action"] = action
+            try: setting["step"] = int(min(max(int(self.preferences.value(f"settings/arrowKeys/{pair}/step", setting["step"])), 1), ARROW_STEP_MAX))
+            except (TypeError, ValueError): pass
+            wrap = self.preferences.value(f"settings/arrowKeys/{pair}/wrap")
+            if wrap is not None: setting["wrap"] = wrap in (True, "true", "1", 1)
         for row, key, prefix in ((self.outlineRow, "outlines", "slices/outlines"), (self.surfaceRow, "surfaces", "view3D/surfaces")):
             row.setState({"whiteColor": self.defaultSurfaceColors[key]["white"], "pialColor": self.defaultSurfaceColors[key]["pial"]})
             row.setState({name: self.preferences.value(f"{prefix}/{name}") for name in row.state()})
@@ -4492,6 +4558,32 @@ class pglVolumeViewer(QDialog):
         """The Settings button: the viewer's settings dialog (_pglViewerSettings)."""
         if self.settingsDialog is None: self.settingsDialog = _pglViewerSettings(self)
         self.settingsDialog.show(); self.settingsDialog.raise_(); self.settingsDialog.activateWindow()
+
+    # =====================================================================
+    def setArrowKey(self, pair, **values):
+        """Change what a pair of arrow keys does (pair: "horizontal" or "vertical"; values: action, one of ARROW_ACTIONS, step, wrap),
+        kept for the next time."""
+        setting = self.arrowKeys[pair]
+        for name, value in values.items():
+            if name == "action" and value in {key for key, _ in ARROW_ACTIONS}: setting["action"] = value
+            elif name == "step": setting["step"] = int(min(max(int(value), 1), ARROW_STEP_MAX))
+            elif name == "wrap": setting["wrap"] = bool(value)
+            else: continue
+            self.preferences.setValue(f"settings/arrowKeys/{pair}/{name}", setting[name])
+
+    # =====================================================================
+    def arrowPressed(self, pair, sign):
+        """An arrow key: what its pair does (arrowKeys), by its step, toward the positive end for Right and Up (sign 1), wrapping at the
+        ends if chosen."""
+        setting = self.arrowKeys[pair]
+        steps, wrap, action = sign * setting["step"], setting["wrap"], setting["action"]
+
+        def moved(position, count):
+            return (position + steps) % count if wrap else min(max(position + steps, 0), count - 1)
+        if action == "frame": self.setFrame(moved(self.frame, max(self.vol.nFrames, 1)))
+        elif action == "scan": self.setScan(moved(self.scanIndex, max(len(self.volumes), 1)))
+        elif action == "slice": self.stepped(self.activeView, steps, wrap=wrap)
+        else: self.stepped(ARROW_SHIFT_VIEWS[action], steps, wrap=wrap, activate=False)
 
     # =====================================================================
     def setDefaultSurfaceColor(self, row, surface, color):
@@ -5073,13 +5165,16 @@ class pglVolumeViewer(QDialog):
         self.updateInfo()
 
     # =====================================================================
-    def stepped(self, view, steps):
-        """Scroll (or arrow keys) in a view: step its slice, toward R, A or S for positive steps."""
+    def stepped(self, view, steps, *, wrap=False, activate=True):
+        """Scroll (or arrow keys) in a view: step its slice, toward R, A or S for positive steps; wrap: past the last slice, on from the
+        first (else it stops there); activate: make it the active view (not for an arrow key's shift, which only moves the cursor)."""
         sliceWorld = VIEW_AXES[view][0]
         voxelAxis, direction, _ = self.vol.orientation()
         voxel = list(self.cursor)
-        voxel[voxelAxis[sliceWorld]] += steps * direction[sliceWorld]
-        self.setActiveView(view)
+        axis = voxelAxis[sliceWorld]
+        voxel[axis] += steps * direction[sliceWorld]
+        if wrap: voxel[axis] %= self.vol.shape3[axis]
+        if activate: self.setActiveView(view)
         self.setCursor(voxel)
 
     # =====================================================================
