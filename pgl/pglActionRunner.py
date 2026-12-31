@@ -1234,8 +1234,8 @@ class pglActionRunnerLocal(pglActionRunner):
     @classmethod
     def setup(cls, settingsName=None, *, ask=True):
         """Install, into this Python's environment, the external tools runs use that are missing and can be installed without anyone's
-        help (dcm2niix, GLMsingle, the MATLAB Engine; AFNI from conda-forge), asking before each (unless ask=False; ask can be a function
-        asking ask(question)). Then verify(). Returns whether it is ready."""
+        help (dcm2niix, GLMsingle, the MATLAB Engine; AFNI from conda-forge), without asking (pressing Setup is asking; ask is accepted,
+        as before, but not used). Then verify(). Returns whether it is ready."""
         settingsName = pglActionRunnerSSH._profileName(settingsName)
         pglMessages.print("Checking the tools on this computer …")
         found = cls._checkHere(settingsName)
@@ -1246,7 +1246,7 @@ class pglActionRunnerLocal(pglActionRunner):
             if install is None:
                 pglMessages.print(f"  {tool['label']} is not available: {tool.get('diagnostic') or tool.get('status')}. {pglActionRunnerSSH._toolAdvice(tool['toolName'], {})}")
                 continue
-            if not pglActionRunnerSSH._confirm(ask, f"{tool['label']} is not available here. Install it into this Python's environment ({sys.prefix})?"): continue
+            pglMessages.print(f"{tool['label']} is not available here: installing it into this Python's environment ({sys.prefix}).")
             environment = dict(os.environ, PYTHONUNBUFFERED="1", **({"CONDA_EXE": conda} if conda else {}))
             process = subprocess.Popen([sys.executable, "-c", install[1]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment)
             for line in process.stdout: pglMessages.print(f"  {line.rstrip()}")
@@ -1592,8 +1592,8 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
     # =====================================================================
     @classmethod
     def setup(cls, host=None, settingsName=None, *, ask=True, **options):
-        """Make or update, on the other computer, what runs need, asking before each change (unless ask=False; ask can be a function
-        asking ask(question), returning whether to go ahead): the
+        """Make or update, on the other computer, what runs need, without asking (pressing Setup is asking for each of these; ask is
+        accepted, as before, but not used): the
         repository and this computer's latest commit (sent over SSH) with its checkout, the runs' environment for the commit's
         environment definition (python install.py --prefix ~/.pgl/runner/envs/<its name> --no-editable there, which takes a while;
         the first run makes it too, for a kind of runner with AUTO_ENVIRONMENT), and missing external tools that can be installed without anyone at
@@ -1609,11 +1609,11 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
             pglMessages.warning(f"{host} could not be reached over SSH: {pglMessages.formatError(error)}. {cls._sshAdvice(host)}")
             return False
         if not facts.get("conda"):
-            if not cls._confirm(ask, f"{host} has no conda. Install Miniforge in ~/miniforge3 there (no administrator password needed)?"): return cls.verify(host, settingsName, **options)
+            pglMessages.print(f"{host} has no conda: installing Miniforge in ~/miniforge3 there (no administrator password needed).")
             if cls._remoteJob(host, cls._miniforgeScript(), [], "Installing Miniforge") != 0: return False
             facts = cls._remoteFacts(host, commit)
         if not (facts.get("commit") and facts.get("checkout")):
-            if not cls._confirm(ask, f"Send commit {commit[:7]} to {host} and make its checkout in {cls._runnerPath(facts, 'code')}?"): return cls.verify(host, settingsName, **options)
+            pglMessages.print(f"Sending commit {commit[:7]} to {host} and making its checkout in {cls._runnerPath(facts, 'code')} …")
             problem = cls._readyCommit(host, commit, facts)
             if problem is not None:
                 pglMessages.warning(problem)
@@ -1621,8 +1621,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
             facts = cls._remoteFacts(host, commit)
         wanted = cls._environmentStamp(commit)
         if not facts.get("env"):
-            question = f"Make the runs' environment on {host} for commit {commit[:7]}'s environment definition ({cls._runnerPath(facts, 'envs/' + cls._environmentName(commit))}, a few GB; this takes 10-30 minutes)?"
-            if not cls._confirm(ask, question): return cls.verify(host, settingsName, **options)
+            pglMessages.print(f"Making the runs' environment on {host} in {cls._runnerPath(facts, 'envs/' + cls._environmentName(commit))} (a few GB; this takes 10-30 minutes).")
             if cls._remoteJob(host, cls._environmentScript(commit), [commit, wanted], "Making the environment") != 0: return False
             # the checkout's native extensions (macOS) are built with the environment's Python
             cls._readyCommit(host, commit, cls._remoteFacts(host, commit), rebuild=True)
@@ -1635,7 +1634,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
                 pglMessages.print(f"  {tool['label']} is not available on {host}: {tool.get('diagnostic') or tool.get('status')}. {cls._toolAdvice(tool['toolName'], facts)}")
                 continue
             description, code = install
-            if not cls._confirm(ask, f"{tool['label']} is not available on {host}. {description}?"): continue
+            pglMessages.print(f"{tool['label']} is not available on {host}: {description[0].lower() + description[1:]}.")
             cls._remoteJob(host, cls._toolScript(commit), [commit, code], f"Installing {tool['label']}")
         return cls.verify(host, settingsName, **options)
 
@@ -2617,7 +2616,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
     @classmethod
     def _toolInstaller(cls, toolName, facts):
         """How setup() can install a missing tool there without anyone at that computer: (what it does, Python code), or None."""
-        prefix = f"~/{cls.REMOTE_HOME}/envs/…"
+        prefix = cls._runnerPath(facts, "envs/…")
         confirmed = "import builtins; builtins.input = lambda prompt='': (print(prompt + 'y'), 'y')[1]; "
         if toolName == "dcm2niix": return (f"Install it from conda-forge into the runs' environment ({prefix})", confirmed + "from pgl.pglExternalTools import pglDcm2niix; pglDcm2niix().install()")
         if toolName == "glmsingle": return (f"Install it (from its GitHub repository) into the runs' environment ({prefix})", confirmed + "from pgl.pglExternalTools import pglGLMsingle; pglGLMsingle().install()")
@@ -4300,8 +4299,8 @@ class pglActionRunnerSettings(pglTraitSettings):
 
     # =====================================================================
     def setup(self, ask=True):
-        """Make or install what runs need where they run, asking before each change (ask: True, False, or a function asking
-        ask(question)), then verify (see the runner's setup()). Returns whether it is ready."""
+        """Make or install what runs need where they run, without asking (ask is accepted, as before, but not used), then verify (see
+        the runner's setup()). Returns whether it is ready."""
         settingsName = self._checkWith()
         if self.runsOn == self.LOCAL: return pglActionRunnerLocal.setup(settingsName, ask=ask)
         return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, ask=ask, **self._checkOptions())
@@ -4416,13 +4415,14 @@ class pglActionRunnerSettings(pglTraitSettings):
 
     # =====================================================================
     def installTool(self, toolName, ask=True):
-        """Install an external tool where runs run, asking first (ask: True asks at the keyboard, False does not ask, a function asks
-        ask(question)). Here, the tool's own install(); on another computer, the way Setup installs it (into the runs' environment there,
+        """Install an external tool where runs run, without asking first (asking to install it is the yes). Here, the tool's own
+        install(), whose own questions, if it asks any, are asked with ask (True at the keyboard, False answers yes, a function asks
+        ask(question)); on another computer, the way Setup installs it (into the runs' environment there,
         or the tool's own install() run there), showing its output. Then verify it. Returns whether its default installation is available."""
         toolClass = self._toolClass(toolName)
         label = toolClass.toolLabel or toolName
         if self.runsOn == self.LOCAL:
-            if not pglActionRunnerSSH._confirm(ask, f"Install {label} on this computer?"): return False
+            pglMessages.print(f"Installing {label} on this computer …")
             self._installHere(toolClass, ask)
             return self.verifyTool(toolName)
         host, commit, facts = self._toolTarget()
@@ -4436,7 +4436,7 @@ class pglActionRunnerSettings(pglTraitSettings):
             install = (f"Run {label}'s own installer there", "import builtins; builtins.input = lambda prompt='': (print(prompt + 'y'), 'y')[1]; "
                        "from pgl.pglExternalTools import pglExternalTool; pglExternalTool.registeredTools()[" + repr(toolName) + "]().install()")
         description, code = install
-        if not pglActionRunnerSSH._confirm(ask, f"Install {label} on {host}? {description}."): return False
+        pglMessages.print(f"Installing {label} on {host}: {description[0].lower() + description[1:]}.")
         runnerClass._remoteJob(host, runnerClass._toolScript(commit), [commit, code], f"Installing {label}")
         return self.verifyTool(toolName)
 
