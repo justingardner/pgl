@@ -4488,6 +4488,8 @@ class _pglActionRunView(QWidget):
     # how much of a run's log is read: all of it (up to FULLLOGBYTES, from its end) once the run has ended, read once; the end of
     # it (RUNNINGLOGBYTES) each time a run still going is read again
     FULLLOGBYTES = 8 * 1024 * 1024
+    # the color of a run's error, its heading and the state of a run that did not succeed
+    ERRORCOLOR = "#f85149"
     RUNNINGLOGBYTES = 256 * 1024
 
     # =====================================================================
@@ -4520,9 +4522,14 @@ class _pglActionRunView(QWidget):
         self.progressLabel.setWordWrap(True)
         self.progressLabel.setStyleSheet("color: #b4b9c0;")
         layout.addWidget(self.progressLabel)
+        # why it stopped (its error): under a red heading, in a box with a red border, so it is not missed
+        self.errorHeading = QLabel()
+        self.errorHeading.setStyleSheet(f"color: {self.ERRORCOLOR}; font-weight: bold;")
+        layout.addWidget(self.errorHeading)
         self.errorText = QPlainTextEdit()
         self.errorText.setReadOnly(True)
         self.errorText.setFixedHeight(90)
+        self.errorText.setStyleSheet(f"QPlainTextEdit {{ border: 1px solid {self.ERRORCOLOR}; border-radius: 4px; color: #eaecef; }}")
         layout.addWidget(self.errorText)
         self.logHeading = QLabel()
         layout.addWidget(self.logHeading)
@@ -4588,6 +4595,8 @@ class _pglActionRunView(QWidget):
         states = {"preparing": "Preparing: recording the run and setting it up to start", "starting": "Preparing: its process is being prepared and started", "running": "Running", "cancelling": "Cancelling (it stops at its next report)", "silent": "Not responding",
                   "succeeded": "Succeeded", "failed": "Failed", "cancelled": "Cancelled", "lost": "Lost: its process ended without saying how"}
         self.stateLabel.setText(states.get(condition, condition))
+        stopped = condition in ("failed", "lost")
+        self.stateLabel.setStyleSheet(f"color: {self.ERRORCOLOR}; font-weight: bold;" if stopped else "")
         runnerName = _pglActionRunBox.runnerName(record)
         self.whereLabel.setText(f"{runnerName} ({record['host']}, process {record['pid']})" + (f" · pgl {record['pglVersion']}" if record["pglVersion"] else "") if record["host"] else
                                 f"{runnerName}, not started yet")
@@ -4602,8 +4611,12 @@ class _pglActionRunView(QWidget):
         self.stepsLabel.setText("<br>".join(lines) or '<span style="color: #7d838c">Not known yet: the run reports its steps once it has loaded its pipeline.</span>')
         self.progressLabel.setText(record["progressText"] or "")
         self.progressLabel.setVisible(bool(record["progressText"]) and condition in _pglActionRunBox.ACTIVE)
-        self.errorText.setPlainText(record["error"] or "")
-        self.errorText.setVisible(bool(record["error"]))
+        # its error, begun with a capital letter (some are said mid-sentence elsewhere)
+        error = record["error"] or ""
+        self.errorText.setPlainText(error[:1].upper() + error[1:])
+        self.errorText.setVisible(bool(error))
+        self.errorHeading.setText("Why it failed:" if stopped else "Why it stopped:" if condition == "cancelled" else "Problem:")
+        self.errorHeading.setVisible(bool(error))
         # while it runs: Cancel run…; once it has ended, or while it is only being started here (not recorded yet): Dismiss this message
         ended = condition in ("succeeded", "failed", "cancelled", "lost") or record["runID"] < 0
         self.cancelButton.setVisible(not ended)
@@ -4625,7 +4638,7 @@ class _pglActionRunView(QWidget):
         parts.append("\n".join(f"{name}: {labelText(label)}" for name, label in (("State", self.stateLabel), ("Running on", self.whereLabel), ("Time", self.timeLabel))))
         parts.append("Steps:\n" + labelText(self.stepsLabel).replace("\u00a0", " "))
         if self.progressLabel.isVisibleTo(self) and self.progressLabel.text(): parts.append(labelText(self.progressLabel))
-        if self.errorText.isVisibleTo(self) and self.errorText.toPlainText(): parts.append(self.errorText.toPlainText())
+        if self.errorText.isVisibleTo(self) and self.errorText.toPlainText(): parts.append(self.errorHeading.text() + "\n" + self.errorText.toPlainText())
         if self.logText.isVisibleTo(self): parts.append(labelText(self.logHeading) + "\n" + self.logText.toPlainText())
         return "\n\n".join(part.strip("\n") for part in parts if part and part.strip())
 

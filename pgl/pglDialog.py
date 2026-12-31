@@ -1388,9 +1388,12 @@ class _pglTraitsDialog(QDialog):
 
         self.resize(720, min(desiredHeight, maxDialogHeight))
         
-        # give hint for window to stay on top
-        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        # in front of other windows, and staying in front of every program's unless the settings say not to (dialogStaysOnTop False,
+        # e.g. the action runners': brought in front once, so other windows can come in front of it and of the logs it opens)
+        staysOnTop = getattr(type(self.settings), "dialogStaysOnTop", True)
+        if staysOnTop: self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
         self.show()
+        if not staysOnTop: pglDialogs._bringToFront(self)
 
         # Position half a dialog-width to the right of its normal centered position.
         screenRect = self.screen().availableGeometry()
@@ -7966,6 +7969,20 @@ class _pglAccessibilityDialog(QDialog):
 
 class pglDialogs:
     # ========================================================================
+    # ================================================================
+    @staticmethod
+    def _bringToFront(window):
+        """Bring window in front of other windows, this program's and others' (e.g. the notebook it was opened from), without keeping
+        it there: other windows come in front of it when they are activated. On macOS this program is made the active one."""
+        window.raise_()
+        window.activateWindow()
+        if sys.platform == "darwin":
+            try:
+                from AppKit import NSApplication
+                NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+            except Exception:
+                pass  # brought in front within this program only
+
     @staticmethod
     def _insideMirroredWindow():
         import os

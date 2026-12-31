@@ -1521,8 +1521,8 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         """Why the runs' environment there cannot run commit (with what to do), or None."""
         host = facts["host"]
         if not facts.get("env"):
-            return (f"there is no environment on {host} yet for the environment definition of commit {commit[:7]} (~/{cls.REMOTE_HOME}/envs/{cls._environmentName(commit)}). "
-                    f"Make it with Setup (in the runner's settings, or {cls.__name__}.setup({host!r})).")
+            return (f"There is no environment on {host} yet for the environment definition of commit {commit[:7]} (~/{cls.REMOTE_HOME}/envs/{cls._environmentName(commit)}). "
+                    f"Make it from the runner's Setup (from Action Runner settings), or with {cls.__name__}.setup({host!r}).")
         return None
 
     # =====================================================================
@@ -2755,7 +2755,7 @@ exit 0
         """Why runs of commit cannot run on Sherlock yet (its container's image is not there), with what to do; or None."""
         if facts.get("env"): return None
         container = facts.get("container")
-        return f"the {container} container for commit {commit[:7]} is not on Sherlock yet ({cls._imageReference(commit, container)}). Download it with Setup (in the runner's settings)."
+        return f"The {container} container for commit {commit[:7]} is not on Sherlock yet ({cls._imageReference(commit, container)}). Download it from Sherlock Setup (from Action Runner settings)."
 
     # =====================================================================
     @classmethod
@@ -2843,6 +2843,9 @@ class pglActionRunnerSettings(pglTraitSettings):
     Duo, for Sherlock) and saves it in this computer's keychain, never in these settings. Verify checks the place is ready for
     runs, and Setup makes or installs what is missing there (asking first), each in a window that shows what they find.
     """
+    # its dialog comes in front but does not stay there (nor do the logs and prompts opened from it), so other windows can be brought
+    # in front of them (_pglTraitsDialog)
+    dialogStaysOnTop = False
     LOCAL, SSH, SHERLOCK = "This computer", "SSH", "Sherlock"
     REMOTE = [SSH, SHERLOCK]
     name = Unicode("This computer", traitDisplayName="Name", help="Name of these runner settings, as the database viewer's Run on lists them")
@@ -3209,6 +3212,9 @@ class pglActionRunnerSettings(pglTraitSettings):
 ###########################################################################
 class pglActionRunnerSettingsList(pglTraitSettings):
     """The runner settings, as pgl.actionRunnerSettings() edits them (add, copy, remove, and the default)."""
+    # its dialog comes in front but does not stay there (nor do the logs and prompts of Setup and Verify opened from it), so other
+    # windows can be brought in front of them (_pglTraitsDialog)
+    dialogStaysOnTop = False
     settingsList = List(Instance(pglActionRunnerSettings), buttons=True, setDefault=True, settingsListKey="name", traitDisplayName="Choose action runner", help="Where pipeline runs run: add, copy, remove and edit them. The default is the one Run on chooses first.")
 
     # Make container: a container for runs on Sherlock with the external tools chosen (makeContainer)
