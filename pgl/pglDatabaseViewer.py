@@ -1668,8 +1668,9 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     its sessionID. The run view starts with an
     "All sessions" box; clicking it sends backRequested. Clicking a run
     sends runClicked with its index. A session with MRI scans shows them in
-    a second column, headed by a menu choosing all scans or only those
-    matched to runs (scanMode); choosing sends scanModeChanged. Clicking a
+    a second column, headed by a menu choosing all scans, only those
+    matched to runs, or the alignment scan (scanMode, one of scanModes(),
+    the choices session.mri.print(show=...) takes); choosing sends scanModeChanged. Clicking a
     scan sends scanClicked with its index; double-clicking one sends
     scansActivated with it and any other selected scans.
     """
@@ -1694,8 +1695,13 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     HGAP, VGAP, ROOTGAP, MARGIN = 44, 10, 12, 18
     # how often a running run's outline moves (its times count on with it)
     RUN_ANIMATION_MS = 90
-    # the scans column: (mode, header text)
-    SCAN_MODES = (("all", "All scans"), ("matched", "Matched scans"), ("alignment", "Alignment scan"))
+
+    # =====================================================================
+    @staticmethod
+    def scanModes():
+        """The scans column's choices, (mode, header text): pglMRI.SCAN_SETS, the ones session.mri.print(show=...) takes."""
+        from .pglMRI import pglMRI
+        return pglMRI.SCAN_SETS
 
     # =====================================================================
     def __init__(self):
@@ -2062,8 +2068,8 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         """Offer all or matched scans, or the alignment scan when the session has one, from a menu under the scans column header."""
         menu = QMenu(self)
         scans = (self.shownRuns or (None, None))[1] or {}
-        for mode, text in self.SCAN_MODES:
-            if mode == "alignment" and scans.get("alignmentScan") is None and self.scanMode != "alignment": continue
+        for mode, text in self.scanModes():
+            if mode == "alignmentScan" and scans.get("alignmentScan") is None and self.scanMode != "alignmentScan": continue
             action = menu.addAction(text)
             action.setCheckable(True); action.setChecked(mode == self.scanMode)
             action.setData(mode)
@@ -2083,12 +2089,12 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         order, unmatched runs and scans fill rows between them in acquisition
         order; otherwise each column simply lists its own (and the links are
         drawn across rows). mode "matched" leaves out unmatched scans; mode
-        "alignment" shows only the alignment scan (alignmentScan, or none).
+        "alignmentScan" shows only the alignment scan (alignmentScan, or none).
         """
         pairs = sorted(matches)
         scanIndices = [scan["scanIndex"] for scan in scans]
         if mode == "matched": scanIndices = [index for index in scanIndices if any(index == scan for scan, _ in pairs)]
-        if mode == "alignment":
+        if mode == "alignmentScan":
             scanIndices = [index for index in scanIndices if index == alignmentScan]
             pairs = [pair for pair in pairs if pair[0] == alignmentScan]
         runsInOrder = [run for _, run in pairs]
@@ -2139,7 +2145,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
             gap = self.VGAP + (6 if scans is not None else 0)
 
             if scans is not None:
-                header = _pglMenuBox(scanWidth, dict(self.SCAN_MODES)[self.scanMode], "Show all of the session's MRI scans, only those matched to runs, or its alignment scan (pglActionsMRI.mriSetAlignmentScan)")
+                header = _pglMenuBox(scanWidth, dict(self.scanModes())[self.scanMode], "Show all of the session's MRI scans, only those matched to runs, or its alignment scan (pglActionsMRI.mriSetAlignmentScan)")
                 header.setPos(scanLeft, self.MARGIN)
                 self.scene().addItem(header)
             # the top row stays in view as the runs and scans scroll
@@ -2156,7 +2162,7 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
                 rows = self.scanRows(len(records), scans["scans"], scans["matches"], self.scanMode, scans.get("alignmentScan"))
                 missing = None
                 if self.scanMode == "matched" and not scans["matches"]: missing = "No scans are matched to runs"
-                elif self.scanMode == "alignment" and scans.get("alignmentScan") is None:
+                elif self.scanMode == "alignmentScan" and scans.get("alignmentScan") is None:
                     missing = "Finding the alignment scan…" if not scans.get("alignmentKnown") else "This session has no alignment scan"
                 if missing:
                     note = QGraphicsSimpleTextItem(missing)
@@ -5643,7 +5649,7 @@ class pglDatabaseViewer(QDialog):
         self.statusSplitter.restorePane(self.preferences)
         self.historyPage.restorePane(self.preferences)
         # the scans shown beside the runs (all, or only those matched to runs), and the session and run views, chosen last time
-        if self.preferences.value("scanMode") in dict(_pglSessionGraph.SCAN_MODES): self.sessionGraph.scanMode = self.preferences.value("scanMode")
+        if self.preferences.value("scanMode") in dict(_pglSessionGraph.scanModes()): self.sessionGraph.scanMode = self.preferences.value("scanMode")
         with QSignalBlocker(self.showDeletedBox): self.showDeletedBox.setChecked(self.preferences.value("showDeleted") in (True, "true"))
         with QSignalBlocker(self.showOrphanedBox): self.showOrphanedBox.setChecked(self.preferences.value("showOrphaned") in (True, "true"))
         # the catalog view chosen last time

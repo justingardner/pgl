@@ -2026,6 +2026,8 @@ class pglMRI(pglActionable, pglHelp):
 
 
     scans = List(Instance(pglMRIScan), help="Ordered MRI scans")
+    # which scans to list: print(show=...) and the database viewer's scans column take these (mode, its name in menus)
+    SCAN_SETS = (("matched", "Matched scans"), ("all", "All scans"), ("alignmentScan", "Alignment scan"))
     dataMatrices = Dict(default_value={},help="MRI-owned scientific matrices, including retained image stages and analysis results; persisted explicitly through session checkpoint integration",serialize=False)
     mlrDirectory = Unicode(default_value=None, allow_none=True, help="Last verified local mrTools session folder. Saved with derived MRI checkpoints.")
     alignmentScan = Unicode(default_value=None, allow_none=True, help="UUID of the scan used for alignments (set by pglActionsMRI.mriSetAlignmentScan; read it with getAlignmentScan()). Saved with derived MRI checkpoints.")
@@ -2664,18 +2666,19 @@ class pglMRI(pglActionable, pglHelp):
                     raise ValueError(f"ROI {group}.{name} must name its product (productID) and its key in that product.")
 
     # ========================================================================
-    def print(self, *, match=None, scanNum=None, verbose=False, displayXform=False, readHeaders=True):
+    def print(self, *, show="matched", match=None, scanNum=None, verbose=False, displayXform=False, readHeaders=True):
         """Information: Print aligned geometry summaries for all or matching scans.
 
-        match optionally selects scans whose acquisition label contains the
+        show picks the scans, as the database viewer's scans column does
+        (SCAN_SETS): "matched" (the default), the scans matched to the
+        session's runs (all of them, with a note, when none are matched);
+        "all", every scan; "alignmentScan", the session's alignment scan
+        (getAlignmentScan). scanNum instead selects scans by number, one or
+        a list: zero-based session.mri.scans indices, the same ones that
+        viewer(), getDataMatrix(), and scanIndices= take. match optionally
+        selects, of those, scans whose acquisition label contains the
         supplied string, ignoring case. Filtering occurs before header reads.
-        By default, an attached session's scan/run correspondence limits
-        output to its matched scans. Use scanNum="all" to include every scan
-        or pass a displayed scan number or list to select specific scans.
-        Numbers are zero-based session.mri.scans indices, the same ones that
-        viewer(), getDataMatrix(), and scanIndices= take. match applies to the
-        resulting selection. Scans retain their original numbers and
-        collection order.
+        Scans retain their original numbers and collection order.
 
         The compact view aligns scan numbers and information columns across
         selected scans. It prints the acquisition label first, followed by
@@ -2700,6 +2703,8 @@ class pglMRI(pglActionable, pglHelp):
 
         Example:
             session.mri.print()
+            session.mri.print(show="all")
+            session.mri.print(show="alignmentScan", verbose=True)
             session.mri.print(scanNum=0, verbose=True)
             session.mri.print(match="nsdmini")
         """
@@ -2717,23 +2722,33 @@ class pglMRI(pglActionable, pglHelp):
             return
 
         scanNumbers = None
-        if scanNum is None:
+        modes = dict(self.SCAN_SETS)
+        if scanNum is None and show not in modes:
+            pglMessages.warning(f"show is one of {', '.join(repr(mode) for mode in modes)}, not {show!r}.")
+            return
+        if scanNum is None and show == "alignmentScan":
+            index = self.getAlignmentScan()
+            if index is None:
+                print("This session has no alignment scan (pglActionsMRI.mriSetAlignmentScan sets one).")
+                return
+            scanNumbers = {index}
+        elif scanNum is None and show == "matched":
             session = self._getSession(required=False)
             if session is not None and session.scanRunCorrespondence is not None:
                 try:
                     correspondence = session._validateScanRunCorrespondence(session.scanRunCorrespondence)
                 except (TypeError, ValueError) as error:
-                    pglMessages.warning(f"Could not use the saved scan/run matches: {error} Use scanNum='all' to show every scan.")
+                    pglMessages.warning(f"Could not use the saved scan/run matches: {error} Use show=\"all\" to show every scan.")
                     return
                 matchedUUIDs = {pair["scanUUID"] for pair in correspondence["pairs"]}
                 scanNumbers = {index for index, scan in enumerate(scans) if scan.uuid in matchedUUIDs}
-                if not scanNumbers:
-                    print("No MRI scans have a saved run match.")
-                    return
-        elif not (isinstance(scanNum, str) and scanNum.casefold() == "all"):
+            if not scanNumbers:
+                print("No scans are matched to runs, so all of them are listed (show=\"all\").")
+                scanNumbers = None
+        elif scanNum is not None:
             requested = scanNum if isinstance(scanNum, (list, tuple)) else [scanNum]
             if any(isinstance(number, bool) or not isinstance(number, Integral) or not 0 <= number < len(scans) for number in requested):
-                pglMessages.warning(f"Set scanNum to 'all', a displayed scan number, or a list of zero-based numbers between 0 and {len(scans) - 1}.")
+                pglMessages.warning(f"Set scanNum to a displayed scan number, or a list of zero-based numbers between 0 and {len(scans) - 1} (show=\"all\" lists every scan).")
                 return
             if not requested:
                 print("No MRI scan numbers were selected.")
@@ -9529,7 +9544,9 @@ class pglMRIROI:
             cell = ("left", "right").index(side) + 1 if side in ("left", "right") else 0
             stem = pglMRIROI.stem(name, hemisphere)
             row = next((row for row in rows if row[0] == stem and row[1][cell] is None), None)
-            if row is None: row = (stem, [None, None, None]); rows.append(row)
+            if row is None:
+                cells: list = [None, None, None]
+                row = (stem, cells); rows.append(row)
             row[1][cell] = index
         return rows
 

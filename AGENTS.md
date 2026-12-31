@@ -70,6 +70,14 @@
   database viewer open scans through `pglMRI._viewerItem`). No one-off
   reimplementations in the interface. If the interface needs something the
   API lacks, add it to the API and call it from both.
+- Keep the public API and the viewer interface closely matched: what a
+  viewer lets you choose, the matching API call should let you choose too,
+  with the same choices under the same names and the same default where
+  sensible. Define the choices once in the API and have the viewer read
+  them from there. For example, the database viewer's scans column offers
+  matched, all or the alignment scan, so `session.mri.print(show=...)`
+  takes "matched" (the default), "all" or "alignmentScan", both from
+  `pglMRI.SCAN_SETS`. When you add a choice to either, add it to the other.
 - If the public API does not expose a value needed for an analysis, stop the
   affected analysis and tell the user which value is missing and why it is
   needed. Propose specific public API additions or extensions that would expose
