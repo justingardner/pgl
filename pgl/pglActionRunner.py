@@ -357,7 +357,12 @@ class pglActionRunner(HasTraits):
         then what its kind of runner can find out about how its process ended (_lostDetails: e.g. Slurm's account and its log's end)."""
         if record["state"] == "starting" and record.get("cancelRequested"): return "It was cancelled before it started."
         runnerClass = cls._runners.get(record["runner"], pglActionRunner)
-        if record["state"] == "starting" and record.get("lostBecause") != "ended": return f"Its process did not start within {runnerClass._durationText(runnerClass.START_SECONDS)}."
+        if record["state"] == "starting" and record.get("lostBecause") != "ended":
+            # being prepared (e.g. its environment made) by the program that started it, which then went silent: most likely it closed
+            stage = str(record.get("progressText") or "").strip()
+            if stage: return (f"Preparing it stopped: the program preparing it (e.g. the database viewer, if it was closed) was not heard from for "
+                              f"{runnerClass._durationText(runnerClass.START_SECONDS)}. It was then at: {stage}. Start it again.")
+            return f"Its process did not start within {runnerClass._durationText(runnerClass.START_SECONDS)}."
         if record["state"] == "starting": reason = runnerClass._endedBeforeStart(record)
         else: reason = "Its process ended without saying how the run ended (it may have crashed, or been stopped)."
         try:
@@ -1357,7 +1362,8 @@ class pglActionRunnerSSH(pglActionRunner):
             facts = self._remoteFacts(host, commit, **self._runOptions())
             if not facts.get("env"):
                 if not self.AUTO_ENVIRONMENT: raise _pglStartProblem(self._environmentProblem(commit, facts))
-                if not facts.get("conda"): raise _pglStartProblem(f"{host} has no conda, so the runs' environment cannot be made there. Install it with Setup (in the runner's settings).")
+                if not facts.get("condaModern"):
+                    raise _pglStartProblem(f"The runs' environment cannot be made on {host}: {self._condaProblem(host, facts)} Press Setup (in the runner's settings), which installs Miniforge there (asking first).")
                 stage = f"Preparing {host}: making the runs' Python environment (the first run there with this environment definition; it takes 10-30 minutes)"
                 report(stage)
                 code = self._remoteJob(host, self._environmentScript(commit), [commit, self._environmentStamp(commit)], "Making the environment",
@@ -1594,9 +1600,10 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
 
     # =====================================================================
     @classmethod
-    def setup(cls, host=None, settingsName=None, *, ask=True, **options):
-        """Make or update, on the other computer, what runs need, without asking (pressing Setup is asking for each of these; ask is
-        accepted, as before, but not used): the
+    def setup(cls, host=None, settingsName=None, *, ask=True, condaPrefix=None, **options):
+        """Make or update, on the other computer, what runs need, without asking (pressing Setup is asking for each of these), except
+        Miniforge, installed (in condaPrefix, else a folder ask(question, folder) chooses: see _askFolder) when it has no conda 23.10 or
+        newer (an older one's solver can take hours on the runs' environment); then the
         repository and this computer's latest commit (sent over SSH) with its checkout, the runs' environment for the commit's
         environment definition (python install.py --prefix ~/.pgl/runner/envs/<its name> --no-editable there, which takes a while;
         the first run makes it too, for a kind of runner with AUTO_ENVIRONMENT), and missing external tools that can be installed without anyone at
@@ -1611,9 +1618,14 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
         except Exception as error:
             pglMessages.warning(f"{host} could not be reached over SSH: {pglMessages.formatError(error)}. {cls._sshAdvice(host)}")
             return False
-        if not facts.get("conda"):
-            pglMessages.print(f"{host} has no conda: installing Miniforge in ~/miniforge3 there (no administrator password needed).")
-            if cls._remoteJob(host, cls._miniforgeScript(), [], "Installing Miniforge") != 0: return False
+        if not facts.get("condaModern") and not facts.get("env"):
+            if condaPrefix is None: condaPrefix = cls._askMiniforge(ask, host, facts)
+            if not condaPrefix:
+                pglMessages.warning(f"Miniforge was not installed on {host}, so the runs' environment cannot be made there.\n\n{cls._condaProblem(host, facts)} "
+                                    "Press Setup again to install Miniforge (it asks where).")
+                return cls.verify(host, settingsName, **options)
+            pglMessages.print(f"Installing Miniforge on {host} in {condaPrefix} (no administrator password needed).")
+            if cls._remoteJob(host, cls._miniforgeScript(), [condaPrefix], "Installing Miniforge") != 0: return False
             facts = cls._remoteFacts(host, commit)
         if not (facts.get("commit") and facts.get("checkout")):
             pglMessages.print(f"Sending commit {commit[:7]} to {host} and making its checkout in {cls._runnerPath(facts, 'code')} …")
@@ -1640,6 +1652,48 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
             pglMessages.print(f"{tool['label']} is not available on {host}: {description[0].lower() + description[1:]}.")
             cls._remoteJob(host, cls._toolScript(commit), [commit, code], f"Installing {tool['label']}")
         return cls.verify(host, settingsName, **options)
+
+    # =====================================================================
+    # where Miniforge goes unless another folder is chosen (its own installer's default)
+    MINIFORGE_FOLDER = "~/miniforge3"
+
+    @classmethod
+    def _condaProblem(cls, host, facts):
+        """Why the runs' environment cannot be made with the conda there (facts, from _remoteFacts): there is none, or it is too old."""
+        if not facts.get("conda"): return f"{host} has no conda."
+        return (f"Its conda ({facts.get('condaVersion') or 'version unknown'}, {facts['conda']}) is older than {cls.CONDA_MODERN[0]}.{cls.CONDA_MODERN[1]}, "
+                "whose solver can take hours on the runs' environment.")
+
+    # =====================================================================
+    @classmethod
+    def _askMiniforge(cls, ask, host, facts):
+        """Ask whether to install Miniforge on host, and where (see _askFolder). The folder (as typed, ~ for the home folder), or None."""
+        question = (f"Install Miniforge on {host}?\n\n{cls._condaProblem(host, facts)} Miniforge is a current conda (about 500 MB, no administrator "
+                    "password needed), used only to make the runs' environment; nothing else there changes. It goes in this folder:")
+        return cls._askFolder(ask, question, cls.MINIFORGE_FOLDER)
+
+    # =====================================================================
+    @staticmethod
+    def _askFolder(ask, question, folder):
+        """Ask question, offering folder, which can be changed: ask a function (e.g. a window's, ask(question, folder), returning the
+        folder or None; one taking only the question is asked yes or no, for folder), True (at the keyboard) or False (folder, without
+        asking). Returns the folder chosen, or None if declined."""
+        if callable(ask):
+            try:
+                answer = ask(question, folder)
+            except TypeError:
+                answer = ask(question)
+            if answer is True: return folder
+            return str(answer).strip() or None if isinstance(answer, str) else None
+        if ask is False:
+            pglMessages.print(f"{question} {folder}")
+            return folder
+        try:
+            reply = input(f"{question}\nFolder [{folder}] (n: do not install): ").strip()
+        except EOFError:
+            return None
+        if reply.lower() in ("n", "no"): return None
+        return reply or folder
 
     # =====================================================================
     # This computer's commit
@@ -1731,6 +1785,25 @@ pgl_trylock() {
     pgl_held "$1" "$2"
 }
 '''
+    # The conda runs' environments are made with: the one Setup installed (Miniforge, in the folder chosen then, recorded in the runner
+    # folder's conda file), else the first of those on the path and in the usual places that is 23.10 or newer (whose solver, libmamba,
+    # makes the environment in minutes; older conda's can take hours), else the first found (conda: its path; pgl_conda fails if it is
+    # older, or there is none).
+    CONDA_MODERN = (23, 10)
+    _condaShell = r"""
+pgl_modern() { "$1" --version 2>/dev/null | head -1 | awk -v major=%d -v minor=%d '{split($2, v, "."); exit !((v[1] + 0 > major) || (v[1] + 0 == major && v[2] + 0 >= minor))}'; }
+pgl_conda() {
+    conda=""; pgl_old=""
+    for candidate in "$(cat "$runner/conda" 2>/dev/null)" "$(command -v conda)" "$HOME/miniforge3/bin/conda" "$HOME/miniconda3/bin/conda" "$HOME/anaconda3/bin/conda" /opt/homebrew/bin/conda /usr/local/bin/conda; do
+        [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+        if pgl_modern "$candidate"; then conda="$candidate"; return 0; fi
+        [ -n "$pgl_old" ] || pgl_old="$candidate"
+    done
+    conda="$pgl_old"
+    return 1
+}
+""" % CONDA_MODERN
+
     # environments kept besides those in use or used in the last KEEP_DAYS: the newest KEEP_ENVIRONMENTS
     KEEP_ENVIRONMENTS = 2
     _environmentStamps = {}
@@ -1741,7 +1814,7 @@ pgl_trylock() {
         """The shell definitions of a script that uses commit's checkout and environment: runner, the lock functions, envName and env
         (envs/<the environment definition's name>, see _environmentName), and pgl_python, which runs the environment's Python with the
         checkout in the current folder as PGL. options: verify()'s (pglActionRunnerSherlock: container, which its pgl_python runs in)."""
-        return cls._remotePrelude + cls._lockShell + f'envName="{cls._environmentName(commit)}"\nenv="$runner/envs/$envName"\nmkdir -p "$runner/envs" "$runner/inuse"\n' + \
+        return cls._remotePrelude + cls._lockShell + cls._condaShell + f'envName="{cls._environmentName(commit)}"\nenv="$runner/envs/$envName"\nmkdir -p "$runner/envs" "$runner/inuse"\n' + \
             'pgl_python() { PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" "$@"; }\n'
 
     # =====================================================================
@@ -2330,11 +2403,10 @@ exit 0
 commit="$1"
 echo "os=$(uname -s)"; echo "arch=$(uname -m)"; echo "user=$(id -un)"
 if [ "$(uname -s)" = Darwin ]; then echo "macos=$(sw_vers -productVersion)"; echo "console=$(stat -f %Su /dev/console)"; fi
-conda="$(command -v conda || command -v mamba)"
-for candidate in "$HOME/miniforge3/bin/conda" "$HOME/miniconda3/bin/conda" "$HOME/anaconda3/bin/conda" /opt/homebrew/bin/conda /usr/local/bin/conda; do
-    [ -z "$conda" ] && [ -x "$candidate" ] && conda="$candidate"
-done
-echo "conda=$conda"; echo "git=$(command -v git)"
+# conda: the one runs' environments are made with (pgl_conda), its version, and whether it is new enough (condaModern)
+pgl_conda && echo condaModern=yes
+echo "conda=$conda"; [ -n "$conda" ] && echo "condaVersion=$("$conda" --version 2>/dev/null | head -1 | awk '{print $2}')"
+echo "git=$(command -v git)"
 if command -v xcrun >/dev/null 2>&1; then xcrun --find clang >/dev/null 2>&1 && echo compiler=yes; elif command -v cc >/dev/null 2>&1; then echo compiler=yes; fi
 # the Run folder: where ~/.pgl/runner points, when it was moved (pglActionRunnerSettings' Run folder), and the space there
 [ -L "$runner" ] && echo "runFolder=$(readlink -f "$runner")"
@@ -2620,11 +2692,11 @@ commit="$1"; stamp="$2"
 pgl_lock "$runner/envs/.lock-$envName" "making the runs' environment $envName ($(date '+%Y-%m-%d %H:%M'))"
 if [ -x "$env/bin/python" ] && [ -f "$env/.pglEnvironment" ]; then echo "The environment $envName is there (made meanwhile)."; exit 0; fi
 rm -rf "$env"
-conda="$(command -v conda || command -v mamba)"
-for candidate in "$HOME/miniforge3/bin/conda" "$HOME/miniconda3/bin/conda" "$HOME/anaconda3/bin/conda" /opt/homebrew/bin/conda /usr/local/bin/conda; do
-    [ -z "$conda" ] && [ -x "$candidate" ] && conda="$candidate"
-done
-[ -n "$conda" ] || { echo "conda was not found"; exit 2; }
+if ! pgl_conda; then
+    [ -n "$conda" ] || { echo "conda was not found: Setup installs Miniforge (asking first)."; exit 2; }
+    echo "conda $("$conda" --version 2>/dev/null | head -1 | awk '{print $2}') ($conda) is older than 23.10: its solver can take hours on the runs' environment. Setup installs Miniforge (asking first)."
+    exit 2
+fi
 base="$("$conda" info --base)" || exit 2
 export CONDA_EXE="$conda"
 cd "$runner/code/$commit" || exit 3
@@ -2635,15 +2707,26 @@ echo "$stamp" > "$env/.pglEnvironment"
 '''
 
     # =====================================================================
-    @staticmethod
-    def _miniforgeScript():
-        """Install Miniforge in ~/miniforge3 (no administrator password needed)."""
-        return r'''
-installer="Miniforge3-$(uname)-$(uname -m).sh"
-cd "${TMPDIR:-/tmp}" || exit 2
-curl -fsSL -o "$installer" "https://github.com/conda-forge/miniforge/releases/latest/download/$installer" || exit 2
-/bin/sh "$installer" -b -p "$HOME/miniforge3" || exit $?
-rm -f "$installer"
+    @classmethod
+    def _miniforgeScript(cls):
+        """Install Miniforge in folder $1 (~ for the home folder; no administrator password needed), unless one is there already, and
+        record its conda as the one runs' environments are made with (the runner folder's conda file, see _condaShell)."""
+        return cls._remotePrelude + r'''
+case "$1" in "~") prefix="$HOME" ;; "~/"*) prefix="$HOME/${1#\~/}" ;; *) prefix="$1" ;; esac
+if [ ! -x "$prefix/bin/conda" ]; then
+    if [ -d "$prefix" ] && [ -n "$(ls -A "$prefix" 2>/dev/null)" ]; then echo "$prefix is not empty and has no conda in it: choose a new or empty folder."; exit 2; fi
+    mkdir -p "$(dirname "$prefix")" || exit 2
+    installer="Miniforge3-$(uname)-$(uname -m).sh"
+    cd "${TMPDIR:-/tmp}" || exit 2
+    echo "Downloading $installer …"
+    curl -fsSL -o "$installer" "https://github.com/conda-forge/miniforge/releases/latest/download/$installer" || exit 2
+    /bin/sh "$installer" -b -p "$prefix" || exit $?
+    rm -f "$installer"
+else
+    echo "$prefix has conda already: using it."
+fi
+mkdir -p "$runner" && echo "$prefix/bin/conda" > "$runner/conda"
+echo "Runs' environments there are made with $("$prefix/bin/conda" --version) ($prefix)."
 '''
 
     # =====================================================================
@@ -2652,10 +2735,7 @@ rm -f "$installer"
         """Run Python code $2 (installing a tool) with commit's environment, from the checkout of commit $1, holding that environment's lock."""
         return cls._codePrelude(commit) + r'''
 pgl_lock "$runner/envs/.lock-$envName" "installing a tool into the runs' environment $envName ($(date '+%Y-%m-%d %H:%M'))"
-conda="$(command -v conda || command -v mamba)"
-for candidate in "$HOME/miniforge3/bin/conda" "$HOME/miniconda3/bin/conda" "$HOME/anaconda3/bin/conda" /opt/homebrew/bin/conda /usr/local/bin/conda; do
-    [ -z "$conda" ] && [ -x "$candidate" ] && conda="$candidate"
-done
+pgl_conda
 export CONDA_EXE="$conda"
 cd "$runner/code/$1" || exit 3
 PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
@@ -2753,7 +2833,10 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" "$env/bin/python" -c "$2"
     @classmethod
     def _environmentChecks(cls, host, commit, facts, **options):
         """verify()'s checks of what runs run with there: conda, the runs' environment, and the space for it and the cache."""
-        checks = [(bool(facts.get("conda")), "Conda", facts.get("conda") or "not found", None if facts.get("conda") else "setup() installs Miniforge.")]
+        # conda: needed (23.10 or newer) only to make the runs' environment, so not a failure once that is made
+        modern, made = bool(facts.get("condaModern")), bool(facts.get("env"))
+        if modern: checks = [(True, "Conda", f"{facts['conda']} ({facts.get('condaVersion') or 'version unknown'})", None)]
+        else: checks = [(None if made else False, "Conda", cls._condaProblem(host, facts).rstrip("."), "Setup installs Miniforge (asking first), to make the next environment with.")]
         where = cls._runnerPath(facts, "envs/" + cls._environmentName(commit))
         if facts.get("env"): checks.append((True, "Runner environment", f"{where} (for commit {commit[:7]}'s environment definition)", None))
         elif cls.AUTO_ENVIRONMENT: checks.append((None, "Runner environment", f"not made yet ({where}, for commit {commit[:7]}'s environment definition)", "The first run makes it (10-30 minutes, shown in its box), or Setup does now."))
@@ -4387,12 +4470,15 @@ class pglActionRunnerSettings(pglTraitSettings):
 
     # =====================================================================
     def setup(self, ask=True):
-        """Make or install what runs need where they run, without asking (pressing Setup is asking; ask is accepted, as before, but not
-        used), then verify (see the runner's setup()), in a process of its own, printing its output as it goes. A Setup already running
+        """Make or install what runs need where they run, without asking (pressing Setup is asking), then verify (see the runner's
+        setup()), in a process of its own, printing its output as it goes. Before it starts, what needs permission is asked with ask
+        (a function such as a window's ask(question, folder), True at the keyboard, False: yes): Miniforge, over SSH, when that computer
+        has no conda new enough to make the runs' environment, with the folder it goes in (see pglActionRunnerSSH._askFolder). A Setup already running
         for the same place is shown (its output from its start), not started again. It goes on if this stops following it (Ctrl-C, or
         closing the window showing it, or the database viewer). Returns whether it is ready (None if this stopped following it)."""
         try:
-            files = self._startSetup()
+            files = self._startSetup(ask)
+            if files is False: return False
             if files is None:
                 # (no computer to set up: the runner's setup() says why)
                 settingsName = self._checkWith()
@@ -4505,9 +4591,10 @@ class pglActionRunnerSettings(pglTraitSettings):
         return "died", status
 
     # =====================================================================
-    def _startSetup(self):
+    def _startSetup(self, ask=True):
         """Start a Setup in a process of its own (python -m pgl.pglActionRunner setup, see _runSetupProcess), with these settings as they
-        are now (saved or not), unless one is running for the same place. Returns its files (_setupFiles), or None if it has no computer."""
+        are now (saved or not), unless one is running for the same place; first asking with ask what needs permission (_setupQuestions).
+        Returns its files (_setupFiles); None if it has no computer; False if what it needs was declined."""
         with pglActionRunnerSettings._setupStarting:
             files = self._setupFiles()
             if files is None: return None
@@ -4516,16 +4603,38 @@ class pglActionRunnerSettings(pglTraitSettings):
                 started = time.strftime("%H:%M", time.localtime(float(status.get("startedAt") or time.time())))
                 pglMessages.print(f"Setup is already running for {files['where']} (since {started}): what it has done so far, then as it goes.\n")
                 return files
+            options = self._setupQuestions(files["where"], ask)
+            if options is None:
+                pglMessages.warning("Setup did not start: Miniforge was declined.\n\nThe runs' environment cannot be made there without a conda 23.10 or newer. Press Setup again to install Miniforge (it asks where).")
+                return False
             files["stem"].parent.mkdir(parents=True, exist_ok=True)
             files["settings"].write_text(self.toJSON(), encoding="utf-8")
             files["output"].write_text("", encoding="utf-8")
             # a job on the other computer the last Setup waited for when it died: this one follows it first
             job = status.get("remoteJob") if state == "died" else None
-            self._writeSetupStatus(files["status"], {"state": "starting", "startedAt": time.time(), "runner": self.name, "runsOn": self.runsOn, "where": files["where"], "remoteJob": job})
+            self._writeSetupStatus(files["status"], {"state": "starting", "startedAt": time.time(), "runner": self.name, "runsOn": self.runsOn, "where": files["where"], "remoteJob": job, "options": options})
             command = [sys.executable, "-m", "pgl.pglActionRunner", "setup", str(files["stem"])]
             pglActionRunnerLocal._startDetached(command, files["output"], dict(os.environ, PYTHONUNBUFFERED="1", MPLBACKEND="Agg"), what="Setup")
             pglMessages.print("Setup runs in a process of its own, so it goes on if what shows it closes (this window, the database viewer, a notebook); pressing Setup (or setup()) again shows it.\n")
             return files
+
+    # =====================================================================
+    def _setupQuestions(self, host, ask):
+        """What a Setup over SSH needs permission for, asked (with ask) before its process starts, which cannot ask: Miniforge, when host
+        has no conda new enough to make the runs' environment (and it is not made yet), and where it goes. The options the process is
+        given ({"condaPrefix": folder}, or {}), or None if declined. When host cannot be asked now, {} (the process says why)."""
+        if self.runsOn != self.SSH: return {}
+        runnerClass = self.runnerClass()
+        commit = runnerClass._localCommit()
+        if commit is None: return {}
+        pglMessages.print(f"Checking what {host} has …")
+        try:
+            facts = runnerClass._remoteFacts(host, commit)
+        except Exception:
+            return {}
+        if facts.get("condaModern") or facts.get("env"): return {}
+        folder = runnerClass._askMiniforge(ask, host, facts)
+        return {"condaPrefix": folder} if folder else None
 
     # =====================================================================
     def _followSetup(self, files):
@@ -4618,7 +4727,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         try:
             settings = cls.fromJSON(files["settings"].read_text(encoding="utf-8"))
             if status.get("remoteJob"): settings.runnerClass()._followNotedJob(status["remoteJob"])
-            ready = bool(settings._setupHere())
+            ready = bool(settings._setupHere(**(status.get("options") or {})))
         except Exception:
             pglMessages.warning(f"Setup failed with an error.\n\n{traceback.format_exc()}")
         finally:
@@ -4629,11 +4738,14 @@ class pglActionRunnerSettings(pglTraitSettings):
         return 0 if ready else 1
 
     # =====================================================================
-    def _setupHere(self):
-        """Set up, in this process (what Setup's process does; see setup()): the runner's setup(), then its verify(). Returns whether it is ready."""
+    def _setupHere(self, condaPrefix=None):
+        """Set up, in this process (what Setup's process does; see setup()): the runner's setup(), then its verify(), with what was asked
+        before it started (condaPrefix: where Miniforge goes, over SSH). Nothing is asked here (no one can answer): what needs permission
+        and was not given it is not done. Returns whether it is ready."""
         settingsName = self._checkWith()
         if self.runsOn == self.LOCAL: return pglActionRunnerLocal.setup(settingsName)
-        return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, **self._checkOptions())
+        options = {"condaPrefix": condaPrefix} if self.runsOn == self.SSH else {}
+        return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, ask=lambda *question: None, **options, **self._checkOptions())
 
     ################################################################
     # External tools where runs run: their status, verify, install and configure (pgl.externalTools() and the database viewer's

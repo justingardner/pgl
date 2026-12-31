@@ -512,7 +512,9 @@ class _pglRunOutputDialog(QDialog):
     """
     Runs function(ask=...) in a background thread and shows what it prints as it goes (what an
     action button with runFunction metadata runs, e.g. a runner's Verify or Setup). ask(question)
-    asks a yes/no question in a message box (from the thread, which waits for the answer). The
+    asks a yes/no question in a message box (from the thread, which waits for the answer);
+    ask(question, folder) offers folder in a field that can be changed (e.g. where to install
+    Miniforge), returning the folder chosen or None. The
     line at the bottom says when it is done: a True result is "done", False "did not succeed";
     an exception is shown with its traceback. Closing the window while it runs stops showing
     its output only (the thread goes on until the program ends).
@@ -840,25 +842,71 @@ class _pglRunOutputDialog(QDialog):
         self.onTop = False
 
     # ================================================================
-    def _askFromThread(self, question):
-        """Ask question in the window and wait for the answer (False if the window is gone)."""
-        answer = {"event": threading.Event(), "yes": False}
-        if not self._emit(self.asked, question, answer): return False
+    def _askFromThread(self, question, folder=None):
+        """Ask question in the window and wait for the answer: yes or no (False if the window is gone); with folder, a folder offered in
+        a field that can be changed, returning the folder chosen, or None if declined (or the window is gone)."""
+        answer = {"event": threading.Event(), "yes": False, "folder": folder}
+        if not self._emit(self.asked, question, answer): return None if folder is not None else False
         while not answer["event"].wait(0.5):
             try:
                 import shiboken6
-                if not shiboken6.isValid(self) or not self.isVisible(): return False
+                if not shiboken6.isValid(self) or not self.isVisible(): return None if folder is not None else False
             except ImportError:
                 pass
+        if folder is not None:
+            chosen = answer["folder"] if answer["yes"] else None
+            print(f"{question} {chosen if chosen else '(declined)'}")
+            return chosen
         print(f"{question} {'yes' if answer['yes'] else 'no'}")
         return answer["yes"]
 
     # ================================================================
     def _ask(self, question, answer):
         try:
-            answer["yes"] = self._question(question)
+            if answer.get("folder") is not None:
+                chosen = self._folderQuestion(question, answer["folder"])
+                answer["yes"], answer["folder"] = chosen is not None, chosen
+            else: answer["yes"] = self._question(question)
         finally:
             answer["event"].set()
+
+    # ================================================================
+    def _folderQuestion(self, text, folder):
+        """Ask text in a dialog in front of this window, with folder in a field that can be changed (e.g. where to install something).
+        Returns the folder (as typed; blank is the one offered), or None if declined."""
+        from PySide6.QtWidgets import QLineEdit
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.title)
+        dialog.setStyleSheet(self.styleSheet())
+        dialog.setPalette(_pglTraitsDialog._darkPalette())
+        dialog.setMinimumWidth(560)
+        layout = QVBoxLayout(dialog)
+        label = QLabel(text)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setStyleSheet(f"font-size: {self.FONT_SIZE}pt; color: #eaecef;")
+        layout.addWidget(label)
+        field = QLineEdit(folder)
+        field.setStyleSheet(f"QLineEdit {{ font-size: {self.FONT_SIZE}pt; background-color: #1e1f22; color: #eaecef; border: 1px solid #3a3d42; padding: 4px; }}")
+        layout.addWidget(field)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        decline, accept = QPushButton("Don't install"), QPushButton("Install here")
+        decline.setAutoDefault(False)
+        accept.setDefault(True)
+        decline.clicked.connect(dialog.reject)
+        accept.clicked.connect(dialog.accept)
+        row.addWidget(decline)
+        row.addWidget(accept)
+        layout.addLayout(row)
+        if self.onTop: dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowStaysOnTopHint)
+        # tall enough for the wrapped text at the dialog's width
+        label.setMinimumWidth(540)
+        label.setMinimumHeight(label.heightForWidth(540))
+        dialog.adjustSize()
+        self.raise_()
+        if dialog.exec() != QDialog.DialogCode.Accepted: return None
+        return field.text().strip() or folder
 
     # ================================================================
     def _done(self, result, problem):
