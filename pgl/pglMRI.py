@@ -2509,6 +2509,7 @@ class pglMRI(pglActionable, pglHelp):
         Each group's visual areas come in the visual hierarchy's order
         (pglMRIROI.areaRank, by the name without its hemisphere: V1, lV1 and
         rV1, then V2, ...), then its other ROIs in the order they were made.
+        printROIs() prints them laid out by area and hemisphere.
         """
         def ordered(names):
             ranks = [pglMRIROI.areaRank(pglMRIROI.stem(name)) for name in names]
@@ -2527,6 +2528,63 @@ class pglMRI(pglActionable, pglHelp):
         read from its product when asked for.
         """
         return self._roiFromTable(self._roiTable(), group, name)
+
+    # ========================================================================
+    def printROIs(self):
+        """Information: Print the session's ROIs by group (listROIs), to pick one for getROI(group, name).
+
+        A group whose areas come in both hemispheres (an atlas such as
+        benson's: lV1, rV1 and V1) is laid out as the volume viewer's ROIs
+        dialog lays it out (pglMRIROI.hemisphereRows): one area per row,
+        its ROIs of both hemispheres, of the left and of the right side by
+        side, the areas in the visual hierarchy's order under their family
+        (early visual, lateral occipital, ...). Another group lists its
+        ROIs, with their labels. Each group says how many ROIs it has, of
+        which kind, and the checkpoint it is from when not this session.
+        Names are in their colors (their family's, else their own) where
+        the output shows colors (a notebook or a terminal).
+
+        Example:
+            session.mri.printROIs()
+            roi = session.mri.getROI("benson", "lV1")
+        """
+        table = self._roiTable()
+        if not table:
+            pglMessages.print("No ROIs (an action such as pglActionsMRI.mriBensonAtlas makes them).")
+            return
+        colored = pglMessages._outputShowsColor()
+
+        def paint(roi, width):
+            """roi's name padded to width, in its color when the output shows colors."""
+            padding = " " * max(width - len(roi.name), 0)
+            if not colored: return roi.name + padding
+            red, green, blue = (int(round(255 * float(value))) for value in (roi.groupColor or roi.color))
+            return f"\x1b[38;2;{red};{green};{blue}m{roi.name}\x1b[0m" + padding
+
+        pglMessages.print("ROIs, by group:")
+        for group, names in self.listROIs().items():
+            rois = [roi for roi in (self._roiFromTable(table, group, name) for name in names) if roi is not None]
+            if not rois: continue
+            names = [roi.name for roi in rois]
+            kinds = sorted({"surface vertices" if roi.roiType == "vertices" else "voxels" for roi in rois})
+            notes = [f"{len(rois)} ROI{'' if len(rois) == 1 else 's'}", " and ".join(kinds)] + [f"from checkpoint {checkpoint}" for checkpoint in sorted({roi.checkpoint for roi in rois if roi.checkpoint is not None})]
+            pglMessages.print(f"\n{group}  ({', '.join(notes)})")
+            rows = pglMRIROI.hemisphereRows([(roi.name, roi.hemisphere) for roi in rois])
+            # an atlas's areas, in both hemispheres: a row per area, under its family
+            if any(sum(cell is not None for cell in cells) > 1 for _, cells in rows):
+                families = [rois[next(cell for cell in cells if cell is not None)].colorGroup for _, cells in rows]
+                families = [family or ("other" if any(families) else "") for family in families]
+                familyWidth, cellWidth = max(len(family) for family in families), max(len(name) for name in names) + 3
+                pglMessages.print(" " * (familyWidth + 4) + "".join(f"{title:<{cellWidth}}" for title in ("Both", "Left", "Right")).rstrip())
+                for number, ((_, cells), family) in enumerate(zip(rows, families)):
+                    shown = family if number == 0 or family != families[number - 1] else ""
+                    pglMessages.print((f"  {shown:<{familyWidth}}  " + "".join(" " * cellWidth if cell is None else paint(rois[cell], cellWidth) for cell in cells)).rstrip())
+            else:
+                width = max(len(name) for name in names) + 3
+                for roi in rois: pglMessages.print(f"  {paint(roi, width)}{roi.label if roi.label != roi.name else ''}".rstrip())
+        group = next(iter(self.listROIs().items()))
+        pglHelp.printCommands([(f"roi = session.mri.getROI(\"{group[0]}\", \"{group[1][0]}\")", "An ROI, by group and name"),
+                               ("roi.print()", "What the ROI is, and what you can do with it")])
 
     # ========================================================================
     def _roiTable(self):
@@ -3198,7 +3256,7 @@ class pglMRI(pglActionable, pglHelp):
         {"GLMsingle": ["typea.onoffR2", "typed.R2", ...], "bensonAtlas": ["angle", "eccen", ...]}. A name is the overlay's role in
         its product (the matrix or file holding it), made short (mri/benson14_angle.mgz is angle). The same overlays as getOverlays (the session's products', newest first, then
         those of the checkpoint holding its canonical anatomy that are placed on that anatomy); a product named like a newer one is
-        listed as "name (action N)". getOverlay(product, name) gives one.
+        listed as "name (action N)". getOverlay(product, name) gives one; printOverlays() prints them with their names and colormaps.
 
         Example:
             session.mri.listOverlays()
@@ -3227,6 +3285,37 @@ class pglMRI(pglActionable, pglHelp):
             pglMessages.warning(f"{productKey} has no overlay {name!r}. Its overlays: {', '.join(table[productKey])}.")
             return None
         return pglMRIOverlay(self, productKey, shortName, table[productKey][shortName])
+
+    # =====================================================================
+    def printOverlays(self):
+        """Information: Print the session's overlays by the product holding them (listOverlays), to pick one for getOverlay(product, name):
+        each with its name for menus, its colormap and range. Each product says how many it holds, the action that made them, where
+        they are placed (scan N's voxels, or the canonical anatomy), and the checkpoint it is from when not this session.
+
+        Example:
+            session.mri.printOverlays()
+            overlay = session.mri.getOverlay("bensonAtlas", "angle")
+        """
+        table = self._overlayTable()
+        if not table:
+            pglMessages.print("No overlays (actions such as GLMsingle, mriNCSNR and mriBensonAtlas make them).")
+            return
+        pglMessages.print("Overlays, by product:")
+        for productKey, entries in table.items():
+            overlays = [pglMRIOverlay(self, productKey, shortName, entry) for shortName, entry in entries.items()]
+            first, places = overlays[0], list(dict.fromkeys(overlay._placedOn() for overlay in overlays))
+            notes = [f"{len(overlays)} overlay{'' if len(overlays) == 1 else 's'}", f"action {first.actionNum}" if productKey == first.actionName else f"made by {first.actionName} (action {first.actionNum})"]
+            if len(places) == 1: notes.append(f"on {places[0]}")
+            if first.checkpoint is not None: notes.append(f"from checkpoint {first.checkpoint}")
+            pglMessages.print(f"\n{productKey}  ({', '.join(notes)})")
+            nameWidth, textWidth = max(len(overlay.shortName) for overlay in overlays) + 3, max(len(str(overlay.name or "")) for overlay in overlays) + 3
+            for overlay in overlays:
+                colormap = (overlay.colormap or "") + (f", {overlay.range[0]:g} to {overlay.range[1]:g}" if overlay.range else "")
+                where = "" if len(places) == 1 else f"  (on {overlay._placedOn()})"
+                pglMessages.print(f"  {overlay.shortName:<{nameWidth}}{str(overlay.name or ''):<{textWidth}}{colormap}{where}".rstrip())
+        product, names = next(iter(table.items()))
+        pglHelp.printCommands([(f"overlay = session.mri.getOverlay(\"{product}\", \"{next(iter(names))}\")", "An overlay, by product and name"),
+                               ("overlay.print()", "What the overlay is, and what you can do with it")])
 
     # =====================================================================
     def _overlayTable(self):
@@ -9428,6 +9517,23 @@ class pglMRIROI:
         return name
 
     # ========================================================================
+    @staticmethod
+    def hemisphereRows(rois):
+        """ROIs laid out one area per row, as the volume viewer's ROIs dialog and pglMRI.printROIs show them. rois: [(name, hemisphere)],
+        in order. Gives [(area, [both, left, right])]: area, the ROIs' name without its hemisphere (stem); each cell, the index in rois
+        of the area's ROI of both hemispheres (or of none recorded), of the left, and of the right, or None. An area with two ROIs of
+        one side takes a second row. The rows come in the order their areas first come in rois."""
+        rows = []
+        for index, (name, hemisphere) in enumerate(rois):
+            side = str(hemisphere or "").lower()
+            cell = ("left", "right").index(side) + 1 if side in ("left", "right") else 0
+            stem = pglMRIROI.stem(name, hemisphere)
+            row = next((row for row in rows if row[0] == stem and row[1][cell] is None), None)
+            if row is None: row = (stem, [None, None, None]); rows.append(row)
+            row[1][cell] = index
+        return rows
+
+    # ========================================================================
     @property
     def area(self):
         """The area the ROI is of, both hemispheres alike: the one recorded with it (e.g. by mriBensonAtlas), else its name without its hemisphere (stem)."""
@@ -10239,6 +10345,15 @@ class pglMRIOverlay:
         return next((index for index, scan in enumerate(self._mri.scans) if scan.uuid == self.transform.get("scanUUID")), self.transform.get("scanIndex"))
 
     # ========================================================================
+    def _placedOn(self):
+        """Where its grid is, in words, from the transform recorded (print, pglMRI.printOverlays): "scan N's voxels" (overlay2scan), "the
+        canonical anatomy's orig.mgz voxels" (overlay2orig) or "mm in the canonical anatomy" (overlay2canonical)."""
+        name = (self.transform or {}).get("name")
+        if name == "overlay2scan": return f"scan {self._madeOn()}'s voxels"
+        if name == "overlay2orig": return "the canonical anatomy's orig.mgz voxels"
+        return "mm in the canonical anatomy"
+
+    # ========================================================================
     def display(self, scanNum=None):
         """View: Show it in the PGL volume viewer, alone (no ROIs or other overlays offered), fully opaque: on the surfaces (the surface
         view, both hemispheres) when the session has them, else over the alignment anatomy's slices. The viewer does not save its
@@ -10256,10 +10371,7 @@ class pglMRIOverlay:
     def print(self):
         """Information: Print what the overlay is (its product, name, colorbar label, colormap and range, what places it and the action
         that made it), then what you can do with it."""
-        transform = self.transform or {}
-        if transform.get("name") == "overlay2scan": placed = f"scan {self._madeOn()}'s voxels"
-        elif transform.get("name") == "overlay2orig": placed = "the canonical anatomy's orig.mgz voxels"
-        else: placed = "mm in the canonical anatomy"
+        transform, placed = self.transform or {}, self._placedOn()
         if transform.get("matrix") is not None and not np.allclose(transform["matrix"], np.eye(4)): placed += f" (through its {transform['name']})"
         rows = [("Name", self.name), ("Colorbar", str(self.label).replace("\n", " ")), ("Colormap", self.colormap + (f", over {self.range[0]:g} to {self.range[1]:g}" if self.range else ""))]
         if self.cutoff is not None: rows.append(("Cutoff", f"values below {self.cutoff:g} hidden"))
@@ -10315,8 +10427,8 @@ class pglMRIROIs:
 
     # ========================================================================
     def print(self):
-        """Information: Print the ROI groups and their ROIs (the checkpoint a group is from, when it is not this session)."""
-        print(repr(self))
+        """Information: Print the ROI groups and their ROIs, an atlas's by area and hemisphere (pglMRI.printROIs)."""
+        self._mri.printROIs()
 
 
 class _pglMRIROIGroup:

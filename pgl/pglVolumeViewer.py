@@ -3027,19 +3027,13 @@ class _pglROIDialog(QDialog):
                 boxes.append(box)
             self.tree.setItemWidget(buttonRow, 0, strip)
             self.buttonRows.append((buttonRow, strip, boxes))
-            # the rows: each area's ROIs by side, in the order the areas come
-            rows = []
-            for index in indices:
-                roi = self.viewer.rois[index]
-                side = str(roi.get("hemisphere") or "").lower()
-                cell = sides.index(side) if side in ("left", "right") else 0
-                stem = _roiStem(roi)
-                row = next((row for row in rows if row[0] == stem and row[1][cell] is None), None)
-                if row is None:
-                    row = (stem, [None] * len(sides))
-                    rows.append(row)
-                row[1][cell] = index
-                self.sideOf[index] = sides[cell]
+            # the rows: each area's ROIs by side, in the order the areas come (pglMRIROI.hemisphereRows, as pglMRI.printROIs lays them out)
+            from .pglMRI import pglMRIROI
+            rows = pglMRIROI.hemisphereRows([(self.viewer.rois[index]["name"], self.viewer.rois[index].get("hemisphere")) for index in indices])
+            rows = [(stem, [None if position is None else indices[position] for position in cells]) for stem, cells in rows]
+            for _, cells in rows:
+                for cell, index in enumerate(cells):
+                    if index is not None: self.sideOf[index] = sides[cell]
             for _, cells in rows:
                 item = QTreeWidgetItem()
                 for cell, index in enumerate(cells):
