@@ -3120,14 +3120,33 @@ class pglCalibrationDeviceSettingsList(pglTraitSettings):
 ##################################################
 class pglDatabaseViewerSettings(pglTraitSettings):
     """
-    How the database viewer looks for you: the colors of the QA marks on session boxes.
+    How the database viewer looks and works for you: the colors of the QA marks on session boxes,
+    and the code editor code and notebooks open in (codeEditor: VS Code unless you choose another).
     Each person's own, in ~/.pgl/databaseViewer.json; the viewer's Viewer settings button
     edits them (pgl.databaseViewerSettings()).
     """
     dialogTitle = "Viewer settings"
+    # where the code editor is (an application, or elsewhere a command line tool): pglDialogs.codeEditor() reads it, and everything
+    # that opens code or a notebook in an editor opens it there (pglDialogs._openInEditor), saying its name (pglDialogs.codeEditorName)
+    codeEditor = Unicode("", section="Code editor", choicesFunction="codeEditorChoices", choiceBrowse={"title": "Choose a code editor", "directory": "/Applications", "filter": "Applications (*.app)", "tooltip": "Choose another application"}, traitDisplayName="Code editor", help="The application code and notebooks open in (the viewer's Open in … buttons, session.runNotebook(), a task's openSource()): one found in your Applications, or another chosen with …. VS Code unless you choose another")
     qaDoneColor = Unicode("#d29922", isColor=True, section="QA marks", traitDisplayName="QA done", help="The color of the mark at the left of a session's box whose latest QA flag says its QA is done")
     qaIssueColor = Unicode("#f85149", isColor=True, traitDisplayName="Issue", help="The color of the mark at the left of a session's box whose latest QA flag reports an issue")
     qaPassedColor = Unicode("#3fb950", isColor=True, traitDisplayName="Passed", help="The color of the mark at the left of a session's box whose latest QA flag says it passed QA (cleared flags show no mark)")
+
+    # ================================================================
+    @default("codeEditor")
+    def _defaultCodeEditor(self):
+        from .pglDialog import pglDialogs
+        return pglDialogs.defaultCodeEditor()
+
+    # ================================================================
+    def codeEditorChoices(self):
+        """The code editors installed here (pglDialogs.codeEditors(): VS Code, Cursor, PyCharm, ...) for the dropdown, as (where, name),
+        and the one chosen if it is another (chosen with …)."""
+        from .pglDialog import pglDialogs
+        choices = pglDialogs.codeEditors()
+        if self.codeEditor and self.codeEditor not in (where for where, _ in choices): choices.append((self.codeEditor, pglDialogs.codeEditorName(self.codeEditor)))
+        return choices
 
     # ================================================================
     def qaColors(self):

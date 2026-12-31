@@ -4232,12 +4232,13 @@ class pglSession(pglActionable, pglHelp):
 
     # +++++++++++++++++++++++++++ runNotebook ++++++++++++++++++++++++++++++++
     def runNotebook(self, notebook=None, *, destination=None, openEditor=True, cacheDirectory=None):
-        """History and products: Open a saved notebook in VS Code to run or edit it.
+        """History and products: Open a saved notebook in your code editor to run or edit it.
 
         Selects a notebook like displayNotebook(): the latest with no argument,
         or by number from session.printNotebooks() or by name. Writes it as a
-        regular .ipynb, with its saved outputs, and opens it in the VS Code-
-        family editor (VS Code, Cursor, VSCodium...) running this kernel.
+        regular .ipynb, with its saved outputs, and opens it in the code editor
+        chosen in the viewer settings (Code editor: VS Code unless another is
+        chosen; pglDialogs._openInEditor).
 
         destination is a folder or .ipynb path; by default the file goes in
         the current folder as "<name> (session <ID>, notebook <number>).ipynb".
@@ -4278,6 +4279,148 @@ class pglSession(pglActionable, pglHelp):
 
         if openEditor: pglDialogs._openInEditor(path)
         return Path(path)
+
+    # ++++++++++++++++++++++++++++ newNotebook +++++++++++++++++++++++++++++++
+    # what a new notebook (newNotebook) can start with, by topic: the imports its import cell adds, its help
+    # (command, what it does), ending with where to read more, and the name its saveNotebook cell gives the checkpoint. The viewer's Edit in … dialog offers each as a row.
+    _NOTEBOOK_TOPICS = {
+        "bold": {
+            "label": "Analyze BOLD images",
+            "checkpointName": "BOLD analysis",
+            "imports": ["import numpy as np", "import matplotlib.pyplot as plt", "from pgl import pglActionsMRI"],
+            # the commands, in sections (title, [(command, what it does)])
+            "help": [
+                ("Scans", [
+                    ("session.mri.print()", "List the scans"),
+                    ("session.mri.getDataMatrix(scanNum)", "A scan's BOLD data (voxel × volume), as processed so far"),
+                    ('session.mri.getDataMatrix(scanNum, source="raw")', "The BOLD data as acquired"),
+                    ("session.mri.getDiscardedVolumes(scanNum)", "Volumes removed from the start of a scan"),
+                    ("session.mri.getTransforms(scanNum)", "Where a scan is (its qform and sform)"),
+                    ("session.mri.scans[scanNum].print()", "What a scan is, and what you can do with it"),
+                    ("session.mri.viewer(scanNum)", "Look at a scan")]),
+                ("Behavior", [
+                    ("session.getScanRunMatches()", "Which behavior run each scan is"),
+                    ("session.getBehaviorTable()", "The trials of the behavior runs")]),
+                ("ROIs", [
+                    ("session.mri.listROIs()", "ROI names, by group"),
+                    ('roi = session.mri.getROI("benson", "V1")', "An ROI, by group and name (from listROIs)"),
+                    ("roi.print()", "What the ROI is, and what you can do with it"),
+                    ("mask = roi.getMask(scanNum)", "Boolean volume the size of the scan, True in the ROI's voxels"),
+                    ("session.mri.getDataMatrix(scanNum).data.isel(voxel=mask.reshape(-1))", "The BOLD data of the ROI's voxels"),
+                    ("roi.display()", "Show the ROI in the volume viewer")]),
+                ("Overlays", [
+                    ("session.mri.listOverlays()", "Overlay names (R², ncsnr, polar angle, …), by the product holding them"),
+                    ('overlay = session.mri.getOverlay("GLMsingle", "typea.onoffR2")', "An overlay, by product and name (from listOverlays)"),
+                    ("overlay.print()", "What the overlay is, and what you can do with it"),
+                    ("overlay.getScanData(scanNum)", "Its value at each voxel of a scan"),
+                    ("overlay.getScanData(scanNum)[mask]", "Its values in the ROI's voxels (mask from roi.getMask)"),
+                    ("overlay.display()", "Show the overlay in the volume viewer")]),
+                ("Products and actions", [
+                    ('session.getProduct("GLMsingle").print()', "What GLMsingle made: its matrices and files"),
+                    ('session.getProduct("GLMsingle").getMatrix("typed.betasmd")', "One of its matrices (pglDataMatrix)"),
+                    ("pglActionsMRI.print()", "Actions that change BOLD images (motion correction, …)")]),
+            ],
+            "more": "help(session.mri.getDataMatrix)",
+        },
+    }
+
+    @classmethod
+    def notebookTopics(cls):
+        """History and products: What a new notebook can start with (newNotebook's imports= and help=): [(topic, label)], e.g.
+        ("bold", "Analyze BOLD images")."""
+        return [(topic, entry["label"]) for topic, entry in cls._NOTEBOOK_TOPICS.items()]
+
+    @classmethod
+    def newNotebook(cls, sessionID, *, imports=(), help=(), destination=None, openEditor=True, settingsName=None):
+        """History and products: Start a notebook for analyzing a session and open it in your code editor.
+
+        The notebook imports PGL (and, for each topic in imports, what that
+        kind of analysis uses), loads the session, lists the commands for
+        each topic in help (one per line, ready to copy into a cell), and ends
+        by archiving itself with session.saveNotebook(). Topics:
+        pglSession.notebookTopics(), e.g. "bold" (Analyze BOLD images). The
+        database viewer's Edit in … item on a session's menu writes the same
+        notebook.
+
+        destination is a folder or .ipynb path; by default the file goes in
+        the session's cache folder (pglDatabase.getSessionCacheFolder) under
+        notebooks/, as "Session <ID>.ipynb", numbered so an existing notebook
+        is never replaced. openEditor=False only writes it. settingsName: the
+        database settings, for the cache folder.
+
+        Returns the notebook's Path, or None when nothing was written.
+
+        Example:
+            pglSession.newNotebook(42, imports=["bold"], help=["bold"])
+        """
+        from .pglDatabase import pglDatabase
+        from .pglDialog import pglDialogs
+
+        imports, helpTopics = [imports] if isinstance(imports, str) else list(imports), [help] if isinstance(help, str) else list(help)
+        unknown = [topic for topic in imports + helpTopics if topic not in cls._NOTEBOOK_TOPICS]
+        if unknown:
+            pglMessages.warning(f"There is no notebook topic {unknown[0]!r}. The topics: {', '.join(cls._NOTEBOOK_TOPICS)}.")
+            return None
+        try:
+            sessionID = int(sessionID)
+        except (TypeError, ValueError):
+            pglMessages.warning(f"{sessionID!r} is not a session ID. Pass the session's number, e.g. pglSession.newNotebook(42).")
+            return None
+        if destination is None:
+            folder = pglDatabase.getSessionCacheFolder(sessionID, settingsName=settingsName)
+            if folder is None: return None
+            destination = folder / "notebooks"
+        try:
+            folder = Path(destination).expanduser()
+            if folder.suffix.lower() == ".ipynb": path = folder
+            else:
+                # Session 42.ipynb, then Session 42 (2).ipynb, ...: never write over a notebook someone may have worked in
+                path = folder / f"Session {sessionID}.ipynb"
+                number = 2
+                while path.exists(): path, number = folder / f"Session {sessionID} ({number}).ipynb", number + 1
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(cls._notebookContents(sessionID, imports, helpTopics), indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        except (OSError, TypeError, ValueError) as error:
+            pglMessages.warning(f"Cannot write the notebook to {str(destination)!r}. {error} Pass another destination=.")
+            return None
+        pglMessages.message(f"Wrote a notebook for session {sessionID} to {path}.")
+        if openEditor: pglDialogs._openInEditor(path)
+        return path
+
+    # ++++++++++++++++++++++++++ _notebookContents +++++++++++++++++++++++++++
+    @classmethod
+    def _notebookContents(cls, sessionID, imports, helpTopics):
+        """newNotebook's notebook (nbformat 4): Imports, Load session, Help (the commands of each help topic), Notebook code (an empty code
+        cell), Save notebook; sections in the ---/title/--- style."""
+        import uuid
+        # every cell has its own id (nbformat 4.5)
+        def markdown(text): return {"cell_type": "markdown", "id": uuid.uuid4().hex[:8], "metadata": {}, "source": text.splitlines(keepends=True)}
+        def code(text): return {"cell_type": "code", "execution_count": None, "id": uuid.uuid4().hex[:8], "metadata": {}, "outputs": [], "source": text.splitlines(keepends=True)}
+        def raw(text): return {"cell_type": "raw", "id": uuid.uuid4().hex[:8], "metadata": {}, "source": text.splitlines(keepends=True)}
+        def section(title): return markdown(f"---\n\n{title}\n\n---")
+
+        importLines = ["from pgl import pglDatabase"]
+        for topic in imports:
+            importLines += [line for line in cls._NOTEBOOK_TOPICS[topic]["imports"] if line not in importLines]
+        cells = [section("Imports"), code("\n".join(importLines)), section("Load session"), code(f"sessionID = {sessionID}\nsession = pglDatabase.loadSession(sessionID)")]
+        # the help: a raw cell (not run, and its text can be selected and copied in any editor), a command per line with what it
+        # does as a comment (lined up in each section), so a copied line runs as it is; in sections, each under a comment of its title,
+        # a blank line between
+        if helpTopics: cells.append(section("Help"))
+        for topic in helpTopics:
+            entry = cls._NOTEBOOK_TOPICS[topic]
+            lines = [f"# {entry['label']}. More on any command: {entry['more']}"]
+            for title, rows in entry["help"]: lines += ["", f"# {title}"] + pglHelp.commandLines(rows)
+            cells.append(raw("\n".join(lines)))
+        # where the analysis goes: an empty code cell, so cells added after it are code (editors such as VS Code give a new cell the type of
+        # the one above it, which after the help would be raw)
+        cells += [section("Notebook code"), code("")]
+        # archive the notebook and publish a checkpoint, named for what the notebook is for (the topics chosen) or "Analysis"
+        topics = list(dict.fromkeys(imports + helpTopics))
+        checkpointName = ", ".join(cls._NOTEBOOK_TOPICS[topic]["checkpointName"] for topic in topics) or "Analysis"
+        cells += [section("Save notebook"), code(f"session.saveNotebook(checkpointName={json.dumps(checkpointName, ensure_ascii=False)})")]
+        return {"cells": cells, "metadata": {"kernelspec": {"display_name": "pgl", "language": "python", "name": "python3"}, "language_info": {"name": "python"}},
+                "nbformat": 4, "nbformat_minor": 5}
 
     # +++++++++++++++++++++++++++ _selectNotebook ++++++++++++++++++++++++++++
     def _selectNotebook(self, notebook):
@@ -4342,7 +4485,7 @@ class pglSession(pglActionable, pglHelp):
         """Print saved notebooks with the numbers displayNotebook() accepts; verbose adds their environment."""
         from datetime import datetime
 
-        pglMessages.print("Saved notebooks (view one with session.displayNotebook(number), or run it in VS Code with session.runNotebook(number)):")
+        pglMessages.print("Saved notebooks (view one with session.displayNotebook(number), or run it in your code editor with session.runNotebook(number)):")
         width = max(len(item["name"]) for item in notebooks)
 
         for number, item in enumerate(notebooks):

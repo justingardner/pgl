@@ -3610,8 +3610,11 @@ class pglVolumeViewer(QDialog):
     _quitHookedApp = None
 
     # =====================================================================
-    def __init__(self, volumes, *, names=None, title=None, parent=None, rois=None, surfaces=None, overlays=None):
+    def __init__(self, volumes, *, names=None, title=None, parent=None, rois=None, surfaces=None, overlays=None, remember=True):
         super().__init__(parent)
+        # whether it saves its settings (QSettings) when closed: not when opened to show one ROI or overlay (pglMRIROI.display,
+        # pglMRIOverlay.display), so the viewer opens next time as it was left
+        self.remember = bool(remember)
         # the products' overlays (pglMRI._viewerOverlays): [{key, source, name, label, colormap, range, cutoff, load (or data, frameNames
         # and spaces, from another process)}], each read on a thread when chosen (requestOverlay) and kept: {index: {volume, spaces,
         # window, dataRange, frameNames}}; those being read, and why any could not be
@@ -3710,7 +3713,7 @@ class pglVolumeViewer(QDialog):
         self.restorePreferences()
         self.syncOverlayChoices()
         self.alignSliderRows()
-        self.finished.connect(self.savePreferences)
+        if self.remember: self.finished.connect(self.savePreferences)
         self.updateModeChoices()
         self.placeViews()
         self.refreshHeader()
@@ -3756,8 +3759,10 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     @classmethod
-    def open(cls, volumes, *, names=None, title=None, rois=None, surfaces=None, overlays=None):
+    def open(cls, volumes, *, names=None, title=None, rois=None, surfaces=None, overlays=None, chooseOverlay=None, chooseROIs=None, remember=True):
         """Show a viewer. Without a running Qt application (e.g. from a script), this waits until the window is closed.
+        chooseOverlay and chooseROIs: what it draws as it opens (choose), else what it drew last time. remember=False: it does not save
+        its settings when closed.
 
         Example:
             pglVolumeViewer.open(["anat.nii.gz", "bold.nii.gz"])
@@ -3765,7 +3770,10 @@ class pglVolumeViewer(QDialog):
         app = QApplication.instance()
         created = app is None
         if created: app = QApplication([])
-        viewer = cls(volumes, names=names, title=title, rois=rois, surfaces=surfaces, overlays=overlays)
+        viewer = cls(volumes, names=names, title=title, rois=rois, surfaces=surfaces, overlays=overlays, remember=remember)
+        if chooseOverlay is not None or chooseROIs is not None:
+            missing = viewer.choose(overlay=chooseOverlay, rois=chooseROIs)
+            if missing: pglMessages.warning(f"The viewer does not have {', '.join(missing)}, so it is not drawn.", level=1)
         viewer.setAttribute(Qt.WA_DeleteOnClose, True)
         # keep a reference while the window is open, since nothing else may
         cls._openViewers.add(viewer)
@@ -3781,7 +3789,7 @@ class pglVolumeViewer(QDialog):
 
     # =====================================================================
     @classmethod
-    def openFiles(cls, files, *, names=None, sourcePaths=None, title=None, transforms=None, spaces=None, rois=None, surfaces=None, overlays=None):
+    def openFiles(cls, files, *, names=None, sourcePaths=None, title=None, transforms=None, spaces=None, rois=None, surfaces=None, overlays=None, chooseOverlay=None, chooseROIs=None, remember=True):
         """Show a viewer of NIfTI files without blocking the caller.
 
         With a Qt application in this process (e.g. the database viewer, or
@@ -3796,6 +3804,8 @@ class pglVolumeViewer(QDialog):
         surfaces: surfaces to draw as outlines on the slices and in the 3D view (pglMRI._viewerSurfaces), likewise.
         overlays: the products' maps that can be drawn over the scans (pglMRI._viewerOverlays), each read when chosen; a viewer in
         another process is given them all, read first.
+        chooseOverlay (an overlay's key, product ID/role) and chooseROIs (group.name of each): what it draws as it opens (choose).
+        remember=False: it does not save its settings when closed.
         """
         import json, os, subprocess, sys, tempfile
         files = [str(file) for file in files]
@@ -3805,7 +3815,7 @@ class pglVolumeViewer(QDialog):
         spaces = list(spaces) if spaces is not None else [None] * len(files)
         if QApplication.instance() is not None:
             volumes = [_pglViewerVolume.fromFile(file, name=name, sourcePath=source, transforms=transform, spaces=space) for file, name, source, transform, space in zip(files, names, sourcePaths, transforms, spaces)]
-            return cls.open(volumes, title=title, rois=rois, surfaces=surfaces, overlays=overlays)
+            return cls.open(volumes, title=title, rois=rois, surfaces=surfaces, overlays=overlays, chooseOverlay=chooseOverlay, chooseROIs=chooseROIs, remember=remember)
         # a child process: the caller (e.g. a notebook) keeps running, and needs no Qt event loop.
         # It imports this same checkout, as the caller may have found it through sys.path
         command = [sys.executable, "-m", "pgl.pglVolumeViewer"] + (["--title", title] if title else [])
@@ -3833,6 +3843,9 @@ class pglVolumeViewer(QDialog):
             os.close(handle)
             cls._writeOverlays(overlayFile, overlays)
             command += ["--overlays", overlayFile]
+        if chooseOverlay is not None: command += ["--choose-overlay", chooseOverlay]
+        if chooseROIs is not None: command += ["--choose-rois", json.dumps(list(chooseROIs))]
+        if not remember: command += ["--no-remember"]
         environment = os.environ.copy()
         packageRoot = str(Path(__file__).resolve().parent.parent)
         environment["PYTHONPATH"] = os.pathsep.join(filter(None, (packageRoot, environment.get("PYTHONPATH"))))
@@ -4887,9 +4900,11 @@ class pglVolumeViewer(QDialog):
         if isinstance(choice, tuple):
             loaded = self._overlayVolumes.get(choice[1])
             if loaded is None: return None
-            space = next((space for space in ("canonical", "scanner") if space in loaded["spaces"] and vol.spaces.get(space) is not None), None)
-            if space is None: return None
-            return loaded["volume"], np.linalg.inv(loaded["spaces"][space]) @ vol.spaces[space], 0
+            # placed as pglMRIOverlay.getScanData places it (through canonical, then scanner space)
+            from .pglMRI import pglMRIOverlay
+            placed = pglMRIOverlay.placement(loaded["spaces"], vol.spaces)
+            if placed is None: return None
+            return loaded["volume"], placed[1], 0
         return None
 
     # =====================================================================
@@ -6073,6 +6088,30 @@ class pglVolumeViewer(QDialog):
         self.updateInfo()
 
     # =====================================================================
+    def choose(self, *, overlay=None, rois=None):
+        """Draw a product's overlay (overlay: its key, product ID/role, as pglMRI._viewerOverlays gives it) and only the ROIs named in
+        rois (group.name, ignoring case), turning on their drawing in the slice views: what pglMRI.viewer's overlay= and rois= open
+        it with (pglMRIOverlay.display, pglMRIROI.display). Returns what it does not have, e.g. ["ROI benson.V9"]."""
+        missing = []
+        if rois is not None:
+            wanted = [str(key) for key in rois]
+            indices = [index for index in range(len(self.rois)) if self.roiKey(index).lower() in {key.lower() for key in wanted}]
+            found = {self.roiKey(index).lower() for index in indices}
+            missing += [f"ROI {key}" for key in wanted if key.lower() not in found]
+            if indices:
+                self.sliceShown["rois"] = True
+                self.setROIsShown(indices)
+                self.roiPanel.choose(min(indices))
+        if overlay is not None:
+            index = next((index for index, entry in enumerate(self.productOverlays) if entry.get("key") == overlay), None)
+            if index is None: missing.append(f"overlay {overlay}")
+            else:
+                self.sliceShown["overlay"] = True
+                self.setOverlayChoice(("product", index))
+        self.syncSliceColoring()
+        return missing
+
+    # =====================================================================
     def restoreROIPreferences(self):
         """The ROIs' opacity, whether hemispheres share colors, the colors chosen, whether the ROI panel follows the cursor, and the
         ROIs drawn last time (by group and name, so the same ROIs of another session are drawn too)."""
@@ -6694,6 +6733,9 @@ if __name__ == "__main__":
     parser.add_argument("--surfaces", help="Surfaces to offer, saved by pglVolumeViewer._writeSurfaces (the file is removed once read)")
     parser.add_argument("--overlays", help="The products' maps to offer as overlays, saved by pglVolumeViewer._writeOverlays (the file is removed once read)")
     parser.add_argument("--title")
+    parser.add_argument("--choose-overlay", help="The key (product ID/role) of the overlay to draw as it opens")
+    parser.add_argument("--choose-rois", help="JSON list of the ROIs (group.name) to draw as it opens")
+    parser.add_argument("--no-remember", action="store_true", help="Do not save the viewer's settings when it is closed")
     arguments = parser.parse_args()
     files = arguments.paths + arguments.file
     if not files: parser.error("no files to view")
@@ -6723,7 +6765,8 @@ if __name__ == "__main__":
     except Exception as error:
         pglMessages.warning(f"Volume viewer could not read the images: {pglMessages.formatError(error)}")
         sys.exit(1)
-    viewer = pglVolumeViewer.open(volumes, title=arguments.title, rois=rois, surfaces=surfaces, overlays=overlays)
+    viewer = pglVolumeViewer.open(volumes, title=arguments.title, rois=rois, surfaces=surfaces, overlays=overlays, chooseOverlay=arguments.choose_overlay,
+                                  chooseROIs=None if arguments.choose_rois is None else json.loads(arguments.choose_rois), remember=not arguments.no_remember)
     # queued: quitting from within closing the window on Cmd-Q would end the process at once (as in the database viewer)
     viewer.finished.connect(app.quit, Qt.QueuedConnection)
     sys.exit(app.exec())

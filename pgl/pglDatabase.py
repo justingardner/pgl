@@ -925,6 +925,9 @@ class pglDatabase(pglAccounts):
         in them, from the database the settings connect to; None removes
         everything in the cache. Removed files are downloaded again when next
         needed, including by sessions already loaded.
+        Notebooks started for those sessions (notebooks/ in their folders,
+        pglSession.newNotebook) are removed too and cannot be downloaded
+        again: only what was archived with session.saveNotebook() is kept.
         """
         cache = cls._localCache(settingsName)
         if cache is None: return 0
@@ -939,6 +942,35 @@ class pglDatabase(pglAccounts):
             freed = cache.clear(areas)
         pglMessages.message(f"Cleared {_pglCache.formatBytes(freed)} from the cache in {cache.root}.")
         return freed
+
+    # +++++++++++++++++++++++++ getSessionCacheFolder +++++++++++++++++++++++++
+    @classmethod
+    def getSessionCacheFolder(cls, sessionID, *, settingsName=None, postgres=None):
+        """The folder of a session in the local cache (cacheDir in the database settings), e.g.
+        ~/data/pgl/cache/lagavulin/sessions/session000043, as a Path; None after a warning if there is no usable cache.
+
+        It holds the session's files as they are read (files/, derived/,
+        matrices/) and its notebooks (notebooks/, pglSession.newNotebook).
+        It is not created here. pglDatabase.clearCache(sessionID) removes it,
+        with everything in it. postgres: the database connection when one is
+        already open (else it is made from the settings, without connecting).
+
+        Example:
+            folder = pglDatabase.getSessionCacheFolder(43)
+        """
+        from .pglPostgres import pglPostgres
+        settings = cls.getSettings(settingsName=settingsName)
+        if settings is None:
+            pglMessages.warning("Database settings are unavailable, so the cache folder is not known. Check the settingsName, or create settings with pglDatabase.setup().")
+            return None
+        if postgres is None: postgres = pglPostgres.fromSettings(settings=settings)
+        if postgres is None: return None
+        target = cls._checkpointFileCache(postgres, int(sessionID), settings=settings)
+        if target is None:
+            pglMessages.warning(f"The database settings' cacheDir ({settings.cacheDir!r}) is not a local folder. Set cacheDir in the database settings (pgl.databaseSettings()).")
+            return None
+        cache, area = target
+        return cache.path(area)
 
     # ++++++++++++++++++++++++++++++ _localCache ++++++++++++++++++++++++++++++
     @classmethod

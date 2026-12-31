@@ -1539,6 +1539,40 @@ class pglMRIScan(pglTraitSettings):
         return header
 
     # ========================================================================
+    def print(self, settings=False):
+        """Information: Print what the scan is (its name, size, voxel size, TR and the canonical anatomy it is placed in), then what you
+        can do with it. session.mri.print(scanNum=scanNum, verbose=True) prints all of it (acquisition, transforms, files).
+        settings=True also prints its settings (pglTraitSettings.print).
+
+        Example:
+            scan = session.mri.scans[0]
+            scan.print()
+        """
+        summary = self.getScanSummary()
+        dims, voxels, units = summary.get("scanDims"), summary.get("voxelDims"), summary.get("spatialUnits")
+        rows = []
+        if dims: rows.append(("Size", f"{' × '.join(str(int(size)) for size in dims[:3])} voxels" + (f", {int(dims[3])} volumes" if len(dims) > 3 and dims[3] > 1 else "")))
+        if voxels: rows.append(("Voxels", " × ".join(f"{float(size):.3g}" for size in voxels[:3]) + (" mm" if units in ("mm", "meter", "micron") else f" ({units})")))
+        if summary.get("trSeconds"): rows.append(("TR", f"{summary['trSeconds']:g} s"))
+        canonical = self.getCanonical()
+        if canonical is None: rows.append(("Canonical", "not placed in a canonical anatomy (pglActionsMRI.mriAlignToCanonical places it)"))
+        else:
+            where = f" (session {canonical['sessionID']})" if canonical.get("sessionID") is not None else ""
+            rows.append(("Canonical", f"anatomy product {canonical['anatomyProductID']}{where}, through its {canonical.get('form') or 'transform'}"))
+        pglMessages.print(f"pglMRIScan {self.name}")
+        for heading, value in rows: pglMessages.print(f"  {heading:<10}: {value}")
+        # scanNum: its index in session.mri.scans, which the session's commands take
+        pglHelp.printCommands([
+            ("session.mri.getDataMatrix(scanNum)", "Its data (voxel × volume), as processed so far"),
+            ("scan.getScanSummary()", "Its size, voxel size, TR and header codes"),
+            ("scan.getTransforms()", "Its qform and sform (mm)"),
+            ('scan.getTransform("scan2canonical")', "A transform from its voxels to a space (scanner, canonical, …)"),
+            ("scan.getCanonical()", "The canonical anatomy it is placed in"),
+            ("session.mri.print(scanNum=scanNum, verbose=True)", "Everything about it: acquisition, transforms, files"),
+            ("session.mri.viewer(scanNum)", "Look at it")], more="scan.getTransform")
+        if settings: super().print()
+
+    # ========================================================================
     def getFieldStrength(self):
         """Information: The magnet's field strength in tesla (MagneticFieldStrength): the sidecar's, else the recorded DICOM header's
         (getDicomHeader); None when neither records it."""
@@ -1997,7 +2031,7 @@ class pglMRI(pglActionable, pglHelp):
     alignmentScan = Unicode(default_value=None, allow_none=True, help="UUID of the scan used for alignments (set by pglActionsMRI.mriSetAlignmentScan; read it with getAlignmentScan()). Saved with derived MRI checkpoints.")
     canonicalSession = Dict(default_value=None, allow_none=True, help="Set when this is the canonical session, the one whose FreeSurfer/FastSurfer reconstruction other sessions align to: the reconstruction's tool, input scan and product IDs, and the action that set it (pglActionsMRI.mriFreeSurfer or mriFastSurfer, or pglActionsFixes.setCanonicalSession). Read it with getCanonicalSession() and change it with setCanonicalSession(). Saved with derived MRI checkpoints.")
     anatomyAlignment = Dict(default_value=None, allow_none=True, help="This session's alignment to a canonical anatomy: the rigid scanner2canonical transform from its scanner space to the anatomy's, and the anatomy it names (set by pglActionsMRI.mriAlignToCanonical, which also sets each scan's sform; read it with getAnatomyAlignment(), and each scan's transforms with getTransforms()). Saved with derived MRI checkpoints.")
-    roiRecords = Dict(default_value={}, help="The session's ROIs by group and name, {group: {name: {\"productID\", \"key\"}}}: each ROI is in an ROI product (kind \"rois\", e.g. made by pglActionsMRI.mriBensonAtlas). Read them with getROI(group, name) or rois.group.name, list them with listROIs(), and change them with setROIs() or removeROIs(). Saved with derived MRI checkpoints.")
+    roiRecords = Dict(default_value={}, help="The session's ROIs by group and name, {group: {name: {\"productID\", \"key\"}}}: each ROI is in an ROI product (kind \"rois\", e.g. made by pglActionsMRI.mriBensonAtlas). Only the session's own: getROI(group, name), rois.group.name and listROIs() read them, with those of the checkpoint holding the canonical anatomy; change them with setROIs() or removeROIs(). Saved with derived MRI checkpoints.")
     _sessionReference = Any(default_value=None, allow_none=True, help="Runtime weak reference to the owning session", serialize=False)
 
     def add(self, filename, *, name=None, sourceMetadata=None, sidecar=None):
@@ -2455,12 +2489,22 @@ class pglMRI(pglActionable, pglHelp):
     @property
     def rois(self):
         """Information: The session's ROIs, by group and then name: session.mri.rois.benson.lV1 (names ignore case), or rois["benson"]["lV1"].
-        Printing it lists them. The same as getROI(group, name)."""
+        Printing it lists them, with the checkpoint of those that come from the one holding the canonical anatomy. The same ROIs as
+        listROIs() and getROI(group, name)."""
         return pglMRIROIs(self)
 
     # ========================================================================
     def listROIs(self):
-        """Information: The session's ROI names by group: {group: [name, ...]}, read from roiRecords without retrieving any ROI.
+        """Information: The session's ROI names by group: {group: [name, ...]}.
+
+        The session's own ROIs, then those of the checkpoint holding the
+        canonical anatomy it is aligned to (getAnatomyAlignment), when that
+        is another checkpoint: only its ROIs on the canonical anatomy this
+        session is in (for surface vertex ROIs, on its surfaces too), and
+        not its groups named like one of the session's own, which win.
+        Reading them loads that checkpoint the first time (its last two are
+        kept); its ROIs themselves are retrieved only when asked for
+        (getROI). getROI(group, name).checkpoint says where an ROI is from.
 
         Each group's visual areas come in the visual hierarchy's order
         (pglMRIROI.areaRank, by the name without its hemisphere: V1, lV1 and
@@ -2469,26 +2513,70 @@ class pglMRI(pglActionable, pglHelp):
         def ordered(names):
             ranks = [pglMRIROI.areaRank(pglMRIROI.stem(name)) for name in names]
             return [name for _, _, name in sorted((rank if rank is not None else len(names) + 1000, position, name) for position, (name, rank) in enumerate(zip(names, ranks)))]
-        return {group: ordered(list(records)) for group, records in self.roiRecords.items()}
+        return {group: ordered(list(names)) for group, names in self._roiTable().items()}
 
     # ========================================================================
     def getROI(self, group, name):
         """Information: The ROI name of group (both ignoring case) as a pglMRIROI, or None with a warning when the session has no such ROI.
 
+        The same ROIs as listROIs(): the session's own, and those of the
+        checkpoint holding its canonical anatomy (the ROI's checkpoint says
+        which: None for the session's own, else that checkpoint's ID).
         Its voxels (coords), its transforms (getTransform, e.g. "roi2canonical"
         or "roi2scan") and its voxels in a scan (getScanCoords, getMask) are
         read from its product when asked for.
         """
-        groupName = next((key for key in self.roiRecords if key.lower() == str(group).lower()), None)
+        return self._roiFromTable(self._roiTable(), group, name)
+
+    # ========================================================================
+    def _roiTable(self):
+        """Where each of the session's ROIs is (listROIs, getROI, rois, the viewer's ROIs): {group: {name: (pglMRI holding its record,
+        checkpoint: None for this session, else the ID of the checkpoint holding the canonical anatomy)}}, this session's groups first.
+        The other checkpoint's ROIs are those on this session's canonical anatomy (_canonicalProductIDs), in groups this session has
+        not; one that cannot be read, or is on another anatomy, is left out with a warning."""
+        table = {group: {name: (self, None) for name in records} for group, records in self.roiRecords.items()}
+        try:
+            found = self._canonicalAnatomySession()
+        except Exception as error:
+            pglMessages.warning(f"The ROIs of the checkpoint holding the canonical anatomy are left out: {pglMessages.formatError(error)}", level=1)
+            found = None
+        if found is None or found[0] is self._getSession(required=False) or found[0].mri is None: return table
+        session, mri = found[0], found[0].mri
+        canonical, own = self._canonicalProductIDs(), {group.lower() for group in table}
+        elsewhere, problems = [], []
+        for group, records in mri.roiRecords.items():
+            # the session's own group of that name wins
+            if group.lower() in own: continue
+            for name, record in records.items():
+                try:
+                    roi = pglMRIROI(mri, group, name, record["productID"], record["key"])
+                    anatomy = roi.canonical or {}
+                    onAnatomy = anatomy.get("anatomyProductID") is not None and anatomy["anatomyProductID"] == canonical.get("anatomy")
+                    if onAnatomy and (roi.roiType != "vertices" or anatomy.get("surfacesProductID") == canonical.get("surfaces")): table.setdefault(group, {})[name] = (mri, session.sessionID)
+                    else: elsewhere.append(f"{group}.{name}")
+                except Exception as error:
+                    problems.append(f"ROI {group}.{name} of checkpoint {session.sessionID} is left out: {pglMessages.formatError(error)}")
+        if elsewhere: problems.append(f"ROIs {', '.join(elsewhere)} of checkpoint {session.sessionID} are on another canonical anatomy than the one this session is in, so they are left out.")
+        # each said once for this session, not at every listROIs or getROI
+        warned = self.__dict__.setdefault("_roiWarnings", set())
+        for problem in problems:
+            if problem not in warned: warned.add(problem); pglMessages.warning(problem, level=1)
+        return table
+
+    # ========================================================================
+    def _roiFromTable(self, table, group, name):
+        """getROI's ROI from _roiTable's table (its pglMRI's record, with its checkpoint), or None with a warning."""
+        groupName = next((key for key in table if key.lower() == str(group).lower()), None)
         if groupName is None:
-            pglMessages.warning(f"The session has no ROI group {group!r}. Its groups: {', '.join(self.roiRecords) or 'none'}.")
+            pglMessages.warning(f"The session has no ROI group {group!r}. Its groups: {', '.join(table) or 'none'}.")
             return None
-        roiName = next((key for key in self.roiRecords[groupName] if key.lower() == str(name).lower()), None)
+        roiName = next((key for key in table[groupName] if key.lower() == str(name).lower()), None)
         if roiName is None:
-            pglMessages.warning(f"ROI group {groupName!r} has no ROI {name!r}. Its ROIs: {', '.join(self.roiRecords[groupName]) or 'none'}.")
+            pglMessages.warning(f"ROI group {groupName!r} has no ROI {name!r}. Its ROIs: {', '.join(table[groupName]) or 'none'}.")
             return None
-        record = self.roiRecords[groupName][roiName]
-        return pglMRIROI(self, groupName, roiName, record["productID"], record["key"])
+        mri, checkpoint = table[groupName][roiName]
+        record = mri.roiRecords[groupName][roiName]
+        return pglMRIROI(mri, groupName, roiName, record["productID"], record["key"], checkpoint=checkpoint, askedOf=self)
 
     # ========================================================================
     def setROIs(self, group, productID, names):
@@ -3074,8 +3162,10 @@ class pglMRI(pglActionable, pglHelp):
             return None
 
     # =====================================================================
-    def _openVolumeViewer(self, scanNums, *, cacheDirectory=None):
-        """viewer() with the PGL backend: retrieve and unpack each scan's acquisition, then open pglVolumeViewer on them."""
+    def _openVolumeViewer(self, scanNums, *, cacheDirectory=None, rois=None, overlays=None, chooseOverlay=None, chooseROIs=None, remember=True):
+        """viewer() with the PGL backend: retrieve and unpack each scan's acquisition, then open pglVolumeViewer on them, with the session's
+        ROIs and overlays (_viewerROIs, _viewerOverlays) unless rois or overlays are given (pglMRIROI.display and pglMRIOverlay.display
+        give just theirs, with what to draw, chooseOverlay and chooseROIs, and remember=False: the viewer does not save its settings)."""
         from .pglMessages import pglMessages
         from .pglVolumeViewer import pglVolumeViewer
 
@@ -3086,18 +3176,96 @@ class pglMRI(pglActionable, pglHelp):
             pglMessages.message(f"Opening MRI scan {scanNum} in the PGL volume viewer:")
             self.print(scanNum=scanNum)
             items.append(self._viewerItem(scanNum, cacheDirectory=cacheDirectory))
-        return self._openViewerItems(items, self._viewerROIs(), surfaces=self._viewerSurfaces(), overlays=self._viewerOverlays(), title="MRI " + ", ".join(item["name"] for item in items))
+        return self._openViewerItems(items, self._viewerROIs() if rois is None else rois, surfaces=self._viewerSurfaces(), overlays=self._viewerOverlays() if overlays is None else overlays,
+                                     title="MRI " + ", ".join(item["name"] for item in items), chooseOverlay=chooseOverlay, chooseROIs=chooseROIs, remember=remember)
 
     # =====================================================================
     @staticmethod
-    def _openViewerItems(items, rois, *, title, surfaces=None, overlays=None):
+    def _openViewerItems(items, rois, *, title, surfaces=None, overlays=None, chooseOverlay=None, chooseROIs=None, remember=True):
         """Open pglVolumeViewer on scans (_viewerItem) with ROIs (_viewerROIs), surfaces (_viewerSurfaces) and the products' overlays
-        (_viewerOverlays): for viewer() and the database viewer alike."""
+        (_viewerOverlays): for viewer() and the database viewer alike. chooseOverlay (an overlay's key) and chooseROIs (group.name
+        of each): what it draws when it opens (pglVolumeViewer.choose), else what it drew last time. remember=False: it does not save
+        its settings when closed."""
         from .pglVolumeViewer import pglVolumeViewer
 
         return pglVolumeViewer.openFiles([item["view"] for item in items], names=[item["name"] for item in items], sourcePaths=[item["source"] for item in items],
                                          transforms=[item["transforms"] for item in items], spaces=[item["spaces"] for item in items], rois=rois, surfaces=surfaces,
-                                         overlays=overlays, title=title)
+                                         overlays=overlays, title=title, chooseOverlay=chooseOverlay, chooseROIs=chooseROIs, remember=remember)
+
+    # =====================================================================
+    def listOverlays(self):
+        """Information: The overlays (maps that can be drawn over the scans) by the product holding them: {product: [name, ...]}, e.g.
+        {"GLMsingle": ["typea.onoffR2", "typed.R2", ...], "bensonAtlas": ["angle", "eccen", ...]}. A name is the overlay's role in
+        its product (the matrix or file holding it), made short (mri/benson14_angle.mgz is angle). The same overlays as getOverlays (the session's products', newest first, then
+        those of the checkpoint holding its canonical anatomy that are placed on that anatomy); a product named like a newer one is
+        listed as "name (action N)". getOverlay(product, name) gives one.
+
+        Example:
+            session.mri.listOverlays()
+            overlay = session.mri.getOverlay("GLMsingle", "typea.onoffR2")
+        """
+        return {product: list(entries) for product, entries in self._overlayTable().items()}
+
+    # =====================================================================
+    def getOverlay(self, product, name):
+        """Data: One overlay (pglMRIOverlay), by the product holding it and its name, as listOverlays() gives them (ignoring case), or
+        None with a warning. Its print() says what it is and what you can do with it: its values on a scan's voxels (getScanData),
+        or looking at it (display).
+
+        Example:
+            overlay = session.mri.getOverlay("GLMsingle", "typea.onoffR2")
+            r2 = overlay.getScanData(16)
+        """
+        table = self._overlayTable()
+        productKey = next((key for key in table if key.lower() == str(product).lower()), None)
+        if productKey is None:
+            pglMessages.warning(f"No product of the session holds overlays and is named {product!r}. Those that do: {', '.join(table) or 'none'} (session.mri.listOverlays()).")
+            return None
+        # by its name in listOverlays, or its role
+        shortName = next((key for key, entry in table[productKey].items() if str(name).lower() in (key.lower(), entry["role"].lower())), None)
+        if shortName is None:
+            pglMessages.warning(f"{productKey} has no overlay {name!r}. Its overlays: {', '.join(table[productKey])}.")
+            return None
+        return pglMRIOverlay(self, productKey, shortName, table[productKey][shortName])
+
+    # =====================================================================
+    def _overlayTable(self):
+        """listOverlays and getOverlay's overlays: {product: {name: its getOverlays entry}}, in getOverlays' order. A product is named
+        by its name; one named like a newer product (e.g. another GLMsingle) by "name (action N)", with ", checkpoint N" for the
+        checkpoint holding the canonical anatomy's. An overlay is named by its role made short (_overlayNames)."""
+        grouped, products = {}, {}
+        for entry in self.getOverlays():
+            key = products.get(entry["productID"])
+            if key is None:
+                key = entry["productName"]
+                if key in grouped: key = f"{key} (action {entry['actionNum']}" + (f", checkpoint {entry['checkpoint']}" if entry["checkpoint"] is not None else "") + ")"
+                products[entry["productID"]] = key
+            grouped.setdefault(key, []).append(entry)
+        return {key: dict(zip(self._overlayNames([entry["role"] for entry in entries]), entries)) for key, entries in grouped.items()}
+
+    # =====================================================================
+    @staticmethod
+    def _overlayNames(roles):
+        """Short names for one product's overlays, from their roles: a file's name without its folder and extension, less the start all
+        of them share up to a "_", "." or "-" (the Benson atlas's mri/benson14_angle.mgz is angle); the roles themselves when that would
+        name two alike. GLMsingle's typea.onoffR2 stays as it is."""
+        import os
+
+        stems = [re.sub(r"\.(nii\.gz|nii|mgz|mgh|npy|npz)$", "", role.rsplit("/", 1)[-1]) for role in roles]
+        if len(stems) > 1:
+            shared = os.path.commonprefix(stems)
+            cut = max(shared.rfind("_"), shared.rfind("."), shared.rfind("-")) + 1
+            if cut and all(len(stem) > cut for stem in stems): stems = [stem[cut:] for stem in stems]
+        return stems if len(set(stems)) == len(stems) else list(roles)
+
+    # =====================================================================
+    def _displayScan(self):
+        """The scan to show an ROI or an overlay placed in the canonical anatomy on when none is given (pglMRIROI.display,
+        pglMRIOverlay.display): the alignment scan (getAlignmentScan), else the first scan placed in the canonical anatomy, else 0."""
+        index = self.getAlignmentScan()
+        if index is not None: return index
+        anatomy = self._canonicalAnatomyID()
+        return next((index for index, scan in enumerate(self.scans) if (scan.getCanonical() or {}).get("anatomyProductID") == anatomy and anatomy is not None), 0)
 
     # =====================================================================
     def getOverlays(self):
@@ -3141,11 +3309,12 @@ class pglMRI(pglActionable, pglHelp):
         return overlays
 
     # =====================================================================
-    def _viewerOverlays(self):
+    def _viewerOverlays(self, only=None):
         """The products' overlays (getOverlays) for the volume viewer, each read only when it is chosen: [{key (product ID/role),
         source (the action and product, for the viewer's list of where overlays come from), name, label, colormap, range, cutoff,
         checkpoint, placement (what its recorded transform places it by, e.g. "scan 8's voxels"), load (load(progress=None) reads it: getOverlay's data, frameNames and spaces, progress told how far along it is; raises ValueError saying why it cannot)}]. Another
-        checkpoint's are placed only in canonical space, its scanner space not being this session's."""
+        checkpoint's are placed only in canonical space, its scanner space not being this session's. only: just the overlays of these
+        keys (product ID/role), e.g. pglMRIOverlay.display's one."""
         overlays = []
         try:
             found = self.getOverlays()
@@ -3153,6 +3322,7 @@ class pglMRI(pglActionable, pglHelp):
             pglMessages.warning(f"The products' overlays are not offered in the viewer: {pglMessages.formatError(error)}", level=1)
             return []
         for overlay in found:
+            if only is not None and f"{overlay['productID']}/{overlay['role']}" not in only: continue
             where = "" if overlay["checkpoint"] is None else f", checkpoint {overlay['checkpoint']}"
             source = f"{overlay['actionName']}: {overlay['productLabel']} (action {overlay['actionNum']}{where})"
             # the product keeps its session only weakly: hold it while the viewer may read the overlay
@@ -3175,35 +3345,31 @@ class pglMRI(pglActionable, pglHelp):
         return overlays
 
     # =====================================================================
-    def _viewerROIs(self):
-        """The ROIs the volume viewer offers (pglMRIROI._viewerRecord: names, color, kind, voxels or vertices and what made them): this
-        session's, then those of the checkpoint holding its canonical anatomy when that is another one (_canonicalAnatomySession), each
+    def _viewerROIs(self, only=None):
+        """The ROIs the volume viewer offers (pglMRIROI._viewerRecord: names, color, kind, voxels or vertices and what made them): the
+        session's ROIs as listROIs() and getROI() give them (its own, then those of the checkpoint holding its canonical anatomy), each
         with checkpoint, None for this session's, else that checkpoint's ID. Only ROIs on the canonical anatomy this session is in
         (_canonicalProductIDs; for vertex ROIs, on its surfaces too) are offered, as its scans are placed in that one. Their voxels or
-        vertices are retrieved from their products; an ROI that cannot be read is left out, with a warning."""
-        sources = [(self, None)]
-        try:
-            found = self._canonicalAnatomySession()
-        except Exception as error:
-            pglMessages.warning(f"The canonical anatomy's ROIs are not offered in the viewer: {pglMessages.formatError(error)}", level=1)
-            found = None
-        if found is not None and found[0] is not self._getSession() and found[0].mri is not None: sources.append((found[0].mri, found[0].sessionID))
+        vertices are retrieved from their products; an ROI that cannot be read is left out, with a warning. only: just these ROIs
+        ((group, name) each, ignoring case), e.g. pglMRIROI.display's one."""
         rois, elsewhere, canonical = [], [], self._canonicalProductIDs()
-        for mri, checkpoint in sources:
-            where = "" if checkpoint is None else f" of checkpoint {checkpoint}"
-            for group, names in mri.listROIs().items():
-                for name in names:
-                    try:
-                        with pglMessages.collectWarnings() as warnings:
-                            roi = mri.getROI(group, name)
-                            if roi is not None:
-                                record = roi._viewerRecord()
-                                onAnatomy = record["anatomyProductID"] is not None and record["anatomyProductID"] == canonical.get("anatomy")
-                                if onAnatomy and (record["roiType"] != "vertices" or record["surfacesProductID"] == canonical.get("surfaces")): rois.append({**record, "checkpoint": checkpoint})
-                                else: elsewhere.append(f"{group}.{name}{where}")
-                        if roi is None and warnings: raise ValueError(warnings[-1])
-                    except Exception as error:
-                        pglMessages.warning(f"ROI {group}.{name}{where} is not offered in the viewer: {pglMessages.formatError(error)}", level=1)
+        table = self._roiTable()
+        wanted = None if only is None else {(str(group).lower(), str(name).lower()) for group, name in only}
+        for group, names in self.listROIs().items():
+            for name in names:
+                if wanted is not None and (group.lower(), name.lower()) not in wanted: continue
+                where = "" if table[group][name][1] is None else f" of checkpoint {table[group][name][1]}"
+                try:
+                    with pglMessages.collectWarnings() as warnings:
+                        roi = self._roiFromTable(table, group, name)
+                        if roi is not None:
+                            record = roi._viewerRecord()
+                            onAnatomy = record["anatomyProductID"] is not None and record["anatomyProductID"] == canonical.get("anatomy")
+                            if onAnatomy and (record["roiType"] != "vertices" or record["surfacesProductID"] == canonical.get("surfaces")): rois.append({**record, "checkpoint": roi.checkpoint})
+                            else: elsewhere.append(f"{group}.{name}{where}")
+                    if roi is None and warnings: raise ValueError(warnings[-1])
+                except Exception as error:
+                    pglMessages.warning(f"ROI {group}.{name}{where} is not offered in the viewer: {pglMessages.formatError(error)}", level=1)
         if elsewhere: pglMessages.warning(f"ROIs {', '.join(elsewhere)} are on another canonical anatomy than the one this session is in, so they are not offered in the viewer.", level=1)
         return rois
 
@@ -3307,13 +3473,21 @@ class pglMRI(pglActionable, pglHelp):
         label, fileName = scan._getScanLabel()
         if label == "(unlabeled)": label = re.sub(r"\.nii(\.gz)?$", "", fileName or "")
         name = " ".join(str(label or fileName or scan.name or "").split())
+        return {"view": view, "source": source, "name": f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}", "transforms": scan.getTransforms(), "spaces": self._scanSpaces(scanNum)}
+
+    # =====================================================================
+    def _scanSpaces(self, scanNum, *, talairach=True):
+        """The transforms from a scan's voxels to the spaces ROIs, surfaces and overlays are placed in, {space: scan2space}, for the volume
+        viewer (_viewerItem) and pglMRIOverlay.getScanData alike: canonical (when the scan is placed in the canonical anatomy this session
+        is in), talairach (with canonical, when the canonical anatomy has its talairach.xfm; talairach=False leaves it out) and scanner."""
+        scan = self.scans[scanNum]
         # where ROIs and surfaces are drawn on it: the transform from its voxels to canonical space, when it is placed in the canonical
         # anatomy this session is in (pglMRIScan.getCanonical), the one whose ROIs and surfaces the viewer is given
         placed = scan.getCanonical()
         scan2canonical = self.getTransform("scan2canonical", scanNum) if placed is not None and placed["anatomyProductID"] == self._canonicalAnatomyID() else None
         spaces = {"canonical": scan2canonical} if scan2canonical is not None else {}
         # and to FreeSurfer's Talairach space (MNI305), for coordinates there, when the canonical anatomy has its talairach.xfm
-        if scan2canonical is not None:
+        if scan2canonical is not None and talairach:
             try:
                 scan2talairach = self.getTransform("scan2talairach", scanNum)
             except Exception as error:
@@ -3323,7 +3497,7 @@ class pglMRI(pglActionable, pglHelp):
         # and its scanner space (through its qform), where the products' maps on this session's scans are placed when it has no canonical one
         scan2scanner = self.getTransform("scan2scanner", scanNum)
         if scan2scanner is not None: spaces["scanner"] = scan2scanner
-        return {"view": view, "source": source, "name": f"Scan {scanNum}: {name}" if name else f"Scan {scanNum}", "transforms": scan.getTransforms(), "spaces": spaces}
+        return spaces
 
     ################################################################
     # The local file of a scan's original acquisition, for viewers
@@ -9169,7 +9343,9 @@ class pglMRIROI:
     recorded ones is made when asked for (getTransform), so a scan whose
     alignment changes shows its ROIs where the new alignment puts them.
 
-    Attributes: group, name, productID, key; label, hemisphere, color,
+    Attributes: group, name, productID, key, checkpoint (None for the
+    session's own ROI, else the ID of the checkpoint holding the canonical
+    anatomy it came from, pglMRI.listROIs); label, hemisphere, color,
     roiType, canonical, combines, voxelCount and shape (voxel ROIs),
     vertexCount (vertex ROIs), space (from its product).
     """
@@ -9179,9 +9355,16 @@ class pglMRIROI:
     _surfaceCache, _samplingCache = None, None
 
     # ========================================================================
-    def __init__(self, mri, group, name, productID, key):
+    def __init__(self, mri, group, name, productID, key, *, checkpoint=None, askedOf=None):
         self._mri, self.group, self.name, self.productID, self.key = mri, group, name, productID, key
+        # the session's pglMRI it was asked of (its scans are the ones a scan index names, and its scanner space is scanner): mri, unless
+        # the ROI is from the checkpoint holding that session's canonical anatomy
+        self._askedMRI = askedOf if askedOf is not None else mri
         self._product, self._coords, self._vertices = None, None, None
+        # where it is from: None for the session it was asked of, else the ID of the checkpoint holding the canonical anatomy (pglMRI.listROIs),
+        # whose session it keeps, so its product's files can be read (a pglMRI refers to its session only weakly)
+        self.checkpoint = checkpoint
+        self._checkpointSession = mri._getSession(required=False) if checkpoint is not None else None
         # the checkpoint holding the canonical anatomy, when its products are read from there (kept while their files are read)
         self._anatomySession = None
 
@@ -9428,7 +9611,7 @@ class pglMRIROI:
             if space == "talairach": return pglMRI._anatomyTalairach(self._anatomyProduct("anatomy"))
             if space == "scan": return scanObject.getTransform("scan2canonical") if self._sameCanonical(scanObject) else None
             if scanObject is not None: return scanObject.getTransform("scanner2canonical") if self._sameCanonical(scanObject) else None
-            return self._mri._scanner2canonical()
+            return self._askedMRI._scanner2canonical()
         sourceToCanonical, targetToCanonical = toCanonical(source), toCanonical(target)
         if sourceToCanonical is None or targetToCanonical is None: return None
         return np.linalg.inv(np.asarray(targetToCanonical, dtype=float)) @ np.asarray(sourceToCanonical, dtype=float)
@@ -9518,11 +9701,24 @@ class pglMRIROI:
         return mask
 
     # ========================================================================
+    def display(self, scanNum=None):
+        """View: Show it on a scan in the PGL volume viewer, alone (no other ROIs or overlays offered) and drawn as it opens; the viewer
+        does not save its settings when closed, so viewer() opens as it did. scanNum: one of the session's scans, else the alignment scan
+        or the first scan placed in the canonical anatomy."""
+        mri = self._askedMRI
+        try:
+            return mri._openVolumeViewer(mri._displayScan() if scanNum is None else scanNum, rois=mri._viewerROIs(only=[(self.group, self.name)]), overlays=[],
+                                         chooseROIs=[f"{self.group}.{self.name}"], remember=False)
+        except Exception as error:
+            pglMessages.warning(f"ROI {self.group}.{self.name} could not be shown: {pglMessages.formatError(error)}")
+            return None
+
+    # ========================================================================
     def _scanArgument(self, scan):
         """A pglMRIScan from scan: one, or the index of one of this session's scans."""
         if isinstance(scan, pglMRIScan): return scan
-        if type(scan) is int and 0 <= scan < len(self._mri.scans): return self._mri.scans[scan]
-        raise ValueError(f"scan is a pglMRIScan, or the index of one of the session's scans (0 through {len(self._mri.scans) - 1}).")
+        if type(scan) is int and 0 <= scan < len(self._askedMRI.scans): return self._askedMRI.scans[scan]
+        raise ValueError(f"scan is a pglMRIScan, or the index of one of the session's scans (0 through {len(self._askedMRI.scans) - 1}).")
 
     # ========================================================================
     def _sameCanonical(self, scan):
@@ -9819,11 +10015,9 @@ class pglMRIROI:
         return sampling["voxels"][touched], cortexShare, volumeShare
 
     # ========================================================================
-    def _viewerRecord(self):
-        """What the volume viewer needs to draw it and describe it (pglMRI._viewerROIs): names, hemisphere, color, its kind (roiType) and
-        canonical anatomy (anatomyProductID, surfacesProductID), its voxels and stored transform (coords, roi2space: voxel ROIs) or vertices
-        (vertex ROIs), and where it came from: its product (productID, productName, productLabel), the action that made it (made: action,
-        version, date) and details (the simple values of its product's and its own metadata, e.g. the atlas)."""
+    def _provenance(self):
+        """Where the ROI came from (print, _viewerRecord): (made, details). made: the action that made its product {action, version, date},
+        or None; details: the simple values of its product's and its own metadata (e.g. the atlas)."""
         product = self.product
         with pglMessages.collectWarnings():
             entry = product.getProducingAction()
@@ -9831,6 +10025,16 @@ class pglMRIROI:
         simple = (str, int, float, bool)
         skip = {"schemaVersion", "label", "hemisphere", "color", "voxelCount", "file", "group", "command", "type", "area", "colorGroup"}
         details = {key: value for source in (product.metadata, self._info) for key, value in source.items() if isinstance(value, simple) and key not in skip}
+        return made, details
+
+    # ========================================================================
+    def _viewerRecord(self):
+        """What the volume viewer needs to draw it and describe it (pglMRI._viewerROIs): names, hemisphere, color, its kind (roiType) and
+        canonical anatomy (anatomyProductID, surfacesProductID), its voxels and stored transform (coords, roi2space: voxel ROIs) or vertices
+        (vertex ROIs), and where it came from: its product (productID, productName, productLabel), the action that made it (made: action,
+        version, date) and details (the simple values of its product's and its own metadata, e.g. the atlas)."""
+        product = self.product
+        made, details = self._provenance()
         canonical = self.canonical or {}
         groupColor = self.groupColor
         record = {"group": self.group, "name": self.name, "label": self.label, "hemisphere": self.hemisphere, "color": list(self.color), "roiType": self.roiType,
@@ -9847,10 +10051,227 @@ class pglMRIROI:
     # ========================================================================
     def __repr__(self):
         try:
-            if self.roiType == "vertices": return f"<pglMRIROI {self.group}.{self.name}: {self.label}, {self.vertexCount} surface vertices>"
-            return f"<pglMRIROI {self.group}.{self.name}: {self.label}, {self.voxelCount} voxels in {self.space} space>"
+            where = "" if self.checkpoint is None else f", from checkpoint {self.checkpoint}"
+            if self.roiType == "vertices": return f"<pglMRIROI {self.group}.{self.name}: {self.label}, {self.vertexCount} surface vertices{where}>"
+            return f"<pglMRIROI {self.group}.{self.name}: {self.label}, {self.voxelCount} voxels in {self.space} space{where}>"
         except Exception:
             return f"<pglMRIROI {self.group}.{self.name} (product {self.productID})>"
+
+    # ========================================================================
+    def print(self):
+        """Information: Print what the ROI is (its name, hemisphere, size, canonical anatomy, the product and action that made it, and the
+        checkpoint it is from), then what you can do with it.
+
+        Example:
+            roi = session.mri.getROI("benson", "lV1")
+            roi.print()
+        """
+        product = self.product
+        made, details = self._provenance()
+        canonical = self.canonical or {}
+        rows = [("Label", self.label), ("Hemisphere", self.hemisphere or "not recorded")]
+        if self.roiType == "vertices":
+            vertices = self.getVertices()
+            sides = ", ".join(f"{'left' if side == 'lh' else 'right'} {len(indices)}" for side, indices in vertices.items())
+            rows.append(("Kind", f"surface vertices: {sum(len(indices) for indices in vertices.values())} ({sides or 'none'})"))
+        else:
+            rows.append(("Kind", f"voxels: {self.voxelCount} on a {' × '.join(str(size) for size in self.shape)} grid in {self.space} space"))
+        if self.combines: rows.append(("Made of", ", ".join(self.combines)))
+        rows.append(("Color", "(" + ", ".join(f"{value:.2f}" for value in self.color) + ")"))
+        if canonical:
+            anatomy = f"anatomy product {canonical['anatomyProductID']}" + (f", surfaces product {canonical['surfacesProductID']}" if canonical.get("surfacesProductID") else "")
+            rows.append(("Canonical", anatomy + (f" (session {canonical['sessionID']})" if canonical.get("sessionID") is not None else "")))
+        else:
+            rows.append(("Canonical", "not recorded (it cannot be placed in scans)"))
+        if self.checkpoint is not None: rows.append(("From", f"checkpoint {self.checkpoint}, which holds this session's canonical anatomy"))
+        rows.append(("Product", f"{product.name} (product {self.productID}, key {self.key})"))
+        if made: rows.append(("Made by", f"{made['action']} {made.get('version') or ''}".rstrip() + (f" on {str(made['date'])[:16].replace('T', ' ')}" if made.get("date") else "")))
+        if details: rows.append(("Details", ", ".join(f"{key}: {value}" for key, value in details.items())))
+        pglMessages.print(f"pglMRIROI {self.group}.{self.name}")
+        for heading, value in rows: pglMessages.print(f"  {heading:<11}: {value}")
+        # what can be done with it (scanNum: an index of session.mri.scans, or a pglMRIScan)
+        uses = [("roi.getMask(scanNum)", "Boolean volume the size of the scan, True in the ROI's voxels"),
+                ("roi.getScanCoords(scanNum)", "The ROI's voxels in the scan, (n, 3) voxel indices"),
+                ("roi.getScanOverlap(scanNum)", "How much of each voxel the ROI accounts for (cortexShare, volumeShare)"),
+                (f"roi.getTransform(\"{'tkr' if self.roiType == 'vertices' else 'roi'}2scan\", scanNum)", "A transform from the ROI's space to the scan's voxels")]
+        uses += [("session.mri.getDataMatrix(scanNum).data.isel(voxel=roi.getMask(scanNum).reshape(-1))", "The scan's data in the ROI's voxels (voxel × volume)"),
+                 ("roi.display()", "Show it in the volume viewer (display(scanNum) on another scan)")]
+        uses += [("roi.getVertices()", "Its surface vertices, by hemisphere"), ("roi.getSurfacePoints()", "Its vertices at mid-cortical depth (canonical mm)")] if self.roiType == "vertices" else [("roi.coords", "Its voxels on its own grid")]
+        pglHelp.printCommands(uses, more="roi.getScanCoords")
+
+
+################################################################
+# An overlay: a product's map drawn over a session's scans
+################################################################
+class pglMRIOverlay:
+    """An overlay of a session (session.mri.getOverlay(product, name)): a map a product holds that can be drawn over the session's
+    scans, e.g. GLMsingle's R², mriNCSNR's ncsnr, or the Benson atlas's polar angle and eccentricity.
+
+    Its values are on its own voxel grid (getData), which its product
+    records the one transform placing (transform: overlay2scan, naming a
+    scan of the session that made it; overlay2orig or overlay2canonical, on
+    the canonical anatomy). getScanData gives its value at each voxel of one
+    of the session's scans, as the volume viewer draws it: the value of its
+    voxel nearest each scan voxel's center, placed through canonical space
+    (both placed in the canonical anatomy), else scanner space (on this
+    session's scans), NaN where it does not reach. It is read from its
+    product the first time it is asked for, then kept.
+
+    Attributes: product (pglDerivedProduct holding it), productName and
+    shortName (as listOverlays names them), productID, role (the matrix or
+    file of its product holding it), name (for menus, e.g. "Type A on-off R²"),
+    label (for its colorbar), colormap, range, cutoff, transform, shape,
+    actionName and actionNum (the action that made it, in its session's
+    history), checkpoint (None for this session's product, else the ID of
+    the checkpoint holding its canonical anatomy, it came from).
+    """
+
+    # ========================================================================
+    def __init__(self, mri, productName, shortName, entry):
+        # the session's pglMRI it was asked of: its scans are the ones a scan index names
+        self._mri, self.productName, self.shortName = mri, productName, shortName
+        self.product, self.productID, self.role, self.checkpoint = entry["product"], entry["productID"], entry["role"], entry["checkpoint"]
+        self.name, self.label, self.colormap, self.range, self.cutoff = entry["name"], entry["label"], entry["colormap"], entry["range"], entry["cutoff"]
+        self.transform, self.shape, self.actionName, self.actionNum = entry["transform"], entry.get("shape"), entry["actionName"], entry["actionNum"]
+        # the product keeps its session only weakly: keep it (another checkpoint's, too) while the overlay may be read
+        self._productSession = self.product._owner()
+        self._read = None
+
+    # ========================================================================
+    def __repr__(self):
+        where = "" if self.checkpoint is None else f", from checkpoint {self.checkpoint}"
+        return f"<pglMRIOverlay {self.productName}.{self.shortName}: {self.name}{where}>"
+
+    # ========================================================================
+    def _getRead(self):
+        """The product's getOverlay(role) (data, frameNames, spaces, ...), read the first time; None, with getOverlay's warning, when it
+        cannot be read. Another checkpoint's is placed only in canonical space, its scanner space not being this session's."""
+        if self._read is None:
+            read = self.product.getOverlay(self.role)
+            if read is None: return None
+            if self.checkpoint is not None: read["spaces"] = {space: matrix for space, matrix in read["spaces"].items() if space != "scanner"}
+            self._read = read
+        return self._read
+
+    # ========================================================================
+    @property
+    def frameNames(self):
+        """A name for each of its frames (e.g. one per run), or None when it has one (read the first time)."""
+        read = self._getRead()
+        return None if read is None else read["frameNames"]
+
+    # ========================================================================
+    def getData(self, frame=None):
+        """Data: Its values on its own voxel grid (float32, x by y by z, with frames last when it has several, e.g. one per run; frame: one
+        of them, by number or frameNames' name), or None with a warning. getScanData gives them on a scan's voxels."""
+        read = self._getRead()
+        if read is None: return None
+        return self._frame(read["data"], frame)
+
+    # ========================================================================
+    def _frame(self, data, frame):
+        """data's frame (by number or name) when frame is given; data itself otherwise."""
+        if frame is None: return data
+        names = self.frameNames or []
+        index = names.index(frame) if isinstance(frame, str) and frame in names else frame
+        if data.ndim < 4 or type(index) is not int or not -data.shape[3] <= index < data.shape[3]:
+            raise ValueError(f"frame is the number of one of its {data.shape[3] if data.ndim > 3 else 1} frames" + (f" or one of {', '.join(names)}" if names else "") + ".")
+        return data[..., index]
+
+    # ========================================================================
+    @staticmethod
+    def placement(overlaySpaces, scanSpaces):
+        """How an overlay is placed in a scan: (space, scan2overlay), the transform from the scan's voxels to the overlay's, through the
+        first space both are in of canonical, then scanner; None when they share neither. overlaySpaces: {space: overlay2space}
+        (pglDerivedProduct.getOverlay's spaces); scanSpaces: {space: scan2space} (pglMRI._scanSpaces). The one way PGL places an
+        overlay in a scan: getScanData and the volume viewer both use it."""
+        space = next((space for space in ("canonical", "scanner") if overlaySpaces.get(space) is not None and scanSpaces.get(space) is not None), None)
+        if space is None: return None
+        return space, np.linalg.inv(np.asarray(overlaySpaces[space], dtype=float)) @ np.asarray(scanSpaces[space], dtype=float)
+
+    # ========================================================================
+    def getScanData(self, scan, frame=None):
+        """Data: Its value at each voxel of a scan (scan: the index of one of the session's scans, or a pglMRIScan of them): float32, the
+        scan's x by y by z (with its frames last when it has several, unless frame picks one), the value of its voxel nearest each scan
+        voxel's center (placement), as the volume viewer draws it; NaN where it does not reach. None, with a warning, when it cannot be
+        read or is not placed in the scan. .reshape(-1) of one frame lines up with the voxels of getDataMatrix(scanNum), and
+        [roi.getMask(scanNum)] gives its values in an ROI.
+
+        Example:
+            r2 = overlay.getScanData(16)
+            r2[session.mri.getROI("benson", "V1").getMask(16)].mean()
+        """
+        scans = list(self._mri.scans)
+        index = next((number for number, candidate in enumerate(scans) if candidate is scan), None) if isinstance(scan, pglMRIScan) else scan
+        if type(index) is not int or not 0 <= index < len(scans):
+            pglMessages.warning(f"scan is a pglMRIScan of the session, or the index of one of its scans (0 through {len(scans) - 1}).")
+            return None
+        read = self._getRead()
+        if read is None: return None
+        placed = self.placement(read["spaces"], self._mri._scanSpaces(index, talairach=False))
+        if placed is None:
+            pglMessages.warning(f"{self.productName}.{self.shortName} is not placed in scan {index}: they share no space (canonical: both placed in the canonical anatomy, e.g. by "
+                                f"pglActionsMRI.mriAlignToCanonical; scanner: an overlay on this session's scans). It is in: {', '.join(read['spaces']) or 'none'}.")
+            return None
+        data = self._frame(read["data"], frame)
+        shape = tuple(int(size) for size in scans[index].getScanSummary()["scanDims"][:3])
+        scan2overlay = placed[1]
+        result = np.full(shape + data.shape[3:], np.nan, dtype=np.float32)
+        # a slab of the scan at a time (its first axis), so a large scan's voxels are not all held at once
+        ys, zs = np.meshgrid(np.arange(shape[1]), np.arange(shape[2]), indexing="ij")
+        for x in range(shape[0]):
+            voxels = np.stack([np.full(ys.size, x), ys.ravel(), zs.ravel()], axis=1).astype(float)
+            nearest = np.rint(voxels @ scan2overlay[:3, :3].T + scan2overlay[:3, 3]).astype(np.int64)
+            inside = np.all((nearest >= 0) & (nearest < np.asarray(data.shape[:3])), axis=1)
+            values = np.full((len(nearest),) + data.shape[3:], np.nan, dtype=np.float32)
+            values[inside] = np.asarray(data)[tuple(nearest[inside].T)]
+            result[x] = values.reshape(shape[1:] + data.shape[3:])
+        return result
+
+    # ========================================================================
+    def _madeOn(self):
+        """The index of the session's scan its overlay2scan names (found by its UUID, as the scans are now), or None (placed otherwise;
+        another checkpoint's overlays are never placed on its scans, getOverlays)."""
+        if self.transform.get("name") != "overlay2scan": return None
+        return next((index for index, scan in enumerate(self._mri.scans) if scan.uuid == self.transform.get("scanUUID")), self.transform.get("scanIndex"))
+
+    # ========================================================================
+    def display(self, scanNum=None):
+        """View: Show it over a scan in the PGL volume viewer, alone (no ROIs or other overlays offered) and drawn as it opens; the
+        viewer does not save its settings when closed, so viewer() opens as it did. scanNum: one of the session's scans, else the scan it
+        was made on (overlay2scan), else the alignment scan or the first scan placed in the canonical anatomy."""
+        if scanNum is None and self.checkpoint is None: scanNum = self._madeOn()
+        if scanNum is None: scanNum = self._mri._displayScan()
+        key = f"{self.productID}/{self.role}"
+        try:
+            return self._mri._openVolumeViewer(scanNum, rois=[], overlays=self._mri._viewerOverlays(only=[key]), chooseOverlay=key, remember=False)
+        except Exception as error:
+            pglMessages.warning(f"{self.productName}.{self.shortName} could not be shown: {pglMessages.formatError(error)}")
+            return None
+
+    # ========================================================================
+    def print(self):
+        """Information: Print what the overlay is (its product, name, colorbar label, colormap and range, what places it and the action
+        that made it), then what you can do with it."""
+        transform = self.transform or {}
+        if transform.get("name") == "overlay2scan": placed = f"scan {self._madeOn()}'s voxels"
+        elif transform.get("name") == "overlay2orig": placed = "the canonical anatomy's orig.mgz voxels"
+        else: placed = "mm in the canonical anatomy"
+        if transform.get("matrix") is not None and not np.allclose(transform["matrix"], np.eye(4)): placed += f" (through its {transform['name']})"
+        rows = [("Name", self.name), ("Colorbar", str(self.label).replace("\n", " ")), ("Colormap", self.colormap + (f", over {self.range[0]:g} to {self.range[1]:g}" if self.range else ""))]
+        if self.cutoff is not None: rows.append(("Cutoff", f"values below {self.cutoff:g} hidden"))
+        if self.shape: rows.append(("Grid", " × ".join(str(size) for size in self.shape)))
+        rows += [("Placed on", placed), ("Made by", f"{self.actionName} (action {self.actionNum})")]
+        if self.checkpoint is not None: rows.append(("From", f"checkpoint {self.checkpoint}, which holds this session's canonical anatomy"))
+        if self._read is not None and self._read["frameNames"]: rows.append(("Frames", ", ".join(self._read["frameNames"])))
+        pglMessages.print(f"pglMRIOverlay {self.productName}.{self.shortName}" + ("" if self.shortName == self.role else f" ({self.role})"))
+        for heading, value in rows: pglMessages.print(f"  {heading:<9}: {value}")
+        pglHelp.printCommands([("overlay.getScanData(scanNum)", "Its value at each voxel of a scan (x × y × z, NaN where it does not reach)"),
+                               ("overlay.getScanData(scanNum)[roi.getMask(scanNum)]", "Its values in an ROI's voxels"),
+                               ("overlay.getScanData(scanNum).reshape(-1)", "One value per voxel of session.mri.getDataMatrix(scanNum)"),
+                               ("overlay.getData()", "Its values on its own grid"),
+                               ("overlay.display()", "Show it over a scan in the volume viewer (display(scanNum) for another scan)"),
+                               ("overlay.product", "The product holding it (its print() lists what else it holds)")], more="overlay.getScanData")
 
 
 ################################################################
@@ -9858,18 +10279,19 @@ class pglMRIROI:
 ################################################################
 class pglMRIROIs:
     """The session's ROI groups (session.mri.rois): rois.benson (or rois["benson"]) is a group, and rois.benson.lV1 its ROI (pglMRI.getROI).
-    Names ignore case. Printing it lists the groups and their ROIs."""
+    Names ignore case. The same ROIs as pglMRI.listROIs (the session's own, and those of the checkpoint holding its canonical anatomy).
+    Printing it lists the groups and their ROIs."""
 
     def __init__(self, mri): object.__setattr__(self, "_mri", mri)
 
     def _group(self, group):
-        name = next((key for key in self._mri.roiRecords if key.lower() == str(group).lower()), None)
+        name = next((key for key in self._mri.listROIs() if key.lower() == str(group).lower()), None)
         return None if name is None else _pglMRIROIGroup(self._mri, name)
 
     def __getattr__(self, group):
         if group.startswith("_"): raise AttributeError(group)
         found = self._group(group)
-        if found is None: raise AttributeError(f"The session has no ROI group {group!r}. Its groups: {', '.join(self._mri.roiRecords) or 'none'}.")
+        if found is None: raise AttributeError(f"The session has no ROI group {group!r}. Its groups: {', '.join(self._mri.listROIs()) or 'none'}.")
         return found
 
     def __getitem__(self, group):
@@ -9877,14 +10299,21 @@ class pglMRIROIs:
         if found is None: raise KeyError(group)
         return found
 
-    def __iter__(self): return iter(list(self._mri.roiRecords))
-    def __len__(self): return len(self._mri.roiRecords)
+    def __iter__(self): return iter(list(self._mri.listROIs()))
+    def __len__(self): return len(self._mri.listROIs())
     def __contains__(self, group): return self._group(group) is not None
-    def __dir__(self): return list(self._mri.roiRecords)
+    def __dir__(self): return list(self._mri.listROIs())
 
     def __repr__(self):
-        if not self._mri.roiRecords: return "No ROIs (an action such as pglActionsMRI.mriBensonAtlas makes them)."
-        return "\n".join(f"{group}: {', '.join(names)}" for group, names in self._mri.listROIs().items())
+        table = self._mri._roiTable()
+        if not table: return "No ROIs (an action such as pglActionsMRI.mriBensonAtlas makes them)."
+        def where(group): return "".join(sorted({f" (from checkpoint {checkpoint})" for _, checkpoint in table[group].values() if checkpoint is not None}))
+        return "\n".join(f"{group}{where(group)}: {', '.join(names)}" for group, names in self._mri.listROIs().items())
+
+    # ========================================================================
+    def print(self):
+        """Information: Print the ROI groups and their ROIs (the checkpoint a group is from, when it is not this session)."""
+        print(repr(self))
 
 
 class _pglMRIROIGroup:
@@ -9892,17 +10321,26 @@ class _pglMRIROIGroup:
 
     def __init__(self, mri, group): self._mri, self.group = mri, group
 
+    def _names(self): return self._mri.listROIs().get(self.group, [])
+
     def __getattr__(self, name):
         if name.startswith("_"): raise AttributeError(name)
-        if not any(key.lower() == name.lower() for key in self._mri.roiRecords.get(self.group, {})):
-            raise AttributeError(f"ROI group {self.group!r} has no ROI {name!r}. Its ROIs: {', '.join(self._mri.roiRecords.get(self.group, {}))}.")
+        if not any(key.lower() == name.lower() for key in self._names()):
+            raise AttributeError(f"ROI group {self.group!r} has no ROI {name!r}. Its ROIs: {', '.join(self._names())}.")
         return self._mri.getROI(self.group, name)
 
     def __getitem__(self, name):
-        if not any(key.lower() == str(name).lower() for key in self._mri.roiRecords.get(self.group, {})): raise KeyError(name)
+        if not any(key.lower() == str(name).lower() for key in self._names()): raise KeyError(name)
         return self._mri.getROI(self.group, name)
 
-    def __iter__(self): return (self._mri.getROI(self.group, name) for name in self._mri.roiRecords.get(self.group, {}))
-    def __len__(self): return len(self._mri.roiRecords.get(self.group, {}))
-    def __dir__(self): return list(self._mri.roiRecords.get(self.group, {}))
-    def __repr__(self): return f"{self.group}: {', '.join(self._mri.roiRecords.get(self.group, {}))}"
+    def __iter__(self):
+        table = self._mri._roiTable()
+        return (self._mri._roiFromTable(table, self.group, name) for name in self._mri.listROIs().get(self.group, []))
+    def __len__(self): return len(self._names())
+    def __dir__(self): return list(self._names())
+    def __repr__(self): return f"{self.group}: {', '.join(self._names())}"
+
+    # ========================================================================
+    def print(self):
+        """Information: Print the group's ROIs."""
+        print(repr(self))

@@ -3518,6 +3518,122 @@ class _pglNewPipelineDialog(QDialog):
         return self.nameField.text().strip(), self.descriptionField.toPlainText().strip() or None
 
 
+class _pglNewNotebookDialog(QDialog):
+    """Edit in … (a session's menu): a green Edit in <code editor> button; where the notebook goes (useSessionCache, checked: the session's
+    cache folder's notebooks/; else the folder in notebookLocation, chosen with …); and a row per notebook topic (pglSession.notebookTopics),
+    each with a Help checkbox at its left (the topic's commands), the topic's button (light while either box is checked, dark while
+    neither is; clicking it checks both or neither) and an Import checkbox at its right (what it imports). choices() and destination()
+    say what was chosen, for pglSession.newNotebook."""
+    GREEN = ("#238636", "#2ea043")
+    # the usual palette: the dark background, the light text, and the borders
+    DARK, LIGHT, BORDER = "#1e1f22", "#eaecef", "#3a3d42"
+
+    # =====================================================================
+    def __init__(self, sessionID, editorName, location, parent=None):
+        from .pglSession import pglSession
+        super().__init__(parent)
+        self.setWindowTitle(f"New notebook for session {sessionID}")
+        self.setMinimumWidth(460)
+        self.editorName = editorName
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+        self.editButton = QPushButton(f"Edit in {editorName}")
+        self.editButton.setStyleSheet(f"QPushButton {{ background-color: {self.GREEN[0]}; border: 1px solid {self.GREEN[1]}; color: #ffffff; border-radius: 6px; padding: 8px 20px; font-size: 13px; font-weight: bold; }}"
+                                      f"QPushButton:hover {{ background-color: {self.GREEN[1]}; }} QPushButton:disabled {{ background-color: #2c2e32; border-color: #383b40; color: #8d9198; }}")
+        self.editButton.setDefault(True)
+        self.editButton.clicked.connect(self.accept)
+        layout.addWidget(self.editButton)
+
+        # where it goes: the session's cache folder, else notebookLocation (its folder typed, or chosen with …)
+        self.cacheBox = QCheckBox("useSessionCache")
+        self.cacheBox.setChecked(True)
+        self.cacheBox.setToolTip("Put the notebook in the session's cache folder (notebooks/), kept until the cache is cleared; uncheck to put it in notebookLocation")
+        layout.addWidget(self.cacheBox)
+        row = QHBoxLayout()
+        self.locationLabel = QLabel("notebookLocation")
+        self.locationField = QLineEdit(str(location or ""))
+        self.locationField.setToolTip("The folder the notebook goes in when useSessionCache is unchecked")
+        self.browseButton = QPushButton("…")
+        self.browseButton.setFixedWidth(32)
+        self.browseButton.setToolTip("Choose the folder")
+        self.browseButton.clicked.connect(self.browse)
+        row.addWidget(self.locationLabel)
+        row.addWidget(self.locationField, 1)
+        row.addWidget(self.browseButton)
+        layout.addLayout(row)
+        self.cacheBox.toggled.connect(self.syncLocation)
+        self.locationField.textChanged.connect(self.syncLocation)
+
+        # Help | the topic | Import, a row per topic
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setColumnStretch(1, 1)
+        for column, text in ((0, "Help"), (2, "Import")):
+            header = QLabel(text)
+            header.setStyleSheet("color: #9aa0a6;")
+            grid.addWidget(header, 0, column, Qt.AlignCenter)
+        self.rows = []
+        for number, (topic, label) in enumerate(pglSession.notebookTopics(), start=1):
+            helpBox, importBox, topicButton = QCheckBox(), QCheckBox(), QPushButton(label)
+            helpBox.setChecked(True); importBox.setChecked(True)
+            what = label[0].lower() + label[1:]
+            helpBox.setToolTip(f"List the commands to {what}, one per line, ready to copy into a cell")
+            importBox.setToolTip(f"Import what is used to {what}")
+            topicButton.setToolTip(f"Check or uncheck both Help and Import for {what}")
+            topicButton.clicked.connect(lambda checked=False, helpBox=helpBox, importBox=importBox: self.toggleTopic(helpBox, importBox))
+            for box in (helpBox, importBox): box.toggled.connect(lambda checked=False, button=topicButton, helpBox=helpBox, importBox=importBox: self.syncTopic(button, helpBox, importBox))
+            grid.addWidget(helpBox, number, 0, Qt.AlignCenter)
+            grid.addWidget(topicButton, number, 1)
+            grid.addWidget(importBox, number, 2, Qt.AlignCenter)
+            self.rows.append((topic, helpBox, importBox))
+            self.syncTopic(topicButton, helpBox, importBox)
+        layout.addLayout(grid)
+        self.syncLocation()
+
+    # =====================================================================
+    def syncTopic(self, button, helpBox, importBox):
+        """A topic's button: light (light background, dark text) while its Help or Import box is checked, dark while neither is."""
+        on = helpBox.isChecked() or importBox.isChecked()
+        background, text = (self.LIGHT, self.DARK) if on else (self.DARK, self.LIGHT)
+        button.setStyleSheet(f"QPushButton {{ background-color: {background}; color: {text}; border: 1px solid {self.BORDER}; border-radius: 6px; padding: 5px 12px; }}")
+
+    # =====================================================================
+    def toggleTopic(self, helpBox, importBox):
+        """The topic's button: uncheck both its boxes when either is checked, else check both."""
+        on = not (helpBox.isChecked() or importBox.isChecked())
+        helpBox.setChecked(on)
+        importBox.setChecked(on)
+
+    # =====================================================================
+    def browse(self):
+        """…: choose notebookLocation's folder."""
+        from PySide6.QtWidgets import QFileDialog
+        start = str(Path(self.locationField.text().strip() or "~").expanduser())
+        chosen = QFileDialog.getExistingDirectory(self, "Choose the notebook's folder", start)
+        if chosen: self.locationField.setText(chosen)
+
+    # =====================================================================
+    def syncLocation(self, *args):
+        """notebookLocation is used (and editable) only while useSessionCache is unchecked; the green button needs a folder then."""
+        useCache = self.cacheBox.isChecked()
+        for widget in (self.locationLabel, self.locationField, self.browseButton): widget.setEnabled(not useCache)
+        folder = self.locationField.text().strip()
+        self.editButton.setEnabled(useCache or bool(folder))
+        self.editButton.setToolTip(f"Write the notebook in the session's cache folder (notebooks/) and open it in {self.editorName}" if useCache else
+                                   f"Write the notebook in {folder} and open it in {self.editorName}" if folder else "Type or choose notebookLocation's folder first")
+
+    # =====================================================================
+    def choices(self):
+        """(imports, help): the topics whose Import and Help boxes are checked."""
+        return [topic for topic, _, importBox in self.rows if importBox.isChecked()], [topic for topic, helpBox, _ in self.rows if helpBox.isChecked()]
+
+    # =====================================================================
+    def destination(self):
+        """Where the notebook goes: None for the session's cache folder (useSessionCache), else notebookLocation's folder (a Path)."""
+        if self.cacheBox.isChecked(): return None
+        return Path(self.locationField.text().strip()).expanduser()
+
+
 ###########################################################################
 # Accounts (pglAccounts.py): the Accounts page and its dialogs
 ###########################################################################
@@ -5449,7 +5565,7 @@ class pglDatabaseViewer(QDialog):
         settingsButton.clicked.connect(self.editSettings)
         # how the viewer looks for you (pgl.databaseViewerSettings()): the QA marks' colors
         viewerSettingsButton = QPushButton("Viewer settings")
-        viewerSettingsButton.setToolTip("How the viewer looks for you: the colors of the QA marks on session boxes")
+        viewerSettingsButton.setToolTip("How the viewer looks and works for you: the colors of the QA marks on session boxes, and the code editor code and notebooks open in")
         viewerSettingsButton.clicked.connect(self.editViewerSettings)
         # the external tools (pgl.externalTools()) and the action runners (pgl.actionRunnerSettings()), as a notebook opens them
         toolsButton = QPushButton("External tools")
@@ -8570,7 +8686,8 @@ class pglDatabaseViewer(QDialog):
         if work:
             workText = (f"\n\nThis includes {len(work)} folder{'s' if len(work) != 1 else ''} of work made from them and never saved"
                         + (f"; {inUse} still in use by a running process {'is' if inUse == 1 else 'are'} kept." if inUse else "."))
-        answer = QMessageBox.question(self, "Clear cache", f"Remove {what}, with everything in them?\n\nSessions: {numbers}{workText}\n\nTheir files are downloaded again when next needed.")
+        notebooks = self.cacheNotebooksText([cache.path(area) for area in areas])
+        answer = QMessageBox.question(self, "Clear cache", f"Remove {what}, with everything in them?\n\nSessions: {numbers}{workText}\n\nTheir files are downloaded again when next needed.{notebooks}")
         if answer != QMessageBox.Yes: return
         self.runCacheClear(cache, areas)
 
@@ -8579,9 +8696,20 @@ class pglDatabaseViewer(QDialog):
         """Clear all: remove everything in the cache folder, after asking."""
         cache = self.cacheFolder()
         if cache is None: return
-        answer = QMessageBox.question(self, "Clear cache", f"Remove everything in the cache folder (every database and session)?\n\n{cache.root}\n\nFiles are downloaded again when next needed.")
+        notebooks = self.cacheNotebooksText(sorted(cache.root.glob("*/sessions/session*")))
+        answer = QMessageBox.question(self, "Clear cache", f"Remove everything in the cache folder (every database and session)?\n\n{cache.root}\n\nFiles are downloaded again when next needed.{notebooks}")
         if answer != QMessageBox.Yes: return
         self.runCacheClear(cache, None)
+
+    # =====================================================================
+    @staticmethod
+    def cacheNotebooksText(sessionFolders):
+        """For Clear cache's question: a paragraph saying how many notebooks (notebooks/*.ipynb, pglSession.newNotebook) the session
+        folders hold, which clearing deletes for good; "" if none."""
+        count = sum(1 for folder in sessionFolders for _ in folder.glob("notebooks/*.ipynb"))
+        if not count: return ""
+        return (f"\n\nThis deletes {count} notebook{'s' if count != 1 else ''} started for these sessions (Edit in …), which cannot be downloaded again. "
+                "Only what was archived with session.saveNotebook() is kept.")
 
     # =====================================================================
     def showStorage(self, sessionID, runIndex):
@@ -11311,21 +11439,24 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     def showActionCode(self, key, actionClass):
         """Show code (an action of a collection, or a pipeline step, in the Pipelines view): the action's code as it is here, with its
-        line numbers in its file, under Summary (back to its details, key), Copy code and Open in VS Code (its file, at its first line)."""
+        line numbers in its file, under Summary (back to its details, key), Copy code and Open in <code editor> (its file, at its first
+        line, in the code editor chosen in the viewer settings: pglDialogs.codeEditorName)."""
+        from .pglDialog import pglDialogs
         code = self.actionSource(actionClass)
         source, path, line = code["source"], code["path"], code["line"]
         page, layout = self.catalogPage([("◀  Summary", "Back to what the action is and its settings", partial(self.showCatalogDetails, key), True)])
         row = layout.itemAt(0).layout()
-        # Copy code and Open in VS Code, after Summary
+        # Copy code and Open in <code editor>, after Summary
         copyButton = QPushButton("Copy code")
         copyButton.setAutoDefault(False)
         copyButton.setToolTip("Copy the action's code to the clipboard")
         copyButton.setEnabled(source is not None)
         copyButton.clicked.connect(lambda: self.copyText(copyButton, source))
         row.insertWidget(1, copyButton)
-        openButton = QPushButton("Open in VS Code")
+        editor = pglDialogs.codeEditorName()
+        openButton = QPushButton(f"Open in {editor}")
         openButton.setAutoDefault(False)
-        openButton.setToolTip(f"Open {path} in VS Code, at line {line}" if path else "Its file is not known")
+        openButton.setToolTip(f"Open {path} in {editor}, at line {line} (Viewer settings: Code editor chooses the editor)" if path else "Its file is not known")
         openButton.setEnabled(bool(path))
         openButton.clicked.connect(partial(self.openInEditor, path, line, f"the code of {code['name']}"))
         row.insertWidget(2, openButton)
@@ -11348,15 +11479,54 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def openInEditor(self, path, line, what):
-        """Open a file in VS Code at a line; a box says why if it could not be opened (e.g. VS Code is not installed)."""
+        """Open a file at a line in the code editor chosen in the viewer settings (pglDialogs._openInEditor, as a notebook opens one); a
+        box says why if it could not be opened (e.g. the editor is not installed)."""
         from .pglDialog import pglDialogs
+        editor = pglDialogs.codeEditorName()
         with pglMessages.collectWarnings() as warnings, self.busy():
             opened = pglDialogs._openInEditor(path, line, what=what)
-        if not opened: QMessageBox.warning(self, "Open in VS Code", re.sub(r"^\(.*?\)\s*", "", warnings[-1]) if warnings else f"VS Code did not open {path}.")
+        if not opened: QMessageBox.warning(self, f"Open in {editor}", re.sub(r"^\(.*?\)\s*", "", warnings[-1]) if warnings else f"{editor} did not open {path}.")
+
+    # =====================================================================
+    def newNotebook(self, record):
+        """Edit in … (a session's menu): ask what the notebook starts with (_pglNewNotebookDialog), then write it in the session's cache
+        folder (pglDatabase.getSessionCacheFolder, with the open connection) and open it in the code editor, as pglSession.newNotebook does
+        from a notebook; a box says why if it could not."""
+        from .pglDialog import pglDialogs
+        from .pglSession import pglSession
+        editor, sessionID = pglDialogs.codeEditorName(), record["sessionID"]
+        dialog = _pglNewNotebookDialog(sessionID, editor, self.notebookLocation(), self)
+        if dialog.exec() != QDialog.Accepted: return
+        imports, helpTopics = dialog.choices()
+        chosen = dialog.destination()
+        # a folder chosen is offered first next time
+        if chosen is not None: self.preferences.setValue("notebookLocation", dialog.locationField.text().strip())
+        with pglMessages.collectWarnings() as warnings, self.busy():
+            if chosen is None:
+                folder = pglDatabase.getSessionCacheFolder(sessionID, settingsName=self.databaseSelector.currentText() or None, postgres=self.connectedPostgres)
+                chosen = None if folder is None else folder / "notebooks"
+            path = pglSession.newNotebook(sessionID, imports=imports, help=helpTopics, destination=chosen) if chosen is not None else None
+        if path is None or warnings:
+            QMessageBox.warning(self, f"Edit in {editor}", re.sub(r"^\(.*?\)\s*", "", warnings[-1]) if warnings else f"Could not write a notebook for session {sessionID}.")
+
+    # =====================================================================
+    def notebookLocation(self):
+        """The folder the Edit in … dialog offers for notebookLocation: the one used last (remembered in the viewer's preferences), else
+        the default PGL settings' dataPath (pglSettingsManager.getSettings())."""
+        remembered = self.preferences.value("notebookLocation")
+        if remembered: return str(remembered)
+        from .pglSettings import pglSettingsManager
+        try:
+            settings = pglSettingsManager.getSettings()
+        except Exception as error:
+            pglMessages.warning(f"The default settings' data folder is not offered for notebooks: {pglMessages.formatError(error)}", level=1)
+            return ""
+        return str(getattr(settings, "dataPath", "") or "")
 
     # =====================================================================
     def sessionMenu(self, record, position):
         """A session's menu (right-click on its box): what can be done with it."""
+        from .pglDialog import pglDialogs
         deleted = bool(record.get("deleted"))
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
@@ -11384,6 +11554,12 @@ class pglDatabaseViewer(QDialog):
             showRun.setToolTip(f"Bring back run {endedRun['runID']}'s box, with its error and log, for everyone (it was dismissed)" if restore
                                else f"How run {endedRun['runID']} ended, with its error and log")
             showRun.setEnabled(not restore or self.connectedPostgres is not None)
+        # Edit in <code editor>…, set apart: a new notebook that loads the session, opened in the code editor (newNotebook)
+        menu.addSeparator()
+        editNotebook = menu.addAction(f"Edit in {pglDialogs.codeEditorName()}…")
+        editNotebook.setToolTip("Start a notebook that loads the session, with the imports and help you choose, and open it in the code editor chosen in the Viewer settings"
+                                if not deleted else "Undelete the session first")
+        editNotebook.setEnabled(not deleted)
         # its MRI scans in the volume viewer, set apart: those linked to runs, all of them, the alignment scan (each when there is one)
         scanChoices = self.sessionScanChoices(record)
         scanActions = {}
@@ -11436,6 +11612,7 @@ class pglDatabaseViewer(QDialog):
         if chosen is savePipeline: self.saveSessionPipeline(record)
         elif chosen is applyPipeline: self.applyPipeline(record)
         elif chosen is applyAction: self.applyAction(record)
+        elif chosen is editNotebook: self.newNotebook(record)
         elif chosen is not None and chosen is continueRun: self.continueRun(record)
         elif chosen is not None and chosen is showRun and restore: self.restoreActionRun(endedRun)
         elif chosen is not None and chosen is showRun: self.showActionRunSession(endedRun)

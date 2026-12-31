@@ -832,6 +832,31 @@ class pglEyeEvents:
         """The type (TYPES) a detector's label becomes, or "unclassified"."""
         return cls.DETECTORS.get(detector, {}).get("labels", {}).get(label, "unclassified")
 
+    # ==============================================================
+    @classmethod
+    def print(cls, verbose=False):
+        """Print the event types, the labels each detector uses for them, and an event table's columns (verbose=True: what each means
+        and how each detector works), then how to get events."""
+        pglMessages.printHeader("eye-movement events")
+        width = max(len(kind) for kind in cls.TYPES)
+        for kind, about in cls.TYPES.items(): pglMessages.print(f"  {kind:<{width}}  {about}")
+        pglMessages.print("Detectors (their labels → types):")
+        for detector, entry in cls.DETECTORS.items():
+            labels = ", ".join(f"{label} → {kind}" for label, kind in entry["labels"].items()) or "none read yet"
+            pglMessages.print(f"  {detector}: {labels}")
+            if verbose: pglMessages.print(f"      {entry['about']}")
+        columns = cls.COLUMNS.items()
+        if verbose:
+            pglMessages.print("Columns of an event table:")
+            width = max(len(name) for name in cls.COLUMNS)
+            unitWidth = max(len(units) for units, _ in cls.COLUMNS.values())
+            for name, (units, meaning) in columns: pglMessages.print(f"  {name:<{width}}  {units:<{unitWidth}}  {meaning}")
+        else:
+            pglMessages.print(f"Columns of an event table: {', '.join(name for name, _ in columns)} (print(verbose=True): what each means)")
+        pglHelp.printCommands([('session.eye.getEvents(runIndex, "saccade")', "A run's events of one type, as an event table"),
+                               ("session.eye.getEventSource(runIndex)", "Which detector its events come from"),
+                               ('pglEyeEvents.typeOf("REMoDNaV", "ISAC")', "The type a detector's label becomes")], more="session.eye.getEvents")
+
 
 #################################################################
 # One run's recording, in the standard form
@@ -867,6 +892,37 @@ class pglEyeRecording:
     def __repr__(self):
         info = self.info
         return f"<pglEyeRecording {info.get('tracker')}: {len(self.samples):,} samples at {info.get('sampleRate') or 0:g} Hz, {'/'.join(info.get('eyes') or [])} eye, {len(self.events):,} events>"
+
+    # ==============================================================
+    def getInfo(self):
+        """What the recording is, as a dict: tracker, model, file, recording date, sample rate, eyes, tracking mode, samples, duration (of
+        its recording blocks) and how many blocks, the share of each eye's samples lost (e.g. blinks), screen, how its clock was put on
+        the experiment's, calibrations and validations, and how many of each type of event the tracker marked (pglEye.getInfo adds
+        the run and the events of its current source)."""
+        info, samples = self.info, self.samples
+        blocks = info.get("blocks") or []
+        lost = {eye: float(samples[f"x{eye.capitalize()}"].isna().mean()) for eye in self.eyes if f"x{eye.capitalize()}" in samples}
+        return {
+            "tracker": info.get("tracker"), "model": info.get("model"), "file": info.get("file"), "recordingDate": info.get("recordingDate"),
+            "sampleRate": info.get("sampleRate"), "eyes": self.eyes, "trackingMode": info.get("trackingMode"), "nSamples": int(len(samples)),
+            "durationSeconds": float(sum(end - start for start, end in blocks if np.isfinite(start) and np.isfinite(end))) if blocks else None, "nBlocks": len(blocks),
+            "lostFraction": lost, "screen": info.get("screen"), "clock": info.get("clock"), "calibrations": info.get("calibrations"), "validations": info.get("validations"),
+            "eventCounts": {kind: int(count) for kind, count in self.events["type"].value_counts().items()} if len(self.events) else {},
+        }
+
+    # ==============================================================
+    def print(self):
+        """Print what the recording is (pglEye.infoLines of getInfo: tracker, samples, eyes, how much was lost, clock, validations and
+        the tracker's events), then what you can do with it."""
+        pglMessages.print("pglEyeRecording")
+        for label, value in pglEye.infoLines(self.getInfo()): pglMessages.print(f"  {label:<14}: {value}")
+        pglMessages.print(f"  {'Messages':<14}: {len(self.messages):,}")
+        pglHelp.printCommands([("recording.samples", "Gaze (degrees from the screen's center) and pupil per sample, on both clocks (DataFrame)"),
+                               ("recording.events", "The events the tracker marked (an event table: pglEyeEvents.print())"),
+                               ("recording.messages", "The messages sent to the tracker, with their times"),
+                               ("recording.regularGaze(eye)", "One eye's gaze on a regular grid of times, as event detectors need it"),
+                               ("recording.toGetSecs(trackerTimes)", "Tracker times put on the experiment's clock (pgl.getSecs)"),
+                               ("session.eye.getTraces(runIndex, trialNum=3)", "The samples of a trial, labelled with trial and segment times")], more="session.eye.getTraces")
 
     # ==============================================================
     @property
@@ -1332,18 +1388,9 @@ class pglEye(pglHelp):
         """Information: What a run's eye tracking is, as a dict: tracker, model, file, recording date, sample rate, eyes, duration,
         samples, the share lost (e.g. blinks), screen, how its clock was put on the experiment's, calibrations and validations,
         and where its events come from (getEventSource) with how many of each type."""
-        recording = self.getRecording(runIndex)
-        info, samples = recording.info, recording.samples
-        blocks = info.get("blocks") or []
-        lost = {eye: float(samples[f"x{eye.capitalize()}"].isna().mean()) for eye in recording.eyes if f"x{eye.capitalize()}" in samples}
         events = self.getEvents(runIndex, source=source, label=False)
-        return {
-            "runIndex": runIndex, "tracker": info.get("tracker"), "model": info.get("model"), "file": info.get("file"), "recordingDate": info.get("recordingDate"),
-            "sampleRate": info.get("sampleRate"), "eyes": recording.eyes, "trackingMode": info.get("trackingMode"), "nSamples": int(len(samples)),
-            "durationSeconds": float(sum(end - start for start, end in blocks if np.isfinite(start) and np.isfinite(end))) if blocks else None, "nBlocks": len(blocks),
-            "lostFraction": lost, "screen": info.get("screen"), "clock": info.get("clock"), "calibrations": info.get("calibrations"), "validations": info.get("validations"),
-            "events": self.getEventSource(runIndex, source=source), "eventCounts": {kind: int(count) for kind, count in events["type"].value_counts().items()} if len(events) else {},
-        }
+        return {"runIndex": runIndex, **self.getRecording(runIndex).getInfo(), "events": self.getEventSource(runIndex, source=source),
+                "eventCounts": {kind: int(count) for kind, count in events["type"].value_counts().items()} if len(events) else {}}
 
     # ==============================================================
     def print(self, runIndex=None):
@@ -1357,12 +1404,17 @@ class pglEye(pglHelp):
             except Exception as error:
                 pglMessages.print(f"Run {index}: could not be read ({pglMessages.formatError(error)})")
             pglMessages.print("")
+        if runs:
+            pglHelp.printCommands([('session.eye.getEvents(runIndex, "saccade")', "A run's events of one type (pglEyeEvents.print(): the types)"),
+                                   ("session.eye.getTraces(runIndex, trialNum=3)", "Gaze and pupil samples of a trial, segment or time range"),
+                                   ("session.eye.getRecording(runIndex)", "The recording as read from the tracker's file (pglEyeRecording)"),
+                                   ("session.eye.display(runIndex)", "The standard plots of its events (main sequence, amplitudes, …)")], more="session.eye.getEvents")
 
     # ==============================================================
     @staticmethod
     def infoLines(info):
-        """Information: getInfo as [(label, text)] for printing and the database viewer."""
-        lines = [("Run", info["runIndex"]), ("Tracker", info["tracker"] + (f" ({info['model']})" if info.get("model") else ""))]
+        """Information: getInfo (or pglEyeRecording.getInfo) as [(label, text)] for printing and the database viewer."""
+        lines = ([("Run", info["runIndex"])] if "runIndex" in info else []) + [("Tracker", str(info["tracker"]) + (f" ({info['model']})" if info.get("model") else ""))]
         if info.get("recordingDate"): lines.append(("Recorded", info["recordingDate"]))
         if info.get("sampleRate"): lines.append(("Sample rate", f"{info['sampleRate']:g} Hz"))
         lines.append(("Eyes", " and ".join(info["eyes"]) or "unknown"))
@@ -1378,8 +1430,8 @@ class pglEye(pglHelp):
             quality = f" ({validation['quality']})" if validation.get("quality") else ""
             maximum = f", maximum {validation['errorMaximum']:.2f}°" if validation.get("errorMaximum") is not None else ""
             lines.append(("Validation", f"{eyes}: average error {validation['errorAverage']:.2f}°{maximum}{quality}"))
-        source = info["events"]
-        lines.append(("Events from", source["description"]))
+        # a run's events come from its current source (getEventSource); a recording's alone are the tracker's
+        lines.append(("Events from", info["events"]["description"] if info.get("events") else "the tracker"))
         if info["eventCounts"]: lines.append(("Events", ", ".join(f"{count:,} {kind}" for kind, count in info["eventCounts"].items())))
         return lines
 

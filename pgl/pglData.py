@@ -11,7 +11,7 @@
 import re
 import numpy as np
 import pandas as pd
-from .pglMessages import pglMessages
+from .pglMessages import pglMessages, pglHelp
 from .pglLazyLoad import pglLazyLoad
 from .pglPipeline import pglActionable
 import xarray as xr
@@ -219,6 +219,13 @@ class pglDataMatrix(pglLazyLoad, pglActionable):
 
             pglMessages.print(f"  Recorded actions: {len(self.actionHistory)}")
             pglMessages.print(f"  Construction provenance: {'recorded' if self.provenance else 'not recorded'}")
+
+        # what can be done with it (its data is an xarray object: xarray's own operations work on it)
+        pglHelp.printCommands([("matrix.data", "Its contents (xarray), with named dimensions and coordinates"),
+                               ("matrix.data.values", "Its values as a numpy array (reads them all)"),
+                               (f"matrix.data.isel({next(iter(self.data.dims), 'dimension')}=0)", "Part of it, by position along a dimension (sel: by coordinate)"),
+                               ("matrix.describe()", "Its dimensions, variables and types, as a dict"),
+                               ("matrix.print(verbose=True)", "Also its coordinates and how it was made")], more="matrix.describe")
 
     def __repr__(self):
         """Return a compact description without rendering xarray values."""

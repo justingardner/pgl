@@ -2385,7 +2385,9 @@ class _pglCache:
     holds the data matrices (Zarr bundles) saved from this computer with the
     session, by revision (matrices/matrix-<revision>), so that reading them
     later needs no download. A bundle is indexed, and removed by the limits,
-    as one item (kind "matrix"). Other areas:
+    as one item (kind "matrix"); notebooks/ holds the notebooks started for
+    the session (pglSession.newNotebook), which are not indexed, so the
+    limits never remove them (clearing the session's folder does). Other areas:
     unsaved areas, for files made for a session not yet saved: each
     session's working folder (pglSession._workingFolder), where its actions
     keep their files (DICOM conversions, motion correction, logs, ...). One
@@ -3131,9 +3133,9 @@ class _pglCache:
                 entry["bytes"] += info.st_size
                 inArea = relative[len(area) + 1:]
                 if any(part.startswith(".partial-") for part in parts) and now - info.st_mtime < self.PARTIAL_SECONDS: category, group = "Files being added", relative
-                # a session's folder holds database files (files/, and mne/ for MNE bundles), derived/, matrices/ and the manifest; anything else is unaccounted for.
-                # Database files not indexed yet (e.g. copied in by hand) are checked against their SHA-256 when first used
-                elif kind == "session" and inArea.split("/")[0] not in ("files", "derived", "mne", "matrices") and inArea != "manifest.json": entry["strays"].append([inArea, info.st_size]); continue
+                # a session's folder holds database files (files/, and mne/ for MNE bundles), derived/, matrices/, notebooks/ and the manifest; anything
+                # else is unaccounted for. Database files not indexed yet (e.g. copied in by hand) are checked against their SHA-256 when first used
+                elif kind == "session" and inArea.split("/")[0] not in ("files", "derived", "mne", "matrices", "notebooks") and inArea != "manifest.json": entry["strays"].append([inArea, info.st_size]); continue
                 else: category, group = self._category(kind, inArea)
                 counts = entry["categories"].setdefault(category, [0, 0])
                 counts[1] += info.st_size
@@ -3160,6 +3162,7 @@ class _pglCache:
         if kind == "unsaved": return "Unsaved session files", parts[0]
         if kind != "session": return {"localFiles": "Files not from a database", "toolLogs": "External tool logs"}[kind], "/".join(parts[:2])
         if parts[0] == "derived": return "Derived files", inArea
+        if parts[0] == "notebooks": return "Notebooks", inArea
         if parts[0] == "matrices" and len(parts) > 2: return "Data matrices", "/".join(parts[:2])
         if parts[:3] == ["files", "mri", "scans"] and len(parts) > 4: return "MRI scans", "/".join(parts[:4])
         if parts[:2] == ["files", "mne"] and len(parts) > 3: return "MEG/EEG recordings", "/".join(parts[:3])

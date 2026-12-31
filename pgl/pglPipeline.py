@@ -9,7 +9,7 @@
 # Import
 #############
 from .pglActionProgress import actionProgress, operationProgress, currentProgress, progressCall, statusOutput, noProgressBar, daskProgress
-from .pglMessages import pglMessages
+from .pglMessages import pglMessages, pglHelp
 from .pglProgress import _pglRunActivity, _pglStage
 from .pglSettings import pglTraitSettings
 from datetime import datetime
@@ -2367,6 +2367,14 @@ class pglProductSelector(pglSerialize):
             kind=data["kind"],
         )
 
+    # ================================================================
+    def print(self):
+        """Print the product it selects (by name or pinned productID, and the kind expected), then how to use it."""
+        selection = f"the product named {self.productName!r}" if self.productName is not None else f"product {self.productID} (pinned)"
+        pglMessages.print(f"pglProductSelector: {selection}" + (f" of kind {self.kind!r}" if self.kind else ""))
+        pglHelp.printCommands([("selector.resolve(session)", "The product it selects (pglDerivedProduct), recorded as an input when an action runs"),
+                               ("session.getProduct(name)", "The same product, for looking at it (records nothing)")], more="pglProductSelector")
+
     def resolve(self, owner):
         """Resolve a product and record its consuming owner's saved source.
 
@@ -3531,6 +3539,15 @@ class pglDerivedProduct:
             pglMessages.print("Use product.getMatrix(index) to retrieve a matrix.")
             for index, role in enumerate(matrixRoles):
                 pglMessages.print(f"    {index:>3}  {text(role)}")
+
+        # what can be done with it: what it holds (matrices, files, overlays) and where it came from
+        uses = []
+        if matrixRoles: uses += [("product.listMatrices()", "Its matrices' roles"), (f'product.getMatrix("{matrixRoles[0]}")', "A matrix, by role or number (pglDataMatrix)")]
+        if artifacts: uses += [("product.getFile(0)", "A file's local path, by number or role"), ("product.display()", "Show its images and figures")]
+        if self.listOverlays(): uses += [("product.listOverlays()", "The maps it holds that viewers draw over scans"), ("product.getOverlay(role)", "A map, read and placed in the session's spaces")]
+        uses += [("product.getProducingAction()", "The history entry of the action that made it"), ("product.metadata", "What the action recorded about it")]
+        pglMessages.print()
+        pglHelp.printCommands(uses, more="product.getMatrix")
         
     ################################################################
     # Register a display implementation for a scientific product kind

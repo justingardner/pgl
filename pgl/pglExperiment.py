@@ -5937,7 +5937,8 @@ class pglTaskBase(pglTraitSettings):
 
     # ================================================================
     def openSource(self):
-        """Open the task's verified source in an editor, at its class definition: VS Code if available, else the system's editor for .py files.
+        """Open the task's verified source in an editor, at its class definition: the code editor chosen in the viewer settings (VS Code
+        unless another is chosen: pglDialogs._openInEditor), else the system's editor for .py files.
 
         Opens a read-only copy (in a temporary folder named by the source's
         SHA-256, so opening it again reuses the same file), never the run's
@@ -5962,12 +5963,10 @@ class pglTaskBase(pglTraitSettings):
             path.write_text(info["source"], encoding="utf-8")
             path.chmod(0o444)
 
-        # VS Code (its command line tool, or the app's copy of it on macOS) opens at the class line
-        code = shutil.which("code") or next((candidate for candidate in ("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",) if os.path.isfile(candidate)), None)
+        # the code editor chosen (at the class line, where it can be told one), else the system's editor
+        if pglDialogs._openInEditor(path, info["classLine"] or 1, what="the task's source"): return path
         try:
-            if code is not None:
-                subprocess.Popen([code, "-g", f"{path}:{info['classLine'] or 1}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif sys.platform == "darwin":
+            if sys.platform == "darwin":
                 subprocess.Popen(["open", "-t", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             elif sys.platform.startswith("win"):
                 os.startfile(str(path))

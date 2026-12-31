@@ -629,6 +629,26 @@ class pglHelp:
     _helpFrameworkBases = ("pglHelp", "pglSerialize", "pglTraitSettings", "pglLazyLoad", "pglStateDataSettings", "HasTraits", "HasDescriptors", "object")
 
     # ==============================================================
+    @staticmethod
+    def commandLines(rows, width=None):
+        """Commands and what each does, [(command, what)], as lines "command  # what" with the comments lined up (at width, else just
+        past the longest command), so a copied line runs as it is (the "Use it:" lists objects print, and the help of notebooks
+        pglSession.newNotebook writes)."""
+        rows = list(rows)
+        if not rows: return []
+        width = width or max(len(command) for command, _ in rows)
+        return [f"{command:<{width}}  # {what}" for command, what in rows]
+
+    # ==============================================================
+    @staticmethod
+    def printCommands(rows, *, more=None, heading="Use it:"):
+        """Print what can be done with an object, as its print() ends: heading, then each (command, what) of rows (commandLines),
+        then "More on any of these: help(more)" when more names a command."""
+        pglMessages.print(heading)
+        for line in pglHelp.commandLines(rows): pglMessages.print(f"  {line}")
+        if more: pglMessages.print(f"  More on any of these: help({more})")
+
+    # ==============================================================
     @classmethod
     def help(cls, topic=None):
         """Print the public API grouped by category, or details for one function.

@@ -3628,7 +3628,9 @@ class _pglTraitsDialog(QDialog):
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     def _addTextChoices(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
         """A text trait chosen from a dropdown: the choices of the settings' choicesFunction method (values, or (value, label)
-        pairs). A value not among them (e.g. a profile since removed) is added, marked not found."""
+        pairs). A value not among them (e.g. a profile since removed) is added, marked not found. choiceBrowse={"title", "directory",
+        "filter", "tooltip"}: a … button beside it chooses a file (e.g. an application) as the value instead, which the choices then
+        list (the choicesFunction lists the value chosen, with its label)."""
         functionName = trait.metadata["choicesFunction"]
         def listChoices():
             try:
@@ -3684,7 +3686,37 @@ class _pglTraitsDialog(QDialog):
             refill()
             self._choiceFields = getattr(self, "_choiceFields", []) + [field]
 
-        self._register(traitName, trait, combo, setter, layout, settingsKey)
+        # choiceBrowse: … chooses a file as the value; the choices are listed again, so it shows with its label
+        browse = trait.metadata.get("choiceBrowse")
+        widget = combo
+        if browse:
+            from PySide6.QtWidgets import QFileDialog
+            widget = QWidget()
+            row = QHBoxLayout(widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(combo, 1)
+            button = QPushButton("…")
+            button.setAutoDefault(False)
+            # (narrow: the dialog's buttons otherwise have a minimum width)
+            button.setStyleSheet("min-width: 36px; max-width: 36px; padding-left: 0px; padding-right: 0px;")
+            button.setToolTip(browse.get("tooltip", "Choose a file"))
+            row.addWidget(button)
+
+            def choose():
+                selected, _ = QFileDialog.getOpenFileName(self, browse.get("title", "Choose"), browse.get("directory", ""), browse.get("filter", ""))
+                if not selected: return
+                self._commit(settingsObject, traitName, selected)
+                value = getattr(settingsObject, trait.metadata.get("property", traitName), "")
+                combo.blockSignals(True)
+                combo.clear()
+                values[:] = []
+                for choice, label in listChoices(): addValue(choice, label)
+                if value not in values: addValue(value, f"{value} (not found)" if value else "(none)")
+                combo.setCurrentIndex(values.index(value))
+                combo.blockSignals(False)
+            button.clicked.connect(choose)
+
+        self._register(traitName, trait, widget, setter, layout, settingsKey)
 
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- List -> dropdown -----
@@ -4700,6 +4732,16 @@ class _pglTraitsDialog(QDialog):
             background-color: #4a8cff;
             border: 1px solid #4a8cff;
         }
+        /* disabled: grayed, checked or not, so a check that does nothing does not look on */
+        QCheckBox:disabled { color: #6b7078; }
+        QCheckBox::indicator:disabled {
+            background-color: #232427;
+            border: 1px solid #34373c;
+        }
+        QCheckBox::indicator:checked:disabled {
+            background-color: #4a4d53;
+            border: 1px solid #4a4d53;
+        }
 
         /* Sliders */
         QSlider::groove:horizontal {
@@ -4732,16 +4774,6 @@ class _pglTraitsDialog(QDialog):
         }
         QScrollBar::handle:vertical:hover { background: #4a4d53; }
         QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
-        /* disabled: grayed, checked or not, so a check that does nothing does not look on */
-        QCheckBox:disabled { color: #6b7078; }
-        QCheckBox::indicator:disabled {
-            background-color: #232427;
-            border: 1px solid #34373c;
-        }
-        QCheckBox::indicator:checked:disabled {
-            background-color: #4a4d53;
-            border: 1px solid #4a4d53;
-        }
 
         /* Buttons */
         QPushButton {
@@ -8841,9 +8873,110 @@ responsePath.write_text(json.dumps(response), encoding="utf-8")
         return None
 
     # ========================================================================
+    # the code editors PGL knows: (macOS application, its name, its command line tool in the application (None: opened with
+    # `open -a`), how that tool is given a line: "vscode" (-g file:line), "colon" (file:line), "jetbrains" (--line N file, through
+    # `open -na`), or None (no line)); and the same tools found on PATH elsewhere (Linux, Windows): {command: (name, how)}
+    CODE_EDITORS = (
+        ("Visual Studio Code.app", "VS Code", "Contents/Resources/app/bin/code", "vscode"),
+        ("Visual Studio Code - Insiders.app", "VS Code Insiders", "Contents/Resources/app/bin/code-insiders", "vscode"),
+        ("Cursor.app", "Cursor", "Contents/Resources/app/bin/cursor", "vscode"),
+        ("Windsurf.app", "Windsurf", "Contents/Resources/app/bin/windsurf", "vscode"),
+        ("VSCodium.app", "VSCodium", "Contents/Resources/app/bin/codium", "vscode"),
+        ("Positron.app", "Positron", None, None),
+        ("PyCharm.app", "PyCharm", None, "jetbrains"),
+        ("PyCharm CE.app", "PyCharm CE", None, "jetbrains"),
+        ("PyCharm Professional Edition.app", "PyCharm", None, "jetbrains"),
+        ("PyCharm Community Edition.app", "PyCharm CE", None, "jetbrains"),
+        ("JupyterLab.app", "JupyterLab Desktop", None, None),
+        ("Zed.app", "Zed", "Contents/MacOS/cli", "colon"),
+        ("Sublime Text.app", "Sublime Text", "Contents/SharedSupport/bin/subl", "colon"),
+        ("BBEdit.app", "BBEdit", None, None),
+        ("Nova.app", "Nova", None, None),
+        ("TextMate.app", "TextMate", None, None),
+    )
+    CODE_EDITOR_COMMANDS = {"code": ("VS Code", "vscode"), "code-insiders": ("VS Code Insiders", "vscode"), "cursor": ("Cursor", "vscode"),
+                            "windsurf": ("Windsurf", "vscode"), "codium": ("VSCodium", "vscode"), "positron": ("Positron", "vscode"),
+                            "pycharm": ("PyCharm", "jetbrains"), "pycharm-community": ("PyCharm CE", "jetbrains"), "zed": ("Zed", "colon"),
+                            "subl": ("Sublime Text", "colon")}
+
+    # ========================================================================
+    @staticmethod
+    def codeEditors():
+        """The code editors installed here, as [(where it is, its name)]: on macOS the applications CODE_EDITORS lists, in
+        /Applications or ~/Applications (where it is: the .app); elsewhere the command line tools CODE_EDITOR_COMMANDS lists, on
+        PATH (where it is: the tool). In CODE_EDITORS' order, VS Code first. Any other application can be chosen too (the
+        viewer settings' Code editor, …)."""
+        import shutil
+        found = []
+        if sys.platform == "darwin":
+            for bundle, editorName, _, _ in pglDialogs.CODE_EDITORS:
+                for folder in (Path("/Applications"), Path.home() / "Applications"):
+                    if (folder / bundle).is_dir() and editorName not in (known for _, known in found):
+                        found.append((str(folder / bundle), editorName))
+                        break
+        else:
+            for command, (editorName, _) in pglDialogs.CODE_EDITOR_COMMANDS.items():
+                where = shutil.which(command)
+                if where and editorName not in (known for _, known in found): found.append((where, editorName))
+        return found
+
+    # ========================================================================
+    @staticmethod
+    def defaultCodeEditor():
+        """Where the code editor used when none is chosen is: VS Code when it is installed, else the first one found (codeEditors()); "" for none."""
+        found = pglDialogs.codeEditors()
+        return next((where for where, editorName in found if editorName == "VS Code"), found[0][0] if found else "")
+
+    # ========================================================================
+    @staticmethod
+    def codeEditor():
+        """Where the code editor chosen in the viewer settings is (pglDatabaseViewerSettings.codeEditor: an application, or a
+        command line tool); defaultCodeEditor() if none is chosen."""
+        from .pglSettings import pglSettingsManager
+        try: chosen = pglSettingsManager.getDatabaseViewerSettings().codeEditor
+        except Exception: chosen = ""
+        return chosen or pglDialogs.defaultCodeEditor()
+
+    # ========================================================================
+    @staticmethod
+    def codeEditorName(where=None):
+        """The name of the code editor at where (None: the one chosen, codeEditor()), for buttons such as "Open in VS Code": its name in
+        CODE_EDITORS (or CODE_EDITOR_COMMANDS), else its application's or file's name; "code editor" if there is none."""
+        where = pglDialogs.codeEditor() if where is None else where
+        if not where: return "code editor"
+        path = Path(where)
+        known = next((editorName for bundle, editorName, _, _ in pglDialogs.CODE_EDITORS if path.name == bundle), None)
+        if known is None and path.stem in pglDialogs.CODE_EDITOR_COMMANDS: known = pglDialogs.CODE_EDITOR_COMMANDS[path.stem][0]
+        return known or path.stem
+
+    # ========================================================================
+    @staticmethod
+    def _codeEditorCommand(where, path, line=None):
+        """The command that opens path (at line, where the editor can be told one) in the code editor at where (codeEditor()), and
+        whether it returns once the editor has the file (so its exit status says whether it worked): (arguments, waits)."""
+        editor = Path(where)
+        style, tool = None, None
+        if editor.suffix == ".app":
+            entry = next((entry for entry in pglDialogs.CODE_EDITORS if entry[0] == editor.name), None)
+            if entry is not None:
+                style = entry[3]
+                if entry[2] and (editor / entry[2]).is_file(): tool = str(editor / entry[2])
+        else:
+            style, tool = pglDialogs.CODE_EDITOR_COMMANDS.get(editor.stem, (None, None))[1], str(editor)
+        line = int(line) if line else None
+        if style == "vscode" and tool: return [tool, "--reuse-window", *(["-g", f"{path}:{line}"] if line else [str(path)])], True
+        if style == "colon" and tool: return [tool, f"{path}:{line}" if line else str(path)], True
+        if editor.suffix == ".app":
+            if style == "jetbrains" and line: return ["open", "-na", str(editor), "--args", "--line", str(line), str(path)], True
+            return ["open", "-a", str(editor), str(path)], True
+        if style == "jetbrains" and line: return [str(editor), "--line", str(line), str(path)], False
+        return [str(editor), str(path)], False
+
+    # ========================================================================
     @staticmethod
     def _openInEditor(path, line=None, *, what="the notebook"):
-        """Open path in the VS Code-family editor running this kernel (else VS Code), at line if given.
+        """Open path in the code editor chosen in the viewer settings (codeEditor(): VS Code unless another is chosen), at line if
+        given and the editor can be told one. Over VS Code Remote SSH, in the VS Code running this kernel (on the computer the file is not on).
 
         Returns True when the editor accepted the file. Otherwise prints the
         path to open by hand and returns False. what names the file in what is said.
@@ -8851,24 +8984,34 @@ responsePath.write_text(json.dumps(response), encoding="utf-8")
         import os
 
         path = Path(path).resolve()
-        command = pglDialogs._editorCommand()
-        if command is None:
-            pglMessages.warning(f"Could not find VS Code (or a VS Code-family editor) to open {what}. Install VS Code, or open it yourself: {path}" + (f", line {line}" if line else ""), level=1)
-            return False
+        if pglRemoteDialog._isRemote() and (command := pglDialogs._editorCommand()) is not None:
+            arguments, waits, editorName = [command, "--reuse-window", *(["-g", f"{path}:{int(line)}"] if line else [str(path)])], True, "VS Code"
+        else:
+            where = pglDialogs.codeEditor()
+            editorName = pglDialogs.codeEditorName(where)
+            if not where:
+                pglMessages.warning(f"No code editor was found to open {what}. Install one (e.g. VS Code), or choose one (Viewer settings in the database viewer: Code editor). Or open it yourself: {path}" + (f", line {line}" if line else ""), level=1)
+                return False
+            if not Path(where).exists():
+                pglMessages.warning(f"The code editor chosen ({where}) is not there, so {what} was not opened. Choose another (Viewer settings in the database viewer: Code editor), or open it yourself: {path}", level=1)
+                return False
+            arguments, waits = pglDialogs._codeEditorCommand(where, path, line)
 
         # The launcher must start fresh rather than as the kernel's Electron
         # host, which ELECTRON_RUN_AS_NODE inherited from VS Code would cause.
         environment = {key: value for key, value in os.environ.items() if key != "ELECTRON_RUN_AS_NODE"}
         try:
-            target = ["-g", f"{path}:{int(line)}"] if line else [str(path)]
-            result = subprocess.run([command, "--reuse-window", *target], env=environment, capture_output=True, text=True, timeout=30)
+            if not waits:
+                subprocess.Popen(arguments, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True
+            result = subprocess.run(arguments, env=environment, capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired) as error:
             result = None
             reason = str(error)
         else:
             reason = (result.stderr or result.stdout).strip()[-500:]
         if result is None or result.returncode != 0:
-            pglMessages.warning(f"The editor did not open {what} ({reason or 'no details'}). Open it yourself: {path}", level=1)
+            pglMessages.warning(f"{editorName} did not open {what} ({reason or 'no details'}). Open it yourself: {path}", level=1)
             return False
         return True
 
