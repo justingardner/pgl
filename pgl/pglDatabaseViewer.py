@@ -4800,13 +4800,16 @@ class _pglApplyPipelineDialog(QDialog):
             pglMessages.warning(f"Could not read the action runner settings: {pglMessages.formatError(error)}. Runs run on this computer or the database's server.", level=1)
             saved = []
         server = postgres.sshHost if postgres.connectionTransport == "ssh" and postgres.sshHost else None
-        # this computer, and the database's server: from the database's own settings, so saved ones of those kinds are not listed again
-        isAutomatic = lambda choice: choice.runsOn == choice.LOCAL or (choice.runsOn == choice.SSH and not choice.host.strip())
-        choices = [pglActionRunnerSettings(name="This computer", runsOn=pglActionRunnerSettings.LOCAL)]
+        # this computer (its saved settings, e.g. with Run in a container, else its own environment), and the database's server: from the
+        # database's own settings, so saved ones of those kinds are not listed again
+        local = next((choice for choice in saved if choice.runsOn == choice.LOCAL), None) or pglActionRunnerSettings(name="This computer", runsOn=pglActionRunnerSettings.LOCAL)
+        isAutomatic = lambda choice: choice is local or (choice.runsOn == choice.LOCAL and not choice.runInContainer) or (choice.runsOn == choice.SSH and not choice.host.strip())
+        choices = [local]
         if server: choices.append(pglActionRunnerSettings(name=f"{server} (the database's server)", runsOn=pglActionRunnerSettings.SSH))
         choices += [choice for choice in saved if not isAutomatic(choice)]
         for choice in choices:
-            if choice.runsOn == choice.LOCAL: where = "On this computer, in a process of its own (it goes on if the viewer is closed, not if this computer sleeps)."
+            if choice.runsOn == choice.LOCAL and choice.runInContainer: where = f"On this computer, in the {choice.container} container, in a process of its own (it goes on if the viewer is closed, not if this computer sleeps)."
+            elif choice.runsOn == choice.LOCAL: where = "On this computer, in a process of its own (it goes on if the viewer is closed, not if this computer sleeps)."
             elif choice.runsOn == choice.SHERLOCK: where = f"On Sherlock ({choice.runnerHost()}), as a Slurm batch job (partition {choice.partition or 'normal'}, up to {choice.timeLimit})."
             elif choice.runsOn == choice.SLURM: where = f"On the Slurm cluster at {choice.runnerHost(warn=False) or choice.host}, as a batch job (partition {choice.partition or 'its default'}, up to {choice.timeLimit})."
             elif not choice.host.strip(): where = f"On {server}, the database's server, over SSH with this database's login: it goes on even if this computer sleeps or is closed."

@@ -90,6 +90,7 @@ _EXPORTS = {
  'pglActionRunnerSSH': ('.pglActionRunner', 'pglActionRunnerSSH'),
  'pglActionRunnerSlurm': ('.pglActionRunner', 'pglActionRunnerSlurm'),
  'pglActionRunnerSSHContainer': ('.pglActionRunner', 'pglActionRunnerSSHContainer'),
+ 'pglActionRunnerLocalContainer': ('.pglActionRunner', 'pglActionRunnerLocalContainer'),
  'pglActionRunnerSherlock': ('.pglActionRunner', 'pglActionRunnerSherlock'),
  'pglActionRunnerSettings': ('.pglActionRunner', 'pglActionRunnerSettings'),
  'pglActionRunnerSettingsList': ('.pglActionRunner', 'pglActionRunnerSettingsList'),

@@ -1769,6 +1769,9 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
     # viewer keeps it out of why a run did not start, which it never is, and puts it in the details of one that did)
     _uncommittedWarned = {}
     UNCOMMITTED_WARNING = "has PGL files that are not yet committed to the repository"
+    # what that means for runs ({commit}: the commit they use)
+    UNCOMMITTED_NOTE = ("Runs on other computers use the last commit ({commit}), so they do not have these changes. "
+                        "If these are required to run the actions in this pipeline, you will need to commit and push the changes to the PGL GitHub repository.")
 
     @classmethod
     def _localCommit(cls, *, warn=False):
@@ -1787,9 +1790,7 @@ PYTHONPATH="$PWD" PATH="$env/bin:$PATH" exec "$env/bin/python" -m pgl.pglActionR
             if changed and time.monotonic() - pglActionRunnerSSH._uncommittedWarned.get((commit, listed), -1e9) > 300:
                 pglActionRunnerSSH._uncommittedWarned[(commit, listed)] = time.monotonic()
                 # the files, comma separated, set apart by a blank line before and after
-                pglMessages.warning(f"The computer you are working on ({socket.gethostname()}) {cls.UNCOMMITTED_WARNING}:\n\n{listed}\n\n"
-                                    f"Runs on other computers use the last commit ({commit[:7]}), so they do not have these changes. "
-                                    "If these are required to run the actions in this pipeline, you will need to commit and push the changes to the PGL GitHub repository.", level=1)
+                pglMessages.warning(f"The computer you are working on ({socket.gethostname()}) {cls.UNCOMMITTED_WARNING}:\n\n{listed}\n\n" + cls.UNCOMMITTED_NOTE.format(commit=commit[:7]), level=1)
         return commit
 
     # =====================================================================
@@ -4228,6 +4229,97 @@ echo "started $!"
 
 
 ###########################################################################
+# A run on this computer, in a container
+###########################################################################
+class pglActionRunnerLocalContainer(pglActionRunnerSSHContainer):
+    """Run a saved pipeline on a session on this computer in a container (Apptainer), so nothing but Apptainer is installed here: the
+    runner settings' Run in a container, for This computer. Linux on x86-64 only (Apptainer runs only on Linux, and PGL's containers are
+    built for x86-64). Everything is as for pglActionRunnerSSHContainer, with this computer as the other one: its shell scripts run here
+    (/bin/sh) rather than over SSH, and commits go to the runner repository in ~/.pgl/runner (git push to a folder). So runs use this
+    computer's latest commit (its checkout in ~/.pgl/runner/code), setup() downloads the container chosen into ~/.pgl/runner/images, and
+    a run is a process of its own (nohup), handed how to reach the database, its output in ~/.pgl/runner/logs/run<runID>.log. Whether it
+    is alive, Cancel and its log are asked here, and only here: another computer showing the run goes by its heartbeat and stored log.
+
+    Example:
+        pglActionRunnerLocalContainer.setup(settingsName="lagavulin", container="PGL")
+        pglActionRunnerLocalContainer(pipeline="GLM Pipeline", sessionID=31, settingsName="lagavulin", container="PGL").start()
+    """
+    RUNNER = "localContainer"
+    UNCOMMITTED_NOTE = ("Runs in a container here use the last commit ({commit}), from a checkout of their own, so they do not have these changes. "
+                        "If these are required to run the actions in this pipeline, commit them.")
+    # its run box and Verify name it so (its host name is what its runs record as their host)
+    PLACE_NAME = "this computer"
+
+    # =====================================================================
+    @staticmethod
+    def _here():
+        """This computer's name, as runs record it (socket.gethostname()): the host this runner runs on, whose scripts run here."""
+        return socket.gethostname()
+
+    # =====================================================================
+    @classmethod
+    def _resolveHost(cls, host, settingsName, *, warn=True):
+        """This computer (_here), if it can run containers (Linux on x86-64); else None, saying why (unless warn is False)."""
+        import platform
+        system, machine = platform.system(), platform.machine().lower()
+        if system in cls.CONTAINER_SYSTEMS and machine in cls.CONTAINER_MACHINES: return cls._here()
+        if warn:
+            what = f"it runs {'macOS' if system == 'Darwin' else system}" if system not in cls.CONTAINER_SYSTEMS else f"it has {machine} processors, and PGL's containers are built for x86-64 only"
+            pglMessages.warning(f"Runs on this computer cannot run in a container: {what}.\n\nContainers (Apptainer) run only on Linux computers with Intel or AMD processors. "
+                                "Untick Run in a container (in the runner's settings) to run in this computer's own environment, or run on a Linux computer reached over SSH.")
+        return None
+
+    # =====================================================================
+    @classmethod
+    def _remote(cls, host, script, arguments=(), *, timeout=None, interactive=True, raw=False):
+        """Run a shell script with arguments here (/bin/sh, from the home folder, in a session of its own so what it leaves running goes on
+        when this program quits) when host is this computer, as pglActionRunnerSSH runs it over SSH on another; else over SSH (e.g. adding
+        a key on the database's server). The environment is this program's, without its Python's and conda's settings (PYTHONPATH,
+        CONDA_PREFIX, ...), as a login over SSH would not have them."""
+        if host != cls._here(): return super()._remote(host, script, arguments, timeout=timeout, interactive=interactive, raw=raw)
+        environment = {name: value for name, value in os.environ.items() if not name.startswith(("PYTHON", "CONDA_", "_CE_")) and name not in ("VIRTUAL_ENV", "MPLBACKEND")}
+        result = subprocess.run(["/bin/sh", "-s", "--", *arguments], input=script.encode(), capture_output=True, cwd=str(Path.home()), env=environment,
+                                start_new_session=True, timeout=timeout or cls.SSH_TIMEOUT_SECONDS, check=False)
+        stdout, stderr = result.stdout.decode("utf-8", errors="replace"), result.stderr.decode("utf-8", errors="replace")
+        # (as over SSH without raw: carriage returns, e.g. progress bars, as new lines)
+        if not raw: stdout, stderr = stdout.replace("\r\n", "\n").replace("\r", "\n"), stderr.replace("\r\n", "\n").replace("\r", "\n")
+        return subprocess.CompletedProcess(result.args, result.returncode, stdout, stderr)
+
+    # =====================================================================
+    @classmethod
+    def _pushTarget(cls, host):
+        """Where commits are sent (git push): the runner repository in this computer's ~/.pgl/runner."""
+        return str(Path.home() / cls.REMOTE_HOME / "pgl.git")
+
+    # =====================================================================
+    @classmethod
+    def _shellChecks(cls, host, commit, facts, **options):
+        """pglActionRunnerSSH's, the first naming this computer's system rather than an SSH login."""
+        checks = super()._shellChecks(host, commit, facts, **options)
+        return [(ok, "System" if what == "SSH" else what, found, fix) for ok, what, found, fix in checks]
+
+    # =====================================================================
+    # Whether a run is alive, Cancel and its log: only on this computer (another computer showing the run goes by its heartbeat)
+    # =====================================================================
+    @classmethod
+    def _alive(cls, record):
+        if cls._recordConfiguration(record).get("host") != cls._here(): return None
+        return super()._alive(record)
+
+    # =====================================================================
+    @classmethod
+    def _interrupt(cls, record):
+        if cls._recordConfiguration(record).get("host") != cls._here(): return False
+        return super()._interrupt(record)
+
+    # =====================================================================
+    @classmethod
+    def _readLog(cls, record, maxBytes=16000):
+        if cls._recordConfiguration(record).get("host") != cls._here(): return None
+        return super()._readLog(record, maxBytes)
+
+
+###########################################################################
 # Where runs run: runner settings (pgl.actionRunnerSettings())
 ###########################################################################
 class pglActionRunnerSettings(pglTraitSettings):
@@ -4629,9 +4721,16 @@ class pglActionRunnerSettings(pglTraitSettings):
     # =====================================================================
     def runnerClass(self):
         """The kind of runner these settings describe."""
-        # (SSH with Run in a container: in the container, pglActionRunnerSSHContainer)
+        # (with Run in a container: in the container, pglActionRunnerLocalContainer here, pglActionRunnerSSHContainer over SSH)
+        if self.runsOn == self.LOCAL and self.runInContainer: return pglActionRunnerLocalContainer
         if self.runsOn == self.SSH and self.runInContainer: return pglActionRunnerSSHContainer
         return {self.LOCAL: pglActionRunnerLocal, self.SSH: pglActionRunnerSSH, self.SHERLOCK: pglActionRunnerSherlock, self.SLURM: pglActionRunnerSlurm}[self.runsOn]
+
+    # =====================================================================
+    def _inOwnEnvironment(self):
+        """Whether runs run on this computer in its own environment (This computer without Run in a container: pglActionRunnerLocal), so
+        its checks, Setup and tools are this program's own, not those of a checkout and container (asked as another computer's are)."""
+        return self.runnerClass() is pglActionRunnerLocal
 
     # =====================================================================
     def runnerHost(self, settingsName=None, *, warn=True):
@@ -4657,7 +4756,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         # (SSH with no computer given: the server of this runner's database)
         if self.runsOn != self.LOCAL: options["host"] = self.runnerHost(self._checkWith())
         if self.runsOn in self.CLUSTERS: options.update(partition=self.partition, timeLimit=self.timeLimit, cpus=self.cpus, memory=self.memory, container=self.container)
-        if self.runsOn == self.SSH and self.runInContainer: options["container"] = self.container
+        if self.runsOn in (self.LOCAL, self.SSH) and self.runInContainer: options["container"] = self.container
         if self.runsOn == self.SLURM: options.update(account=self.account, qos=self.qos, duo=self.duo)
         return self.runnerClass()(**{**options, **traits})
 
@@ -4666,13 +4765,13 @@ class pglActionRunnerSettings(pglTraitSettings):
         """What the runner's verify() and setup() also take (and its tool calls, the container): for a cluster, the partition and
         container; for Slurm, also the account, QOS and whether containers are downloaded on the login node."""
         if self.runsOn == self.SLURM: return {"partition": self.partition, "container": self.container, "account": self.account, "qos": self.qos, "loginPull": self.loginPull}
-        if self.runsOn == self.SSH and self.runInContainer: return {"container": self.container}
+        if self.runsOn in (self.LOCAL, self.SSH) and self.runInContainer: return {"container": self.container}
         return {"partition": self.partition, "container": self.container} if self.runsOn == self.SHERLOCK else {}
 
     # =====================================================================
     def _toolOptions(self):
         """What the runner's tool calls also take: for a cluster, the container (whose tools they are)."""
-        return {"container": self.container} if self.runsOn in self.CLUSTERS or (self.runsOn == self.SSH and self.runInContainer) else {}
+        return {"container": self.container} if self.runsOn in self.CLUSTERS or self.runInContainer and self.runsOn in (self.LOCAL, self.SSH) else {}
 
     # =====================================================================
     def _checkWith(self):
@@ -4683,7 +4782,7 @@ class pglActionRunnerSettings(pglTraitSettings):
     def verify(self, ask=None):
         """Check where runs run is ready for them, printing what was found (see the runner's verify()). Returns whether it is ready."""
         settingsName = self._checkWith()
-        if self.runsOn == self.LOCAL: return pglActionRunnerLocal.verify(settingsName)
+        if self._inOwnEnvironment(): return pglActionRunnerLocal.verify(settingsName)
         return self.runnerClass().verify(self.runnerHost(settingsName), settingsName, **self._checkOptions())
 
     ################################################################
@@ -4987,7 +5086,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         before it started (databaseKey: let runs log in to the database's server; condaPrefix: where Miniforge goes, over SSH without a
         container). Nothing is asked here (no one can answer): what needs permission and was not given it is not done. Returns whether it is ready."""
         settingsName = self._checkWith()
-        if self.runsOn == self.LOCAL: return pglActionRunnerLocal.setup(settingsName)
+        if self._inOwnEnvironment(): return pglActionRunnerLocal.setup(settingsName)
         options = {"databaseKey": bool(databaseKey)}
         if self.runnerClass() is pglActionRunnerSSH: options["condaPrefix"] = condaPrefix
         return self.runnerClass().setup(self.runnerHost(settingsName), settingsName, ask=lambda *question: None, **options, **self._checkOptions())
@@ -5015,7 +5114,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         it): a list of report dicts (available, status, version, location, diagnostic, isDefault, checkedAt, ...); [] when none is configured.
         On another computer, read over SSH with the runs' environment there (Setup makes it). Raises if it cannot be read."""
         toolClass = self._toolClass(toolName)
-        if self.runsOn == self.LOCAL: return toolClass.status(printOutput=False)
+        if self._inOwnEnvironment(): return toolClass.status(printOutput=False)
         host, commit, _ = self._toolTarget()
         code = ("import json; from pgl.pglExternalTools import pglExternalTool; tool = pglExternalTool.registeredTools().get(" + repr(toolName) + "); "
                 "print('PGLJSON ' + json.dumps(None if tool is None else tool.status(printOutput=False), default=str))")
@@ -5044,7 +5143,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         read in one go (one SSH call on another computer). Raises if they cannot be read."""
         from .pglExternalTools import pglExternalTool
         tools = pglExternalTool.registeredTools()
-        if self.runsOn == self.LOCAL:
+        if self._inOwnEnvironment():
             states = {}
             for name, tool in tools.items():
                 try: states[name] = self._toolState(tool.status(printOutput=False))
@@ -5086,7 +5185,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         what it finds. Returns whether its default installation is available."""
         toolClass = self._toolClass(toolName)
         label = toolClass.toolLabel or toolName
-        if self.runsOn == self.LOCAL:
+        if self._inOwnEnvironment():
             pglMessages.print(f"Checking {label} on this computer …")
             toolClass.validate(verbose=True)
             return any(report.get("available") and report.get("isDefault") for report in toolClass.status(printOutput=False))
@@ -5108,7 +5207,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         or the tool's own install() run there), showing its output. Then verify it. Returns whether its default installation is available."""
         toolClass = self._toolClass(toolName)
         label = toolClass.toolLabel or toolName
-        if self.runsOn == self.LOCAL:
+        if self._inOwnEnvironment():
             pglMessages.print(f"Installing {label} on this computer …")
             self._installHere(toolClass, ask)
             return self.verifyTool(toolName)
@@ -5150,7 +5249,7 @@ class pglActionRunnerSettings(pglTraitSettings):
         that computer's). Returns whether they changed."""
         import tempfile
         toolClass = self._toolClass(toolName)
-        if self.runsOn == self.LOCAL:
+        if self._inOwnEnvironment():
             before = toolClass._readToolSettings(toolClass._toolSettingsPath())
             toolClass.configure()
             return toolClass._readToolSettings(toolClass._toolSettingsPath()) != before
