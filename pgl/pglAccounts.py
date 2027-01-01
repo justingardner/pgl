@@ -177,9 +177,9 @@ class pglAccounts:
     QA_PERMISSIONS = {"firstPass": "qa", "issue": "qa", "complete": "qaManage", "cleared": "qaManage"}
     # what each permission lets an account do, for lists and the Accounts page
     PERMISSION_DESCRIPTIONS = {
-        "view": "Read sessions, datasets, pipelines, plans and runs",
-        "edit": "Save sessions, datasets, plans and pipelines, and start runs",
-        "remove": "Delete, restore or remove sessions and datasets, and delete pipelines and plans",
+        "view": "Read sessions, datasets, pipelines, plans, studies and runs",
+        "edit": "Save sessions, datasets, plans, studies and pipelines, enroll subjects in studies, and start runs",
+        "remove": "Delete, restore or remove sessions and datasets, and delete pipelines, plans and studies",
         "qa": "Mark a session's QA done, or report an issue",
         "qaManage": "Pass a session's QA, or clear its flags",
         "accounts": "Create and change accounts and groups, and reset passwords",

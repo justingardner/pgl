@@ -202,7 +202,7 @@ class pglSettingsManager:
         # the default settings. Settings passed in are used as they are (passedSettings)
         # the subject to run (Run waits until it is set)
         if subjectID is not None and not pglSubjectID.isValid(subjectID):
-            pglMessages.warning(f"subjectID {subjectID!r} is not of the form sNNNN (the letter s and four digits, e.g. s0123). Pass one like that, or leave it out to set it in the dialog.")
+            pglMessages.warning(f"{pglSubjectID.formatProblem(subjectID)} Pass one like that, or leave it out to set it in the dialog.")
             return
         subjectID = subjectID or ""
 
@@ -5768,20 +5768,90 @@ class pglUploadSessions(pglTraitSettings):
 ################################################################
 class pglSubjectID(pglTraitSettings):
     """
-    The ID of the subject pgl.launcher() runs, edited with its subjectID button:
-    sNNNN, the letter s followed by four digits (e.g. s0123)
+    The ID of a subject: a prefix followed by a number of digits, e.g.
+    s0123. A study sets the form of its subjects' IDs (pglStudy:
+    subjectIDPrefix and subjectIDDigits); without one it is s and 4 digits
+    (DEFAULT_PREFIX, DEFAULT_DIGITS). Edited with pgl.launcher()'s subjectID
+    button and when a subject is enrolled in a study
+    (pglStudy.enrollSubject), in a field of that form; isValid checks an ID
+    has it, and everything that checks subject IDs does so through it.
+
+    Example:
+        pglSubjectID.isValid("s0123")
+        pglSubjectID.isValid("nsd005", prefix="nsd", digits=3)
+        editor = pglSubjectID(subjectIDPrefix="nsd", subjectIDDigits=3)
     """
+    DEFAULT_PREFIX, DEFAULT_DIGITS = "s", 4
     dialogTitle = "Subject ID"
-    subjectID = Unicode("", pattern=r"s[0-9]{4}", patternHint="sNNNN, e.g. s0123", initialFocus=True, startText="s", traitDisplayName="subjectID", help="ID of the subject: the letter s followed by four digits, e.g. s0123")
+    # its pattern follows subjectIDPrefix and subjectIDDigits (see __init__)
+    subjectID = Unicode("", initialFocus=True, traitDisplayName="subjectID", help="ID of the subject")
+    subjectIDPrefix = Unicode(DEFAULT_PREFIX, visible=False, help="The letters the ID starts with, before its digits (a study's subjectIDPrefix)")
+    subjectIDDigits = Int(DEFAULT_DIGITS, visible=False, help="How many digits follow the prefix (a study's subjectIDDigits)")
+
+    # ================================================================
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.takeForm()
+
+    # ================================================================
+    @observe("subjectIDPrefix", "subjectIDDigits")
+    def _formChanged(self, change):
+        """A new form: the field takes it (also when it is made from JSON, as the dialog's own program makes it: the form is set after __init__)."""
+        self.takeForm()
+
+    # ================================================================
+    def takeForm(self):
+        """The subjectID field takes the form of subjectIDPrefix and subjectIDDigits, starting with the prefix."""
+        prefix, digits, value = self.subjectIDPrefix, self.subjectIDDigits, self.subjectID
+        form, example = self.formatText(prefix, digits), self.example(prefix, digits)
+        self.add_traits(subjectID=Unicode("", pattern=self.pattern(prefix, digits), patternHint=f"{form}, e.g. {example}", initialFocus=True, startText=prefix, traitDisplayName="subjectID",
+                                          help=f"ID of the subject: {self.formatText(prefix, digits, long=True)}, e.g. {example}"))
+        self.subjectID = value
 
     # ================================================================
     @classmethod
-    def isValid(cls, subjectID):
+    def _format(cls, prefix=None, digits=None):
+        """(prefix, digits), the defaults for those not given."""
+        return (cls.DEFAULT_PREFIX if prefix is None else str(prefix)), (cls.DEFAULT_DIGITS if digits is None else int(digits))
+
+    # ================================================================
+    @classmethod
+    def pattern(cls, prefix=None, digits=None):
+        """The regular expression a subject ID of this form matches (the prefix, then the digits)."""
+        import re
+        prefix, digits = cls._format(prefix, digits)
+        return re.escape(prefix) + f"[0-9]{{{digits}}}"
+
+    # ================================================================
+    @classmethod
+    def formatText(cls, prefix=None, digits=None, long=False):
+        """The form of a subject ID, e.g. "sNNNN", or (long) "s followed by 4 digits"."""
+        prefix, digits = cls._format(prefix, digits)
+        if long: return (f"{prefix} followed by " if prefix else "") + f"{digits} digit{'s' if digits != 1 else ''}"
+        return prefix + "N" * digits
+
+    # ================================================================
+    @classmethod
+    def example(cls, prefix=None, digits=None):
+        """A subject ID of this form, e.g. s0123."""
+        prefix, digits = cls._format(prefix, digits)
+        return prefix + "0123"[-digits:].rjust(digits, "0")
+
+    # ================================================================
+    @classmethod
+    def isValid(cls, subjectID, prefix=None, digits=None):
         """
-        Whether subjectID has the form the dialog accepts (the pattern of the subjectID trait)
+        Whether subjectID has the form of subject IDs: prefix followed by digits digits (s and 4 if not given)
         """
         import re
-        return isinstance(subjectID, str) and re.fullmatch(cls.class_traits()["subjectID"].metadata["pattern"], subjectID) is not None
+        return isinstance(subjectID, str) and re.fullmatch(cls.pattern(prefix, digits), subjectID) is not None
+
+    # ================================================================
+    @classmethod
+    def formatProblem(cls, subjectID, prefix=None, digits=None):
+        """Why subjectID is not of this form (what happened first, then what the form is), or None if it is."""
+        if cls.isValid(subjectID, prefix, digits): return None
+        return f"{subjectID!r} is not a subject ID of the form {cls.formatText(prefix, digits)}.\n\nSubject IDs here are {cls.formatText(prefix, digits, long=True)}, e.g. {cls.example(prefix, digits)}."
 
 
 ################################################################

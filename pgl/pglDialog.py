@@ -1134,6 +1134,9 @@ class _pglTraitsDialog(QDialog):
     grayed; unchecked, the edits are dropped, the trait is None and the box shows
     method()'s command again.
 
+    A text trait with lines=N (and none of the metadata above) is a box N lines
+    tall to type text in, wrapped to its width (e.g. notes).
+
     A text trait with statusFunction="method" is a read-only status box (lines=3
     lines tall by default): method() runs in a background thread when the dialog
     opens, again whenever a trait named in statusOn changes, and after a button
@@ -1690,6 +1693,10 @@ class _pglTraitsDialog(QDialog):
         # Unicode with button, including path fields with an action
         elif isinstance(trait, Unicode) and trait.metadata.get("hasSetButton", False):
             self._addTextWithSetButton(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
+
+        # text typed in a box several lines tall (lines=N), e.g. notes
+        elif isinstance(trait, Unicode) and trait.metadata.get("lines"):
+            self._addTextBox(traitName, trait, current, helpText, settingsObject, layout, settingsKey)
 
         # Unicode / Path
         elif isinstance(trait, Unicode):
@@ -3303,6 +3310,34 @@ class _pglTraitsDialog(QDialog):
 
         # Enabled/visible metadata applies to the entire row.
         self._register(traitName, trait, row, setter, layout, settingsKey)
+
+    # ================================================================
+    def _addTextBox(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
+        """Text typed in a box lines (metadata) lines tall, wrapped to its width (e.g. notes); a trait that allows None is None while it is empty."""
+        box = QPlainTextEdit()
+        box.setToolTip(helpText)
+        box.setPlainText(str(current) if current is not None else "")
+        box.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        box.setTabChangesFocus(True)
+        lines = int(trait.metadata.get("lines", 3))
+        box.setFixedHeight(int(box.fontMetrics().lineSpacing() * lines + 2 * box.document().documentMargin() + 10))
+        box.setStyleSheet("QPlainTextEdit { background-color: #2b2d31; color: #eaecef; border: 1px solid #3a3d42; border-radius: 6px; }"
+                          " QPlainTextEdit:disabled { background-color: #24272b; color: #9aa0a6; }")
+        allowNone = bool(getattr(trait, "allow_none", False))
+
+        def onChange():
+            if not self._updatingWidget:
+                text = box.toPlainText()
+                self._commit(settingsObject, traitName, None if allowNone and not text else text)
+        box.textChanged.connect(onChange)
+
+        def setter(value):
+            wasBlocked = box.blockSignals(True)
+            try:
+                if box.toPlainText() != (str(value) if value is not None else ""): box.setPlainText(str(value) if value is not None else "")
+            finally:
+                box.blockSignals(wasBlocked)
+        self._register(traitName, trait, box, setter, layout, settingsKey, fullWidth=bool(trait.metadata.get("fullWidth", False)))
 
     # ================================================================
     def _addStatusBox(self, traitName, trait, current, helpText, settingsObject, layout=None, settingsKey=None):
