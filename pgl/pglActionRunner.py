@@ -4086,7 +4086,8 @@ exit 0
             key, _, value = line.partition("=")
             if key == "job": jobs.append(value.split("|"))
             elif key == "space": spaces.append(value.split("|"))
-            elif key == "quota": quota.append(value)
+            # sh_quota colours its bars with terminal codes (ESC[1m, ESC[38;5;2m, ...) even when not printing to a terminal
+            elif key == "quota": quota.append(re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", value))
             elif key: facts[key] = value.strip()
         size, notices, lines = cls._bytesText, [], []
         partition, place = facts.get("partition") or partition or "?", cls._clusterName(host)
