@@ -559,11 +559,13 @@ class _pglRunOutputDialog(QDialog):
     finished = Signal(object, str)
 
     # ================================================================
-    def __init__(self, parent, title, function, notice=None, resultLabels=None, onFinished=None, closeCancels=False, closeAsks=True):
+    def __init__(self, parent, title, function, notice=None, resultLabels=None, onFinished=None, closeCancels=False, closeAsks=True, windowTitle=None):
         super().__init__(parent)
         from PySide6.QtWidgets import QPlainTextEdit
         from PySide6.QtGui import QFontDatabase
-        self.setWindowTitle(title)
+        # windowTitle: its title bar's (and its questions'), e.g. "Setup: luxardo"; title (e.g. "Setup") is what its messages call it
+        self.windowName = windowTitle or title
+        self.setWindowTitle(self.windowName)
         self.resize(760, 480)
         self.setStyleSheet(parent.styleSheet() if parent is not None else "")
         layout = QVBoxLayout(self)
@@ -592,6 +594,8 @@ class _pglRunOutputDialog(QDialog):
         self.copyButton.clicked.connect(self._copyOutput)
         row.addWidget(self.copyButton)
         # Dismiss when closing it only stops showing it (closeAsks False, e.g. Setup, which goes on in a process of its own): it is just a message
+        # replaced: closed because another such window opens from the same dialog (see _pglTraitsDialog's run buttons), so the dialog stays beside it
+        self.replaced = False
         self.closeButton = QPushButton("Close" if closeAsks else "Dismiss")
         if not closeAsks: self.closeButton.setToolTip(f"Stop showing this window. {title} goes on in a process of its own; its button shows this window again while it runs")
         self.closeButton.setAutoDefault(False)
@@ -698,7 +702,7 @@ class _pglRunOutputDialog(QDialog):
     # ================================================================
     def _question(self, text):
         """Ask a yes or no question in a message box in front of this window (kept on top like it). Returns whether the answer was yes."""
-        box = QMessageBox(QMessageBox.Icon.Question, self.title, text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        box = QMessageBox(QMessageBox.Icon.Question, self.windowName, text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
         box.setDefaultButton(QMessageBox.StandardButton.No)
         if self.onTop: box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
         self.raise_()
@@ -769,7 +773,7 @@ class _pglRunOutputDialog(QDialog):
         from PySide6.QtWidgets import QPlainTextEdit
         from PySide6.QtGui import QFontDatabase
         dialog = QDialog(self)
-        dialog.setWindowTitle(self.title)
+        dialog.setWindowTitle(self.windowName)
         dialog.setStyleSheet(self.styleSheet())
         layout = QVBoxLayout(dialog)
         heading = QLabel(title)
@@ -876,7 +880,7 @@ class _pglRunOutputDialog(QDialog):
         Returns the folder (as typed; blank is the one offered), or None if declined."""
         from PySide6.QtWidgets import QLineEdit
         dialog = QDialog(self)
-        dialog.setWindowTitle(self.title)
+        dialog.setWindowTitle(self.windowName)
         dialog.setStyleSheet(self.styleSheet())
         dialog.setPalette(_pglTraitsDialog._darkPalette())
         dialog.setMinimumWidth(560)
@@ -958,7 +962,7 @@ class _pglRunOutputDialog(QDialog):
         super().closeEvent(event)
         # the last of these windows beside the dialog closed: the dialog slides back to the middle of the screen
         owner = self.parentWidget().window() if self.parentWidget() is not None else None
-        if owner is not None and owner.isVisible() and not any(window is not self and window.isVisible() for window in owner.findChildren(_pglRunOutputDialog)):
+        if owner is not None and not self.replaced and owner.isVisible() and not any(window is not self and window.isVisible() for window in owner.findChildren(_pglRunOutputDialog)):
             screenRect = owner.screen().availableGeometry()
             _pglSlideWindow(owner, screenRect.left() + (screenRect.width() - owner.frameGeometry().width()) // 2, owner)
 
@@ -1103,7 +1107,10 @@ class _pglTraitsDialog(QDialog):
     closing that window while it runs does not ask first, e.g. for something that
     goes on anyway). labelFunction="method" labels an action button as that method
     of the settings says, asked every few seconds (e.g. Setup says Show setup while
-    one runs). An action button
+    one runs). titleFunction="method" titles a runFunction button's window as that
+    method of the settings says, given the button's name (e.g. "Setup: luxardo").
+    Only one such window is open at a time: pressing another of these buttons closes
+    it first. An action button
     with clickFunction="method" calls that method of the settings (with no
     arguments) and leaves the dialog open, e.g. to open another dialog from it
     (if it returns True, it changed the settings, which are then shown again).
@@ -3015,11 +3022,25 @@ class _pglTraitsDialog(QDialog):
                 if not callable(method):
                     pglMessages.warning(f"Button {traitName}: runFunction {runFunction} is not a method of {type(owner).__name__}. Add that method, or remove runFunction.")
                     return
+                # one such window at a time: pressing Setup closes Verify's window, and Verify Setup's (one still running asks first, unless
+                # closing it only stops showing it, as for Setup; answered no, the new one does not open). Replaced, it leaves the dialog where it is
+                for other in self.findChildren(_pglRunOutputDialog):
+                    if not other.isVisible(): continue
+                    other.replaced = True
+                    if not other.close():
+                        other.replaced = False
+                        return
                 # resultLabels (ok, failed): what the line at the bottom says, in green or red, when it is done
                 labels = trait.metadata.get("resultLabels")
-                # (titled with the button's own name, whatever its label says now, e.g. Show setup; closeAsks False: closing it just stops showing it)
-                window = _pglRunOutputDialog(self, trait.metadata.get("traitDisplayName", traitName), method, resultLabels=tuple(labels) if labels else None,
-                                             closeAsks=bool(trait.metadata.get("closeAsks", True)))
+                # (called by the button's own name, whatever its label says now, e.g. Show setup; titleFunction: its window's title, naming
+                # what it is for, e.g. "Setup: luxardo"; closeAsks False: closing it just stops showing it)
+                name, windowTitle = trait.metadata.get("traitDisplayName", traitName), None
+                titleMethod = getattr(owner, trait.metadata.get("titleFunction") or "", None)
+                if callable(titleMethod):
+                    try: windowTitle = titleMethod(name)
+                    except Exception: windowTitle = None
+                window = _pglRunOutputDialog(self, name, method, resultLabels=tuple(labels) if labels else None,
+                                             closeAsks=bool(trait.metadata.get("closeAsks", True)), windowTitle=windowTitle)
                 window.setAttribute(Qt.WA_DeleteOnClose)
                 # what it did (e.g. installing something) can change what a status box shows, and a button's label
                 window.finished.connect(lambda *values: (self._refreshStatusBoxes(), self._refreshButtonLabels()))

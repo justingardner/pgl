@@ -4368,8 +4368,8 @@ class pglActionRunnerSettings(pglTraitSettings):
     loginPull = Bool(False, traitDisplayName="Download containers on the login node", contingentOn="runsOn", contingentValues=[SLURM], contingentHide=True, help="Setup downloads the container on the login node instead of in a batch job: for clusters whose compute nodes cannot reach the internet. Leave it off where they can, as login nodes are not for heavy work")
     # the database Verify and Setup check with (and, for SSH with no computer given, whose server runs run on); runs use the database they are started from
     databaseSettings = Unicode("", section="Verify and Setup", choicesFunction="databaseSettingsChoices", choicesOn=["runsOn"], traitDisplayName="Database", help="The database Verify and Setup check runs can reach from there: its server and files (and, for Sherlock, that a run can log in to it). For another computer or a cluster, only a database reached over SSH (databasePath ssh://...) can be reached, so only those are listed. For SSH with no Computer given, runs run on this database's server. Runs themselves always use the database they are started from")
-    verifyButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="verify", resultLabels=["Ready for runs", "Not ready for runs: press Setup to fix what it can"], traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
-    setupButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="setup", resultLabels=["Ready for runs", "Still not ready for runs: see the red lines above"], labelFunction="setupButtonLabel", closeAsks=False, traitDisplayName="Setup", help="Make or install what runs need there, then Verify, in a window that shows what it does. It runs in a process of its own, so closing the window or the database viewer does not stop it; while it runs, this button says Show setup and shows it again")
+    verifyButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="verify", titleFunction="runWindowTitle", resultLabels=["Ready for runs", "Not ready for runs: press Setup to fix what it can"], traitDisplayName="Verify", help="Check this place is ready for runs, in a window that shows what it finds and what to do about anything missing")
+    setupButton = Bool(False, isButton=True, fieldWidth=True, buttonStyle="field", runFunction="setup", titleFunction="runWindowTitle", resultLabels=["Ready for runs", "Still not ready for runs: see the red lines above"], labelFunction="setupButtonLabel", closeAsks=False, traitDisplayName="Setup", help="Make or install what runs need there, then Verify, in a window that shows what it does. It runs in a process of its own, so closing the window or the database viewer does not stop it; while it runs, this button says Show setup and shows it again")
 
     # =====================================================================
     @classmethod
@@ -4725,6 +4725,14 @@ class pglActionRunnerSettings(pglTraitSettings):
         if self.runsOn == self.LOCAL and self.runInContainer: return pglActionRunnerLocalContainer
         if self.runsOn == self.SSH and self.runInContainer: return pglActionRunnerSSHContainer
         return {self.LOCAL: pglActionRunnerLocal, self.SSH: pglActionRunnerSSH, self.SHERLOCK: pglActionRunnerSherlock, self.SLURM: pglActionRunnerSlurm}[self.runsOn]
+
+    # =====================================================================
+    def runWindowTitle(self, action):
+        """The title of Verify's or Setup's window (action: "Verify" or "Setup"), naming these settings, and this computer when runs run
+        here, e.g. "Setup: luxardo" or "Verify: clunker (this computer)"."""
+        name = self.name.strip() or "runner"
+        if self.runsOn != self.LOCAL: return f"{action}: {name}"
+        return f"{action}: this computer" if name.lower() == "this computer" else f"{action}: {name} (this computer)"
 
     # =====================================================================
     def _inOwnEnvironment(self):
