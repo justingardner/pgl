@@ -12806,15 +12806,14 @@ class pglDatabaseViewer(QDialog):
     # =====================================================================
     def plannedSessions(self, study):
         """The sessions each subject of a study (study: its getStudies record) is to run, in order: (session plan record, which of its sessions
-        (from 1), how many it has) each; as many of each of its study plan's session plans as it asks for (sessionCountsShown)."""
+        (from 1), how many it has) each; as many of each of its study plan's session plans as it asks for (sessionCountsShown), in the order
+        pglStudy.getPlannedSessions gives them (pglStudyPlan.sessionSequence), with the run orders as shown here."""
+        from .pglPlan import pglStudyPlan
         plan = self.planRecord(study["studyPlanID"])
         if plan is None or plan["kind"] != "study": return []
         counts, _ = self.sessionCountsShown(plan)
-        sessions = []
-        for name, nSessions in zip(plan["members"], counts):
-            record = self.planRecordNamed(name, plan["planID"])
-            if record is not None: sessions += [(record, repeat, nSessions) for repeat in range(1, nSessions + 1)]
-        return sessions
+        records = [self.planRecordNamed(name, plan["planID"]) for name in plan["members"]]
+        return [(records[position], repeat, nRepeats) for position, repeat, nRepeats in pglStudyPlan.sessionSequence(counts) if records[position] is not None]
 
     # =====================================================================
     @staticmethod

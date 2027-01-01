@@ -587,6 +587,21 @@ class pglStudyPlan(pglPlan):
         return max(1, math.ceil(runs / max(1, runsPerSession)))
 
     # =====================================================================
+    @staticmethod
+    def sessionSequence(counts):
+        """
+        The sessions a subject runs, in order, from how many of each session
+        plan there are (counts, one per sessionPlans: getSessionCounts): a
+        (position, repeat, nRepeats) per session, position the session plan's
+        (from 0), repeat which of its sessions (from 1) of nRepeats.
+        pglStudy.getPlannedSessions and the database viewer both list them here.
+
+        Example:
+            pglStudyPlan.sessionSequence([1, 2])   # [(0, 1, 1), (1, 1, 2), (1, 2, 2)]
+        """
+        return [(position, repeat, count) for position, count in enumerate(counts or []) for repeat in range(1, int(count) + 1)]
+
+    # =====================================================================
     def setSessionTarget(self, position, count, *, runPlan=None, runOrder=None, blockSize=None):
         """
         Set how many sessions of the session plan at position (from 0) a

@@ -43,6 +43,8 @@ class pglStudy(pglTraitSettings):
         study.enrollSubject("vw001")
         study = pglStudy.loadStudy("vwfa pilot")
         study.print()
+        study.getPlannedSessions()              # the sessions every subject runs, in order
+        study.getNextPlannedSession("vw001")    # the one vw001 runs next (what the launcher runs)
     """
     name = Unicode("", pattern=r"\s*\S.*", patternHint="a name for the study", initialFocus=True, traitDisplayName="Study name", help="Name of the study: unique among studies")
     studyPlan = Unicode("", choicesFunction="getStudyPlanChoices", traitDisplayName="Study plan", help="The study plan the study follows: the sessions each of its subjects runs")
@@ -231,10 +233,11 @@ class pglStudy(pglTraitSettings):
         settingsName = settingsName or getattr(self, "_settingsName", None)
         enrolled = pglDatabase.enrollSubject(self.studyID, subjectID, settings=settings, settingsName=settingsName)
         if enrolled is not None:
-            # its subjects as they are now (others may have enrolled some meanwhile)
-            records = pglDatabase.getStudies(settings=settings, settingsName=settingsName) or []
-            record = next((record for record in records if record["studyID"] == self.studyID), None)
-            if record is not None: self.subjects, self.sessions = list(record["subjects"]), list(record["sessions"])
+            # its subjects as they are now (others may have enrolled some meanwhile); as they were if they can't be read
+            try:
+                self._readSubjectsAndSessions(settings=settings, settingsName=settingsName)
+            except Exception:
+                pass
         return enrolled
 
     # =====================================================================
@@ -250,6 +253,105 @@ class pglStudy(pglTraitSettings):
             pglMessages.warning(f"Study {self.name!r} is not saved yet, so it has no study plan to load.\n\nSave it (saveStudy()) first, or load the plan by name with pglStudyPlan.loadPlan({self.studyPlan!r}).")
             return None
         return pglDatabase.loadPlan(uuid.UUID(self.studyPlanUUID), kind="study", settings=settings, settingsName=settingsName or getattr(self, "_settingsName", None))
+
+    # =====================================================================
+    def getPlannedSessions(self, subjectID=None, *, settings=None, settingsName=None):
+        """
+        The sessions each subject of the study runs, in order: as many of each
+        session plan of its study plan as it asks for (pglStudyPlan.getSessionCounts,
+        with the run orders as saved), each a pglPlannedSession. Every subject
+        runs the same ones.
+
+        With subjectID (a subject enrolled in the study), each also says
+        which of the study's sessions the subject ran for it (sessionID, None
+        for one not run yet): the subject's sessions in the study, in the
+        order they were added to it, are taken as their planned sessions in
+        order (a session's subject is read by pglDatabase.getSessionMetadata).
+
+        Returns:
+            list of pglPlannedSession: [] (with a warning) if they can't be worked out
+
+        Example:
+            study = pglStudy.loadStudy("vwfa pilot")
+            for session in study.getPlannedSessions(): session.print()
+        """
+        try:
+            return self._plannedSessions(subjectID, settings=settings, settingsName=settingsName or getattr(self, "_settingsName", None))
+        except Exception as error:
+            pglMessages.warning(f"The planned sessions of study {self.name!r} could not be worked out.\n\n{pglMessages.formatError(error)}")
+            return []
+
+    # =====================================================================
+    def getNextPlannedSession(self, subjectID, *, settings=None, settingsName=None):
+        """
+        The next session subject subjectID (enrolled in the study) is to run:
+        the first of their planned sessions (getPlannedSessions) they have not
+        run yet, a pglPlannedSession. What the launcher runs.
+
+        Returns:
+            pglPlannedSession: the next session, or None if they have run them
+            all (said so), or it can't be worked out (with a warning)
+
+        Example:
+            study = pglStudy.loadStudy("vwfa pilot")
+            session = study.getNextPlannedSession("vw001")
+            session.print()
+        """
+        if not subjectID:
+            pglMessages.warning(f"Say which subject of study {self.name!r} to find the next session of.\n\nGive their subject ID, e.g. getNextPlannedSession({pglSubjectID.example(self.subjectIDPrefix, self.subjectIDDigits)!r}).")
+            return None
+        try:
+            sessions = self._plannedSessions(subjectID, settings=settings, settingsName=settingsName or getattr(self, "_settingsName", None))
+        except Exception as error:
+            pglMessages.warning(f"The next session of subject {subjectID} in study {self.name!r} could not be worked out.\n\n{pglMessages.formatError(error)}")
+            return None
+        if not sessions:
+            pglMessages.warning(f"Study {self.name!r} has no sessions to run: its study plan {self.studyPlan!r} has no session plans.\n\nAdd session plans to it (in the database viewer's Study plans view).")
+            return None
+        upcoming = next((session for session in sessions if session.sessionID is None), None)
+        if upcoming is None: pglMessages.print(f"Subject {subjectID} has run all {len(sessions)} session{'s' if len(sessions) != 1 else ''} of study {self.name!r}.")
+        return upcoming
+
+    # =====================================================================
+    def _plannedSessions(self, subjectID, *, settings=None, settingsName=None):
+        """getPlannedSessions, raising when they can't be worked out (after a warning, for what loads its own)."""
+        from .pglDatabase import pglDatabase
+        from .pglPlan import pglStudyPlan
+        if subjectID is not None:
+            self._readSubjectsAndSessions(settings=settings, settingsName=settingsName)
+            if subjectID not in self.getSubjectIDs():
+                enrolled = ", ".join(self.getSubjectIDs()) or "none yet"
+                raise ValueError(f"Subject {subjectID} is not enrolled in study {self.name!r} (enrolled: {enrolled}).\n\nEnroll them first (enrollSubject({subjectID!r})).")
+        if not self.studyPlanUUID: raise ValueError(f"Study {self.name!r} is not saved yet, so it has no planned sessions.\n\nSave it (saveStudy()) first.")
+        studyPlan = self.getStudyPlan(settings=settings, settingsName=settingsName)
+        if studyPlan is None: raise RuntimeError(f"Its study plan {self.studyPlan!r} could not be loaded.")
+        counts = studyPlan.getSessionCounts(settings=settings, settingsName=settingsName)
+        if not counts and studyPlan.getMembers(): raise RuntimeError(f"How many sessions study plan {studyPlan.name!r} asks for could not be read.")
+        sessionPlans = studyPlan.loadMembers(settings=settings, settingsName=settingsName)
+        missing = [name for name, plan in zip(studyPlan.getMembers(), sessionPlans) if plan is None]
+        if missing: raise RuntimeError(f"Session plan{'s' if len(missing) != 1 else ''} {', '.join(repr(name) for name in missing)} of study plan {studyPlan.name!r} could not be loaded.")
+        sequence = pglStudyPlan.sessionSequence(counts)
+        # the subject's sessions in the study, in the order they were added, as their planned sessions in order
+        ran = []
+        if subjectID is not None:
+            for session in self.sessions:
+                metadata = pglDatabase.getSessionMetadata(session["sessionID"], settings=settings, settingsName=settingsName)
+                if metadata is None: raise RuntimeError(f"The subject of session {session['sessionID']} could not be read.")
+                if subjectID in metadata["subjectID"]: ran.append(session["sessionID"])
+        return [pglPlannedSession(self.name, sessionPlans[position], number=index + 1, nSessions=len(sequence), position=position, repeat=repeat, nRepeats=nRepeats,
+                                  subjectID=subjectID, sessionID=ran[index] if index < len(ran) else None)
+                for index, (position, repeat, nRepeats) in enumerate(sequence)]
+
+    # =====================================================================
+    def _readSubjectsAndSessions(self, *, settings=None, settingsName=None):
+        """Read its enrolled subjects and sessions again from the database (others may have changed them since it was loaded). Raises if they can't be."""
+        from .pglDatabase import pglDatabase
+        if self.studyID is None: raise ValueError(f"Study {self.name!r} is not saved yet, so it has no subjects or sessions.\n\nSave it (saveStudy()) and enroll its subjects first.")
+        records = pglDatabase.getStudies(settings=settings, settingsName=settingsName)
+        if records is None: raise RuntimeError("The studies could not be read.")
+        record = next((record for record in records if record["studyID"] == self.studyID), None)
+        if record is None: raise RuntimeError(f"Study {self.name!r} is no longer in the database.")
+        self.subjects, self.sessions = list(record["subjects"]), list(record["sessions"])
 
     # =====================================================================
     def deleteStudy(self, *, settings=None, settingsName=None):
@@ -287,4 +389,52 @@ class pglStudy(pglTraitSettings):
         """Print the study: its study plan, target, notes, who made it, and its enrolled subjects and sessions (summaryRows)."""
         pglMessages.printHeader(f"Study {self.name}" if self.name else "Study (no name yet)")
         for label, value in self.summaryRows()[1:]: pglMessages.print(f"{label}: {value}")
+        return True
+
+
+#################################################################
+# pglPlannedSession: one of the sessions a study's subjects run
+#################################################################
+class pglPlannedSession:
+    """
+    One of the sessions each subject of a study runs (pglStudy.getPlannedSessions,
+    getNextPlannedSession): its session plan (sessionPlan, a pglSessionPlan),
+    which session of the study it is (number, from 1, of nSessions), where its
+    session plan is in the study plan (position, from 0) and which of that
+    session plan's sessions it is (repeat, from 1, of nRepeats). For a
+    subject (subjectID), the session they ran for it (sessionID), or None if
+    they have not yet.
+
+    Example:
+        session = pglStudy.loadStudy("vwfa pilot").getNextPlannedSession("vw001")
+        session.getRunOrder()   # the run plan of each of its runs
+        session.print()
+    """
+
+    # =====================================================================
+    def __init__(self, study, sessionPlan, *, number, nSessions, position, repeat, nRepeats, subjectID=None, sessionID=None):
+        self.study, self.sessionPlan = study, sessionPlan
+        self.number, self.nSessions, self.position, self.repeat, self.nRepeats = number, nSessions, position, repeat, nRepeats
+        self.subjectID, self.sessionID = subjectID, sessionID
+
+    # =====================================================================
+    def getRunOrder(self):
+        """The run plan of each of its runs, by name ("" for a run not chosen yet): its session plan's run order (pglSessionPlan.getRunOrder)."""
+        return self.sessionPlan.getRunOrder()
+
+    # =====================================================================
+    def __repr__(self):
+        return f"pglPlannedSession(study={self.study!r}, session {self.number} of {self.nSessions}: {self.sessionPlan.name!r} {self.repeat} of {self.nRepeats})"
+
+    # =====================================================================
+    def print(self):
+        """Print which session it is, its session plan and its runs, and for a subject whether they have run it."""
+        pglMessages.printHeader(f"Session {self.number} of {self.nSessions}: {self.sessionPlan.name}")
+        pglMessages.print(f"Study: {self.study}")
+        pglMessages.print(f"Session plan: {self.sessionPlan.name} (session {self.repeat} of {self.nRepeats} of it)")
+        runs = self.getRunOrder()
+        pglMessages.print(f"Runs: {len(runs)}")
+        for index, name in enumerate(runs): pglMessages.print(f"  {index + 1}: {name or '(not chosen yet)'}")
+        if self.subjectID is not None:
+            pglMessages.print(f"Subject {self.subjectID}: " + (f"ran it as session {self.sessionID}" if self.sessionID is not None else "not run yet"))
         return True
