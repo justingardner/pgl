@@ -602,7 +602,7 @@ class _pglRunOutputDialog(QDialog):
         self.closeButton.clicked.connect(self.close)
         row.addWidget(self.closeButton)
         layout.addLayout(row)
-        self.title, self.running, self.placed, self.ownerAnimation = title, True, False, None
+        self.title, self.running, self.placed, self.ownerAnimations = title, True, False, []
         self.resultLabels, self.onFinished, self.rejected = resultLabels, onFinished, False
         self.closeCancels, self.cancelled, self.closeAsks = closeCancels, False, closeAsks
         # the output's width in its font's columns, and an emoji's (for pglMessages), and the output not yet colored (a line not ended)
@@ -685,16 +685,26 @@ class _pglRunOutputDialog(QDialog):
     # ================================================================
     def _placeBeside(self, parent):
         """Slide parent's window to the right edge of its screen, and fill the screen to its left at that window's top and height (so
-        the two show as one height), as wide as there is room (not wider than 1.6 times the screen's height, on large screens)."""
+        the two show as one height), as wide as there is room but at most twice that window's width. A window that is itself beside
+        another (a tool's dialog beside the External tools list: _pglTraitsDialog._openBeside) slides over with it, that one at the
+        right edge and it to its left."""
         if parent is None: return
         owner = parent.window()
         screen = owner.screen() or self.screen()
         if screen is None: return
         gap, screenRect, ownerRect = 8, screen.availableGeometry(), owner.frameGeometry()
-        ownerLeft = screenRect.right() + 1 - ownerRect.width()
-        self.ownerAnimation = _pglSlideWindow(owner, ownerLeft, owner)
+        # the windows to the right of this one, from the owner to the rightmost (the one it is beside, and so on)
+        row = [owner]
+        while isinstance(getattr(row[-1], "_besideOf", None), QWidget) and row[-1]._besideOf.isVisible(): row.append(row[-1]._besideOf)
+        right = screenRect.right() + 1
+        self.ownerAnimations = []
+        for window in reversed(row):
+            right -= window.frameGeometry().width()
+            self.ownerAnimations.append(_pglSlideWindow(window, right, window))
+            right -= gap
+        ownerLeft = right + gap
         frameWidth, frameHeight = self.frameGeometry().width() - self.width(), self.frameGeometry().height() - self.height()
-        width = min(max(0, ownerLeft - screenRect.left() - gap), int(1.6 * screenRect.height()))
+        width = min(max(0, ownerLeft - screenRect.left() - gap), 2 * ownerRect.width())
         minimum = self.minimumSizeHint().expandedTo(self.minimumSize())
         self.resize(max(minimum.width(), 400, width - frameWidth), max(minimum.height(), ownerRect.height() - frameHeight))
         self.move(max(screenRect.left(), ownerLeft - gap - self.frameGeometry().width()), ownerRect.top())
@@ -963,8 +973,12 @@ class _pglRunOutputDialog(QDialog):
         # the last of these windows beside the dialog closed: the dialog slides back to the middle of the screen
         owner = self.parentWidget().window() if self.parentWidget() is not None else None
         if owner is not None and not self.replaced and owner.isVisible() and not any(window is not self and window.isVisible() for window in owner.findChildren(_pglRunOutputDialog)):
-            screenRect = owner.screen().availableGeometry()
-            _pglSlideWindow(owner, screenRect.left() + (screenRect.width() - owner.frameGeometry().width()) // 2, owner)
+            # (a dialog beside another, e.g. a tool's beside the External tools list, goes back beside it: the two across the middle)
+            besideOf = getattr(owner, "_besideOf", None)
+            if isinstance(besideOf, _pglTraitsDialog) and besideOf.isVisible(): besideOf._arrangeBeside(owner, slide=True)
+            else:
+                screenRect = owner.screen().availableGeometry()
+                _pglSlideWindow(owner, screenRect.left() + (screenRect.width() - owner.frameGeometry().width()) // 2, owner)
 
 
 class _pglFocusHint(QObject):
@@ -1116,6 +1130,10 @@ class _pglTraitsDialog(QDialog):
     with clickFunction="method" calls that method of the settings (with no
     arguments) and leaves the dialog open, e.g. to open another dialog from it
     (if it returns True, it changed the settings, which are then shown again).
+    With opensBeside=True too, the method returns settings to show in a dialog
+    beside this one, as wide as it, on its left (this one sliding over; one at
+    a time: another such button replaces it), e.g. a tool's dialog from the
+    External tools list; closed, this one slides back (_openBeside).
     Settings with okButtonLabel (e.g. "Run") show it on the OK button. A List of
     numbers with textList=True is typed as text, e.g. "4, 5, 6" (blank: None,
     shown as its patternHint). A List of numbers with dimensions=["width",
@@ -1195,6 +1213,9 @@ class _pglTraitsDialog(QDialog):
             # status boxes (statusFunction metadata, see _addStatusBox) and buttons colored by a state (stateFunction metadata, see
             # _addActionButton), filled by checks run in background threads (_runStatusBox)
             self._statusBoxes = []
+            # what those checks must have someone do now (pglMessages.attention, e.g. approve a Duo push as they log in), shown in front of
+            # this dialog (made in the GUI thread as the first check starts); the dialog shown beside this one (_openBeside) and its slide
+            self._statusAttention, self._besideDialog, self._besideAnimation = None, None, None
             # the control with initialFocus=True metadata, focused when the dialog opens (see showEvent)
             self._initialFocusWidget = None
 
@@ -3034,6 +3055,11 @@ class _pglTraitsDialog(QDialog):
                 if not callable(method):
                     pglMessages.warning(f"Button {traitName}: clickFunction {clickFunction} is not a method of {type(owner).__name__}. Add that method, or remove clickFunction.")
                     return
+                # opensBeside: it gives settings to show in a dialog beside this one
+                if trait.metadata.get("opensBeside"):
+                    shown = method()
+                    if shown is not None: self._openBeside(shown)
+                    return
                 # True: it changed these settings (e.g. reloaded their presets after editing them): show them again
                 if method() is True: self._reshowSelections()
                 self._refreshContingencies()
@@ -3398,6 +3424,58 @@ class _pglTraitsDialog(QDialog):
         for entry in self._statusBoxes: self._runStatusBox(entry)
 
     # ================================================================
+    def _openBeside(self, settings):
+        """Show settings (what a clickFunction button with opensBeside=True gives, e.g. a tool's dialog from the External tools list) in a
+        dialog beside this one: on its left, as wide as it, the two side by side across the middle of the screen (_arrangeBeside). One at
+        a time: another replaces it, the two staying where they are. Closed, this one slides back to the middle, and its status boxes and
+        colored buttons are checked again (what was done there can change them)."""
+        import shiboken6
+        previous = self._besideDialog
+        if previous is not None and shiboken6.isValid(previous) and previous.isVisible():
+            previous._besideReplaced = True
+            previous.close()
+        dialog = _pglTraitsDialog(settings, parent=self, title=getattr(settings, "dialogTitle", None) or "Settings")
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog._besideOf, dialog._besideReplaced = self, False
+        dialog.finished.connect(lambda _result, dialog=dialog: self._besideClosed(dialog))
+        self._besideDialog = dialog
+        # placed once shown (showing a dialog first places it over this one), and again once it has fitted itself to its contents (which
+        # keeps its place: keepPosition, not centering it)
+        dialog.keepPosition = True
+        dialog.show()
+        self._arrangeBeside(dialog)
+        QTimer.singleShot(0, self, lambda: shiboken6.isValid(dialog) and dialog.isVisible() and self._arrangeBeside(dialog))
+        dialog.raise_(); dialog.activateWindow()
+
+    # ================================================================
+    def _arrangeBeside(self, dialog, slide=False):
+        """Place dialog (_openBeside) on the left of this one, as wide as it and at its top, the two side by side across the middle of
+        the screen (this one sliding over to make room). slide: dialog slides there too (it is back from the right edge, where a window
+        of what one of its buttons runs put it: _pglRunOutputDialog), rather than being put there as it opens."""
+        screen = self.screen() or dialog.screen()
+        if screen is None: return
+        gap, screenRect = 8, screen.availableGeometry()
+        if not slide: dialog.resize(max(self.width(), dialog.minimumSizeHint().width()), dialog.height())
+        width, ownWidth = dialog.frameGeometry().width(), self.frameGeometry().width()
+        left = screenRect.left() + max(0, (screenRect.width() - width - gap - ownWidth) // 2)
+        ownLeft = min(left + width + gap, screenRect.right() + 1 - ownWidth)
+        self._besideAnimation = _pglSlideWindow(self, ownLeft, self)
+        dialogLeft = max(screenRect.left(), ownLeft - gap - width)
+        if slide: dialog._besideAnimation = _pglSlideWindow(dialog, dialogLeft, dialog)
+        else: dialog.move(dialogLeft, self.frameGeometry().top())
+
+    # ================================================================
+    def _besideClosed(self, dialog):
+        """The dialog beside this one (_openBeside) closed: unless another replaced it, this one slides back to the middle of the screen;
+        its status boxes and colored buttons are checked again."""
+        if self._besideDialog is dialog: self._besideDialog = None
+        if getattr(dialog, "_besideReplaced", False): return
+        if self.isVisible():
+            screenRect = (self.screen() or dialog.screen()).availableGeometry()
+            self._besideAnimation = _pglSlideWindow(self, screenRect.left() + (screenRect.width() - self.frameGeometry().width()) // 2, self)
+        self._refreshStatusBoxes()
+
+    # ================================================================
     def _runStatusBox(self, entry):
         """Run a status box's statusFunction (or a button's stateFunction) in a background thread; its text (or state) comes back
         through _onButtonCheck. A newer run supersedes one still running."""
@@ -3427,10 +3505,15 @@ class _pglTraitsDialog(QDialog):
         if "stateButton" in entry:
             entry["pending"] = True
             self._refreshCheckingCombos()
+        if self._statusAttention is None: self._statusAttention = _pglAttentionBox(self, self.windowTitle() or "Settings")
+        attention = self._statusAttention
 
         def check():
+            # a check that logs in (e.g. to Sherlock) says to approve Duo in a dialog in front of this one, as Verify's window does
+            pglMessages.setAttentionHandler(attention.handler)
             try: result = method()
             except Exception as error: result = f"Could not check: {type(error).__name__}: {error}"
+            finally: pglMessages.setAttentionHandler(None)
             try:
                 if isValid(signal): signal.finished.emit(entry, generation, result)
             except RuntimeError:

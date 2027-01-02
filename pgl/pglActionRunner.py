@@ -5157,6 +5157,10 @@ class pglActionRunnerSettings(pglTraitSettings):
         read in one go (one SSH call on another computer). Raises if they cannot be read."""
         from .pglExternalTools import pglExternalTool
         tools = pglExternalTool.registeredTools()
+        # in a container: what the container has, with no login (checking that they work there is Verify's)
+        if self._toolsInContainer():
+            has = self.runnerClass().containerTools(self.container)
+            return {name: self._containerToolState(name, has) for name in tools}
         if self._inOwnEnvironment():
             states = {}
             for name, tool in tools.items():
@@ -5171,9 +5175,31 @@ class pglActionRunnerSettings(pglTraitSettings):
         return {name: self._toolState(reports[name]) if name in reports else ("none", missing) for name in tools}
 
     # =====================================================================
+    def _toolsInContainer(self):
+        """Whether runs run in a container (Sherlock, Slurm, or Run in a container), whose external tools come with it: then what it has
+        is read from the containers' listing here (containerTools), with no login, and nothing is installed or configured there."""
+        return not self._inOwnEnvironment() and not self.runnerClass().INSTALLS_TOOLS
+
+    # =====================================================================
+    def _containerToolState(self, toolName, has=None):
+        """A tool's state on a runner whose tools come with its container (_toolsInContainer), as the External tools list colors it:
+        ("good", ...) in the container chosen, ("none", ...) not, with what to do (_toolAdvice)."""
+        runnerClass = self.runnerClass()
+        if has is None: has = runnerClass.containerTools(self.container)
+        if toolName in has: return "good", f"In the {self.container} container (Verify checks that it runs there)"
+        return "none", f"Not in the {self.container} container. " + runnerClass._toolAdvice(toolName, {"container": self.container})
+
+    # =====================================================================
     def toolStatusText(self, toolName):
-        """A few lines saying an external tool's status where runs run (toolReports): its default installation's status, version and location."""
+        """A few lines saying an external tool's status where runs run (toolReports): its default installation's status, version and
+        location; on a runner whose tools come with its container (_toolsInContainer), whether the container has it, with no login."""
         from datetime import datetime
+        if self._toolsInContainer():
+            label, runnerClass = self._toolClass(toolName).toolLabel or toolName, self.runnerClass()
+            if toolName in runnerClass.containerTools(self.container):
+                return (f"{label} on {self.name}: in the {self.container} container.\n\n"
+                        f"Runs there use the container's {label}, so nothing is installed there. Verify logs in and checks that it runs.")
+            return f"{label} on {self.name}: not in the {self.container} container.\n\n" + runnerClass._toolAdvice(toolName, {"container": self.container})
         try:
             reports = self.toolReports(toolName)
         except Exception as error:
@@ -5225,11 +5251,15 @@ class pglActionRunnerSettings(pglTraitSettings):
             pglMessages.print(f"Installing {label} on this computer …")
             self._installHere(toolClass, ask)
             return self.verifyTool(toolName)
-        host, commit, facts = self._toolTarget()
         runnerClass = self.runnerClass()
-        if not runnerClass.INSTALLS_TOOLS:
-            pglMessages.warning(f"{label} is not installed on {host}: tools there come with what runs run in. {runnerClass._toolAdvice(toolName, facts)}")
+        # (said with no login: the container's tools are listed here)
+        if self._toolsInContainer():
+            where = self.runnerHost(self._checkWith(), warn=False) or self.name
+            pglMessages.warning(f"{label} was not installed on {where}: tools there come with the {self.container} container.\n\n"
+                                + (f"It is in that container already; Verify checks that it runs there." if toolName in runnerClass.containerTools(self.container)
+                                   else runnerClass._toolAdvice(toolName, {"container": self.container})))
             return False
+        host, commit, facts = self._toolTarget()
         install = runnerClass._toolInstaller(toolName, facts)
         if install is None:
             # the tool's own install(), answering yes to the questions it asks (they were asked here, once)
@@ -5267,6 +5297,12 @@ class pglActionRunnerSettings(pglTraitSettings):
             before = toolClass._readToolSettings(toolClass._toolSettingsPath())
             toolClass.configure()
             return toolClass._readToolSettings(toolClass._toolSettingsPath()) != before
+        # (said with no login: a container's tools are set up as it is built)
+        if self._toolsInContainer():
+            label = toolClass.toolLabel or toolName
+            pglMessages.warning(f"{label} has no settings to configure on {self.name}: tools there come with the {self.container} container, set up as it is built.\n\n"
+                                "Verify checks that it runs there; Container, in the runner's settings, chooses another container.")
+            return False
         host, commit, _ = self._toolTarget()
         runnerClass = self.runnerClass()
         code = "import json; from pgl.pglExternalTools import pglExternalTool as tool; print('PGLJSON ' + json.dumps(tool._readToolSettings(tool._toolSettingsPath()), default=str))"
@@ -5826,9 +5862,10 @@ class _pglExternalToolsListBase(pglTraitSettings):
 
     # =====================================================================
     def _openTool(self, toolName):
-        """A tool's dialog on the action runner chosen; then its state is read again (what was done there can change it)."""
-        pglExternalToolSettings.open(toolName, self._runnerName())
+        """A tool's dialog on the action runner chosen, for the list's button to show beside the list (its opensBeside); the states are
+        read again when it closes (the list's buttons are colored again then, and what was done in it can change them)."""
         with self._statesLock: self._statesRead = None
+        return pglExternalToolSettings(toolName=toolName, runnerName=_externalToolsRunner(self._runnerName()).name)
 
 
 # =========================================================================
@@ -5843,8 +5880,9 @@ def _externalToolsListClass():
                  "runner": List(Unicode(), default_value=[], fullWidth=True, checkingFormat="{} (checking status…)", traitDisplayName="Action runner", help="Where the tools are installed, configured and verified: one of the action runners (this computer, another computer over SSH, or a Slurm cluster such as Sherlock; Action runners in the database viewer edits them)")}
     for name, tool in pglExternalTool.registeredTools().items():
         label = tool.toolLabel or name
-        namespace[f"{name}Button"] = Bool(False, isButton=True, clickFunction=f"open_{name}", stateFunction=f"state_{name}", stateOn=["runner"], traitDisplayName=label,
-                                          help=f"{label} on the action runner chosen: its status, and Install, Configure and Verify there. Green: installed and verified; yellow: installed but not verified; gray: not installed")
+        namespace[f"{name}Button"] = Bool(False, isButton=True, clickFunction=f"open_{name}", opensBeside=True, stateFunction=f"state_{name}", stateOn=["runner"], traitDisplayName=label,
+                                          help=f"{label} on the action runner chosen: its status, and Install, Configure and Verify there, in a dialog beside this one. Green: installed and verified "
+                                               "(on a runner whose tools come with its container, such as Sherlock: in that container); yellow: installed but not verified; gray: not installed")
         namespace[f"open_{name}"] = (lambda self, name=name: self._openTool(name))
         namespace[f"state_{name}"] = (lambda self, name=name: self._toolStateOf(name))
     return type("pglExternalToolsList", (_pglExternalToolsListBase,), namespace)
