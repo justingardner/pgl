@@ -140,10 +140,58 @@ class _TraitsDisplayBridge:
         pending.replace(self.directory / "frame.json")
 
 
+################################################################
+# A live dialog's link to its caller in another process (pglDialogs.liveDialog)
+################################################################
+class _LiveChannel:
+    """
+    The dialog's side of pglDialogs.liveDialog, through files in directory: a button pressed writes its settings to request.json;
+    the caller answers with the settings to show next (reply.json) or a close file. Each is saved whole (pglSerialize.save writes
+    beside it, then renames), so neither side reads half a file. The dialog closes too if the caller's process goes away.
+    """
+    # how often the answer is looked for (ms)
+    pollMilliseconds = 50
+
+    # ========================================================================
+    def __init__(self, dialog, directory):
+        self.dialog, self.directory = dialog, Path(directory)
+        self.parentID = os.getppid()
+        # (looking all the time, so the caller can close it whenever, e.g. as it is interrupted)
+        self.timer = QTimer(dialog)
+        self.timer.setInterval(self.pollMilliseconds)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start()
+
+    # ========================================================================
+    def __call__(self, settings):
+        """The dialog's liveHandler: pass on the settings with the button pressed (the answer comes to poll)."""
+        if not settings.save(self.directory / "request.json"): raise OSError(f"could not write {self.directory / 'request.json'} (see the message above)")
+
+    # ========================================================================
+    def poll(self):
+        """Give the dialog the caller's answer once it has come (liveReply), or close it if the caller says so or has gone."""
+        reply, close = self.directory / "reply.json", self.directory / "close"
+        if self.dialog._liveWaiting and reply.exists():
+            settings = pglSerialize.load(reply)
+            reply.unlink(missing_ok=True)
+            self.dialog.liveReply(settings)
+        elif close.exists() or os.getppid() != self.parentID:
+            self.timer.stop()
+            if self.dialog._liveWaiting: self.dialog.liveReply(None)
+            else: self.dialog.reject()
+
+
 # ========================================================================
 def main():
     """Open either a serialized settings dialog or a portable tool editor."""
 
+    # a dialog open until Close (pglDialogs.liveDialog): --live inFile outFile channelDirectory [width]
+    if len(sys.argv) > 4 and sys.argv[1] == "--live":
+        desktopApp = _pglDesktopApp.current()
+        if desktopApp is not None:
+            desktopApp.prepare()
+            desktopApp.apply(QApplication(sys.argv), secondary=True)
+        return runDialog(sys.argv[2], sys.argv[3], int(sys.argv[5]) if len(sys.argv) > 5 else None, live=sys.argv[4])
     # settings shown for viewing only (pglDialogs.traitsDialog(readOnly=True)): --read-only inFile [width]
     if len(sys.argv) > 1 and sys.argv[1] == "--read-only": return runReadOnly(*sys.argv[2:])
     # the keyboard access steps (pglDialogs.accessibilityDialog): exits 0 once given and continued, 1 if cancelled
@@ -267,13 +315,20 @@ def runAccessibility(atStart=False):
 
 
 # =====================================================================
-def runDialog(inFile, outFile, requestedWidth=None, *, toolMode=False):
+def runDialog(inFile, outFile, requestedWidth=None, *, toolMode=False, live=None):
     """Show the dialog for the settings saved in inFile, saving the edited settings to outFile.
 
     Returns 0 (OK: outFile written), 1 (Cancel) or 2 (the remote display
     failed). Runs in this process, creating the QApplication if there is
     none: main() for pglDialogs.traitsDialog's own process, or a desktop app
     such as PGL Launcher, which shows its dialogs itself.
+
+    live: a dialog open until Close (pglDialogs.liveDialog), whose buttons
+    ask the caller what to show next: the directory of its link with the
+    caller's process (_LiveChannel), or in this process, a function called
+    with the settings as a button is pressed, giving the settings to show
+    next or None to close. On Close, the settings as they are then are saved
+    to outFile and it returns 0.
     """
     document = None
 
@@ -315,6 +370,19 @@ def runDialog(inFile, outFile, requestedWidth=None, *, toolMode=False):
         else:
             dlg.resize(max(requestedWidth, dlg.minimumWidth()), dlg.height())
 
+    # a live dialog: its buttons ask the caller (in another process through files, or in this one directly) what to show next
+    if callable(live):
+        # =====================================================================
+        def askCaller(settings):
+            # as the caller's process gets them: saved and loaded again (without the dialog's own state)
+            request = Path(outFile).parent / "request.json"
+            settings.save(request)
+            shown = pglSerialize.load(request)
+            request.unlink(missing_ok=True)
+            dlg.liveReply(live(shown))
+        dlg.liveHandler = askCaller
+    elif live is not None: dlg.liveHandler = _LiveChannel(dlg, live)
+
     bridgeDirectory = os.environ.get("PGL_DIALOG_FRAME_DIRECTORY")
     bridge = _TraitsDisplayBridge(app, dlg, Path(bridgeDirectory)) if bridgeDirectory else None
 
@@ -341,6 +409,10 @@ def runDialog(inFile, outFile, requestedWidth=None, *, toolMode=False):
             positions.sync()
         if bridge is not None and bridge.failed:
             return 2
+        # a live dialog ends only with Close: what it shows then goes back to the caller
+        if live is not None:
+            dlg.settings.save(outFile)
+            return 0
         if result != QDialog.Accepted:
             return 1
 

@@ -339,7 +339,7 @@ class pglStudy(pglTraitSettings):
                 if metadata is None: raise RuntimeError(f"The subject of session {session['sessionID']} could not be read.")
                 if subjectID in metadata["subjectID"]: ran.append(session["sessionID"])
         return [pglPlannedSession(self.name, sessionPlans[position], number=index + 1, nSessions=len(sequence), position=position, repeat=repeat, nRepeats=nRepeats,
-                                  subjectID=subjectID, sessionID=ran[index] if index < len(ran) else None)
+                                  subjectID=subjectID, sessionID=ran[index] if index < len(ran) else None, settings=settings, settingsName=settingsName)
                 for index, (position, repeat, nRepeats) in enumerate(sequence)]
 
     # =====================================================================
@@ -403,24 +403,179 @@ class pglPlannedSession:
     session plan is in the study plan (position, from 0) and which of that
     session plan's sessions it is (repeat, from 1, of nRepeats). For a
     subject (subjectID), the session they ran for it (sessionID), or None if
-    they have not yet.
+    they have not yet. getRuns gives its runs, each with the run plan it
+    runs (what the launcher lists and runs); beginRun and endRun run one,
+    a block random run plan's with the run plan its runner chooses then.
 
     Example:
         session = pglStudy.loadStudy("vwfa pilot").getNextPlannedSession("vw001")
         session.getRunOrder()   # the run plan of each of its runs
+        session.getRuns()       # its runs, a block random run plan's each with the run plan its runner would choose
+        run = session.beginRun(0)
+        ...                     # run it, saving run.runner with it if it has one (pglExperiment.addBlockRunner)
+        session.endRun(True)
         session.print()
     """
 
     # =====================================================================
-    def __init__(self, study, sessionPlan, *, number, nSessions, position, repeat, nRepeats, subjectID=None, sessionID=None):
+    def __init__(self, study, sessionPlan, *, number, nSessions, position, repeat, nRepeats, subjectID=None, sessionID=None, settings=None, settingsName=None):
         self.study, self.sessionPlan = study, sessionPlan
         self.number, self.nSessions, self.position, self.repeat, self.nRepeats = number, nSessions, position, repeat, nRepeats
         self.subjectID, self.sessionID = subjectID, sessionID
+        # the database its plans are loaded from, and those loaded (getRuns), by name
+        self._database = (settings, settingsName)
+        self._runPlans, self._blockMembers = None, {}
+        # each block's runner (getBlockRunner), by the block's name, as the runs run so far left it; where the subject's runs are saved
+        # (dataPath of each of this computer's settings, where loadRunner looks for their last run of a block), found when first needed
+        self._runners, self.dataPaths = {}, None
+        # the runs run through so far (endRun), by index: the run plan each ran; and the run begun, until it ends (beginRun)
+        self.runsDone, self._running = {}, None
 
     # =====================================================================
     def getRunOrder(self):
         """The run plan of each of its runs, by name ("" for a run not chosen yet): its session plan's run order (pglSessionPlan.getRunOrder)."""
         return self.sessionPlan.getRunOrder()
+
+    # =====================================================================
+    def getRuns(self, nextRun=None):
+        """
+        Its runs, in order, each a pglPlannedRun (index from 0) with the run
+        plan it runs: the one its run order names, or for a block random run
+        plan the one its runner would choose (getBlockRunner: the block's
+        runs not yet run take its next choices, in order). nextRun: the run
+        to run next (e.g. one chosen out of order), which takes its block's
+        next choice, the block's other runs the choices after it, as
+        beginRun would. A run already run through (endRun) has the run plan
+        it ran, and says so (done). The plans are loaded from the database
+        once, and kept.
+
+        Returns:
+            list of pglPlannedRun: [] (with a warning) if they can't be worked out
+
+        Example:
+            for run in session.getRuns(): print(run.getLabel(), run.getSettingsName())
+        """
+        try:
+            return self._runs(nextRun)
+        except Exception as error:
+            pglMessages.warning(f"The runs of session {self.number} ({self.sessionPlan.name}) of study {self.study!r} could not be worked out.\n\n{pglMessages.formatError(error)}")
+            return []
+
+    # =====================================================================
+    def _runs(self, nextRun=None):
+        """getRuns, raising when they can't be worked out."""
+        import copy
+        from .pglPlan import pglBlockRandomRunPlan
+        self._loadPlans()
+        # what each block's runner would choose next, from copies of them (so they are not advanced)
+        upcoming = {}
+        order, runs = self.getRunOrder(), []
+        # (the run to run next first, so it takes its block's next choice; listed in order after)
+        indices = list(range(len(order)))
+        if isinstance(nextRun, int) and 0 <= nextRun < len(order): indices.insert(0, indices.pop(nextRun))
+        for index in indices:
+            name = order[index]
+            plan = self._runPlans.get(name) if name else None
+            if index in self.runsDone:
+                ran = self.runsDone[index]
+                block = plan if isinstance(plan, pglBlockRandomRunPlan) else None
+                member = self._blockMembers.get(name, {}).get(ran) if block is not None else plan
+                runs.append(pglPlannedRun(index, name, member, block=block, sessionPlan=self.sessionPlan, done=True))
+            elif not name: runs.append(pglPlannedRun(index, name, sessionPlan=self.sessionPlan, problem=f"Run {index} of session plan {self.sessionPlan.name!r} has no run plan chosen yet: choose one in its run order (in the database viewer's Study plans view)."))
+            elif plan is None: runs.append(pglPlannedRun(index, name, sessionPlan=self.sessionPlan, problem=f"Run plan {name!r} of run {index} could not be loaded from the database."))
+            elif isinstance(plan, pglBlockRandomRunPlan):
+                if name not in upcoming: upcoming[name] = copy.deepcopy(self.getBlockRunner(name))
+                runs.append(self._blockRun(index, name, plan, upcoming[name]))
+            else: runs.append(pglPlannedRun(index, name, plan, sessionPlan=self.sessionPlan))
+        return sorted(runs, key=lambda run: run.index)
+
+    # =====================================================================
+    def _loadPlans(self):
+        """Load its run plans (and the run plans of its blocks) from the database, once."""
+        from .pglPlan import pglBlockRandomRunPlan
+        settings, settingsName = self._database
+        if self._runPlans is not None: return
+        plans = self.sessionPlan.loadMembers(settings=settings, settingsName=settingsName)
+        self._runPlans = {name: plan for name, plan in zip(self.sessionPlan.getMembers(), plans) if plan is not None}
+        for name, plan in self._runPlans.items():
+            if isinstance(plan, pglBlockRandomRunPlan): self._blockMembers[name] = {member.name: member for member in plan.loadMembers(settings=settings, settingsName=settingsName) if member is not None}
+
+    # =====================================================================
+    def _blockRun(self, index, name, block, runner):
+        """Run index of block (named name), with the run plan runner chooses next (advancing it): a pglPlannedRun, its runner runner."""
+        chosen = runner.get()[runner.settings.name] if block.getMembers() else None
+        member = self._blockMembers.get(name, {}).get(chosen) if chosen else None
+        if chosen is None: problem = f"Block random run plan {name!r} of run {index} has no run plans to choose among: choose them in its Edit… (in the database viewer)."
+        elif member is None: problem = f"Run plan {chosen!r}, chosen by block {name!r} for run {index}, could not be loaded from the database."
+        else: problem = ""
+        return pglPlannedRun(index, name, member, block=block, runner=runner, sessionPlan=self.sessionPlan, problem=problem)
+
+    # =====================================================================
+    def getBlockRunner(self, blockName):
+        """
+        The runner of block blockName (a block random run plan of its run
+        order): a pglParameter over the block's run plans, continued from
+        where the subject's last run of it left it (pglBlockRandomRunPlan.loadRunner,
+        looking among the runs saved under dataPaths: the dataPath of each of
+        this computer's settings unless set), or new. Kept while this session
+        is used: its runs advance it (beginRun). None if it is not a block of
+        its run order.
+
+        Example:
+            session.getBlockRunner("bars or wedges").print()
+        """
+        from .pglPlan import pglBlockRandomRunPlan
+        self._loadPlans()
+        block = self._runPlans.get(blockName)
+        if not isinstance(block, pglBlockRandomRunPlan): return None
+        if blockName not in self._runners:
+            if self.dataPaths is None:
+                from .pglSettings import pglSettingsManager
+                self.dataPaths = [getattr(settings, "dataPath", "") for settings in pglSettingsManager.getSettings(returnSettingsList=True) or []]
+            self._runners[blockName] = block.loadRunner(self.subjectID, study=self.study, dataPaths=self.dataPaths)
+        return self._runners[blockName]
+
+    # =====================================================================
+    def beginRun(self, index):
+        """
+        Begin run index (from 0): its pglPlannedRun, with the run plan it
+        runs. A block random run plan's run has the one the block's runner
+        chooses now (advancing it): the run saves that runner (run.runner,
+        pglExperiment.addBlockRunner), so the subject's next run of the block
+        continues from it. endRun says how the run went.
+
+        Returns:
+            pglPlannedRun: the run (see its getProblem before running it), or None (with a warning) if there is no run index
+        """
+        import copy
+        runs = self.getRuns()
+        if not 0 <= index < len(runs):
+            pglMessages.warning(f"Session {self.number} ({self.sessionPlan.name}) has no run {index}: its runs are 0 to {len(runs) - 1}.")
+            return None
+        run = runs[index]
+        if run.block is not None and not run.done:
+            name = run.planName
+            runner = self.getBlockRunner(name)
+            # as it was, to go back to if the run does not run through (endRun)
+            self._running = (index, name, copy.deepcopy(runner), None)
+            run = self._blockRun(index, name, run.block, runner)
+        else: self._running = (index, None, None, None)
+        self._running = self._running[:3] + (run,)
+        return run
+
+    # =====================================================================
+    def endRun(self, finished):
+        """
+        End the run begun (beginRun). finished: it ran through (and was
+        saved): it counts as done, and a block's runner keeps the choice it
+        made. Otherwise (it failed, or was aborted) the runner goes back to
+        where it was, so its next run makes that choice again.
+        """
+        if self._running is None: return
+        index, name, before, run = self._running
+        self._running = None
+        if finished: self.runsDone[index] = run.runPlan.name if run is not None and run.runPlan is not None else run.planName
+        elif name is not None: self._runners[name] = before
 
     # =====================================================================
     def __repr__(self):
@@ -437,4 +592,85 @@ class pglPlannedSession:
         for index, name in enumerate(runs): pglMessages.print(f"  {index + 1}: {name or '(not chosen yet)'}")
         if self.subjectID is not None:
             pglMessages.print(f"Subject {self.subjectID}: " + (f"ran it as session {self.sessionID}" if self.sessionID is not None else "not run yet"))
+        return True
+
+
+#################################################################
+# pglPlannedRun: one run of a planned session
+#################################################################
+class pglPlannedRun:
+    """
+    One run of a planned session (pglPlannedSession.getRuns): its place in
+    the session (index, from 0), the plan its session plan's run order names
+    for it (planName: a run plan, or a block random run plan), and the run
+    plan it runs (runPlan: that one, or the run plan the block's runner
+    chose for it, block being the block and runner its runner, a
+    pglParameter, for the run to save). done: it has run through (in
+    pglPlannedSession.endRun). problem says why it can't be run ("" if it
+    can, as far as the plans go: getProblem also checks its task and
+    parameters).
+
+    Example:
+        run = session.getRuns()[0]
+        run.getLabel()          # "Run 0: bars left"
+        run.getSettingsName()   # the settings it runs with (its run plan's, its block's or its session plan's)
+        run.print()
+    """
+
+    # =====================================================================
+    def __init__(self, index, planName, runPlan=None, *, block=None, runner=None, sessionPlan=None, problem="", done=False):
+        self.index, self.planName, self.runPlan = index, planName, runPlan
+        self.block, self.runner, self.sessionPlan, self.problem, self.done = block, runner, sessionPlan, problem, done
+
+    # =====================================================================
+    def getLabel(self):
+        """
+        What the launcher calls it: "Run 0: bars left", for a block's run
+        the run plan chosen and then the block, "Run 2: wedges (bars or
+        wedges)", and "Run 3: (not chosen yet)" for one with no run plan;
+        one run through already ends " · done".
+        """
+        if not self.planName: return f"Run {self.index}: (not chosen yet)"
+        done = " · done" if self.done else ""
+        if self.block is not None and self.runPlan is not None: return f"Run {self.index}: {self.runPlan.name} ({self.block.name}){done}"
+        return f"Run {self.index}: {self.planName}{done}"
+
+    # =====================================================================
+    def getSettingsName(self):
+        """The settings it runs with (pglRunPlan.getSettingsName): its run plan's, else its block's, else its session plan's; "" if none says."""
+        if self.runPlan is None: return ""
+        return self.runPlan.getSettingsName(self.sessionPlan, block=self.block)
+
+    # =====================================================================
+    def getProblem(self):
+        """
+        Why it can't be run here, "" if it can: no run plan (or it could not
+        be loaded), a task this computer does not have, or task parameters
+        that must be set first (pglRunPlan.getMissingTaskParameters).
+        """
+        if self.problem: return self.problem
+        if self.runPlan is None: return f"Run {self.index} has no run plan."
+        plan = self.runPlan
+        if not plan.taskName: return f"Run plan {plan.name!r} (run {self.index}) has no task chosen.\n\nChoose one with its Edit… in the database viewer."
+        if plan.getTaskClass() is None: return f"Run plan {plan.name!r} (run {self.index}) runs task {plan.taskName}, which this computer does not have.\n\nRun it on a computer that has the task, or choose another run."
+        missing = plan.getMissingTaskParameters()
+        if missing: return (f"Run plan {plan.name!r} (run {self.index}) can't run: its task parameter{'s' if len(missing) != 1 else ''} {', '.join(missing)} {'are' if len(missing) != 1 else 'is'} not set.\n\n"
+                            "Set them with Edit task parameters… in the run plan's view in the database viewer.")
+        return ""
+
+    # =====================================================================
+    def __repr__(self):
+        return f"pglPlannedRun({self.getLabel()!r})"
+
+    # =====================================================================
+    def print(self):
+        """Print the run: its run plan (and the block that chose it), its task, the settings it runs with, and why it can't run, if it can't."""
+        pglMessages.printHeader(self.getLabel())
+        pglMessages.print(f"Run plan: {self.runPlan.name if self.runPlan is not None else '(none)'}")
+        if self.block is not None: pglMessages.print(f"Chosen by block: {self.block.name}" + (f" (random seed {self.runner.settings.randomSeed})" if self.runner is not None else ""))
+        if self.done: pglMessages.print("Run through already")
+        if self.runPlan is not None: pglMessages.print(f"Task: {self.runPlan.getTaskLabel()}")
+        pglMessages.print(f"Settings: {self.getSettingsName() or '(none chosen)'}")
+        problem = self.getProblem()
+        if problem: pglMessages.print(f"Can't run: {problem.splitlines()[0]}")
         return True

@@ -128,47 +128,92 @@ class pglSettingsManager:
 
     # ========================================================================
     @classmethod
-    def launcher(cls, taskName=None, settingsName=None, settings=None, subjectID=None, databaseName=None, **taskParameters):
+    def launcher(cls, taskName=None, settingsName=None, settings=None, subjectID=None, databaseName=None, study=None, **taskParameters):
         """
-        Open a dialog to choose a task and the settings to run it with, with
-        buttons for the other pgl dialogs (settings, display settings, eye tracker
-        and LabJack settings), the task's parameters, and Run. Each dialog runs
-        here, in this process, and this one reopens after it closes, until Close
-        is pressed. Tasks are listed by their readable taskName, and each run is
-        saved with the task as its experiment, under the camelCase taskName
-        (e.g. dataPath/barMappingTask/s0123/...). Under Database are a chooser
-        of the database to use, Database settings and Upload to database, which
-        turns green when that task (and
-        subject, if set) has runs that are not yet in the database (checked in
-        the background) and saves them as raw sessions.
+        Open a dialog to run an experiment: the sessions of a study, or one
+        task. At the top is the study to run, one of the studies in the
+        database chosen under Database (read as the launcher opens, logging
+        in to it if need be). With a study, Set subjectID (an ID of the
+        study's form, e.g. s0123) finds the subject's next session
+        (pglStudy.getNextPlannedSession) and lists its runs
+        (pglPlannedSession.getRuns) in the run dropdown, "Run 0: its run
+        plan" and so on, starting at the first; a run of a block random run
+        plan lists the run plan the block chose for it. The run shown sets
+        Settings to use to its run plan's settings (or, when it uses its
+        session's, its session plan's: pglPlannedRun.getSettingsName), and
+        Run ("Run n: its run plan") runs it, then moves on to the next run.
+        Another run can be chosen in the dropdown. A subject not enrolled in
+        the study can be enrolled then. With No study, choose a task and its
+        parameters to run instead.
+
+        Buttons open the other pgl dialogs (settings, display settings, eye
+        tracker and LabJack settings). Each dialog runs here, in this
+        process, while the launcher stays open (grayed until it closes), and
+        the launcher then shows what it changed, until Close is pressed. It remembers what was chosen (the study, task, settings and
+        database, in ~/.pgl/launcher.json) for the next time it opens. Tasks
+        are listed by their readable taskName, and each run is saved with the
+        task as its experiment, under the camelCase taskName (e.g.
+        dataPath/barMappingTask/s0123/...). Under Database are a chooser of
+        the database to use, Database settings and Upload to database, which
+        turns green when that task (and subject, if set) has runs that are
+        not yet in the database (checked in the background) and saves them
+        as raw sessions.
 
         Args:
             taskName (str or class, optional): the task to start with, by class name
                 (e.g. "pglNSDMiniTask") or the class itself; it can still be changed
-                in the dialog. None starts with the first task.
+                in the dialog. Giving one starts with No study (unless study is given).
+                None starts with the task chosen last.
             settingsName (str, optional): name of the saved settings to start with; it
-                can still be changed in the dialog. None starts with the default settings.
+                can still be changed in the dialog. None starts with those chosen last
+                (or the default settings).
             settings (pglSettings, optional): settings to start with, superseding
                 settingsName. They are used as they are (they need not be saved), until
                 the Settings dialog saves settings of the same name.
-            subjectID (str, optional): ID of the subject to run, sNNNN (the letter s and
-                four digits, e.g. s0123). None leaves it to be set with the subjectID
-                button, which Run waits for.
-            databaseName (str, optional): name of the saved database settings to upload
-                to, to start with; it can still be changed in the dialog. None starts
-                with the default database settings.
+            subjectID (str, optional): ID of the subject to run, of the study's form
+                (e.g. s0123; without a study, sNNNN: the letter s and four digits). None
+                leaves it to be set with the subjectID button, which Run waits for.
+            databaseName (str, optional): name of the saved database settings to use
+                (for the studies and uploads) to start with; it can still be changed in
+                the dialog. None starts with the one chosen last (or the default).
+            study (str, optional): name of the study to start with; "" starts with No
+                study. None starts with the study chosen last (No study if taskName is given).
             **taskParameters: arguments for that task's __init__, which start its
                 Task parameters (e.g. experimentFilePath="~/nsdmini"). They must be
                 arguments of the task and of the right type.
 
         Example:
+            pgl.launcher()
+            pgl.launcher(study="vwfa pilot", subjectID="vw001")
             pgl.launcher("pglNSDMiniTask", experimentFilePath="/Users/justin/proj/nsdmini", tr=1.51)
             pgl.launcher("pglNSDMiniTask", settingsName="7t", subjectID="s0123")
+        """
+        steps = cls._launcherSteps(taskName, settingsName, settings, subjectID, databaseName, study, taskParameters)
+        # (arguments that can't be used end it before the launcher opens, saying why)
+        try: first = next(steps)
+        except StopIteration: return
+        # =====================================================================
+        def onButton(pressed):
+            # what the launcher shows next, or None (closed) once the steps end
+            try: return steps.send(pressed)
+            except StopIteration: return None
+        pglDialogs.liveDialog(first, onButton, width=420)
+        steps.close()
+
+    # ========================================================================
+    @classmethod
+    def _launcherSteps(cls, taskName, settingsName, settings, subjectID, databaseName, study, taskParameters):
+        """
+        launcher(), a step for each button pressed: yields the launcher to show (pglLauncher), and is sent the launcher the dialog
+        shows then, with the button pressed (none as it is closed, which ends it), until it ends (closing the dialog).
         """
         from .pglExperiment import pglTask
         tasks = pglTask.getSubclasses()
         # each task's parameters as last edited, by task name
         edited = {}
+        # what was chosen the last time the launcher was open: study, task, settings and database
+        remembered = pglLauncher.loadChoices()
+        explicitTask = taskName is not None
 
         # the task to start with, and its parameters
         if taskName is not None:
@@ -195,20 +240,24 @@ class pglSettingsManager:
         elif taskParameters:
             pglMessages.warning(f"Task parameters ({', '.join(taskParameters)}) need a task. Pass taskName, e.g. pgl.launcher(\"pglNSDMiniTask\", ...).")
             return
+        # the task chosen last, if this computer still has it
+        elif remembered.get("task") in tasks: taskName = remembered["task"]
         # tasks in order of their readable names (the one asked for first)
         taskNames = ([taskName] if taskName else []) + sorted((name for name in tasks if name != taskName), key=lambda name: tasks[name].getTaskName().casefold())
+        # the study to start with ("" for No study): the one asked for, else the one chosen last (unless a task was asked for)
+        chosenStudy = study if study is not None else ("" if explicitTask else str(remembered.get("study") or ""))
+
+        # the subject to run (Run waits until it is set): checked against the study's form of subject IDs once the studies are read
+        if subjectID is not None and not isinstance(subjectID, str):
+            pglMessages.warning(f"subjectID must be text, e.g. \"s0123\", not {subjectID!r}.")
+            return
+        pendingSubjectID, subjectID = subjectID or "", ""
 
         # the settings to start with: the name of the settings chosen, or None to follow
         # the default settings. Settings passed in are used as they are (passedSettings)
-        # the subject to run (Run waits until it is set)
-        if subjectID is not None and not pglSubjectID.isValid(subjectID):
-            pglMessages.warning(f"{pglSubjectID.formatProblem(subjectID)} Pass one like that, or leave it out to set it in the dialog.")
-            return
-        subjectID = subjectID or ""
-
         passedSettings, chosenSettings, dropPassedIfSaved = None, None, False
 
-        # the database to upload to: the name of the database settings chosen, or None to follow the default
+        # the database to use (for the studies and uploads): the name of the database settings chosen, or None to follow the default
         from .pglDatabase import pglDatabase
         chosenDatabase = None
         if databaseName is not None:
@@ -217,6 +266,8 @@ class pglSettingsManager:
                 pglMessages.warning(f"There are no database settings named {databaseName}. Database settings: {', '.join(databaseNames) or '(none)'}. Pass one of those names, or set them up with pglDatabase.settings().")
                 return
             chosenDatabase = databaseName
+        # (the one chosen last counts only while it is still saved: see firstDatabase)
+        elif remembered.get("databaseName"): chosenDatabase = remembered["databaseName"]
         if settings is not None or settingsName is not None:
             startSettings = cls.getSettings(settingsName=settingsName, settings=settings)
             if startSettings is None:
@@ -224,6 +275,7 @@ class pglSettingsManager:
                 return
             if settings is not None: passedSettings = startSettings
             chosenSettings = startSettings.name
+        elif remembered.get("settingsName"): chosenSettings = remembered["settingsName"]
 
         # results of the upload check, kept from one launcher to the next (cleared after Run and Upload)
         uploadChecks = {}
@@ -231,6 +283,20 @@ class pglSettingsManager:
         upload = None
         from .pglStorage import pglStorage
         taskSaveNames = {name: pglStorage.makeCamelCaseName(taskClass.getTaskName()) for name, taskClass in tasks.items()}
+
+        # the studies of the database chosen (pglDatabase.getStudies records; None if they could not be read), read as the launcher opens and
+        # again when another database is chosen, and the database they are of (False until read)
+        studyRecords, studiesFrom = None, False
+
+        # =====================================================================
+        def studyRecord(name):
+            """The record of the study named name, among those read, or None."""
+            return next((record for record in studyRecords or [] if record["name"] == name), None) if name else None
+
+        # the subject's session in the study (a pglPlannedSession) and its runs (pglPlannedRun), the run the launcher is at (the next to run),
+        # the run chosen in its dropdown instead (None: that one), the run whose settings Settings to use was last set to, and whether the
+        # session needs to be found again (another study, database or subject)
+        session, runs, nextRun, chosenRun, settingsFor, findSession = None, [], 0, None, None, False
 
         while True:
             # saved settings (default first), reloaded each time since the Settings dialog can change them
@@ -240,14 +306,52 @@ class pglSettingsManager:
                 if dropPassedIfSaved and passedSettings.name in settingsByName: passedSettings = None
                 else: settingsByName[passedSettings.name] = passedSettings
             dropPassedIfSaved = False
-            firstSettings = chosenSettings if chosenSettings in settingsByName else next(iter(settingsByName), None)
-            settingsNames = ([firstSettings] if firstSettings is not None else []) + [name for name in settingsByName if name != firstSettings]
 
-            # a fresh launcher each time, so no button starts pressed, keeping the task and settings chosen
             # saved database settings (default first), reloaded each time since Database settings can change them
             databaseNames = [s.name for s in pglDatabase.getSettings(returnSettingsList=True) or []]
             firstDatabase = chosenDatabase if chosenDatabase in databaseNames else next(iter(databaseNames), None)
             databaseNames = ([firstDatabase] if firstDatabase is not None else []) + [name for name in databaseNames if name != firstDatabase]
+
+            # the studies of the database (as the launcher opens, or another database is chosen): the subject's session is found again in it
+            if studiesFrom is False or studiesFrom != firstDatabase:
+                studyRecords, studiesFrom, findSession = pglLauncher.readStudies(firstDatabase), firstDatabase, True
+            record = studyRecord(chosenStudy)
+            if chosenStudy and record is None:
+                if studyRecords is not None: pglMessages.warning(f"There is no study {chosenStudy!r} in database {firstDatabase}, so the launcher shows No study.\n\nChoose one of its studies at the top.", level=1)
+                chosenStudy, findSession = "", True
+
+            # a subjectID passed in: of the study's form of subject IDs (or sNNNN without a study)
+            if pendingSubjectID is not None:
+                prefix, digits = (record["subjectIDPrefix"], record["subjectIDDigits"]) if record is not None else (None, None)
+                if pendingSubjectID and not pglSubjectID.isValid(pendingSubjectID, prefix, digits):
+                    pglMessages.warning(f"{pglSubjectID.formatProblem(pendingSubjectID, prefix, digits)} Pass one like that, or leave it out to set it in the dialog.")
+                    return
+                subjectID, pendingSubjectID, findSession = pendingSubjectID, None, True
+
+            # with a study and a subject: the subject's next session and its runs (found again for another study, database or subject); a
+            # subject not enrolled in the study (or whose ID is not of its form) is dropped, saying so
+            if findSession:
+                session, runs, nextRun, chosenRun, settingsFor, findSession = None, [], 0, None, None, False
+                if record is not None and subjectID:
+                    found = pglLauncher.loadSubjectRuns(record, subjectID, databaseName=firstDatabase)
+                    if found is None: subjectID = ""
+                    else: session, runs = found
+
+            # the run shown: the one chosen in its dropdown, else the next to run (the last once all have run). A run newly shown sets
+            # Settings to use to the settings it runs with (pglPlannedRun.getSettingsName), which can still be changed there
+            inStudy, shown = record is not None, None
+            if inStudy and runs:
+                shown = chosenRun if chosenRun is not None and chosenRun < len(runs) else min(nextRun, len(runs) - 1)
+                # (a block's run shown takes the block's next choice, as it would when run: e.g. one chosen out of order)
+                runs = session.getRuns(nextRun=shown) or runs
+                if settingsFor != shown:
+                    settingsFor = shown
+                    wanted = runs[shown].getSettingsName()
+                    if wanted in settingsByName: chosenSettings = wanted
+                    elif wanted: pglMessages.warning(f"{runs[shown].getLabel()} runs with the settings {wanted!r}, which are not on this computer.\n\nChoose the settings to run it with in Settings to use (or make them with Settings).", level=1)
+
+            firstSettings = chosenSettings if chosenSettings in settingsByName else next(iter(settingsByName), None)
+            settingsNames = ([firstSettings] if firstSettings is not None else []) + [name for name in settingsByName if name != firstSettings]
 
             # while an upload runs, its button says so and follows it (checkUpload); once it has ended, check again
             if upload is not None and upload[0].poll() is not None:
@@ -255,8 +359,19 @@ class pglSettingsManager:
                 uploadChecks.clear()
                 upload = None
 
+            # a fresh launcher each time (the dialog shows its values), so no button is pressed, keeping what was chosen
             launcher = pglLauncher()
-            launcher.task = taskNames
+            launcher.studyNames = [entry["name"] for entry in studyRecords or []]
+            launcher.study = chosenStudy
+            launcher.inStudy = inStudy
+            launcher.runLabels = [run.getLabel() for run in runs]
+            launcher.hasRuns = bool(runs)
+            launcher.runChoice = str(shown) if shown is not None else ""
+            # without a study, Run waits only for the subjectID; with one, also for runs to run
+            launcher.runnable = bool(runs) or not inStudy
+            # (in a study, the task of the run shown, whose runs Upload to database looks for)
+            runTask = runs[shown].runPlan.taskName if shown is not None and runs[shown].runPlan is not None else None
+            launcher.task = [runTask] + [name for name in taskNames if name != runTask] if runTask in tasks else taskNames
             launcher.settingsName = settingsNames
             launcher.databaseName = databaseNames
             launcher.subjectID = subjectID
@@ -265,25 +380,70 @@ class pglSettingsManager:
             launcher.taskSaveNames = taskSaveNames
             launcher.uploadChecks = dict(uploadChecks)
             if upload is not None: launcher.uploadMarker, launcher.uploadKey = upload[0].marker, upload[1]
-            choice = pglDialogs.traitsDialog(launcher, width=420)
+            choice = yield launcher
             action = choice.getPressedButton() if isinstance(choice, pglLauncher) else None
+            if isinstance(choice, pglLauncher):
+                # keep the checks done in the dialog
+                uploadChecks.update(choice.uploadChecks)
+                # (the task dropdown is hidden in a study, where it is the run's)
+                if choice.task and not inStudy: taskNames = list(choice.task)
+                # a settings chosen in the dialog is kept; leaving the first one keeps following the default (or the run's)
+                if choice.settingsName and choice.settingsName[0] != firstSettings: chosenSettings = choice.settingsName[0]
+                # likewise the database (the studies are read from it when the launcher opens again)
+                if choice.databaseName and choice.databaseName[0] != firstDatabase: chosenDatabase = choice.databaseName[0]
+                # another study: the subject's session in it
+                if choice.study != chosenStudy: chosenStudy, findSession = choice.study, True
+                # another run chosen to run
+                if inStudy and choice.runChoice.isdigit() and int(choice.runChoice) != shown: chosenRun = int(choice.runChoice)
+                pglLauncher.saveChoices(study=chosenStudy, task=taskNames[0] if taskNames else "", settingsName=chosenSettings or "", databaseName=chosenDatabase or "")
             if action is None: return
-            # keep the checks done in the dialog
-            uploadChecks.update(choice.uploadChecks)
-            if choice.task: taskNames = list(choice.task)
-            # a settings chosen in the dialog is kept; leaving the first one keeps following the default
-            if choice.settingsName and choice.settingsName[0] != firstSettings: chosenSettings = choice.settingsName[0]
             selectedSettings = settingsByName.get(choice.settingsName[0] if choice.settingsName else firstSettings)
-            # likewise the database
-            if choice.databaseName and choice.databaseName[0] != firstDatabase: chosenDatabase = choice.databaseName[0]
             selectedDatabase = choice.databaseName[0] if choice.databaseName else firstDatabase
 
-            # the subjectID dialog: Cancel keeps the subjectID as it was
+            # another study, run or database chosen: the launcher shows what they change
+            if action == "reopen": continue
+
+            # the subjectID dialog (of the study's form of subject IDs): Cancel keeps the subjectID as it was. With a study, the subject's
+            # next session and its runs (a subject not enrolled in it can be enrolled)
             if action == "setSubjectID":
-                editor = pglSubjectID()
+                editor = pglSubjectID(subjectIDPrefix=record["subjectIDPrefix"], subjectIDDigits=record["subjectIDDigits"]) if inStudy else pglSubjectID()
                 editor.subjectID = subjectID
                 result = pglDialogs.traitsDialog(editor, width=420)
-                if result is not None and pglSubjectID.isValid(result.subjectID): subjectID = result.subjectID
+                if result is None or not pglSubjectID.isValid(result.subjectID, editor.subjectIDPrefix, editor.subjectIDDigits): continue
+                if not inStudy:
+                    subjectID = result.subjectID
+                    continue
+                found = pglLauncher.loadSubjectRuns(record, result.subjectID, databaseName=selectedDatabase, askToEnroll=True)
+                if found is not None:
+                    subjectID, (session, runs) = result.subjectID, found
+                    nextRun, chosenRun, settingsFor = 0, None, None
+                continue
+
+            # a run of the study's session: the one chosen, with its run plan's task and parameters; once it has run through (and was
+            # saved, not as aborted), the launcher moves on to the next
+            if action == "run" and inStudy:
+                index = int(choice.runChoice) if choice.runChoice.isdigit() and int(choice.runChoice) < len(runs) else shown
+                if not subjectID: pglMessages.warning("Set the subjectID (the subjectID button) before running.")
+                elif index is None: pglMessages.warning(f"There is no run to run: the session of subject {subjectID} in study {chosenStudy!r} has none.\n\nAdd runs to its session plan's run order (in the database viewer's Study plans view).")
+                else:
+                    # the run as it is run: a block random run takes its block runner's next choice (given back if it does not run through)
+                    run = session.beginRun(index)
+                    problem = run.getProblem() if run is not None else "Could not start the run (see the message above)."
+                    if problem:
+                        pglMessages.warning(problem)
+                        session.endRun(False)
+                    else:
+                        runPlan = run.runPlan
+                        # (the block runner's settings, state and data are saved with the run, so the next session continues it)
+                        finished = cls._runLauncherTask(runPlan.getTaskClass(), runPlan.getTaskParameters(), selectedSettings, subjectID, blockRunners=[run.runner] if run.runner is not None else [])
+                        session.endRun(finished)
+                        # the run may need uploading
+                        uploadChecks.clear()
+                        # the runs again, with this one done (and the block runs still to come previewed from the runner as it now is)
+                        runs = session.getRuns()
+                        if finished:
+                            nextRun, chosenRun = index + 1, None
+                            if nextRun >= len(runs): pglMessages.print(f"That was the last run of session {session.number} of {session.nSessions} ({session.sessionPlan.name}) for subject {subjectID}.")
                 continue
 
             # task parameters and run, for the task chosen
@@ -303,7 +463,6 @@ class pglSettingsManager:
                     # the run may need uploading
                     uploadChecks.clear()
                 continue
-
             # database settings and upload
             if action == "databaseSettings":
                 # open the settings on the database chosen in the launcher
@@ -343,15 +502,17 @@ class pglSettingsManager:
 
     # ========================================================================
     @classmethod
-    def _runLauncherTask(cls, taskClass, parameters, settings=None, subjectID=None):
+    def _runLauncherTask(cls, taskClass, parameters, settings=None, subjectID=None, blockRunners=()):
         """
         Run an experiment with one task, created with the arguments in parameters
         (pglTaskParameters), settings (pglSettings, the default settings if None)
         and subjectID (pglExperiment's default if None), for the Run button of
-        pgl.launcher()
+        pgl.launcher(). blockRunners (pglParameter) are saved with the run
+        (pglExperiment.addBlockRunner). Returns whether it ran through: it ended
+        without an error and was saved, and not as an aborted run (in trash).
         """
-        kwargs = parameters.getKwargs()
-        if kwargs is None: return
+        kwargs = parameters.getKwargs() if parameters is not None else None
+        if kwargs is None: return False
         from .pglExperiment import pglExperiment
         from ._graphics import pgl
         from .pglDialog import pglLogWindow
@@ -360,7 +521,7 @@ class pglSettingsManager:
         # keyboard input needs the Accessibility permission (macOS): without it, a dialog explains how to give it, before anything opens
         if not pglKeyboardMouse.ensureAccessibilityPermission():
             pglMessages.message(f"{taskClass.__name__} was not run: keyboard input needs the Accessibility permission.")
-            return
+            return False
 
         p = pgl()
         log = None
@@ -375,21 +536,26 @@ class pglSettingsManager:
             log.setInfo(task=taskClass.__name__, subjectID=getattr(runSettings, "subjectID", None), experiment=getattr(runSettings, "experimentName", None), run=getattr(runSettings, "runName", None), settings=getattr(e.settings, "name", None))
             log.start()
             e.addTask(taskClass(p, **kwargs))
+            for runner in blockRunners: e.addBlockRunner(runner)
             e.initScreen()
             # initScreen explains why when it can't start (e.g. a display or device missing, eye tracker settings that don't fit the screen)
             if not e.state.openScreen:
                 if log is not None: log.stop("Run not started (see the message above)")
-                return
+                return False
             e.run()
             # clean up windows in case the screen did not close properly
             if e.state.runFinishedWithError: p.cleanUp()
             # each task's display() (e.g. the calibration targets and where the gaze held) in the log
             if log is not None: cls._displayTasksInLog(e, log)
             if log is not None: log.stop("Run finished with an error" if e.state.runFinishedWithError else "Run finished")
+            # saved whole, and not in trash (an aborted run, pglExperiment.isAbortedRun)
+            savedTo = getattr(e, "fullDataPath", None)
+            return bool(not e.state.runFinishedWithError and getattr(e.data, "saveStatus", "") == "complete" and savedTo and "trash" not in Path(savedTo).parts)
         except Exception as error:
             pglMessages.warning(f"Could not run {taskClass.__name__}: {pglMessages.formatError(error)}", wrapText=False)
             p.cleanUp()
             if log is not None: log.stop(f"Could not run {taskClass.__name__}: {pglMessages.formatError(error)}")
+            return False
         except BaseException:
             # e.g. interrupting the kernel: put stdout back before passing it on
             if log is not None: log.stop("Run interrupted")
@@ -5386,15 +5552,21 @@ class pglLauncher(pglTraitSettings):
     """
     A dialog of full width buttons that open other pgl dialogs (pgl.launcher()).
     Each button is a Bool trait with isButton=True whose name is the
-    pglSettingsManager method it runs. Clicking one closes the launcher; the
-    method then runs in the caller's process (so changes reach the pgl session)
-    and the launcher opens again, until it is closed. At the top, task is a
-    dropdown of task classes (pglTask.getSubclasses) and settingsName one of the
-    saved settings (default first), both filled in by pgl.launcher(). The subjectID
-    (set with its button, which shows it once set) enables Run. The subjectID,
-    Task parameters and Run buttons are handled by pgl.launcher() itself, and a button
-    whose method takes a settings argument gets the settings selected. Under
-    Database, Upload to database turns green when runs of the selected task (and
+    pglSettingsManager method it runs. The launcher stays open until Close
+    (pglDialogs.liveDialog): clicking a button grays it while the method runs
+    in the caller's process (so changes reach the pgl session), then it shows
+    what that changed. At the top, study is a
+    dropdown of the studies in the database (studyNames, or No study), task one
+    of task classes (pglTask.getSubclasses, shown with No study) and settingsName
+    one of the saved settings (default first), all filled in by pgl.launcher().
+    The subjectID (set with its button, which shows it once set) enables Run;
+    with a study, runChoice chooses the run of the subject's session to run
+    (runLabels, one per run), and Run says which. Choosing another study, run
+    or database presses the hidden reopen button, so pgl.launcher() shows what
+    that changes. The subjectID, Task parameters and Run
+    buttons are handled by pgl.launcher() itself, and a button whose method
+    takes a settings argument gets the settings selected. Under Database,
+    Upload to database turns green when runs of the selected task (and
     subject, if set) are not yet in the database (checked in a background thread).
     """
     dialogTitle = "pgl"
@@ -5402,17 +5574,19 @@ class pglLauncher(pglTraitSettings):
     # reopen where it was last moved to
     dialogPositionKey = "pglLauncher"
 
-    task = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Task: {}", itemLabelsFunction="getTaskLabels", section="Experiment", traitDisplayName="Task", help="Task to run: every subclass of pglTask in pgl and in this session (the selected one is first)")
-    taskParameters = Bool(False, isButton=True, traitDisplayName="Task parameters", help="Set the arguments the task is created with (its __init__ parameters), starting from their defaults")
-    settingsName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Settings: {}", traitDisplayName="Settings to use", help="Settings the task runs with (display, eye tracker, devices and keys): the saved pgl settings, starting with the default ones. Edit them with Settings")
-    setSubjectID = Bool(False, isButton=True, valueTrait="subjectID", displayFormat="subjectID: {}", traitDisplayName="Set subjectID", help="Set the ID of the subject to run (sNNNN: the letter s and four digits, e.g. s0123). Run is enabled once it is set")
+    study = Unicode("", choicesFunction="getStudyChoices", choicesOn=["studyNames"], pressOnChange="reopen", fullWidth=True, displayFormat="Study: {}", section="Experiment", traitDisplayName="Study", help="The study to run, from those in the database chosen under Database: Set subjectID then finds the subject's next session, and Run runs its runs in order. No study: choose a task to run instead")
+    task = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Task: {}", itemLabelsFunction="getTaskLabels", contingentOn="inStudy", contingentValues=[False], contingentHide=True, traitDisplayName="Task", help="Task to run: every subclass of pglTask in pgl and in this session (the selected one is first)")
+    taskParameters = Bool(False, isButton=True, contingentOn="inStudy", contingentValues=[False], contingentHide=True, traitDisplayName="Task parameters", help="Set the arguments the task is created with (its __init__ parameters), starting from their defaults")
+    setSubjectID = Bool(False, isButton=True, valueTrait="subjectID", displayFormat="subjectID: {}", traitDisplayName="Set subjectID", help="Set the ID of the subject to run (of the study's form, e.g. s0123: without a study, the letter s and four digits). With a study, it finds the subject's next session and lists its runs. Run is enabled once it is set")
     subjectID = Unicode("", visible=False, help="ID of the subject to run, set with the subjectID button")
-    run = Bool(False, isButton=True, buttonStyle="run", contingentOn="subjectID", disabledLabel="Run (subjectID not set)", section="", traitDisplayName="Run", help="Run an experiment with the task and its parameters, for the subject and with the settings selected above (enabled once the subjectID is set)")
+    runChoice = Unicode("", choicesFunction="getRunChoices", choicesOn=["runLabels", "subjectID"], pressOnChange="reopen", fullWidth=True, contingentOn=["inStudy", "hasRuns"], contingentHide=["inStudy"], traitDisplayName="Run to run", help="The run of the subject's session that Run runs: the next in its session plan's run order, or another chosen here (a block random run plan's run shows the run plan the block chose for it, then the block). Its settings are chosen in Settings to use")
+    settingsName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Settings: {}", traitDisplayName="Settings to use", help="Settings the task runs with (display, eye tracker, devices and keys): the saved pgl settings, starting with the default ones (in a study, those of the run shown: its run plan's, or its session plan's). Edit them with Settings")
+    run = Bool(False, isButton=True, buttonStyle="run", contingentOn=["subjectID", "runnable"], labelFunction="getRunLabel", disabledLabel="Run (subjectID not set)", section="", traitDisplayName="Run", help="Run an experiment for the subject, with the settings selected above: the run shown of the study's session (then the launcher moves on to the next), or without a study, the task and its parameters (enabled once the subjectID is set)")
     settings = Bool(False, isButton=True, section="Settings", traitDisplayName="Settings", help="Edit pgl settings: the display, resolution, eye tracker and devices each experiment uses")
     displaySettings = Bool(False, isButton=True, traitDisplayName="Display settings", help="Edit display settings: size, distance, calibrations and color management")
     eyeTrackerSettings = Bool(False, isButton=True, traitDisplayName="Eye tracker settings", help="Edit settings for the eye tracker of the settings selected above")
     labJackSettings = Bool(False, isButton=True, traitDisplayName="LabJack settings", help="Edit the named LabJack presets")
-    databaseName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Database: {}", section="Database", traitDisplayName="Database to use", help="Database runs are uploaded to: the saved database settings, starting with the default ones. Edit them with Database settings")
+    databaseName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Database: {}", pressOnChange="reopen", section="Database", traitDisplayName="Database to use", help="Database runs are uploaded to: the saved database settings, starting with the default ones. Edit them with Database settings")
     databaseSettings = Bool(False, isButton=True, traitDisplayName="Database settings", help="Edit database settings: where each database is, and which is the default")
     uploadToDatabase = Bool(False, isButton=True, checkFunction="checkUpload", checkOn=["task", "settingsName", "databaseName"], displayFormat="Upload to database ({})", traitDisplayName="Upload to database", help="Save the runs of the task selected above (for the subjectID if it is set, otherwise for all subjects) that are not yet in the database, as raw sessions (a session with new runs is saved whole). Enabled (green) once the database has been checked and there are runs to upload")
     # set by pgl.launcher(): the dialog runs in its own process, so these are traits (saved with the launcher)
@@ -5421,6 +5595,113 @@ class pglLauncher(pglTraitSettings):
     uploadChecks = Dict(visible=False, help="Results of checkUpload by folder, subjectID and database, passed by pgl.launcher() from one launcher to the next, and cleared after Run and Upload")
     uploadMarker = Unicode("", visible=False, help="Marker file of an upload running in its own window (see pglLauncher.startUpload); it is removed when the upload ends")
     uploadKey = Unicode("", visible=False, help="The upload check (folder|subjectID|database) of the upload running, which waits for it")
+    # the study's part, set by pgl.launcher(): the studies to choose from, and the runs of the subject's session
+    reopen = Bool(False, isButton=True, visible=False, help="Pressed by choosing another study, run or database: pgl.launcher() shows what they change (e.g. the studies of another database, or the runs of another study)")
+    studyNames = List(Unicode(), visible=False, help="The names of the studies in the database chosen (the study dropdown's choices, after No study)")
+    inStudy = Bool(False, visible=False, help="Whether a study is chosen (its runs are run, rather than a task chosen here)")
+    runLabels = List(Unicode(), visible=False, help="The runs of the subject's session in the study, one label each (pglPlannedRun.getLabel): the choices of runChoice, by their index")
+    hasRuns = Bool(False, visible=False, help="Whether the subject's session has runs to choose from")
+    runnable = Bool(True, visible=False, help="Whether Run can run once the subjectID is set (in a study, once its session has runs)")
+
+    # the file (in ~/.pgl) keeping what the launcher chose last, for the next time it opens (loadChoices, saveChoices), and what it keeps
+    CHOICES_FILE = "launcher.json"
+    CHOICE_NAMES = ("study", "task", "settingsName", "databaseName")
+
+    # ================================================================
+    def getStudyChoices(self):
+        """The study dropdown's choices: No study (""), then the studies in the database (studyNames)."""
+        return [("", "No study (choose a task)")] + [(name, name) for name in self.studyNames]
+
+    # ================================================================
+    def getRunChoices(self):
+        """The run dropdown's choices: each run of the subject's session (runLabels) by its index, or a note of why there are none."""
+        if self.runLabels: return [(str(index), label) for index, label in enumerate(self.runLabels)]
+        return [("", "Runs: set the subjectID to list the runs of their next session" if not self.subjectID else "Runs: none to run")]
+
+    # ================================================================
+    def getRunLabel(self):
+        """What Run says: in a study, which run it runs ("Run 2: bars left"), or why it can't yet."""
+        if not self.subjectID: return "Run (subjectID not set)"
+        if not self.inStudy: return "Run"
+        if not self.runLabels: return "Run (no runs to run)"
+        return self.runLabels[int(self.runChoice)] if self.runChoice.isdigit() and int(self.runChoice) < len(self.runLabels) else self.runLabels[0]
+
+    # ================================================================
+    @staticmethod
+    def readStudies(databaseName=None):
+        """
+        The studies in the database with settings databaseName (the default
+        database if None), as pglDatabase.getStudies records: [] without
+        database settings, None if they could not be read (with a warning).
+        """
+        from .pglDatabase import pglDatabase
+        databaseSettings = pglDatabase.getSettings(settingsName=databaseName)
+        if databaseSettings is None or not (getattr(databaseSettings, "databasePath", "") or "").strip(): return []
+        return pglDatabase.getStudies(settingsName=databaseSettings.name)
+
+    # ================================================================
+    @staticmethod
+    def loadSubjectRuns(record, subjectID, databaseName=None, askToEnroll=False):
+        """
+        The next session subject subjectID runs in a study (record: its
+        pglDatabase.getStudies record; pglStudy.getNextPlannedSession) and its
+        runs (pglPlannedSession.getRuns), for pgl.launcher(). A subject not
+        enrolled in it is, with askToEnroll, asked about (Enroll enrolls them);
+        otherwise the launcher says so.
+
+        Returns:
+            tuple: (pglPlannedSession, list of pglPlannedRun), or None if there is
+            none (with a warning or a message saying why)
+        """
+        from .pglStudy import pglStudy
+        name = record["name"]
+        prefix, digits = record["subjectIDPrefix"], record["subjectIDDigits"]
+        if not pglSubjectID.isValid(subjectID, prefix, digits):
+            pglMessages.message(f"Subject {subjectID} is not in study {name!r}: its subject IDs are {pglSubjectID.formatText(prefix, digits)}.\n\nSet the subjectID of one of its subjects.")
+            return None
+        # as it is now (subjects may have been enrolled since the studies were read)
+        study = pglStudy.loadStudy(record["studyID"], settingsName=databaseName)
+        if study is None: return None
+        if subjectID not in study.getSubjectIDs():
+            if not askToEnroll:
+                pglMessages.message(f"Subject {subjectID} is not enrolled in study {name!r}, so the subjectID was cleared.\n\nSet the subjectID of one of its subjects (or enroll them).")
+                return None
+            answer = pglDialogs.confirm(f"Subject {subjectID} is not enrolled in study {name!r}.", title="Enroll subject",
+                                        details=f"Enroll them to run the study's sessions with them: study {name!r} has {len(study.getSubjectIDs())} of {study.targetSubjects} subjects enrolled so far. Cancel keeps the subjectID as it was.",
+                                        confirmButtonText=f"Enroll {subjectID}")
+            if answer is not True or study.enrollSubject(subjectID, settingsName=databaseName) is None: return None
+        session = study.getNextPlannedSession(subjectID, settingsName=databaseName)
+        if session is None: return None
+        runs = session.getRuns()
+        pglMessages.print(f"Subject {subjectID}, study {name}: session {session.number} of {session.nSessions}, {session.sessionPlan.name} ({len(runs)} run{'s' if len(runs) != 1 else ''}).")
+        return session, runs
+
+    # ================================================================
+    @classmethod
+    def loadChoices(cls):
+        """What the launcher chose last (CHOICE_NAMES: study, task, settingsName and databaseName, by name), from ~/.pgl/launcher.json; {} if there is none."""
+        import json
+        path = pglSettingsManager.getPGLSettingsDir() / cls.CHOICES_FILE
+        try:
+            if not path.is_file(): return {}
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            pglMessages.warning(f"The launcher's last choices could not be read, so it starts as new.\n\n{path}: {error}", level=1)
+            return {}
+        return {name: saved[name] for name in cls.CHOICE_NAMES if isinstance(saved, dict) and isinstance(saved.get(name), str)}
+
+    # ================================================================
+    @classmethod
+    def saveChoices(cls, **choices):
+        """Keep what the launcher chose (CHOICE_NAMES, e.g. study="vwfa pilot") in ~/.pgl/launcher.json, for the next time it opens."""
+        import json
+        path = pglSettingsManager.getPGLSettingsDir() / cls.CHOICES_FILE
+        saved = {name: str(value or "") for name, value in choices.items() if name in cls.CHOICE_NAMES}
+        try:
+            if cls.loadChoices() == saved: return
+            path.write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
+        except OSError as error:
+            pglMessages.warning(f"The launcher's choices could not be kept for the next time it opens.\n\n{path}: {error}", level=1)
 
     # ================================================================
     def getButtonNames(self):

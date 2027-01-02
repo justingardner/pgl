@@ -1221,6 +1221,9 @@ class _pglTraitsDialog(QDialog):
 
             self._updatingWidget = False
             self.accepted_ = False
+            # a live dialog (pglDialogs.liveDialog): called with the settings when a button is pressed, instead of closing (see
+            # _sendToLiveHandler), and whether it is waiting for the answer (liveReply)
+            self.liveHandler, self._liveWaiting = None, False
 
             self.setWindowTitle(title)
             self.setStyleSheet(self._darkStyle())
@@ -3974,6 +3977,18 @@ class _pglTraitsDialog(QDialog):
 
         self._register(traitName, trait, combo, setter, layout, settingsKey)
         
+    # ================================================================
+    def _pressOnChange(self, settingsObject, trait):
+        """
+        A dropdown with pressOnChange metadata (the name of a Bool button trait, e.g. pressOnChange="reopen"): choosing in it presses
+        that button, as clicking it would, so the caller can show what the choice changes (e.g. pglLauncher's runs for another study):
+        a live dialog (pglDialogs.liveDialog) asks its caller, another closes as if OK were pressed. Once the dropdown's popup has closed.
+        """
+        buttonName = trait.metadata.get("pressOnChange")
+        if not buttonName: return
+        self._commit(settingsObject, buttonName, True)
+        QTimer.singleShot(0, self, self._onOk)
+
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
     # ----- Text chosen from a dropdown (choicesFunction) -----
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-
@@ -4007,6 +4022,7 @@ class _pglTraitsDialog(QDialog):
         def onChange(index):
             if self._updatingWidget or not 0 <= index < len(values): return
             self._commit(settingsObject, traitName, values[index])
+            self._pressOnChange(settingsObject, trait)
         combo.currentIndexChanged.connect(onChange)
 
         def setter(value):
@@ -4165,6 +4181,7 @@ class _pglTraitsDialog(QDialog):
 
             # update local ordering
             comboValues[:] = newList
+            self._pressOnChange(settingsObject, trait)
 
         combo.currentIndexChanged.connect(onChange)
 
@@ -4952,12 +4969,86 @@ class _pglTraitsDialog(QDialog):
         validator = getattr(self.settings, "validateSettings", None)
         if callable(validator): validator()
 
+        # a live dialog (pglDialogs.liveDialog) stays open: its caller acts on the button pressed, and the dialog shows what it gives back
+        if self.liveHandler is not None:
+            self._sendToLiveHandler()
+            return
         self.accepted_ = True
         self.accept()
         
     def _onCancel(self):
         self.accepted_ = False
         self.reject()
+
+    # ================================================================
+    def reject(self):
+        """Close (Cancel, Close, Escape or the window's close box), except while a live dialog's caller is acting on a button (it answers first)."""
+        if self._liveWaiting: return
+        super().reject()
+
+    ################################################################
+    # Live dialog (pglDialogs.liveDialog): open until Close
+    ################################################################
+    def _sendToLiveHandler(self):
+        """
+        Give the settings, with the button pressed, to the live dialog's caller (liveHandler(settings)), graying the dialog (with a wait
+        cursor) until it answers with liveReply: the settings to show next, or None to close. Once the click has been drawn.
+        """
+        self._liveWaiting = True
+        self.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        # =====================================================================
+        def send():
+            try: self.liveHandler(self.settings)
+            except Exception as error:
+                pglMessages.warning(f"The dialog could not pass on the button pressed: {pglMessages.formatError(error)}")
+                self.liveReply(None)
+        QTimer.singleShot(0, self, send)
+
+    # ================================================================
+    def liveReply(self, settings):
+        """The live dialog's caller has acted on the button pressed: show settings (the values it gives next), or close (None)."""
+        if not self._liveWaiting: return
+        self._liveWaiting = False
+        QApplication.restoreOverrideCursor()
+        self.setEnabled(True)
+        if settings is None:
+            self.accepted_ = False
+            self.reject()
+            return
+        self.showSettings(settings)
+        # back in front of any window the caller opened meanwhile (e.g. another dialog, or an experiment's log)
+        self.raiseAndActivate()
+
+    # ================================================================
+    def showSettings(self, settings):
+        """
+        Show the values of settings (of the dialog's class) in its controls, as the settings the dialog edits: a live dialog shows
+        what its caller gives back. Dropdowns list their choices again, rows are shown or grayed as their conditions now say, and
+        button checks and status boxes run again.
+        """
+        entries = self.traitWidgets.get(("root",), {})
+        previous = self._updatingWidget
+        self._updatingWidget = True
+        try:
+            for name in settings.trait_names():
+                if name.startswith("_") or not self.settings.has_trait(name): continue
+                try:
+                    value = copy.deepcopy(getattr(settings, name))
+                    setattr(self.settings, name, value)
+                except Exception as error:
+                    pglMessages.warning(f"The dialog could not show {name}: {pglMessages.formatError(error)}", level=1)
+                    continue
+                entry = entries.get(name)
+                if entry is not None and callable(entry.get("setter")):
+                    try: entry["setter"](value)
+                    except Exception as error: pglMessages.warning(f"The dialog could not show {name}: {pglMessages.formatError(error)}", level=1)
+        finally: self._updatingWidget = previous
+        # every dropdown with choicesOn lists its choices again (its choices may have changed with traits it does not name)
+        for field in getattr(self, "_choiceFields", []): field["key"] = None
+        self._refreshContingencies()
+        for entry in self._checkButtons: self._runButtonCheck(entry)
+        for entry in self._statusBoxes: self._runStatusBox(entry)
 
     #########################################
     # Style
@@ -8762,6 +8853,93 @@ class pglDialogs:
             pglMessages.warning(f"Error running traitsDialog: {e}")
             return None
         
+    # ========================================================================
+    @staticmethod
+    def liveDialog(settings, onButton, width=None):
+        """
+        Show the dialog of settings until the user closes it, acting on its
+        buttons as they are pressed: the dialog stays open, and shows what
+        onButton gives back. Blocks until it is closed, and returns None.
+
+        onButton(pressed) is called with the dialog's settings as they are
+        when a button (a Bool trait with isButton=True) is pressed, that
+        button True. It returns the settings to show next (e.g. with what
+        the button changed, and no button pressed), or None to close the
+        dialog. While it runs, the dialog is grayed. As the dialog is
+        closed, onButton is called once more with its settings then, no
+        button pressed (what it returns is not used), e.g. to keep what was
+        chosen. width is as for traitsDialog. pgl.launcher() works this way.
+
+        Example:
+            def onButton(pressed):
+                if pressed.run: runIt(pressed)
+                return type(pressed)()
+            pglDialogs.liveDialog(launcherSettings, onButton)
+        """
+        if width is not None and (type(width) is not int or width <= 0):
+            pglMessages.warning(f"liveDialog could not open: width must be a positive whole number of pixels or None, not {width!r}.")
+            return None
+        try: pglDialogs._liveDialog(settings, onButton, width)
+        except Exception as error: pglMessages.warning(f"The dialog could not stay open: {pglMessages.formatError(error)}")
+        return None
+
+    # ========================================================================
+    @staticmethod
+    def _liveDialog(settings, onButton, width):
+        """liveDialog: in this process (a desktop app), in a process of its own linked through files (_LiveChannel), or remotely by opening again."""
+        import time
+        # a remote display mirrors one window per process: the dialog opens again after each button instead
+        if pglRemoteDialog._isRemote() and not (_pglDesktopApp.dialogsInProcess and QApplication.instance() is not None):
+            shown = settings
+            while shown is not None:
+                pressed = pglDialogs.traitsDialog(shown, width=width)
+                if pressed is None: return
+                shown = onButton(pressed)
+            return
+        with tempfile.TemporaryDirectory() as directoryName:
+            directory = Path(directoryName)
+            inFile, outFile = directory / "in.json", directory / "out.json"
+            settings.save(inFile)
+            # whether onButton closed the dialog (then it is not called again as the dialog closes)
+            closed = False
+            # =====================================================================
+            def answer(pressed):
+                nonlocal closed
+                try: shown = onButton(pressed)
+                except Exception as error:
+                    pglMessages.warning(f"The dialog closed: acting on its button failed: {pglMessages.formatError(error)}")
+                    shown = None
+                closed = shown is None
+                return shown
+            if _pglDesktopApp.dialogsInProcess and QApplication.instance() is not None:
+                # a desktop app (PGL Launcher) shows its dialogs itself, so they belong to its Dock icon
+                from .pglTraitsDialogStandalone import runDialog
+                runDialog(inFile, outFile, width, live=answer)
+            else:
+                scriptPath = Path(__file__).parent / "pglTraitsDialogStandalone.py"
+                command = [sys.executable, str(scriptPath), "--live", str(inFile), str(outFile), str(directory)] + ([str(width)] if width is not None else [])
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                request = directory / "request.json"
+                try:
+                    while process.poll() is None:
+                        if not request.exists():
+                            time.sleep(0.05)
+                            continue
+                        pressed = pglSerialize.load(request)
+                        request.unlink(missing_ok=True)
+                        shown = answer(pressed)
+                        # (saved whole: pglSerialize.save writes beside it, then renames, so the dialog never reads half of it)
+                        if shown is None: (directory / "close").touch()
+                        elif not shown.save(directory / "reply.json"): raise OSError(f"could not write {directory / 'reply.json'} (see the message above)")
+                finally:
+                    # (interrupted, e.g. the kernel: the dialog closes with its caller)
+                    if process.poll() is None:
+                        (directory / "close").touch()
+                        try: process.wait(timeout=5)
+                        except subprocess.TimeoutExpired: process.kill()
+            # closed by the user: what it showed then
+            if not closed and outFile.exists(): answer(pglSerialize.load(outFile))
+
     # ========================================================================
     @staticmethod
     def accessibilityDialog(atStart=False):

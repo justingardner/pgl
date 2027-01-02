@@ -101,6 +101,7 @@ _EXPORTS = {
  'pglStudyPlan': ('.pglPlan', 'pglStudyPlan'),
  'pglStudy': ('.pglStudy', 'pglStudy'),
  'pglPlannedSession': ('.pglStudy', 'pglPlannedSession'),
+ 'pglPlannedRun': ('.pglStudy', 'pglPlannedRun'),
  'pglFlywheel': ('.pglFlywheel', 'pglFlywheel'),
  'pglFlywheelScan': ('.pglFlywheel', 'pglFlywheelScan'),
  'pglFlywheelChoose': ('.pglFlywheel', 'pglFlywheelChoose'),

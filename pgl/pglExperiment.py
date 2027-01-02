@@ -252,6 +252,26 @@ class pglExperimentBase(pglStateDataSettings):
         if addToTaskList and task.settings is not None:
             self.experimentSettings.tasks.append(task.settings.taskSaveName)
 
+    # =====================================================================
+    def addBlockRunner(self, runner):
+        """
+        Save runner (a block random run plan's runner, a pglParameter:
+        pglBlockRandomRunPlan.getRunner) with the run, as it is when the run
+        is saved: its settings, state and data, in the run's blockRunners
+        folder (pglBlockRandomRunPlan.RUNNER_FOLDER), under its name. The
+        subject's next run of the block continues from it
+        (pglBlockRandomRunPlan.loadRunner). pgl.launcher() adds the runner of
+        the block that chose the run.
+
+        Example:
+            e.addBlockRunner(plannedRun.runner)
+        """
+        if runner is None: return
+        if not callable(getattr(runner, "saveBundleStrict", None)):
+            pglMessages.warning(f"{type(runner).__name__} can't be saved with the run: a block runner is a pglParameter (pglBlockRandomRunPlan.getRunner).")
+            return
+        self.blockRunners = [other for other in getattr(self, "blockRunners", []) if other.settings.name != runner.settings.name] + [runner]
+
     def display(self):
         '''
         Display a timeline of experiment events.
@@ -1157,6 +1177,8 @@ class pglExperiment(pglExperimentBase):
         super().__init__()
         self.isInitialized = False
         self.tasks = []
+        # the block random run plans' runners saved with the run (addBlockRunner)
+        self.blockRunners = []
 
         # Set to flush the screen during acquisition.
         self.flush = True
@@ -3367,6 +3389,18 @@ class pglExperiment(pglExperimentBase):
                             parameter.saveBundleStrict(dataPath=parameterPath),
                         errors,
                     )
+
+        ################################################################
+        # Save the runners of the block random run plans that chose the run
+        ################################################################
+        # each a parameter bundle (its settings, state and data), so the subject's next run of the block continues it
+        blockRunners = getattr(self, "blockRunners", None) or []
+        if blockRunners:
+            from .pglPlan import pglBlockRandomRunPlan
+            runnerPath = dataPath / pglBlockRandomRunPlan.RUNNER_FOLDER
+            if self._attemptRunAction("create block runners directory", lambda: runnerPath.mkdir(parents=True, exist_ok=True), errors):
+                for runner in blockRunners:
+                    self._attemptRunAction(f"save block runner {runner.settings.name}", lambda runner=runner: runner.saveBundleStrict(dataPath=runnerPath), errors)
 
         ################################################################
         # Save cached PGL state and the experiment recording

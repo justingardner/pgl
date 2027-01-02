@@ -539,16 +539,18 @@ class pglRunPlan(pglPlan):
         return [("", "Use session settings")] + [(name, name) for name in _settingsNames()]
 
     # =====================================================================
-    def getSettingsName(self, sessionPlan=None):
+    def getSettingsName(self, sessionPlan=None, block=None):
         """
         The settings the plan runs with: settingsName, or (when it is "", Use
-        session settings) the settings of sessionPlan (a pglSessionPlan, the
-        session plan the run is in); "" if neither says.
+        session settings) those of block (the block random run plan it was
+        chosen in, if it was), else of sessionPlan (a pglSessionPlan, the
+        session plan the run is in); "" if none of them says.
 
         Example:
             runPlan.getSettingsName(sessionPlan)
         """
         if self.settingsName: return self.settingsName
+        if block is not None and block.settingsName: return block.settingsName
         return getattr(sessionPlan, "settingsName", "") or ""
 
     # =====================================================================
@@ -939,17 +941,32 @@ class pglBlockRandomRunPlan(pglRunPlan):
     """
     A block of a session's runs whose run plans are chosen at random from
     the run plans it lists (runPlans: ordinary run plans of its study
-    plan, each listed once). A scheduler decides which of them each run of
-    the block uses. Otherwise it is a run plan, with a task, parameters and
-    settings. It has no color of its own: it is shown in its run plans'
-    colors.
+    plan, each listed once). Otherwise it is a run plan, with a task,
+    parameters and settings. It has no color of its own: it is shown in its
+    run plans' colors.
+
+    Its runs are block randomized by its runner (getRunner), a
+    pglParameter over its run plans: a subject's runs of it fall in blocks
+    as long as its run plans, and each block runs each of them once, in an
+    order drawn at random. Like a task's parameters, the runner's settings,
+    state and data (with its random number generator's) are saved with
+    each run it chose (pglExperiment.addBlockRunner), so the subject's next
+    run of the block, in this session or a later one, continues its blocks
+    (loadRunner). With a randomSeed the orders are the same every time;
+    without one (None), the runner draws a seed and keeps it in its settings.
 
     Example:
-        block = pglBlockRandomRunPlan(name="bars or wedges", studyPlan="vwfa", runPlans=["bars left", "wedges"])
+        block = pglBlockRandomRunPlan(name="bars or wedges", studyPlan="vwfa", runPlans=["bars left", "wedges"], randomSeed=7)
         block.savePlan()
+        runner = block.loadRunner("vw001", study="vwfa pilot", dataPaths=["~/data"])
+        runner.get()["bars or wedges"]      # the run plan of the subject's next run of it, e.g. "wedges"
     """
     memberTrait = "runPlans"
     memberKind = "run"
+    # the largest random seed its dialog takes
+    MAX_RANDOM_SEED = 2**31 - 1
+    # the folder of a run its runners are saved in (pglExperiment.save), each in a folder of its own name
+    RUNNER_FOLDER = "blockRunners"
 
     color = Enum(list(PLAN_COLORS), default_value="slate", visible=False, help="Not used: a block is shown in the colors of its run plans")
     runPlans = List(Unicode(), visible=False, help="The names of the run plans the block's runs are chosen from, each listed once")
@@ -958,11 +975,78 @@ class pglBlockRandomRunPlan(pglRunPlan):
     # a run matches a block when it matches one of its run plans (their rules), so it has none of its own
     requiresMRI = Bool(False, visible=False, help="Not used: a run matches a block when it matches one of its run plans")
     requiresMNE = Bool(False, visible=False, help="Not used: a run matches a block when it matches one of its run plans")
+    randomSeed = Int(None, allow_none=True, min=0, max=MAX_RANDOM_SEED, noneText="Drawn for each subject", traitDisplayName="Random seed", help="The seed of the random orders its blocks run their run plans in: the same number gives every subject the same orders. None: a seed is drawn for each subject's first run of it, and saved with their runs (so their later runs continue the same orders)")
 
     # =====================================================================
     @property
     def dialogTitle(self):
         return "Block random run plan" + (f": {self.name}" if self.name else "")
+
+    # ++++++++++++++++++++++++++++++ block randomization ++++++++++++++++++++++++++++
+    # =====================================================================
+    def getRunnerName(self):
+        """The name of its runner (getRunner): its own name, with / (which can't be in a folder's name) as -. Its runner's folder in a run is named so."""
+        return (self.name or "block").replace("/", "-").replace("\\", "-")
+
+    # =====================================================================
+    def getRunner(self, study=""):
+        """
+        A new runner for the block: a pglParameter named for it (getRunnerName)
+        over its run plans (by name), block randomized: each block of runs runs
+        every one of them once, in an order drawn at random, from randomSeed
+        (None: the runner draws one, and keeps it in its settings). study (its
+        name) says whose runner it is (in its description), so each study's
+        runs continue their own blocks.
+
+        Example:
+            runner = block.getRunner("vwfa pilot")
+            runner.get()[block.getRunnerName()]   # the run plan of its first run
+        """
+        from .pglParameter import pglParameter
+        runner = pglParameter(self.getRunnerName(), self.getMembers(), description=self._runnerDescription(study), randomSeed=self.randomSeed)
+        # (its blocks are of runs, not trials: not announced as trial blocks are)
+        runner.setVerbose(False)
+        return runner
+
+    # =====================================================================
+    def _runnerDescription(self, study):
+        """Its runner's description, which says whose it is: the block, its study plan and the study."""
+        return f"Block random run plan {self.name!r} of study plan {self.studyPlan!r}" + (f", in study {study!r}" if study else "")
+
+    # =====================================================================
+    def loadRunner(self, subjectID, study="", dataPaths=()):
+        """
+        The block's runner as subject subjectID's latest run of it left it,
+        so their next run continues its blocks: from the newest of their runs
+        saved under dataPaths (dataPath/experiment/subjectID/session/run, not
+        the aborted ones in trash) holding its runner (in RUNNER_FOLDER, saved
+        by pglExperiment.addBlockRunner), of this study and with the same run
+        plans. A new one (getRunner) if there is none.
+
+        Example:
+            runner = block.loadRunner("vw001", study="vwfa pilot", dataPaths=["~/data"])
+        """
+        import glob
+        from pathlib import Path
+        from .pglParameter import pglParameter
+        name, description, members = self.getRunnerName(), self._runnerDescription(study), sorted(self.getMembers())
+        found = []
+        for dataPath in dict.fromkeys(str(path) for path in dataPaths if path):
+            root = Path(dataPath).expanduser()
+            if not subjectID or not root.is_dir(): continue
+            # dataPath/experiment/subjectID/session/run/blockRunners/<its name>: a run in trash is one folder deeper, so not among them
+            pattern = str(root / "*" / glob.escape(subjectID) / "*" / "*" / self.RUNNER_FOLDER / glob.escape(name) / "state.json")
+            for state in glob.glob(pattern):
+                try: found.append((Path(state).stat().st_mtime, Path(state).parent))
+                except OSError: pass
+        for _, folder in sorted(found, reverse=True):
+            with pglMessages.collectWarnings():
+                runner = pglParameter.from_file(str(folder))
+            settings = getattr(runner, "settings", None)
+            if settings is None or settings.description != description or sorted(settings.validValues) != members: continue
+            runner.setVerbose(False)
+            return runner
+        return self.getRunner(study)
 
     # =====================================================================
     def _tryMatch(self, session, runIndex, code, *, checkTask):
@@ -1027,6 +1111,7 @@ class pglBlockRandomRunPlanEditor(pglRunPlanEditor):
     runPlans = List(Instance(pglItem), default_value=[], settingsListKey="name", multiSelect=True, maxRowsVisible=8, traitDisplayName="Run plans in the block", help="The run plans the block's runs are chosen from (a scheduler chooses which each run uses)")
     requiresMRI = Bool(False, visible=False, help="Not used: a run matches a block when it matches one of its run plans")
     requiresMNE = Bool(False, visible=False, help="Not used: a run matches a block when it matches one of its run plans")
+    randomSeed = Int(None, allow_none=True, min=0, max=pglBlockRandomRunPlan.MAX_RANDOM_SEED, noneText="Drawn for each subject", traitDisplayName="Random seed", help="The seed of the random orders its blocks run their run plans in: the same number gives every subject the same orders. None: a seed is drawn for each subject's first run of it, and saved with their runs (so their later runs continue the same orders)")
 
     # =====================================================================
     @property
@@ -1036,10 +1121,11 @@ class pglBlockRandomRunPlanEditor(pglRunPlanEditor):
     # =====================================================================
     @classmethod
     def fromPlan(cls, plan, runPlanChoices=None):
-        """The dialog's settings for a block: its run plan choices (runPlanChoices, then any it has that are not among them), those it has checked."""
+        """The dialog's settings for a block: its run plan choices (runPlanChoices, then any it has that are not among them), those it has checked, and its random seed."""
         editor = super().fromPlan(plan)
         choices = list(dict.fromkeys(list(runPlanChoices if runPlanChoices is not None else []) + list(plan.runPlans)))
         editor.runPlans = [pglItem(name=name, isSelected=name in plan.runPlans) for name in choices]
+        editor.randomSeed = plan.randomSeed
         return editor
 
     # =====================================================================
@@ -1047,7 +1133,7 @@ class pglBlockRandomRunPlanEditor(pglRunPlanEditor):
         """The block the dialog describes, edited from plan."""
         edited = super().toPlan(plan)
         return pglBlockRandomRunPlan(name=edited.name, description=edited.description, taskName=edited.taskName, settingsName=edited.settingsName,
-                                     taskParameters=edited.taskParameters, runPlans=[item.name for item in self.runPlans if item.isSelected])
+                                     taskParameters=edited.taskParameters, runPlans=[item.name for item in self.runPlans if item.isSelected], randomSeed=self.randomSeed)
 
 
 #################################################################

@@ -110,7 +110,7 @@ class pglParameter(pglStateDataSettings):
         '''
         # initialize random number generation
         if randomSeed is None:
-            randomSeed = np.random.default_rng().integers(0, 2**32)
+            randomSeed = int(np.random.default_rng().integers(0, 2**32))
         
         # save randomSeed and start random number generator
         self.settings.randomSeed = randomSeed
@@ -622,6 +622,8 @@ class pglParameterSettings(pglSerialize):
     validValues: List = field(default_factory=list)
     description: str = ""
     randomSeed: int = 0
+    # whether each block's order is drawn at random (saved, so a parameter loaded again continues as it was)
+    randomize: bool = True
     catchTrialEvery: int | None = None
     catchBatchEvery: int | None = None
     verbose: bool = True
