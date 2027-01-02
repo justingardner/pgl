@@ -5901,13 +5901,16 @@ class pglTaskParameters(pglTraitSettings):
             if name in reserved:
                 pglMessages.warning(f"{self.taskName} argument {name} has the same name as a pglTaskParameters attribute, so it can't be set here and the task uses its default.", level=1)
                 continue
-            label = name + (" (required)" if field["required"] else "")
+            # what the task declared its dialog shows it with (a parameter trait's: e.g. isPath for a file chooser, its label)
+            metadata = dict(field.get("metadata") or {})
+            label = metadata.pop("traitDisplayName", name) + (" (required)" if field["required"] else "")
             help = field.get("help") or ""
             if kind == "value": help = (help + " " if help else "") + "Any Python value, e.g. None, 3, 0.5, [1, 2] or 'text' (text without quotes is used as a string)."
-            metadata = {"traitDisplayName": label, "help": help}
+            metadata.update(traitDisplayName=label, help=help)
             if kind == "bool": traits[name] = Bool(bool(default), **metadata)
             elif kind == "int": traits[name] = Int(int(default), **metadata)
             elif kind == "float": traits[name] = Float(float(default), **metadata)
+            elif kind == "enum": traits[name] = Enum(list(field.get("values") or [default]), default_value=default, **metadata)
             else: traits[name] = Unicode(str(default), **metadata)
         if traits: self.add_traits(**traits)
 
@@ -5955,6 +5958,11 @@ class pglTaskParameters(pglTraitSettings):
                     problems.append(f"{name}={text[:40]} is not a plain Python value (number, string, bool, None, or a list, tuple or dict of them); convert it, e.g. a numpy array with .tolist()")
                     continue
                 converted[name] = text
+            elif kind == "enum":
+                if value not in (field.get("values") or []):
+                    problems.append(f"{name} should be one of {', '.join(repr(choice) for choice in field.get('values') or [])}, not {value!r:.40}")
+                    continue
+                converted[name] = value
             else:
                 expected = {"bool": (bool,), "int": (int,), "float": (int, float), "str": (str,)}[kind]
                 if not isinstance(value, expected) or (kind in ("int", "float") and isinstance(value, bool)):
@@ -5968,6 +5976,26 @@ class pglTaskParameters(pglTraitSettings):
         return True
 
     # ================================================================
+    def getMissing(self):
+        """
+        The required arguments (those with no default) that are not set yet:
+        left empty, so the task can't be created until they are (getKwargs
+        refuses). An empty list when all are set.
+
+        Returns:
+            list of str: their names, in the task's order
+
+        Example:
+            if parameters.getMissing(): parameters = pglDialogs.traitsDialog(parameters)
+        """
+        missing = []
+        for field in self.fields:
+            name = field["name"]
+            if not field.get("required") or not self.has_trait(name): continue
+            if field["type"] in ("value", "str") and not str(getattr(self, name)).strip(): missing.append(name)
+        return missing
+
+    # ================================================================
     def getKwargs(self):
         """
         Keyword arguments to create the task with: each field's value, with "value"
@@ -5977,15 +6005,13 @@ class pglTaskParameters(pglTraitSettings):
         Returns:
             dict or None
         """
-        kwargs, missing = {}, []
+        missing = self.getMissing()
+        kwargs = {}
         for field in self.fields:
             name = field["name"]
-            if not self.has_trait(name): continue
+            if not self.has_trait(name) or name in missing: continue
             value = getattr(self, name)
             if field["type"] in ("value", "str") and not str(value).strip():
-                if field["required"]:
-                    missing.append(name)
-                    continue
                 if field["type"] == "value": value = None
             elif field["type"] == "value":
                 try:

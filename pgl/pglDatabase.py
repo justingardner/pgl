@@ -8753,6 +8753,8 @@ class pglDatabase(pglAccounts):
             found = {name: fields.get(name) if isinstance(fields.get(name), str) else "" for name in ("taskName", "settingsName", "color")}
             found["block"] = kind == "run" and fields.get("__class__") == "pglBlockRandomRunPlan"
             if found["block"]: found["color"] = ""
+            # a run plan's task arguments that must be set before it can run (pglRunPlan.getMissingTaskParameters, with this computer's tasks)
+            found["missingTaskParameters"] = cls._missingTaskParameters(content) if kind == "run" and not found["block"] and found["taskName"] else []
             # nRuns: as a session plan's runs per session were saved before 2027-01-01
             saved = fields.get("nRunsPerSession", fields.get("nRuns"))
             nRuns = saved if type(saved) is int else 1
@@ -8769,6 +8771,18 @@ class pglDatabase(pglAccounts):
                      members=members.get(planID, []), usedBy=usedBy.get(planID, []),
                      createdBy=creator, createdAt=created, updatedBy=editor, updatedAt=updated, **savedFields(planID, kind, content))
                 for planID, kind, name, description, studyPlanID, creator, created, editor, updated, content, planUUID in rows]
+
+    # ==============================================================
+    @staticmethod
+    def _missingTaskParameters(content):
+        """The required task arguments not set in a saved run plan (its plan_json): pglRunPlan.getMissingTaskParameters; [] if it can't be read."""
+        from .pglPlan import pglRunPlan
+        try:
+            with pglMessages.collectWarnings():
+                plan = pglRunPlan.fromJSON(content)
+                return plan.getMissingTaskParameters() if isinstance(plan, pglRunPlan) else []
+        except Exception:
+            return []
 
     # ==============================================================
     @classmethod

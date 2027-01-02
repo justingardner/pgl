@@ -37,6 +37,65 @@ PLAN_COLORS = {
     "slate": "#8b97a8",
 }
 
+# =====================================================================
+def _settingsNames():
+    """The names of the pgl settings saved on this computer, for the plans' Settings to use dropdowns."""
+    from .pglSettings import pglSettingsManager
+    return [settings.name for settings in pglSettingsManager.getSettings(returnSettingsList=True) or []]
+
+
+# the task classes loaded from run plans' private versions of their task code (_loadPrivateTask), by
+# the SHA-256 of their task's name and code: (class or None, why it could not be loaded, warned yet)
+_privateTasks = {}
+
+
+# =====================================================================
+def _loadPrivateTask(taskName, source):
+    """
+    The task class taskName defined by source (a run plan's private version of its task code), loaded as a
+    module of its own (from a file named for its SHA-256, so inspect and source capture work as for any
+    module), in the package of the task's own version so its relative imports work. Its module is marked
+    _pglPrivateTaskModule, so pglTask.getSubclasses does not list it in place of the task's own class.
+    Returns the _privateTasks entry: [class or None, why not, warned yet].
+    """
+    import hashlib
+    import importlib.util
+    import sys
+    import tempfile
+    from pathlib import Path
+    from .pglExperiment import pglTask
+    key = hashlib.sha256(f"{taskName}\0{source}".encode("utf-8")).hexdigest()
+    if key in _privateTasks: return _privateTasks[key]
+    # (a module that loads itself while loading finds this)
+    entry = _privateTasks[key] = [None, "its code loads the plan's task while it loads.", False]
+    own = pglTask.getSubclasses().get(taskName)
+    package = own.__module__.rpartition(".")[0] if own is not None else "pgl"
+    moduleName = (f"{package}." if package else "") + f"_pglRunPlanTask_{key[:16]}"
+    try:
+        path = Path(tempfile.gettempdir()) / "pglRunPlanTasks" / key[:16] / f"{taskName or 'task'}.py"
+        if not path.is_file() or path.read_text(encoding="utf-8") != source:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location(moduleName, path)
+        module = importlib.util.module_from_spec(spec)
+        module._pglPrivateTaskModule = True
+        sys.modules[moduleName] = module
+        spec.loader.exec_module(module)
+    except Exception as error:
+        sys.modules.pop(moduleName, None)
+        entry[1] = pglMessages.formatError(error)
+        return entry
+    taskClass = module.__dict__.get(taskName)
+    if not (isinstance(taskClass, type) and issubclass(taskClass, pglTask)):
+        entry[1] = f"it defines no task class named {taskName}."
+        return entry
+    # what a run of it saves: the private version, said to be one
+    snapshot = taskClass.__dict__.get("_taskClassSourceSnapshot") or {}
+    if snapshot.get("metadata") is not None: snapshot["metadata"]["sourceScope"] = "runPlan"
+    entry[0] = taskClass
+    return entry
+
+
 #################################################################
 # pglPlan: what every plan has
 #################################################################
@@ -192,8 +251,17 @@ class pglRunPlan(pglPlan):
     with (settingsName). Settings are saved on each computer, so a computer
     without the settings named asks for others (resolveSettingsName).
 
+    Its match rules say which saved runs were run from it (matchesRun,
+    getMatchingRuns): a run matches if one of its tasks (in any phase) is the
+    plan's task, it is matched to an MRI scan if requiresMRI and to a MEG/EEG
+    recording if requiresMNE, and its match code (matchCode, Python: the
+    body of a function of run, scan and mne that returns True or False)
+    returns True. testMatchCode tries the code on a saved run.
+
     Example:
-        plan = pglRunPlan(name="bars left", taskName="pglBarTask", settingsName="jinro")
+        plan = pglRunPlan(name="bars left", taskName="pglBarTask", settingsName="jinro", requiresMRI=True)
+        plan.matchCode = "return run.getTask().data.nTrials >= 40"
+        plan.testMatchCode(92, 0)          # session 92's first run: True, False or the error
         plan = plan.edit()
     """
     kind = "run"
@@ -201,48 +269,560 @@ class pglRunPlan(pglPlan):
     studyPlan = Unicode("", visible=False, help="The name of the study plan the run plan is in (set when it is made, then kept)")
     color = Enum(list(PLAN_COLORS), default_value="slate", itemColors=PLAN_COLORS, help="The color the run plan is shown in (e.g. its box in the database viewer)")
     taskName = Unicode("", help="The task to run: the name of its class, e.g. pglBarTask (see pglTask.getSubclasses)")
-    settingsName = Unicode("", help="The pgl settings the run uses (display, eye tracker, devices and keys). Settings are saved on each computer: on one without these, running the plan asks for others")
+    settingsName = Unicode("", choicesFunction="getSettingsChoices", traitDisplayName="Settings to use", help="The pgl settings the run uses (display, eye tracker, devices and keys): \"\" (Use session settings) for its session plan's. Settings are saved on each computer: on one without these, running the plan asks for others")
     taskParameters = Instance(pglTaskParameters, allow_none=True, visible=False, help="The arguments the task is created with (Task parameters); None for the task's defaults")
+    taskSource = Unicode("", visible=False, help="The plan's private version of its task's code (the whole module), which it runs instead of the task's own version (in the PGL repo or its file); \"\" to run the task's own (setTaskSourceVersion)")
+    # match rules: which saved runs were run from it (matchesRun)
+    requiresMRI = Bool(False, traitDisplayName="Requires an MRI scan", help="A run matches only if it is matched to one of its session's MRI scans (session.getScanRunMatches), so the match code always gets its scan")
+    requiresMNE = Bool(False, traitDisplayName="Requires an MNE recording", help="A run matches only if it has a MEG/EEG recording, so the match code always gets it (not yet paired run by run: for now, its session's MEG/EEG data, session.mne)")
+    matchCode = Unicode("", visible=False, help="Python code saying whether a saved run matches the plan, once its task (and the scan or recording asked for) does: the body of a function of run (a pglRun), scan (its pglMRIScan, if requiresMRI, else None) and mne (its pglMNE, if requiresMNE, else None) that returns True or False, with numpy imported as np. Empty: every such run matches")
+
+    # names the match code has, in the order they are passed to it
+    MATCH_INPUTS = ("run", "scan", "mne")
+    # what match code can check (getMatchHints, and the database viewer's Match code help): (input, what it is, its expression); {task} is the plan's task
+    MATCH_HINTS = (
+        ("run", "Its tasks (the names it saved them under)", "run.getTaskNames()"),
+        ("run", "Whether it ran a task", "run.hasTask(\"{task}\")"),
+        ("run", "Trials of its main task (the one with the most)", "run.getTask().data.nTrials"),
+        ("run", "Trials its main task was set to run", "run.getTask().settings.nTrials"),
+        ("run", "Its main task's own name", "run.getTask().settings.taskName"),
+        ("run", "How long it ran (seconds)", "run.experimentDuration()"),
+        ("run", "When it started", "run.data.startDateTime"),
+        ("run", "Volume triggers it recorded", "run.data.getNumEvents(\"volumeTrigger\")"),
+        ("run", "Volumes removed from its start", "run.getDiscardedVolumeCount()"),
+        ("scan", "Its name (acquisition label)", "scan.name"),
+        ("scan", "Dimensions (x, y, slices, volumes)", "np.array(scan.getScanSummary()[\"scanDims\"])"),
+        ("scan", "Number of volumes", "scan.getScanSummary()[\"scanDims\"][3]"),
+        ("scan", "Voxel size (mm)", "np.array(scan.getScanSummary()[\"voxelDims\"])"),
+        ("scan", "Voxel volume (cubic mm)", "np.prod(scan.getScanSummary()[\"voxelDims\"])"),
+        ("scan", "Slice width (mm, the voxel size across slices)", "scan.getScanSummary()[\"voxelDims\"][2]"),
+        ("scan", "Field of view (mm)", "np.array(scan.getScanSummary()[\"fov\"])"),
+        ("scan", "TR (seconds)", "scan.getScanSummary()[\"trSeconds\"]"),
+        ("scan", "TE (seconds; None without a sidecar)", "scan.getSidecar().get(\"EchoTime\")"),
+        ("scan", "Slice thickness as acquired (mm)", "scan.getSidecar().get(\"SliceThickness\")"),
+        ("scan", "Flip angle (degrees)", "scan.getSidecar().get(\"FlipAngle\")"),
+        ("scan", "Multiband factor", "scan.getSidecar().get(\"MultibandAccelerationFactor\")"),
+        ("scan", "Field strength (tesla)", "scan.getFieldStrength()"),
+        ("mne", "Sampling rate (Hz)", "mne.raw.info[\"sfreq\"]"),
+        ("mne", "Number of channels", "len(mne.raw.ch_names)"),
+        ("mne", "Duration (seconds)", "mne.raw.times[-1]"),
+    )
 
     # =====================================================================
     def getTaskClass(self):
-        """The task's class (a pglTask subclass), or None if this computer does not have it."""
+        """
+        The task's class (a pglTask subclass): defined by the plan's private
+        version of its code (taskSource) if it has one, else the task's own
+        (pglTask.getSubclasses). None if this computer does not have it, or
+        the private version does not load (with a warning, once).
+        """
         from .pglExperiment import pglTask
-        return pglTask.getSubclasses().get(self.taskName)
+        if not self.taskSource: return pglTask.getSubclasses().get(self.taskName)
+        entry = _loadPrivateTask(self.taskName, self.taskSource)
+        if entry[0] is None and not entry[2]:
+            entry[2] = True
+            pglMessages.warning(f"Run plan {self.name!r}'s private version of task {self.taskName} could not be loaded.\n\n{entry[1]}\n\nFix it in the Task code view (Edit in your code editor), or choose the task's own version there.")
+        return entry[0]
 
     # =====================================================================
     def getTaskParameters(self):
         """
         The arguments the task is created with: taskParameters, or the task's
-        defaults if they are not set (or are for another task). None if this
-        computer does not have the task.
+        defaults if they are not set (or are for another task). When the task
+        on this computer takes other arguments than those saved (it gained or
+        lost one since), its arguments now, with the saved values of those it
+        still has. None if this computer does not have the task.
         """
         taskClass = self.getTaskClass()
         if taskClass is None: return None
-        if self.taskParameters is not None and self.taskParameters.taskName == self.taskName: return self.taskParameters
-        return pglTaskParameters(taskClass)
+        saved = self.taskParameters if self.taskParameters is not None and self.taskParameters.taskName == self.taskName else None
+        current = pglTaskParameters(taskClass)
+        if saved is None: return current
+        if saved.fields == current.fields: return saved
+        # the task's arguments changed (one added or removed, or its type or how its dialog shows it): its arguments now, keeping the
+        # values saved for those it still has (as a Python value when it was typed as one and now is not, or the other way)
+        import ast
+        savedTypes = {field["name"]: field["type"] for field in saved.fields}
+        for field in current.fields:
+            name = field["name"]
+            if name not in savedTypes or not saved.has_trait(name) or not current.has_trait(name): continue
+            value = getattr(saved, name)
+            try:
+                if savedTypes[name] == "value" and field["type"] != "value":
+                    try: value = ast.literal_eval(value.strip()) if value.strip() else ""
+                    except (ValueError, SyntaxError): value = value.strip()
+                    if field["type"] == "str" and value is None: value = ""
+                elif savedTypes[name] != "value" and field["type"] == "value": value = repr(value)
+                setattr(current, name, value)
+            except Exception: pass  # it can't be kept as it is now: its default
+        return current
 
     # =====================================================================
-    def resolveSettingsName(self):
+    def getMissingTaskParameters(self):
         """
-        The settings to run the plan with on this computer: settingsName if it
-        has them; otherwise a dialog says so and offers the settings it has
-        (OK runs with the one chosen, Cancel does not run).
+        The required arguments of the plan's task (those with no default)
+        that are not set in its task parameters (getTaskParameters), so the
+        task can't run until Task parameters sets them. An empty list when
+        all are set, or with no task or one this computer does not have.
+
+        Example:
+            missing = runPlan.getMissingTaskParameters()
+            if missing: runPlan.editTaskParameters()
+        """
+        parameters = self.getTaskParameters()
+        return parameters.getMissing() if parameters is not None else []
+
+    # =====================================================================
+    def editTaskParameters(self):
+        """
+        Edit the arguments the task is created with (getTaskParameters: those
+        set, else the task's defaults) in a dialog, as Task parameters in its
+        edit() dialog does, and set them in the plan (savePlan saves them).
+
+        Required arguments not set yet (getMissingTaskParameters) are named
+        in the dialog with "(required)".
+
+        Returns:
+            pglRunPlan: this plan, with its taskParameters changed; None if cancelled or this computer does not have the task
+
+        Example:
+            if runPlan.editTaskParameters() is not None: pglDatabase.savePlan(runPlan)
+        """
+        from .pglDialog import pglDialogs
+        parameters = self.getTaskParameters()
+        if parameters is None:
+            pglMessages.warning(f"The parameters of run plan {self.name!r}'s task can't be edited: " + (f"this computer does not have the task {self.taskName}." if self.taskName else "it has no task chosen (Edit… chooses one)."))
+            return None
+        edited = pglDialogs.traitsDialog(parameters)
+        if edited is None: return None
+        self.taskParameters = edited
+        return self
+
+    # =====================================================================
+    def getTaskSource(self):
+        """
+        The code of the plan's task that it runs: its private version
+        (taskSource) if it has one, else the task's own version as this
+        computer has it now (pglTask.getClassSource(fromFile=True): its file
+        as saved). A dict with source, className, classLine, sourceFile (None
+        for the private version) and sha256, and version ("private" or
+        "file"). None, after a warning, with no task or one this computer
+        does not have.
+
+        Example:
+            print(runPlan.getTaskSource()["source"])
+        """
+        import hashlib
+        from .pglExperiment import pglTask
+        if self.taskSource:
+            return {"source": self.taskSource, "className": self.taskName, "classLine": pglTask._findClassLine(self.taskSource, self.taskName, ""), "sourceFile": None,
+                    "sha256": hashlib.sha256(self.taskSource.encode("utf-8")).hexdigest(), "version": "private"}
+        taskClass = self.getTaskClass()
+        if taskClass is None:
+            pglMessages.warning(f"Run plan {self.name!r} has no task code to show: " + (f"this computer does not have the task {self.taskName}." if self.taskName else "it has no task chosen."))
+            return None
+        info = taskClass.getClassSource(fromFile=True)
+        return {**info, "version": "file"} if info is not None else None
+
+    # =====================================================================
+    def getTaskSourceVersion(self):
+        """Which version of its task's code the plan runs: "private" (its own copy, taskSource) or "file" (the task's own, in the PGL repo or its file)."""
+        return "private" if self.taskSource else "file"
+
+    # =====================================================================
+    def getTaskSourceChoices(self):
+        """
+        The versions of its task's code the plan can run, as (version, label):
+        ("file", "PGL repo version") when the task's code is in the PGL repo,
+        else ("file", "<its file> version"), then ("private", "Private
+        version"): a copy kept in the plan.
+
+        Example:
+            runPlan.getTaskSourceChoices()
+        """
+        from pathlib import Path
+        from .pglExperiment import pglTask
+        import pgl as pglPackage
+        own = pglTask.getSubclasses().get(self.taskName)
+        snapshot = (own.__dict__.get("_taskClassSourceSnapshot") or {}) if own is not None else {}
+        sourceFile = (snapshot.get("metadata") or {}).get("sourceFile")
+        label = "The task's own version"
+        if sourceFile:
+            package = Path(pglPackage.__file__).resolve().parent
+            # the repo: the folder holding the pgl package when it is a git checkout, else the package itself
+            repo = package.parent if (package.parent / ".git").exists() else package
+            label = "PGL repo version" if Path(sourceFile).resolve().is_relative_to(repo) else f"{Path(sourceFile).name} version"
+        return [("file", label), ("private", "Private version")]
+
+    # =====================================================================
+    def setTaskSourceVersion(self, version):
+        """
+        Choose the version of its task's code the plan runs: "private" copies
+        the task's own code into the plan (taskSource: edits to it stay in the
+        plan; kept as it is if it already has one), "file" runs the task's own
+        version again (its private version is dropped). savePlan saves it.
+
+        Returns:
+            pglRunPlan: this plan; None (after a warning) if the task's code can't be read to copy
+
+        Example:
+            runPlan.setTaskSourceVersion("private")
+            pglDatabase.savePlan(runPlan)
+        """
+        if version not in ("private", "file"):
+            pglMessages.warning(f"Could not choose the version of run plan {self.name!r}'s task code: {version!r} is not one.\n\nUse \"private\" or \"file\".")
+            return None
+        if version == "file":
+            self.taskSource = ""
+            return self
+        if self.taskSource: return self
+        info = self.getTaskSource()
+        if info is None: return None
+        self.taskSource = info["source"]
+        return self
+
+    # =====================================================================
+    def getTaskSourcePath(self):
+        """
+        The file to edit the plan's task code in: the task's own file (its
+        version in the PGL repo or elsewhere), or for its private version a
+        copy of it in a temporary folder named for the plan (written from
+        taskSource; edits saved there reach the plan only when taskSource is
+        set from it, as the database viewer does when it sees them saved).
+        None, after a warning, if there is none.
+
+        Example:
+            path = runPlan.getTaskSourcePath()
+        """
+        import tempfile
+        from pathlib import Path
+        info = self.getTaskSource()
+        if info is None: return None
+        if info["version"] == "file":
+            if info["sourceFile"] and Path(info["sourceFile"]).is_file(): return Path(info["sourceFile"])
+            pglMessages.warning(f"The code of task {self.taskName} has no file to edit (it was defined in {info['sourceFile'] or 'a notebook or interpreter'}).\n\nChoose Private version to keep a copy in the run plan, and edit that.")
+            return None
+        folder = "".join(character if character.isalnum() or character in "-_" else "_" for character in (self.planUUID or self.name or "runPlan"))
+        path = Path(tempfile.gettempdir()) / "pglRunPlanSource" / folder / f"{self.taskName or 'task'}.py"
+        try:
+            if not path.is_file() or path.read_text(encoding="utf-8") != self.taskSource:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(self.taskSource, encoding="utf-8")
+        except OSError as error:
+            pglMessages.warning(f"Could not write run plan {self.name!r}'s private task code to edit.\n\n{path}: {error}")
+            return None
+        return path
+
+    # =====================================================================
+    def openTaskSource(self):
+        """
+        Open the plan's task code in the code editor chosen in the viewer
+        settings (VS Code unless another is chosen), at its class: the file
+        getTaskSourcePath gives (the task's own file, so edits change it, or
+        a copy of the private version).
+
+        Returns:
+            Path: the file opened; None (after a warning) if it could not be
+
+        Example:
+            runPlan.openTaskSource()
+        """
+        from .pglDialog import pglDialogs
+        path = self.getTaskSourcePath()
+        if path is None: return None
+        info = self.getTaskSource() or {}
+        return path if pglDialogs._openInEditor(path, info.get("classLine") or 1, what=f"the code of task {self.taskName}") else None
+
+    # =====================================================================
+    def getSettingsChoices(self):
+        """The Settings to use dropdown's choices: Use session settings (""), then the settings saved on this computer."""
+        return [("", "Use session settings")] + [(name, name) for name in _settingsNames()]
+
+    # =====================================================================
+    def getSettingsName(self, sessionPlan=None):
+        """
+        The settings the plan runs with: settingsName, or (when it is "", Use
+        session settings) the settings of sessionPlan (a pglSessionPlan, the
+        session plan the run is in); "" if neither says.
+
+        Example:
+            runPlan.getSettingsName(sessionPlan)
+        """
+        if self.settingsName: return self.settingsName
+        return getattr(sessionPlan, "settingsName", "") or ""
+
+    # =====================================================================
+    def resolveSettingsName(self, sessionPlan=None):
+        """
+        The settings to run the plan with on this computer: getSettingsName
+        (its settingsName, or sessionPlan's settings for Use session settings)
+        if it has them; otherwise a dialog says so and offers the settings it
+        has (OK runs with the one chosen, Cancel does not run).
 
         Returns:
             str: the name of the settings to use, or None (cancelled, or no saved settings)
         """
-        from .pglSettings import pglSettingsManager
         from .pglDialog import pglDialogs
-        names = [settings.name for settings in pglSettingsManager.getSettings(returnSettingsList=True) or []]
-        if self.settingsName in names: return self.settingsName
-        missing = f"Run plan {self.name!r} uses the settings {self.settingsName!r}, which are not on this computer." if self.settingsName else f"Run plan {self.name!r} does not say which settings to use."
+        names = _settingsNames()
+        settingsName = self.getSettingsName(sessionPlan)
+        if settingsName in names: return settingsName
+        where = f"Run plan {self.name!r}" + (f" (with the settings of session plan {sessionPlan.name!r})" if not self.settingsName and sessionPlan is not None else "")
+        missing = f"{where} uses the settings {settingsName!r}, which are not on this computer." if settingsName else f"{where} does not say which settings to use."
         if not names:
             pglMessages.warning(f"{missing} There are no saved settings here either: make some with pgl.settings(), then run the plan again.")
             return None
         pglMessages.warning(f"{missing} Choose the settings to run it with instead.", level=1)
         chosen = pglDialogs.chooseItem(names, title=f"{missing} Choose settings to use instead, or Cancel")
         return None if chosen is None else names[chosen]
+
+    # ++++++++++++++++++++++++++++++++ match rules ++++++++++++++++++++++++++++++
+    # =====================================================================
+    def getTaskLabel(self):
+        """
+        The plan's task as people read it: the task's own name, then its
+        class name in parentheses, e.g. "NSD-mini (pglNSDMiniTask)" (just
+        the class name when the task has no other name, or is not known
+        here); "(no task chosen)" without one.
+
+        Example:
+            print(runPlan.getTaskLabel())
+        """
+        if not self.taskName: return "(no task chosen)"
+        from .pglExperiment import pglTask
+        taskClass = pglTask.getSubclasses().get(self.taskName)
+        readable = taskClass.getTaskName() if taskClass is not None else ""
+        return f"{readable} ({self.taskName})" if readable and readable != self.taskName else self.taskName
+
+    # =====================================================================
+    def matchesRun(self, session, runIndex):
+        """
+        Whether run runIndex (from 0) of session (a pglSession, or a
+        sessionID to load) was run from this plan: one of its tasks is the
+        plan's, it has the MRI scan and MEG/EEG recording the plan requires,
+        and its match code returns True (testMatchCode tries the code alone).
+
+        Returns:
+            bool: whether it matches, or None (with a warning) if that can't be worked out (e.g. the match code fails)
+
+        Example:
+            plan.matchesRun(session, 0)
+        """
+        result = self._tryMatch(session, runIndex, None, checkTask=True)
+        if result["error"]:
+            pglMessages.warning(f"Could not tell whether run {runIndex} of session {result['sessionID']} matches run plan {self.name!r}.\n\n{result['error']}")
+            return None
+        return result["matched"]
+
+    # =====================================================================
+    def getMatchingRuns(self, session):
+        """
+        The runs of session (a pglSession, or a sessionID to load) that match
+        this plan (matchesRun), by index (from 0).
+
+        Returns:
+            list of int: [] if none do, or (with a warning) if that can't be worked out
+
+        Example:
+            plan.getMatchingRuns(92)   # e.g. [0, 2]
+        """
+        try:
+            session = self._matchSession(session)
+        except Exception as error:
+            pglMessages.warning(f"Could not find the runs that match run plan {self.name!r}.\n\n{pglMessages.formatError(error)}")
+            return []
+        matching = []
+        for runIndex in range(len(session.runs or [])):
+            matched = self.matchesRun(session, runIndex)
+            if matched is None: return []
+            if matched: matching.append(runIndex)
+        return matching
+
+    # =====================================================================
+    def testMatchCode(self, session, runIndex, code=None):
+        """
+        Try the plan's match code on run runIndex (from 0) of session (a
+        pglSession, or a sessionID to load): its match code, or code instead
+        (e.g. code being written, to try before saving it), on any run with
+        the scan or recording the plan requires (whatever its task, so code
+        can be tried on runs it was not written for; matchesRun checks the
+        task too). Runs the code with run (the pglRun), scan (the pglMRIScan it
+        is matched to, if the plan requiresMRI, else None) and mne (the
+        session's pglMNE, if it requiresMNE, else None): it must return True
+        or False. Never raises: what went wrong is in error.
+
+        Returns:
+            dict: matched (True, False, or None if it could not tell), reason
+            (why it does or doesn't match), ran (whether the code ran),
+            returned (what it returned, as repr, if that was not True or
+            False; else ""), output (what the code printed), error (the error
+            or traceback, or "" if none), taskNote (that the run does not
+            have the plan's task, so it would not match, whatever the code
+            says; else ""), sessionID, runIndex
+
+        Example:
+            result = plan.testMatchCode(92, 0, code="return scan.getVolumeCount() > 100")
+            print(result["matched"], result["reason"], result["error"])
+        """
+        return self._tryMatch(session, runIndex, code, checkTask=False)
+
+    # =====================================================================
+    def _tryMatch(self, session, runIndex, code, *, checkTask):
+        """testMatchCode's result (with the run's task checked first if checkTask, as matchesRun does). Never raises."""
+        result = dict(matched=None, reason="", ran=False, returned="", output="", error="", taskNote="", sessionID=getattr(session, "sessionID", session), runIndex=runIndex)
+        try:
+            session = self._matchSession(session)
+            result["sessionID"] = session.sessionID
+            self._testMatch(session, runIndex, self.matchCode if code is None else code, result, checkTask)
+        except Exception as error:
+            result["matched"], result["error"] = None, pglMessages.formatError(error)
+        return result
+
+    # =====================================================================
+    def _matchSession(self, session):
+        """session, or the session of that ID loaded from the database (the plan's). Raises if it can't be loaded."""
+        from .pglSession import pglSession
+        if isinstance(session, pglSession): return session
+        from .pglDatabase import pglDatabase
+        with pglMessages.collectWarnings() as warnings:
+            loaded = pglDatabase.loadSession(int(session), settingsName=getattr(self, "_settingsName", None))
+        if loaded is None: raise RuntimeError(warnings[-1] if warnings else f"Session {session} could not be loaded.")
+        return loaded
+
+    # =====================================================================
+    def _matchInputs(self, session, runIndex):
+        """What the match code gets for run runIndex of session: (run, scan, mne), with why a requirement is not met ("" if they all are). Raises if runIndex is not a run."""
+        runs = list(session.runs or [])
+        if type(runIndex) is not int or not 0 <= runIndex < len(runs):
+            raise ValueError(f"Session {session.sessionID} has no run {runIndex!r}: its runs are 0 to {len(runs) - 1}." if runs else f"Session {session.sessionID} has no behavioral runs.")
+        run, scan, mne, missing = runs[runIndex], None, None, ""
+        # the scan only if the plan requires one, the recording likewise
+        if self.requiresMRI and session.mri is not None and session.scanRunCorrespondence is not None:
+            scanIndex = next((scanIndex for scanIndex, matchedRun in session.getScanRunMatches() if matchedRun == runIndex), None)
+            if scanIndex is not None: scan = session.mri.scans[scanIndex]
+        # not paired run by run yet: the session's MEG/EEG data
+        if self.requiresMNE: mne = session.mne
+        if self.requiresMRI and scan is None: missing = f"Run {runIndex} is not matched to an MRI scan, which run plan {self.name!r} requires."
+        elif self.requiresMNE and mne is None: missing = f"Session {session.sessionID} has no MEG/EEG recording, which run plan {self.name!r} requires."
+        return run, scan, mne, missing
+
+    # =====================================================================
+    def _testMatch(self, session, runIndex, code, result, checkTask):
+        """_tryMatch's checks (the run's task only if checkTask), filling result. Raises when the code can't be run (e.g. it does not compile, or the run can't be read)."""
+        run, scan, mne, missing = self._matchInputs(session, runIndex)
+        if checkTask:
+            if not self.taskName: raise ValueError(f"Run plan {self.name!r} has no task, so no run can match it.\n\nChoose its task (Edit…).")
+            if not run.hasTask(self.taskName):
+                result["matched"], result["reason"] = False, f"Run {runIndex} does not run {self.taskName} (its tasks: {run.getTaskNames() or 'none'})."
+                return
+        elif not self.taskName or not run.hasTask(self.taskName):
+            # tried anyway (code can be tried on any run), saying it would not match
+            result["taskNote"] = (f"Session {session.sessionID} run {runIndex} does not have task {self.getTaskLabel()}, so it would not match: its tasks are {run.getTaskNames() or 'none'}."
+                                  if self.taskName else f"Run plan {self.name!r} has no task chosen, so no run would match it.")
+        if missing:
+            result["matched"], result["reason"] = False, missing
+            return
+        if not (code or "").strip():
+            result["matched"], result["reason"] = True, "There is no match code, so every run of its task" + (" with what the plan requires" if self.requiresMRI or self.requiresMNE else "") + " matches."
+            return
+        function = self.compileMatchCode(code)
+        import contextlib
+        import io
+        import traceback
+        output = io.StringIO()
+        result["ran"] = True
+        try:
+            # what the code prints is shown with its result (this swaps sys.stdout briefly, for the whole program)
+            with contextlib.redirect_stdout(output):
+                value = function(run, scan, mne)
+        except Exception as error:
+            result["output"] = output.getvalue()
+            # the traceback from the code down, its lines numbered as written
+            frames = traceback.extract_tb(error.__traceback__)[1:]
+            result["error"] = "".join(traceback.format_list(frames)) + "".join(traceback.format_exception_only(type(error), error))
+            return
+        result["output"] = output.getvalue()
+        if type(value).__name__ in ("bool", "bool_"):
+            result["matched"] = bool(value)
+            result["reason"] = f"The match code returned {bool(value)}."
+        else:
+            result["returned"] = repr(value)
+            result["error"] = f"The match code returned {value!r}, not True or False." + ("\n\nEnd it with a return (e.g. return run.getTask().data.nTrials > 0)." if value is None else "")
+
+    # =====================================================================
+    def compileMatchCode(self, code=None):
+        """
+        The match code (matchCode, or code) as a function of run, scan and
+        mne: its lines, as written, the body of def match(run, scan, mne),
+        with numpy imported as np.
+        Raises SyntaxError (with its line and column) if it does not compile.
+        """
+        import ast
+        code = self.matchCode if code is None else code
+        filename = f"<match code of run plan {self.name}>"
+        # parsed as written (so errors point at its lines and columns), then made the body of match(run, scan, mne)
+        module = ast.parse(code, filename)
+        function = ast.parse(f"def match({', '.join(self.MATCH_INPUTS)}): pass").body[0]
+        function.body = module.body or [ast.Pass()]
+        module.body = [function]
+        ast.fix_missing_locations(module)
+        # its lines as written, for tracebacks
+        import linecache
+        linecache.cache[filename] = (len(code), None, [line + "\n" for line in code.splitlines()], filename)
+        # numpy is there as np, for the code to use
+        import numpy
+        namespace = {"__builtins__": __builtins__, "__name__": "pglMatchCode", "np": numpy}
+        exec(compile(module, filename, "exec"), namespace)
+        return namespace["match"]
+
+    # =====================================================================
+    @classmethod
+    def _hintText(cls, value):
+        """A value as getMatchHints shows it: numbers plainly (6 significant digits, numpy scalars as numbers), lists of them likewise, the rest as repr."""
+        if getattr(value, "ndim", None) == 0 and hasattr(value, "item"): value = value.item()
+        if isinstance(value, float): return f"{value:.6g}"
+        # a numpy array of numbers: array([1.38889, 1.38889, 1.4])
+        if getattr(value, "ndim", None) == 1 and getattr(getattr(value, "dtype", None), "kind", "") in "iuf": return "array([" + ", ".join(cls._hintText(item) for item in value) + "])"
+        if isinstance(value, (list, tuple)) and value and all(isinstance(item, (int, float)) or getattr(item, "ndim", None) == 0 for item in value):
+            return "[" + ", ".join(cls._hintText(item) for item in value) + "]"
+        return repr(value)
+
+    # =====================================================================
+    def getMatchHints(self, session=None, runIndex=None):
+        """
+        What the plan's match code can check (MATCH_HINTS): for run, and for
+        scan and mne if the plan requires them (they are None otherwise). With
+        session (a pglSession, or a sessionID to load) and runIndex, each
+        with its value for that run (what testMatchCode would give the code).
+        Never raises: a value that can't be read says why.
+
+        Returns:
+            list of dict: input ("run", "scan" or "mne"), what, expression,
+            value (its repr, "" without a run, or "(error) ..." if it fails)
+
+        Example:
+            for hint in plan.getMatchHints(92, 0): print(hint["expression"], "=", hint["value"])
+        """
+        inputs = [name for name, used in (("run", True), ("scan", self.requiresMRI), ("mne", self.requiresMNE)) if used]
+        hints = [dict(input=name, what=what, expression=expression.replace("{task}", self.taskName or "pglTask"), value="") for name, what, expression in self.MATCH_HINTS if name in inputs]
+        if session is None or runIndex is None: return hints
+        try:
+            session = self._matchSession(session)
+            run, scan, mne, missing = self._matchInputs(session, runIndex)
+        except Exception as error:
+            for hint in hints: hint["value"] = f"(error) {pglMessages.formatError(error)}"
+            return hints
+        import numpy
+        values = dict(run=run, scan=scan, mne=mne)
+        for hint in hints:
+            if values[hint["input"]] is None:
+                hint["value"] = f"(no {hint['input']}: {missing or 'none for this run'})"
+                continue
+            try:
+                with pglMessages.collectWarnings():
+                    hint["value"] = self._hintText(eval(hint["expression"], {"__builtins__": __builtins__, "np": numpy}, dict(values)))
+            except Exception as error:
+                hint["value"] = f"(error) {type(error).__name__}: {error}"
+        return hints
 
     # =====================================================================
     def edit(self):
@@ -281,16 +861,23 @@ class pglRunPlan(pglPlan):
 #################################################################
 class pglRunPlanEditor(pglTraitSettings):
     """
-    The dialog pglRunPlan.edit shows: the task and settings as dropdowns (the
-    chosen one first, as in pgl.launcher()), and a Task parameters button.
+    The dialog pglRunPlan.edit shows: the task as a dropdown (the chosen one
+    first, as in pgl.launcher()), a Task parameters button, and the settings
+    as a dropdown (Use session settings first, then this computer's).
     """
     name = Unicode("", help="Name of the plan: unique within its study plan, across its session and run plans")
     description = Unicode("", help="What the plan is for")
     color = Enum(list(PLAN_COLORS), default_value="slate", itemColors=PLAN_COLORS, help="The color the run plan is shown in (e.g. its box in the database viewer)")
-    task = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Task: {}", itemLabelsFunction="getTaskLabels", traitDisplayName="Task", help="The task to run: the tasks on this computer (the chosen one first)")
+    task = List(Unicode(), default_value=[], itemLabelsFunction="getTaskLabels", traitDisplayName="Task", help="The task to run: the tasks on this computer (the chosen one first)")
     editTaskParameters = Bool(False, isButton=True, traitDisplayName="Task parameters", help="Set the arguments the task is created with (its __init__ parameters), starting from their defaults")
-    settingsName = List(Unicode(), default_value=[], fullWidth=True, displayFormat="Settings: {}", itemLabelsFunction="getSettingsLabels", traitDisplayName="Settings to use", help="The pgl settings the run uses: those saved on this computer (the chosen one first)")
+    settingsName = Unicode("", choicesFunction="getSettingsChoices", traitDisplayName="Settings to use", help="The pgl settings the run uses: Use session settings (its session plan's, the default), or one of those saved on this computer instead")
+    requiresMRI = Bool(False, traitDisplayName="Requires an MRI scan", help="A run matches the plan only if it is matched to one of its session's MRI scans, so the match code always gets its scan")
+    requiresMNE = Bool(False, traitDisplayName="Requires an MNE recording", help="A run matches the plan only if it has a MEG/EEG recording, so the match code always gets it (for now, its session's MEG/EEG data)")
     parameters = Instance(pglTaskParameters, allow_none=True, visible=False, help="The task parameters set so far")
+    # edited in the database viewer's Match code panel (or set on the plan), kept as it is here
+    matchCode = Unicode("", visible=False, help="The plan's match code, kept as it was")
+    # chosen and edited in the database viewer's Task code view, kept as it is here (dropped if another task is chosen)
+    taskSource = Unicode("", visible=False, help="The plan's private version of its task code, kept as it was")
 
     # =====================================================================
     @property
@@ -302,15 +889,15 @@ class pglRunPlanEditor(pglTraitSettings):
     def fromPlan(cls, plan):
         """The dialog's settings for plan, with this computer's tasks and settings to choose from."""
         from .pglExperiment import pglTask
-        from .pglSettings import pglSettingsManager
         tasks = pglTask.getSubclasses()
         taskNames = sorted(tasks, key=lambda name: tasks[name].getTaskName().casefold())
-        settingsNames = [settings.name for settings in pglSettingsManager.getSettings(returnSettingsList=True) or []]
         editor = cls()
         editor.name, editor.description, editor.color = plan.name, plan.description, plan.color
         editor.task = ([plan.taskName] if plan.taskName else []) + [name for name in taskNames if name != plan.taskName]
-        editor.settingsName = ([plan.settingsName] if plan.settingsName else []) + [name for name in settingsNames if name != plan.settingsName]
+        editor.settingsName = plan.settingsName
         editor.parameters = plan.taskParameters
+        editor.requiresMRI, editor.requiresMNE, editor.matchCode = plan.requiresMRI, plan.requiresMNE, plan.matchCode
+        editor.taskSource = plan.taskSource
         return editor
 
     # =====================================================================
@@ -324,10 +911,12 @@ class pglRunPlanEditor(pglTraitSettings):
 
     # =====================================================================
     def toPlan(self, plan=None):
-        """The run plan the dialog describes, edited from plan (the parameters only if they are the chosen task's)."""
+        """The run plan the dialog describes, edited from plan (the parameters only if they are the chosen task's; its private task code only if its task is kept)."""
         taskName = self.task[0] if self.task else ""
         parameters = self.parameters if self.parameters is not None and self.parameters.taskName == taskName else None
-        return pglRunPlan(name=self.name, description=self.description, color=self.color, taskName=taskName, settingsName=self.settingsName[0] if self.settingsName else "", taskParameters=parameters)
+        taskSource = self.taskSource if plan is None or plan.taskName == taskName else ""
+        return pglRunPlan(name=self.name, description=self.description, color=self.color, taskName=taskName, settingsName=self.settingsName, taskParameters=parameters,
+                          requiresMRI=self.requiresMRI, requiresMNE=self.requiresMNE, matchCode=self.matchCode, taskSource=taskSource)
 
     # =====================================================================
     def getTaskLabels(self, traitName, taskNames):
@@ -338,11 +927,9 @@ class pglRunPlanEditor(pglTraitSettings):
         return [f"{label} ({name})" if labels.count(label) > 1 and label != name else label for name, label in zip(taskNames, labels)]
 
     # =====================================================================
-    def getSettingsLabels(self, traitName, settingsNames):
-        """The settings choices; settings this computer does not have say so."""
-        from .pglSettings import pglSettingsManager
-        names = {settings.name for settings in pglSettingsManager.getSettings(returnSettingsList=True) or []}
-        return [name if name in names else f"{name} (not on this computer)" for name in settingsNames]
+    def getSettingsChoices(self):
+        """The Settings to use dropdown's choices, as the run plan's (pglRunPlan.getSettingsChoices)."""
+        return pglRunPlan.getSettingsChoices(self)
 
 
 #################################################################
@@ -366,11 +953,43 @@ class pglBlockRandomRunPlan(pglRunPlan):
 
     color = Enum(list(PLAN_COLORS), default_value="slate", visible=False, help="Not used: a block is shown in the colors of its run plans")
     runPlans = List(Unicode(), visible=False, help="The names of the run plans the block's runs are chosen from, each listed once")
+    # each run runs the task of the run plan chosen for it, so the block has none of its own
+    taskName = Unicode("", visible=False, help="Not used: each run of the block runs the task of the run plan chosen for it")
+    # a run matches a block when it matches one of its run plans (their rules), so it has none of its own
+    requiresMRI = Bool(False, visible=False, help="Not used: a run matches a block when it matches one of its run plans")
+    requiresMNE = Bool(False, visible=False, help="Not used: a run matches a block when it matches one of its run plans")
 
     # =====================================================================
     @property
     def dialogTitle(self):
         return "Block random run plan" + (f": {self.name}" if self.name else "")
+
+    # =====================================================================
+    def _tryMatch(self, session, runIndex, code, *, checkTask):
+        """
+        As a run plan's, for a block: a run matches it when it matches one of
+        its run plans (loaded from the database), by their rules (code is not
+        used). reason says which, or why none.
+        """
+        result = dict(matched=None, reason="", ran=False, returned="", output="", error="", taskNote="", sessionID=getattr(session, "sessionID", session), runIndex=runIndex)
+        try:
+            session = self._matchSession(session)
+            result["sessionID"] = session.sessionID
+            members = self.loadMembers(settingsName=getattr(self, "_settingsName", None))
+            missing = [name for name, plan in zip(self.getMembers(), members) if plan is None]
+            if missing: raise RuntimeError(f"Run plan{'s' if len(missing) != 1 else ''} {', '.join(repr(name) for name in missing)} of block {self.name!r} could not be loaded.")
+            reasons = []
+            for plan in members:
+                tried = plan._tryMatch(session, runIndex, None, checkTask=checkTask)
+                if tried["error"]: raise RuntimeError(f"Run plan {plan.name!r} of the block: {tried['error']}")
+                if tried["matched"]:
+                    result.update(matched=True, reason=f"Run {runIndex} matches run plan {plan.name!r} of the block.", ran=tried["ran"], output=tried["output"])
+                    return result
+                reasons.append(f"{plan.name}: {tried['reason']}")
+            result["matched"], result["reason"] = False, "It matches none of the block's run plans." + ("\n" + "\n".join(reasons) if reasons else " The block has none.")
+        except Exception as error:
+            result["matched"], result["error"] = None, pglMessages.formatError(error)
+        return result
 
     # =====================================================================
     def edit(self, runPlanChoices=None):
@@ -399,10 +1018,15 @@ class pglBlockRandomRunPlan(pglRunPlan):
 class pglBlockRandomRunPlanEditor(pglRunPlanEditor):
     """
     The dialog pglBlockRandomRunPlan.edit shows: a run plan's, with the run
-    plans to choose among (checkboxes) and no color.
+    plans to choose among (checkboxes), and no color, task or task parameters
+    (each run runs the task of the run plan chosen for it).
     """
     color = Enum(list(PLAN_COLORS), default_value="slate", visible=False, help="Not used: a block is shown in the colors of its run plans")
+    task = List(Unicode(), default_value=[], visible=False, help="Not used: each run of the block runs the task of the run plan chosen for it")
+    editTaskParameters = Bool(False, isButton=True, visible=False, help="Not used: each run of the block runs the task of the run plan chosen for it, with its parameters")
     runPlans = List(Instance(pglItem), default_value=[], settingsListKey="name", multiSelect=True, maxRowsVisible=8, traitDisplayName="Run plans in the block", help="The run plans the block's runs are chosen from (a scheduler chooses which each run uses)")
+    requiresMRI = Bool(False, visible=False, help="Not used: a run matches a block when it matches one of its run plans")
+    requiresMNE = Bool(False, visible=False, help="Not used: a run matches a block when it matches one of its run plans")
 
     # =====================================================================
     @property
@@ -455,6 +1079,7 @@ class pglSessionPlan(pglPlan):
     color = Enum(list(PLAN_COLORS), default_value="blue", itemColors=PLAN_COLORS, help="The color the session plan is shown in (e.g. its box in the database viewer)")
     nRunsPerSession = Int(1, min=1, traitDisplayName="Runs per session", help="The number of runs in each session")
     nSessions = Int(1, min=1, max=999, traitDisplayName="Sessions", help="How many sessions of it a subject runs in its study plan (kept by the study plan: changing it here sets the sessions themselves as what sets that)")
+    settingsName = Unicode("", choicesFunction="getSettingsChoices", traitDisplayName="Settings to use", help="The pgl settings its runs use (display, eye tracker, devices and keys), unless a run plan chooses others (run plans Use session settings by default). Settings are saved on each computer: on one without these, running asks for others")
     runPlans = List(Unicode(), visible=False, help="The names of the run plans the session's runs are chosen from, each listed once (in no particular order; runOrder says which each run uses)")
     runOrder = List(Unicode(), visible=False, help="The run plan of each run, in order: one of runPlans, or \"\" for a run not chosen yet (nRunsPerSession of them)")
 
@@ -466,6 +1091,11 @@ class pglSessionPlan(pglPlan):
             legacy = data.pop("nRuns")
             data.setdefault("nRunsPerSession", legacy)
         return super().updateTraitsFromDict(data, filename=filename, typeConverter=typeConverter)
+
+    # =====================================================================
+    def getSettingsChoices(self):
+        """The Settings to use dropdown's choices: none chosen (""), then the settings saved on this computer."""
+        return [("", "None chosen")] + [(name, name) for name in _settingsNames()]
 
     # =====================================================================
     def getRunOrder(self):

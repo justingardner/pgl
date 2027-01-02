@@ -27,11 +27,11 @@ from threading import Event, Lock, Thread, local
 from datetime import datetime
 
 from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, QRegularExpression, QSettings, QSize, Qt, QSignalBlocker, Signal, Slot, QTimer
-from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QIntValidator, QPixmap, QPolygonF, QRegularExpressionValidator, QTextDocument
+from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPalette, QPen, QIntValidator, QPixmap, QPolygonF, QRegularExpressionValidator, QSyntaxHighlighter, QTextCharFormat, QTextDocument, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QScrollArea, QStackedWidget, QGraphicsItem, QGraphicsLineItem, QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
-    QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QMenu, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QGraphicsSimpleTextItem, QGraphicsTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QMenu, QPlainTextEdit, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .pglDatabase import pglDatabase
@@ -971,6 +971,13 @@ class _pglBox(QGraphicsObject):
     dropTarget = False
     # room kept free at the right of the title and detail lines (e.g. for a study plan's count of sessions, _pglPlanBox)
     rightInset = 0
+    # lines written under the box (_pglCatalogGraph.setBoxes): (text, emphasized) each, emphasized ones bold and green (e.g. what sets a study plan's sessions)
+    caption = ()
+    # what double-clicking it opens (_pglCatalogGraph's boxActivated), if not its own key (e.g. a study plan's run plan: the session plan it is in)
+    activateKey = None
+    # something needs doing before it can run (e.g. a run plan whose task has required parameters not set): a thick dashed red outline
+    flagged = False
+    FLAGCOLOR = "#ff4d4d"
 
     # =====================================================================
     def __init__(self, key, title, detail, label, tooltip):
@@ -1029,6 +1036,13 @@ class _pglBox(QGraphicsObject):
             painter.setPen(pen)
             painter.setBrush(QBrush(fillColor))
         painter.drawRoundedRect(QRectF(0, 0, self.WIDTH, self.HEIGHT), self.RADIUS, self.RADIUS)
+        if self.flagged:
+            # over its border (between the dashes of a selected box's blue one)
+            flag = QPen(QColor(self.FLAGCOLOR), 3.2)
+            flag.setDashPattern([3, 2])
+            painter.setPen(flag)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(QRectF(0.8, 0.8, self.WIDTH - 1.6, self.HEIGHT - 1.6), self.RADIUS, self.RADIUS)
 
         # title, details, and the label, dim at the right
         titleFont = QFont(painter.font()); titleFont.setPixelSize(_pglTextSize(13)); titleFont.setBold(True)
@@ -2715,6 +2729,32 @@ class _pglPlanBox(_pglBox):
         return _pglBox.tinted(PLAN_COLORS[color]) if color in PLAN_COLORS else None
 
     # =====================================================================
+    @staticmethod
+    def isFlagged(record, unset=()):
+        """Whether a plan's box is flagged (_pglBox.flagged): a run plan whose task has required parameters not set (its record's
+        missingTaskParameters: pglRunPlan.getMissingTaskParameters), or a block holding one (unset: the names of those of its study plan)."""
+        if record.get("block"): return any(name in unset for name in record["members"])
+        return bool(record.get("missingTaskParameters"))
+
+    # =====================================================================
+    @staticmethod
+    def unsetText(record, unset=()):
+        """Why a plan's box is flagged (isFlagged), as a sentence; "" if it is not."""
+        if record.get("block"):
+            names = [name for name in record["members"] if name in unset]
+            if not names: return ""
+            return f"Its run plan{'s' if len(names) > 1 else ''} {', '.join(names)} {'have' if len(names) > 1 else 'has'} task parameters to set. Click {'each' if len(names) > 1 else 'it'}, then Set task parameters…"
+        return (_pglPlanBox.missingText(record) + " Click it, then Set task parameters…") if record.get("missingTaskParameters") else ""
+
+    # =====================================================================
+    @staticmethod
+    def missingText(record):
+        """A run plan's required task arguments not set, as a sentence ("" if none)."""
+        missing = record.get("missingTaskParameters") or []
+        if not missing: return ""
+        return f"Its task {record['taskName']} has {'a required parameter' if len(missing) == 1 else 'required parameters'} not set: {', '.join(missing)}."
+
+    # =====================================================================
     @classmethod
     def blockStripes(cls, record, colors):
         """A block random run plan's bands: one per run plan, in its color (colors: the name of each of its run plans: its pglPlan.PLAN_COLORS name). None for other plans."""
@@ -2729,9 +2769,10 @@ class _pglPlanBox(_pglBox):
         return f"Block random · {nMembers} run plan{'s' if nMembers != 1 else ''}" + (f": {', '.join(record['members'])}" if record["members"] else "")
 
     # =====================================================================
-    def __init__(self, record, position=None, *, draggable=False, colors=None, count=None, countEditable=True, nSessions=None):
+    def __init__(self, record, position=None, *, draggable=False, colors=None, unset=(), count=None, countEditable=True, nSessions=None):
         # draggable: one of a session plan's run plans, to drag into its run order (they have no order of their own, so no number)
-        # colors: the color of each run plan, by name, for a block's bands
+        # colors: the color of each run plan, by name, for a block's bands; unset: the names of run plans whose tasks have required
+        # parameters not set (a block holding one is flagged, as they are)
         # count: how many sessions of it its study plan asks for (a session plan in a study plan), or how many times its runs are run in
         # them (a run plan beside one: not editable, countEditable False); None otherwise. nSessions: a study plan's sessions in all, for its detail
         self.record, self.position, self.draggable, self.count, self.countEditable, self.countHovered = record, position, draggable, count, countEditable, False
@@ -2744,10 +2785,11 @@ class _pglPlanBox(_pglBox):
         self.planID, kind = record["planID"], record["kind"]
         # its color (a run or session plan's choice), else its kind's; a block's bands are its run plans' colors
         self.COLORS = self.planColors(record.get("color")) or self.KINDCOLORS[kind]
+        self.flagged = self.isFlagged(record, unset)
         self.stripes = self.blockStripes(record, colors or {})
         members = record["members"]
         if record.get("block"): detail = self.blockDetail(record)
-        elif kind == "run": detail = f"{record['taskName'] or 'No task'} · {record['settingsName'] or 'no settings'}"
+        elif kind == "run": detail = f"{record['taskName'] or 'No task'} · {record['settingsName'] or 'session settings'}"
         else:
             memberKind = "session" if kind == "study" else "run"
             detail = f"{len(members)} {memberKind} plan{'s' if len(members) != 1 else ''}"
@@ -2758,6 +2800,7 @@ class _pglPlanBox(_pglBox):
         if record["description"]: lines.append(record["description"])
         if record.get("block"): lines.append("Its runs are chosen from: " + (", ".join(members) or "none yet"))
         if kind == "run": lines += [f"Task: {record['taskName'] or 'none'}", f"Settings: {record['settingsName'] or 'none'}"]
+        if self.unsetText(record, unset): lines.append(self.unsetText(record, unset))
         if record["usedBy"]: lines.append("Used in: " + ", ".join(record["usedBy"]))
         lines.append(f"Updated by {record['updatedBy']}, {self.formatTime(record['updatedAt'].astimezone() if record['updatedAt'] else None)}")
         lines.append("Click for its settings" + (f"; double-click to show {self.OPENS[kind]}" if kind in self.OPENS else ""))
@@ -2808,9 +2851,14 @@ class _pglPlanBox(_pglBox):
         as a reduced fraction, 13 1/4 blocks."""
         from fractions import Fraction
         blocks = Fraction(runs, size)
-        whole, rest = divmod(blocks, 1)
-        number = " ".join(part for part in (str(whole) if whole or not rest else "", f"{rest.numerator}/{rest.denominator}" if rest else "") if part)
-        return f"{number} block{'s' if blocks > 1 else ''}"
+        return f"{_pglPlanBox.mixedNumber(blocks)} block{'s' if blocks > 1 else ''}"
+
+    # =====================================================================
+    @staticmethod
+    def mixedNumber(value):
+        """A fraction (fractions.Fraction, not negative) as a whole number and a reduced fraction: e.g. 13, 13 1/4 or 2/3."""
+        whole, rest = divmod(value, 1)
+        return " ".join(part for part in (str(whole) if whole or not rest else "", f"{rest.numerator}/{rest.denominator}" if rest else "") if part)
 
     # =====================================================================
     @classmethod
@@ -2869,6 +2917,271 @@ class _pglPlanBox(_pglBox):
         super().hoverLeaveEvent(event)
 
 
+class _pglPaneFindBar(QWidget):
+    """
+    Find, at the top of the database viewer's right pane (Cmd-F on a Mac, Ctrl-F elsewhere: QKeySequence.Find): the text typed is looked
+    for (ignoring case) in the pane's text (its selectable labels, e.g. what was printed or code), each match selected and scrolled to in
+    turn. Return or ↓ (Cmd-G) goes to the next, Shift-Return or ↑ (Shift-Cmd-G) to the one before, Escape or ✕ closes it.
+    """
+
+    # =====================================================================
+    def __init__(self, parent, pageRoot, scrollArea):
+        # pageRoot(): the widget the pane shows (whose labels are searched); scrollArea: the scroll area it may be in, scrolled to each match
+        super().__init__(parent)
+        self.pageRoot, self.scrollArea, self.matches, self.current = pageRoot, scrollArea, [], -1
+        self.setObjectName("findBar")
+        self.setStyleSheet(_pglTextSizes("""
+            QWidget#findBar { background-color: #2b2d31; border-radius: 4px; }
+            QLineEdit { background-color: #1e1f22; color: #eaecef; border: 1px solid #4a4d55; border-radius: 3px; padding: 2px 6px; font-size: 13px; }
+            QLabel { color: #9aa0a6; background: transparent; font-size: 13px; }
+            QToolButton { background-color: #2b2d31; color: #eaecef; border: none; padding: 2px 8px; font-size: 13px; }
+            QToolButton:hover { background-color: #43464c; }
+            QToolButton:disabled { color: #9aa0a6; }
+        """))
+        row = QHBoxLayout(self)
+        row.setContentsMargins(6, 4, 6, 4)
+        row.setSpacing(4)
+        self.field = QLineEdit(self)
+        self.field.setPlaceholderText("Find in this pane")
+        self.field.setAccessibleName("Find in this pane")
+        self.field.textChanged.connect(lambda text: self.find(0))
+        self.field.returnPressed.connect(lambda: self.step(-1 if QApplication.keyboardModifiers() & Qt.ShiftModifier else 1))
+        row.addWidget(self.field, 1)
+        self.count = QLabel(self)
+        row.addWidget(self.count)
+        self.previous, self.next, close = QToolButton(self), QToolButton(self), QToolButton(self)
+        for button, text, tip, pressed in ((self.previous, "↑", "The match before (Shift-Return)", lambda: self.step(-1)), (self.next, "↓", "The next match (Return)", lambda: self.step(1)),
+                                           (close, "✕", "Close (Escape)", self.close)):
+            button.setText(text)
+            button.setToolTip(tip)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(pressed)
+            row.addWidget(button)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self.close, context=Qt.WidgetWithChildrenShortcut)
+        self.hide()
+
+    # =====================================================================
+    def open(self):
+        """Show it, with the text to find selected (to type over, or Return to find it again)."""
+        self.show()
+        self.field.setFocus()
+        self.field.selectAll()
+        self.find(max(self.current, 0))
+
+    # =====================================================================
+    def close(self):
+        """Hide it, and unselect the match shown (no longer green)."""
+        self.hide()
+        self.unselect()
+        self.matches, self.current = [], -1
+        return True
+
+    # =====================================================================
+    def unselect(self):
+        """Unselect the matches found (the one shown is no longer green)."""
+        for label in {id(label): label for label, _ in self.matches}.values():
+            try:
+                label.setSelection(0, 0)
+                self.markMatch(label, False)
+            except RuntimeError: pass  # its page was replaced meanwhile
+
+    # =====================================================================
+    def labels(self):
+        """The pane's selectable labels with text, top to bottom."""
+        root = self.pageRoot()
+        if root is None: return []
+        found = [root] if isinstance(root, QLabel) else root.findChildren(QLabel)
+        found = [label for label in found if label.isVisible() and label.text() and label.textInteractionFlags() & Qt.TextSelectableByMouse]
+        where = {id(label): label.mapTo(root, QPoint(0, 0)) if label is not root else QPoint(0, 0) for label in found}
+        return sorted(found, key=lambda label: (where[id(label)].y(), where[id(label)].x()))
+
+    # =====================================================================
+    @staticmethod
+    def document(label):
+        """A label's text as a document laid out as the label lays it out (its font, and its width if it wraps)."""
+        document = QTextDocument()
+        document.setDefaultFont(label.font())
+        richText = label.textFormat() == Qt.RichText or (label.textFormat() == Qt.AutoText and label.text().lstrip().startswith("<"))
+        if richText: document.setHtml(label.text())
+        else: document.setPlainText(label.text())
+        margins = label.contentsMargins()
+        if label.wordWrap(): document.setTextWidth(max(1, label.width() - margins.left() - margins.right()))
+        document.setDocumentMargin(0)
+        return document
+
+    # =====================================================================
+    def find(self, index):
+        """Look for the text again (the pane may show something else now) and go to match index (wrapping around)."""
+        text = self.field.text()
+        self.unselect()
+        self.matches = []
+        if text:
+            needle = text.casefold()
+            for label in self.labels():
+                plain = self.document(label).toPlainText().casefold()
+                start = plain.find(needle)
+                while start >= 0:
+                    self.matches.append((label, start))
+                    start = plain.find(needle, start + max(1, len(needle)))
+        self.previous.setEnabled(len(self.matches) > 1)
+        self.next.setEnabled(len(self.matches) > 1)
+        if not self.matches:
+            self.current = -1
+            self.count.setText("No matches" if text else "")
+            self.count.setStyleSheet("color: #ff7b72;" if text else "")
+            return
+        self.count.setStyleSheet("")
+        self.current = index % len(self.matches)
+        self.showMatch(self.current)
+
+    # =====================================================================
+    @staticmethod
+    def markMatch(label, marked):
+        """Mark a label as holding the match shown (findMatch, which the pane's style sheet shows its selection in green), or not."""
+        if bool(label.property("findMatch")) == marked: return
+        label.setProperty("findMatch", marked)
+        label.style().unpolish(label)
+        label.style().polish(label)
+
+    # =====================================================================
+    def step(self, offset):
+        """Go to the next (offset 1) or previous (-1) match."""
+        self.find(self.current + offset if self.current >= 0 else 0)
+
+    # =====================================================================
+    def showMatch(self, index):
+        """Select match index in its label and scroll the pane to it."""
+        label, start = self.matches[index]
+        length = len(self.field.text())
+        self.count.setText(f"{index + 1} of {len(self.matches)}")
+        for other in {id(other): other for other, _ in self.matches}.values():
+            if other is not label:
+                other.setSelection(0, 0)
+                self.markMatch(other, False)
+        # the match in bright green (the pane's style for a label marked findMatch), not the selection's usual color
+        self.markMatch(label, True)
+        label.setSelection(start, length)
+        if self.scrollArea is None or self.scrollArea.widget() is None or not self.scrollArea.widget().isAncestorOf(label): return
+        # where the match is in the label: its line's top, as the label lays it out
+        document = self.document(label)
+        cursor = QTextCursor(document)
+        cursor.setPosition(min(start, document.characterCount() - 1))
+        block = cursor.block()
+        line = block.layout().lineForTextPosition(cursor.positionInBlock()) if block.layout() is not None else None
+        y = document.documentLayout().blockBoundingRect(block).top() + (line.y() if line is not None and line.isValid() else 0)
+        x = line.cursorToX(cursor.positionInBlock())[0] if line is not None and line.isValid() else 0
+        margins = label.contentsMargins()
+        where = label.mapTo(self.scrollArea.widget(), QPoint(int(margins.left() + x), int(margins.top() + y)))
+        self.scrollArea.ensureVisible(where.x(), where.y(), 60, 80)
+
+
+# =====================================================================
+class _pglPythonHighlighter(QSyntaxHighlighter):
+    """Colors the Python in a text box (its document, which keeps it) as the viewer's code views do (pygments, github-dark). The whole text is
+    read at once, so a string over several lines is colored through to its end."""
+
+    # =====================================================================
+    def __init__(self, document):
+        super().__init__(document)
+        from pygments.lexers import PythonLexer
+        from pygments.styles import get_style_by_name
+        self.lexer, self.style = PythonLexer(stripnl=False, ensurenl=False), get_style_by_name("github-dark")
+        # the text last read and its tokens, (start, length, token type); the format of each token type
+        self.text, self.spans, self.formats = None, [], {}
+
+    # =====================================================================
+    def tokenFormat(self, tokenType):
+        """The text format of a pygments token type in the style."""
+        if tokenType not in self.formats:
+            style, textFormat = self.style.style_for_token(tokenType), QTextCharFormat()
+            if style["color"]: textFormat.setForeground(QColor("#" + style["color"]))
+            if style["bold"]: textFormat.setFontWeight(QFont.Bold)
+            if style["italic"]: textFormat.setFontItalic(True)
+            self.formats[tokenType] = textFormat
+        return self.formats[tokenType]
+
+    # =====================================================================
+    def highlightBlock(self, text):
+        """Color one line (Qt asks line by line, after a change): the tokens of the whole text that fall in it."""
+        whole = self.document().toPlainText()
+        if whole != self.text:
+            self.text = whole
+            self.spans = [(start, len(value), tokenType) for start, tokenType, value in self.lexer.get_tokens_unprocessed(whole) if value]
+        start = self.currentBlock().position()
+        end = start + len(text)
+        inside = 0
+        for index, length, tokenType in self.spans:
+            if index >= end + 1: break
+            if index + length <= start: continue
+            if index + length > end + 1: inside = 1  # a token (e.g. a string) going on to the next line
+            first, last = max(index, start), min(index + length, end)
+            if last > first: self.setFormat(first - start, last - first, self.tokenFormat(tokenType))
+        # a change in whether the line ends inside a token colors the next line again too
+        self.setCurrentBlockState(inside)
+
+
+class _pglMatchHelpDialog(QDialog):
+    """The Match code panel's Help: a window floating above the database viewer of what a run plan's match code can check (its inputs, and
+    for each a short description and the expression that reads it: pglRunPlan.getMatchHints), with the values for the saved run chosen in
+    the panel. Text can be selected and copied into the code."""
+
+    # =====================================================================
+    def __init__(self, parent):
+        from PySide6.QtWidgets import QTextBrowser
+        super().__init__(parent)
+        self.setWindowFlag(Qt.Tool, True)
+        self.setWindowTitle("Match code help")
+        self.resize(720, 620)
+        self.setPalette(_pglTraitsDialog._darkPalette())
+        self.setStyleSheet(_pglTraitsDialog._darkStyle() + _pglTextSizes("QTextBrowser { color: #eaecef; background-color: #1e1f22; border: none; font-size: 14px; }"))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.text = QTextBrowser(self)
+        self.text.setOpenLinks(False)
+        layout.addWidget(self.text)
+        # Close, at the bottom right
+        bar = QWidget(self)
+        bar.setObjectName("buttonBar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(12, 8, 12, 8)
+        row.addStretch(1)
+        close = QPushButton("Close", bar)
+        close.setAutoDefault(False)
+        close.setToolTip("Close the help (Help opens it again)")
+        close.clicked.connect(self.close)
+        row.addWidget(close)
+        layout.addWidget(bar)
+
+    # =====================================================================
+    def showHints(self, plan, hints, where, *, loading=False):
+        """Show hints (pglRunPlan.getMatchHints) for plan, with their values for where (e.g. "run 2 of session 55"; None: no run chosen)."""
+        import html
+        inputs = dict(run="pglRun", scan="pglMRIScan", mne="pglMNE")
+        used = [name for name in inputs if any(hint["input"] == name for hint in hints)]
+        self.setWindowTitle(f"Match code help: {plan.name}")
+        named = [f"<b>{name}</b> ({inputs[name]})" for name in used]
+        if "scan" in used:
+            example = ("# Get number of trials and voxel dimensions\nnTrials = run.getTask().data.nTrials\nvoxelDims = np.array(scan.getScanSummary()[\"voxelDims\"])\n\n"
+                       "# number of trials greater than 40 and voxel dimensions less than 2mm cubic\nreturn nTrials >= 40 and np.all(voxelDims <= 2)")
+        else: example = "# Get number of trials\nnTrials = run.getTask().data.nTrials\n\n# number of trials greater than 40\nreturn nTrials >= 40"
+        given = f"{', '.join(named[:-1])} and {named[-1]}" if len(named) > 1 else named[0]
+        parts = [f"<p>The code gets {given}, and returns True or False. numpy is imported as np. For example:</p>",
+                 "<pre style='color: #9cdcfe;'>" + html.escape(example) + "</pre>"]
+        if where is None: parts.append("<p style='color: #9aa0a6;'>Choose a saved run under the code to see the values for it.</p>")
+        else: parts.append(f"<p style='color: #9aa0a6;'>Values for {html.escape(where)}" + (" (loading the session…)" if loading else "") + ":</p>")
+        for name in used:
+            parts.append(f"<h3 style='color: #ffffff;'>{name} ({inputs[name]})</h3><table cellspacing='0' cellpadding='4' width='100%'>")
+            for hint in (hint for hint in hints if hint["input"] == name):
+                value = "…" if loading else hint["value"]
+                color = "#ff7b72" if value.startswith("(error)") else "#9aa0a6" if value.startswith("(no ") else "#eaecef"
+                parts.append(f"<tr><td style='color: #9aa0a6;' width='30%'>{html.escape(hint['what'])}</td><td style='color: #9cdcfe; font-family: Menlo, monospace;' width='44%'>{html.escape(hint['expression'])}</td>"
+                             f"<td style='color: {color}; font-family: Menlo, monospace;'>{html.escape(value[:200])}</td></tr>")
+            parts.append("</table>")
+        scroll = self.text.verticalScrollBar().value()
+        self.text.setHtml(_pglTextSizes("<div style='font-size: 14px;'>" + "".join(parts) + "</div>"))
+        self.text.verticalScrollBar().setValue(scroll)
+
+
 class _pglPaneScrollArea(QScrollArea):
     """A scroll area of the viewer's right pane, whose page is replaced at
     each click: the page it had is deleted with Python's garbage collector
@@ -2893,18 +3206,21 @@ class _pglPaneScrollArea(QScrollArea):
 class _pglCountEditor(QLineEdit):
     """A whole number typed in place over a box (e.g. how many sessions of a session plan its study plan asks for), from
     1 to most. Enter, or clicking elsewhere, sends finished(the number); Escape, or leaving it without a number in range,
-    finished(None). Its border is red while what is typed is not a number in range."""
+    finished(None). entered says whether a number was entered: Enter pressed, or something typed. Its border is red while what is typed is not
+    a number in range."""
     finished = Signal(object)
     STYLE = "QLineEdit {{ color: #eaecef; background-color: #2b2d31; border: 2px solid {border}; border-radius: 6px; font-size: 16px; font-weight: bold; padding: 0px 2px; }}"
 
     # =====================================================================
     def __init__(self, value, most, parent):
         super().__init__(str(value), parent)
-        self.done = False
+        self.done, self.entered = False, False
         self.setValidator(QIntValidator(1, most, self))
         self.setAlignment(Qt.AlignCenter)
         self.setToolTip(f"A whole number from 1 to {most}: Enter saves it, Escape leaves it as it was")
-        self.returnPressed.connect(self.accept)
+        self.returnPressed.connect(self.enter)
+        # typing in it enters what it has then, even the number it started with (e.g. to make that count the target)
+        self.textEdited.connect(lambda *_: setattr(self, "entered", True))
         self.textChanged.connect(self.showValid)
         self.showValid()
 
@@ -2912,6 +3228,11 @@ class _pglCountEditor(QLineEdit):
     def showValid(self):
         """A blue border while what is typed is a number in range, red while it is not."""
         self.setStyleSheet(_pglTextSizes(self.STYLE.format(border="#4a8cff" if self.hasAcceptableInput() else "#e06c75")))
+
+    # =====================================================================
+    def enter(self):
+        self.entered = True
+        self.accept()
 
     # =====================================================================
     def accept(self):
@@ -2999,9 +3320,10 @@ class _pglSlotBox(_pglBox):
     WIDTH = 320
 
     # =====================================================================
-    def __init__(self, index, record, *, colors=None, empty=None, adds=False):
-        # colors: the color of each run plan, by name, for a block's bands; empty: (title, detail, label, tooltip) of an empty
-        # box that is not a run (e.g. the place for a pipeline's next step)
+    def __init__(self, index, record, *, colors=None, unset=(), empty=None, adds=False):
+        # colors: the color of each run plan, by name, for a block's bands; unset: the names of run plans whose tasks have required
+        # parameters not set (flagged, as is a block holding one: _pglPlanBox.isFlagged); empty: (title, detail, label, tooltip) of an
+        # empty box that is not a run (e.g. the place for a pipeline's next step)
         self.index, self.record, self.adds = index, record, adds
         label = f"run {index + 1}"
         if adds:
@@ -3012,10 +3334,12 @@ class _pglSlotBox(_pglBox):
             super().__init__(("slot", index), *(empty or (f"Run {index + 1}", "Not chosen yet", label, f"Run {index + 1}: not chosen yet\nDrag one of the run plans onto it")))
             return
         self.COLORS = _pglPlanBox.planColors(record.get("color")) or _pglPlanBox.KINDCOLORS["run"]
+        self.flagged = _pglPlanBox.isFlagged(record, unset)
         self.stripes = _pglPlanBox.blockStripes(record, colors or {})
-        detail = _pglPlanBox.blockDetail(record) if record.get("block") else f"{record['taskName'] or 'No task'} · {record['settingsName'] or 'no settings'}"
+        detail = _pglPlanBox.blockDetail(record) if record.get("block") else f"{record['taskName'] or 'No task'} · {record['settingsName'] or 'session settings'}"
+        missing = _pglPlanBox.unsetText(record, unset)
         super().__init__(("slot", index), record["name"], detail, label,
-                         f"Run {index + 1}: {record['name']}\nDrag it onto another run to swap them, or off the run order to clear it\nClick for its settings")
+                         f"Run {index + 1}: {record['name']}\n" + (f"{missing}\n" if missing else "") + "Drag it onto another run to swap them, or off the run order to clear it\nClick for its settings")
 
     # =====================================================================
     def paint(self, painter, option, widget=None):
@@ -3242,8 +3566,8 @@ class _pglCatalogGraph(_pglHistoryGraph):
     session plan.
 
     A right-click (Control-click, two-finger click) on a saved pipeline's box,
-    or on a run of a session plan's run order, sends boxMenuRequested(its
-    key, where), for its context menu.
+    a plan's, or a run of a session plan's run order, sends
+    boxMenuRequested(its key, where), for its context menu.
 
     A session plan's run order scrolls up and down on its own (setColumns
     with scrollKey), apart from its run plans: with the wheel over it, or by
@@ -3304,14 +3628,16 @@ class _pglCatalogGraph(_pglHistoryGraph):
 
     # =====================================================================
     def contextMenuEvent(self, event):
-        """A right-click on a saved pipeline's box, or on a run of a session plan's run order (selecting it, as a click does), not
-        during a drag: ask for its menu (boxMenuRequested)."""
+        """A right-click on a saved pipeline's box, a plan's, or a run of a session plan's run order (selecting the plan or run, as a
+        click does), not during a drag: ask for its menu (boxMenuRequested)."""
         box = self.itemAt(event.pos())
         if isinstance(box, _pglPipelineBox) and not box.draggable and self.dragSource is None:
             self.boxMenuRequested.emit(box.key, event.globalPos())
             event.accept()
             return
-        if isinstance(box, _pglSlotBox) and box.key is not None and box.key[0] == "slot" and self.order is not None and self.dragSource is None:
+        planBox = isinstance(box, _pglPlanBox) and box.key is not None and box.key[0] == "plan"
+        slotBox = isinstance(box, _pglSlotBox) and box.key is not None and box.key[0] == "slot" and self.order is not None
+        if (planBox or slotBox) and self.dragSource is None:
             if not box.isSelected():
                 box.scene().clearSelection(); box.setSelected(True)
                 self.boxClicked.emit(box.key)
@@ -3342,19 +3668,21 @@ class _pglCatalogGraph(_pglHistoryGraph):
         width = max(area.width() + 10, editor.fontMetrics().horizontalAdvance(str(most)) + 24)
         height = max(area.height(), editor.sizeHint().height())
         editor.setGeometry(round(area.center().x() - width / 2), round(area.center().y() - height / 2), round(width), round(height))
-        editor.finished.connect(partial(self.countEdited, editor, box.countKey if box.countKey is not None else box.key, value))
+        editor.finished.connect(partial(self.countEdited, editor, box.countKey if box.countKey is not None else box.key, value, bool(box.countTarget) or box.countKey is None))
         self.countEditor = editor
         editor.show()
         editor.setFocus(Qt.MouseFocusReason)
         editor.selectAll()
 
     # =====================================================================
-    def countEdited(self, editor, key, old, value):
-        """The count field closed: send countChanged if a different number was typed."""
+    def countEdited(self, editor, key, old, target, value):
+        """The count field closed: send countChanged if a different number was typed, or the same one entered (typed, or Enter pressed) on a
+        count that is not the target (target: whether it is), to make it the target (e.g. a run plan's blocks, worked out from the sessions
+        until then). Clicking in it and away without typing changes nothing."""
         if self.countEditor is editor: self.countEditor = None
         editor.hide()
         editor.deleteLater()
-        if value is not None and value != old: self.countChanged.emit(key, value)
+        if value is not None and (value != old or (editor.entered and not target)): self.countChanged.emit(key, value)
 
     # =====================================================================
     def closeCountEditor(self, *_):
@@ -3559,7 +3887,7 @@ class _pglCatalogGraph(_pglHistoryGraph):
     # =====================================================================
     def mouseDoubleClickEvent(self, event):
         box = self.itemAt(event.position().toPoint())
-        if event.button() == Qt.LeftButton and isinstance(box, _pglBox) and box.key is not None: self.boxActivated.emit(box.key)
+        if event.button() == Qt.LeftButton and isinstance(box, _pglBox) and box.key is not None: self.boxActivated.emit(box.activateKey or box.key)
         else: QGraphicsView.mouseDoubleClickEvent(self, event)
 
     # =====================================================================
@@ -3868,7 +4196,10 @@ class _pglCatalogGraph(_pglHistoryGraph):
 
         branches (one list of boxes per box, e.g. the run plans a study plan's
         session plan runs) are drawn in a column to the right of their box, with
-        an arrow from it to each; the box is centered up and down on them.
+        an arrow from it to each; the box is level with the middle one (or
+        halfway between the middle two), so its arrow to it is straight
+        (captions do not move them).
+        A box's caption (and a branch's) is written just under it (captionItem).
         """
         self.showMessage("")
         self.dropTypes = ()
@@ -3894,33 +4225,71 @@ class _pglCatalogGraph(_pglHistoryGraph):
         sequence = list(boxes)
         branchOf = {id(box): list(held) for box, held in zip(boxes, branches or [])}
         if addBox is not None: sequence.insert(0 if addFirst else len(sequence), addBox)
-        previous = None
+        # each box's caption, and how much room it takes under its box
+        captions = {id(item): self.captionItem(item) for item in sequence + [item for held in branchOf.values() for item in held]}
+
+        # =================================================================
+        def below(item):
+            return captions[id(item)].boundingRect().height() + 2 if captions[id(item)] is not None else 0
+
+        # =================================================================
+        def place(item, itemY):
+            item.setPos(item.x(), itemY)
+            self.scene().addItem(item)
+            if item.key is not None and item.key == selected: item.setSelected(True)
+            if captions[id(item)] is not None:
+                captions[id(item)].setPos(item.x() + 2, itemY + item.HEIGHT + 2)
+                self.scene().addItem(captions[id(item)])
+
+        previous, previousBottom = None, None
         for box in sequence:
-            # its branches' column, and the box centered on it
+            captionHeight = below(box)
+            # its branches' column (each one's top in it), and the box level with the middle one's (or halfway between the middle two)
             held = branchOf.get(id(box), [])
-            heldHeight = sum(item.HEIGHT for item in held) + self.VGAP * max(0, len(held) - 1)
-            group = max(box.HEIGHT, heldHeight)
-            boxY = y + (group - box.HEIGHT) / 2
-            box.setPos(x, boxY)
-            self.scene().addItem(box)
-            if box.key is not None and box.key == selected: box.setSelected(True)
+            tops, top = [], 0
+            for item in held:
+                tops.append(top)
+                top += item.HEIGHT + below(item) + self.VGAP
+            heldHeight = top - self.VGAP if held else 0
+            if held:
+                middles = [tops[index] + held[index].HEIGHT / 2 for index in sorted({(len(held) - 1) // 2, len(held) // 2})]
+                offset = sum(middles) / len(middles) - box.HEIGHT / 2
+            else: offset = 0
+            # the box and its column start where that puts them, the higher at y
+            boxY, columnY = y + max(0, offset), y + max(0, -offset)
+            group = max(boxY + box.HEIGHT + captionHeight, columnY + heldHeight) - y
+            box.setX(x)
+            place(box, boxY)
             # down from the box before (the members' order)
             if chained and previous is not None and box is not addBox and previous is not addBox:
                 middle = x + box.WIDTH / 2
-                self.addArrow([QPointF(middle, previous.y() + previous.HEIGHT), QPointF(middle, boxY - 1)], QColor("#8b9099"))
+                self.addArrow([QPointF(middle, previousBottom), QPointF(middle, boxY - 1)], QColor("#8b9099"))
             # out of its right side, then up or down and in to each branch
-            start, left, heldY = QPointF(x + box.WIDTH, boxY + box.HEIGHT / 2), x + box.WIDTH + self.BRANCHGAP, y + (group - heldHeight) / 2
+            start, left, heldY = QPointF(x + box.WIDTH, boxY + box.HEIGHT / 2), x + box.WIDTH + self.BRANCHGAP, columnY
             elbow = start.x() + self.BRANCHGAP / 2
             for item in held:
-                item.setPos(left, heldY)
-                self.scene().addItem(item)
-                if item.key is not None and item.key == selected: item.setSelected(True)
+                item.setX(left)
+                place(item, heldY)
                 middle = heldY + item.HEIGHT / 2
                 self.addArrow([start, QPointF(elbow, start.y()), QPointF(elbow, middle), QPointF(left - 1, middle)], QColor("#8b9099"))
-                heldY += item.HEIGHT + self.VGAP
-            previous = box
+                heldY += item.HEIGHT + below(item) + self.VGAP
+            previous, previousBottom = box, boxY + box.HEIGHT + captionHeight
             y += group + (self.STEP if chained else self.VGAP)
         self.fitScene()
+
+    # =====================================================================
+    @staticmethod
+    def captionItem(box):
+        """The text written under a box (its caption: (text, emphasized) lines), as wide as it (wrapping), emphasized lines bold and green; None without one."""
+        import html
+        if not getattr(box, "caption", ()): return None
+        rows = "".join(f"<div style='color: #3fb950; font-weight: bold;'>{html.escape(text)}</div>" if emphasized else f"<div style='color: #eaecef;'>{html.escape(text)}</div>"
+                       for text, emphasized in box.caption)
+        item = QGraphicsTextItem()
+        item.document().setDocumentMargin(0)
+        item.setHtml(_pglTextSizes(f"<div style='font-size: 13px;'>{rows}</div>"))
+        item.setTextWidth(box.WIDTH - 4)
+        return item
 
 
     # =====================================================================
@@ -5317,7 +5686,7 @@ class _pglImportPlansDialog(QDialog):
         shown = [record for record in self.records if record["kind"] == self.kind and record["studyPlanID"] == sourceID]
         for record in shown:
             if record["block"]: detail = _pglPlanBox.blockDetail(record)
-            elif self.kind == "run": detail = f"{record['taskName'] or 'no task'} · {record['settingsName'] or 'no settings'}"
+            elif self.kind == "run": detail = f"{record['taskName'] or 'no task'} · {record['settingsName'] or 'session settings'}"
             else: detail = f"{record['nRunsPerSession']} run{'s' if record['nRunsPerSession'] != 1 else ''} per session · run plans: {', '.join(record['members']) or 'none'}"
             item = QListWidgetItem(f"{record['name']}  —  {detail}")
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -6203,8 +6572,16 @@ class pglDatabaseViewer(QDialog):
     # how much storage an orphaned save uses (measureOrphans, on a thread): generation, its sessionID, {"files", "bytes"} or {"error"}
     orphanMeasured = Signal(int, int, object)
     runsReady = Signal(int, object, object, str)
+    # a run plan's match code tried on a saved run (its test's number, the planID, pglRunPlan.testMatchCode's result), and the run summaries
+    # of a session its Match code panel offers (the panel's number, sessionID, summaries by run index)
+    matchTested = Signal(int, int, object)
+    matchRunsRead = Signal(int, int, object)
+    # what a run plan's match code can check, with its values for a saved run (the request's number, pglRunPlan.getMatchHints' result)
+    matchHintsRead = Signal(int, object)
     runUpdated = Signal(int, object, object)
     runShown = Signal(int, object, object)
+    # a file of task code opened to edit (editRunPlanTaskSource) was saved: its path (from the thread watching them)
+    taskSourceSaved = Signal(str)
     # the Recording section a run's Summary ends with, once its session is loaded: (generation, key of the Summary view, blocks)
     runRecordingReady = Signal(int, object, object)
     # the optional views a run has, once its session is loaded: (generation, (sessionID, runIndex), set of modes)
@@ -6261,6 +6638,8 @@ class pglDatabaseViewer(QDialog):
     # the run views a run may not have (the others always apply): its dropdown lists them only if it has them, once its session is loaded (runViewModes)
     OPTIONAL_RUN_VIEWS = ("code", "recording", "stimuli", "eye", "calibrations")
     SCAN_VIEWS = (("Summary", "summary"), ("Cache", "cache"), ("Storage", "storage"), None, ("mri.print()", "print"), ("mri.printDicom()", "dicom"))
+    # a run plan's views: its settings, its task's parameters (pglRunPlan.getTaskParameters) and its match code, or its task's code (pglRunPlan.getTaskSource)
+    RUN_PLAN_VIEWS = (("Run plan", "plan"), ("Task code", "code"))
     # what the workspace shows, chosen at the right of the second line: (label, view)
     # (label, view), with None for a line between them
     CATALOG_VIEWS = (("Sessions", "sessions"), None, ("Pipelines", "pipelines"), None, ("Studies", "studies"), ("Study plans", "plans"), None, ("Accounts", "accounts"))
@@ -6293,6 +6672,7 @@ class pglDatabaseViewer(QDialog):
             QLabel#runPrint { color: #eaecef; }
             QScrollArea#runPrintScroll, QScrollArea#runPrintScroll > QWidget, QScrollArea#runPrintScroll > QWidget > QLabel { background: transparent; }
             QLabel#runProblem { color: #ff7b72; }
+            QLabel[findMatch="true"] { selection-background-color: #3fb950; selection-color: #0d1117; }
             QLabel#stimulusImage { background-color: #2b2d31; border: 1px solid #3a3d42; color: #9aa0a6; }
             QWidget#cachePage QPushButton { min-width: 0px; padding: 5px 12px; }
             QLabel#cacheHeading { color: #ffffff; font-weight: bold; }
@@ -6301,6 +6681,16 @@ class pglDatabaseViewer(QDialog):
             QLabel#factLabel { color: #9aa0a6; }
             QLabel#factValue { color: #eaecef; }
             QLabel#codeValue { color: #eaecef; font-family: Menlo, Monaco, monospace; font-size: 12px; }
+            QPlainTextEdit#matchCode, QTextBrowser#matchOutput { color: #eaecef; background-color: #2b2d31; border: 1px solid #3a3d42; border-radius: 6px;
+                                                                  font-family: Menlo, Monaco, monospace; font-size: 13px; }
+            QPlainTextEdit#matchCode:focus { border-color: #4a8cff; }
+            QPushButton#matchSave:enabled { color: #ffffff; background-color: #238636; border: 1px solid #2ea043; border-radius: 6px; padding: 5px 12px; font-weight: bold; }
+            QPushButton#matchSave:enabled:hover { background-color: #2ea043; }
+            QPushButton#matchRevert:enabled { color: #ffffff; background-color: #34373c; border: 1px solid #6b7078; border-radius: 6px; padding: 5px 12px; font-weight: bold; }
+            QPushButton#matchRevert:enabled:hover { background-color: #43464c; }
+            QPushButton#matchSave:disabled, QPushButton#matchRevert:disabled { color: #9aa0a6; background-color: #26282c; border: 1px solid #3a3d42; border-radius: 6px; padding: 5px 12px; }
+            QToolButton#matchRun { color: #eaecef; background-color: #2b6e3f; border: 1px solid #3f8f57; border-radius: 6px; padding: 2px 10px; font-size: 14px; }
+            QToolButton#matchRun:disabled { color: #9aa0a6; background-color: #2b2d31; border-color: #3a3d42; }
             QPushButton#productButton { min-width: 0px; padding: 4px 12px; text-align: left; }
             QLabel#cacheGroup { color: #eaecef; }
             QLabel#cacheNote { color: #9aa0a6; }
@@ -6523,7 +6913,8 @@ class pglDatabaseViewer(QDialog):
         self.copyBufferButton.setFixedWidth(self.copyBufferButton.sizeHint().width())
         self.copyBufferButton.setText("Copy buffer")
         titleRow.addWidget(self.copyBufferButton)
-        for attribute, name, views in (("sessionViewSelector", "Session view", self.SESSION_VIEWS), ("runViewSelector", "Run view", self.RUN_VIEWS), ("scanViewSelector", "Scan view", self.SCAN_VIEWS)):
+        for attribute, name, views in (("sessionViewSelector", "Session view", self.SESSION_VIEWS), ("runViewSelector", "Run view", self.RUN_VIEWS), ("scanViewSelector", "Scan view", self.SCAN_VIEWS),
+                                       ("runPlanViewSelector", "Run plan view", self.RUN_PLAN_VIEWS)):
             selector = CenteredComboBox()
             selector.setObjectName("viewSelector")
             selector.setAccessibleName(name)
@@ -6536,6 +6927,7 @@ class pglDatabaseViewer(QDialog):
             titleRow.addWidget(selector)
             selector.hide()
             setattr(self, attribute, selector)
+        self.runPlanViewSelector.setToolTip("Show the run plan's parameters, its task's parameters and its match code (Run plan), or its task's code as this computer has it (Task code)")
         self.paneStack = QStackedWidget()
         self.paneMessage = QLabel()
         self.paneMessage.setObjectName("paneMessage")
@@ -6596,7 +6988,22 @@ class pglDatabaseViewer(QDialog):
         self.orphanPage.cleanUpRequested.connect(self.cleanUpOrphan)
         for widget in (self.paneMessage, self.runDisplay, self.cachePage, self.storagePage, self.historyPage, self.actionRunPage, self.orphanPage): self.paneStack.addWidget(widget)
         paneLayout.addLayout(titleRow)
+        # Find (Cmd-F / Ctrl-F): looks for text in what the pane shows
+        self.findBar = _pglPaneFindBar(self.rightPane, lambda: self.runDisplay.widget() if self.paneStack.currentWidget() is self.runDisplay else self.paneStack.currentWidget(), self.runDisplay)
+        paneLayout.addWidget(self.findBar)
+        QShortcut(QKeySequence(QKeySequence.Find), self, self.findBar.open)
+        QShortcut(QKeySequence(QKeySequence.FindNext), self, lambda: self.findBar.step(1) if self.findBar.isVisible() else self.findBar.open())
+        QShortcut(QKeySequence(QKeySequence.FindPrevious), self, lambda: self.findBar.step(-1) if self.findBar.isVisible() else self.findBar.open())
+        # what a page keeps above its scrolling text (its buttons and notes, e.g. a run plan's Task code view: setPaneHeader), or nothing
+        self.paneHeader, self.paneHeaderHolder = None, QWidget(self.rightPane)
+        holderLayout = QVBoxLayout(self.paneHeaderHolder)
+        holderLayout.setContentsMargins(0, 0, 0, 0)
+        holderLayout.setSpacing(0)
+        self.paneHeaderHolder.hide()
+        paneLayout.addWidget(self.paneHeaderHolder)
         paneLayout.addWidget(self.paneStack, stretch=1)
+        # a page's pinned header goes with it: none on the pane's other pages
+        self.paneStack.currentChanged.connect(lambda index: self.setPaneHeader(None) if self.paneStack.currentWidget() is not self.runDisplay else None)
         self.showPaneMessage("")
         self.workspace = QWidget()
         self.workspace.setObjectName("databaseWorkspace")
@@ -6663,6 +7070,13 @@ class pglDatabaseViewer(QDialog):
         self.orderEdits, self.catalogDatabase, self.databaseIndex = {}, None, -1
         # pipelines changed here and not saved yet, by pipelineID: the changed copy; saved, or not, on leaving it (confirmLeaveSession)
         self.pipelineEdits = {}
+        # run plans' match code changed here and not saved yet, by planID (kept until saved or reverted); what each run plan's code was last tried on
+        # ((experiment, subject, sessionID, runIndex)) and what that gave (its text), by planID; the number of the latest try of each run plan's code;
+        # the Match code panel shown (its widgets, see addMatchPanel), or None; and the experiments whose sessions are being read for it
+        self.matchCodeEdits, self.matchTestChoices, self.matchResults, self.matchTests, self.matchPanel, self.matchReading = {}, {}, {}, {}, None, set()
+        self.matchCount = count()
+        # the Match code help window (made the first time Help is pressed), and the number of its latest request for values
+        self.matchHelp, self.matchHintRequest = None, None
         # the steps waiting to run on checkpoints whose History view was shown, as read (pendingStepsOf), and those changed here and
         # not saved yet, by sessionID: the changed queue; saved, or not, on leaving its History view (confirmLeavePending)
         self.pendingSteps, self.pendingEdits = {}, {}
@@ -6730,6 +7144,10 @@ class pglDatabaseViewer(QDialog):
         self.runsReady.connect(self.receiveRuns, Qt.QueuedConnection)
         self.runUpdated.connect(self.receiveRunUpdate, Qt.QueuedConnection)
         self.runShown.connect(self.receiveView, Qt.QueuedConnection)
+        # task code opened in the code editor from a run plan's Task code view, watched for saves (watchTaskSource): by path, the plan it
+        # is of and its version, and the file's (modified time, size) last seen; what each save did, by planID; the thread watching them
+        self.taskSourceWatches, self.taskSourceNotes, self.taskSourceLock, self.taskSourceStop, self.taskSourceThread = {}, {}, Lock(), Event(), None
+        self.taskSourceSaved.connect(self.taskSourceWasSaved, Qt.QueuedConnection)
         self.runRecordingReady.connect(self.receiveRunRecording, Qt.QueuedConnection)
         self.runModesKnown.connect(self.receiveRunModes, Qt.QueuedConnection)
         self.historyRead.connect(self.receiveHistory, Qt.QueuedConnection)
@@ -6787,6 +7205,9 @@ class pglDatabaseViewer(QDialog):
         self.networkTimer.start()
         self.scanMatchesKnown.connect(self.receiveScanMatchState, Qt.QueuedConnection)
         self.sessionsReady.connect(self.receiveSessions, Qt.QueuedConnection)
+        self.matchTested.connect(self.receiveMatchTest, Qt.QueuedConnection)
+        self.matchRunsRead.connect(self.receiveMatchRuns, Qt.QueuedConnection)
+        self.matchHintsRead.connect(self.receiveMatchHints, Qt.QueuedConnection)
         self.sessionFound.connect(self.receiveFoundSession, Qt.QueuedConnection)
         self.experimentsRead.connect(self.receiveExperiments, Qt.QueuedConnection)
         self.sessionsUndeleted.connect(self.sessionsRestored, Qt.QueuedConnection)
@@ -6859,6 +7280,10 @@ class pglDatabaseViewer(QDialog):
             viewIndex = selector.findData(self.preferences.value(f"{kind}View"))
             if viewIndex >= 0: selector.setCurrentIndex(viewIndex)
             selector.currentIndexChanged.connect(partial(lambda kind, index: self.changeView(kind), kind))
+        # the run plan view chosen last time
+        viewIndex = self.runPlanViewSelector.findData(self.preferences.value("runPlanView"))
+        if viewIndex >= 0: self.runPlanViewSelector.setCurrentIndex(viewIndex)
+        self.runPlanViewSelector.currentIndexChanged.connect(lambda index: self.changeRunPlanView())
         self.finished.connect(self.saveLayout)
         self.refreshDatabases()
 
@@ -7177,6 +7602,7 @@ class pglDatabaseViewer(QDialog):
         self.planRecords, self.pipelineRecords, self.studyRecords, self.catalogShown = None, None, None, None
         if self.databaseName() != self.catalogDatabase:
             self.orderEdits, self.pipelineEdits = {}, {}
+            self.matchCodeEdits, self.matchTestChoices, self.matchResults = {}, {}, {}
             self.catalogDatabase = self.databaseName()
             self.restoreCatalogOpen()
         self.forgetCatalogItems()
@@ -7506,6 +7932,11 @@ class pglDatabaseViewer(QDialog):
             return
         # read again (reload): the sessions read before stay drawn until the new ones arrive
         if experiment not in self.sessionCache: self.sessionGraph.showMessage("Loading sessions…")
+        self.readExperimentSessions(experiment)
+
+    # =====================================================================
+    def readExperimentSessions(self, experiment):
+        """Read an experiment's sessions on a thread: receiveSessions takes them (and draws them, if it is the experiment selected)."""
         generation, postgres = self.sessionGeneration, self.connectedPostgres
 
         # =================================================================
@@ -7531,6 +7962,10 @@ class pglDatabaseViewer(QDialog):
         # A slow read can finish after a database change or a new status check.
         if generation != self.sessionGeneration: return
         if records is None:
+            # a Match code panel waiting for them reads them again when its experiment is chosen again
+            if experiment in self.matchReading:
+                self.matchReading.discard(experiment)
+                if self.livePanel() and self.matchPanel["experiment"].currentText() == experiment: self.matchPanel["session"].setPlaceholderText("The sessions could not be read")
             if self.checkConnection():
                 # the sessions read before stay drawn (reloadSessions keeps them until new ones arrive), and are read again when the connection is back
                 if experiment in self.sessionCache: self.staleExperiments.add(experiment)
@@ -7542,6 +7977,10 @@ class pglDatabaseViewer(QDialog):
         reread = experiment in self.sessionCache
         self.sessionRecords[experiment] = records
         self.sessionCache[experiment] = [record for record in records if not record.get("deleted") and not record.get("onlyWithDeleted")]
+        # read for a Match code panel
+        if experiment in self.matchReading:
+            self.matchReading.discard(experiment)
+            self.fillMatchSessions()
         if experiment != self.experimentSelector.currentText(): return
         if reread and self.runSession is None:
             # read again (reloadSessions) while drawn: redrawn in place, the session shown in the right pane staying selected and shown
@@ -8457,7 +8896,7 @@ class pglDatabaseViewer(QDialog):
         self.paneTitle.setText(title)
         self.paneTitle.setVisible(bool(title))
         self.copyBufferButton.setVisible(bool(title))
-        for dropdown in (self.sessionViewSelector, self.runViewSelector, self.scanViewSelector): dropdown.setVisible(dropdown is selector)
+        for dropdown in (self.sessionViewSelector, self.runViewSelector, self.scanViewSelector, self.runPlanViewSelector): dropdown.setVisible(dropdown is selector)
 
     # =====================================================================
     @staticmethod
@@ -10435,6 +10874,12 @@ class pglDatabaseViewer(QDialog):
         if self.shownRun is not None and self.viewKind(self.shownRun[1]) == kind: self.showView(*self.shownRun[:2])
 
     # =====================================================================
+    def changeRunPlanView(self):
+        """The run plan view dropdown changed: remember it, and show the run plan shown that way."""
+        self.preferences.setValue("runPlanView", self.runPlanViewSelector.currentData())
+        if self.catalogShown is not None: self.showCatalogDetails(self.catalogShown)
+
+    # =====================================================================
     def makeSummaryViewJob(self, generation, key, postgres, scan=None):
         """Thread: capture a session's, run's or scan's overview printed from the database.
 
@@ -10977,8 +11422,9 @@ class pglDatabaseViewer(QDialog):
         QTimer.singleShot(1500, button, lambda: button.setText(original))
 
     # =====================================================================
-    def codePage(self, tasks, layout):
-        """Add the Task code view's contents to a page's layout: a dropdown of the tasks (if there is more than one), then the chosen task's code, highlighted.
+    def codePage(self, tasks, layout, headerLayout=None):
+        """Add the Task code view's contents to a page's layout: a dropdown of the tasks (if there is more than one, or its name), in headerLayout
+        if given (a pinned header's, kept above the code as it scrolls), then the chosen task's code, highlighted.
 
         Shows the task last chosen here if the run has one of that name, else its main task, else its first.
         """
@@ -11006,7 +11452,7 @@ class pglDatabaseViewer(QDialog):
             if entry["source"] is not None and entry.get("classLine"):
                 QTimer.singleShot(0, partial(self.scrollToCodeLine, code, entry["classLine"], len(entry["source"].rstrip("\n").split("\n"))))
 
-        chosen = self.addTaskChooser(layout, tasks, "codeTaskName", "code", show)
+        chosen = self.addTaskChooser(headerLayout if headerLayout is not None else layout, tasks, "codeTaskName", "code", show)
         show(chosen)
         layout.addWidget(code)
         # the pane widens to show about 100 columns of code (see displayView)
@@ -11056,6 +11502,7 @@ class pglDatabaseViewer(QDialog):
         # code keeps its lines whole, scrolling sideways when they are wider than the pane
         self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if dialogs or view.get("code") else Qt.ScrollBarAlwaysOff)
         self.runDisplay.setWidget(page)
+        self.setPaneHeader(None)
         self.runDisplay.verticalScrollBar().setValue(0)
         self.setPaneTitle(self.viewTitle(sessionID, runIndex), selector=self.viewSelector(runIndex))
         self.paneStack.setCurrentWidget(self.runDisplay)
@@ -11844,6 +12291,13 @@ class pglDatabaseViewer(QDialog):
         return {record["name"]: record["color"] for record in self.planRecords or [] if record["kind"] == "run" and record["studyPlanID"] == studyPlanID}
 
     # =====================================================================
+    def unsetRunPlans(self, studyPlanID=None):
+        """The names of a study plan's (the one open if None) run plans whose tasks have required parameters not set (their records'
+        missingTaskParameters): for flagging the blocks holding them."""
+        studyPlanID = self.openStudyPlanID() if studyPlanID is None else studyPlanID
+        return {record["name"] for record in self.planRecords or [] if record["kind"] == "run" and record["studyPlanID"] == studyPlanID and record.get("missingTaskParameters")}
+
+    # =====================================================================
     def pipelineRecord(self, pipelineID):
         return next((record for record in self.pipelineRecords or [] if record["pipelineID"] == pipelineID), None)
 
@@ -11879,9 +12333,10 @@ class pglDatabaseViewer(QDialog):
         if parent["kind"] == "session":
             # its run plans (to drag), and beside them its run order: a box per run
             colors = self.runColors()
-            members = [_pglPlanBox(self.planRecordNamed(name), position, draggable=True, colors=colors) for position, name in enumerate(parent["members"])]
+            unset = self.unsetRunPlans()
+            members = [_pglPlanBox(self.planRecordNamed(name), position, draggable=True, colors=colors, unset=unset) for position, name in enumerate(parent["members"])]
             order = self.sessionOrder(parent)
-            slots = [_pglSlotBox(index, self.planRecordNamed(name) if name else None, colors=colors) for index, name in enumerate(order)]
+            slots = [_pglSlotBox(index, self.planRecordNamed(name) if name else None, colors=colors, unset=unset) for index, name in enumerate(order)]
             # then the dotted box adding a run
             slots.append(_pglSlotBox(len(order), None, adds=True))
             changed = parent["planID"] in self.orderEdits
@@ -11900,6 +12355,9 @@ class pglDatabaseViewer(QDialog):
                 box.countKey, box.countTarget = (position, name, None), not targets[position]
                 if targets[position]: box.setToolTip(box.toolTip() + f"\nIts sessions are set by {targets[position]['runPlan']!r}: {self.targetText(targets[position])} wanted, rounded up to whole sessions")
                 boxes.append(box)
+                # its sessions: the target (bold, green), or worked out from a run plan's target
+                sessions = f"{counts[position]} session{'s' if counts[position] != 1 else ''}"
+                box.caption = [(f"{sessions}, computed based on target for {targets[position]['runPlan']}", False)] if targets[position] else [(f"Targeting {sessions} for the study", True)]
                 branches.append(self.sessionRunBoxes(box.record, counts[position], position, targets[position]))
         else: boxes, branches, counts = [_pglPlanBox(self.planRecordNamed(name), position) for position, name in enumerate(parent["members"])], None, []
         if branches:
@@ -11907,7 +12365,7 @@ class pglDatabaseViewer(QDialog):
             runBoxes = [box for held in branches for box in held]
             boxWidth = _pglCatalogGraph.SESSIONWIDTH + _pglPlanBox.COUNTMARGIN + _pglPlanBox.countWidthFor([box.shownCount() for box in runBoxes])
             for box in runBoxes: box.setCountWidth(_pglPlanBox.countWidthFor([box.shownCount()]), boxWidth)
-        heading = f"{parent['kind'].capitalize()} plan {parent['name']}: its {memberKind} plans, in order"
+        heading = f"{parent['kind'].capitalize()} plan {parent['name']}"
         if parent["kind"] == "study" and counts: heading += f" · {sum(counts)} session{'s' if sum(counts) != 1 else ''} in all"
         self.catalogGraph.setBoxes(boxes, back=back, heading=heading, branches=branches,
                                    add=(f"Add {memberKind} plan", f"Add a {memberKind} plan at the end: a new one, one already saved, or one imported from another study plan"), chained=True, selected=selected)
@@ -11917,32 +12375,52 @@ class pglDatabaseViewer(QDialog):
         """A box for each run plan a session plan's runs use (record: its getPlans record; position: its place in the study plan), in the order they first
         run, each once (runs without one left out), with how many times a subject runs it: sessions (how many sessions of the session plan there are)
         times the runs that use it in each. Typing a number in one makes it the session plan's target (target: its target now, {} for its sessions).
-        Clicking one shows the run plan, double-clicking edits it, as clicking a run of the session plan's run order does."""
+        Clicking one shows the run plan; double-clicking opens the session plan (its run plans and run order)."""
         if record is None or record["kind"] != "session": return []
         import math
         from collections import Counter
         from .pglPlan import pglStudyPlan
-        colors, boxes, order = self.runColors(), [], [name for name in self.sessionOrder(record) if name]
+        colors, unset, boxes, order = self.runColors(), self.unsetRunPlans(), [], [name for name in self.sessionOrder(record) if name]
         runs = Counter(order)
         for name in dict.fromkeys(order):
             runPlan = self.planRecordNamed(name)
             if runPlan is None: continue
             count = (sessions or 1) * runs[name]
-            box = _pglPlanBox(runPlan, colors=colors, count=count)
+            box = _pglPlanBox(runPlan, colors=colors, unset=unset, count=count)
             box.countKey, box.countTarget, box.countMaximum = (position, record["name"], name), target.get("runPlan") == name, pglStudyPlan.MAX_TARGET_COUNT
-            tip = f"\nA subject runs it {count} time{'s' if count != 1 else ''} in {record['name']!r}: {runs[name]} run{'s' if runs[name] != 1 else ''} in each of its {sessions or 1} session{'s' if (sessions or 1) != 1 else ''}"
+            box.activateKey = ("plan", record["planID"], position)
+            tip = f"\nDouble-click to open {record['name']!r}: its run plans and run order"
+            tip += f"\nA subject runs it {count} time{'s' if count != 1 else ''} in {record['name']!r}: {runs[name]} run{'s' if runs[name] != 1 else ''} in each of its {sessions or 1} session{'s' if (sessions or 1) != 1 else ''}"
             size = len(runPlan["members"]) if runPlan["block"] and runPlan["members"] else None
             if size:
                 # a block random run plan: its runs as blocks (a block runs each of its run plans once), typed as whole blocks
                 box.countLabel, box.countEditValue = _pglPlanBox.blockText(count, size), math.ceil(count / size)
                 tip += f"; {box.countLabel}, a block being a run of each of its {size} run plan{'s' if size != 1 else ''}"
+            shown = box.countLabel if size else f"{count} run{'s' if count != 1 else ''}"
             if box.countTarget:
                 box.countEditValue = target["count"]
                 tip += f"\nIt sets how many sessions there are: {self.targetText(target)} wanted, rounded up to whole sessions"
-            else: tip += f"\nClick the number to type how many {'blocks' if size else 'runs'} of it you want: the sessions are worked out from it"
+                # the target (bold, green), and why the runs differ from it when whole sessions don't give it exactly
+                box.caption = [(f"Targeting {self.targetText(target)} for the study", True)]
+                if count != target["count"] * (size or 1): box.caption.append((self.targetShortfall(target, shown, runs[name], sessions or 1, size), False))
+            else:
+                tip += f"\nClick the number to type how many {'blocks' if size else 'runs'} of it you want: the sessions are worked out from it"
+                basis = f"target for {target['runPlan']}" if target else f"target of {sessions or 1} session{'s' if (sessions or 1) != 1 else ''}"
+                box.caption = [(f"{shown}, computed based on {basis}", False)]
             box.setToolTip(box.toolTip() + tip)
             boxes.append(box)
         return boxes
+
+    # =====================================================================
+    def targetShortfall(self, target, shown, runsPerSession, sessions, size=None):
+        """Why a run plan targeted (target: {"runPlan", "count"}) runs shown (e.g. "36 runs", or "7 1/2 blocks" for a block random run plan of size
+        run plans) rather than its target: the sessions its target needs at runsPerSession runs of it per session, rounded up to whole sessions."""
+        from fractions import Fraction
+        wanted = target["count"] * (size or 1)
+        needed = _pglPlanBox.mixedNumber(Fraction(wanted, max(1, runsPerSession)))
+        runsText = f" ({wanted} runs)" if size else ""
+        return (f"{shown}, as {self.targetText(target)}{runsText} need {needed} session{'s' if Fraction(wanted, max(1, runsPerSession)) != 1 else ''} "
+                f"of {runsPerSession} run{'s' if runsPerSession != 1 else ''} each, rounded up to {sessions}.")
 
     # =====================================================================
     def sessionCountsShown(self, record):
@@ -12259,7 +12737,8 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def catalogBoxActivated(self, key):
-        """Double-click: open a study plan (its session plans), a session plan (its run plans) or a pipeline (to edit it); edit a run plan (or a run's) or a pipeline's step."""
+        """Double-click: open a study plan (its session plans), a session plan (its run plans; also from one of its run plans in a study plan, whose box
+        sends its session plan's key) or a pipeline (to edit it); edit a run plan of the session plan open (or a run's) or a pipeline's step."""
         if key[0] == "plan":
             record = self.planRecord(key[1])
             if record is None: return
@@ -12540,40 +13019,23 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def editPlan(self, key):
-        """Edit a plan in its dialog and save it. A plan used more than once asks first: OK edits it everywhere it is used; Clone edits a copy, put in place of this one."""
+        """Edit a plan in its dialog and save it: a plan used in several places changes everywhere it is used (Copy run plan, in its right-click menu, makes a copy to change instead)."""
         _, planID, position = key
         record = self.planRecord(planID)
         if record is None: return
-        # loaded by the click before, unless it is still loading (then now)
-        plan = self.catalogItems.get(("plan", planID), (None, None))[0] or self.loadPlanNow(planID)
+        # as it is in the database now (the copy shown may predate a save made elsewhere, which would refuse the save)
+        plan = self.loadPlanNow(planID)
         if plan is None: return
-        uses, parentID = self.planUses(record), self.planParent(key)
+        parentID = self.planParent(key)
         parentRecord = self.planRecord(parentID) if parentID is not None else None
-        answer = self.askSharedEdit(record, uses, parentRecord) if uses > 1 else "ok"
-        if answer is None: return
-        cloning = answer == "clone"
-        if cloning: plan = plan.clone(self.uniquePlanName(plan.name, record["studyPlanID"]))
         # a session plan in the study plan open: its dialog's sessions start as shown (the study plan keeps them)
         startSessions = None
         if record["kind"] == "session" and parentRecord is not None and parentRecord["kind"] == "study" and position is not None and position < len(parentRecord["members"]):
             startSessions = plan.nSessions = self.sessionCountsShown(parentRecord)[0][position]
         # a block chooses among the run plans there are now (of the session plan it was clicked in)
         edit = (lambda edited: edited.edit(self.blockChoices(parentRecord, record))) if record["block"] else (lambda edited: edited.edit())
-        saved = self.saveEditedPlan(edit(plan), f"Clone {record['kind']} plan" if cloning else f"Edit {record['kind']} plan", edit=edit)
+        saved = self.saveEditedPlan(edit(plan), f"Edit {record['kind']} plan", edit=edit)
         if saved is None: return
-        if cloning and parentRecord is not None:
-            # the copy in place of this one, in the plan it was clicked in
-            parent = self.loadPlanNow(parentID)
-            if parent is None: return
-            members = parent.getMembers()
-            if position < len(members) and members[position] == record["name"]:
-                members[position] = saved.name
-                setattr(parent, parent.memberTrait, members)
-                if parent.orderTrait:
-                    # a session plan's runs that used it use the copy (as saved, and as changed here)
-                    setattr(parent, parent.orderTrait, [saved.name if run == record["name"] else run for run in getattr(parent, parent.orderTrait)])
-                    if parentID in self.orderEdits: self.orderEdits[parentID] = [saved.planID if memberID == planID else memberID for memberID in self.orderEdits[parentID]]
-                if not self.saveMembers(parent, "Clone plan"): return
         if startSessions is not None and saved.nSessions != startSessions:
             # other sessions typed in its dialog: they set its sessions now (as typing them on its loop does)
             parent = self.loadPlanNow(parentID)
@@ -12741,19 +13203,8 @@ class pglDatabaseViewer(QDialog):
     def done(self, result):
         """Closing the viewer: first offer to save a session plan's run order changed here (Cancel keeps it open)."""
         if not self.confirmLeaveSession(): return
+        self.taskSourceStop.set()
         super().done(result)
-
-    # =====================================================================
-    def askSharedEdit(self, record, uses, parentRecord):
-        """Before editing a plan used more than once: "ok" (edit it everywhere it is used), "clone" (edit a copy, in place of this one in parentRecord's plan) or None (Cancel)."""
-        where = ", ".join(repr(name) for name in record["usedBy"])
-        box = QMessageBox(QMessageBox.Warning, "Edit shared plan", f"{record['name']!r} is used {uses} times, in {where}.", QMessageBox.Ok | QMessageBox.Cancel, self)
-        box.setInformativeText("OK edits it, changing it everywhere it is used. Clone edits a copy instead" + (f", put in place of this one in {parentRecord['name']!r}" if parentRecord else "") + "; the others keep the original.")
-        cloneButton = box.addButton("Clone", QMessageBox.ActionRole)
-        box.setDefaultButton(QMessageBox.Cancel)
-        box.exec()
-        if box.clickedButton() is cloneButton: return "clone"
-        return "ok" if box.clickedButton() is box.button(QMessageBox.Ok) else None
 
     # =====================================================================
     def movePlanMember(self, key, offset):
@@ -12790,6 +13241,28 @@ class pglDatabaseViewer(QDialog):
             QMessageBox.warning(self, "Sessions of a session plan", str(error))
             return
         if self.saveMembers(parent, "Sessions of a session plan"): self.afterPlanChange(("plan", session["planID"], position))
+
+    # =====================================================================
+    def copyPlanMember(self, key):
+        """Save a copy of a run plan of a session plan (as it is in the database now, named as uniquePlanName gives) and add it to the session plan's run plans, just after it."""
+        _, planID, position = key
+        record, parentID = self.planRecord(planID), self.planParent(key)
+        if record is None or parentID is None: return
+        plan = self.loadPlanNow(planID)
+        if plan is None: return
+        title = f"Copy {'block' if record['block'] else record['kind'] + ' plan'}"
+        saved = self.saveEditedPlan(plan.clone(self.uniquePlanName(plan.name, record["studyPlanID"])), title)
+        if saved is None:
+            self.afterPlanChange(key)
+            return
+        parent = self.loadPlanNow(parentID)
+        if parent is None: return
+        members = parent.getMembers()
+        at = position + 1 if position is not None and position < len(members) and members[position] == record["name"] else len(members)
+        members.insert(at, saved.name)
+        setattr(parent, parent.memberTrait, members)
+        self.saveMembers(parent, title)
+        self.afterPlanChange(("plan", saved.planID, at))
 
     # =====================================================================
     def removePlanMember(self, key):
@@ -12914,7 +13387,7 @@ class pglDatabaseViewer(QDialog):
     def plannedRunBoxes(self, study, record):
         """A box for each run of a session plan (record) of a study's study plan, in its run order: its run plan (a block random one in bands),
         or a dashed box for a run not chosen yet."""
-        colors, boxes = self.runColors(study["studyPlanID"]), []
+        colors, unset, boxes = self.runColors(study["studyPlanID"]), self.unsetRunPlans(study["studyPlanID"]), []
         for index, name in enumerate(self.sessionOrder(record)):
             runPlan = self.planRecordNamed(name, study["studyPlanID"]) if name else None
             if runPlan is None:
@@ -12923,7 +13396,7 @@ class pglDatabaseViewer(QDialog):
                 box.key = None
                 box.setToolTip(f"Run {index + 1}: not chosen yet in session plan {record['name']!r}")
             else:
-                box = _pglPlanBox(runPlan, colors=colors)
+                box = _pglPlanBox(runPlan, colors=colors, unset=unset)
                 box.label = f"run {index + 1}"
             boxes.append(box)
         return boxes
@@ -13087,18 +13560,45 @@ class pglDatabaseViewer(QDialog):
         layout.addWidget(label)
 
     # =====================================================================
-    def showCatalogPage(self, title, page, *, dialogs=False):
-        """Put a catalog page in the right pane (opening it), widened for its settings dialog (dialogs) if there is room."""
+    def showCatalogPage(self, title, page, *, dialogs=False, codeWidth=None, selector=None, header=None):
+        """Put a catalog page in the right pane (opening it), widened for its settings dialog (dialogs) or its code (codeWidth: the width
+        its lines want, as codePage returns) if there is room; with a view dropdown (selector) beside its title, and header (a widget, e.g. a
+        catalogPage of its buttons) kept above it as it scrolls (setPaneHeader)."""
         page.layout().addStretch(1)
-        self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if dialogs else Qt.ScrollBarAlwaysOff)
+        self.runDisplay.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if dialogs or codeWidth else Qt.ScrollBarAlwaysOff)
         self.runDisplay.setWidget(page)
+        self.setPaneHeader(header)
         self.runDisplay.verticalScrollBar().setValue(0)
-        self.setPaneTitle(title)
+        self.setPaneTitle(title, selector=selector)
         self.paneStack.setCurrentWidget(self.runDisplay)
         self.rightSplitter.showPane(minimumSize=620)
-        # widened for a settings dialog only as far as the plans or pipelines drawn beside it still fit
-        if dialogs: self.widenPane(page.minimumSizeHint().width() + self.runDisplay.verticalScrollBar().sizeHint().width() - self.runDisplay.viewport().width(),
-                                   keep=max(160, int(self.catalogGraph.sceneRect().width()) + 4))
+        # widened for a settings dialog or code only as far as the plans or pipelines drawn beside it still fit
+        wanted = page.minimumSizeHint().width() if dialogs else codeWidth
+        if wanted: self.widenPane(wanted + self.runDisplay.verticalScrollBar().sizeHint().width() - self.runDisplay.viewport().width(),
+                                  keep=max(160, int(self.catalogGraph.sceneRect().width()) + 4))
+
+    # =====================================================================
+    def setPaneHeader(self, header):
+        """Show header (a widget: e.g. a catalogPage of buttons and notes) above the right pane's scrolling page in place of the one there, or none (None)."""
+        if header is self.paneHeader: return
+        if self.paneHeader is not None:
+            self.paneHeaderHolder.layout().removeWidget(self.paneHeader)
+            self.paneHeader.hide()
+            self.paneHeader.deleteLater()
+        self.paneHeader = header
+        if header is not None:
+            # a line between it and the text that scrolls under it
+            if not header.property("ruled"):
+                line = QFrame(header)
+                line.setFrameShape(QFrame.HLine)
+                line.setStyleSheet("color: #3a3d44; background-color: #3a3d44;")
+                line.setFixedHeight(1)
+                header.layout().addSpacing(2)
+                header.layout().addWidget(line)
+                header.setProperty("ruled", True)
+            self.paneHeaderHolder.layout().addWidget(header)
+            header.show()
+        self.paneHeaderHolder.setVisible(header is not None)
 
     # =====================================================================
     def showCatalogDetails(self, key):
@@ -13165,6 +13665,13 @@ class pglDatabaseViewer(QDialog):
         item = self.catalogItems.get(("plan", planID))
         if item is None: self.loadCatalogItem(("plan", planID))
         plan, problem = item if item is not None else (None, None)
+        title = title or f"{kindName.capitalize()} plan: {record['name']}"
+        # a run plan: shown as its view dropdown chooses (its parameters, its task's and its match code; or its task's code)
+        selector = self.runPlanViewSelector if kind == "run" and not record["block"] else None
+        view = selector.currentData() if selector is not None else "plan"
+        if view == "code":
+            self.showRunPlanTask(key, record, item, title)
+            return
         buttons = [("Edit…", f"Change the {kind} plan's settings", partial(self.editPlan, key), plan is not None)]
         parentID = self.planParent(key)
         parentRecord = self.planRecord(parentID) if parentID is not None else None
@@ -13178,18 +13685,24 @@ class pglDatabaseViewer(QDialog):
         if not record["usedBy"]: buttons.append(("Delete…", "Delete the plan from the database", partial(self.deletePlanRecord, key), True))
         buttons += list(extraButtons)
         page, layout = self.catalogPage(buttons)
+        if selector is not None: self.addMissingNote(layout, page, key, record, plan)
         if item is None: self.addPaneText(layout, "Loading the plan…")
         elif plan is None: self.addPaneText(layout, problem, problem=True)
         else:
+            if kind == "run":
+                self.addPaneText(layout, "How the launcher starts a run of this plan: the task it runs, the settings it runs with, and which saved runs count as "
+                                         "runs of it (its match rules). Edit… changes them.", heading="Run parameters")
+                layout.itemAt(layout.count() - 1).widget().setProperty("copySkip", True)
             try:
                 dialog = _pglTraitsDialog(plan, parent=page, title=plan.dialogTitle, readOnly=True)
                 dialog.setProperty("copyText", partial(self.printedText, plan))
                 layout.addWidget(dialog)
             except Exception as error:
                 self.addPaneText(layout, f"Could not show its settings: {pglMessages.formatError(error)}", problem=True)
+            if selector is not None: self.addTaskParameters(layout, page, key, plan)
             if kind == "run":
-                parameters = self.printedText(plan.taskParameters).strip("\n") if plan.taskParameters is not None else f"The defaults of {plan.taskName or 'its task'} (Edit… sets them)"
-                self.addPaneText(layout, parameters, heading="Task parameters")
+                if record["block"]: self.addPaneText(layout, "A run matches the block when it matches one of its run plans (their tasks, requirements and match code).", heading="Match code")
+                else: self.addMatchPanel(layout, page, plan, key)
         memberKind = _pglPlanBox.MEMBERKINDS.get(kind)
         if record["block"]:
             self.addPaneText(layout, "\n".join(record["members"]) or "None yet: Edit… chooses them.", heading="Run plans in the block")
@@ -13208,7 +13721,658 @@ class pglDatabaseViewer(QDialog):
             self.addPaneText(layout, usedIn, heading="Used in")
             self.addPaneText(layout, record["studyPlan"], heading="Study plan")
         self.addPaneText(layout, self.catalogDates(record), heading="Saved")
-        self.showCatalogPage(title or f"{kindName.capitalize()} plan: {record['name']}", page, dialogs=plan is not None)
+        self.showCatalogPage(title, page, dialogs=plan is not None, selector=selector)
+
+    # =====================================================================
+    def addTaskParameters(self, layout, page, key, plan):
+        """A run plan's task parameters in its Run plan view, after its own: under a heading saying what they are, the arguments its task is
+        created with (pglRunPlan.getTaskParameters), read-only, with Edit task parameters… to set them (editRunPlanTaskParameters)."""
+        self.addPaneText(layout, "The arguments the task is created with (the parameters its code declares), the same for every run of this plan. "
+                                 "Edit task parameters… changes them.", heading="Task parameters")
+        layout.itemAt(layout.count() - 1).widget().setProperty("copySkip", True)
+        taskClass = plan.getTaskClass()
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 2, 8, 2)
+        edit = QPushButton("Edit task parameters…", page)
+        edit.setAutoDefault(False)
+        edit.setToolTip("Set the arguments the task is created with, then save them in the run plan")
+        edit.setEnabled(taskClass is not None)
+        edit.clicked.connect(partial(self.editRunPlanTaskParameters, key))
+        row.addWidget(edit)
+        row.addStretch(1)
+        layout.addLayout(row)
+        if taskClass is None:
+            self.addPaneText(layout, f"This computer does not have the task {plan.taskName}, so its parameters can't be shown." if plan.taskName
+                             else "The run plan has no task chosen: Edit… chooses one.", problem=bool(plan.taskName))
+            return
+        parameters = plan.getTaskParameters()
+        if not parameters.fields:
+            self.addPaneText(layout, f"The task {plan.getTaskLabel()} takes no parameters.")
+            return
+        if plan.taskParameters is None: self.addPaneText(layout, "Not set in the run plan: the task's defaults.")
+        try:
+            dialog = _pglTraitsDialog(parameters, parent=page, title=f"{plan.getTaskLabel()} parameters", readOnly=True)
+            dialog.setProperty("copyText", partial(self.printedText, parameters))
+            layout.addWidget(dialog)
+        except Exception as error:
+            self.addPaneText(layout, f"Could not show the task's parameters: {pglMessages.formatError(error)}", problem=True)
+
+    # =====================================================================
+    def showRunPlanTask(self, key, record, item, title):
+        """A run plan's Task code view: its task's code as this computer has it (pglRunPlan.getTaskSource); item: its loaded (plan, problem),
+        or None while it loads. Its buttons and notes stay above the code as it scrolls (a pinned header: setPaneHeader)."""
+        plan, problem = item if item is not None else (None, None)
+        taskClass = plan.getTaskClass() if plan is not None else None
+        page, layout = self.catalogPage([])
+        header, headerLayout = self.catalogPage([])
+        self.addMissingNote(headerLayout, header, key, record, plan)
+        codeWidth = None
+        if item is None: self.addPaneText(layout, "Loading the plan…")
+        elif plan is None: self.addPaneText(layout, problem, problem=True)
+        elif taskClass is None:
+            self.addPaneText(layout, f"This computer does not have the task {plan.taskName}, so its code can't be shown." if plan.taskName
+                             else "The run plan has no task chosen: Edit… in its Run plan view chooses one.", problem=bool(plan.taskName))
+        else:
+            with pglMessages.collectWarnings() as warnings:
+                info = plan.getTaskSource()
+            choices = plan.getTaskSourceChoices()
+            fileLabel = choices[0][1]
+            controls = self.addTaskSourceControls(headerLayout, header, key, plan, choices)
+            entry = {"name": plan.getTaskLabel() + (" — private version" if plan.getTaskSourceVersion() == "private" else ""), "main": False,
+                     "source": info["source"] if info else None, "classLine": info["classLine"] if info else None,
+                     "note": "" if info else (warnings[-1] if warnings else f"The code of task {plan.taskName} could not be read.")}
+            if info:
+                if info["version"] == "private": text = f"The run plan's own copy of the task's code: it runs this instead of the {fileLabel[0].lower() + fileLabel[1:]}, and edits to it stay in the run plan."
+                else: text = f"The {fileLabel[0].lower() + fileLabel[1:]}, in {info['sourceFile']}, as saved: edits to it change the task for everything that uses it (a new Python session runs them)."
+                watched = self.taskSourceWatch(planID=key[1])
+                if watched: text += f"\n\nWatching {watched} for saved edits: " + ("each save is saved in the run plan." if plan.getTaskSourceVersion() == "private" else "each save is shown here.")
+                self.addPaneText(headerLayout, text)
+            note = self.taskSourceNotes.get(key[1])
+            if note:
+                saved = QLabel(note, header)
+                saved.setObjectName("runPrint")
+                saved.setStyleSheet("color: #3fb950;")
+                saved.setContentsMargins(8, 0, 8, 0)
+                headerLayout.addWidget(saved)
+            codeWidth = self.codePage([entry], layout, headerLayout)
+            # Scroll to task definition: its class's line at the top of the pane (as the view opens)
+            scroll = QPushButton("Scroll to task definition", header)
+            scroll.setAutoDefault(False)
+            scroll.setToolTip(f"Scroll the code to the class {plan.taskName}")
+            if entry["source"] is not None and entry["classLine"]:
+                code = layout.itemAt(layout.count() - 1).widget()
+                scroll.clicked.connect(partial(self.scrollToCodeLine, code, entry["classLine"], len(entry["source"].rstrip("\n").split("\n"))))
+            else:
+                scroll.setEnabled(False)
+                scroll.setToolTip(f"The class {plan.taskName} was not found in the code")
+            # after Edit in <code editor>…
+            controls.insertWidget(1, scroll)
+        self.showCatalogPage(title, page, codeWidth=codeWidth, selector=self.runPlanViewSelector, header=header)
+
+    # =====================================================================
+    def addTaskSourceControls(self, layout, page, key, plan, choices):
+        """The top of a run plan's Task code view: Edit in <code editor>… (editRunPlanTaskSource) and the version of the task's code
+        it runs (pglRunPlan.getTaskSourceChoices: the PGL repo's or its file's, or a private copy; chooseTaskSourceVersion), flush right.
+        Returns their row (to add Scroll to task definition to, after Edit, once the code is there)."""
+        from .pglDialog import pglDialogs
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 6, 8, 4)
+        editor = pglDialogs.codeEditorName()
+        edit = QPushButton(f"Edit in {editor}…", page)
+        edit.setAutoDefault(False)
+        edit.setToolTip(f"Open the code shown in {editor}, at the task's class. Each save is " + ("saved in the run plan (its private version)." if plan.getTaskSourceVersion() == "private" else "made to the task's own file, and shown here."))
+        edit.clicked.connect(partial(self.editRunPlanTaskSource, key))
+        row.addWidget(edit)
+        # the version at the right
+        row.addStretch(1)
+        versions = QComboBox(page)
+        versions.setAccessibleName("Version of the task code")
+        versions.setToolTip("Which version of the task's code the run plan runs: the task's own (in the PGL repo or its file: edits change it for everything that uses it), "
+                            "or a private copy kept in the run plan (edits stay in the run plan)")
+        for version, label in choices: versions.addItem(label, version)
+        versions.setCurrentIndex(max(0, versions.findData(plan.getTaskSourceVersion())))
+
+        # ==================================================================
+        def choose(index):
+            if index >= 0: self.chooseTaskSourceVersion(key, versions.itemData(index))
+
+        versions.currentIndexChanged.connect(choose)
+        row.addWidget(versions)
+        layout.addLayout(row)
+        return row
+
+    # =====================================================================
+    def chooseTaskSourceVersion(self, key, version):
+        """The Task code view's version dropdown changed: run the plan with its task's own code or a private copy (pglRunPlan.setTaskSourceVersion),
+        asking first before a private copy with changes is dropped, and save the plan."""
+        plan = self.loadPlanNow(key[1])
+        if plan is None or plan.getTaskSourceVersion() == version:
+            self.showCatalogDetails(key)
+            return
+        if version == "file":
+            own = next(label for choice, label in plan.getTaskSourceChoices() if choice == "file")
+            # the task's own code, as a copy of the plan set to it gives (a private copy unchanged from it is dropped without asking)
+            with pglMessages.collectWarnings():
+                info = type(plan).fromJSON(plan.toJSON()).setTaskSourceVersion("file").getTaskSource()
+            if info is None or info["source"] != plan.taskSource:
+                answer = QMessageBox.warning(self, "Task code", f"Drop the run plan's private version of the task's code, with its changes, and run the {own[0].lower() + own[1:]}?",
+                                             QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+                if answer != QMessageBox.Yes:
+                    self.showCatalogDetails(key)
+                    return
+        with pglMessages.collectWarnings() as warnings:
+            changed = plan.setTaskSourceVersion(version)
+        if changed is None:
+            QMessageBox.warning(self, "Task code", "\n\n".join(warnings) or "The version of the task's code could not be changed.")
+            self.showCatalogDetails(key)
+            return
+        self.taskSourceNotes.pop(key[1], None)
+        if self.saveMembers(changed, "Task code"): self.afterPlanChange(key)
+        else: self.showCatalogDetails(key)
+
+    # =====================================================================
+    def editRunPlanTaskSource(self, key):
+        """Edit in <code editor>…: open the run plan's task code there (pglRunPlan.openTaskSource: the task's own file, or a copy of its private version),
+        and watch the file for saves (watchTaskSource)."""
+        from .pglDialog import pglDialogs
+        plan = self.loadPlanNow(key[1])
+        if plan is None: return
+        with self.busy(), pglMessages.collectWarnings() as warnings:
+            path = plan.openTaskSource()
+        if path is None:
+            QMessageBox.warning(self, f"Edit in {pglDialogs.codeEditorName()}", re.sub(r"^\(.*?\)\s*", "", warnings[-1]) if warnings else "The task's code could not be opened.")
+            return
+        self.watchTaskSource(path, key[1], plan.getTaskSourceVersion())
+        if self.catalogShown is not None and self.catalogShown[1:2] == (key[1],): self.showCatalogDetails(self.catalogShown)
+
+    # =====================================================================
+    def taskSourceWatch(self, path=None, planID=None):
+        """A watched file of task code: the watch of path, or (planID) the path watched for that run plan; None if there is none."""
+        with self.taskSourceLock:
+            if path is not None: return dict(self.taskSourceWatches[str(path)]) if str(path) in self.taskSourceWatches else None
+            return next((watchedPath for watchedPath, watch in self.taskSourceWatches.items() if watch["planID"] == planID), None)
+
+    # =====================================================================
+    def watchTaskSource(self, path, planID, version):
+        """Watch a file of task code opened to edit for saves, from a thread of its own (started the first time), which checks each
+        watched file every second and says when one was saved (taskSourceSaved, to taskSourceWasSaved). Watching lasts until the viewer closes."""
+        path = str(path)
+        try: stamp = (os.stat(path).st_mtime_ns, os.stat(path).st_size)
+        except OSError: stamp = None
+        with self.taskSourceLock:
+            # one file per plan: a file opened before for it (e.g. its other version) is no longer watched
+            for watchedPath in [watchedPath for watchedPath, watch in self.taskSourceWatches.items() if watch["planID"] == planID and watchedPath != path]: del self.taskSourceWatches[watchedPath]
+            self.taskSourceWatches[path] = {"planID": planID, "version": version, "stamp": stamp}
+        if self.taskSourceThread is None:
+            self.taskSourceThread = Thread(target=self.watchTaskSourceFiles, name="pglTaskSourceWatcher", daemon=True)
+            self.taskSourceThread.start()
+
+    # =====================================================================
+    def watchTaskSourceFiles(self):
+        """Thread: every second, the watched files of task code whose modified time or size changed are said to be saved (taskSourceSaved)."""
+        while not self.taskSourceStop.wait(1.0):
+            with self.taskSourceLock: watched = {path: watch["stamp"] for path, watch in self.taskSourceWatches.items()}
+            for path, stamp in watched.items():
+                try: now = (os.stat(path).st_mtime_ns, os.stat(path).st_size)
+                except OSError: continue  # being replaced by the editor's save, or gone: looked at again next time
+                if now == stamp: continue
+                with self.taskSourceLock:
+                    if path in self.taskSourceWatches: self.taskSourceWatches[path]["stamp"] = now
+                try: self.taskSourceSaved.emit(path)
+                except RuntimeError: return  # the viewer is gone
+
+    # =====================================================================
+    def taskSourceWasSaved(self, path):
+        """A watched file of task code was saved: a private version's is saved in its run plan (as it is in the database now); the task's own
+        file's is shown, if its plan is. Either way, its Task code view says so."""
+        watch = self.taskSourceWatch(path)
+        if watch is None: return
+        planID = watch["planID"]
+        when = datetime.now().strftime("%H:%M:%S")
+        if watch["version"] == "private":
+            try: text = Path(path).read_text(encoding="utf-8")
+            except OSError as error:
+                self.taskSourceNotes[planID] = f"Could not read the edit saved at {when}: {error}"
+                text = None
+            plan = self.loadPlanNow(planID) if text is not None else None
+            if plan is not None and plan.getTaskSourceVersion() != "private":
+                # its private version was dropped meanwhile: its old copy is no longer watched
+                with self.taskSourceLock: self.taskSourceWatches.pop(path, None)
+                return
+            if plan is not None and plan.taskSource != text:
+                plan.taskSource = text
+                if self.saveMembers(plan, "Save task code"):
+                    self.taskSourceNotes[planID] = f"Saved your edit in the run plan at {when}."
+                    self.afterPlanChange(self.catalogShown)
+                    return
+        else: self.taskSourceNotes[planID] = f"Showing your edit saved at {when}."
+        if self.catalogShown is not None and self.catalogShown[0] == "plan" and self.catalogShown[1] == planID: self.showCatalogDetails(self.catalogShown)
+
+    # =====================================================================
+    def addMissingNote(self, layout, page, key, record, plan, *, button=True):
+        """At the top of a run plan's page: in red, the required task arguments it has not set (pglRunPlan.getMissingTaskParameters; its
+        record's while it loads), with Set task parameters… (button) to set them. Nothing if all are set."""
+        missing = plan.getMissingTaskParameters() if plan is not None else record.get("missingTaskParameters") or []
+        if not missing: return
+        text = _pglPlanBox.missingText({"taskName": plan.getTaskLabel() if plan is not None else record["taskName"], "missingTaskParameters": missing})
+        self.addPaneText(layout, text + (" It can't run until " + ("it is" if len(missing) == 1 else "they are") + " set" + ("." if button else ": Edit… sets them.")), problem=True)
+        if not button: return
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 0, 8, 4)
+        setButton = QPushButton("Set task parameters…", page)
+        setButton.setAutoDefault(False)
+        setButton.setToolTip("Set the arguments the task is created with, then save them in the run plan")
+        setButton.setEnabled(plan is not None)
+        setButton.clicked.connect(partial(self.editRunPlanTaskParameters, key))
+        row.addWidget(setButton)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+    # =====================================================================
+    def editRunPlanTaskParameters(self, key):
+        """Edit task parameters… in a run plan's Run plan view, or Set task parameters…: set its task's arguments in their dialog (pglRunPlan.editTaskParameters)
+        and save the plan."""
+        plan = self.loadPlanNow(key[1])
+        if plan is None: return
+        with pglMessages.collectWarnings() as warnings:
+            edited = plan.editTaskParameters()
+        if edited is None:
+            if warnings: QMessageBox.warning(self, "Task parameters", "\n\n".join(warnings))
+            return
+        if self.saveMembers(edited, "Task parameters"): self.afterPlanChange(key)
+
+    # ++++++++++++++++++++++++++++++++ match code ++++++++++++++++++++++++++++++
+    # =====================================================================
+    def addMatchPanel(self, layout, page, plan, key):
+        """A run plan's Match code panel: its match code (pglRunPlan.matchCode), editable, with Save and Revert (green and gray once it is
+        changed) and Help (what it can check, with the values for the run chosen: matchHelp); and a saved run to try it on (experiment,
+        subject, session and run, those the plan's rules allow), with ▶ to try it there (pglRunPlan.testMatchCode) and what that gave."""
+        planID = key[1]
+        title = QLabel("Match code", page)
+        title.setObjectName("cacheHeading")
+        title.setContentsMargins(8, 10, 8, 0)
+        layout.addWidget(title)
+        inputs = ["run (pglRun)"] + (["scan (pglMRIScan)"] if plan.requiresMRI else []) + (["mne (pglMNE)"] if plan.requiresMNE else [])
+        inputText = f"Inputs are {', '.join(inputs[:-1])} and {inputs[-1]}" if len(inputs) > 1 else f"The input is {inputs[0]}"
+        # what decides a match: the task (its name and class), what the plan requires, then the code
+        taskText = plan.getTaskLabel()
+        required = [what for what, needed in (("is matched to an MRI scan", plan.requiresMRI), ("has an MNE recording", plan.requiresMNE)) if needed]
+        rules = f"Matches are determined by whether the task in the saved run is {taskText}" + (f", and whether it {' and '.join(required)}" if required else "") + "."
+        hint = QLabel(f"{rules}\n\nPython code snippet to run to add an additional test of whether a saved run is a match. {inputText}, and the output is either True or False.", page)
+        hint.setObjectName("cacheNote")
+        hint.setWordWrap(True)
+        hint.setContentsMargins(8, 0, 8, 0)
+        layout.addWidget(hint)
+        box = QWidget(page)
+        boxLayout = QVBoxLayout(box)
+        boxLayout.setContentsMargins(8, 0, 8, 0)
+        boxLayout.setSpacing(6)
+        code = QPlainTextEdit(box)
+        code.setObjectName("matchCode")
+        _pglPythonHighlighter(code.document())
+        code.setPlaceholderText("return run.getTask().data.nTrials >= 40")
+        code.setTabStopDistance(4 * code.fontMetrics().horizontalAdvance(" "))
+        code.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        code.setPlainText(self.matchCodeEdits.get(planID, plan.matchCode))
+        code.setMinimumHeight(8 * code.fontMetrics().lineSpacing() + 12)
+        boxLayout.addWidget(code)
+        row = QHBoxLayout()
+        boxLayout.addLayout(row)
+        save, revert, helpButton = QPushButton("Save", box), QPushButton("Revert", box), QPushButton("Help", box)
+        save.setObjectName("matchSave")
+        revert.setObjectName("matchRevert")
+        save.setToolTip("Save the match code in the run plan (everywhere it is used)")
+        revert.setToolTip("Go back to the match code saved in the run plan")
+        helpButton.setToolTip("What the code can check (the run's trials, the scan's dimensions, TR, TE, …), with their values for the run chosen below")
+        for widget in (save, revert, helpButton): widget.setAutoDefault(False)
+        row.addWidget(save)
+        row.addWidget(revert)
+        row.addStretch(1)
+        row.addWidget(helpButton)
+        # a saved run to try it on, and what that gave
+        tryOn = QLabel("Try it on a saved run:", box)
+        tryOn.setObjectName("cacheNote")
+        boxLayout.addWidget(tryOn)
+        choices = QGridLayout()
+        boxLayout.addLayout(choices)
+        experiment, subject, session, run = (QComboBox(box) for _ in range(4))
+        experiment.setToolTip("The experiment of the session to try the code on")
+        subject.setToolTip("The subject of the session to try the code on")
+        session.setToolTip("The session (checkpoint) to try the code on: those with runs" + (" and MRI scans" if plan.requiresMRI else "") + (" and MEG/EEG data" if plan.requiresMNE else ""))
+        run.setToolTip("The run to try the code on (numbered from 0, as session.runs): any of the session's runs" + (" matched to a scan" if plan.requiresMRI else ""))
+        for widget in (experiment, subject, session, run): widget.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        test = QToolButton(box)
+        test.setObjectName("matchRun")
+        test.setText("▶")
+        test.setToolTip("Try the code (as it is here, saved or not) on the run chosen: True, False, or what went wrong")
+        choices.addWidget(experiment, 0, 0)
+        choices.addWidget(subject, 0, 1)
+        choices.addWidget(session, 1, 0)
+        choices.addWidget(run, 1, 1)
+        choices.addWidget(test, 1, 2)
+        choices.setColumnStretch(0, 3)
+        choices.setColumnStretch(1, 2)
+        from PySide6.QtWidgets import QTextBrowser
+        output = QTextBrowser(box)
+        output.setObjectName("matchOutput")
+        output.setOpenLinks(False)
+        output.setHtml(self.matchResults.get(planID, self.matchHtml("Choose a saved run and press ▶ to try the code on it.")))
+        output.setMinimumHeight(5 * output.fontMetrics().lineSpacing() + 12)
+        boxLayout.addWidget(output)
+        layout.addWidget(box)
+        panel = dict(number=next(self.matchCount), planID=planID, plan=plan, key=key, code=code, save=save, revert=revert,
+                     experiment=experiment, subject=subject, session=session, run=run, test=test, output=output, runInfo={})
+        self.matchPanel = panel
+
+        # =================================================================
+        def edited():
+            if not self.livePanel(panel): return
+            if code.toPlainText() == plan.matchCode: self.matchCodeEdits.pop(planID, None)
+            else: self.matchCodeEdits[planID] = code.toPlainText()
+            # green and gray once something is written
+            changed = planID in self.matchCodeEdits
+            save.setEnabled(changed)
+            revert.setEnabled(changed)
+
+        code.textChanged.connect(edited)
+        save.clicked.connect(partial(self.saveMatchCode, key))
+        revert.clicked.connect(lambda: code.setPlainText(plan.matchCode))
+        helpButton.clicked.connect(self.showMatchHelp)
+        experiment.currentIndexChanged.connect(lambda index: self.fillMatchSubjects())
+        subject.currentIndexChanged.connect(lambda index: self.fillMatchSessions())
+        session.currentIndexChanged.connect(lambda index: self.fillMatchRuns())
+        run.currentIndexChanged.connect(lambda index: self.matchChoiceChanged())
+        test.clicked.connect(self.testMatchCode)
+        edited()
+        self.fillMatchExperiments()
+
+    # =====================================================================
+    def livePanel(self, panel=None):
+        """Whether the Match code panel (panel, or the one shown) is still in the pane (its widgets not deleted with its page)."""
+        from shiboken6 import isValid
+        panel = panel or self.matchPanel
+        return panel is not None and panel is self.matchPanel and isValid(panel["output"])
+
+    # =====================================================================
+    def matchChoice(self):
+        """What the Match code panel shown offers to try its code on: (experiment, subject, sessionID, runIndex), None for what is not chosen."""
+        panel = self.matchPanel
+        return (panel["experiment"].currentText() or None, panel["subject"].currentData(), panel["session"].currentData(), panel["run"].currentData())
+
+    # =====================================================================
+    def matchChoiceChanged(self):
+        """Remember what the run plan's code is to be tried on, offer ▶ only when a run is chosen, and show its values in the help, if it is up."""
+        if not self.livePanel(): return
+        choice = self.matchChoice()
+        if choice[0] is not None: self.matchTestChoices[self.matchPanel["planID"]] = choice
+        self.matchPanel["test"].setEnabled(choice[3] is not None and self.matchTests.get(self.matchPanel["planID"]) is None)
+        self.refreshMatchHelp()
+
+    # =====================================================================
+    @staticmethod
+    def fillCombo(combo, items, selected):
+        """List items ((label, data)) in combo, selecting the one whose data is selected (else the first), without signalling; returns whether it is."""
+        with QSignalBlocker(combo):
+            combo.clear()
+            for label, data in items: combo.addItem(label, data)
+            index = combo.findData(selected) if selected is not None else -1
+            combo.setCurrentIndex(max(index, 0) if items else -1)
+        return index >= 0
+
+    # =====================================================================
+    def fillMatchExperiments(self):
+        """The experiments the Match code panel offers (as the experiment dropdown lists them), the one chosen last for this run plan (else the one selected)."""
+        if not self.livePanel(): return
+        panel, last = self.matchPanel, self.matchTestChoices.get(self.matchPanel["planID"])
+        names = sorted((name for name, counts in (self.experiments or {}).items() if self.listed(counts)), key=lambda name: (name == "Unknown", name.casefold(), name))
+        with QSignalBlocker(panel["experiment"]):
+            panel["experiment"].clear()
+            panel["experiment"].addItems(names)
+            chosen = last[0] if last is not None and last[0] in names else self.experimentSelector.currentText()
+            if chosen in names: panel["experiment"].setCurrentIndex(names.index(chosen))
+        panel["experiment"].setEnabled(bool(names))
+        if not names: panel["experiment"].setPlaceholderText("No experiments")
+        self.fillMatchSubjects()
+
+    # =====================================================================
+    def fillMatchSubjects(self):
+        """The subjects of the experiment the Match code panel has chosen, and All."""
+        if not self.livePanel(): return
+        panel, last = self.matchPanel, self.matchTestChoices.get(self.matchPanel["planID"])
+        experiment = panel["experiment"].currentText()
+        counts = (self.experiments or {}).get(experiment, {})
+        subjects = sorted((subject for subject, entry in counts.get("bySubject", {}).items() if self.listed(entry)), key=lambda subject: (subject == "Unknown", subject.casefold(), subject))
+        if last is not None and last[0] == experiment: selected = last[1]
+        else: selected = self.subjectSelector.currentData() if experiment == self.experimentSelector.currentText() else None
+        self.fillCombo(panel["subject"], [("All subjects", None)] + [(subject, subject) for subject in subjects], selected)
+        self.fillMatchSessions()
+
+    # =====================================================================
+    def fillMatchSessions(self):
+        """The sessions of the experiment and subject the Match code panel has chosen that its run plan's rules allow: with runs, and the MRI
+        scans or MEG/EEG data it requires (read first, if they have not been)."""
+        if not self.livePanel(): return
+        panel, last = self.matchPanel, self.matchTestChoices.get(self.matchPanel["planID"])
+        plan, experiment, subject = panel["plan"], panel["experiment"].currentText(), panel["subject"].currentData()
+        if experiment and experiment not in self.sessionCache:
+            self.fillCombo(panel["session"], [], None)
+            panel["session"].setPlaceholderText("Loading sessions…")
+            if experiment not in self.matchReading and self.connectedPostgres is not None:
+                self.matchReading.add(experiment)
+                self.readExperimentSessions(experiment)
+            self.fillMatchRuns()
+            return
+        needs = [modality for modality, required in (("mri", plan.requiresMRI), ("mne", plan.requiresMNE)) if required]
+        records = [record for record in self.sessionCache.get(experiment, []) if record["runs"] and (subject is None or subject in record["subjects"])
+                   and all(modality in record["modalities"] for modality in needs)]
+        self.fillCombo(panel["session"], [(self.matchSessionLabel(record, subject is None), record["sessionID"]) for record in records], last[2] if last is not None else None)
+        what = " and ".join(["runs"] + [{"mri": "MRI scans", "mne": "MEG/EEG data"}[modality] for modality in needs])
+        panel["session"].setPlaceholderText(f"No sessions with {what}" if experiment else "")
+        self.fillMatchRuns()
+
+    # =====================================================================
+    @staticmethod
+    def matchSessionLabel(record, showSubjects):
+        """A session in the Match code panel's dropdown: its ID, name (or whether it is raw or derived), subjects (if all are listed) and date."""
+        moment = record["acquiredAt"] or record["createdAt"]
+        parts = [str(record["sessionID"]), record["checkpointName"] or ("raw session" if record["origin"] == "raw" else "derived")]
+        if showSubjects: parts.append(", ".join(record["subjects"]))
+        if moment is not None: parts.append(moment.strftime("%Y-%m-%d"))
+        return " · ".join(parts)
+
+    # =====================================================================
+    def fillMatchRuns(self):
+        """The runs of the session the Match code panel has chosen that its run plan's requirements allow (numbered from 0, with their tasks): any
+        task (so code can be tried on any run), matched to a scan if it requires one, as the session's scan summaries say (all its runs where they
+        say nothing)."""
+        if not self.livePanel(): return
+        panel, last = self.matchPanel, self.matchTestChoices.get(self.matchPanel["planID"])
+        plan, sessionID = panel["plan"], panel["session"].currentData()
+        info = panel["runInfo"].get(sessionID)
+        if sessionID is None or info is None:
+            self.fillCombo(panel["run"], [], None)
+            panel["run"].setPlaceholderText("Reading its runs…" if sessionID is not None else "")
+            if sessionID is not None and sessionID not in panel["runInfo"] and self.connectedPostgres is not None:
+                panel["runInfo"][sessionID] = None
+                Thread(target=self.readMatchRunsJob, args=(panel["number"], sessionID, self.connectedPostgres, plan.requiresMRI), name="pglDatabaseMatchRuns", daemon=True).start()
+            self.matchChoiceChanged()
+            return
+        record = next((record for record in self.sessionCache.get(panel["experiment"].currentText(), []) if record["sessionID"] == sessionID), None)
+        summaries, matched = info["summaries"], info["matched"]
+
+        # =================================================================
+        def allowed(runIndex):
+            return not plan.requiresMRI or matched is None or runIndex in matched
+
+        runs = [runIndex for runIndex in range(record["runs"] if record is not None else 0) if allowed(runIndex)]
+        self.fillCombo(panel["run"], [(self.matchRunLabel(runIndex, summaries.get(runIndex)), runIndex) for runIndex in runs], last[3] if last is not None and last[2] == sessionID else None)
+        panel["run"].setPlaceholderText("No runs matched to a scan" if plan.requiresMRI else "No runs")
+        self.matchChoiceChanged()
+
+    # =====================================================================
+    @staticmethod
+    def matchRunLabel(runIndex, summary):
+        """A run in the Match code panel's dropdown: its number (from 0), and its tasks once known."""
+        tasks = ", ".join(summary["taskNames"]) if summary is not None and summary.get("taskNames") else (summary or {}).get("mainTask")
+        return f"run {runIndex}" + (f": {tasks}" if tasks else "")
+
+    # =====================================================================
+    def readMatchRunsJob(self, number, sessionID, postgres, scans):
+        """Thread: the run summaries of a session the Match code panel offers (their tasks), and (scans) which runs its scans are matched to
+        (None where its scans are not summarized)."""
+        summaries, matched = {}, None
+        try:
+            summaries = pglDatabase._readRunSummaries(postgres, sessionID) or {}
+            if scans:
+                scanSummaries = pglDatabase._readScanSummaries(postgres, sessionID)
+                if scanSummaries: matched = {summary["runIndex"] for summary in scanSummaries.values() if summary["runIndex"] is not None}
+        except Exception as error:
+            pglMessages.warning(f"Could not read the run and scan summaries of session {sessionID}: {pglMessages.formatError(error)}", level=1)
+        try:
+            self.matchRunsRead.emit(number, sessionID, dict(summaries=summaries, matched=matched))
+        except RuntimeError:
+            pass  # The viewer closed while the database was responding.
+
+    # =====================================================================
+    @Slot(int, int, object)
+    def receiveMatchRuns(self, number, sessionID, info):
+        if not self.livePanel() or self.matchPanel["number"] != number: return
+        self.matchPanel["runInfo"][sessionID] = info
+        if self.matchPanel["session"].currentData() == sessionID: self.fillMatchRuns()
+
+    # =====================================================================
+    def showMatchHelp(self):
+        """Help: a window (floating above the viewer) of what the Match code panel's code can check, with the values for the run chosen."""
+        if self.matchHelp is None: self.matchHelp = _pglMatchHelpDialog(self)
+        self.matchHelp.show()
+        self.matchHelp.raise_()
+        self.refreshMatchHelp()
+
+    # =====================================================================
+    def refreshMatchHelp(self):
+        """The help, if it is up: what the Match code panel's run plan can check (pglRunPlan.getMatchHints), then (read on the session's worker)
+        their values for the run chosen."""
+        if self.matchHelp is None or not self.matchHelp.isVisible() or not self.livePanel(): return
+        panel = self.matchPanel
+        plan, (_, _, sessionID, runIndex) = panel["plan"], self.matchChoice()
+        where = f"run {runIndex} of session {sessionID}" if sessionID is not None and runIndex is not None else None
+        self.matchHelp.showHints(plan, plan.getMatchHints(), where, loading=where is not None)
+        self.matchHintRequest = None
+        if where is None: return
+        number = self.matchHintRequest = next(self.matchCount)
+        args = (self.sessionGeneration, number, plan, sessionID, runIndex, self.databaseSelector.currentText() or None)
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.matchHintsJob, *args))
+
+    # =====================================================================
+    def matchHintsJob(self, generation, number, plan, sessionID, runIndex, settingsName):
+        """Worker: what a run plan's match code can check, with the values for a saved run (loading its session first, if it has not been)."""
+        try:
+            session = self.workerSession(generation, sessionID, settingsName)
+        except _pglSessionLoadFailed as failure:
+            hints = plan.getMatchHints()
+            for hint in hints: hint["value"] = f"(error) {failure}"
+        else:
+            hints = plan.getMatchHints(session, runIndex)
+        self.matchHintsRead.emit(number, dict(plan=plan, hints=hints, where=f"run {runIndex} of session {sessionID}"))
+
+    # =====================================================================
+    @Slot(int, object)
+    def receiveMatchHints(self, number, result):
+        if number != self.matchHintRequest or self.matchHelp is None or not self.matchHelp.isVisible(): return
+        self.matchHelp.showHints(result["plan"], result["hints"], result["where"])
+
+    # =====================================================================
+    def testMatchCode(self):
+        """▶: try the Match code panel's code (as it is there) on the run chosen, on the session's worker (pglRunPlan.testMatchCode), showing what it gives."""
+        if not self.livePanel(): return
+        panel = self.matchPanel
+        _, _, sessionID, runIndex = self.matchChoice()
+        if sessionID is None or runIndex is None: return
+        planID, plan, code = panel["planID"], panel["plan"], panel["code"].toPlainText()
+        testNumber = next(self.matchCount)
+        self.matchTests[planID] = testNumber
+        self.matchResults[planID] = self.matchHtml(f"Run {runIndex} of session {sessionID}", "Trying it (loading the session first, if it has not been)…")
+        panel["output"].setHtml(self.matchResults[planID])
+        panel["test"].setEnabled(False)
+        args = (self.sessionGeneration, testNumber, planID, plan, sessionID, runIndex, code, self.databaseSelector.currentText() or None)
+        self.sessionWorkers.submit(sessionID, _pglSessionWorker.SHOW, partial(self.matchTestJob, *args))
+
+    # =====================================================================
+    def matchTestJob(self, generation, testNumber, planID, plan, sessionID, runIndex, code, settingsName):
+        """Worker: a run plan's match code tried on a saved run (loading its session first, if it has not been)."""
+        try:
+            session = self.workerSession(generation, sessionID, settingsName)
+        except _pglSessionLoadFailed as failure:
+            result = dict(matched=None, reason="", ran=False, returned="", output="", error=str(failure), taskNote="", sessionID=sessionID, runIndex=runIndex)
+        else:
+            result = plan.testMatchCode(session, runIndex, code=code)
+        self.matchTested.emit(testNumber, planID, result)
+
+    # =====================================================================
+    @Slot(int, int, object)
+    def receiveMatchTest(self, testNumber, planID, result):
+        if self.matchTests.get(planID) != testNumber: return
+        self.matchTests[planID] = None
+        self.matchResults[planID] = self.matchResultHtml(result)
+        if self.livePanel() and self.matchPanel["planID"] == planID:
+            self.matchPanel["output"].setHtml(self.matchResults[planID])
+            self.matchChoiceChanged()
+
+    # =====================================================================
+    @staticmethod
+    def matchHtml(*lines, red=(), yellow=()):
+        """Lines of the Match code panel's output as HTML (each escaped; those whose index is in red in red, as problems are, and in yellow in yellow, as cautions are).
+        A line may instead be (text, color) parts, each in its own color (e.g. Returned: and then True in green)."""
+        import html
+        colors = ["#ff7b72" if index in red else "#e3b341" if index in yellow else "#eaecef" for index in range(len(lines))]
+
+        # =================================================================
+        def text(line):
+            return html.escape(line) if isinstance(line, str) else "".join(f"<span style='color: {color};'>{html.escape(part)}</span>" for part, color in line)
+
+        rows = [f"<div style='color: {color}; white-space: pre-wrap;'>{text(line)}</div>" for color, line in zip(colors, lines)]
+        return _pglTextSizes("<div style='font-family: Menlo, Monaco, monospace; font-size: 13px;'>" + "".join(rows) + "</div>")
+
+    # =====================================================================
+    @classmethod
+    def matchResultHtml(cls, result):
+        """What a try of a run plan's match code gave (pglRunPlan.testMatchCode), for the Match code panel: (in yellow) that the run does not have
+        the plan's task, so would not match; where, then Returned: True (in green) or False (in red), or (in red) that it did not return a Boolean,
+        or what went wrong; then what it printed."""
+        note = result.get("taskNote")
+        lines, red, yellow = ([note, ""] if note else []) + [f"Run {result['runIndex']} of session {result['sessionID']}"], [], [0] if note else []
+        if result["returned"]:
+            red.append(len(lines))
+            lines.append(f"Did not return a Boolean: it returned {result['returned']}." + (" End it with a return (e.g. return run.getTask().data.nTrials > 0)." if result["returned"] == "None" else ""))
+        elif result["error"]:
+            red.append(len(lines))
+            lines.append(result["error"].rstrip())
+        elif result["ran"]: lines.append([("Returned: ", "#eaecef"), (str(result["matched"]), "#3fb950" if result["matched"] else "#ff7b72")])
+        else:
+            # not run: no code (every run matches), or the run lacks what the plan requires
+            if not result["matched"]: red.append(len(lines))
+            lines.append(result["reason"])
+        if result["output"]: lines += ["", "It printed:", result["output"].rstrip()]
+        return cls.matchHtml(*lines, red=red, yellow=yellow)
+
+    # =====================================================================
+    def saveMatchCode(self, key):
+        """Save the match code changed in the Match code panel in its run plan (asking first if it does not compile)."""
+        planID = key[1]
+        if planID not in self.matchCodeEdits: return
+        code = self.matchCodeEdits[planID]
+        # its match code changed in the plan as it is in the database now (the copy shown may predate a save made elsewhere)
+        plan = self.loadPlanNow(planID)
+        if plan is None: return
+        try:
+            plan.compileMatchCode(code)
+        except SyntaxError as error:
+            answer = QMessageBox.warning(self, "Save match code", f"The match code has a syntax error, on line {error.lineno}: {error.msg}.\n\nSave it anyway?", QMessageBox.Save | QMessageBox.Cancel, QMessageBox.Cancel)
+            if answer != QMessageBox.Save: return
+        plan.matchCode = code
+        if not self.saveMembers(plan, "Save match code"): return
+        self.matchCodeEdits.pop(planID, None)
+        self.afterPlanChange(key)
 
     # =====================================================================
     @staticmethod
@@ -13243,7 +14407,21 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def catalogMenu(self, key, position):
-        """The right-click menu of a saved pipeline's box (key ("pipeline", pipelineID)) or a run of the session plan open (("slot", index)), at position (global)."""
+        """The right-click menu of a saved pipeline's box (key ("pipeline", pipelineID)), a run plan of the session plan open (("plan", planID, position)) or
+        a run of its run order (("slot", index)), at position (global)."""
+        if key[0] == "plan" and self.catalogView == "plans":
+            record, parentID = self.planRecord(key[1]), self.planParent(key)
+            parentRecord = self.planRecord(parentID) if parentID is not None else None
+            if record is None or record["kind"] != "run" or parentRecord is None or parentRecord["kind"] != "session": return
+            kindName = "block" if record["block"] else "run plan"
+            menu = QMenu(self)
+            menu.addAction(f"Copy {kindName}", partial(self.copyPlanMember, key)).setToolTip(f"Save a copy of it (named {self.uniquePlanName(record['name'], record['studyPlanID'])!r}) and add it to the run plans of {parentRecord['name']!r}, below it")
+            menu.addAction("Edit…", partial(self.editPlan, key)).setToolTip(f"Change the {kindName}'s settings")
+            menu.addSeparator()
+            menu.addAction("Remove", partial(self.removePlanMember, key)).setToolTip(f"Take it out of {parentRecord['name']!r}'s run plans (the plan itself is kept; runs that use it are cleared)")
+            menu.setToolTipsVisible(True)
+            menu.exec(position)
+            return
         if key[0] == "slot" and self.catalogView == "plans":
             record = self.openSessionRecord()
             order = self.sessionOrder(record) if record is not None else []

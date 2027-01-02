@@ -224,6 +224,41 @@ class pglRun(pglLazyLoad, pglExperimentBase, pglHelp):
         return(", ".join(self.experimentSettings.tasks))
 
     # ================================================================
+    def hasTask(self, taskName):
+        '''
+        Tasks #2: Whether one of the run's tasks (in any of its phases) is
+        taskName: a name getTaskNames lists (its save name, e.g.
+        barMappingTask), the task's own name (e.g. "Bar Mapping Task"), or
+        its class name (e.g. pglBarTask, when this computer has the class),
+        ignoring case. Reads only the run's experiment settings.
+
+        Example:
+            session.runs[0].hasTask("pglBarTask")
+        '''
+        return self.taskIn(taskName, getattr(self.experimentSettings, "tasks", None) or [])
+
+    # ================================================================
+    @staticmethod
+    def taskIn(taskName, savedNames):
+        '''
+        Tasks: Whether taskName (a save name, a task's own name or its class
+        name, as hasTask takes) is one of savedNames (the names a run's
+        experiment settings list, as getTaskNames gives them and run
+        summaries record), ignoring case. hasTask asks this of a run.
+
+        Example:
+            pglRun.taskIn("pglBarTask", ["barMappingTask"])
+        '''
+        from .pglStorage import pglStorage
+        saved = {name.casefold() for name in savedNames or [] if isinstance(name, str)}
+        names = {taskName, pglStorage.makeCamelCaseName(taskName)}
+        taskClass = pglTask.getSubclasses().get(taskName)
+        if taskClass is not None:
+            readable = taskClass.getTaskName()
+            names |= {readable, pglStorage.makeCamelCaseName(readable)}
+        return any(name and name.casefold() in saved for name in names)
+
+    # ================================================================
     def printSource(self, taskName=None):
         """
         Tasks: Print and return the code saved for one of the run's tasks (task.printSource): the main task by default.

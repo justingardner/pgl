@@ -1781,6 +1781,17 @@ class pglMRIScan(pglTraitSettings):
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0: return float(value)
         return None
 
+    # ================================================================
+    def getSidecar(self):
+        """Information: The scan's sidecar (its acquisition parameters, BIDS fields as dcm2niix writes them: e.g. EchoTime, FlipAngle,
+        SliceThickness) as a dict, without the fields that describe or name people; {} when it has none. session.mri.getSidecar(scanNum)
+        gives the same. getScanSummary() has its geometry and TR.
+
+        Example:
+            session.mri.scans[16].getSidecar().get("EchoTime")
+        """
+        return pglMRI._withoutPersonalFields(dict(self.sidecar)) if isinstance(self.sidecar, dict) else {}
+
     ################################################################
     # Summarize MRI scan geometry and timing
     ################################################################
@@ -2681,8 +2692,7 @@ class pglMRI(pglActionable, pglHelp):
         if type(scanNum) is not int or not 0 <= scanNum < len(self.scans):
             pglMessages.warning(f"scanNum is a scan of the session (0 through {len(self.scans) - 1}), not {scanNum!r}.")
             return None
-        sidecar = self.scans[scanNum].sidecar
-        return self._withoutPersonalFields(dict(sidecar)) if isinstance(sidecar, dict) else {}
+        return self.scans[scanNum].getSidecar()
 
     # ========================================================================
     def printSidecar(self, scanNum=None):

@@ -5936,6 +5936,41 @@ class pglTaskBase(pglTraitSettings):
                 "sourceFile": metadata.get("sourceFile"), "sha256": metadata.get("sha256")}
 
     # ================================================================
+    @classmethod
+    def getClassSource(cls, fromFile=False):
+        """Return the source of this task class as this computer has it (the code a run of it saved now would keep), as getSource returns a run's.
+
+        fromFile: True reads the class's module file as it is saved now
+        (what a new Python session would load, including edits made since
+        it was imported here), when it was defined in one.
+
+        Returns a dict with source, className, classLine, sourceFile and
+        sha256 (as getSource), or None after a warning when the class's
+        source could not be captured when it was defined.
+
+        Example:
+            info = pglBarTask.getClassSource()
+            print(info["sourceFile"], info["classLine"])
+        """
+        import hashlib
+        try:
+            snapshot = cls.__dict__.get("_taskClassSourceSnapshot") or {}
+            source, metadata = snapshot.get("source"), snapshot.get("metadata") or {}
+            if fromFile and metadata.get("sourceScope") == "module" and metadata.get("sourceFile") and Path(metadata["sourceFile"]).is_file():
+                source = Path(metadata["sourceFile"]).read_text(encoding="utf-8")
+                metadata = {**metadata, "sha256": hashlib.sha256(source.encode("utf-8")).hexdigest()}
+            if source is None:
+                why = metadata.get("captureError") or "it was not captured when the class was defined"
+                pglMessages.warning(f"The code of task {cls.__name__} is not available on this computer.\n\nIts source could not be read: {why}.")
+                return None
+            className = metadata.get("className") or cls.__qualname__
+            return {"source": source, "className": className, "classLine": cls._findClassLine(source, className, ""),
+                    "sourceFile": metadata.get("sourceFile"), "sha256": metadata.get("sha256")}
+        except Exception as error:
+            pglMessages.warning(f"Could not read the code of task {cls.__name__}.\n\n{pglMessages.formatError(error)}")
+            return None
+
+    # ================================================================
     def openSource(self):
         """Open the task's verified source in an editor, at its class definition: the code editor chosen in the viewer settings (VS Code
         unless another is chosen: pglDialogs._openInEditor), else the system's editor for .py files.
@@ -6115,7 +6150,8 @@ class pglTask(pglTaskBase):
     commandsPerFrame = None
 
     # ================================================================
-    def __init__(self, pgl=None, phaseNum=0):
+    def __init__(self, pgl=None, phaseNum=0, **taskParameters):
+        # taskParameters: values of the task's parameters declared as traits (getParameterTraits), set below
         self.pgl = pgl
         self.settings = pglTaskSettings()
         # the class's human readable name, or the class name if it has none
@@ -6148,6 +6184,20 @@ class pglTask(pglTaskBase):
         self._segmentStartEvent = None
         self._pendingTrialStart = None
         self._pendingPresentationEvents = []
+
+        # the task's parameters declared as traits: set from taskParameters, as arguments would be
+        self._setParameterTraits(taskParameters)
+
+    # ================================================================
+    def _setParameterTraits(self, taskParameters):
+        """Set the task's parameter traits (getParameterTraits) from the keyword arguments it was created with; raises TypeError, as
+        Python does for arguments, for one the task does not have or a required one (required=True) not given."""
+        traits = type(self).getParameterTraits()
+        unknown = [name for name in taskParameters if name not in traits]
+        if unknown: raise TypeError(f"{type(self).__name__} got unexpected parameter{'s' if len(unknown) > 1 else ''} {', '.join(unknown)} (its parameters: {', '.join(traits) or 'none'})")
+        for name, value in taskParameters.items(): setattr(self, name, value)
+        missing = [name for name, trait in traits.items() if trait.metadata.get("required") and (name not in taskParameters or getattr(self, name) in (None, ""))]
+        if missing: raise TypeError(f"{type(self).__name__} needs {', '.join(missing)}: set {'it' if len(missing) == 1 else 'them'} with Task parameters")
 
     # ================================================================
     @classmethod
@@ -6202,6 +6252,7 @@ class pglTask(pglTaskBase):
             dict: task class name -> class, sorted by name
         """
         import importlib
+        import sys
         import pgl as pglPackage
 
         # import the pgl modules that define tasks (pgl loads modules lazily)
@@ -6212,10 +6263,11 @@ class pglTask(pglTaskBase):
             except Exception as error:
                 pglMessages.warning(f"Could not import {module} to look for tasks ({type(error).__name__}: {error}). Its tasks will not be listed.", level=1)
 
-        # walk the subclass tree
+        # walk the subclass tree (not the classes run plans load from their private versions of a task's code: pglRunPlan.getTaskClass)
         tasks, pending = {}, list(cls.__subclasses__())
         while pending:
             subclass = pending.pop()
+            if getattr(sys.modules.get(subclass.__module__), "_pglPrivateTaskModule", False): continue
             tasks.setdefault(subclass.__name__, subclass)
             pending.extend(subclass.__subclasses__())
         return dict(sorted(tasks.items()))
@@ -6245,9 +6297,11 @@ class pglTask(pglTaskBase):
             return match.group(2).strip() if match else ""
 
         kinds = {bool: "bool", int: "int", float: "float", str: "str", "bool": "bool", "int": "int", "float": "float", "str": "str"}
-        parameters = []
+        parameters, traits = [], cls.getParameterTraits()
         for name, parameter in inspect.signature(cls.__init__).parameters.items():
             if name in ("self", "pgl") or parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD): continue
+            # an argument that is also a parameter trait (e.g. kept so it can be given by position): described by its trait, below
+            if name in traits: continue
             required = parameter.default is parameter.empty
             default = None if required else parameter.default
             annotated = kinds.get(parameter.annotation) if not isinstance(parameter.annotation, str) or parameter.annotation in kinds else None
@@ -6264,7 +6318,68 @@ class pglTask(pglTaskBase):
                 default = text
             elif kind == "str" and required: default = ""
             parameters.append({"name": name, "type": kind, "default": default, "required": required, "help": helpFor(name)})
+        # then those declared as traits (getParameterTraits), with what the dialog shows them with (e.g. a path's file chooser)
+        for name, trait in traits.items(): parameters.append(cls._traitParameter(name, trait))
         return parameters
+
+    # ================================================================
+    # the trait metadata a task parameter's field keeps for its dialog (pglTaskParameters): a path's file chooser and its label
+    PARAMETER_METADATA = ("isPath", "pathType", "pathFilter", "traitDisplayName")
+
+    # ================================================================
+    @classmethod
+    def getParameterTraits(cls):
+        """
+        The task's parameters declared as traits: the class traits tagged
+        taskParameter=True, in the order the classes declare them (a parent's
+        first). The task is created with them as keyword arguments, which
+        pglTask.__init__ sets (checking those marked required=True are given),
+        and pglTaskParameters shows them in its dialog, with their metadata
+        (e.g. isPath=True and pathType="directory" give a file chooser).
+
+        Example:
+            class pglMyTask(pglTask):
+                imageFolder = Unicode("", taskParameter=True, required=True, isPath=True, pathType="directory", help="Folder of images")
+                duration = Float(2.0, taskParameter=True, help="How long each image shows (seconds)")
+
+                def __init__(self, pgl, **taskParameters):
+                    super().__init__(pgl, **taskParameters)
+                    print(self.imageFolder, self.duration)
+
+        Returns:
+            dict: name -> trait
+        """
+        from traitlets import TraitType
+        found = {}
+        for klass in reversed(cls.__mro__):
+            for name, value in vars(klass).items():
+                if isinstance(value, TraitType) and value.metadata.get("taskParameter"): found[name] = value
+                elif name in found: del found[name]  # redefined as something else
+        return found
+
+    # ================================================================
+    @classmethod
+    def _traitParameter(cls, name, trait):
+        """A parameter trait (getParameterTraits) as a getInitParameters field: its kind from its trait type (an Enum's values in
+        "values"), default, whether it is required, its help and the metadata its dialog needs (PARAMETER_METADATA)."""
+        from traitlets import Bool as BoolTrait, Enum as EnumTrait, Float as FloatTrait, Int as IntTrait, Unicode as UnicodeTrait
+        required, default = bool(trait.metadata.get("required", False)), trait.default_value
+        described = {"name": name, "required": required, "help": trait.help or "", "metadata": {key: trait.metadata[key] for key in cls.PARAMETER_METADATA if key in trait.metadata}}
+        if isinstance(trait, EnumTrait): kind = "enum"
+        elif isinstance(trait, BoolTrait): kind = "bool"
+        elif isinstance(trait, IntTrait): kind = "int"
+        elif isinstance(trait, FloatTrait): kind = "float"
+        elif isinstance(trait, UnicodeTrait): kind = "str"
+        else: kind = "value"
+        # None (allowed) or a required number: typed as a Python value ("" until a required one is set)
+        if kind in ("bool", "int", "float") and (default is None or required): kind = "value"
+        if kind == "enum":
+            described["values"] = list(trait.values)
+            default = default if default in described["values"] else described["values"][0]
+        elif kind == "value": default = "" if required and default is None else repr(default)
+        elif kind == "str": default = default if isinstance(default, str) else ""
+        described.update(type=kind, default=default)
+        return described
 
     # ================================================================
     def start(self, startTime):

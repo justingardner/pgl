@@ -292,6 +292,11 @@ def runDialog(inFile, outFile, requestedWidth=None, *, toolMode=False):
 
     app = QApplication.instance() or QApplication(sys.argv)
     dlg = _pglTraitsDialog(settings, title=title)
+    # modal, so the windows behind it (a desktop app's, e.g. the database viewer's) take no clicks while it is open: otherwise the same
+    # plan could be opened for editing again over it, and one of the two saves be refused. It showed itself as it was made, and Qt sets
+    # a window's modality only as it is shown, so it is hidden first (exec shows it again, where it was)
+    if dlg.isVisible(): dlg.hide()
+    dlg.setWindowModality(Qt.ApplicationModal)
 
     if requestedWidth is not None:
         screen = dlg.screen() or app.primaryScreen()

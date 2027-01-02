@@ -1039,9 +1039,11 @@ class _pglTraitsDialog(QDialog):
         _dialog.set(traitName, value)
 
     Trait metadata fullWidth=True shows a control without its label, spanning the
-    row at the height and font of the full width action buttons (isButton=True);
-    an action button with fieldWidth=True is instead as wide as the other controls,
-    with nothing to its left.
+    row at the height and font of the full width action buttons (isButton=True).
+    An action button is as wide as the other controls (in their column, with
+    nothing to its left) when the dialog has controls there, and spans the row
+    when it has none (only buttons and full width controls, e.g. pgl.launcher());
+    fieldWidth=True or False on the button says which instead.
     An action button with valueTrait="name" sets that trait (in the caller): it
     shows the trait's value once it has one, and until then is highlighted
     (green) as something still to do. A text trait with pattern=r"..." (a regular
@@ -1590,6 +1592,20 @@ class _pglTraitsDialog(QDialog):
 
     def _helpText(self, traitName, trait):
         return getattr(trait, 'help', "") or ""
+
+    def _hasFieldControls(self, settingsObject=None):
+        """Whether the settings shown (settingsObject, default the dialog's) have a control in the field column (beside its label): a visible
+        trait that is not an action button or full width. Action buttons match those controls' width when there are some (_addActionButton)."""
+        owner = self.settings if settingsObject is None else settingsObject
+        if isinstance(owner, _RetargetableProxy): owner = object.__getattribute__(owner, "_target")
+        if not hasattr(self, "_fieldControlsCache"): self._fieldControlsCache = {}
+        cache = self._fieldControlsCache
+        if id(owner) not in cache:
+            try: traits = self._getOrderedTraits(owner)
+            except Exception: traits = {}
+            cache[id(owner)] = any(trait.metadata.get("visible", True) and not trait.metadata.get("isButton", False) and not trait.metadata.get("fullWidth", False)
+                                   for trait in traits.values())
+        return cache[id(owner)]
 
     #########################################
     # Widget factory per trait type
@@ -3058,8 +3074,10 @@ class _pglTraitsDialog(QDialog):
             self._onOk()
 
         button.clicked.connect(onClick)
-        # fieldWidth: in the field column, as wide as the other controls, with nothing to its left; else across the row
-        fieldWidth = bool(trait.metadata.get("fieldWidth", False))
+        # fieldWidth: in the field column, as wide as the other controls, with nothing to its left; else across the row. By default
+        # in the field column when the dialog has other controls there (_hasFieldControls), across the row in a dialog of buttons
+        fieldWidth = trait.metadata.get("fieldWidth")
+        fieldWidth = self._hasFieldControls(settingsObject) if fieldWidth is None else bool(fieldWidth)
         # buttonStyle "field": the size and look of the other controls' buttons (e.g. Store in keychain), with fieldWidth beside them
         if trait.metadata.get("buttonStyle") == "field": button.setObjectName("fieldButton")
         self._register(traitName, trait, button, lambda value: None, layout, settingsKey, fullWidth=not fieldWidth)
@@ -4682,7 +4700,7 @@ class _pglTraitsDialog(QDialog):
         label = None
         if not fullWidth:
             # an action button in the field column (fieldWidth) has its name on it, and nothing to its left
-            label = QLabel("" if trait is not None and trait.metadata.get("isButton") and trait.metadata.get("fieldWidth") else traitLabel)
+            label = QLabel("" if trait is not None and trait.metadata.get("isButton") else traitLabel)
             label.setObjectName("traitLabel")
             label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if trait is not None:

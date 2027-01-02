@@ -68,7 +68,11 @@ def pglGetAllSubclasses(baseClass):
         allSubclasses[name] = cls
 
     def collect(cls):
+        import sys
         for subclass in cls.__subclasses__():
+            # not the task classes run plans load from their private versions of a task's code (pglRunPlan.getTaskClass):
+            # saved runs of a task are read back as the task's own class
+            if getattr(sys.modules.get(subclass.__module__), "_pglPrivateTaskModule", False): continue
 
             # Canonical name
             addName(subclass.__name__, subclass)

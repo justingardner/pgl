@@ -159,6 +159,12 @@
   dark: use `_pglTraitsDialog._darkPalette()` and colors such as #eaecef
   text on #1e1f22/#2b2d31, and keep grayed-out text light enough to read
   (#9aa0a6, not darker).
+- Make buttons in a dialog as wide as its input items (dropdowns, fields):
+  in their column, with nothing to their left. Only a dialog with no input
+  items there (just buttons, or only full-width controls such as
+  `pgl.launcher()`'s) shows its buttons full width. `_pglTraitsDialog` does
+  this for `isButton=True` traits by default; set `fieldWidth=True` or
+  `False` on a button only to override it.
 - Public API functions do not crash out. When one cannot do what it was
   asked (bad arguments, missing data, unreadable files, an unexpected
   error), it prints a `level=2` warning saying why (and the fix, when

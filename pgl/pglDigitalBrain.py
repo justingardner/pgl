@@ -7,7 +7,7 @@
 
 # import
 from .pglSettings import pglTraitSettings
-from traitlets import Unicode, Int, List, Tuple
+from traitlets import Unicode, Int, Float, List, Tuple
 from .pglExperiment import pglTask
 from .pglKeyboardMouse import pglKeyBuffer
 from .pglImage import pglMovieDatabase, pglImageDatabase, pglImageFileNSDMini
@@ -321,16 +321,28 @@ class pglNSDMiniTask(pglTask):
     stimuliFile and expdesignFile name the stimulus HDF5 and experiment design
     files within it; an absolute path is used as is.
     runNum=None continues from the last saved run.
+
+    Its parameters are traits (taskParameter=True, see pglTask.getParameterTraits),
+    so Task parameters shows them with a folder chooser for experimentFilePath.
     '''
 
     # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
     taskName = Unicode("NSD-mini")
 
+    # parameters: set when the task is created (pglNSDMiniTask(pgl, experimentFilePath, tr=1.6)), or in Task parameters
+    experimentFilePath = Unicode("", taskParameter=True, required=True, isPath=True, pathType="directory", help="The folder holding the experiment's files (its stimuli and experiment design)")
+    stimuliFile = Unicode("nsdmini_stimuli.hdf5", taskParameter=True, help="The stimulus HDF5 file, in the experiment folder (an absolute path is used as is)")
+    expdesignFile = Unicode("nsdmini_expdesign.mat", taskParameter=True, help="The experiment design (.mat) file, in the experiment folder (an absolute path is used as is)")
+    runNum = Int(None, allow_none=True, taskParameter=True, help="The run to show (from 0): None continues from the last saved run")
+    tr = Float(1.5, taskParameter=True, help="Time between volumes (seconds)")
+
     ########################
     # init
     ########################
-    def __init__(self, pgl, experimentFilePath, stimuliFile="nsdmini_stimuli.hdf5", expdesignFile="nsdmini_expdesign.mat", runNum=None, tr=1.5):
-        super().__init__(pgl)
+    def __init__(self, pgl, experimentFilePath=None, **taskParameters):
+        # experimentFilePath may also be given by position
+        if experimentFilePath is not None: taskParameters["experimentFilePath"] = experimentFilePath
+        super().__init__(pgl, **taskParameters)
 
         # is main task for analysis code
         self.settings.isMainTask = True
@@ -341,13 +353,13 @@ class pglNSDMiniTask(pglTask):
         self.settings.config.imageCenterX = 0
         self.settings.config.imageCenterY = 2.5
         # locate the stimulus and experiment design files in the experiment folder
-        experimentFolder = Path(experimentFilePath).expanduser()
+        experimentFolder = Path(self.experimentFilePath).expanduser()
         self.settings.config.experimentFilePath = str(experimentFolder)
-        self.settings.config.stimuliFilePath = str(experimentFolder / Path(stimuliFile).expanduser())
-        self.settings.config.expdesignFilePath = str(experimentFolder / Path(expdesignFile).expanduser())
+        self.settings.config.stimuliFilePath = str(experimentFolder / Path(self.stimuliFile).expanduser())
+        self.settings.config.expdesignFilePath = str(experimentFolder / Path(self.expdesignFile).expanduser())
         for label, filePath in (("stimuli", self.settings.config.stimuliFilePath), ("experiment design", self.settings.config.expdesignFilePath)):
             if not Path(filePath).is_file(): raise FileNotFoundError(f"NSD-mini {label} file not found: {filePath}")
-        self.settings.config.tr = tr
+        self.settings.config.tr = self.tr
         self.settings.config.fixationSize = 0.6
 
         # trial counts
@@ -412,7 +424,7 @@ class pglNSDMiniTask(pglTask):
         self.settings.config.stimpattern = stimpattern.astype(int)
 
         # set the runNum, if this is None, it will automatically set it based on the last run
-        self.settings.config.runNum = runNum
+        self.settings.config.runNum = self.runNum
         # add parameter for image number
         #imageNumParameter = pglParameterBatch('imageNum',np.arange(p['nImages']),batchSize=p['nImagesPerTrial'], catchTrialEvery=p['catchTrialEvery'], catchBatchEvery=p['catchBatchEvery'])
         #self.addParameter(imageNumParameter)
