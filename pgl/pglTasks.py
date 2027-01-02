@@ -195,6 +195,14 @@ class pglBarTask(pglTask):
         self.bars = None
         
     ########################
+    @classmethod
+    def estimateDuration(cls, **taskParameters):
+        """How long a run takes (seconds), from volumePeriod (the TR): its sweeps, then the blank catch trial of half a sweep
+        (config.runDuration), not counting the wait for the first volume. None if the parameters can't make the task."""
+        task = cls._makeForEstimate(**taskParameters)
+        return float(task.settings.config.runDuration) if task is not None else None
+
+    ########################
     def configure(self, e):
         """Resolve screen-dependent dimensions and create the bar stimulus.
 

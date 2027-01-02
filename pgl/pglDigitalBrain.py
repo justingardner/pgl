@@ -336,6 +336,25 @@ class pglNSDMiniTask(pglTask):
     runNum = Int(None, allow_none=True, taskParameter=True, help="The run to show (from 0): None continues from the last saved run")
     tr = Float(1.5, taskParameter=True, help="Time between volumes (seconds)")
 
+    # each run's trials (blanks at the start, the images, blanks among them, blanks at the end), and each trial's segments: the image
+    # (2 s), then a blank until the next volume after 0.8 s. estimateDuration works the run's length out from them
+    START_BLANK_TRIALS, N_IMAGES_PER_RUN, N_BLANKS_PER_RUN, END_BLANK_TRIALS = 5, 103, 6, 6
+    SEGLEN, WAIT_UNTIL_VOLUME_TRIGGER = (2, 0.8), (False, True)
+
+    ########################
+    # estimated length
+    ########################
+    @classmethod
+    def estimateDuration(cls, **taskParameters):
+        """How long a run takes (seconds): its trials, each ending at the volume after its image and blank (tr apart). Worked out from
+        tr, without loading the experiment's files. None for a tr that is not a positive number."""
+        tr = taskParameters.get("tr", cls.getParameterTraits()["tr"].default_value)
+        try: tr = float(tr)
+        except (TypeError, ValueError): return None
+        if not tr > 0: return None
+        nTrials = cls.START_BLANK_TRIALS + cls.N_IMAGES_PER_RUN + cls.N_BLANKS_PER_RUN + cls.END_BLANK_TRIALS
+        return cls._durationOfTrials(nTrials, cls.SEGLEN, cls.WAIT_UNTIL_VOLUME_TRIGGER, tr)
+
     ########################
     # init
     ########################
@@ -363,10 +382,10 @@ class pglNSDMiniTask(pglTask):
         self.settings.config.fixationSize = 0.6
 
         # trial counts
-        self.settings.config.startBlankTrials = 5
-        self.settings.config.nImagesPerRun = 103
-        self.settings.config.nBlanksPerRun = 6
-        self.settings.config.endBlankTrials = 6
+        self.settings.config.startBlankTrials = self.START_BLANK_TRIALS
+        self.settings.config.nImagesPerRun = self.N_IMAGES_PER_RUN
+        self.settings.config.nBlanksPerRun = self.N_BLANKS_PER_RUN
+        self.settings.config.endBlankTrials = self.END_BLANK_TRIALS
 
         self.settings.config.minContinuousBlockLen = 12
         self.settings.config.maxContinuousBlockLen = 19
@@ -376,8 +395,8 @@ class pglNSDMiniTask(pglTask):
         self.settings.config.printTrialOrders = False
 
         # segment 0 is image display, segment 1 is blank
-        self.settings.seglen = [2, 0.8]
-        self.settings.waitUntilVolumeTrigger = [False, True]
+        self.settings.seglen = list(self.SEGLEN)
+        self.settings.waitUntilVolumeTrigger = list(self.WAIT_UNTIL_VOLUME_TRIGGER)
         #self.settings.seglen = [0.2, 0.1]
         #self.settings.waitUntilVolumeTrigger = [True, True]
 

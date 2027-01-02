@@ -13925,6 +13925,8 @@ class pglDatabaseViewer(QDialog):
         buttons += list(extraButtons)
         page, layout = self.catalogPage(buttons)
         if selector is not None: self.addMissingNote(layout, page, key, record, plan)
+        # its estimated length (addEstimate), once the plan is loaded
+        estimate = None
         if item is None: self.addPaneText(layout, "Loading the plan…")
         elif plan is None: self.addPaneText(layout, problem, problem=True)
         else:
@@ -13938,6 +13940,7 @@ class pglDatabaseViewer(QDialog):
                 layout.addWidget(dialog)
             except Exception as error:
                 self.addPaneText(layout, f"Could not show its settings: {pglMessages.formatError(error)}", problem=True)
+            if kind in ("run", "session"): estimate = self.addEstimate(layout, record, plan)
             if selector is not None: self.addTaskParameters(layout, page, key, plan)
             if kind == "run":
                 if record["block"]: self.addPaneText(layout, "A run matches the block when it matches one of its run plans (their tasks, requirements and match code).", heading="Match code")
@@ -13949,7 +13952,11 @@ class pglDatabaseViewer(QDialog):
             blocks = {plan["name"]: plan["members"] for plan in self.planRecords or [] if plan["block"] and plan["studyPlanID"] == record["studyPlanID"]}
             runPlans = [name + (f" (block random: {', '.join(blocks[name])})" if name in blocks else "") for name in record["members"]]
             self.addPaneText(layout, "\n".join(runPlans) or "None yet: double-click it, then Add run plan.", heading="Run plans")
-            order = "\n".join(f"{number}. {name or '(not chosen yet)'}" for number, name in enumerate(self.sessionOrder(record), 1))
+            # (with each run's estimated length, once they are worked out)
+            from .pglPlan import pglPlan
+            runEstimates = (estimate or {}).get("runs") or []
+            order = "\n".join(f"{number}. {name or '(not chosen yet)'}" + (f" — {pglPlan.formatEstimate(runEstimates[number - 1])}" if number <= len(runEstimates) else "")
+                              for number, name in enumerate(self.sessionOrder(record), 1))
             self.addPaneText(layout, order + ("\n\nChanged here, not saved yet: saving is offered on leaving the session plan." if planID in self.orderEdits else ""), heading="Run order")
         elif memberKind:
             members = "\n".join(f"{number}. {name}" for number, name in enumerate(record["members"], 1)) or f"None yet: double-click it, then Add {memberKind} plan."
@@ -13961,6 +13968,63 @@ class pglDatabaseViewer(QDialog):
             self.addPaneText(layout, record["studyPlan"], heading="Study plan")
         self.addPaneText(layout, self.catalogDates(record), heading="Saved")
         self.showCatalogPage(title, page, dialogs=plan is not None, selector=selector)
+
+    # =====================================================================
+    def addEstimate(self, layout, record, plan):
+        """
+        A run or session plan's estimated length (getEstimatedDuration, shown by pglPlan.formatEstimate), under its heading: a run
+        plan's (a block's, over its run plans), or a session plan's run order as shown here (its changes not saved yet included), with
+        its setup time and the time between runs. Its run plans (and its blocks') are those loaded for the pane (loadedRunPlans):
+        while some are loading, it says so. Returns the estimate (None while it waits).
+        """
+        from .pglPlan import pglPlan
+        from .pglTimestamp import pglTimestamp
+        if record["kind"] == "session":
+            shown = type(plan).fromJSON(plan.toJSON())
+            shown.runOrder = self.sessionOrder(record)
+            shown.nRunsPerSession = max(1, len(shown.runOrder))
+            names, what = shown.runOrder, shown
+        else: names, what = record["members"] if record["block"] else [], plan
+        runPlans = self.loadedRunPlans(names, record["studyPlanID"])
+        if runPlans is None:
+            self.addPaneText(layout, "Working it out (loading its run plans)…", heading="Estimated length")
+            return None
+        estimate = what.getEstimatedDuration(runPlans=runPlans, settingsName=self.databaseName())
+        lines = [pglPlan.formatEstimate(estimate)]
+        if record["kind"] == "session":
+            nRuns = len(estimate["runs"])
+            between = pglTimestamp.formatDuration(round(60 * plan.timeBetweenRuns))
+            lines.append(f"{pglTimestamp.formatDuration(round(estimate['setup']))} to set up, then {nRuns} run{'s' if nRuns != 1 else ''}" + (f", {between} apart" if nRuns > 1 else "")
+                         + " (its Setup time and Time between runs: Edit… changes them). Each run's length is in its run order below.")
+        else:
+            lines.append("Its task's estimate for its task parameters" + (", for each of its run plans" if record["block"] else "")
+                         + ", not counting the wait for the first volume or the time between runs (its session plan's).")
+        # (a session's runs numbered from 1, as its run order below lists them)
+        problem = "; ".join(f"run {number}: {run['problem']}" for number, run in enumerate(estimate["runs"], 1) if run["seconds"] is None) if record["kind"] == "session" else estimate["problem"]
+        if problem: lines.append(("Not estimated: " if record["kind"] == "session" else "Can't be estimated: " if estimate["seconds"] is None else "Not counted: ") + problem + ".")
+        self.addPaneText(layout, "\n".join(lines), heading="Estimated length")
+        return estimate
+
+    # =====================================================================
+    def loadedRunPlans(self, names, studyPlanID):
+        """The run plans of a study plan named names, and those of any block among them, by name, as loaded for the right pane
+        (catalogItems); None while some are loading (they are asked for, and the pane is shown again as they come: catalogPaneWaits)."""
+        plans, waiting, queue, seen = {}, False, [name for name in names if name], set()
+        while queue:
+            name = queue.pop(0)
+            if name in seen: continue
+            seen.add(name)
+            record = self.planRecordNamed(name, studyPlanID)
+            if record is None: continue
+            if record["block"]: queue += list(record["members"])
+            key = ("plan", record["planID"])
+            item = self.catalogItems.get(key)
+            if item is None:
+                self.catalogPaneWaits.add(key)
+                self.loadCatalogItem(key)
+                waiting = True
+            elif item[0] is not None: plans[name] = item[0]
+        return None if waiting else plans
 
     # =====================================================================
     def addTaskParameters(self, layout, page, key, plan):

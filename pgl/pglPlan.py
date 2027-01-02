@@ -9,7 +9,7 @@
 # Import
 ##########
 import math
-from traitlets import Bool, Dict, Enum, Instance, Int, List, Unicode
+from traitlets import Bool, Dict, Enum, Float, Instance, Int, List, Unicode
 from .pglSettings import pglTraitSettings, pglTaskParameters, pglItem
 from .pglMessages import pglMessages
 
@@ -160,6 +160,32 @@ class pglPlan(pglTraitSettings):
         if not name or "\x00" in name: raise ValueError(f"A {self.kind} plan needs a name.")
         self.name = name
         return name
+
+    # =====================================================================
+    @staticmethod
+    def formatEstimate(estimate):
+        """
+        An estimated length (getEstimatedDuration) as text: e.g. "5 mins 24s";
+        "about 6 mins (5 mins to 8 mins)" when it varies (a block random run
+        plan's run plans take different times); "..., not counting 1 run of
+        unknown length" for a session plan's runs that could not be
+        estimated; "unknown" when none of it could.
+        """
+        from .pglTimestamp import pglTimestamp
+        if not estimate or estimate.get("seconds") is None: return "unknown"
+        # =====================================================================
+        def text(seconds): return pglTimestamp.formatDuration(round(seconds))
+        shown = text(estimate["seconds"])
+        if round(estimate["shortest"]) != round(estimate["longest"]): shown = f"about {shown} ({text(estimate['shortest'])} to {text(estimate['longest'])})"
+        unknown = estimate.get("unknownRuns") or 0
+        return shown + (f", not counting {unknown} run{'s' if unknown != 1 else ''} of unknown length" if unknown else "")
+
+    # =====================================================================
+    @staticmethod
+    def _estimate(seconds=None, shortest=None, longest=None, *, problem="", **more):
+        """An estimated length (see getEstimatedDuration): seconds expected, the shortest and longest (seconds unless given), and what
+        could not be estimated (problem)."""
+        return dict(seconds=seconds, shortest=seconds if shortest is None else shortest, longest=seconds if longest is None else longest, problem=problem, **more)
 
     # =====================================================================
     def getMembers(self):
@@ -371,6 +397,49 @@ class pglRunPlan(pglPlan):
         """
         parameters = self.getTaskParameters()
         return parameters.getMissing() if parameters is not None else []
+
+    # =====================================================================
+    # its task's estimates (pglTask.estimateDuration), by task class, its private code and its arguments (making a task to ask can be slow)
+    _estimates = {}
+
+    # =====================================================================
+    def getEstimatedDuration(self, runPlans=None, *, settings=None, settingsName=None):
+        """
+        How long a run of it is expected to take: its task's estimate with
+        its task parameters (pglTask.estimateDuration), not counting the time
+        between runs (see pglSessionPlan.getEstimatedDuration). runPlans,
+        settings and settingsName are for a block random run plan (its run
+        plans), and not used here.
+
+        Returns:
+            dict: seconds (None if it can't be estimated), shortest and longest (the same for a run plan; a block's
+            vary) and problem (why it can't be estimated, or ""). pglPlan.formatEstimate shows it as text
+
+        Example:
+            runPlan.getEstimatedDuration()["seconds"]
+            pglRunPlan.formatEstimate(runPlan.getEstimatedDuration())   # e.g. "6 mins"
+        """
+        try:
+            return self._estimateRun()
+        except Exception as error:
+            pglMessages.warning(f"The length of run plan {self.name!r} could not be estimated.\n\n{pglMessages.formatError(error)}")
+            return self._estimate(problem=f"it could not be estimated ({pglMessages.formatError(error)})")
+
+    # =====================================================================
+    def _estimateRun(self):
+        """getEstimatedDuration for a run plan, raising when something unexpected goes wrong."""
+        if not self.taskName: return self._estimate(problem="it has no task chosen")
+        taskClass = self.getTaskClass()
+        if taskClass is None: return self._estimate(problem=f"this computer does not have its task {self.taskName}")
+        # the arguments set (a task may estimate its length without those still to set, e.g. its files)
+        missing = self.getMissingTaskParameters()
+        with pglMessages.collectWarnings(quiet=True): kwargs = self.getTaskParameters().getKwargs() or {}
+        key = (id(taskClass), self.taskSource, repr(sorted(kwargs.items())))
+        if key not in self._estimates: self._estimates[key] = taskClass.estimateDuration(**kwargs)
+        seconds = self._estimates[key]
+        if seconds is None and missing: return self._estimate(problem=f"its task parameters {', '.join(missing)} are not set")
+        if seconds is None: return self._estimate(problem=f"its task {self.getTaskLabel()} can't estimate how long it takes")
+        return self._estimate(float(seconds))
 
     # =====================================================================
     def editTaskParameters(self):
@@ -1049,6 +1118,36 @@ class pglBlockRandomRunPlan(pglRunPlan):
         return self.getRunner(study)
 
     # =====================================================================
+    def getEstimatedDuration(self, runPlans=None, *, settings=None, settingsName=None):
+        """
+        How long one of its runs is expected to take: the mean of its run
+        plans' estimates (pglRunPlan.getEstimatedDuration), each run running
+        one of them, with the shortest and longest. runPlans: its run plans
+        by name, if already loaded (e.g. a session plan's); otherwise they
+        are loaded from the database (settings, settingsName).
+
+        Returns:
+            dict: as pglRunPlan.getEstimatedDuration's, over its run plans that could be estimated (problem names the others)
+
+        Example:
+            pglPlan.formatEstimate(block.getEstimatedDuration())   # e.g. "about 6 mins (5 mins to 8 mins)"
+        """
+        try:
+            names = self.getMembers()
+            if not names: return self._estimate(problem="it has no run plans to choose among")
+            runPlans = runPlans or {}
+            plans = [runPlans.get(name) for name in names]
+            if any(plan is None for plan in plans): plans = self.loadMembers(settings=settings, settingsName=settingsName)
+            estimates = [(name, plan.getEstimatedDuration() if plan is not None else self._estimate(problem="it could not be loaded from the database")) for name, plan in zip(names, plans)]
+            known = [estimate["seconds"] for _, estimate in estimates if estimate["seconds"] is not None]
+            problem = "; ".join(f"run plan {name!r}: {estimate['problem']}" for name, estimate in estimates if estimate["seconds"] is None)
+            if not known: return self._estimate(problem=problem)
+            return self._estimate(sum(known) / len(known), min(known), max(known), problem=problem)
+        except Exception as error:
+            pglMessages.warning(f"The length of block random run plan {self.name!r} could not be estimated.\n\n{pglMessages.formatError(error)}")
+            return self._estimate(problem=f"it could not be estimated ({pglMessages.formatError(error)})")
+
+    # =====================================================================
     def _tryMatch(self, session, runIndex, code, *, checkTask):
         """
         As a run plan's, for a block: a run matches it when it matches one of
@@ -1166,6 +1265,8 @@ class pglSessionPlan(pglPlan):
     nRunsPerSession = Int(1, min=1, traitDisplayName="Runs per session", help="The number of runs in each session")
     nSessions = Int(1, min=1, max=999, traitDisplayName="Sessions", help="How many sessions of it a subject runs in its study plan (kept by the study plan: changing it here sets the sessions themselves as what sets that)")
     settingsName = Unicode("", choicesFunction="getSettingsChoices", traitDisplayName="Settings to use", help="The pgl settings its runs use (display, eye tracker, devices and keys), unless a run plan chooses others (run plans Use session settings by default). Settings are saved on each computer: on one without these, running asks for others")
+    setupTime = Float(15, min=0, traitDisplayName="Setup time (min)", help="Minutes to set up before the first run (the subject, the equipment, calibrations), for the session's estimated length (getEstimatedDuration)")
+    timeBetweenRuns = Float(2, min=0, traitDisplayName="Time between runs (min)", help="Minutes from the end of one run to the start of the next (e.g. starting it, a short rest), for the session's estimated length (getEstimatedDuration)")
     runPlans = List(Unicode(), visible=False, help="The names of the run plans the session's runs are chosen from, each listed once (in no particular order; runOrder says which each run uses)")
     runOrder = List(Unicode(), visible=False, help="The run plan of each run, in order: one of runPlans, or \"\" for a run not chosen yet (nRunsPerSession of them)")
 
@@ -1191,6 +1292,41 @@ class pglSessionPlan(pglPlan):
     # =====================================================================
     def getOrder(self):
         return self.getRunOrder()
+
+    # =====================================================================
+    def getEstimatedDuration(self, runPlans=None, *, settings=None, settingsName=None):
+        """
+        How long the session is expected to take: setupTime, then each run
+        of its run order (its run plan's estimate, pglRunPlan.getEstimatedDuration;
+        a block random run plan's, the mean of its run plans'), with
+        timeBetweenRuns between one run and the next. runPlans: its run
+        plans by name, if already loaded; otherwise they are loaded from the
+        database (settings, settingsName).
+
+        Returns:
+            dict: seconds, shortest and longest (as pglRunPlan.getEstimatedDuration's), unknownRuns (how many runs
+            could not be estimated: they count as nothing), problem (which), and runs (each run's estimate, in order)
+            and setup and between (seconds). pglPlan.formatEstimate shows it as text
+
+        Example:
+            pglPlan.formatEstimate(sessionPlan.getEstimatedDuration())   # e.g. "1 hour 5 mins"
+        """
+        try:
+            order = self.getRunOrder()
+            if runPlans is None: runPlans = {name: plan for name, plan in zip(self.getMembers(), self.loadMembers(settings=settings, settingsName=settingsName)) if plan is not None}
+            runs = []
+            for name in order:
+                if not name: runs.append(self._estimate(problem="no run plan chosen yet"))
+                elif runPlans.get(name) is None: runs.append(self._estimate(problem=f"run plan {name!r} could not be loaded from the database"))
+                else: runs.append(runPlans[name].getEstimatedDuration(runPlans=runPlans, settings=settings, settingsName=settingsName))
+            setup, between = 60.0 * self.setupTime, 60.0 * self.timeBetweenRuns * max(0, len(order) - 1)
+            known = [run for run in runs if run["seconds"] is not None]
+            problem = "; ".join(f"run {index}: {run['problem']}" for index, run in enumerate(runs) if run["seconds"] is None)
+            return self._estimate(setup + between + sum(run["seconds"] for run in known), setup + between + sum(run["shortest"] for run in known),
+                                  setup + between + sum(run["longest"] for run in known), unknownRuns=len(runs) - len(known), problem=problem, runs=runs, setup=setup, between=between)
+        except Exception as error:
+            pglMessages.warning(f"The length of session plan {self.name!r} could not be estimated.\n\n{pglMessages.formatError(error)}")
+            return self._estimate(problem=f"it could not be estimated ({pglMessages.formatError(error)})", unknownRuns=0, runs=[], setup=0.0, between=0.0)
 
 
 #################################################################

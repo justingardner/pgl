@@ -6250,6 +6250,74 @@ class pglTask(pglTaskBase):
         return taskName.strip() if isinstance(taskName, str) and taskName.strip() else cls.__name__
 
     # ================================================================
+    @classmethod
+    def estimateDuration(cls, **taskParameters):
+        """
+        How long a run of the task is expected to take (in seconds) when it
+        is created with taskParameters, for planning: a run plan's estimated
+        length (pglRunPlan.getEstimatedDuration), which a session plan adds
+        up. Works on the class: nothing is run or shown.
+
+        By default the task is made without a screen, and its nTrials
+        trials of its segments (seglen: the mean of segmin and segmax when
+        they vary) are added up, one after another. A segment that waits
+        for a volume (waitUntilVolumeTrigger) ends at the next volume after
+        its length, volumes coming every tr seconds from the start of the
+        run (the task's tr parameter, or settings.config.tr); without a tr,
+        it counts at its length, so the estimate is the least the run
+        takes. A segment that waits for a response counts at its length.
+        A task whose runs go otherwise (e.g. one that loads files as it is
+        made, shortens some trials, or ends a segment with a movie)
+        overrides it, working the length out from its parameters.
+
+        Returns:
+            float: seconds, or None if it can't say (e.g. the task can't be made without its files, or runs until it is stopped)
+
+        Example:
+            pglNSDMiniTask.estimateDuration(tr=1.6)
+        """
+        try:
+            task = cls._makeForEstimate(**taskParameters)
+            if task is None: return None
+            tr = getattr(task, "tr", None) if "tr" in cls.getParameterTraits() else None
+            if tr is None: tr = getattr(task.settings.config, "tr", None)
+            return cls._durationOfTrials(task.settings.nTrials, task.settings.seglen, task.settings.waitUntilVolumeTrigger, tr)
+        except Exception:
+            return None
+
+    # ================================================================
+    @classmethod
+    def _makeForEstimate(cls, **taskParameters):
+        """The task made without a screen, quietly (what it prints and warns as it is made is not shown), for estimateDuration; None if it can't be."""
+        import contextlib
+        import io
+        try:
+            with pglMessages.collectWarnings(quiet=True), contextlib.redirect_stdout(io.StringIO()):
+                return cls(None, **taskParameters)
+        except Exception:
+            return None
+
+    # ================================================================
+    @staticmethod
+    def _durationOfTrials(nTrials, seglen, waitUntilVolumeTrigger=(), tr=None):
+        """
+        How long nTrials trials of segments seglen (seconds) take, one after another, a segment marked in waitUntilVolumeTrigger ending
+        at the next volume after its length (volumes every tr seconds from the start; without tr, at its length). None for trials or
+        segments without end (inf), or none at all.
+        """
+        nTrials, lengths = float(nTrials), [float(length) for length in seglen]
+        if not lengths or not math.isfinite(nTrials) or nTrials < 0 or not all(math.isfinite(length) and length >= 0 for length in lengths): return None
+        waits = (list(waitUntilVolumeTrigger) + [False] * len(lengths))[:len(lengths)]
+        tr = float(tr) if tr is not None and math.isfinite(float(tr)) and float(tr) > 0 else None
+        elapsed = 0.0
+        for _ in range(int(nTrials)):
+            for length, wait in zip(lengths, waits):
+                elapsed += length
+                # (a volume due just as it ends counts as the one it waited for)
+                if wait and tr is not None: elapsed = math.ceil(elapsed / tr - 1e-9) * tr
+        return elapsed
+
+    # ================================================================
     @observe("taskName")
     def _taskNameChanged(self, change):
         # keep the saved settings.taskName in sync when taskName is changed on the task
