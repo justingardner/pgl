@@ -437,6 +437,29 @@ class pglStimuli:
         flickerStimulus = pglStimulusFlicker(pgl, temporalFrequency, type, x, y, width, height, phase,framewise)
         return flickerStimulus
 
+    ####################################################
+    # fixation
+    ####################################################
+    def fixation(self, fixationType=None, settings=None, settingsName=None, **fixationParams):
+        '''
+        Make a fixation mark (a cross or the ABC target) to draw with its display().
+
+        Args:
+            fixationType (str): "cross" or "ABC".
+            settings (pglSettings) or settingsName (str): take the type, size, line
+                width, alpha and position from these settings' Fixation fields.
+            **fixationParams: any other pglFixation argument (size, lineWidth, x, y,
+                alpha, color, leftColor, ..., backgroundColor, backgroundAlpha, units).
+
+        Returns:
+            pglFixation
+
+        e.g.:
+            fixation = pgl.fixation("ABC", size=0.6)
+            fixation.display()
+        '''
+        return pglFixation(self, fixationType=fixationType, settings=settings, settingsName=settingsName, **fixationParams)
+
 ################################################################
 # Basre stimulus class
 ################################################################
@@ -461,6 +484,312 @@ class _pglStimulus:
         This method should be implemented by subclasses.
         '''
         raise NotImplementedError("(_pglStimulus) Subclasses must implement this method.")
+
+################################################################
+# Fixation (cross or ABC)
+################################################################
+class pglFixation(_pglStimulus):
+    '''
+    A fixation mark: a cross, or the ABC target of Thaler, Schütz, Goodale &
+    Gegenfurtner (2013) Vision Research 76:31-42 (a disc with a cross cut
+    through it and a dot at its center).
+
+    Every part has its own color: the four arms (leftColor, rightColor,
+    topColor, bottomColor) and where they meet (centerColor), the ABC's disc
+    (discColor) and dot (dotColor), and a background disc drawn behind it all
+    (backgroundColor). The background disc blocks the stimulus around a cross
+    (on by default); for ABC it is clear by default. alpha sets the opacity of
+    the fixation, backgroundAlpha that of the background disc; a color given
+    as rgba multiplies its part's opacity. The parts do not overlap, so a
+    partly transparent fixation shows the stimulus evenly through it.
+
+    Change any of these attributes between frames (e.g. fixation.leftColor =
+    [1, 0, 0], or setColor() for all the arms) and the next display() draws them.
+
+    Args:
+        fixationType (str): "cross" or "ABC".
+        size (float): width in deg. Default: 1 for a cross, 0.6 for ABC.
+        lineWidth (float): width of the lines in deg, never thinner than a
+            pixel. Default: size/10 for a cross, size/4 for ABC.
+        x, y (float): center in deg. Default 0, 0.
+        alpha (float): opacity of the fixation, 0 (clear) to 1 (opaque).
+        color: color of the arms and center (each overridden by its own
+            color below). Default white.
+        leftColor, rightColor, topColor, bottomColor, centerColor: colors of
+            each arm and of where they meet.
+        discColor: color of the ABC's disc. Default black.
+        dotColor: color of the ABC's center dot. Default discColor.
+        dotSize (float): diameter of the ABC's dot in deg. Default size/5.
+        backgroundColor: color of the background disc. Default the
+            settings' (or screen's) background color.
+        backgroundAlpha (float): opacity of the background disc. Default 1
+            for a cross, 0 (clear) for ABC.
+        backgroundSize (float): diameter of the background disc in deg.
+            Default size.
+        settings (pglSettings) or settingsName (str): take fixationType,
+            size, lineWidth, alpha, x, y (the Fixation fields of
+            pgl.settings()) and the background color from these settings.
+            Arguments given here override them.
+        units (str): None or "deg" for degrees, "pix" for pixels (x, y as
+            screen pixel coordinates, sizes in pixels).
+
+    e.g.:
+        fixation = pgl.fixation(settings=e.settings)
+        fixation.display()
+    '''
+    FIXATION_TYPES = ("cross", "ABC")
+    # defaults that differ by type
+    TYPE_DEFAULTS = {
+        "cross": {"size": 1.0, "lineWidthFraction": 1/10, "backgroundAlpha": 1.0},
+        "ABC": {"size": 0.6, "lineWidthFraction": 1/4, "backgroundAlpha": 0.0},
+    }
+    # the parts, in the order they are drawn (background first)
+    PARTS = ("background", "disc", "dot", "center", "left", "right", "top", "bottom")
+    # segments in a full circle
+    CIRCLE_SEGMENTS = 64
+
+    ####################################################
+    # __init__
+    ####################################################
+    def __init__(self, pgl, fixationType=None, size=None, lineWidth=None, x=None, y=None, alpha=None, color=None, leftColor=None, rightColor=None, topColor=None, bottomColor=None, centerColor=None, discColor=None, dotColor=None, dotSize=None, backgroundColor=None, backgroundAlpha=None, backgroundSize=None, settings=None, settingsName=None, units=None):
+        super().__init__(pgl)
+
+        # values from the settings, when given
+        fromSettings = {}
+        if settings is not None or settingsName is not None:
+            settings = pgl.getSettings(settingsName=settingsName, settings=settings)
+            if settings is None:
+                pglMessages.warning("pglFixation could not read its settings, so it uses its defaults.\n\nCheck the settings or settingsName passed to it.", level=1)
+            else:
+                fromSettings = {"fixationType": settings.fixationType, "size": settings.fixationSize, "lineWidth": settings.fixationLineWidth, "alpha": settings.fixationAlpha,
+                                "x": settings.fixationX, "y": settings.fixationY, "backgroundColor": list(settings.backgroundColor)}
+        def chosen(name, value, default=None):
+            if value is not None: return value
+            if fromSettings.get(name) is not None: return fromSettings[name]
+            return default
+        # a number, or its default (with a warning) when it is not one
+        def number(name, value, default):
+            if value is None: return default
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                pglMessages.warning(f"pglFixation's {name} {value!r} is not a number, so it uses {'the default' if default is None else default}.")
+                return default
+
+        # type (case does not matter)
+        fixationType = str(chosen("fixationType", fixationType, "cross"))
+        matches = [t for t in self.FIXATION_TYPES if t.lower() == fixationType.lower()]
+        if not matches:
+            pglMessages.warning(f"pglFixation has no type '{fixationType}', so it draws a cross.\n\nUse one of {', '.join(self.FIXATION_TYPES)}.")
+            matches = ["cross"]
+        self.fixationType = matches[0]
+        typeDefaults = self.TYPE_DEFAULTS[self.fixationType]
+
+        # sizes and position (None means the type's default, worked out when drawn)
+        self.units = units
+        self.size = number("size", chosen("size", size), None)
+        self.lineWidth = number("lineWidth", chosen("lineWidth", lineWidth), None)
+        self.dotSize = number("dotSize", dotSize, None)
+        self.backgroundSize = number("backgroundSize", backgroundSize, None)
+        self.x = number("x", chosen("x", x), 0.0)
+        self.y = number("y", chosen("y", y), 0.0)
+
+        # opacities
+        self.alpha = number("alpha", chosen("alpha", alpha), 1.0)
+        self.backgroundAlpha = number("backgroundAlpha", backgroundAlpha, typeDefaults["backgroundAlpha"])
+
+        # colors of the parts
+        color = [1.0, 1.0, 1.0] if color is None else color
+        self.leftColor = color if leftColor is None else leftColor
+        self.rightColor = color if rightColor is None else rightColor
+        self.topColor = color if topColor is None else topColor
+        self.bottomColor = color if bottomColor is None else bottomColor
+        self.centerColor = color if centerColor is None else centerColor
+        self.discColor = 0.0 if discColor is None else discColor
+        self.dotColor = dotColor
+        self.backgroundColor = chosen("backgroundColor", backgroundColor, [0.5, 0.5, 0.5])
+
+        # the shapes last drawn, kept until a size changes
+        self._shapeKey = None
+        self._shapes = None
+
+    ####################################################
+    # setColor
+    ####################################################
+    def setColor(self, color):
+        '''
+        Set the color of the whole cross at once: all four arms and where they
+        meet (leftColor, rightColor, topColor, bottomColor, centerColor), e.g.
+        to turn it green after a correct response. A gray level, rgb or rgba.
+        '''
+        self.leftColor = self.rightColor = self.topColor = self.bottomColor = self.centerColor = color
+
+    ####################################################
+    # __repr__
+    ####################################################
+    def __repr__(self):
+        size, lineWidth, dotSize, backgroundSize = self._sizes()
+        return f"<pglFixation {self.fixationType} size={size:g} lineWidth={lineWidth:g} at ({self.x:g}, {self.y:g}) alpha={self.alpha:g}>"
+
+    ####################################################
+    # print
+    ####################################################
+    def print(self):
+        '''
+        Print the fixation's type, sizes, position, opacities and colors.
+        '''
+        size, lineWidth, dotSize, backgroundSize = self._sizes()
+        unitName = "pix" if self._inPixels() else "deg"
+        print(f"pglFixation: {self.fixationType}")
+        print(f"  size: {size:g} {unitName}, line width: {lineWidth:g} {unitName}" + (f", dot: {dotSize:g} {unitName}" if self.fixationType == "ABC" else ""))
+        print(f"  position: ({self.x:g}, {self.y:g}) {unitName}")
+        print(f"  alpha: {self.alpha:g}, background alpha: {self.backgroundAlpha:g} (background disc {backgroundSize:g} {unitName})")
+        for part in self.PARTS:
+            if self.fixationType == "cross" and part in ("disc", "dot"): continue
+            print(f"  {part} color: {np.round(self._partColor(part), 3).tolist()}")
+
+    ####################################################
+    # display
+    ####################################################
+    def display(self):
+        '''
+        Draw the fixation (in one drawing command).
+        '''
+        if not self.pgl.isOpen():
+            pglMessages.warning("pglFixation could not draw: no screen is open.\n\nOpen one with pgl.open().")
+            return
+        if self._inPixels() and not self.pgl.xPix2Deg:
+            pglMessages.warning("pglFixation could not draw in pixels: the screen has no visual angle set, so pixels can't be converted to deg.\n\nSet the display's distance and size (pgl.displaySettings()), or give the fixation in deg.")
+            return
+        try:
+            vertices, parts = self._getShapes()
+            colors = np.array([self._partColor(part) for part in parts], dtype=np.float32)
+            center = self._center()
+        except Exception as error:
+            pglMessages.warning(f"pglFixation could not draw: {error}")
+            return
+
+        # leave out clear parts
+        visible = colors[:,3] > 0
+        if not np.any(visible): return
+        self.pgl.quad(vertices[visible] + center, color=colors[visible])
+
+    ####################################################
+    # _inPixels
+    ####################################################
+    def _inPixels(self):
+        return isinstance(self.units, str) and self.units.lower() in ("pixels", "pix", "pixel", "px")
+
+    ####################################################
+    # _center: the center in deg
+    ####################################################
+    def _center(self):
+        if not self._inPixels(): return np.array([self.x, self.y], dtype=np.float32)
+        x, y = self.pgl.pix2deg(self.x, self.y)
+        return np.array([float(x), float(y)], dtype=np.float32)
+
+    ####################################################
+    # _sizes: size, line width, dot and background disc diameters (in the fixation's units)
+    ####################################################
+    def _sizes(self):
+        typeDefaults = self.TYPE_DEFAULTS[self.fixationType]
+        size = float(self.size) if self.size is not None else typeDefaults["size"]
+        # type defaults were set in deg
+        if self.size is None and self._inPixels() and self.pgl.xPix2Deg: size = size / self.pgl.xPix2Deg
+        lineWidth = float(self.lineWidth) if self.lineWidth is not None else size * typeDefaults["lineWidthFraction"]
+        dotSize = float(self.dotSize) if self.dotSize is not None else size / 5
+        backgroundSize = float(self.backgroundSize) if self.backgroundSize is not None else size
+        return size, lineWidth, dotSize, backgroundSize
+
+    ####################################################
+    # _partColor: rgba of a part
+    ####################################################
+    def _partColor(self, part):
+        color = {"background": self.backgroundColor, "disc": self.discColor, "dot": self.discColor if self.dotColor is None else self.dotColor,
+                 "center": self.centerColor, "left": self.leftColor, "right": self.rightColor, "top": self.topColor, "bottom": self.bottomColor}[part]
+        color = np.atleast_1d(np.array(color, dtype=np.float32)).flatten()
+        if color.size == 1: color = np.repeat(color, 3)
+        if color.size < 3: raise ValueError(f"its {part} color {color.tolist()} is not a gray level, rgb or rgba.")
+        alpha = color[3] if color.size > 3 else 1.0
+        alpha *= self.backgroundAlpha if part == "background" else self.alpha
+        return np.array([color[0], color[1], color[2], np.clip(alpha, 0, 1)], dtype=np.float32)
+
+    ####################################################
+    # _getShapes: quads (n x 4 x 2, in deg about the center) and the part each belongs to
+    ####################################################
+    def _getShapes(self):
+        size, lineWidth, dotSize, backgroundSize = self._sizes()
+        # sizes in deg
+        scale = self.pgl.xPix2Deg if self._inPixels() and self.pgl.xPix2Deg else 1.0
+        size, lineWidth, dotSize, backgroundSize = size * scale, lineWidth * scale, dotSize * scale, backgroundSize * scale
+        # lines never thinner than a pixel
+        if self.pgl.xPix2Deg: lineWidth = max(lineWidth, self.pgl.xPix2Deg)
+
+        key = (self.fixationType, size, lineWidth, dotSize, backgroundSize)
+        if key != self._shapeKey:
+            self._shapes = self._makeShapes(self.fixationType, size / 2, min(lineWidth, size) / 2, dotSize / 2, backgroundSize / 2)
+            self._shapeKey = key
+        return self._shapes
+
+    ####################################################
+    # _makeShapes
+    ####################################################
+    @classmethod
+    def _makeShapes(cls, fixationType, radius, halfWidth, dotRadius, backgroundRadius):
+        '''
+        Cut the fixation into quads that do not overlap (so a partly transparent
+        one is even). Triangles go as quads whose last corner repeats the first.
+        radius is half the size, halfWidth half the line width.
+        '''
+        quads, parts = [], []
+        def addTriangles(points, center, part):
+            for i in range(len(points) - 1):
+                quads.append([center, points[i], points[i+1], center])
+                parts.append(part)
+        def addRect(x1, y1, x2, y2, part):
+            quads.append([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
+            parts.append(part)
+        def arcPoints(r, start, stop, cx=0.0, cy=0.0):
+            n = max(2, int(np.ceil(cls.CIRCLE_SEGMENTS * abs(stop - start) / (2 * np.pi))))
+            angles = np.linspace(start, stop, n + 1)
+            return [[cx + r * np.cos(a), cy + r * np.sin(a)] for a in angles]
+
+        # background disc, drawn first, behind the rest
+        if backgroundRadius > 0: addTriangles(arcPoints(backgroundRadius, 0, 2 * np.pi), [0.0, 0.0], "background")
+
+        h, r = halfWidth, radius
+        # the quadrants (signs of x and y), and the arm on each axis
+        signs = [(1, 1), (-1, 1), (-1, -1), (1, -1)]
+        if fixationType == "ABC":
+            # the disc, less the cross: in each quadrant the part of the disc beyond both bars
+            if h < r / np.sqrt(2):
+                edge = np.sqrt(r**2 - h**2)
+                start, stop = np.arctan2(h, edge), np.arctan2(edge, h)
+                # its ends exactly on the bars' edges, so no seam shows between them
+                arc = arcPoints(r, start, stop)
+                arc[0], arc[-1] = [edge, h], [h, edge]
+                for sx, sy in signs:
+                    points = [[sx * p[0], sy * p[1]] for p in arc]
+                    addTriangles(points, [sx * h, sy * h], "disc")
+            # the dot, and where the bars meet less the dot
+            d = min(dotRadius, h)
+            if d > 0: addTriangles(arcPoints(d, 0, 2 * np.pi), [0.0, 0.0], "dot")
+            for sx, sy in signs:
+                corner = [sx * h, sy * h]
+                points = [[sx * p[0], sy * p[1]] for p in arcPoints(d, 0, np.pi / 2)]
+                addTriangles([[sx * h, 0.0]] + points + [[0.0, sy * h]], corner, "center")
+        else:
+            # where the arms meet
+            addRect(-h, -h, h, h, "center")
+
+        # the arms, from where they meet out to the edge
+        if r > h:
+            addRect(-r, -h, -h, h, "left")
+            addRect(h, -h, r, h, "right")
+            addRect(-h, h, h, r, "top")
+            addRect(-h, -r, h, -h, "bottom")
+
+        return np.array(quads, dtype=np.float32), parts
 
 ################################################################
 # Full screen flicker stimulus

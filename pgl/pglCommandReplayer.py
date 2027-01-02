@@ -845,6 +845,7 @@ class pglCommandReplayer:
             "mglSetClearColor",
             "mglSetXform",
             "mglQuad",
+            "mglQuadRGBA",
             "mglLine",
             "mglDots",
             "mglArcs",

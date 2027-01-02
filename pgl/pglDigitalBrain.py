@@ -1,6 +1,6 @@
 ################################################################
 #   filename: pglDigitalBrain
-#    purpose: Code for digital brain (memory pilot and NSD-mini tasks)
+#    purpose: Code for digital brain (memory pilot, NSD-mini and Things tasks)
 #         by: JLG
 #       date: Aug 23, 2026
 ################################################################
@@ -11,7 +11,7 @@ from traitlets import Unicode, Int, Float, List, Tuple
 from .pglExperiment import pglTask
 from .pglKeyboardMouse import pglKeyBuffer
 from .pglImage import pglMovieDatabase, pglImageDatabase, pglImageFileNSDMini
-from .pglParameter import pglParameter
+from .pglParameter import pglParameter, pglParameterBatch
 from .pglMessages import pglMessages
 from .pglTasks import pglMessageAckTask, pglEyeTrackingCalibrationTask
 from pathlib import Path
@@ -379,7 +379,8 @@ class pglNSDMiniTask(pglTask):
         for label, filePath in (("stimuli", self.settings.config.stimuliFilePath), ("experiment design", self.settings.config.expdesignFilePath)):
             if not Path(filePath).is_file(): raise FileNotFoundError(f"NSD-mini {label} file not found: {filePath}")
         self.settings.config.tr = self.tr
-        self.settings.config.fixationSize = 0.6
+        # the fixation (type, size, line width, alpha) is the one set in the
+        # experiment's settings, drawn at the image's center (configure)
 
         # trial counts
         self.settings.config.startBlankTrials = self.START_BLANK_TRIALS
@@ -459,7 +460,9 @@ class pglNSDMiniTask(pglTask):
         self._currentStimulusTrial = None
         self._currentImage = None
 
-        # Initialize fixation and response state.
+        # Initialize fixation and response state. The fixation follows the
+        # experiment's settings, centered on the image
+        self.fixation = self.pgl.fixation(settings=e.settings, x=self.settings.config.imageCenterX, y=self.settings.config.imageCenterY)
         self.state.fixColor = [1, 1, 1]
         self.state.gotResponse = False
 
@@ -522,7 +525,7 @@ class pglNSDMiniTask(pglTask):
 
         # Reset response and fixation state for this presentation.
         self.state.gotResponse = False
-        self.state.fixColor = [1, 1, 1, 0.5]
+        self.state.fixColor = [1, 1, 1]
 
     ########################
     # endTrial
@@ -554,8 +557,9 @@ class pglNSDMiniTask(pglTask):
         if self.state.currentSegment == 0 and self._currentImage is not None:
             self._currentImage.display(x=self.settings.config.imageCenterX, y=self.settings.config.imageCenterY, width=self.settings.config.imageWidth)
 
-        # draw fixation cross
-        self.pgl.fixationABC(x=self.settings.config.imageCenterX, y=self.settings.config.imageCenterY, size=self.settings.config.fixationSize, color=self.state.fixColor, backgroundColor=0)
+        # draw fixation cross (its opacity is the settings' fixation alpha)
+        self.fixation.setColor(self.state.fixColor)
+        self.fixation.display()
 
     ########################
     # handleSubjectResponse
@@ -587,7 +591,7 @@ class pglNSDMiniTask(pglTask):
             correct = bool(np.any(earlierImages == trial.stimulusNum))
 
         # A button press is correct for a repeated image, incorrect otherwise.
-        self.state.fixColor = [0,1,0,0.5] if correct else [1,0,0,0.5]
+        self.state.fixColor = [0,1,0] if correct else [1,0,0]
 
         # return response type
         return correct
@@ -704,3 +708,227 @@ class pglNSDMiniTask(pglTask):
         trialOrdering.extend([-1] * self.settings.config.endBlankTrials)
 
         return np.asarray(trialOrdering, dtype=int)
+
+###########################################
+# Things task: streams of Things images with repeated (catch) images to detect
+###########################################
+class pglThingsTask(pglTask):
+    # human readable name (shown in pgl.launcher(); its camelCase form names saved data)
+    taskName = Unicode("Things")
+    
+    ########################
+    def __init__(self, pgl, imagesDirectory="/Users/justin/proj/things/things_200_img_12reps", catchImagesDirectory="/Users/justin/proj/things/things_200_catch_img_12reps"):
+        super().__init__(pgl)
+        
+        # set task parameters, these will automatically be saved in the settings file
+        self.settings.nTrials = 23
+        
+        # fixed parameters, these will automatically be saved in the settings file
+        self.settings.fixedParameters = {
+            #'imagesDirectory': "ssh://justin@lagavulin/Users/justin/Desktop/NSD_shared1000",
+            #'manifestColumnNames': {'filenameColumn':"filename",'indexColumn':"index",'captionColumn':"caption_1"},
+            #'imagesDirectory': "ssh://justin@lagavulin/Users/justin/Desktop/things_200_img_12reps",
+            'imagesDirectory': imagesDirectory,
+            'manifestColumnNames': {'filenameColumn':"image_filename",'indexColumn':"test_image_nr",'captionColumn':"concept"},
+            'nImages': 200,
+            #'catchImagesDirectory': "ssh://justin@lagavulin/Users/justin/Desktop/things_200_catch_img_12reps",
+            'catchImagesDirectory': catchImagesDirectory,
+            'catchManifestColumnNames': {'filenameColumn':"image_filename",'indexColumn':"catch_nr",'captionColumn':"original_filename"},
+            'nCatchImages': 200,
+            'imageSize': 18,
+            'nImagesPerTrial': 10,
+            'catchTrialEvery': 12,
+            'catchBatchEvery': 23,
+            'numConditionBits': 10,
+            'catchConditionNum': 254,
+            'catchBatchConditionNum': 255,
+        }        
+        p = self.settings.fixedParameters
+        
+        # setup digitalIO
+        from .pglLabJack import pglLabJack
+        self.digIO = pglLabJack()
+        #from pgl import pglDataPixx
+        #self.dataPixx = pglDataPixx()
+
+        if self.digIO.isActive:
+            try:
+                # initialize digital ports
+                for channel in range(8):
+                    self.digIO.setupDigitalOutput(channel=channel, group="FI0", pulseLen=3)
+                self.digIO.setupDigitalOutputWord(channels=[0,1,2,3,4,5,6,7])
+                #self.digIO.setupConditions(numBits=p['numConditionBits'])
+                # keep a pointer for digIO (so in principle the code can work with a differnt digIO device)
+                #self.digIO = self.dataPixx
+                # add to pgl, so that pgl.poll() will return button press events
+                #self.pgl.devicesAdd(self.digIO)
+            except Exception as e:
+                pglMessages.warning(f"Error setting up dataPixx: {e}")    
+                #self.digIO = None
+                self.dataPixx = None        
+        else:
+            pglMessages.warning("DataPixx not active, digitalIO and button presses will not function")
+            #self.digIO = None
+            self.dataPixx = None
+        
+
+        # set seglens, 
+        # 1st segment is image display
+        # 2nd segment is blank
+        self.settings.seglen = [0.5, 0.5] * p['nImagesPerTrial']
+
+        # the fixation, made once the experiment's settings are known (configure)
+        self.fixation = None
+        self.state._currentImage = None
+        self.state.fixColor = 1
+
+        # initialize image database using parameters set from fixedParameters
+        self.state._imdb = pglImageDatabase(p['imagesDirectory'])
+        if self.state._imdb.nStimuli==0:
+            pglMessages.warning(f"No images found in {p['imagesDirectory']}")
+            return
+        # load manifest
+        self.state._imdb.useManifest(
+            filenameColumn=p['manifestColumnNames']['filenameColumn'],
+            indexColumn=p['manifestColumnNames']['indexColumn'],
+            captionColumn=p['manifestColumnNames']['captionColumn'],            
+        )
+        
+        # initialize catch image database using parameters set from fixedParameters
+        self.state._imdbCatch = pglImageDatabase(p['catchImagesDirectory'])
+        if self.state._imdbCatch.nStimuli==0:
+            pglMessages.warning(f"No images found in {p['catchImagesDirectory']}")
+            return
+        # load manifest
+        self.state._imdbCatch.useManifest(
+            filenameColumn=p['catchManifestColumnNames']['filenameColumn'],
+            indexColumn=p['catchManifestColumnNames']['indexColumn'],
+            captionColumn=p['catchManifestColumnNames']['captionColumn'],
+        )
+        
+        # preload images
+        for iImage in range(p['nImages']):
+            self.state._imdb.preload(iImage)
+        for iImage in range(p['nCatchImages']):
+            self.state._imdbCatch.preload(iImage)
+            
+        # add parameter for image number
+        imageNumParameter = pglParameterBatch('imageNum',np.arange(p['nImages']),batchSize=p['nImagesPerTrial'], catchTrialEvery=p['catchTrialEvery'], catchBatchEvery=p['catchBatchEvery'])
+        self.addParameter(imageNumParameter)
+        
+        # create a self-tracked parameter of the catch images
+        self.state.catchNumParameter = pglParameter('catchNum',np.arange(p['nCatchImages']))
+        
+        # set current values
+        self.state.currentImage = None
+        self.state._currentImage = None
+        self.state.isCatch= False
+        self.state.wasCatch = False
+        self.state.gotResponse = False
+        self.state.fixColor = 1
+        self.state.catchConditionNum = p['catchConditionNum']
+        self.state.catchBatchConditionNum = p['catchBatchConditionNum']
+
+        imageNumParameter.print()
+
+    ########################
+    # configure
+    ########################
+    def configure(self, e):
+        '''
+        Make the fixation from the experiment's settings (its Fixation fields).
+        '''
+        super().configure(e)
+        self.fixation = self.pgl.fixation(settings=e.settings)
+
+    ########################
+    # startSegment
+    ########################
+    def startSegment(self, startTime):
+        '''
+        Start a segment
+        '''
+        super().startSegment(startTime)
+    
+        # load the image
+        if self.state.currentSegment % 2 == 0: 
+            # remember if the last segment was a catch
+            self.state.wasCatch = self.state.isCatch
+            self.state.gotResponse = False
+            # set fixation color
+            self.state.fixColor = 1
+            # get the current image number
+            imageNums = self.currentParams['imageNum']
+            if imageNums:
+                # load an image
+                imageNum = imageNums[int(self.state.currentSegment/2)]
+                if imageNum:
+                    # get the image data
+                    img = self.state._imdb.get(imageNum)
+                    self.state.isCatch = False
+                else:
+                    # get a catch image
+                    catchNum = self.state.catchNumParameter.get()['catchNum']
+                    img = self.state._imdbCatch.get(catchNum)    
+                    self.state.isCatch = True
+                    imageNums[int(self.state.currentSegment/2)] = -catchNum
+                    print(f"CATCH: {self.state.currentSegment}")
+                img.convert("RGB")
+                print(f"img: {img}")
+                # turn into a pglImage
+                self.state._currentImage = self.pgl.imageCreate(np.array(img))
+                # send digital pulse
+                if self.digIO is not None: 
+                    #self.dataPixx.writeCondition(imageNum)
+                    if self.state.isCatch:
+                        #self.dataPixx.writeCondition(self.state.catchConditionNum)
+                        self.digIO.digitalOutputWord(self.state.catchConditionNum)
+                    else:
+                        #self.dataPixx.writeCondition(int(imageNum)+1)
+                        self.digIO.digitalOutputWord(int(imageNum)+1)
+            else:
+                # catch batch
+                self.state._currentImage = None                 
+                #self.dataPixx.writeCondition(self.state.catchBatchConditionNum)
+                if self.digIO is not None: self.digIO.digitalOutputWord(self.state.catchBatchConditionNum)
+
+    ########################
+    # handleSubjectResponse
+    ########################    
+    def handleSubjectResponse(self, response, updateTime):
+        '''
+        Handle the subject response. Response will come in as an integer
+        value of what button was pressed. The order of buttons is set
+        in pgl.settings() in the field "responseKeys"
+        '''
+        # already received a response
+        if self.state.gotResponse: return None
+        # mark that we got a response
+        self.state.gotResponse = True
+        
+        # if this was a catchTrial or the last one was, then it is correct
+        if self.state.isCatch or self.state.wasCatch:
+            correct = True 
+            self.state.fixColor = [0,1,0]
+        else:
+            correct = False
+            self.state.fixColor = [1,0,0]
+            
+        # return response type
+        return correct
+
+    ########################
+    # updateScreen
+    ########################
+    def updateScreen(self):
+        '''
+        update the screen
+        '''
+        if self.state.currentSegment % 2 == 0: 
+            if self.state._currentImage:
+                self.state._currentImage.display(height=self.settings.fixedParameters['imageSize'])
+        
+        # draw the fixation (made here if configure did not run)
+        if self.fixation is None: self.fixation = self.pgl.fixation(settings=self.e.settings if self.e is not None else None)
+        self.fixation.setColor(self.state.fixColor)
+        self.fixation.display()

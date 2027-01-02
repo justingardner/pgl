@@ -272,50 +272,48 @@ class pglDraw:
     ################################################################
     # fixationCross
     ################################################################
-    def fixationCross(self, size=1, x=0, y=0, color=None, units=None):
+    def fixationCross(self, size=1, x=0, y=0, color=None, units=None, **fixationParams):
         """
-        Draw a fixation cross.
+        Draw a fixation cross, with no background disc. Draws a pglFixation
+        (pgl.fixation), which has the other choices (line width, alpha, a color
+        for each arm, a background disc).
 
         Args:
             size (float): The size of the cross.
             x (float): The x coordinate of the center of the cross.
             y (float): The y coordinate of the center of the cross.
-            color (list or tuple, optional): RGB color values as a list or tuple of three floats in the range [0, 1].
+            color (list or tuple, optional): RGB (or RGBA) color values as a list or tuple of floats in the range [0, 1].
+            units (str): None or "deg" for degrees, "pix" for pixels.
+            **fixationParams: any other pglFixation argument.
 
         Returns:
             None
         """
-        # validate color
-        color = self.validateColor(color, withAlpha=False)
-
-        # draw the horizontal line
-        self.line(x - size/2, y, x + size/2, y, color, units=units)
-
-        # draw the vertical line
-        self.line(x, y - size/2, x, y + size/2, color, units=units)
+        fixationParams.setdefault("backgroundAlpha", 0)
+        self.fixation("cross", size=size, x=x, y=y, color=color, units=units, **fixationParams).display()
 
     ################################################################
     # fixationABC
     ################################################################
-    def fixationABC(self, size=1, x=0, y=0, color=1, backgroundColor =0, units=None):
+    def fixationABC(self, size=1, x=0, y=0, color=1, backgroundColor =0, units=None, **fixationParams):
         '''
-        Draw ABC fixation cross from Thaler, Schütz, Goodale & Gegenfurtner (2013) Vision Research 76:31-42
+        Draw ABC fixation cross from Thaler, Schütz, Goodale & Gegenfurtner (2013) Vision Research 76:31-42.
+        Draws a pglFixation (pgl.fixation), which has the other choices (line width,
+        alpha, dot size, a color for each arm).
 
         Args:
             size (float): size of fixation cross in degrees
             x (float): The x coordinate of the center of the cross.
             y (float): The y coordinate of the center of the cross.
-            color (list or tuple, optional): RGB color values as a list or tuple of three floats in the range [0, 1].
-            backgroundColor (list or tuple, optional): color for background disc
-        
+            color (list or tuple, optional): RGB (or RGBA) color of the cross, floats in the range [0, 1].
+            backgroundColor (list or tuple, optional): color of the disc (and its center dot)
+            units (str): None or "deg" for degrees, "pix" for pixels.
+            **fixationParams: any other pglFixation argument.
+
         Returns:
             None
         '''
-
-        self.arc(x,y,0,size/2,stopAngle=2*np.pi,borderSize=0,color=backgroundColor)
-        self.rect(x-size/2,y,width=size,height=size/4,color=color,hAlign='left',vAlign='center')
-        self.rect(x,y-size/2,width=size/4,height=size,color=color,hAlign='center',vAlign='top')
-        self.arc(x,y,0,size/10,stopAngle=2*np.pi,borderSize=0,color=backgroundColor)
+        self.fixation("ABC", size=size, x=x, y=y, color=color, discColor=backgroundColor, units=units, **fixationParams).display()
         
     ################################################################
     # circle
@@ -527,7 +525,8 @@ class pglDraw:
         Args:
             vertices(np.array): n x 4 x 2 matrix of vertices. You can omit
             the nth dimension and just pass a 4x2 matrix for one quad
-            color: color of quad
+            color: color of quad: rgb, or rgba for a partly transparent quad
+                (alpha 0 is clear, 1 opaque), one for all quads or one per quad
             units: units of vertices, either "deg" or "pix" (default is "deg")
         e.g.:
             # draw a quad half the dimensions of the screen
@@ -563,15 +562,27 @@ class pglDraw:
         # get the number of quads
         nQuads = vertices.shape[0]
 
-        # get the color
-        color = self.validateColor(color, n=nQuads, withAlpha=False, forceN=True)
+        # get the color, with alpha
+        color = self.validateColor(color, n=nQuads, withAlpha=True, forceN=True)
+        color[:,3] = np.clip(color[:,3], 0, 1)
+
+        # opaque quads go as mglQuad [xyz rgb], which every mglMetal knows; partly
+        # transparent ones as mglQuadRGBA [xyz rgba], which needs a newer mglMetal
+        withAlpha = bool(np.any(color[:,3] < 1))
+        if withAlpha and self.s.getCommandValue("mglQuadRGBA") is None:
+            if not getattr(self, "_warnedNoQuadRGBA", False):
+                pglMessages.warning(f"This mglMetal can't draw partly transparent quads, so they are drawn opaque.\n\nUpdate {self.metalAppName} (and metal/mglCommandTypes.h) to a version with mglQuadRGBA.", level=1)
+                self._warnedNoQuadRGBA = True
+            withAlpha = False
+        if not withAlpha: color = color[:,0:3]
+        nColor = color.shape[1]
 
         # Each quad is actually two triangles put together
         # these are the indices for each of the triangles
         # ie 0,1,2 and 2,3,0
         quadTriangleIndices = np.array([0, 1, 2, 2, 3, 0])
 
-        # Create an array of vertex data which is x y z r g b for each vertex
+        # Create an array of vertex data which is x y z r g b (a) for each vertex
         vertexData = np.hstack([
             # reshape the vertices to be 6n x 2
             # where the 6 indexes are the two triangles vertices
@@ -579,11 +590,11 @@ class pglDraw:
             # add a column of zeros for z
             np.zeros((nQuads*6,1)),
             # add the color for each vertex
-            np.repeat(color[:, np.newaxis, :], 6, axis=1).reshape(-1, 3)
+            np.repeat(color[:, np.newaxis, :], 6, axis=1).reshape(-1, nColor)
         ]).astype(np.float32)
 
         # send quad command
-        self.s.writeCommand("mglQuad")
+        self.s.writeCommand("mglQuadRGBA" if withAlpha else "mglQuad")
         # send the number of vertices
         self.s.write(np.uint32(6 * nQuads))
         # send the data
@@ -603,7 +614,8 @@ class pglDraw:
             y (float): y coordinate of the center of the rectangle
             width (float): width of the rectangle
             height (float): height of the rectangle
-            color (list or tuple, optional): RGB color values as a list or tuple of three floats in the range [0, 1].
+            color (list or tuple, optional): RGB color values as a list or tuple of three floats in the range [0, 1],
+                or RGBA for a partly transparent rectangle (alpha 0 is clear, 1 opaque).
             hAlign (str): horizontal alignment of the rectangle ('center', 'left', 'right'). Defaults to center
             vAlign (str): vertical alignment of the rectangle ('center', 'top', 'bottom'). Defaults to center
         '''

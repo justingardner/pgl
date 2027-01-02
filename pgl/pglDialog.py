@@ -1134,7 +1134,10 @@ class _pglTraitsDialog(QDialog):
     beside this one, as wide as it, on its left (this one sliding over; one at
     a time: another such button replaces it), e.g. a tool's dialog from the
     External tools list; closed, this one slides back (_openBeside).
-    Settings with okButtonLabel (e.g. "Run") show it on the OK button. A List of
+    Settings with okButtonLabel (e.g. "Run") show it on the OK button. A Float
+    with stepButtons=False is a compact field (like backgroundColor's R, G and B)
+    without the --, -, + and ++ buttons beside it, so several fit on one row
+    (sameRow); decimals=n shows it with n decimals (default 1). A List of
     numbers with textList=True is typed as text, e.g. "4, 5, 6" (blank: None,
     shown as its patternHint). A List of numbers with dimensions=["width",
     "height"] is shown on one line, a field for each, with a link button:
@@ -2881,12 +2884,12 @@ class _pglTraitsDialog(QDialog):
         spin = QDoubleSpinBox()
         spin.setAlignment(Qt.AlignCenter) 
         spin.setButtonSymbols(QAbstractSpinBox.PlusMinus)
-        spin.setDecimals(1)
+        spin.setDecimals(int(trait.metadata.get("decimals", 1)))
         if trait.min is not None:
             spin.setMinimum(trait.min)
         else:
             spin.setMinimum(-1e12)
-        spin.setMaximum(1e12)
+        spin.setMaximum(trait.max if trait.max is not None else 1e12)
         spin.setSingleStep(getattr(trait, 'step', 0.1) or 0.1)
         toSpin, fromSpin = self._noneSpin(spin, trait, float)
         spin.setValue(toSpin(current))
@@ -2898,8 +2901,9 @@ class _pglTraitsDialog(QDialog):
 
         spin.valueChanged.connect(onChange)
         
-        # wrap with - and + buttons
-        row = self._wrapSpinDoubleStep(spin, bigStep = 1.0)
+        # wrap with - and + buttons, or (stepButtons=False) a compact field on its own
+        row = self._wrapSpinDoubleStep(spin, bigStep = 1.0) if trait.metadata.get("stepButtons", True) else spin
+        if row is spin: spin.setMaximumWidth(_pglTextSize(80))
         self._register(traitName, trait, row, lambda v: spin.setValue(toSpin(v)), layout, settingsKey)
 
     #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-

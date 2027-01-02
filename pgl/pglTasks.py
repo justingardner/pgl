@@ -28,12 +28,14 @@ class pglFixationTaskLeftRight(pglTask):
     def __init__(self, pgl, demo=False):
         super().__init__(pgl)
         
-        # for demo make fixSie large, and slow dowin timing
+        # for demo make fixSize large, and slow down timing. Otherwise the fixation
+        # (type, size, line width, alpha, position) is the one set in the experiment's
+        # settings (their Fixation fields), so fixSize None means the settings' size
         if demo:
             fixSize = 10.0
             slowDownFactor = 5
         else:
-            fixSize = 1.0
+            fixSize = None
             slowDownFactor = 1
         
         # keep fixed parameters in settings (so they get saved)
@@ -52,7 +54,22 @@ class pglFixationTaskLeftRight(pglTask):
         # initialize stairase
         self.staircase = pglStaircaseUpDown()
         self.staircase.startStaircase()
-    
+
+        # the fixation, made once the experiment's settings are known (configure)
+        self.fixation = None
+        self.horizontalColor = self.verticalColor = self.leftColor = self.rightColor = 1.0
+        self.gotResponse = False
+
+    ########################
+    def configure(self, e):
+        '''
+        Make the fixation from the experiment's settings. A cross has a background
+        disc (in the background color) blocking the stimulus behind it; ABC's own
+        disc does that.
+        '''
+        super().configure(e)
+        self.fixation = self.pgl.fixation(settings=e.settings, size=self.settings.config.fixSize)
+
     ########################
     def startSegment(self, startTime):
         '''
@@ -82,19 +99,20 @@ class pglFixationTaskLeftRight(pglTask):
     ########################
     def updateScreen(self):
         
-        # draw disc blocking stimulus
-        self.pgl.arc(0, 0, 0, self.settings.config.fixSize / 2, 0, 2 * np.pi, color=self.e.settings.backgroundColor)
-        if self.state.currentSegment==1:
-            # draw the left side
-            self.pgl.line(-self.settings.config.fixSize/2, 0, 0, 0, self.leftColor)
-            # draw the right side
-            self.pgl.line(0, 0, self.settings.config.fixSize/2, 0, self.rightColor)
-        else:
-            # just draw the horizotnal line
-            self.pgl.line(-self.settings.config.fixSize/2, 0, self.settings.config.fixSize/2, 0, self.horizontalColor)
+        # made here if configure did not run (e.g. the task drawn on its own)
+        if self.fixation is None: self.fixation = self.pgl.fixation(settings=self.e.settings if self.e is not None else None, size=self.settings.config.fixSize)
 
-        # draw the vertical line
-        self.pgl.line(0, -self.settings.config.fixSize/2, 0, self.settings.config.fixSize/2, self.verticalColor)    
+        # the arms' colors: during the stimulus, the left and right arms differ,
+        # otherwise the horizontal arms share one color. The vertical arms and
+        # where the arms meet take the vertical color
+        if self.state.currentSegment==1:
+            self.fixation.leftColor, self.fixation.rightColor = self.leftColor, self.rightColor
+        else:
+            self.fixation.leftColor = self.fixation.rightColor = self.horizontalColor
+        self.fixation.topColor = self.fixation.bottomColor = self.fixation.centerColor = self.verticalColor
+
+        # draw the fixation
+        self.fixation.display()
         
     ########################
     def handleSubjectResponse(self, response, updateTime):

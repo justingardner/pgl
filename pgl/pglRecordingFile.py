@@ -336,7 +336,7 @@ class pglRecordingFile:
 
         basicNames = {
             "mglFlush", "mglSetClearColor", "mglSetXform",
-            "mglDots", "mglLine", "mglQuad", "mglArcs",
+            "mglDots", "mglLine", "mglQuad", "mglQuadRGBA", "mglArcs",
         }
         movieNames = {
             "mglMovieCreate", "mglMoviePlay", "mglMovieDrawFrame",
@@ -403,9 +403,9 @@ class pglRecordingFile:
                     sizes(payload, [12])
                 elif name == "mglSetXform":
                     sizes(payload, [64])
-                elif name in ("mglDots", "mglLine", "mglQuad", "mglArcs"):
+                elif name in ("mglDots", "mglLine", "mglQuad", "mglQuadRGBA", "mglArcs"):
                     if len(payload) != 2: raise ValueError("Expected count and vertex data.")
-                    columns = {"mglDots": 11, "mglLine": 6, "mglQuad": 6, "mglArcs": 14}[name]
+                    columns = {"mglDots": 11, "mglLine": 6, "mglQuad": 6, "mglQuadRGBA": 7, "mglArcs": 14}[name]
                     sizes(payload, [4, uint(payload[0]) * columns * 4])
                 elif name == "mglSetTextRenderingParameters":
                     if len(payload) != 11: raise ValueError("Incomplete text settings.")

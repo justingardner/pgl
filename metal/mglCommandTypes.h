@@ -82,6 +82,7 @@ typedef enum mglCommandCode : uint16_t {
     mglMovieGetColorInfo = 1027,
     mglSetDesiredFrameRate = 1024,
     mglGetTargetPresentationTimestamp = 1025,
+    mglQuadRGBA = 1028,
     mglUnknownCommand = UINT16_MAX
 } mglCommandCode;
 
@@ -148,7 +149,8 @@ const mglCommandCode mglCommandCodes[] = {
     mglMovieDelete,
     mglMovieGetColorInfo,
     mglSetDesiredFrameRate,
-    mglGetTargetPresentationTimestamp
+    mglGetTargetPresentationTimestamp,
+    mglQuadRGBA
 };
 const char* mglCommandNames[] = {
     "mglPing",
@@ -210,7 +212,8 @@ const char* mglCommandNames[] = {
     "mglMovieDelete",
     "mglMovieGetColorInfo",
     "mglSetDesiredFrameRate",
-    "mglGetTargetPresentationTimestamp"
+    "mglGetTargetPresentationTimestamp",
+    "mglQuadRGBA"
 };
 
 // Type aliases for supported scalar data types of known, fixed sizes.
