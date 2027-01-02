@@ -2266,6 +2266,7 @@ class pglExperiment(pglExperimentBase):
 
         if self.settings.eyetracker is not None: self.calibrateEyeTracker()
         self._validateVolumeTriggerSource()
+        self._startTestVolumeTriggers()
 
         # LabJack stream-recovery notices are retained but are not task input.
         diagnosticTypes = {"digitalInputRecovery"}
@@ -2590,6 +2591,14 @@ class pglExperiment(pglExperimentBase):
                 else:
                     pglMessages.message("DataPixx did not initialize")
 
+            elif normalizedName == "test volume triggers":
+                # simulated scanner volume triggers, with the settings chosen (a copy: edits during the run do not change it)
+                from .pglDevice import pglTestVolumeTriggers
+                self._testVolumeTriggersSnapshot = self.settings.getTestVolumeTriggersSettings()
+                preset = self._testVolumeTriggersSnapshot
+                self.state.digitalIODevices.append(pglTestVolumeTriggers(delay=preset.delay, tr=preset.tr, nVolumes=preset.nVolumes, settingsName=preset.name))
+                pglMessages.message(f"Test volume triggers initialized ({preset.name}: {preset.nVolumes} volumes, TR {preset.tr:g} s, first {preset.delay:g} s after the run starts)")
+
             else:
                 pglMessages.warning(f"Unknown digitalIO device: {deviceName}")
         
@@ -2903,6 +2912,7 @@ class pglExperiment(pglExperimentBase):
         self._experimentInputDevices = []
         self._labJackTriggerConfig = None
         self._labJackAcquisitionId = None
+        self._testVolumeTriggersAcquisitionId = None
 
         for deviceName in self.settings.devices:
             pglMessages.warning(
@@ -2910,6 +2920,7 @@ class pglExperiment(pglExperimentBase):
             )
 
         selectedNames = {name.casefold() for name in self.settings.digitalIO}
+        if "test volume triggers" in selectedNames: self._initTestVolumeTriggers()
         if "labjack digital trigger" not in selectedNames: return
 
         preset = getattr(self, "_labJackPresetSnapshot", None)
@@ -2973,6 +2984,35 @@ class pglExperiment(pglExperimentBase):
             f"{config['autoRestartOnStreamOverflow']}"
         )
             
+
+    # ================================================================
+    def _initTestVolumeTriggers(self):
+        """Start the acquisition of the simulated volume triggers (Test volume triggers under digitalIO: pglTestVolumeTriggers, made by
+        initDigitalIO), register it to be polled, and record its settings in data.testVolumeTriggers. Its volumes are timed once the
+        run starts (_startTestVolumeTriggers)."""
+        from .pglDevice import pglTestVolumeTriggers
+        device = self.getDigitalIODevice(pglTestVolumeTriggers)
+        if device is None: raise self._RequiredDeviceUnavailable("Test volume triggers were selected, but their device was not made (initDigitalIO)")
+        preset = getattr(self, "_testVolumeTriggersSnapshot", None) or self.settings.getTestVolumeTriggersSettings()
+
+        # tracked before it starts, so a failed start is stopped
+        self._experimentInputDevices.append(device)
+        device.startDigitalRead()
+        self._testVolumeTriggersAcquisitionId = device.getDigitalReadStatus()["acquisitionId"]
+        self.data.testVolumeTriggers = {"presetName": preset.name, "presetUUID": preset.uuid, "delay": device.delay, "tr": device.tr, "nVolumes": device.nVolumes,
+                                        "acquisitionId": self._testVolumeTriggersAcquisitionId, "deviceUUID": str(device.uuid), "startTime": None}
+        if not self.pgl.devicesAdd(device): raise RuntimeError("Could not register the test volume triggers to be polled")
+
+    # ================================================================
+    def _startTestVolumeTriggers(self):
+        """Time the simulated volume triggers from now, as the run starts waiting for them (their delay counts from here), recording
+        when in data.testVolumeTriggers["startTime"]. Nothing without Test volume triggers."""
+        from .pglDevice import pglTestVolumeTriggers
+        for device in getattr(self, "_experimentInputDevices", []):
+            if not isinstance(device, pglTestVolumeTriggers): continue
+            startTime = device.startTriggers()
+            if isinstance(getattr(self.data, "testVolumeTriggers", None), dict): self.data.testVolumeTriggers["startTime"] = startTime
+            pglMessages.message(f"Test volume triggers: {device.nVolumes} volumes, the first in {device.delay:g} s, then every {device.tr:g} s.", messageType="experiment")
 
     def endDevices(self):
         """
@@ -4291,7 +4331,15 @@ class pglExperiment(pglExperimentBase):
         """Allow a live digital worker to recover between hardware streams."""
         selectedNames = {name.casefold() for name in self.settings.digitalIO}
         digitalSelected = "labjack digital trigger" in selectedNames
+        testSelected = "test volume triggers" in selectedNames
         config = getattr(self, "_labJackTriggerConfig", None)
+
+        # simulated volume triggers: their device has started an acquisition (initDevices)
+        if testSelected:
+            from .pglDevice import pglTestVolumeTriggers
+            devices = [device for device in getattr(self, "_experimentInputDevices", []) if isinstance(device, pglTestVolumeTriggers)]
+            if len(devices) != 1 or not devices[0].getDigitalReadStatus()["running"]:
+                raise RuntimeError("Test volume triggers were selected, but their device has not started (initDevices)")
 
         if digitalSelected:
             if config is None:
@@ -4318,7 +4366,7 @@ class pglExperiment(pglExperimentBase):
                 "Create a new experiment rather than changing an active source."
             )
 
-        if self.settings.startOnVolumeTrigger and self.state.volumeTriggerKeyCode is None and not digitalSelected:
+        if self.settings.startOnVolumeTrigger and self.state.volumeTriggerKeyCode is None and not digitalSelected and not testSelected:
             raise ValueError("startOnVolumeTrigger requires a volumeTriggerKey or an initialized digital trigger device.")
 
     ################################################################
@@ -4343,6 +4391,12 @@ class pglExperiment(pglExperimentBase):
             )
 
         if event.type != "digitalInput": return False
+
+        # simulated volume triggers (pglTestVolumeTriggers), of this experiment's acquisition
+        if getattr(event, "deviceType", None) == "TestVolumeTriggers":
+            acquisitionId = getattr(self, "_testVolumeTriggersAcquisitionId", None)
+            return acquisitionId is not None and getattr(event, "acquisitionId", None) == acquisitionId
+
         if getattr(event, "deviceType", None) != "LabJack": return False
 
         config = getattr(self, "_labJackTriggerConfig", None)

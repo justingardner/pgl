@@ -1939,6 +1939,83 @@ class pglSettingsManager:
         cls._saveModifiedSettings(modified, original)
 
     ################################################################
+    # Test volume triggers settings storage
+    ################################################################
+    @classmethod
+    def getTestVolumeTriggersSettingsDir(cls):
+        """Get the directory containing the named test volume triggers settings."""
+        settingsDir = cls.getPGLSettingsDir() / "testVolumeTriggers"
+        settingsDir.mkdir(parents=True, exist_ok=True)
+        return settingsDir
+
+    # ========================================================================
+    @classmethod
+    def getTestVolumeTriggersSettings(cls, settingsName=None, returnSettingsList=False):
+        """
+        Load the named test volume triggers settings (pglTestVolumeTriggersSettings): the default (or those named
+        settingsName), or with returnSettingsList=True all of them, the default first. None (or an empty list) if none
+        are saved. Reads never save or repair them; edit them with testVolumeTriggersSettings().
+        """
+        settingsList, identities = [], set()
+        for settingsPath in sorted(cls.getTestVolumeTriggersSettingsDir().glob("*.json")):
+            loaded = pglTestVolumeTriggersSettings.load(filename=settingsPath)
+            if not isinstance(loaded, pglTestVolumeTriggersSettings) or not loaded.uuid or loaded.uuid in identities:
+                pglMessages.warning(f"Skipping test volume triggers settings {settingsPath.name}: not test volume triggers settings, or a missing or duplicate UUID.", level=1)
+                continue
+            identities.add(loaded.uuid)
+            settingsList.append(loaded)
+        # the default first (else as sorted)
+        settingsList.sort(key=lambda settings: not settings.isDefault)
+        if returnSettingsList: return settingsList
+        if settingsName is not None: return next((settings for settings in settingsList if settings.name == settingsName), None)
+        return settingsList[0] if settingsList else None
+
+    ################################################################
+    # Edit the named test volume triggers settings
+    ################################################################
+    @classmethod
+    def testVolumeTriggersSettings(cls, settings=None, settingsName=None):
+        """
+        Add, copy, delete and edit the named test volume triggers settings (the simulated scanner volume triggers of
+        "Test volume triggers" under digitalIO: delay, TR and number of volumes), e.g. one for each kind of scan;
+        Cancel leaves them unchanged.
+
+        Args:
+            settings (pglSettings, optional): settings whose test volume triggers settings are shown first (e.g. the
+                ones selected in pgl.settings())
+            settingsName (str, optional): name of saved settings whose test volume triggers settings are shown first,
+                if settings is not given
+        """
+        savedSettings = cls.getTestVolumeTriggersSettings(returnSettingsList=True)
+
+        # the test volume triggers settings of the settings asked for first
+        if settings is None and settingsName is not None: settings = cls.getSettings(settingsName=settingsName)
+        if settings is not None and getattr(settings, "testVolumeTriggers", None): cls._moveToTop(savedSettings, settings.testVolumeTriggers[0])
+        original = pglTestVolumeTriggersSettingsList(savedSettings)
+
+        modified = pglDialogs.traitsDialog(original)
+        if modified is None: return
+        if not modified.settingsList:
+            pglMessages.warning("At least one test volume triggers settings is required. Nothing was saved.")
+            return
+
+        # names become filenames: each must be one, and distinct
+        filenames = set()
+        for each in modified.settingsList:
+            filename = pglStorage.makeValidFilename(each.name)
+            if not filename or filename.casefold() == "none" or filename.casefold() in filenames:
+                pglMessages.warning(f"Test volume triggers settings {each.name!r}: give each a distinct name (it is its filename), other than 'None'. Nothing was saved.")
+                return
+            filenames.add(filename.casefold())
+        if sum(each.isDefault for each in modified.settingsList) != 1:
+            pglMessages.warning("Select exactly one default test volume triggers settings. Nothing was saved.")
+            return
+
+        # a starter draft is new even if accepted without editing
+        if not savedSettings: original.settingsList = []
+        cls._saveModifiedSettings(modified, original)
+
+    ################################################################
     # Saved settings to choose from, the chosen one first
     ################################################################
     @staticmethod
@@ -3208,13 +3285,54 @@ class pglDatapixxSettingsList(pglTraitSettings):
 
 
 ##################################################
+# Test volume triggers settings
+##################################################
+class pglTestVolumeTriggersSettings(pglTraitSettings):
+    """Named settings of the simulated scanner volume triggers (pglTestVolumeTriggers, "Test volume triggers" under
+    digitalIO in pgl.settings()): when the first volume comes, the TR between volumes and how many there are. Save one
+    for each kind of scan (e.g. retinotopy); chosen with DigitalIO settings in pgl.settings(), edited with
+    pgl.testVolumeTriggersSettings()."""
+    name = Unicode("New test volume triggers", help="Name of these test volume triggers settings, e.g. the scan they simulate (Retinotopy)")
+    delay = Float(0.0, min=0.0, traitDisplayName="Delay (s)", help="Seconds from the run starting (as it begins waiting for volume triggers) to the first volume trigger")
+    tr = Float(2.0, min=0.001, traitDisplayName="TR (s)", help="Repetition time: seconds from each volume trigger to the next, exactly")
+    nVolumes = Int(100, min=1, traitDisplayName="Volumes", help="How many volume triggers there are. The run goes on after the last one until it ends")
+
+    # ================================================================
+    def save(self, filename=None, filesystem=None, filesystemPrefix=None):
+        """Save these settings, by default to their own file (saveDir)."""
+        if filename is None: filename = self.saveDir()
+        return super().save(filename=filename, filesystem=filesystem, filesystemPrefix=filesystemPrefix)
+
+    # ================================================================
+    def saveDir(self):
+        """Return these settings' JSON path."""
+        filename = pglStorage.makeValidFilename(self.name)
+        if not filename or filename.casefold() == "none":
+            raise ValueError("Test volume triggers settings need a filename-compatible name other than 'None'")
+        return pglSettingsManager.getTestVolumeTriggersSettingsDir() / f"{filename}.json"
+
+
+##################################################
+# Test volume triggers settings editor
+##################################################
+class pglTestVolumeTriggersSettingsList(pglTraitSettings):
+    settingsList = List(Instance(pglTestVolumeTriggersSettings), buttons=True, setDefault=True, settingsListKey="name", traitDisplayName="Choose test volume triggers",
+                        help="Add, copy, delete, and edit test volume triggers settings (e.g. one for each kind of scan). The default is used when settings have none chosen.")
+
+    def __init__(self, settingsList=None):
+        super().__init__()
+        # empty storage creates only an editor draft: Cancel must not save it
+        self.settingsList = list(settingsList) if settingsList else [pglTestVolumeTriggersSettings(name="Default test volume triggers", isDefault=True)]
+
+
+##################################################
 # The settings of each digitalIO device chosen
 ##################################################
 class pglDigitalIOSettings(pglTraitSettings):
     """
     Which saved settings each digitalIO device chosen in pglSettings uses (pgl.settings(), DigitalIO settings):
     for each device chosen, its saved settings, the one used first, with a button below to add or edit them.
-    Only the devices chosen are shown (useLabJack, useDatapixx). More digitalIO devices are added the same way.
+    Only the devices chosen are shown (useLabJack, useDatapixx, useTestVolumeTriggers). More digitalIO devices are added the same way.
     """
     useLabJack = Bool(False, visible=False, help="Whether a LabJack is chosen under digitalIO (its settings are shown)")
     labJack = List(Instance(pglLabJackSettings), settingsListKey="name", highlightSelector=False, hideAll=True, section="LabJack", traitDisplayName="use settings", contingentOn="useLabJack", contingentHide=True,
@@ -3226,6 +3344,11 @@ class pglDigitalIOSettings(pglTraitSettings):
                     help="The DATAPixx settings these settings use. Add or edit them with DATAPixx settings below.")
     editDatapixx = Bool(False, isButton=True, clickFunction="editDatapixxSettings", traitDisplayName="DATAPixx settings", contingentOn="useDatapixx", contingentHide=True,
                         help="Add, copy, delete and edit the DATAPixx settings (pgl.datapixxSettings()). They are saved when you click OK there.")
+    useTestVolumeTriggers = Bool(False, visible=False, help="Whether Test volume triggers is chosen under digitalIO (its settings are shown)")
+    testVolumeTriggers = List(Instance(pglTestVolumeTriggersSettings), settingsListKey="name", highlightSelector=False, hideAll=True, section="Test volume triggers", traitDisplayName="use settings",
+                              contingentOn="useTestVolumeTriggers", contingentHide=True, help="The test volume triggers settings these settings use (delay, TR and number of volumes). Add or edit them with Test volume triggers settings below.")
+    editTestVolumeTriggers = Bool(False, isButton=True, clickFunction="editTestVolumeTriggersSettings", traitDisplayName="Test volume triggers settings", contingentOn="useTestVolumeTriggers", contingentHide=True,
+                                  help="Add, copy, delete and edit the test volume triggers settings (pgl.testVolumeTriggersSettings()), e.g. one for each kind of scan. They are saved when you click OK there.")
 
     # ================================================================
     def editLabJackSettings(self):
@@ -3245,6 +3368,17 @@ class pglDigitalIOSettings(pglTraitSettings):
             self.datapixx = pglSettingsManager._chosenFirst(pglSettingsManager.getDatapixxSettings(returnSettingsList=True), self.datapixx[0] if self.datapixx else None, "DATAPixx")
         except Exception as error:
             pglMessages.warning(f"Could not edit the DATAPixx settings. Error {type(error).__name__}: {error}")
+        return True
+
+    # ================================================================
+    def editTestVolumeTriggersSettings(self):
+        """Edit the test volume triggers settings, the one used first; then choose from them as saved (True: the dialog shows them again)."""
+        try:
+            pglSettingsManager.testVolumeTriggersSettings(settings=self)
+            self.testVolumeTriggers = pglSettingsManager._chosenFirst(pglSettingsManager.getTestVolumeTriggersSettings(returnSettingsList=True),
+                                                                      self.testVolumeTriggers[0] if self.testVolumeTriggers else None, "test volume triggers")
+        except Exception as error:
+            pglMessages.warning(f"Could not edit the test volume triggers settings. Error {type(error).__name__}: {error}")
         return True
 
 
@@ -4940,6 +5074,8 @@ class pglSettings(pglTraitSettings):
     # the settings each digitalIO device uses, the one used first: chosen with DigitalIO settings (pglDigitalIOSettings), not shown here
     labJack = List(Instance(pglLabJackSettings),settingsListKey="name",highlightSelector=False,hideAll=True,visible=False,traitDisplayName="LabJack preset",help="LabJack trigger-acquisition preset. Choose it with DigitalIO settings in pgl.settings(); edit presets with pgl.labJackSettings(). Selecting a preset does not enable acquisition; select LabJack digital trigger under digitalIO.")
     datapixx = List(Instance(pglDatapixxSettings),settingsListKey="name",highlightSelector=False,hideAll=True,visible=False,traitDisplayName="DATAPixx settings",help="DATAPixx settings. Choose them with DigitalIO settings in pgl.settings(); edit them with pgl.datapixxSettings().")
+    testVolumeTriggers = List(Instance(pglTestVolumeTriggersSettings), settingsListKey="name", highlightSelector=False, hideAll=True, visible=False, traitDisplayName="Test volume triggers settings",
+                              help="Test volume triggers settings (delay, TR and number of volumes of the simulated volume triggers). Choose them with DigitalIO settings in pgl.settings(); edit them with pgl.testVolumeTriggersSettings(). Used when Test volume triggers is selected under digitalIO.")
     _devices = List(Instance(pglItem), settingsListKey="name", multiSelect=True, style="dropdown", traitDisplayName="devices", help="Select input devices for responses and scanner triggers", visible=True)
     eyetracker = List(Unicode(), default_value=['None', 'Eyelink', 'TRACKPixx', 'TestEyeTracker'], help="Eyetracker (TestEyeTracker simulates one, with the gaze following the mouse, for running without an eye tracker)")
     startKey = Unicode("space", allow_none=True, rowLabel="keys", traitDisplayName="start", contingentOn="enableStartKey", inlineContingent=True, group="Keys", help="Key to start experiment. Editable only when enable is checked. With startOnVolumeTrigger, the experiment starts on whichever comes first: a volume trigger or this key. With manualPreStart, this key ends the manual pre-start")
@@ -4970,6 +5106,7 @@ class pglSettings(pglTraitSettings):
             self.reloadStencils()
             self.reloadLabJackSettings()
             self.reloadDatapixxSettings()
+            self.reloadTestVolumeTriggersSettings()
 
     @classmethod
     def load(cls, filename, filesystem=None, refresh=True):
@@ -4984,6 +5121,7 @@ class pglSettings(pglTraitSettings):
             obj.reloadStencils()
             obj.reloadLabJackSettings()
             obj.reloadDatapixxSettings()
+            obj.reloadTestVolumeTriggersSettings()
             obj.reconcileDefaults("_digitalIO")
             obj.reconcileDefaults("_devices")
             obj.reconcileDefaults("eyetracker")
@@ -5055,6 +5193,7 @@ class pglSettings(pglTraitSettings):
                 pglItem(name="DATAPixx"),
                 pglItem(name="LabJack"),
                 pglItem(name="LabJack digital trigger"),
+                pglItem(name="Test volume triggers"),
             ]))
 
             matching = [
@@ -5299,6 +5438,7 @@ class pglSettings(pglTraitSettings):
             pglItem(name="DATAPixx"),
             pglItem(name="LabJack"),
             pglItem(name="LabJack digital trigger"),
+            pglItem(name="Test volume triggers"),
         ]
 
     ################################################################
@@ -5351,6 +5491,24 @@ class pglSettings(pglTraitSettings):
         """The saved DATAPixx settings to choose from, the one chosen first (matched by UUID; one no longer saved is kept),
         or with none chosen the default. Does not save anything."""
         self.datapixx = pglSettingsManager._chosenFirst(pglSettingsManager.getDatapixxSettings(returnSettingsList=True), self.datapixx[0] if self.datapixx else None, "DATAPixx")
+
+    ################################################################
+    # Refresh the test volume triggers settings to choose from
+    ################################################################
+    def reloadTestVolumeTriggersSettings(self):
+        """The saved test volume triggers settings to choose from, the one chosen first (matched by UUID; one no longer saved is
+        kept), or with none chosen the default. Does not save anything."""
+        self.testVolumeTriggers = pglSettingsManager._chosenFirst(pglSettingsManager.getTestVolumeTriggersSettings(returnSettingsList=True),
+                                                                  self.testVolumeTriggers[0] if self.testVolumeTriggers else None, "test volume triggers")
+
+    ################################################################
+    # The test volume triggers settings a run uses
+    ################################################################
+    def getTestVolumeTriggersSettings(self):
+        """The test volume triggers settings these settings use (Test volume triggers under digitalIO), as a copy: the one chosen
+        (testVolumeTriggers, first), else the saved default, else unsaved defaults (pglTestVolumeTriggersSettings())."""
+        chosen = self.testVolumeTriggers[0] if self.testVolumeTriggers else pglSettingsManager.getTestVolumeTriggersSettings()
+        return deepcopy(chosen) if chosen is not None else pglTestVolumeTriggersSettings(name="Default test volume triggers")
 
     ################################################################
     # Resolve a validated acquisition snapshot
@@ -5430,9 +5588,10 @@ class pglSettingsList(pglTraitSettings):
     ##########################
     @staticmethod
     def _digitalIODevices(settings):
-        """The digitalIO devices with settings that settings choose (LabJack, which also does LabJack digital trigger, and DATAPixx), as (useLabJack, useDatapixx)."""
+        """The digitalIO devices with settings that settings choose (LabJack, which also does LabJack digital trigger, DATAPixx, and Test
+        volume triggers), as (useLabJack, useDatapixx, useTestVolumeTriggers)."""
         chosen = [name.casefold() for name in settings.digitalIO]
-        return any(name.startswith("labjack") for name in chosen), any(name.startswith("datapixx") for name in chosen)
+        return any(name.startswith("labjack") for name in chosen), any(name.startswith("datapixx") for name in chosen), "test volume triggers" in chosen
 
     # ========================================================================
     def canEditDigitalIOSettings(self):
@@ -5445,11 +5604,11 @@ class pglSettingsList(pglTraitSettings):
     def editDigitalIOSettings(self):
         """
         Choose which saved settings each digitalIO device chosen uses (pglDigitalIOSettings), the one used kept first in
-        these settings (labJack, datapixx), with a button for each device to edit its settings. A device chosen with no saved
+        these settings (labJack, datapixx, testVolumeTriggers), with a button for each device to edit its settings. A device chosen with no saved
         settings gets a default saved first, to choose. True tells the dialog to show the settings again.
         """
         settings = self.settingsList[0]
-        useLabJack, useDatapixx = self._digitalIODevices(settings)
+        useLabJack, useDatapixx, useTestVolumeTriggers = self._digitalIODevices(settings)
         try:
             # each device shown needs saved settings to choose from
             if useLabJack and not pglSettingsManager.getLabJackSettings(returnSettingsList=True):
@@ -5458,17 +5617,24 @@ class pglSettingsList(pglTraitSettings):
             if useDatapixx and not pglSettingsManager.getDatapixxSettings(returnSettingsList=True):
                 pglDatapixxSettings(name="Default DATAPixx", isDefault=True).save()
                 pglMessages.message("Saved default DATAPixx settings (Default DATAPixx) to choose from; edit them with DATAPixx settings.")
+            if useTestVolumeTriggers and not pglSettingsManager.getTestVolumeTriggersSettings(returnSettingsList=True):
+                pglTestVolumeTriggersSettings(name="Default test volume triggers", isDefault=True).save()
+                pglMessages.message("Saved default test volume triggers settings (Default test volume triggers) to choose from; edit them with Test volume triggers settings.")
             settings.reloadLabJackSettings()
             settings.reloadDatapixxSettings()
-            chosen = pglDigitalIOSettings(useLabJack=useLabJack, labJack=list(settings.labJack), useDatapixx=useDatapixx, datapixx=list(settings.datapixx))
+            settings.reloadTestVolumeTriggersSettings()
+            chosen = pglDigitalIOSettings(useLabJack=useLabJack, labJack=list(settings.labJack), useDatapixx=useDatapixx, datapixx=list(settings.datapixx),
+                                          useTestVolumeTriggers=useTestVolumeTriggers, testVolumeTriggers=list(settings.testVolumeTriggers))
             modified = pglDialogs.traitsDialog(chosen)
             # settings edited there are saved: every settings here chooses from them as saved, the one chosen there first
             for each in self.settingsList:
                 each.reloadLabJackSettings()
                 each.reloadDatapixxSettings()
+                each.reloadTestVolumeTriggersSettings()
             if modified is not None:
                 if useLabJack and modified.labJack: pglSettingsManager._moveToTop(settings.labJack, modified.labJack[0])
                 if useDatapixx and modified.datapixx: pglSettingsManager._moveToTop(settings.datapixx, modified.datapixx[0])
+                if useTestVolumeTriggers and modified.testVolumeTriggers: pglSettingsManager._moveToTop(settings.testVolumeTriggers, modified.testVolumeTriggers[0])
         except Exception as error:
             pglMessages.warning(f"Could not choose the digitalIO settings. Error {type(error).__name__}: {error}")
         return True

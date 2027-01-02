@@ -14,7 +14,7 @@ import sys
 from time import sleep
 from typing import Optional
 from .pglTimestamp import pglTimestamp
-from .pglEvent import List, pglEvent
+from .pglEvent import List, pglEvent, pglEventDigitalInput
 from dataclasses import dataclass
 from .pglSerialize import pglSerialize
 import matplotlib.pyplot as plt
@@ -452,7 +452,136 @@ class pglDigitalIODevice(pglDevice):
         thread.start()
 
         return True
-    
+
+
+################################################################
+# A digitalIO device that makes simulated scanner volume triggers
+################################################################
+class pglTestVolumeTriggers(pglDigitalIODevice):
+    '''
+    A digitalIO device with no hardware that delivers simulated scanner volume triggers, to run an experiment as it
+    would run in the scanner. Chosen as "Test volume triggers" under digitalIO in pgl.settings(); its settings
+    (pglTestVolumeTriggersSettings: delay, TR and number of volumes, chosen with DigitalIO settings there and edited
+    with pgl.testVolumeTriggersSettings()) can be saved as several, e.g. one for a retinotopy scan and one for another
+    experiment.
+
+    Each volume is a digitalInput event (pglEventDigitalInput, channel "simulated", rising edge, sampleIndex its
+    volume number) that poll() hands out once its time has come, timestamped exactly at its scheduled time: the time
+    startTriggers() was called (the run starting) + delay + volume * TR, for volumes 0 to nVolumes - 1. Nothing runs
+    in the background: stopDigitalRead() (the experiment ending, also early with the end key) stops them, and polls
+    after it give no more. Its digital outputs (triggers configured on it) do nothing but return when they were set.
+
+    Example:
+        device = pglTestVolumeTriggers(delay=2, tr=1.5, nVolumes=10)
+        device.startDigitalRead(); device.startTriggers()
+        events = device.poll()   # the volumes whose time has come
+    '''
+    # what its events' deviceType and channel say (pglExperiment._isVolumeTrigger matches them)
+    DEVICE_TYPE, CHANNEL = "TestVolumeTriggers", "simulated"
+
+    # ================================================================
+    def __init__(self, delay=0.0, tr=2.0, nVolumes=100, settingsName=None):
+        '''
+        Args:
+            delay (float): seconds from the run starting (startTriggers) to the first volume
+            tr (float): seconds from each volume to the next (the repetition time), more than 0
+            nVolumes (int): how many volumes it delivers
+            settingsName (str): the name of the settings it was made from, to say which
+        '''
+        if not float(tr) > 0: raise ValueError(f"The TR must be more than 0 seconds (it is {tr}).")
+        if float(delay) < 0 or int(nVolumes) < 0: raise ValueError(f"The delay ({delay}) and number of volumes ({nVolumes}) cannot be negative.")
+        super().__init__(deviceType=self.DEVICE_TYPE)
+        self.deviceDescription = f"Test volume triggers ({settingsName})" if settingsName else "Test volume triggers"
+        self.delay, self.tr, self.nVolumes, self.settingsName = float(delay), float(tr), int(nVolumes), settingsName
+        # the acquisition: its identity (set by startDigitalRead), when its volumes are timed from (startTriggers), how many have
+        # been handed out, and when it was stopped (stopDigitalRead); poll() and the experiment's thread share them
+        self.acquisitionId, self.triggerStart, self.volumesDelivered, self.stopTime = None, None, 0, None
+        self._lock = threading.Lock()
+
+    def __repr__(self):
+        return f"<pglTestVolumeTriggers delay={self.delay:g} s, TR={self.tr:g} s, {self.nVolumes} volumes>"
+
+    # ================================================================
+    def startDigitalRead(self, **kwargs):
+        '''Start an acquisition (as pglLabJack.startDigitalRead does), its volumes timed from startTriggers(). Other
+        arguments are ignored. Returns its rate: volumes per second.'''
+        from uuid import uuid4
+        with self._lock: self.acquisitionId, self.triggerStart, self.volumesDelivered, self.stopTime = str(uuid4()), None, 0, None
+        return 1.0 / self.tr
+
+    # ================================================================
+    def startTriggers(self, timestamp=None):
+        '''Time the volumes from timestamp (default now, pglTimestamp.getSecs()): the first comes delay seconds later. Once
+        per acquisition: later calls change nothing. Returns the time they are timed from (None before startDigitalRead).'''
+        with self._lock:
+            if self.acquisitionId is not None and self.triggerStart is None and self.stopTime is None:
+                self.triggerStart = pglTimestamp.getSecs() if timestamp is None else float(timestamp)
+            return self.triggerStart
+
+    # ================================================================
+    def volumeTime(self, volume):
+        '''When volume (0 the first) is, in pglTimestamp's clock; None before startTriggers().'''
+        return None if self.triggerStart is None else self.triggerStart + self.delay + volume * self.tr
+
+    # ================================================================
+    def poll(self):
+        '''The volumes whose time has come since the last poll, as digitalInput events timestamped at their scheduled time
+        (none before startTriggers(), none past nVolumes, and none scheduled after stopDigitalRead()).'''
+        with self._lock:
+            if self.acquisitionId is None or self.triggerStart is None: return []
+            now = pglTimestamp.getSecs() if self.stopTime is None else self.stopTime
+            elapsed = now - self.triggerStart - self.delay
+            due = 0 if elapsed < 0 else min(self.nVolumes, int(np.floor(elapsed / self.tr)) + 1)
+            events = []
+            for volume in range(self.volumesDelivered, due):
+                event = pglEventDigitalInput(channel=self.CHANNEL, eventType="rising", timestamp=self.volumeTime(volume), sampleIndex=volume,
+                                             scanRate=1.0 / self.tr, deviceType=self.DEVICE_TYPE, timestampMethod="simulated")
+                event.acquisitionId = self.acquisitionId
+                events.append(event)
+            self.volumesDelivered = max(self.volumesDelivered, due)
+            return events
+
+    # ================================================================
+    def stopDigitalRead(self):
+        '''Stop the acquisition: volumes scheduled after now are never delivered (those already due are, by the next poll).'''
+        with self._lock:
+            if self.acquisitionId is not None and self.stopTime is None: self.stopTime = pglTimestamp.getSecs()
+
+    # ================================================================
+    def getDigitalReadStatus(self):
+        '''The acquisition's state, with the keys pglLabJack.getDigitalReadStatus gives that the experiment reads (running,
+        streamActive, recovering, error, acquisitionId, scanRate, pendingEvents) and its own (delay, tr, nVolumes,
+        volumesDelivered, triggerStart, stopTime).'''
+        with self._lock:
+            running = self.acquisitionId is not None and self.stopTime is None
+            return {"running": running, "streamActive": running, "recovering": False, "error": None, "acquisitionId": self.acquisitionId,
+                    "scanRate": 1.0 / self.tr if self.acquisitionId is not None else None, "pendingEvents": 0, "delay": self.delay, "tr": self.tr,
+                    "nVolumes": self.nVolumes, "volumesDelivered": self.volumesDelivered, "triggerStart": self.triggerStart, "stopTime": self.stopTime}
+
+    # ================================================================
+    def setupDigitalOutput(self, channel=0, pulseLen=1):
+        '''Accept a digital output channel (nothing is there to set).'''
+        super().setupDigitalOutput(channel=channel, pulseLen=pulseLen)
+        self.digitalOutputConfigured = True
+
+    # ================================================================
+    def digitalOutput(self, channel, state):
+        '''Set nothing; returns now, when the output would have been set.'''
+        return pglTimestamp.getSecs()
+
+    # ================================================================
+    def status(self):
+        '''Print what it delivers and how far it has got.'''
+        status = self.getDigitalReadStatus()
+        pglMessages.print(f"{self.deviceDescription}: {self.nVolumes} volumes, TR {self.tr:g} s, first {self.delay:g} s after the run starts; "
+                          f"{status['volumesDelivered']} delivered" + (" (stopped)" if status["stopTime"] is not None else ""))
+
+    # ================================================================
+    def close(self):
+        '''Stop the acquisition (there is no hardware to close).'''
+        self.stopDigitalRead()
+
+
 ################################################################
 #  Abstract base class defining the interface for
 #  digital IO devices. Concrete devices (e.g.,

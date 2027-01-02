@@ -130,6 +130,7 @@ _EXPORTS = {
  'pglDataPixx': ('.pglVPixx', 'pglDataPixx'),
  'pglTrackPixx3': ('.pglTrackPixx', 'pglTrackPixx3'),
  'pglLabJack': ('.pglLabJack', 'pglLabJack'),
+ 'pglTestVolumeTriggers': ('.pglDevice', 'pglTestVolumeTriggers'),
  'pglVWFATask': ('.pglVWFA', 'pglVWFATask'),
  'pglEyelink': ('.pglEyelink', 'pglEyelink'),
  'pgl': ('._graphics', 'pgl'),
