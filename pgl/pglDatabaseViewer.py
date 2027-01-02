@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import traceback
+import weakref
 from threading import Event, Lock, Thread, local
 
 from datetime import datetime
@@ -978,10 +979,16 @@ class _pglBox(QGraphicsObject):
     # something needs doing before it can run (e.g. a run plan whose task has required parameters not set): a thick dashed red outline
     flagged = False
     FLAGCOLOR = "#ff4d4d"
+    # clicking it does something (e.g. + Add a run, + Enroll subject) rather than select and show it: the arrow keys step past it
+    acts = False
+    # every box made, while it lives: the views find theirs here (_pglPinnedTop.viewBoxes) rather than by wrapping all of a scene's items
+    # (which deletes the plain ones, e.g. arrows, that Python has let go of)
+    made = weakref.WeakSet()
 
     # =====================================================================
     def __init__(self, key, title, detail, label, tooltip):
         super().__init__()
+        _pglBox.made.add(self)
         self.key, self.title, self.detail, self.label = key, title, detail, label
         self.hovered = False
         self.setFlags(QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemIsFocusable)
@@ -1665,8 +1672,19 @@ class _pglPinnedBand(QGraphicsRectItem):
 class _pglPinnedTop:
     """For a view of boxes that scroll (a QGraphicsView): items pinned to its top (pinTop), such as the box going back up, a
     column's dropdown, or Save and Revert, stay in view at the top while the boxes scroll beneath them, over a band of the
-    background. The view calls initPinned() once, clearPinned() before clearing its scene, and contentBounds() to size it."""
+    background. The view calls initPinned() once, clearPinned() before clearing its scene, and contentBounds() to size it.
+
+    The arrow keys step from the box last clicked (or stepped to) to the nearest box beside, above or below it, as clicking it
+    would (stepSelection; each view says which boxes, stepBoxes, and what a step does, stepTo). A box clicked or stepped to is
+    kept in view left to right (keepInView) as the view narrows, e.g. as the right pane opens beside it, until the view is
+    scrolled left or right by hand."""
     PINNEDZ = 50
+    # the arrow keys: the step each takes, (left or right, up or down)
+    STEP_KEYS = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
+    # whether up and down step only to boxes of the same kind as the one they step from (e.g. from a run to runs, not the scans beside them)
+    STEP_SAME_KIND = False
+    # the room kept between a box kept in view and the view's edge (the divider of a pane opened beside it)
+    KEEPMARGIN = 12
 
     # =====================================================================
     def initPinned(self):
@@ -1677,12 +1695,18 @@ class _pglPinnedTop:
         self.verticalScrollBar().valueChanged.connect(self.placePinned)
         # what is drawn (e.g. ("runs", sessionID)), and where each drawing was last scrolled to (keepScroll)
         self.drawnWhat, self.scrollPlaces = None, {}
+        # the key of the box last clicked or stepped to, which the arrow keys step from (stepSelection), and of the box kept in view
+        # left to right (keepInView: forgotten once the view is scrolled left or right by hand)
+        self.stepFrom, self.keptInView = None, None
+        self.horizontalScrollBar().actionTriggered.connect(self.forgetKeptInView)
 
     # =====================================================================
     def keepScroll(self, what):
         """Before drawing what (e.g. ("sessions", database, experiment, subject), ("runs", sessionID)): note where the view is scrolled
         for the drawing it shows now, and return where it was last scrolled for what (restoreScroll goes back there), so new state of
         the same thing (or coming back to it) does not jump back to the top; None for what was not drawn before (or None)."""
+        # another drawing: the box kept in view was of the one before
+        if what != self.drawnWhat: self.keptInView = None
         if self.drawnWhat is not None:
             self.scrollPlaces.pop(self.drawnWhat, None)
             self.scrollPlaces[self.drawnWhat] = (self.horizontalScrollBar().value(), self.verticalScrollBar().value())
@@ -1754,6 +1778,155 @@ class _pglPinnedTop:
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.placePinned()
+        self.scrollKeptIntoView()
+
+    # =====================================================================
+    # Stepping with the arrow keys, and keeping a box in view
+    # =====================================================================
+
+    # =====================================================================
+    def viewBoxes(self):
+        """The boxes drawn in this view and shown (_pglBox.made), but not those pinned to its top (e.g. the box going back up)."""
+        scene, pinned, boxes = self.scene(), {id(item) for item, _ in self.pinned}, []
+        for box in list(_pglBox.made):
+            try:
+                if box.scene() == scene and box.isVisible() and id(box) not in pinned: boxes.append(box)
+            except RuntimeError:
+                pass  # Deleted with its scene's drawing.
+        return boxes
+
+    # =====================================================================
+    def stepBoxes(self):
+        """The boxes the arrow keys step between: those a click selects and shows (the view says which: stepsTo)."""
+        return [box for box in self.viewBoxes() if self.stepsTo(box)]
+
+    # =====================================================================
+    def stepsTo(self, box):
+        """Whether the arrow keys step to box: one with a key that a click selects (not one that does something, e.g. + Add a run)."""
+        return box.key is not None and not box.acts and bool(box.flags() & QGraphicsItem.ItemIsSelectable)
+
+    # =====================================================================
+    def boxWithKey(self, key, boxes=None):
+        """The box drawn for key (the one selected, if there are several), or None."""
+        found = [box for box in (self.viewBoxes() if boxes is None else boxes) if box.key == key]
+        return next((box for box in found if box.isSelected()), found[0] if found else None)
+
+    # =====================================================================
+    def keyPressEvent(self, event):
+        """The arrow keys move the selection to the nearest box beside, above or below (stepSelection) rather than scrolling; with
+        no box selected, they scroll as before."""
+        step = self.STEP_KEYS.get(event.key())
+        if step is not None and not (event.modifiers() & ~Qt.KeypadModifier) and self.stepSelection(*step):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    # =====================================================================
+    def stepSelection(self, dx, dy):
+        """Step from the box last clicked (or stepped to) to the nearest box left or right of it (dx -1 or 1: in its row), or above or
+        below it (dy -1 or 1: in the nearest row that way, the one nearest left to right), as clicking it would (stepTo). Scrolls it
+        into view. False when none of the boxes stepped between is selected."""
+        boxes = self.stepBoxes()
+        selected = [box for box in boxes if box.isSelected()]
+        if not selected: return False
+        current = self.boxWithKey(self.stepFrom, selected) if self.stepFrom is not None else None
+        if current is None:
+            # from the selected box furthest in that direction
+            def place(box):
+                center = box.sceneBoundingRect().center()
+                return (center.y(), center.x()) if dy else (center.x(), center.y())
+            current = (max if dx + dy > 0 else min)(selected, key=place)
+        target = self.stepTarget(current, boxes, dx, dy)
+        if target is not None: self.stepTo(target)
+        return True
+
+    # =====================================================================
+    def stepTarget(self, current, boxes, dx, dy):
+        """The box the arrow keys step to from current (stepSelection), or None if there is none that way."""
+        here = current.sceneBoundingRect()
+        middle = here.center()
+        others = [(box, box.sceneBoundingRect()) for box in boxes if box is not current]
+        if dx:
+            # beside it: in its row (overlapping it top to bottom), the nearest that way
+            ahead = [(box, rect) for box, rect in others if (rect.center().x() - middle.x()) * dx > 1 and rect.top() < here.bottom() and rect.bottom() > here.top()]
+            if not ahead: return None
+            return min(ahead, key=lambda pair: (abs(pair[1].center().x() - middle.x()), abs(pair[1].center().y() - middle.y())))[0]
+        ahead = [(box, rect) for box, rect in others if (rect.center().y() - middle.y()) * dy > here.height() / 2]
+        if self.STEP_SAME_KIND: ahead = [(box, rect) for box, rect in ahead if type(box) is type(current)]
+        if not ahead: return None
+        # the nearest row that way, then the box in it nearest left to right
+        nearest = min(abs(rect.center().y() - middle.y()) for _, rect in ahead)
+        row = [(box, rect) for box, rect in ahead if abs(rect.center().y() - middle.y()) < nearest + here.height() / 2]
+        return min(row, key=lambda pair: abs(pair[1].center().x() - middle.x()))[0]
+
+    # =====================================================================
+    def stepTo(self, box):
+        """Select box alone and show it, as clicking it would (the view says how: for one sending boxClicked, that)."""
+        self.scene().clearSelection()
+        box.setSelected(True)
+        self.stepFrom = box.key
+        self.revealBox(box)
+        self.keepInView(box)
+        self.boxClicked.emit(box.key)
+
+    # =====================================================================
+    def revealBox(self, box):
+        """Scroll so box shows, below the items pinned to the top (pinTop), with a little room around it."""
+        self.ensureVisible(box, 8, self.VGAP)
+        top = self.mapFromScene(box.sceneBoundingRect().topLeft()).y()
+        covered = self.pinnedBottom * self.transform().m22() + self.VGAP
+        if top < covered:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() - int(covered - top))
+
+    # =====================================================================
+    def keepInView(self, box):
+        """Keep box (clicked, or stepped to) in view left to right as the view narrows or is drawn again (scrollKeptIntoView), e.g. as
+        the right pane opens beside it, until the view is scrolled left or right by hand or another box is clicked."""
+        self.keptInView = box.key if box is not None and box.key is not None and self.keepsInView(box) else None
+        self.scrollKeptIntoView()
+        # again once what the click opens (e.g. the right pane) is laid out
+        QTimer.singleShot(0, self, self.scrollKeptIntoView)
+
+    # =====================================================================
+    def keepsInView(self, box):
+        """Whether a click on box keeps it in view left to right (not one kept at the left as the view scrolls, e.g. a study's subjects)."""
+        return True
+
+    # =====================================================================
+    def coveredLeft(self):
+        """How much of the view's left is covered by what is kept there as it scrolls left and right (e.g. a study's subjects), in the
+        drawing's units."""
+        return 0.0
+
+    # =====================================================================
+    def forgetKeptInView(self, *_):
+        """Stop keeping a box in view (the view was scrolled left or right by hand)."""
+        self.keptInView = None
+
+    # =====================================================================
+    def scrollKeptIntoView(self):
+        """Scroll left or right so the box kept in view (keepInView) shows whole: its right edge KEEPMARGIN from the view's right
+        (the divider of a pane opened beside it), or its left edge that far from the view's left if it is further left or wider
+        than the view."""
+        key = getattr(self, "keptInView", None)
+        box = self.boxWithKey(key) if key is not None else None
+        if box is None: return
+        scale = self.transform().m11() or 1.0
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        left, right, margin = visible.left() + self.coveredLeft(), visible.right(), self.KEEPMARGIN / scale
+        rect = box.sceneBoundingRect()
+        if rect.left() >= left and rect.right() <= right: return
+        if rect.width() + 2 * margin > right - left or rect.left() < left: shift = rect.left() - margin - left
+        else: shift = rect.right() + margin - right
+        bar = self.horizontalScrollBar()
+        bar.setValue(bar.value() + round(shift * scale))
+
+    # =====================================================================
+    def wheelEvent(self, event):
+        """The wheel (or a trackpad) scrolling left or right stops keeping a box in view there (keepInView)."""
+        if event.angleDelta().x() or event.pixelDelta().x(): self.forgetKeptInView()
+        super().wheelEvent(event)
 
 
 class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
@@ -1775,8 +1948,10 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     the choices session.mri.print(show=...) takes); choosing sends scanModeChanged. Clicking a
     scan sends scanClicked with its index; double-clicking one sends
     scansActivated with it and any other selected scans. The up and down
-    arrows move the selection to the previous or next scan, run or session,
-    as clicking it would (stepSelection).
+    arrows move the selection to the previous or next scan, run, session or
+    pipeline run, and left and right to the box beside it, as clicking it
+    would (stepSelection); a box clicked is kept in view left to right as
+    the right pane opens (keepInView).
     """
     selectionChanged = Signal(list)
     sessionClicked = Signal(object)
@@ -1800,8 +1975,9 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
     scansActivated = Signal(list)
     scanModeChanged = Signal(str)
     HGAP, VGAP, ROOTGAP, MARGIN = 44, 10, 12, 18
-    # the boxes the up and down arrows step between, each kind among its own (stepSelection)
-    STEP_KINDS = (_pglScanBox, _pglRunBox, _pglCheckpointBox)
+    # the boxes the arrow keys step between, up and down each kind among its own (stepSelection)
+    STEP_KINDS = (_pglScanBox, _pglRunBox, _pglCheckpointBox, _pglActionRunBox, _pglOrphanBox)
+    STEP_SAME_KIND = True
     # how often a running run's outline moves (its times count on with it)
     RUN_ANIMATION_MS = 90
 
@@ -1840,11 +2016,10 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         self.redrawing = False
         # the scans selected when the mouse was last pressed: the first click of a double-click may reduce the selection to one
         self.scansAtPress, self.lastPress = [], 0.0
-        # the key of the box last clicked or stepped to, which the up and down arrows step from (stepSelection)
-        self.stepFrom = None
         # a method rather than a lambda, so Qt drops the connection when the view is deleted
         self.scene().selectionChanged.connect(self.sceneSelectionChanged)
-        # the top row of a session's runs (All sessions, and the scans column's menu) stays in view as they scroll
+        # the top row of a session's runs (All sessions, and the scans column's menu) stays in view as they scroll; and the box last
+        # clicked or stepped to, which the arrow keys step from (stepSelection)
         self.initPinned()
 
     # =====================================================================
@@ -1888,8 +2063,9 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         super().mousePressEvent(event)
         box = self.itemAt(event.position().toPoint())
         if event.button() != Qt.LeftButton: return
-        # the box the up and down arrows step from (stepSelection)
+        # the box the arrow keys step from (stepSelection); a plain click keeps it in view as the right pane opens (keepInView)
         if isinstance(box, self.STEP_KINDS): self.stepFrom = box.key
+        if isinstance(box, self.STEP_KINDS) and event.modifiers() == Qt.NoModifier: self.keepInView(box)
         if isinstance(box, _pglRunBox): self.runClicked.emit(box.runIndex)
         elif isinstance(box, _pglScanBox): self.scanClicked.emit(box.scanIndex)
         # a plain click selects a session and shows its details; Cmd-click adds to the selection
@@ -1937,55 +2113,28 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         else: super().mouseDoubleClickEvent(event)
 
     # =====================================================================
-    def keyPressEvent(self, event):
-        """The up and down arrows move the selection to the previous or next box of its kind (scan, run or session: stepSelection)
-        rather than scrolling; with nothing of those selected, they scroll as before."""
-        step = {Qt.Key_Up: -1, Qt.Key_Down: 1}.get(event.key())
-        if step is not None and not (event.modifiers() & ~Qt.KeypadModifier) and self.stepSelection(step):
-            event.accept()
-            return
-        super().keyPressEvent(event)
+    def stepBoxes(self):
+        """The boxes the arrow keys step between: scans, runs, sessions, pipeline runs and orphaned saves (STEP_KINDS)."""
+        return [box for box in self.boxes.values() if isinstance(box, self.STEP_KINDS)]
 
     # =====================================================================
-    def stepSelection(self, step):
-        """Select the box of the same kind above (step -1) or below (step 1) the one last clicked (or stepped to), as clicking it
-        would: the previous or next scan or run of a session, or the session in the row above or below (in the nearest column,
-        so a checkpoint steps to the one beside it in that row). Scrolls it into view. False when no scan, run or session is selected."""
-        selected = [box for box in self.scene().selectedItems() if isinstance(box, self.STEP_KINDS)]
-        if not selected: return False
-        current = self.boxes.get(self.stepFrom) if self.stepFrom is not None else None
-        if current is None or current not in selected:
-            # from the selected box furthest in that direction
-            current = (max if step > 0 else min)(selected, key=lambda box: (box.pos().y(), box.pos().x()))
-        kind = next(kind for kind in self.STEP_KINDS if isinstance(current, kind))
-        here = current.pos()
-        # the nearest row in that direction, then the nearest column in it
-        candidates = [box for box in self.boxes.values() if isinstance(box, kind) and (box.pos().y() - here.y()) * step > 1]
-        if not candidates: return True
-        target = min(candidates, key=lambda box: (abs(box.pos().y() - here.y()), abs(box.pos().x() - here.x())))
+    def stepTo(self, box):
+        """Select box alone, show it and send what clicking it sends (runClicked, scanClicked, sessionClicked, ...)."""
         self.redrawing = True
         try:
             self.scene().clearSelection()
-            target.setSelected(True)
+            box.setSelected(True)
         finally:
             self.redrawing = False
-        self.stepFrom = target.key
-        self.revealBox(target)
+        self.stepFrom = box.key
+        self.revealBox(box)
+        self.keepInView(box)
         self.selectionChanged.emit(self.selectedKeys())
-        if isinstance(target, _pglScanBox): self.scanClicked.emit(target.scanIndex)
-        elif isinstance(target, _pglRunBox): self.runClicked.emit(target.runIndex)
-        else: self.sessionClicked.emit(target.sessionID)
-        return True
-
-    # =====================================================================
-    def revealBox(self, box):
-        """Scroll so box shows, below the items pinned to the top (pinTop), with a little room around it."""
-        self.ensureVisible(box, 8, self.VGAP)
-        top = self.mapFromScene(box.sceneBoundingRect().topLeft()).y()
-        covered = self.pinnedBottom * self.transform().m22() + self.VGAP
-        if top < covered:
-            bar = self.verticalScrollBar()
-            bar.setValue(bar.value() - int(covered - top))
+        if isinstance(box, _pglScanBox): self.scanClicked.emit(box.scanIndex)
+        elif isinstance(box, _pglRunBox): self.runClicked.emit(box.runIndex)
+        elif isinstance(box, _pglActionRunBox): self.actionRunClicked.emit(box.record)
+        elif isinstance(box, _pglOrphanBox): self.orphanClicked.emit(box.record)
+        else: self.sessionClicked.emit(box.sessionID)
 
     # =====================================================================
     def selectScans(self, scanIndices):
@@ -2536,7 +2685,9 @@ class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
     a product productActivated with (index, productID), and the logs
     logsActivated with the index. Hovering a box shows its details, and
     clicking it sends boxClicked with its key (("action", index), ("product",
-    index, productID) or ("logs", index)).
+    index, productID) or ("logs", index)), as do the arrow keys stepping to
+    it (stepSelection). A box clicked is kept in view left to right as the
+    right pane opens (keepInView).
 
     A checkpoint with actions waiting to run (a pipeline run part way) shows
     them after those that ran, with Save and Revert above them all (setHistory
@@ -2552,6 +2703,8 @@ class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
     pendingMenuRequested = Signal(int, QPoint)
     buttonPressed = Signal(str)
     HGAP, VGAP, STEP, MARGIN = 40, 8, 26, 18
+    # the boxes a click shows (boxClicked), and the arrow keys step between
+    CLICKED_KINDS = (_pglActionBox, _pglPendingActionBox, _pglProductBox, _pglLogsBox)
 
     # =====================================================================
     def __init__(self):
@@ -2572,7 +2725,14 @@ class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
             return
         super().mousePressEvent(event)
         box = self.itemAt(event.position().toPoint())
-        if event.button() == Qt.LeftButton and isinstance(box, (_pglActionBox, _pglPendingActionBox, _pglProductBox, _pglLogsBox)): self.boxClicked.emit(box.key)
+        if event.button() == Qt.LeftButton and isinstance(box, self.CLICKED_KINDS):
+            self.stepFrom = box.key
+            self.keepInView(box)
+            self.boxClicked.emit(box.key)
+
+    # =====================================================================
+    def stepsTo(self, box):
+        return isinstance(box, self.CLICKED_KINDS)
 
     # =====================================================================
     def contextMenuEvent(self, event):
@@ -3329,6 +3489,7 @@ class _pglSlotBox(_pglBox):
         if adds:
             super().__init__(("addRun",), "+ Add a run", "Click, or drop a run plan here", "",
                              f"Add run {index + 1} at the end of the run order\nClick for an empty run, or drop a run plan (or a run) here")
+            self.acts = True
             return
         if record is None:
             super().__init__(("slot", index), *(empty or (f"Run {index + 1}", "Not chosen yet", label, f"Run {index + 1}: not chosen yet\nDrag one of the run plans onto it")))
@@ -3460,6 +3621,7 @@ class _pglSubjectPuck(_pglBox):
             super().__init__(("enroll", studyID, index), "+ Enroll subject", "", "", "Not enrolled yet: click to enroll a subject (asks for their subject ID" + (f", {form}" if form else "") + ")")
             # a button, not something to select and operate on
             self.setFlags(QGraphicsItem.ItemIsFocusable)
+            self.acts = True
             return
         when = self.formatTime(subject["enrolledAt"].astimezone() if subject["enrolledAt"] else None)
         super().__init__(("subject", studyID, subject["subjectID"]), subject["subjectID"], "", "", f"Subject {subject['subjectID']}\nEnrolled by {subject['enrolledBy']}, {when}")
@@ -3539,7 +3701,9 @@ class _pglCatalogGraph(_pglHistoryGraph):
 
     Clicking a box sends boxClicked with its key, and double-clicking it
     boxActivated. Clicking the back box sends backRequested, and the dashed
-    box addRequested.
+    box addRequested. The arrow keys step from box to box as clicking them
+    would (stepSelection), and a box clicked is kept in view left to right
+    as the right pane opens (keepInView).
 
     setSessionPlan draws a session plan: its run plans, and beside them its
     run order, a box per run. Dragging a run plan onto a run sends
@@ -3740,7 +3904,54 @@ class _pglCatalogGraph(_pglHistoryGraph):
         self.dragSource, self.dragItem, self.dragStart = source, item if source else None, event.position().toPoint()
         QGraphicsView.mousePressEvent(self, event)
         box = self.itemAt(event.position().toPoint())
-        if event.button() == Qt.LeftButton and isinstance(box, _pglBox) and box.key is not None: self.boxClicked.emit(box.key)
+        if event.button() == Qt.LeftButton and isinstance(box, _pglBox) and box.key is not None:
+            self.stepFrom = box.key
+            self.keepInView(box)
+            self.boxClicked.emit(box.key)
+
+    # =====================================================================
+    def stepsTo(self, box):
+        # any box a click selects (not only the history's kinds, _pglHistoryGraph.stepsTo)
+        return _pglPinnedTop.stepsTo(self, box) and box is not self.dragGhost and not isinstance(box, (_pglBackBox, _pglAddBox, _pglButtonBox, _pglMenuBox))
+
+    # =====================================================================
+    @staticmethod
+    def isWithin(item, holder):
+        """Whether item is holder or inside it (one of its children, or theirs)."""
+        while item is not None:
+            if item is holder: return True
+            item = item.parentItem()
+        return False
+
+    # =====================================================================
+    def keptLeft(self, box):
+        """Whether box is kept at the left as the view scrolls left and right (a study's subjects, a pipeline's steps)."""
+        held = [self.leftColumn] + ([self.flow["column"]] if self.flow is not None else [])
+        return any(holder is not None and self.isWithin(box, holder) for holder in held)
+
+    # =====================================================================
+    def keepsInView(self, box):
+        return not self.keptLeft(box)
+
+    # =====================================================================
+    def coveredLeft(self):
+        if self.flow is not None: return self.flow["frameLeft"]
+        return self.leftColumnWidth if self.leftColumn is not None else 0.0
+
+    # =====================================================================
+    def revealBox(self, box):
+        """Scroll so box shows: a run of a run order scrolled on its own, by scrolling it (scrollOrder); an action of a pipeline's, left
+        and right only (it does not scroll up and down: keepInView); else as any view does."""
+        order = self.order
+        if order is not None and self.isWithin(box, order["content"]):
+            top = box.mapToItem(order["content"], QPointF(0, 0)).y()
+            height, scroll = self.viewport().height(), order["scroll"]
+            if top - scroll < order["top"] + self.VGAP: scroll = top - order["top"] - self.VGAP
+            elif top + box.HEIGHT - scroll > height - self.VGAP: scroll = top + box.HEIGHT - height + self.VGAP
+            self.scrollOrder(scroll)
+            return
+        if self.flow is not None and self.isWithin(box, self.flow["frame"]): return
+        super().revealBox(box)
 
     # =====================================================================
     def mouseMoveEvent(self, event):
@@ -7062,6 +7273,8 @@ class pglDatabaseViewer(QDialog):
         self.catalogItems = {}
         # plans and pipelines being loaded, and how many times those loaded were dropped (a load from before is then ignored)
         self.catalogLoading, self.catalogEpoch = set(), 0
+        # the plans and pipelines the right pane waits for (e.g. a run's run plan, a planned session's session plan): shown again once loaded
+        self.catalogPaneWaits = set()
         # the number of the latest read of the plans or pipelines, and the box to select once it is drawn
         self.catalogReads, self.catalogSelection = 0, None
         # session plans' run orders changed here and not saved yet, by planID: the planID of each run's run plan, None for
@@ -7266,6 +7479,8 @@ class pglDatabaseViewer(QDialog):
         self.rightSplitter.restorePane(self.preferences)
         self.statusSplitter.restorePane(self.preferences)
         self.historyPage.restorePane(self.preferences)
+        # the view (catalogView) whose pane positions are shown: each view keeps its own (savePaneContext), set as the first view shows
+        self.paneContext = None
         # the scans shown beside the runs (all, or only those matched to runs), and the session and run views, chosen last time
         if self.preferences.value("scanMode") in dict(_pglSessionGraph.scanModes()): self.sessionGraph.scanMode = self.preferences.value("scanMode")
         with QSignalBlocker(self.showDeletedBox): self.showDeletedBox.setChecked(self.preferences.value("showDeleted") in (True, "true"))
@@ -7294,6 +7509,7 @@ class pglDatabaseViewer(QDialog):
         self.rightSplitter.savePane(self.preferences)
         self.statusSplitter.savePane(self.preferences)
         self.historyPage.savePane(self.preferences)
+        if self.paneContext is not None: self.savePaneContext(self.paneContext)
         self.preferences.sync()
         if self.preferences.status() != QSettings.NoError:
             pglMessages.warning("Could not save database viewer preferences. Check access to the user preferences directory.")
@@ -11654,6 +11870,11 @@ class pglDatabaseViewer(QDialog):
             return
         self.catalogView = view
         if remember: self.preferences.setValue("catalogView", view)
+        # the panes where they were last in this view (where they are now, the first time)
+        if view != self.paneContext:
+            if self.paneContext is not None: self.savePaneContext(self.paneContext)
+            self.restorePaneContext(view)
+            self.paneContext = view
         sessions = view == "sessions"
         self.sessionControls.setVisible(sessions)
         self.workspaceStack.setCurrentWidget(self.sessionGraph if sessions else self.accountsPage if view == "accounts" else self.catalogGraph)
@@ -11668,6 +11889,20 @@ class pglDatabaseViewer(QDialog):
         # open where it was last time in this database (a study plan's session plans, a session plan's runs, a study, a pipeline)
         self.restoreCatalogOpen()
         self.loadCatalog()
+
+    # =====================================================================
+    # the panes each view of the workspace (catalogView: sessions, pipelines, studies, study plans, accounts) keeps where it left them
+    CONTEXT_PANES = ("topSplitter", "rightSplitter")
+
+    # =====================================================================
+    def savePaneContext(self, view):
+        """Remember where the panes are (the top and right ones: CONTEXT_PANES) in a view, to put them back there when it is shown again."""
+        for name in self.CONTEXT_PANES: getattr(self, name).savePane(self.preferences, prefix=f"panes/{view}/")
+
+    # =====================================================================
+    def restorePaneContext(self, view):
+        """Put the panes where they were last in a view (savePaneContext); those never moved there stay where they are."""
+        for name in self.CONTEXT_PANES: getattr(self, name).restorePane(self.preferences, prefix=f"panes/{view}/")
 
     # =====================================================================
     def catalogOpenKey(self):
@@ -12257,8 +12492,8 @@ class pglDatabaseViewer(QDialog):
         self.catalogItems[key] = (item, problem)
         if key[0] == "pipeline" and key[1] == self.pipelineOpen and self.catalogView == "pipelines": self.drawCatalog(self.catalogShown)
         shown = self.catalogShown
-        # (a step that runs a saved pipeline shows its steps)
-        if shown is not None and (tuple(shown[:2]) == key or (shown[0] == "step" and key[0] == "pipeline")): self.showCatalogDetails(shown)
+        # (a step that runs a saved pipeline shows its steps; a run or planned session shows its plan)
+        if shown is not None and (tuple(shown[:2]) == key or key in self.catalogPaneWaits or (shown[0] == "step" and key[0] == "pipeline")): self.showCatalogDetails(shown)
 
     # =====================================================================
     def drawCatalog(self, selected=None):
@@ -13604,6 +13839,8 @@ class pglDatabaseViewer(QDialog):
     def showCatalogDetails(self, key):
         """Show a plan, pipeline or pipeline step (a box's key) in the right pane."""
         self.catalogShown = key
+        # what it waits for while it loads (showPlanDetails), shown again when it arrives (receiveCatalog)
+        self.catalogPaneWaits = set()
         if key[0] == "plan": self.showPlanDetails(key)
         elif key[0] == "pipeline": self.showPipelineDetails(key)
         elif key[0] == "step": self.showStepDetails(key)
@@ -13663,7 +13900,9 @@ class pglDatabaseViewer(QDialog):
         kind = record["kind"]
         kindName = "block random run" if record["block"] else kind
         item = self.catalogItems.get(("plan", planID))
-        if item is None: self.loadCatalogItem(("plan", planID))
+        if item is None:
+            self.catalogPaneWaits.add(("plan", planID))
+            self.loadCatalogItem(("plan", planID))
         plan, problem = item if item is not None else (None, None)
         title = title or f"{kindName.capitalize()} plan: {record['name']}"
         # a run plan: shown as its view dropdown chooses (its parameters, its task's and its match code; or its task's code)

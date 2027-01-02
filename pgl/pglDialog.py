@@ -6036,25 +6036,29 @@ class _pglPaneSplitter(QSplitter):
             self.savedSize = size
 
     # =====================================================================
-    def savePane(self, preferences):
+    def savePane(self, preferences, prefix=""):
+        """Save where the divider is (and the size the pane reopens at) in preferences, under its paneName after prefix (e.g. "panes/studies/"
+        for where it is in one view of the window)."""
         # Qt's splitter state alone does not record where our tab should reopen.
         self.rememberPaneSize()
-        preferences.setValue(f"{self.paneName}/sizes", self.sizes())
-        preferences.setValue(f"{self.paneName}/expandedSize", self.savedSize)
+        preferences.setValue(f"{prefix}{self.paneName}/sizes", self.sizes())
+        preferences.setValue(f"{prefix}{self.paneName}/expandedSize", self.savedSize)
 
     # =====================================================================
-    def restorePane(self, preferences):
-        sizes = preferences.value(f"{self.paneName}/sizes")
-        if not isinstance(sizes, list) or len(sizes) != 2: return
+    def restorePane(self, preferences, prefix=""):
+        """Put the divider where savePane saved it (with the same prefix); returns whether there was one saved there (if not, it stays where it is)."""
+        sizes = preferences.value(f"{prefix}{self.paneName}/sizes")
+        if not isinstance(sizes, list) or len(sizes) != 2: return False
         try:
             sizes = [int(size) for size in sizes]
-            expandedSize = int(preferences.value(f"{self.paneName}/expandedSize", self.savedSize))
+            expandedSize = int(preferences.value(f"{prefix}{self.paneName}/expandedSize", self.savedSize))
         except (TypeError, ValueError):
-            return
-        if min(sizes) < 0 or sum(sizes) == 0 or expandedSize <= 0: return
+            return False
+        if min(sizes) < 0 or sum(sizes) == 0 or expandedSize <= 0: return False
         self.savedSize = expandedSize
         self.setSizes(sizes)
         self.updateTab()
+        return True
 
     # =====================================================================
     def togglePane(self):
