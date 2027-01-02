@@ -1071,7 +1071,9 @@ class _pglCheckpointBox(_pglBox):
     """A raw session (blue) or derived checkpoint (green); dashed, titled "In progress: <name>", if it was saved with actions
     waiting to run (a pipeline run part way: see pglActionRunner), and red if no run is at work on it any more (stopped: its
     run failed, was cancelled or was lost), so they wait until it is continued (Continue running) or run; then titled
-    "Cancelled: <name>" or "Failed: <name>" if that is how the run that saved it ended.
+    "Cancelled: <name>" or "Failed: <name>" if that is how the run that saved it ended. A configured checkpoint (Configure in
+    Apply pipeline…, or session.configure() then saved: steps waiting, none run, and no run stopped on it) stays green, titled
+    "Configure: <name>"; clicking it shows its steps in its History view, to change their settings, and Run… runs them.
 
     record is one entry of pglDatabase._readExperimentSessions (sessionID,
     origin, acquiredAt, createdAt, checkpointName, runs, pending, ...).
@@ -1092,17 +1094,22 @@ class _pglCheckpointBox(_pglBox):
     EMPTY_MARK_COLOR = (255, 255, 255, 50)
 
     # =====================================================================
-    def __init__(self, record, stopped=False, ending=None, endedRun=None):
+    def __init__(self, record, stopped=False, ending=None, endedRun=None, working=False, configured=False):
         self.record = record
         self.sessionID = record["sessionID"]
         if record["origin"] == "raw": self.COLORS = self.RAWCOLORS
         self.faded = bool(record.get("deleted"))
         self.pending = bool(record.get("pending"))
-        self.stopped = self.pending and bool(stopped) and not self.faded
+        # configured (Configure in Apply pipeline…): its steps wait to be run, so it is not drawn as stopped (red)
+        self.configured = self.pending and bool(configured) and not self.faded
+        self.stopped = self.pending and bool(stopped) and not self.faded and not self.configured
+        # a run is at work on it: its dashed outline moves, as the run's box's does (_pglSessionGraph.animateRuns)
+        self.working = self.pending and bool(working) and not self.faded and not self.stopped
         if self.stopped: self.COLORS = self.STOPPEDCOLORS
         self.ending = ending if self.stopped else None
-        title, detail = self.describe(record, self.ending)
+        title, detail = self.describe(record, self.ending, configured=self.configured)
         tooltip = self.tooltip(record)
+        if self.configured: tooltip += "\nConfigured, not run yet: click it to see its steps in its History view and change their settings; Run… (there, or in its menu) runs them."
         if self.stopped and self.ending and endedRun is not None:
             error = (endedRun.get("error") or "").strip()
             tooltip += f"\nRun {endedRun['runID']} {self.ending}" + (f": {error.splitlines()[0]}" if error else "")
@@ -1200,18 +1207,20 @@ class _pglCheckpointBox(_pglBox):
 
     # =====================================================================
     def borderPen(self, border):
-        """Dashed if actions wait to run in it (a checkpoint in progress)."""
+        """Dashed if actions wait to run in it (a checkpoint in progress), the dashes moving while a run is at work on it."""
         pen = super().borderPen(border)
         if self.pending and not self.faded:
             pen.setStyle(Qt.CustomDashLine)
             pen.setDashPattern([4.0, 3.0])
             pen.setWidthF(max(pen.widthF(), 1.8))
+            if self.working: pen.setDashOffset(-_pglActionRunBox.phase)
         return pen
 
     # =====================================================================
     @classmethod
-    def describe(cls, record, ending=None):
-        """The box's two lines of text (ending: how the run that saved it ended, for a checkpoint in progress no run is at work on)."""
+    def describe(cls, record, ending=None, configured=False):
+        """The box's two lines of text (ending: how the run that saved it ended, for a checkpoint in progress no run is at work on;
+        configured: its steps waiting were configured, not left by a run)."""
         runs = record["runs"]
         if runs: contents = f"{runs} run{'s' if runs != 1 else ''}"
         else: contents = ", ".join(name.upper() if name in ("mri", "meg", "eeg") else name for name in record["modalities"]) or "no runs"
@@ -1224,6 +1233,7 @@ class _pglCheckpointBox(_pglBox):
         if pending:
             # as much of the name as fits after it (the box elides the rest)
             count, total = pending.get("count") or 0, pending.get("stepCount")
+            if configured: return f"Configure: {record['checkpointName'] or 'checkpoint'}", f"{cls.formatTime(created)} · {count} step{'s' if count != 1 else ''} configured"
             word = {"cancelled": "Cancelled", "failed": "Failed"}.get(ending, "In progress")
             return f"{word}: {record['checkpointName'] or 'checkpoint'}", f"{cls.formatTime(created)} · {count}/{total} left" if total else f"{cls.formatTime(created)} · {count} left"
         return record["checkpointName"] or "Checkpoint", f"{cls.formatTime(created)} · {contents}"
@@ -2056,7 +2066,8 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
             for key, (column, row, rootIndex) in positions.items():
                 if key in orphanRecords: box = _pglOrphanBox(orphanRecords[key])
                 elif key in runRecords: box = _pglActionRunBox(runRecords[key])
-                else: box = _pglCheckpointBox(byID[key], stopped=self.isStopped(byID[key]), ending=self.endingOf(byID[key]), endedRun=self.endedRun(byID[key]))
+                else: box = _pglCheckpointBox(byID[key], stopped=self.isStopped(byID[key]), ending=self.endingOf(byID[key]), endedRun=self.endedRun(byID[key]), working=self.isWorkedOn(byID[key]),
+                                                configured=self.isConfigured(byID[key]))
                 box.setPos(self.MARGIN + column * (width + self.HGAP), self.MARGIN + row * (height + self.VGAP) + rootIndex * self.ROOTGAP)
                 if key not in runRecords and key not in orphanRecords: box.setSelected(key in selected)
                 self.scene().addItem(box)
@@ -2112,12 +2123,14 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         wanted = {("run", run["runID"]): run for run in self.drawnRuns(byID) if self.runAnchor(run, byID) is not None}
         # a box's colors, and its arrow's, follow its condition: a change of condition redraws too, as does a move to a newer checkpoint,
         # and a checkpoint with actions waiting that a run starts or stops working on (red when stopped)
-        stoppedChanged = any((box.stopped, box.ending) != (self.isStopped(box.record), self.endingOf(box.record) if self.isStopped(box.record) else None)
+        stoppedChanged = any((box.stopped or box.configured, box.ending) != (self.isStopped(box.record), self.endingOf(box.record) if self.isStopped(box.record) else None)
                              for box in self.boxes.values() if isinstance(box, _pglCheckpointBox))
         if stoppedChanged or set(wanted) != set(drawn) or any((self.runAnchor(drawn[key].record, byID), drawn[key].record["condition"]) != (self.runAnchor(run, byID), run["condition"]) for key, run in wanted.items()):
             self.setSessions(self.shownSessions, what=self.drawnWhat)
             return
         for key, run in wanted.items(): drawn[key].setRecord(run)
+        for box in self.boxes.values():
+            if isinstance(box, _pglCheckpointBox): box.working = box.pending and not box.faded and not box.stopped and self.isWorkedOn(box.record)
         self.animateWhileRunning()
 
     # =====================================================================
@@ -2178,6 +2191,18 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
         return bool(record.get("pending")) and not record.get("deleted") and self.actionRunsRead and record["sessionID"] not in self.workedOn()
 
     # =====================================================================
+    def isConfigured(self, record):
+        """Whether a checkpoint's steps waiting were configured rather than left by a run (Configure in Apply pipeline…, or session.configure()
+        then saved): none of them has run, no run is at work on them, and no run stopped on it."""
+        pending = record.get("pending") or {}
+        return bool(pending) and pending.get("count") == pending.get("stepCount") and self.isStopped(record) and self.endedRun(record) is None
+
+    # =====================================================================
+    def isWorkedOn(self, record):
+        """Whether a run is at work on a checkpoint's actions waiting to run (once the runs are read): its outline moves."""
+        return bool(record.get("pending")) and not record.get("deleted") and self.actionRunsRead and record["sessionID"] in self.workedOn()
+
+    # =====================================================================
     @staticmethod
     def runAnchor(run, byID):
         """The shown session a run's box comes after: the checkpoint it saved last (pglActionRunner saves one after each step), else
@@ -2187,17 +2212,17 @@ class _pglSessionGraph(_pglPinnedTop, QGraphicsView):
 
     # =====================================================================
     def animateWhileRunning(self):
-        """Move the outlines of running runs' boxes (only while there are some)."""
-        running = any(isinstance(box, _pglActionRunBox) and box.animating for box in self.boxes.values())
+        """Move the outlines of running runs' boxes, and of the checkpoints they are at work on (only while there are some)."""
+        running = any((isinstance(box, _pglActionRunBox) and box.animating) or (isinstance(box, _pglCheckpointBox) and box.working) for box in self.boxes.values())
         if running and not self.runAnimation.isActive(): self.runAnimation.start()
         elif not running: self.runAnimation.stop()
 
     # =====================================================================
     def animateRuns(self):
-        """One step of the running boxes' moving outlines (and their times)."""
+        """One step of the running boxes' moving outlines (and their times), and of the checkpoints runs are at work on."""
         _pglActionRunBox.phase = (_pglActionRunBox.phase + 0.35) % 7.0
         for box in self.boxes.values():
-            if isinstance(box, _pglActionRunBox) and box.animating: box.update()
+            if (isinstance(box, _pglActionRunBox) and box.animating) or (isinstance(box, _pglCheckpointBox) and box.working): box.update()
 
     # =====================================================================
     def updateRun(self, record):
@@ -2612,11 +2637,16 @@ class _pglHistoryGraph(_pglPinnedTop, QGraphicsView):
         left, right = self.MARGIN, self.MARGIN + _pglActionBox.WIDTH + self.HGAP
         y, previous = self.MARGIN, None
         if edits is not None:
-            changed, enabled, why = edits
-            half = (_pglActionBox.WIDTH - self.VGAP) / 2
-            what = "the steps waiting to run"
-            buttons = (_pglButtonBox("save", "Save", f"Save {what} as changed here" if changed else why or f"{what.capitalize()} are as saved", half, enabled=changed, highlighted=changed),
-                       _pglButtonBox("revert", "Revert", f"Go back to {what} as saved" if changed else why or f"{what.capitalize()} are as saved", half, enabled=changed))
+            changed, enabled, why = edits[:3]
+            # Run…: the steps waiting run (as Continue running… in the checkpoint's menu), when no run is at work on it
+            runnable = edits[3] if len(edits) > 3 else None
+            what, count = "the steps waiting to run", 2 if runnable is None else 3
+            half = (_pglActionBox.WIDTH - self.VGAP * (count - 1)) / count
+            buttons = [_pglButtonBox("save", "Save", f"Save {what} as changed here" if changed else why or f"{what.capitalize()} are as saved", half, enabled=changed, highlighted=changed),
+                       _pglButtonBox("revert", "Revert", f"Go back to {what} as saved" if changed else why or f"{what.capitalize()} are as saved", half, enabled=changed)]
+            if runnable is not None:
+                buttons.append(_pglButtonBox("run", "Run…", (f"Run {what}, choosing where" + (" (the changes are saved first, or dropped)" if changed else "")) if runnable else why or "They cannot be run now",
+                                             half, enabled=runnable, highlighted=runnable and not changed))
             for index, button in enumerate(buttons):
                 button.setPos(left + index * (half + self.VGAP), y)
                 self.scene().addItem(button)
@@ -5321,6 +5351,8 @@ class _pglApplyPipelineDialog(QDialog):
     with the pipeline's name whenever one is chosen (and editable), and where
     it runs: this computer, or the database's server when the database is
     reached over SSH (pglActionRunnerSSH, with this computer's latest commit).
+    Configure, left of Run, saves the checkpoint with the pipeline's steps
+    waiting to run instead (configureChosen), to change their settings first.
     The pipelines are read on a thread as it opens. values() gives
     (pipelineID, pipeline name, checkpoint name, host: None for this computer).
     """
@@ -5328,14 +5360,15 @@ class _pglApplyPipelineDialog(QDialog):
 
     # =====================================================================
     def __init__(self, parent, sessionID, postgres):
-        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout, QListWidget
+        from PySide6.QtWidgets import QFormLayout, QListWidget
         super().__init__(parent)
         self.setWindowTitle("Apply pipeline")
         self.setMinimumWidth(520)
         layout = QVBoxLayout(self)
         note = QLabel(f"Run a saved pipeline on session {sessionID}. It runs in a process of its own, which goes on if the viewer is closed, "
                       f"and its result is saved as a new checkpoint after session {sessionID}. Meanwhile it shows as a box after the session; "
-                      "double-click that for its steps, or to cancel it.")
+                      "double-click that for its steps, or to cancel it.\n\nConfigure saves the new checkpoint with the pipeline's steps waiting to run instead, "
+                      "shown as Configure: <name>: click it to change their settings, then Run… runs them.")
         note.setWordWrap(True)
         layout.addWidget(note)
         layout.addWidget(QLabel("Pipeline:"))
@@ -5351,13 +5384,28 @@ class _pglApplyPipelineDialog(QDialog):
         self.runOn = self.runOnChoice(postgres)
         form.addRow("Run on", self.runOn)
         layout.addLayout(form)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Run")
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        layout.addWidget(self.buttons)
+        # Cancel at the left edge; Configure, then Run (the default) at the right edge,
+        # laid out by hand since QDialogButtonBox reorders buttons by platform.
+        # Both accept: configureChosen says which
+        self.configureChosen = False
+        cancelButton = QPushButton("Cancel")
+        cancelButton.setAutoDefault(False)
+        cancelButton.clicked.connect(self.reject)
+        self.configureButton = QPushButton("Configure")
+        self.configureButton.setAutoDefault(False)
+        self.configureButton.setToolTip("Save the new checkpoint with the pipeline's steps waiting to run, to change their settings before running them")
+        self.configureButton.clicked.connect(lambda: (setattr(self, "configureChosen", True), self.accept()))
+        self.runButton = QPushButton("Run")
+        self.runButton.setDefault(True)
+        self.runButton.clicked.connect(self.accept)
+        buttonRow = QHBoxLayout()
+        buttonRow.addWidget(cancelButton)
+        buttonRow.addStretch(1)
+        buttonRow.addWidget(self.configureButton)
+        buttonRow.addWidget(self.runButton)
+        layout.addLayout(buttonRow)
         self.pipelines.currentItemChanged.connect(self.choosePipeline)
-        self.pipelines.itemDoubleClicked.connect(lambda item: self.accept() if self.buttons.button(QDialogButtonBox.Ok).isEnabled() else None)
+        self.pipelines.itemDoubleClicked.connect(lambda item: self.accept() if self.runButton.isEnabled() else None)
         self.nameField.textChanged.connect(self.updateButtons)
         self.pipelinesRead.connect(self.fill)
         self.updateButtons()
@@ -5439,9 +5487,10 @@ class _pglApplyPipelineDialog(QDialog):
 
     # =====================================================================
     def updateButtons(self, *_):
-        from PySide6.QtWidgets import QDialogButtonBox
         item = self.pipelines.currentItem()
-        self.buttons.button(QDialogButtonBox.Ok).setEnabled(item is not None and item.data(Qt.UserRole) is not None and bool(self.nameField.text().strip()))
+        ready = item is not None and item.data(Qt.UserRole) is not None and bool(self.nameField.text().strip())
+        self.runButton.setEnabled(ready)
+        self.configureButton.setEnabled(ready)
 
     # =====================================================================
     def values(self):
@@ -5453,22 +5502,29 @@ class _pglApplyPipelineDialog(QDialog):
 ###########################################################################
 class _pglContinueRunDialog(QDialog):
     """
-    Continue running… (the menu of a checkpoint with actions waiting to run): what will run, and where (as for Apply pipeline).
-    values() gives where it runs: action runner settings, or None for this computer.
+    Continue running… (the menu of a checkpoint with actions waiting to run): what will run, and where (as for Apply pipeline);
+    Run… for a configured checkpoint (Configure in Apply pipeline…). values() gives where it runs: action runner settings, or
+    None for this computer.
     """
 
     # =====================================================================
-    def __init__(self, parent, record, postgres):
+    def __init__(self, parent, record, postgres, configured=False):
         from PySide6.QtWidgets import QDialogButtonBox, QFormLayout
         super().__init__(parent)
-        self.setWindowTitle("Continue running")
+        self.setWindowTitle("Run" if configured else "Continue running")
         self.setMinimumWidth(480)
         layout = QVBoxLayout(self)
         pending, sessionID = record["pending"], record["sessionID"]
         source = f" of pipeline {pending['pipelineName']!r}" if pending.get("pipelineName") and pending["pipelineName"] != "Configured actions" else ""
-        note = QLabel(f"Run the {_pglCheckpointBox.pendingText(pending)}{source} waiting on checkpoint {sessionID}, from {pending.get('next')}. It runs in a "
-                      "process of its own, which goes on if the viewer is closed, saving a checkpoint after each step as the run that stopped did. "
-                      f"Once it has saved one, checkpoint {sessionID} is replaced by it (cancelling with Abandon keeps checkpoint {sessionID} as it is).")
+        if configured:
+            text = (f"Run the {_pglCheckpointBox.pendingText(pending)}{source} configured on checkpoint {sessionID}. It runs in a process of its own, which "
+                    f"goes on if the viewer is closed, saving a checkpoint after each step; once it has saved one, checkpoint {sessionID} is replaced by it "
+                    f"(cancelling with Abandon keeps checkpoint {sessionID} as it is).")
+        else:
+            text = (f"Run the {_pglCheckpointBox.pendingText(pending)}{source} waiting on checkpoint {sessionID}, from {pending.get('next')}. It runs in a "
+                    "process of its own, which goes on if the viewer is closed, saving a checkpoint after each step as the run that stopped did. "
+                    f"Once it has saved one, checkpoint {sessionID} is replaced by it (cancelling with Abandon keeps checkpoint {sessionID} as it is).")
+        note = QLabel(text)
         note.setWordWrap(True)
         layout.addWidget(note)
         form = QFormLayout()
@@ -6186,6 +6242,8 @@ class pglDatabaseViewer(QDialog):
     # a run started here (startRun): recorded (generation, its box's token, runID), and done starting (generation, token, runID or None, problem, note)
     actionRunRecorded = Signal(int, int, int)
     actionRunStartDone = Signal(int, int, object, str, str)
+    # Configure in Apply pipeline… saved its checkpoint on a thread: generation, the session, the new checkpoint (None if not saved), why not
+    pipelineConfigured = Signal(int, object, object, str)
     # Retry after the connection was lost (reconnect): status generation, the status summary ("" if not connected), why not
     reconnectDone = Signal(int, object)
     # the views of a session and of a run offered in the right pane (label, mode); the first is the default.
@@ -6709,6 +6767,10 @@ class pglDatabaseViewer(QDialog):
         # runs being started here, shown at once as "Preparing: <name>" boxes until their own records are read (startRun): by token (a
         # negative number, their box's runID); and what was said when each run started (e.g. code not committed), by runID, for its details
         self.preparingRuns, self.preparingCount, self.runNotes = {}, 0, {}
+        # a checkpoint Configure saved (configurePipeline), selected and shown once the sessions are read again; the view chosen before a
+        # configured checkpoint was clicked (showSession switches to its History view), back for the next session clicked
+        self.showAfterReload, self.viewBeforeConfigured = None, None
+        self.pipelineConfigured.connect(self.receivePipelineConfigured, Qt.QueuedConnection)
         self.actionRunTimer = QTimer(self)
         self.actionRunTimer.setSingleShot(True)
         self.actionRunTimer.timeout.connect(self.readActionRuns)
@@ -7492,6 +7554,14 @@ class pglDatabaseViewer(QDialog):
                 self.shownRun = None
                 self.showPaneMessage("")
         else: self.drawSessions()
+        # a checkpoint Configure just saved (configurePipeline): selected and shown, in its History view (showSession)
+        configured, self.showAfterReload = self.showAfterReload, None
+        box = self.sessionGraph.boxes.get(configured) if configured is not None else None
+        if box is not None:
+            self.sessionGraph.scene().clearSelection()
+            box.setSelected(True)
+            self.sessionGraph.revealBox(box)
+            self.showSession(configured)
 
     # =====================================================================
     def subjectSessions(self, *, includeDeleted=None):
@@ -8544,7 +8614,20 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def showSession(self, sessionID):
-        """Show the clicked session in the right pane, as the session view dropdown selects."""
+        """Show the clicked session in the right pane, as the session view dropdown selects; a configured checkpoint (Configure in Apply
+        pipeline…) in its History view, where its steps' settings are changed, the view chosen before coming back for the next session."""
+        selector = self.sessionViewSelector
+        record = next((record for record in self.sessionGraph.shownSessions or [] if record["sessionID"] == sessionID), None)
+        configured = record is not None and self.sessionGraph.isConfigured(record)
+        history = selector.findData("historyGraph")
+        if configured and selector.currentData() != "historyGraph" and history >= 0:
+            self.viewBeforeConfigured = selector.currentData()
+            with QSignalBlocker(selector): selector.setCurrentIndex(history)
+        elif not configured and self.viewBeforeConfigured is not None:
+            before = selector.findData(self.viewBeforeConfigured)
+            if selector.currentData() == "historyGraph" and before >= 0:
+                with QSignalBlocker(selector): selector.setCurrentIndex(before)
+            self.viewBeforeConfigured = None
         self.showView(sessionID, None)
 
     # =====================================================================
@@ -8719,7 +8802,7 @@ class pglDatabaseViewer(QDialog):
             entries.append({"pending": True, "index": step, "name": action.name, "heading": heading, "detail": "Waiting to run", "printout": printout,
                             "color": pglActionCollection._colorOf(type(action).__module__, type(action).__qualname__),
                             "tooltip": cls.historyTooltip(printout) + "Click for these details; double-click to change its settings; right-click to remove it. "
-                                       "Right-click the checkpoint to continue running them."})
+                                       "Run… above them (or in the checkpoint's menu) runs them."})
         return entries
 
     # =====================================================================
@@ -9288,7 +9371,7 @@ class pglDatabaseViewer(QDialog):
         edits = None
         if steps is not None:
             editable, why = self.pendingEditable(sessionID)
-            edits = (sessionID in self.pendingEdits, editable, why)
+            edits = (sessionID in self.pendingEdits, editable, why, editable and self.connectedPostgres is not None)
         self.historyGraph.setHistory(self.historyEntriesShown(sessionID), edits, selected, what=("history", sessionID))
         self.displayedKey = (sessionID, None, "historyGraph")
 
@@ -9376,8 +9459,13 @@ class pglDatabaseViewer(QDialog):
 
     # =====================================================================
     def pendingButton(self, action):
-        """Save (the steps waiting as changed here, staying on the history) or Revert (drop the changes made here)."""
+        """Save (the steps waiting as changed here, staying on the history), Revert (drop the changes made here), or Run… (run them)."""
         sessionID = self.historyShown
+        if action == "run":
+            # as Continue running… (Run… for a configured checkpoint) in its menu: changes made here are saved first, or dropped
+            record = next((record for record in self.sessionGraph.shownSessions or [] if record["sessionID"] == sessionID), None)
+            if record is not None and record.get("pending"): self.continueRun(record)
+            return
         if sessionID not in self.pendingEdits: return
         if action == "save":
             if not self.savePendingEdits(sessionID): return
@@ -13490,7 +13578,7 @@ class pglDatabaseViewer(QDialog):
         continueRun = None
         if record.get("pending"):
             stopped = self.sessionGraph.isStopped(record)
-            continueRun = menu.addAction("Continue running…")
+            continueRun = menu.addAction("Run…" if self.sessionGraph.isConfigured(record) else "Continue running…")
             continueRun.setToolTip(f"Run the {_pglCheckpointBox.pendingText(record['pending'])} waiting on it, from {record['pending'].get('next')}" if stopped
                                    else "Undelete the session first" if deleted else "A run is at work on it")
             continueRun.setEnabled(stopped and self.connectedPostgres is not None)
@@ -13600,7 +13688,49 @@ class pglDatabaseViewer(QDialog):
         dialog = _pglApplyPipelineDialog(self, sessionID, postgres)
         if dialog.exec() != QDialog.Accepted: return
         pipelineID, name, checkpointName, runner = dialog.values()
+        if dialog.configureChosen:
+            self.configurePipeline(sessionID, pipelineID, name, checkpointName)
+            return
         self.startRun(dict(pipeline=pipelineID, sessionID=sessionID, checkpointName=checkpointName), runner, f"Pipeline {name!r}", f"session {sessionID}", name=name, checkpointName=checkpointName)
+
+    # =====================================================================
+    def configurePipeline(self, sessionID, pipelineID, name, checkpointName):
+        """Configure (Apply pipeline…): a new checkpoint after the session, named checkpointName, with the pipeline's steps waiting to
+        run, saved on a thread as a notebook would (session.configure(pipeline), pglDatabase.saveSession). Once saved it is selected
+        and shown in its History view (receivePipelineConfigured), where its steps' settings are changed; Run… runs them."""
+        from .pglPipeline import pglPipeline
+        generation, settingsName = self.sessionGeneration, self.databaseName()
+        self.showPaneMessage(f"Configuring pipeline {name!r} on session {sessionID}: saving checkpoint {checkpointName!r}…", f"Session {sessionID}")
+
+        def save():
+            newID = None
+            with pglMessages.collectWarnings() as warnings:
+                try:
+                    pipeline = pglPipeline.loadPipeline(pipelineID, settingsName=settingsName)
+                    session = pglDatabase.loadSession(sessionID, settingsName=settingsName) if pipeline is not None else None
+                    queued = session.configure(pipeline, settingsName=settingsName) if session is not None else None
+                    if queued is not None: newID = pglDatabase.saveSession(session, checkpointName=checkpointName, settingsName=settingsName)
+                except Exception as error:
+                    pglMessages.warning(pglMessages.formatError(error))
+            said = "\n\n".join(re.sub(r"^\(.*?\)\s*", "", warning) for warning in warnings)
+            try:
+                self.pipelineConfigured.emit(generation, sessionID, newID, said or "It could not be saved.")
+            except RuntimeError:
+                pass  # The viewer closed meanwhile.
+        Thread(target=save, name="pglConfigurePipeline", daemon=True).start()
+
+    # =====================================================================
+    @Slot(int, object, object, str)
+    def receivePipelineConfigured(self, generation, sessionID, newID, problem):
+        """Configure saved its checkpoint (configurePipeline), or did not (problem says why): the sessions read again, the new one then
+        selected and shown in its History view (receiveSessions)."""
+        if generation != self.sessionGeneration: return
+        if newID is None:
+            self.showPaneMessage("")
+            self.warnWhenFree("Configure pipeline", f"The pipeline was not configured on session {sessionID}.\n\n{problem}")
+            return
+        self.showAfterReload = newID
+        self.reloadSessions()
 
     # =====================================================================
     def applyAction(self, record):
@@ -13662,7 +13792,7 @@ class pglDatabaseViewer(QDialog):
         if postgres is None: return
         # it runs them as saved: changes made here are saved first, or dropped
         if sessionID in self.pendingEdits and not self.confirmLeavePending(): return
-        dialog = _pglContinueRunDialog(self, record, postgres)
+        dialog = _pglContinueRunDialog(self, record, postgres, configured=self.sessionGraph.isConfigured(record))
         if dialog.exec() != QDialog.Accepted: return
         pipelineName = (record.get("pending") or {}).get("pipelineName") or "the steps waiting"
         self.startRun(dict(sessionID=sessionID, resume=True), dialog.values(), f"The steps waiting on checkpoint {sessionID}", None, name=pipelineName, checkpointName=record.get("checkpointName"))

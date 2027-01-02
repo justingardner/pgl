@@ -1074,12 +1074,26 @@ class pglActionable(pglTraitSettings):
         input. Returns the queued action, or None if configuration failed or
         was cancelled. The queue lives on the working object in memory.
 
+        A pipeline (pglPipeline, e.g. from pglPipeline.loadPipeline) queues each
+        of its steps as a step of its own, with the saved pipelines it runs
+        replaced by their steps as saved now (loaded from the database that
+        settings or settingsName name; the default one if neither), as a run of
+        it does. With nothing else waiting, the queue takes the pipeline's name.
+        Returns the queue (a pglPipeline). Saving the session then keeps them
+        waiting to run (pglDatabase.saveSession), e.g. to change their settings
+        before running them.
+
         Example:
             session.configure(pglActionsMRI.matchScansToRuns)
             session.configure(pglActionsFixes.fixVolumeTimes, maxStd=3.0)
             session = session.run()
+            session.configure(pglPipeline.loadPipeline("FreeSurfer"))
         """
         try:
+            if isinstance(action, pglPipeline):
+                unknown = set(kwargs) - {"settings", "settingsName"}
+                if unknown: raise TypeError(f"A pipeline is queued as it is saved: change its steps' settings after queuing them, not with {', '.join(sorted(unknown))}.")
+                return self._appendConfiguredPipeline(action, **kwargs)
             if isinstance(action, type) and issubclass(action, pglAction):
                 action = action()
                 if "session" in action._getKeywordNames(action.configure):
@@ -1093,6 +1107,23 @@ class pglActionable(pglTraitSettings):
         except Exception as error:
             pglMessages.warning(f"Could not add a configured action: {error}")
             return None
+
+    # ==============================================================
+    def _appendConfiguredPipeline(self, pipeline, *, settings=None, settingsName=None):
+        """configure() with a pipeline: its steps queued, saved pipelines it runs replaced by theirs; returns the queue."""
+        # a copy (its name and catalog identity kept), so running the queue leaves the pipeline given as it was
+        steps = pipeline._expandReferences(settings=settings, settingsName=settingsName)
+        steps._checkPipelineRunInputs(steps.name or "The pipeline")
+        queue = getattr(self, "_configuredPipeline", None)
+        if queue is not None and getattr(queue, "_configuredRunInProgress", False):
+            raise RuntimeError("Wait for the current session run to finish before configuring another action.")
+        # nothing waiting: the pipeline is the queue; else its steps go after those waiting
+        if queue is None or getattr(queue, "_configuredCompleted", 0) >= len(queue.actions):
+            steps._configuredCompleted = 0
+            self._configuredPipeline = steps
+            return steps
+        queue.insert(steps, expand=True)
+        return queue
 
     # ==============================================================
     def _appendConfiguredAction(self, action):

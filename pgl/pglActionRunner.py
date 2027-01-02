@@ -776,8 +776,13 @@ class pglActionRunner(HasTraits):
                     if session is None: raise _pglRunFailed(said(f"Checkpoint {inputSessionID} could not be loaded."))
                     if session._pendingActions() is not None:
                         pglMessages.warning(f"Checkpoint {inputSessionID} has actions waiting to run; this run runs pipeline {pipeline.name!r} instead, and its checkpoints do not keep them.", level=1)
-                    # the pipeline's steps, queued on the session
-                    session._configuredPipeline, pipeline._configuredCompleted, first = pipeline, 0, 0
+                        session._configuredPipeline = None
+                    # the pipeline's steps, queued on the session as session.configure(pipeline) queues them (the Configure of Apply pipeline…);
+                    # the queue is a copy, whose steps the run follows
+                    queued = session.configure(pipeline, settings=profile)
+                    if queued is None: raise _pglRunFailed(said(f"Pipeline {pipeline.name!r} could not be queued on checkpoint {inputSessionID}."))
+                    pipeline, first = queued, 0
+                    reporter.begin(pipeline)
                     save(session)
                 working = session
                 with _pglRunActivity.listen(reporter.event), _pglRunActivity.listen(logStore.event):
